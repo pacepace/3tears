@@ -26,7 +26,7 @@ import pytest
 from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.collections.epoch_range_db import RESULTS, RUNS, STAMPED, VERSIONED, RangeDb
-from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.epoch_change import ChangedRow, epoch_change_body
 from threetears.core.collections.lost_writes import WriteBackstop, WriterBeats
 from threetears.core.coordination.lease import KVLease
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
@@ -484,3 +484,147 @@ async def test_a_dead_writer_s_run_deleted_is_recorded_dated_and_before_the_rows
     assert deleted_at == [(int(_START * 1000) << 15) + 7], "each prefix's newest delete epoch"
     rows = [index for index, (_, named, _) in enumerate(source.records) if named]
     assert rows and all(at < index for index in rows), "the run deleted is recorded before the rows written again"
+
+
+#: the record bound a recording source holds each record to (``epoch_change._EPOCH_CHANGE_MAX_RECORD_BYTES``)
+_RECORD_BOUND = 256 * 1024
+
+#: the runs a whole load deleted (2026-12-05: ``lsf_county_projections``, whose one record of them was 392,639 bytes)
+_LOAD_RUNS = 3734
+
+
+class _ManyRunsDeletedPool(_Pool):
+    """the database: the versioned table alone declared, a whole load's runs deleted (one run marker each) in the dead
+    writer's window, each run's id shaped like a model run's (``test_restored_reach._deleted_runs``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {VERSIONED: RESULTS}
+        states = ("PA", "GA", "AZ", "MI", "WI", "NV", "NC")
+        for run in range(_LOAD_RUNS):
+            state = states[run % len(states)]
+            self.run_marker(
+                state,
+                f"2026-11-03-G-{state}-{run % 40:02d}-{run:08x}-5d1c-7a4e-9b2f-{run * 7919:012x}",
+                (int(_START * 1000) << 15) + run,
+            )
+
+
+class _BoundSource(_Source):
+    """a recording source that stores each whole change's record as the epoch log does (``epoch_change_body``, which
+    refuses one past the record bound), and fails its whole advance numbered ``fail_at`` (from 0) once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stored: list[tuple[list[dict[str, str]], list[int] | None, int]] = []
+        self.fail_at: int | None = None
+        self._tried = 0
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+        run_deleted_at: Sequence[int] | None = None,
+    ) -> str:
+        if rows is None and not keys_unknown and prefixes:
+            tried, self._tried = self._tried, self._tried + 1
+            if tried == self.fail_at:
+                raise GenerationUnavailableError("the epoch bucket is away")
+            body = epoch_change_body(table_name, None, prefixes=prefixes, reason=reason, run_deleted_at=run_deleted_at)
+            self.stored.append(
+                (
+                    [dict(prefix) for prefix in prefixes],
+                    None if run_deleted_at is None else list(run_deleted_at),
+                    len(body),
+                )
+            )
+        return await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+
+
+@pytest.fixture
+def many_runs_deleted() -> _ManyRunsDeletedPool:
+    """the pool, built off the event loop: 3,734 markers inserted one by one hold a loop turn for seconds."""
+    return _ManyRunsDeletedPool()
+
+
+def _named(stored: Sequence[tuple[list[dict[str, str]], list[int] | None, int]]) -> list[tuple[str, int]]:
+    """each prefix the stored records name, as its run and delete epoch, in the order named."""
+    return [
+        (prefix["run_id"], epoch)
+        for prefixes, epochs, _ in stored
+        for prefix, epoch in zip(prefixes, epochs or [], strict=True)
+    ]
+
+
+def _deleted() -> list[tuple[str, int]]:
+    """every run :class:`_ManyRunsDeletedPool` deleted, as its run and delete epoch, in the order the change names
+    them (the run markers' key order: its scope, then its run, the run's id naming its state first)."""
+    states = ("PA", "GA", "AZ", "MI", "WI", "NV", "NC")
+    return sorted(
+        (
+            f"2026-11-03-G-{states[run % 7]}-{run % 40:02d}-{run:08x}-5d1c-7a4e-9b2f-{run * 7919:012x}",
+            (int(_START * 1000) << 15) + run,
+        )
+        for run in range(_LOAD_RUNS)
+    )
+
+
+async def test_a_dead_writer_s_3734_runs_deleted_are_recorded_as_several_records_each_within_the_bound(
+    many_runs_deleted: _ManyRunsDeletedPool,
+) -> None:
+    """Flips if a dead writer's window holding a whole load's runs deleted is recorded as ONE whole-table record of
+    every prefix (past the 262,144-byte bound: the advance raises on every try and the window is never repaired), or
+    if the split drops a prefix, names one twice, loses its delete epoch, or counts the one change as several
+    reloads."""
+    nats, pool, source = FakeNatsClient(), many_runs_deleted, _BoundSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    before = _lost_writes_reloads(VERSIONED)
+
+    done = await holder.recover_pass()
+
+    assert done.recovered == ("writer",) and done.failed == (), "the window is repaired"
+    assert len(source.stored) > 1, "the prefixes are split across records"
+    assert all(size <= _RECORD_BOUND for _, _, size in source.stored), [size for _, _, size in source.stored]
+    named = _named(source.stored)
+    assert named == _deleted(), "every prefix once, in the change's order, each with its own delete epoch"
+    assert _lost_writes_reloads(VERSIONED) == before + 1, "one change deleted, one reload counted"
+
+
+async def test_a_split_run_deleted_cut_short_after_its_first_record_is_named_whole_by_the_next_try(
+    many_runs_deleted: _ManyRunsDeletedPool,
+) -> None:
+    """Flips if a dead writer's window whose split run deleted failed after its first record landed is taken as
+    repaired (its key deleted with the later prefixes never named: every follower keeps rows L3 deleted), or if the
+    next try does not name every prefix (naming the first run's again is harmless: a follower drops it twice)."""
+    nats, pool, source = FakeNatsClient(), many_runs_deleted, _BoundSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    source.fail_at = 1
+
+    first = await holder.recover_pass()
+    assert first.failed == ("writer",) and first.recovered == (), "a window cut short is not repaired"
+    assert len(source.stored) == 1, "the first record landed, the second failed"
+    bucket = await KVLease(nats, pod_id="reader").bucket()
+    assert await bucket.get(key=writer.key) is not None, "the dead writer's key is kept for the next try"
+    landed = len(source.stored)
+
+    clock.at += 5  # past the first wait (one beat)
+    again = await holder.recover_pass()
+
+    assert again.recovered == ("writer",), "the next try repairs the window"
+    redone = _named(source.stored[landed:])
+    assert redone == _deleted(), "every prefix named by the redo, once, in order"
+    assert all(size <= _RECORD_BOUND for _, _, size in source.stored)
+    assert await bucket.get(key=writer.key) is None, "the key is deleted once every record landed"

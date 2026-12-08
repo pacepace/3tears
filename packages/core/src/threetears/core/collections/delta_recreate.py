@@ -32,9 +32,12 @@ the leftover files name from L3 and publishes a full; the copy waits for that fu
 **A failed load request's file, named unconfirmed** (``EpochChange.delta_file_unconfirmed``, ruling C of 2026-11-23).
 A load commits a transaction per 50k rows, so a request that fails part way leaves a leading part of its rows in L3,
 and its record names its file unconfirmed: the file holds every row the request sent, some perhaps never taken. Copies
-wait and ask, as for a lost file. The writer reads that request's keys from the file itself (Arrow, on a thread; the
-record lists none), reads those keys' rows from L3 by key, once (:func:`~threetears.core.keyed.read_keyed_arrow`), a key
-L3 does not hold becoming a delete marker, and writes the file again under its name holding exactly that, marked
+wait and ask, as for a lost file. The writer reads that request's keys and clears from the file itself (Arrow, on a
+thread; the record lists none). Each prefix the file clears is kept, and the rows L3 holds under it are read by the
+prefix: a load that replaced a prefix and failed part way had its clear committed, and a confirmed file saying none left
+every copy holding the prefix's old rows. The file's other keys' rows are read from L3 by key, once
+(:func:`~threetears.core.keyed.read_keyed_arrow`), a key L3 does not hold becoming a delete marker. It writes the file
+again under its name holding exactly that, marked
 confirmed (:attr:`~threetears.core.collections.delta_files.DeltaKeys.confirmed`); the copies then apply it, and the
 writer's fold is told it (:class:`_ConfirmedFolds`), so the fold holds the rows that did commit. A file already confirmed
 is answered ``present``; one lost or unreadable (its keys were only in it) goes to decision 28's recovery.
@@ -71,8 +74,8 @@ while the named beat is kept (:class:`~threetears.core.collections.lost_writes.W
 deleted it) the file is confirmed from L3 as above. Never by elapsed time. A writer given no beats to read never
 confirms an intent the hub has not superseded (logged).
 
-**No full at all** (Pace's ruling of 2026-11-24: "We have a mechanism to recover bad files; it should also detect no
-files"). A copy starting from the volume whose current full lacks a table (none published: a new or emptied volume)
+**No full at all** (Pace's ruling of 2026-11-24: the mechanism that recovers bad files also detects missing ones). A
+copy starting from the volume whose current full lacks a table (none published: a new or emptied volume)
 asks the writer for that table's full through the same request, ``{"table": ..., "want": "full"}``
 (:meth:`DeltaRecreateRequester.full`). The writer answers through its fold (:class:`_MissingFulls`,
 :meth:`~threetears.core.collections.delta_fold.DeltaFolds.full_owed`): ``present`` when the full holds it, else
@@ -128,14 +131,14 @@ from threetears.core.collections.copy_follower import FollowedTable, typed_text
 from threetears.core.collections.delta_files import (
     OWN_DELTA_SAVES,
     DeltaFileUnreadableError,
+    DeltaKeys,
     TableDelta,
     _first_written,
-    _key_texts,
-    _text_column,
     _under_texts,
     delta_files_root,
     joined_key_texts,
     key_text_table,
+    keys_lacking,
     read_delta_file_keys,
     read_delta_table,
     write_delta_file,
@@ -148,7 +151,6 @@ from threetears.core.keyed import KeyBatch, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -412,13 +414,16 @@ class _StatesFolds(Protocol):
     :meth:`~threetears.core.collections.delta_fold.DeltaFolds.fold_states` is the fold's own.
     """
 
-    def fold_states(self, table: str, states: frozenset[str]) -> bool:
-        """set the next round to fold the states and mark their parts current; never waits.
+    def fold_states(self, table: str, states: frozenset[str], *, at: str = "") -> bool:
+        """set the next round to fold the states and mark their parts current; never waits. A round leaves out a
+        state the full it reads already holds at or past ``at`` (0.96.6).
 
         :param table: the table
         :ptype table: str
         :param states: the states, as scopes
         :ptype states: frozenset[str]
+        :param at: the generation the copy needs their parts current to; empty folds them whatever the full holds
+        :ptype at: str
         :return: whether a round folds them
         :rtype: bool
         """
@@ -581,14 +586,20 @@ class DeltaRecreator:
         :ptype table: str
         :param states: the states, as scopes
         :ptype states: frozenset[str]
-        :param at: the generation the copy needs them current to, for the log
+        :param at: the generation the copy needs them current to: handed to the fold, which leaves out an ask the
+            full it reads already answers (0.96.6; before, only logged, and an ask posted while a round folded the same
+            states had the next round rewrite them again: run 15, 2026-12-07, 473 s of lsf_projections for no one)
         :ptype at: str
         :return: ``recovering`` (the fold folds them; the copy waits for them), or :meth:`full`'s answer
         :rtype: str
         :raises ValueError: when the ask is refused (:meth:`full`)
         """
         folds = self._folds if isinstance(self._folds, _StatesFolds) else self._recovery
-        if table not in self._tables or not isinstance(folds, _StatesFolds) or not folds.fold_states(table, states):
+        if (
+            table not in self._tables
+            or not isinstance(folds, _StatesFolds)
+            or not folds.fold_states(table, states, at=at)
+        ):
             return await self.full(table)
         _FULL_ASKS.labels(table=table, outcome=_Outcome.RECOVERING.value).inc()
         log.warning(
@@ -800,8 +811,9 @@ class DeltaRecreator:
         return names_file_after(walk.changes, request.file, request.epoch)
 
     async def _confirm(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
-        """write a failed load request's file again from L3 (module docstring): its keys, read from the file, read from
-        L3 by key once; written under its name marked confirmed; the fold told.
+        """write a failed load request's file again from L3 (module docstring): each prefix it clears, then the rows L3
+        holds under it, read by the prefix; its other keys, read from the file, read from L3 by key once
+        (:meth:`_confirmed_delta`); written under its name marked confirmed; the fold told.
 
         :param table: the table
         :ptype table: FollowedTable
@@ -821,8 +833,7 @@ class DeltaRecreator:
             return await self._recover(table, request, f"unconfirmed_file_unreadable: {exc}")
         if held.confirmed:
             return _Outcome.PRESENT
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
-        keys = await self._keys_from_l3(table, delta, held.keys)
+        delta, keys = await self._confirmed_delta(table, held)
         write_id = Path(request.file).stem
         written = await asyncio.to_thread(write_delta_file, root, delta, write_id, confirmed=True)
         if written != request.file:
@@ -843,6 +854,41 @@ class DeltaRecreator:
         if self._folds is not None:
             self._folds.confirmed(table.name, file=request.file, epoch=request.epoch)
         return _Outcome.RECREATED
+
+    async def _confirmed_delta(self, table: FollowedTable, held: DeltaKeys) -> tuple[TableDelta, int]:
+        """what a failed load request's readable file is confirmed as: each prefix the file clears, then the rows L3
+        holds under it, read by the prefix (:meth:`_prefixes_from_l3`); then every key of the file under none of those,
+        read from L3 by key, a key L3 does not hold a delete marker.
+
+        Why: the confirm used to write only the file's keys, read by key, and no clear. A load that replaced a prefix
+        (cleared it, then wrote its rows) and failed part way had its clear committed in L3; the confirmed file said
+        none, and a copy applies a file's own clears alone, so every copy kept the prefix's old rows L3 had deleted, with
+        nothing that would ever take them out. The file's clears are kept now, and what L3 holds under each is read by
+        the prefix, as a lost file's recreation reads its record's prefixes: a range of the key's index, a page at a
+        time. The file's own clears rather than the record's prefixes: they are what the load did to L3, and never
+        wider, so a load that only upserted (it clears nothing) is still confirmed by its keys alone. A file key under a
+        cleared prefix needs no read of its own: the prefix's read answers it, and the clear removes it from a copy
+        where L3 has none.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param held: the file's reach, as read from it
+        :ptype held: DeltaKeys
+        :return: the delta, and the keys read by key
+        :rtype: tuple[TableDelta, int]
+        """
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key), from_l3=True)
+        # function-local: the file's few prefixes, as text
+        cleared = [dict(prefix) for prefix in held.prefixes]
+        await self._prefixes_from_l3(table, delta, cleared)
+        keys = held.keys
+        if keys.num_rows and cleared:
+            under = _under_texts(
+                {column: keys.column(column) for column in table.key}, keys.num_rows, cleared, table.instant_keys
+            )
+            if under.any():
+                keys = keys.filter(pa.array(~under))
+        return delta, await self._keys_from_l3(table, delta, keys)
 
     async def _confirm_empty(self, table: FollowedTable, request: _Request, root: Path) -> _Outcome:
         """confirm a stopped load's file whose record says nothing of it landed (module docstring): written again under
@@ -867,7 +913,7 @@ class DeltaRecreator:
             held = None  # NOSILENT: as a lost one: written empty below, logged at WARNING
         if held is not None and held.confirmed:
             return _Outcome.PRESENT
-        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key))
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key), from_l3=True)
         write_id = Path(request.file).stem
         written = await asyncio.to_thread(write_delta_file, root, delta, write_id, confirmed=True)
         if written != request.file:
@@ -914,13 +960,38 @@ class DeltaRecreator:
         :return: the delta, and the keys read by key
         :rtype: tuple[TableDelta, int]
         """
+        delta = TableDelta(name=table.name, types=rail_arrow_types(table.columns), key=tuple(table.key), from_l3=True)
+        await self._prefixes_from_l3(table, delta, [dict(prefix) for prefix in record.prefixes or ()])
+        # the record's keys (their text, ``key_text``'s spelling) as Arrow key columns, each once in the order named;
+        # what L3 answers is matched against them in Arrow, never a key held as a Python object
+        # an instant key in its one canonical text (key_text with ``instant``), as L3's rows are matched below
+        keys = (
+            _first_written(key_text_table(_record_keys(record, table.key), table.key, table.instant_keys), table.key)
+            if record.rows
+            else None
+        )
+        if keys is None or not keys.num_rows:
+            return delta, 0
+        return delta, await self._keys_from_l3(table, delta, keys)
+
+    async def _prefixes_from_l3(self, table: FollowedTable, delta: TableDelta, prefixes: list[dict[str, str]]) -> None:
+        """clear each of ``prefixes`` in ``delta``, then add the rows L3 holds under it now, a page at a time by the key.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param delta: the file being made
+        :ptype delta: TableDelta
+        :param prefixes: the prefixes, as text
+        :ptype prefixes: list[dict[str, str]]
+        :return: None
+        :rtype: None
+        """
+        if not prefixes:
+            return
         types = rail_arrow_types(table.columns)
         every = [column.name for column in table.columns]
-        delta = TableDelta(name=table.name, types=types, key=tuple(table.key))
-        prefixes = [dict(prefix) for prefix in record.prefixes or ()]
-        if prefixes:
-            # cleared before its rows, as the original file cleared them (decision 23)
-            delta.clears(prefixes)
+        # cleared before its rows, as the original file cleared them (decision 23)
+        delta.clears(prefixes)
         selected = ", ".join(quote_identifier(name) for name in types)
         for prefix in prefixes:
             # the rows L3 holds under the prefix, a page at a time by the key: an index of the key reads it, a range
@@ -938,17 +1009,6 @@ class DeltaRecreator:
             )
             async for page in pages:
                 delta.arrow(page, every)
-        # the record's keys (their text, ``key_text``'s spelling) as Arrow key columns, each once in the order named;
-        # what L3 answers is matched against them in Arrow, never a key held as a Python object
-        # an instant key in its one canonical text (key_text with ``instant``), as L3's rows are matched below
-        keys = (
-            _first_written(key_text_table(_record_keys(record, table.key), table.key, table.instant_keys), table.key)
-            if record.rows
-            else None
-        )
-        if keys is None or not keys.num_rows:
-            return delta, 0
-        return delta, await self._keys_from_l3(table, delta, keys)
 
     async def _keys_from_l3(self, table: FollowedTable, delta: TableDelta, keys: Any) -> int:
         """add to ``delta`` each key's row as L3 holds it now, read by key a page at a time, every column set; a key L3
@@ -1074,14 +1134,9 @@ def _keys_lacking(path: Path, table: FollowedTable, record: EpochChange) -> int:
     instants = table.instant_keys
     # every side in key_text's one canonical spelling (an instant's with ``instant``): a file's ``...Z`` and the
     # record's ``...+00:00`` of one instant are one key; matched as given, every such key read as lacking
-    held = _key_texts([_text_column(delta.rows.column(column), instant=column in instants) for column in table.key])
+    held = key_text_table(delta.rows, table.key, instants)
     named = key_text_table(_record_keys(record, table.key), table.key, instants)
-    lacking = np.asarray(
-        pc.invert(pc.is_in(joined_key_texts(named, table.key), value_set=held)).to_numpy(zero_copy_only=False),
-        dtype=bool,
-    )
-    under = _under_texts({column: named.column(column) for column in table.key}, len(lacking), delta.prefixes, instants)
-    return int((lacking & ~under).sum())
+    return keys_lacking(named, held, delta.prefixes, table.key, instants)
 
 
 @asynccontextmanager

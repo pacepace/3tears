@@ -7,8 +7,8 @@ which identity block a version belongs to, and ``IdentityVersionStatus``
 bounds which lifecycle value a version's ``status`` column may hold.
 Nothing guards a transition here; the enums only bound the value space.
 
-``IDENTITY_BLOCK_TIERS`` encodes the consent model (Pace, 2026-07-12,
-"tier from day one"): tier 1 blocks are identity-shaping and require
+``IDENTITY_BLOCK_TIERS`` encodes the consent model (Pace, 2026-07-12:
+tiers from day one): tier 1 blocks are identity-shaping and require
 human consent before a proposed version applies; tier 2 blocks are
 routine and auto-apply with an async veto. The tier is intrinsic to the
 block (a constant map), NOT a column.

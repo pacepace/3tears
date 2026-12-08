@@ -17,12 +17,15 @@ What the pod sends is the contract the hub's broker implements (``WIRE.md``; the
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import sys
 import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Final
 from unittest.mock import MagicMock
 
 import pyarrow as pa
@@ -1140,3 +1143,195 @@ async def test_a_fallback_to_the_insert_is_counted_once_where_its_cause_is_known
     await _saved(hub, _table(3))
     assert [statement["query"].startswith("INSERT INTO results") for statement in hub.statements()] == [True]
     assert (_slow(site), _slow(insert), _slow_rows(insert)) == (before[0], before[1] + 1, before[2] + 3)
+
+
+# -- an Arrow write makes no Python object a row past the keys the enrolment takes -----------------------------------
+
+#: the rows of the object-count tests: past where a dict or tuple a row shows plainly above the run's own allocations
+_MANY: Final = 50_000
+
+#: the states the many rows fall in: the write's distinct invalidation values
+_STATES: Final = ("NC", "GA", "VA")
+
+#: the Python objects a row an Arrow write or delete still makes: its key's value and its enrollment's tuple, which the
+#: caller's transaction and the L1 eviction take a key at a time (CallerTransaction.enroll_all,
+#: BaseCollection._evict_l1_many_off_loop). Everything else is held to _SLACK, not a count a row
+_PER_ROW: Final = 2
+
+#: the allocations a write or delete makes whatever its size: the requests, the transaction, the slices' lists, Arrow's
+#: Python wrappers. Measured 2026-12-05: 217 (write) and 44 (delete) past two a row; the old code made 4.86 a row
+#: (243,059) writing and 3.00 a row (150,048) deleting
+_SLACK: Final = 5_000
+
+_STATED = TableSchema(
+    name="stated_results",
+    primary_key=("geo_id",),
+    columns=[
+        Column("geo_id", STRING_TYPE),
+        Column("state", STRING_TYPE, nullable=True),
+        Column("votes", INT_TYPE, nullable=True),
+        Column("date_created", DATETIMETZ_TYPE, immutable=True),
+        Column("date_updated", DATETIMETZ_TYPE),
+    ],
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+def _stated(count: int) -> pa.Table:
+    """``count`` rows of one-column keys, each in one of :data:`_STATES` and every seventh in none."""
+    return pa.table(
+        {
+            "geo_id": [f"g{n:07d}" for n in range(count)],
+            "state": [None if n % 7 == 0 else _STATES[n % len(_STATES)] for n in range(count)],
+            "votes": pa.array(range(count), pa.int64()),
+        }
+    )
+
+
+def _blocks() -> int:
+    """the interpreter's allocated blocks once garbage is collected: one or more a Python object alive."""
+    gc.collect()
+    return sys.getallocatedblocks()
+
+
+async def test_an_arrow_write_makes_one_invalidation_dict_a_distinct_value_never_one_a_row() -> None:
+    """Flips if save_arrow turns a row's invalidation columns into a dict of its own (or any Python object a row past
+    its key and enrollment): a load of tens of millions of rows held tens of millions of dicts until its commit."""
+    collection = _collection(_STATED, invalidation_columns=("state",))
+    proxy = _Hub(write_arrow=True).proxy()
+    collection.l3_pool = proxy
+    rows = _stated(_MANY)
+    held: dict[str, int] = {}
+
+    async def settle(keys: Any, *, rows: Any = None) -> None:
+        held["blocks"] = _blocks()
+        held["keys"] = len(keys)
+        held["dicts"] = len({id(row) for row in rows if row is not None})
+
+    collection.invalidate_cache_many = settle
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        await collection.save_arrow(_stated(10), conn=conn)  # warmed: a first call's imports and caches
+    before = _blocks()
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        await collection.save_arrow(rows, conn=conn)
+    made = held["blocks"] - before
+    assert held["keys"] == _MANY
+    assert held["dicts"] == len(_STATES) + 1, held  # each state's, and the stateless rows'
+    assert made <= _PER_ROW * _MANY + _SLACK, (made, made / _MANY)
+
+
+async def test_an_arrow_delete_makes_no_python_object_a_key_past_its_key_and_enrollment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if delete_arrow turns its keys into a tuple each besides the key it enrols (the delta file's markers, read
+    as Arrow) or any other Python object a key: measured where the delete records its markers, every key in hand."""
+    collection = _collection(_STATED)
+    proxy = _Hub(write_arrow=True).proxy()
+    collection.l3_pool = proxy
+    keys = _stated(_MANY).select(["geo_id"])
+    held: dict[str, Any] = {}
+    record = CallerTransaction.record_deletes
+
+    def recorded(self: CallerTransaction, of: Any, named: Any, *, scope: Any = None) -> None:
+        held["blocks"] = _blocks()
+        held["named"] = named
+        record(self, of, named, scope=scope)
+
+    monkeypatch.setattr(CallerTransaction, "record_deletes", recorded)
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        await collection.delete_arrow(keys.slice(0, 10), conn=conn)  # warmed
+    held.clear()
+    before = _blocks()
+    async with proxy.acquire() as conn, CallerTransaction(conn):
+        assert await collection.delete_arrow(keys, conn=conn) == _MANY
+    made = held["blocks"] - before
+    assert isinstance(held["named"], pa.Table) and held["named"].equals(keys)
+    assert made <= _PER_ROW * _MANY + _SLACK, (made, made / _MANY)
+
+
+def _marked(collection: Any, named: Any) -> pa.Table:
+    """the delete markers a delta file makes of ``named`` (the keys the delete recorded)."""
+    delta = collection.table_delta()
+    delta.deletes(named)
+    [(kind, markers)] = delta.segments()
+    assert kind == "deleted"
+    return markers
+
+
+def _typed_keys(*key: str) -> TableSchema:
+    """a table keyed by ``key`` of :func:`_table`'s columns, keeping delta files."""
+    return TableSchema(
+        name="typed_keys",
+        primary_key=key,
+        columns=[
+            Column("office_key", STRING_TYPE),
+            Column("votes", INT_TYPE),
+            Column("called_at", DATETIMETZ_TYPE),
+            Column("date_created", DATETIMETZ_TYPE, immutable=True),
+            Column("date_updated", DATETIMETZ_TYPE),
+        ],
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("key", "as_arrow"),
+    [
+        # a large_string and an int32, cast by Arrow as their Python values are typed: recorded as Arrow
+        (("office_key", "votes"), True),
+        # a naive timestamp, which the rail answers as text, spelled by Python alone: recorded as today's tuples
+        (("office_key", "votes", "called_at"), False),
+    ],
+)
+async def test_an_arrow_delete_records_the_markers_delete_rows_records(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: tuple[str, ...], as_arrow: bool
+) -> None:
+    """Flips if delete_arrow's keys make other delete markers in its delta file than delete_rows' tuples of them, or are
+    recorded as a tuple a key where Arrow's cast types them as Python's values are."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    schema = _typed_keys(*key)
+    keys = _table(5).select(list(key))
+    recorded: dict[str, Any] = {}
+    record = CallerTransaction.record_deletes
+    for how in ("delete_rows", "delete_arrow"):
+
+        def keep(self: CallerTransaction, of: Any, named: Any, *, scope: Any = None, how: str = how) -> None:
+            recorded[how] = named
+            record(self, of, named, scope=scope)
+
+        monkeypatch.setattr(CallerTransaction, "record_deletes", keep)
+        collection = _collection(schema)
+        proxy = _Hub(write_arrow=True).proxy()
+        collection.l3_pool = proxy
+        async with proxy.acquire() as conn, CallerTransaction(conn):
+            if how == "delete_rows":
+                await collection.delete_rows([tuple(row.values()) for row in keys.to_pylist()], conn=conn)
+            else:
+                await collection.delete_arrow(keys, conn=conn)
+    assert isinstance(recorded["delete_arrow"], pa.Table) is as_arrow
+    collection = _collection(schema)
+    assert _marked(collection, recorded["delete_arrow"]).equals(_marked(collection, recorded["delete_rows"]))
+
+
+async def test_an_arrow_write_settles_each_row_with_its_own_invalidation_values_nulls_too() -> None:
+    """Flips if a row's shared invalidation dict is another row's: each row's columns as save_rows settles them, a null
+    state and two columns together included."""
+    changed: dict[str, list[Any]] = {}
+    for how in ("save_rows", "save_arrow"):
+        collection = _collection(_STATED, invalidation_columns=("state", "votes"))
+        proxy = _Hub(write_arrow=True).proxy()
+        collection.l3_pool = proxy
+
+        async def settle(keys: Any, *, rows: Any = None, how: str = how, collection: Any = collection) -> None:
+            changed[how] = [collection.changed_row(key, row).model_dump() for key, row in zip(keys, rows, strict=True)]
+
+        collection.invalidate_cache_many = settle
+        rows = _stated(30).set_column(2, "votes", pa.array([n % 4 for n in range(30)], pa.int64()))
+        async with proxy.acquire() as conn, CallerTransaction(conn):
+            if how == "save_rows":
+                await collection.save_rows(rows.to_pylist(), conn=conn)
+            else:
+                await collection.save_arrow(rows, conn=conn)
+    assert changed["save_arrow"] == changed["save_rows"]
+    assert changed["save_arrow"][0]["columns"] == {"state": None, "votes": "0"}

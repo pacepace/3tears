@@ -275,7 +275,10 @@ async def main() -> None:
 - A worker keeps its last version mapped between jobs and lets it go after a job that finds a newer one current.
 - What the job raises is raised by `run`. A worker that dies raises `BrokenProcessPool` and its pool is replaced: the
   executor is broken whole by the death, so the replacement starts as soon as the death is heard, and only jobs that
-  arrive before it is up wait for it. `run` after `close()` raises `RuntimeError`.
+  arrive before it is up wait for it. A worker that exits as asked says goodbye on its lifeline first, so a death
+  heard while the pool is closing or a generation is being retired is still a death: the generation's other workers
+  are killed, and `close()` never waits on a worker stuck behind the dead one. A healthy close kills nothing. `run`
+  after `close()` raises `RuntimeError`.
 
 ## Hand a worker's result tables back without a pickle
 

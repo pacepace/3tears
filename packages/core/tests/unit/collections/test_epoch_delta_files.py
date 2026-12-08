@@ -35,6 +35,7 @@ from threetears.core.collections.delta_files import DeltaFileRefusedError
 from threetears.core.testing.delta_files import read_delta_file
 from threetears.core.collections.epoch_change import (
     ChangedRow,
+    EpochChange,
     advance_recording,
     changed_row_runs,
     check_delta_file,
@@ -913,3 +914,45 @@ async def test_run_delete_epochs_reach_a_source_that_takes_them_and_never_one_th
     older = _Source()
     await advance_recording(older, "results", None, prefixes=_RUNS, run_deleted_at=_DELETED_AT)
     assert older.files == [("results", None)]
+
+
+# --- the record's file told with its keys (order B3 of design-copy-applies-finished-loads-under-a-write) ---------------
+
+
+async def test_a_record_naming_its_file_tells_a_copy_the_file_with_its_keys_and_a_cache_built_before_as_before() -> (
+    None
+):
+    """Flips if a cache that takes the file with its keys (a copy, ``on_keys_with_file``) is not told the file the
+    epoch's record names, or if a cache registered as one built before it (``on_keys`` alone, two arguments) stops
+    being told the keys and the epoch as before: a newer writer's record (a file naming its write's version), an older
+    writer's (a file of the older name, and a record naming no file), and a local write's keys, which come with no
+    record. The record is the same record either way: nothing written changes."""
+    registry = CollectionRegistry()
+    older: list[tuple[int, str | None]] = []
+    newer: list[tuple[int, str | None, str | None]] = []
+    newer_plain: list[tuple[int, str | None]] = []
+    registry.register_derived_cache(
+        "results",
+        on_row=lambda message: None,
+        on_table_dropped=lambda: None,
+        on_partition=lambda partition: None,
+        on_keys=lambda keys, epoch: older.append((keys.num_rows, epoch)),
+    )
+    registry.register_derived_cache(
+        "results",
+        on_row=lambda message: None,
+        on_table_dropped=lambda: None,
+        on_partition=lambda partition: None,
+        on_keys=lambda keys, epoch: newer_plain.append((keys.num_rows, epoch)),
+        on_keys_with_file=lambda keys, epoch, file: newer.append((keys.num_rows, epoch, file)),
+    )
+    versioned = "results/v41-0123456789abcdef.arrow"
+    rows = [ChangedRow(ids=["a", "1"]), ChangedRow(ids=["a", "2"])]
+    await registry.apply_epoch_change(EpochChange(table="results", token="i:1", rows=rows, delta_file=versioned))
+    await registry.apply_epoch_change(EpochChange(table="results", token="i:2", rows=rows, delta_file=_FILE))
+    await registry.apply_epoch_change(EpochChange(table="results", token="i:3", rows=rows))
+    with registry.keys_told("results", pa.table({"k0": ["a"], "k1": ["3"]}), "i:4"):
+        pass
+    assert older == [(2, "i:1"), (2, "i:2"), (2, "i:3"), (1, "i:4")], "a cache built before was told otherwise"
+    assert newer == [(2, "i:1", versioned), (2, "i:2", _FILE), (2, "i:3", None), (1, "i:4", None)]
+    assert newer_plain == [], "a cache taking the file was told the keys twice"

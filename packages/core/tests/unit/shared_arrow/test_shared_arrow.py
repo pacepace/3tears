@@ -14,6 +14,7 @@ import contextlib
 import fcntl
 import gc
 import logging
+import multiprocessing
 import os
 import shutil
 import signal
@@ -32,6 +33,7 @@ import pyarrow as pa
 import pytest
 
 from packages.core.tests.unit.shared_arrow import jobs
+from threetears.core.testing.unheard_deaths import UnheardDeaths
 from threetears.core.shared_arrow import (
     MappedVersion,
     Parts,
@@ -693,13 +695,13 @@ class TestPartsAreSharedAcrossVersions:
 
 
 @pytest.fixture
-def mapped_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """the name of each file this process memory-maps during the test."""
-    names: list[str] = []
+def mapped_files(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """each file this process memory-maps during the test: (the mapping thread's name, the file's name)."""
+    names: list[tuple[str, str]] = []
     original = pa.memory_map
 
     def recording(path: str, *args: Any, **kwargs: Any) -> Any:
-        names.append(Path(path).name)
+        names.append((threading.current_thread().name, Path(path).name))
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(pa, "memory_map", recording)
@@ -711,7 +713,7 @@ class TestANewVersionMapsOnlyWhatChanged:
     from the version it had mapped and maps only the files that changed."""
 
     def test_a_workers_kept_version_lends_the_next_its_files(
-        self, store: SharedArrowStore, mapped_files: list[str]
+        self, store: SharedArrowStore, mapped_files: list[tuple[str, str]]
     ) -> None:
         """Flips if the worker's read of v2 maps a file v1's kept mapping lends it.
 
@@ -730,7 +732,30 @@ class TestANewVersionMapsOnlyWhatChanged:
             with store.lease("v2"), read_version(store.root, "v2") as mapped:
                 column = mapped.tables[TABLE].column("a")
                 assert pa.compute.sum(column).as_py() == (sum(range(10)) + 7) * 1_000
-        assert sorted(mapped_files) == ["t@S0.arrow"], "only the changed files were mapped"
+        assert sorted(name for _, name in mapped_files) == ["t@S0.arrow"], "only the changed files were mapped"
+
+    def test_a_workers_kept_version_moves_onto_the_next_mapping_only_what_changed(
+        self, store: SharedArrowStore, mapped_files: list[tuple[str, str]]
+    ) -> None:
+        """Flips if the kept v1 mapping's move onto v2 maps a file v1 lends it, or the read of v2 after the move maps
+        anything again. v1 is let go before v2 is published, so the store revokes it and the kept mapping moves."""
+        store.publish("v1", {TABLE: _parts({f"S{index}": index for index in range(10)})})
+        with store.lease("v1"), read_version(store.root, "v1") as mapped:
+            assert mapped.tables[TABLE].num_rows == 10_000
+        mapped_files.clear()
+        # the kept v1 mapping moves onto v2 on its own thread as the store revokes v1 (b865c2f9b), which may run before
+        # publish returns: the record starts before the publish and the move is awaited (settle), never raced. A clear
+        # after the publish lost the move's map whenever the move came first (CI run 48053861134: [])
+        store.publish("v2", {TABLE: Parts(schema=_table(0, rows=0).schema, parts={"S0": _table(7, 1_000)})}, base="v1")
+        store.settle()
+        here = threading.current_thread().name
+        moved = sorted(name for thread, name in mapped_files if thread != here)
+        assert moved == ["t@S0.arrow"], "the kept mapping's move mapped only the changed file"
+        mapped_files.clear()
+        with store.lease("v2"), read_version(store.root, "v2") as mapped:
+            column = mapped.tables[TABLE].column("a")
+            assert pa.compute.sum(column).as_py() == (sum(range(10)) + 7) * 1_000
+        assert mapped_files == [], "the read took the moved mapping: nothing mapped again"
 
 
 class TestNothingLeaksWhenTheCallerStopsWaiting:
@@ -928,8 +953,9 @@ class TestAWorkerDeathIsSaid:
         assert overlapped == []
 
 
-def _reaped(pid: int) -> bool:
-    """whether process ``pid`` is gone, its exit collected: a dead worker the executor has joined.
+def _exited(pid: int) -> bool:
+    """whether process ``pid`` is gone, its exit collected by its parent (the fork server, which forked it): what it
+    held, its locks among them, is let go. Not whether the pool can see the exit yet: :func:`_died` is that.
 
     :return: whether it is
     :rtype: bool
@@ -939,6 +965,24 @@ def _reaped(pid: int) -> bool:
     except ProcessLookupError:
         return True
     return False
+
+
+def _died(pid: int) -> bool:
+    """whether worker ``pid`` has died as far as anyone in this process can observe it: its process object, the one
+    the pool's executor holds, says it ended, the fork server having written its exit to the process's sentinel. The
+    pool checks the same sentinel before it gives a job (``a_worker_died``), so a job given after this goes to the
+    replacement. :func:`_exited` turns true a moment sooner (the fork server collects the exit, then writes it), so a
+    test waiting on it could give its job in between, as if the pool were blind to a death it cannot yet see.
+
+    Whether the executor's thread or the pool's watch has heard the death is left open, as it is in production:
+    ``test_a_job_given_after_its_worker_died_unheard_runs_on_the_replacement`` holds both deaf and proves that case.
+
+    :return: whether it has
+    :rtype: bool
+    """
+    # active_children() asks every child process object of this process whether it ended (its sentinel, no wait):
+    # the executor's workers are among them, the same objects the pool reads
+    return pid not in {child.pid for child in multiprocessing.active_children()}
 
 
 def _stopped(pid: int) -> bool:
@@ -1014,12 +1058,37 @@ class TestADeadWorkersPoolIsReplaced:
             store.publish("v2", {TABLE: _table(2)})
             assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
             os.kill(dead, signal.SIGKILL)
-        await _until(lambda: _reaped(dead), "the executor joining its dead worker")
+        await _until(lambda: _died(dead), "the worker's death observable")
 
         assert (await single.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS, "the job ran on a fresh pool"
         assert single.replaced == 1
         assert caplog.text.count("worker died") == 1
         await _until(lambda: store.versions() == ("v2",), "the dead worker's v1 swept")
+
+    async def test_a_job_given_after_its_worker_died_unheard_runs_on_the_replacement(
+        self, store: SharedArrowStore, single: SharedArrowPool
+    ) -> None:
+        # the worker dies idle, and neither the executor's thread nor the pool's watch has heard it when the next job
+        # is given (CI 2026-12-08, a loaded host): the pool must not take the job on, which the executor would fail
+        # whole with BrokenProcessPool once it heard; the job goes to the replacement, as run() says
+        # the executor's thread and the watch held deaf (UnheardDeaths): the case _died leaves open elsewhere
+        with UnheardDeaths("single") as deaf:
+            try:
+                store.publish("v1", {TABLE: _table(1)})
+                dead = (await single.run(jobs.process_id)).value
+                deaf.hold()
+                os.kill(dead, signal.SIGKILL)
+                # dead as the pool's own processes say it: the fork server has said its exit
+                await _until(deaf.died, "the fork server saying the worker's exit")
+
+                given = asyncio.ensure_future(single.run(jobs.column_sum, TABLE, "a"))
+                await _until(lambda: given.done() or deaf.given(), "the job given")
+                deaf.hear()
+                assert (await given).value == ROWS, "the job ran on the replacement"
+                assert single.replaced == 1
+            finally:
+                deaf.hear()
+                await single.close()
 
     async def test_a_broken_pool_is_shut_down_by_its_reaper_alone(
         self, single: SharedArrowPool, monkeypatch: pytest.MonkeyPatch
@@ -1082,7 +1151,7 @@ class TestADeadWorkersPoolIsReplaced:
                 store.publish("v2", {TABLE: _table(2)})
                 assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
                 os.kill(dead, signal.SIGKILL)
-            await _until(lambda: _reaped(dead), "the executor joining its dead worker")
+            await _until(lambda: _died(dead), "the worker's death observable")
             (signals / "let-start").touch()
 
             assert (await bounded.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS, "the job ran on a fresh pool"
@@ -1137,7 +1206,7 @@ class TestADeadWorkersPoolIsReplaced:
             assert _held(store, "v1"), "the third pool's worker still maps v1"
             (signals / "let-start").touch()
 
-            await _until(lambda: _reaped(mapping), "the third pool's worker shut down")
+            await _until(lambda: _exited(mapping), "the third pool's worker shut down")
             await asyncio.to_thread(store.settle)
             assert not _held(store, "v1"), "the third pool's worker let v1 go"
             await asyncio.to_thread(store.publish, "v2", {TABLE: _table(2)})

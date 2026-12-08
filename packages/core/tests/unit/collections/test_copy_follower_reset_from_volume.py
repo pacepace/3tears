@@ -45,7 +45,7 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, DuckDBBackend, StagedChan
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
-from threetears.core.collections.change_notes import NotedKeysPage  # noqa: E402
+from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
@@ -59,7 +59,11 @@ from threetears.core.collections.copy_follower import (  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy, SharedCopy, copy_rows  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries  # noqa: E402
 from threetears.core.collections.delta_copy_beats import CopyBeats  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, read_volume_file, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    TableDelta,
+    read_volume_file,
+    write_delta_file,
+)
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
@@ -1852,11 +1856,13 @@ async def test_no_epoch_from_a_keys_unknown_bracket_makes_a_checkpoint_due_of_ei
 async def test_a_reset_tables_reload_and_its_next_large_pass_judge_their_keys_in_the_worker_process(
     _volume: Path,
 ) -> None:
-    """Flips if a reload's keys heard while the table waited are judged against the full's version (``_past_floor``),
-    or the next large pass of the reloaded table plans its epochs, merges its files, cuts its stage or finds each
-    state's newest epoch, in the serving process: on a thread they took 27 ms, 7.8 ms, 98 ms, 6.3 ms and 51 ms of its
-    CPU at 100,000 keys, and 396 ms, 77 ms, 64 ms and 649 ms at 1,000,000 (the merge 210 ms at 200,000; 2026-11-25).
-    The copy still ends equal to L3, reading none of it from L3."""
+    """Flips if a reload judges the keys heard while the table waited one key at a time in the serving process, or the
+    next large pass of the reloaded table plans its epochs, merges its files, cuts its stage or finds each state's
+    newest epoch there: on a thread they took 27 ms, 7.8 ms, 98 ms, 6.3 ms and 51 ms of its CPU at 100,000 keys, and
+    396 ms, 77 ms, 64 ms and 649 ms at 1,000,000 (the merge 210 ms at 200,000; 2026-11-25). Since decision 58 the
+    commit heard while it waits is held by its file, not its keys, and judged by its epoch against the full; its keys
+    are read back from its file only because the full does not hold it. The copy still ends equal to L3, reading none
+    of it from L3."""
     world = _World(_volume)
     await world.started()
     world.l3.reset(_RESET, _AFTER_RESET)
@@ -1868,6 +1874,9 @@ async def test_a_reset_tables_reload_and_its_next_large_pass_judge_their_keys_in
     # heard while it waits: past the full, so applied from their files once it is reloaded
     await asyncio.to_thread(world.write, _RESET, [("VA", 1_000 + i, i) for i in range(count)])
     assert await world.follower.catch_up()
+    # held by its file, never by its keys (decision 58): no key is left to judge one at a time
+    assert world.follower.status().held_files[_RESET] == 1
+    assert _held_keys(world) == 0
     await _publish(
         _volume,
         term=2,
@@ -1880,7 +1889,7 @@ async def test_a_reset_tables_reload_and_its_next_large_pass_judge_their_keys_in
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     assert await asyncio.to_thread(world.same)
-    assert "past_floor_job" in COPY_WORKERS.jobs, f"judged in the serving process: {COPY_WORKERS.jobs}"
+    assert world.follower.status().held_files.get(_RESET) is None
     COPY_WORKERS.jobs.clear()
     await asyncio.to_thread(world.write, _RESET, [("IL", 2_000 + i, i) for i in range(count)])
     assert await world.follower.catch_up()
@@ -3229,6 +3238,38 @@ async def test_a_later_record_applying_a_loads_intent_file_ends_its_wait_before_
     assert world.l3.statements[_RESET] == 0
 
 
+def _unconfirmed_waits() -> float:
+    labels = {"table": _RESET, "why": "file_unconfirmed"}
+    return REGISTRY.get_sample_value("copy_follower_delta_file_waits_total", labels) or 0.0
+
+
+async def test_a_loads_intent_applied_after_the_record_confirming_its_file_begins_no_wait(_volume: Path) -> None:
+    """Flips if a copy waits for a load's file when the registry applies the load's intent after the record confirming
+    that file (the writer's own apply first, the walk's intent after): the confirm applied the file once, so the intent
+    must begin no wait and ask nobody. Today's state, local run 15 (2026-12-07): 15 intents were applied after their
+    confirm, the copy waited for a file already confirmed, once 51.7 s, once into the 03:11 cap trip."""
+    world = _World(_volume, recreate=_Asked())
+    await world.started()
+    loaded = [("VA", 50 + geo, geo) for geo in range(4)]
+    intent = _intent(world, _RESET, "VA", loaded)
+    file = world.log.records[(_RESET, intent)].delta_file
+    assert file is not None
+    world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", ["VA"])  # noqa: S608
+    world.l3.put(_RESET, loaded)
+    confirm = world.log.clear(_RESET, [{"state": "VA"}], file)
+    world.lock.commit("state:VA")
+    before = _unconfirmed_waits()
+    # the confirm applied first, then the intent
+    await world.registry.apply_epoch_change(world.log.records[(_RESET, confirm)])
+    await world.registry.apply_epoch_change(world.log.records[(_RESET, intent)])
+    assert await world.follower.catch_up()
+    assert _unconfirmed_waits() == before, "a wait began for a file already confirmed"
+    assert not world.follower.status().waiting_for_file
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
 async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_its_cap(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3247,6 +3288,88 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
         await world.follower.catch_up()
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
     assert world.l3.statements[_RESET] == 0
+
+
+#: the states a load over a standing backlog names: every state the table's backlog holds, as an LSF load does
+_LOAD_STATES = tuple(f"S{n}" for n in range(10))
+
+
+async def _backlog_then_a_load(world: _World) -> str:
+    """the copy started; 1,000,000 keys pending over ten states (ten commits of 100,000, heard and not yet applied),
+    then a load's intent naming every one of those states: one pass hears them all, begins the load's wait and puts
+    the whole backlog back for the load's states. The load's file."""
+    await world.started()
+    for n, state in enumerate(_LOAD_STATES):
+        # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
+        rows = [(state, geo, n) for geo in range(100_000)]
+        await asyncio.to_thread(world.write, _RESET, rows)
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.clears([{"state": state} for state in _LOAD_STATES])
+    delta.rows([dict(zip(_NAMES, (state, 2_000_000, 1), strict=True)) for state in _LOAD_STATES], list(_NAMES))
+    file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    world.log.intent(_RESET, [{"state": state} for state in _LOAD_STATES], file, _LOADER)
+    world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
+    await world.follower.catch_up()
+    assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
+    assert world.follower.status().pending.get(_RESET, 0) >= 1_000_000, "the backlog is pending behind the wait"
+    return file
+
+
+async def _heard_while_waiting(world: _World, keys: int) -> None:
+    for start in range(0, keys, 100_000):
+        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
+        await asyncio.to_thread(world.write, _RESET, rows)
+        await world.follower.catch_up()
+
+
+async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it(
+    _volume: Path,
+) -> None:
+    """Flips if a load's wait counts the backlog pending before it toward HELD_WHILE_WAITING_CAP (decision 29's
+    2026-12-07 amendment): 1,000,000 keys pending, a load naming every state they hold begins its wait, a pass puts the
+    backlog back, 100,000 keys are heard during the wait, and the load's record confirms its file. No cap trip, no
+    wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Today's state, local run 15
+    (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M counted, at most 122k heard during any wait."""
+    asks = _JoinAsks()
+    world = _World(_volume, recreate=asks)
+    file = await _backlog_then_a_load(world)
+    await _heard_while_waiting(world, 100_000)
+    assert _RESET not in world.follower.status().waiting_for_full, world.follower.status().waiting_for_full
+    assert _held_gauge() <= 100_000
+
+    # the hub's record confirming the load's file: L3 holds the load (its states cleared, its rows written)
+    def landed() -> None:
+        for state in _LOAD_STATES:
+            world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", [state])  # noqa: S608
+        world.l3.put(_RESET, [(state, 2_000_000, 1) for state in _LOAD_STATES])
+
+    await asyncio.to_thread(landed)
+    world.log.clear(_RESET, [{"state": state} for state in _LOAD_STATES], file)
+    world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
+    for _ in range(20):
+        await world.follower.catch_up()
+        if not world.follower.status().pending.get(_RESET) and not world.follower.status().waiting_for_file:
+            break
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert not world.follower.status().waiting_for_file
+    assert asks.states == [] and asks.fulls == [], "the copy asked the writer for a full"
+    assert await asyncio.to_thread(world.same, _RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(_volume: Path) -> None:
+    """Flips if the cap's memory bound gives way for what a wait adds: over the same 1,000,000-key backlog, 600,000
+    keys heard after the load's wait began pass HELD_WHILE_WAITING_CAP (500,000), and the table stops holding and waits
+    for the writer's full of the states it forgot, as before."""
+    asks = _JoinAsks()
+    world = _World(_volume, recreate=asks)
+    await _backlog_then_a_load(world)
+    await _heard_while_waiting(world, 600_000)
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
 
 
 async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_replicas_recovery_never_takes_its_pin(
@@ -3764,5 +3887,767 @@ async def test_a_wait_standing_when_the_log_is_lost_is_replaced_by_the_wait_for_
     world.write(_RESET, [("IL", 3, 333)])
     assert await world.follower.catch_up()
     assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+# -- a reload of many states, a group at a time -------------------------------------------------------------------
+
+
+def _states_of(count: int) -> list[str]:
+    """``count`` states' names (``S00``, ``S01``, ...), as LSF tables hold 51."""
+    return [f"S{at:02d}" for at in range(count)]
+
+
+def _arrow_rows(sizes: dict[str, int], votes: int) -> Any:
+    """``sizes[state]`` rows of each state (geo_id 0.., every vote ``votes``), one Arrow table, built a state a time."""
+    states = sorted(sizes)
+    return pa.table(
+        {
+            "state": pa.array([state for state in states for _ in range(sizes[state])], pa.string()),
+            "geo_id": pa.concat_arrays([pa.array(range(sizes[state]), pa.int64()) for state in states]),
+            "votes": pa.array([votes] * sum(sizes.values()), pa.int64()),
+        }
+    )
+
+
+def _state_parts(world: _World, sizes: dict[str, int], votes: int, version: str) -> FullTable:
+    """the reset table's entry in a full: a part a state, its rows as :func:`_arrow_rows` builds them."""
+    parts = tuple(
+        write_full_part(world.volume, _RESET, f"state:{state}", _arrow_rows({state: rows}, votes), version)
+        for state, rows in sorted(sizes.items())
+    )
+    return FullTable(version=version, parts=parts)
+
+
+def _l3_holds(world: _World, rows: Any) -> None:
+    """L3's reset table replaced by ``rows`` (each key once), one statement over Arrow."""
+    world.l3.db.execute(f"DELETE FROM {_RESET}")  # noqa: S608
+    world.l3.db.register("_held", rows)
+    try:
+        world.l3.db.execute(f"INSERT INTO {_RESET} SELECT state, geo_id, votes FROM _held")  # noqa: S608
+    finally:
+        world.l3.db.unregister("_held")
+
+
+async def _started_with_states(world: _World, sizes: dict[str, int]) -> None:
+    """L3 and the writer's first full at inc:1: the reset table holds ``sizes`` rows a state, the others a few; the
+    copy starts from the full."""
+    small = [("VA", i, 10 + i) for i in range(4)]
+    for name in (_OTHER, _PLAIN):
+        world.l3.put(name, small)
+    world.lock.epochs.update({f"state:{state}": 1 for state in sizes})
+
+    def held_and_published() -> None:
+        # off the loop: the rows and parts written are the test's setup, not the copy's work
+        _l3_holds(world, _arrow_rows(sizes, 1))
+        publish_full_manifest(
+            world.volume,
+            term=1,
+            tables={
+                _RESET: _state_parts(world, sizes, 1, "inc:1"),
+                _OTHER: _entry(world.volume, _OTHER, small, "inc:1"),
+            },
+        )
+
+    await asyncio.to_thread(held_and_published)
+    await world.follower.start()
+    assert await world.follower.catch_up()
+    assert await asyncio.to_thread(world.same)
+    world.l3.statements = dict.fromkeys(world.l3.statements, 0)
+
+
+async def _load_covered(world: _World, sizes: dict[str, int], votes: int) -> str:
+    """a load of every state in ``sizes`` (its record's prefixes name each; ``sizes`` its new rows a state), its
+    delta file gone because the writer's next full covers it, and that full published (written off the loop); the
+    load's epoch."""
+    await asyncio.to_thread(_l3_holds, world, _arrow_rows(sizes, votes))
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET,
+        token=token,
+        whole_table=True,
+        prefixes=[{"state": state} for state in sorted(sizes)],
+        delta_file=f"{_RESET}/gone-load.arrow",
+    )
+    world.lock.commit(*(f"state:{state}" for state in sizes))
+    small = [("VA", i, 10 + i) for i in range(4)]
+    other = f"inc:{world.log.count[_OTHER]}"
+    await asyncio.to_thread(
+        lambda: publish_full_manifest(
+            world.volume,
+            term=2,
+            tables={
+                _RESET: _state_parts(world, sizes, votes, token),
+                _OTHER: _entry(world.volume, _OTHER, small, other),
+            },
+        )
+    )
+    return token
+
+
+def _staged_groups(monkeypatch: pytest.MonkeyPatch) -> list[tuple[frozenset[str], int]]:
+    """each reload of some states staged off the volume, in order: its states and the rows staged."""
+    staged: list[tuple[frozenset[str], int]] = []
+    real = VolumeFulls.stage
+
+    async def staging(self: VolumeFulls, *args: Any, **kwargs: Any) -> Any:
+        found = await real(self, *args, **kwargs)
+        states = kwargs.get("states")
+        if states is not None and isinstance(found, volume_fulls.StagedFull):
+            staged.append((frozenset(states), int(found.rows)))
+        return found
+
+    monkeypatch.setattr(VolumeFulls, "stage", staging)
+    return staged
+
+
+def _counts_by_state(world: _World) -> dict[str, int]:
+    """the copy's rows of the reset table, counted a state, as a reader sees them now (one query)."""
+    with world.backend.read_snapshot() as cursor:
+        return dict(cursor.execute(f"SELECT state, count(*) FROM {_RESET} GROUP BY state").fetchall())  # noqa: S608
+
+
+async def _reloaded_within(world: _World, seconds: float) -> None:
+    ends = time.monotonic() + seconds
+    while _RESET in world.follower.status().waiting_for_full or _RESET in world.follower.status().waiting_for_file:
+        assert time.monotonic() < ends, f"never reloaded: {world.follower.status().waiting_for_full}"
+        await asyncio.sleep(0.01)
+
+
+async def test_a_reload_of_51_states_stages_and_applies_them_in_groups_bounded_by_rows_and_never_leaves_one_missing(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy reloading many states from the full stages them as one change past ``START_SEGMENT_ROWS``
+    (2026-12-05, run 3: 51 states, 5,706,290 rows in one change; its apply worker passed 5.0 GiB and died), reloads a
+    state twice, or lets a reader see a state missing between groups: each group's parts hold at most the bound (a state
+    larger alone is a group of its own), every state is reloaded once, each reader's view holds every state with all of
+    its old rows or all of its new ones, and the copy ends equal to L3 with no L3 read."""
+    monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
+    states = _states_of(51)
+    old = {state: 2 for state in states} | {"S50": 30}
+    new = {state: 3 for state in states} | {"S50": 31}
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, old)
+    staged = _staged_groups(monkeypatch)
+    seen: list[dict[str, int]] = []
+    real_apply = world.backend.apply_staged
+
+    def apply(changes: Any, **kwargs: Any) -> int:
+        rows = int(real_apply(changes, **kwargs))
+        if any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
+            seen.append(_counts_by_state(world))
+        return rows
+
+    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    await _load_covered(world, new, 7)
+    await world.follower.catch_up()
+
+    await _reloaded_within(world, 30)
+    assert await world.follower.catch_up()
+
+    assert len(staged) > 1, "the states were reloaded as one change"
+    for group, rows in staged:
+        assert rows <= 10 or group == {"state:S50"}, f"a group past the bound: {sorted(group)} ({rows} rows)"
+    assert sorted(state for group, _ in staged for state in group) == [f"state:{state}" for state in states]
+    assert len(seen) == len(staged)
+    for view in seen:
+        assert sorted(view) == states, "a state went missing between groups"
+        assert all(view[state] in (old[state], new[state]) for state in states), "a state was served part reloaded"
+    assert any(view != new for view in seen[:-1]) and seen[-1] == new
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_reload_whose_second_group_fails_keeps_waiting_and_resumes_with_only_the_states_left(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a group's failed apply ends the wait, changes the copy, or makes the next look reload a state an
+    earlier group already swapped in: the first group lands, the wait stands narrowed to the states left (the status
+    says so), the failed group's states keep the rows the copy held, and the next look reloads only the states left,
+    each once, ending equal to L3."""
+    monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
+    states = _states_of(51)
+    old = {state: 2 for state in states}
+    new = {state: 3 for state in states}
+    # the next look waits the first of the shared retry waits (1 s) past the failure: the copy is seen as it left it
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, old)
+    staged = _staged_groups(monkeypatch)
+    real_apply = world.backend.apply_staged
+    applied: list[int] = []
+    failed: list[dict[str, int]] = []
+
+    def apply(changes: Any, **kwargs: Any) -> int:
+        if any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
+            applied.append(len(applied))
+            if len(applied) == 2:
+                failed.append(_counts_by_state(world))
+                raise RuntimeError("the second group's apply failed")
+        return int(real_apply(changes, **kwargs))
+
+    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    await _load_covered(world, new, 7)
+    await world.follower.catch_up()
+    for _ in range(1000):
+        if failed:
+            break
+        await asyncio.sleep(0.01)
+    assert failed, "the second group never applied"
+    first, second = staged[0][0], staged[1][0]
+    status = world.follower.status()
+    assert _RESET in status.waiting_for_full, "a failed group ended the wait"
+    assert set(status.full_reach[_RESET]) == {f"state:{state}" for state in states} - first
+    assert {state: count for state, count in _counts_by_state(world).items()} == failed[0]
+    assert all(failed[0][state[len("state:") :]] == 3 for state in first)
+    assert all(failed[0][state[len("state:") :]] == 2 for state in second)
+
+    await _reloaded_within(world, 30)
+    assert await world.follower.catch_up()
+
+    later = [group for group, _ in staged[2:]]
+    assert all(not group & first for group in later), "a state the first group swapped in was reloaded again"
+    assert sorted(state for group in (first, *later) for state in group) == [f"state:{state}" for state in states]
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_reset_heard_while_a_reload_groups_swap_drains_stops_the_groups_and_keeps_waiting_for_its_full(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reload in groups takes the wait standing after a group's swap as the next group's wait: a reset heard
+    while the first group swaps is drained by that swap and replaces the wait, so the next group, staged from the full
+    before the reset, passed the swap's check against the reset's own wait and ended it. The copy then served that full
+    with nothing waiting for the reset's. Now the groups stop at a wait they did not set: no later group is staged, the
+    table waits for a full at or past the reset, and reloads from that one, equal to L3."""
+    monkeypatch.setattr(copy_follower, "START_SEGMENT_ROWS", 10)
+    states = _states_of(51)
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, {state: 2 for state in states})
+    staged = _staged_groups(monkeypatch)
+    real_apply = world.backend.apply_staged
+    told: list[str] = []
+    reset = _on_the_loop(lambda: told.append(_reset_now(world, _AFTER_RESET)))
+
+    def apply(changes: Any, **kwargs: Any) -> int:
+        rows = int(real_apply(changes, **kwargs))
+        if not told and any(change.rows is not None and is_reload_stage(change.rows) for change in changes):
+            reset()  # heard while the first group swaps: the swap's own drain takes it
+        return rows
+
+    monkeypatch.setattr(world.backend, "apply_staged", apply)
+    await _load_covered(world, {state: 3 for state in states}, 7)
+    await world.follower.catch_up()
+    for _ in range(500):
+        if told:
+            break
+        await asyncio.sleep(0.01)
+    assert told, "the first group never applied"
+    await asyncio.sleep(0.3)  # the old loop staged every later group in this time
+    assert len(staged) == 1, f"{len(staged) - 1} later group(s) were staged from the full before the reset"
+    assert _RESET in world.follower.status().waiting_for_full, "the reset's wait ended with no full past it"
+
+    publish_full_manifest(
+        _volume,
+        term=3,
+        tables={
+            _RESET: _entry(_volume, _RESET, _AFTER_RESET, told[0]),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await _reloaded_within(world, 30)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_reload_of_51_states_at_real_size_stages_no_change_past_the_start_segment_bound(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reload of many states at real size stages more rows in one change than a start stages a step
+    (``START_SEGMENT_ROWS``, 250,000): the size that killed the apply worker (2026-12-05, run 3: 5,706,290 rows in
+    one change, 5.0 GiB private, ``ApplyWorkerDied``; 0.85 M rows had peaked at 1.8 GB, 1.5 M at 3.35 GB). Here 51
+    states of 12,000 rows each (612,000 rows), the bound left as it ships: every change stays within it, and the copy
+    ends equal to L3."""
+    states = _states_of(51)
+    sizes = {state: 12_000 for state in states}
+    world = _World(_volume, recreate=_covered)
+    await _started_with_states(world, sizes)
+    staged = _staged_groups(monkeypatch)
+    await _load_covered(world, sizes, 7)
+    await world.follower.catch_up()
+
+    await _reloaded_within(world, 90)
+    assert await world.follower.catch_up()
+
+    assert staged, "nothing was reloaded"
+    largest = max(rows for _, rows in staged)
+    assert largest <= copy_follower.START_SEGMENT_ROWS, f"one change staged {largest} rows"
+    assert sum(rows for _, rows in staged) == sum(sizes.values())
+    assert await asyncio.to_thread(world.same, _RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+# --- a restored change log's record: no pod pages its bracket -------------------------------------------------------
+#
+# After NATS loses the change log, the keeper puts it back with ONE keys-unknown record a table changed, marked
+# ``restored``, its bracket everything written since the restore's floor. A copy carried over to the restored log walks
+# it from its mark. Paged, the bracket was bracket-sized L3 work on every pod (each key read again with no epoch); a copy
+# of a table that opts in to delta files now takes the writer's full at or past the record instead.
+
+#: changed keys the restored record's bracket names, were it paged: a night's worth for one table
+_BRACKET_KEYS = 100_000
+
+
+class _Bracket:
+    """the change notes a restored record's bracket names, were a follower to page them: ``_BRACKET_KEYS`` changed keys
+    a page of ``limit`` at a time; counts each page asked for."""
+
+    def __init__(self) -> None:
+        self.pages = 0
+
+    async def noted_keys(
+        self,
+        table: str,
+        *,
+        noted_between: tuple[datetime, datetime],
+        cursor: NotedKeysCursor | None,
+        limit: int,
+        max_bytes: int,
+    ) -> NotedKeysPage | str:
+        self.pages += 1
+        start = 0 if cursor is None or cursor.after is None else int(cursor.after)
+        stop = min(start + limit, _BRACKET_KEYS)
+        return NotedKeysPage(
+            keys=tuple(("VA", str(n)) for n in range(start, stop)),
+            whole_table=False,
+            next=NotedKeysCursor(slot=0, after=str(stop)) if stop < _BRACKET_KEYS else None,
+        )
+
+
+def _restored(world: _World, table: str, rows: list[tuple[str, int, int]], *, restored: bool = True) -> str:
+    """the restored log's record of ``table`` as a carried-over copy walks it: L3 changed, the record keys unknown with
+    the restore's bracket, no file, no scopes, marked restored (unmarked: a lost write's record of the same form); its
+    epoch."""
+    world.l3.put(table, rows)
+    world.log.count[table] += 1
+    token = f"{world.log.incarnation[table]}:{world.log.count[table]}"
+    now = datetime.now(UTC)
+    world.log.records[(table, token)] = EpochChange(
+        table=table, token=token, keys_unknown=True, noted_between=(now - timedelta(hours=1), now), restored=restored
+    )
+    world.lock.commit(*{f"state:{row[0]}" for row in rows})
+    return token
+
+
+async def _refused_full_at(world: _World, table: str, held_at: str) -> str:
+    """what the status says once the copy's look refused a full holding ``table`` at ``held_at``: the look runs on its
+    own poll, so the status is read until it names that full."""
+    for _ in range(500):
+        said = world.follower.status().waiting_for_full.get(table, "")
+        if f"holds the table at {held_at}," in said:
+            return said
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"{table}: no look refused a full at {held_at}: {world.follower.status().waiting_for_full}")
+
+
+def _no_epoch_keys(table: str) -> float:
+    return (
+        REGISTRY.get_sample_value("copy_follower_delta_file_fallback_keys_total", {"table": table, "why": "no_epoch"})
+        or 0.0
+    )
+
+
+async def test_a_copy_hearing_a_restored_record_reads_nothing_from_l3_and_reloads_from_the_full_at_or_past_it(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy of an opted-in table, carried over to a restored change log, pages the restored record's bracket
+    (100,000 changed keys, each read again from L3 with no epoch), stops serving the rows it holds, holds the other
+    tables back, takes a full past its mark but before the record (whose version, adopted, walks into the record again),
+    asks the writer more than once, or loops on the record once reloaded. It must keep serving, ask the writer once,
+    reload from the full at the record, and follow the log from there: equal to L3, 0 rows read from L3, 0 index
+    pages."""
+    asks = _FullAsks()
+    world = _World(_volume, recreate=asks)
+    read = _parts_read(monkeypatch, world)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    assert await world.follower.catch_up()
+    past_mark = f"inc:{world.log.count[_RESET]}"
+    held = world.copy(_RESET)
+    bracket = _Bracket()
+    world.registry.set_noted_keys_reader(bracket)
+    no_epoch = _no_epoch_keys(_RESET)
+    at = _restored(world, _RESET, [("VA", 2, 222), ("IL", 1, 999)])
+    await world.follower.catch_up()
+    status = world.follower.status()
+    assert _RESET in status.waiting_for_full, (status.behind, status.waiting_for_full)
+    assert world.registry.behind_reason(_RESET) == "restored"
+    assert bracket.pages == 0, "the restored record's bracket was paged"
+    assert world.l3.statements[_RESET] == 0
+    assert _no_epoch_keys(_RESET) == no_epoch
+    assert world.copy(_RESET) == held, "the copy stopped serving the rows it held"
+    world.write(_OTHER, [("IL", 9, 9)])
+    assert await world.follower.catch_up(), "a table waiting for its full held the others back"
+    assert world.same(_OTHER, _PLAIN)
+    # a full past the copy's mark but before the restored record: never taken
+    read.clear()
+    _recovered(world, past_mark, ("state:VA",))
+    await asyncio.sleep(0.05)
+    assert _RESET in world.follower.status().waiting_for_full
+    assert read == []
+    # the writer's recovery, at the restored record
+    _recovered(world, at, ("state:VA", "state:IL"))
+    await world.reloaded(_RESET)
+    assert asks.fulls == [_RESET], "asked once a wait"
+    for _ in range(3):
+        # the walk starts past the record: it is never met again
+        assert await world.follower.catch_up()
+        assert world.follower.status().behind == {}
+        assert _RESET not in world.follower.status().waiting_for_full
+    world.write(_RESET, [("IL", 3, 333)])
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.registry.generation_marks.recorded(_RESET) == f"inc:{world.log.count[_RESET]}"
+    assert bracket.pages == 0
+    assert world.l3.statements[_RESET] == 0
+    assert _no_epoch_keys(_RESET) == no_epoch
+    world.follower.stop()
+
+
+async def test_a_copy_waiting_for_a_lost_log_raises_its_bar_to_a_restored_record_it_then_meets(_volume: Path) -> None:
+    """Flips if a copy already waiting for the writer's full (a record missing) keeps that wait's bar, past its mark,
+    once its walk meets a restored record after it: a full before the record would be taken and walk into it again. The
+    wait's bar becomes the record's; nothing read from L3."""
+    world = _World(_volume)
+    await world.started()
+    world.write(_RESET, [("VA", 1, 111)])
+    world.write(_RESET, [("VA", 1, 112)])
+    lost = f"inc:{world.log.count[_RESET]}"
+    del world.log.records[(_RESET, lost)]
+    await world.follower.catch_up()
+    waiting = world.follower.status().waiting_for_full
+    assert _RESET in waiting
+    world.registry.set_noted_keys_reader(_Bracket())
+    at = _restored(world, _RESET, [("VA", 2, 222)])
+    # the hole stays at the missing record; a later walk, once it is read again, meets the restored one
+    world.log.records[(_RESET, lost)] = EpochChange(table=_RESET, token=lost, rows=[ChangedRow(ids=["VA", "1"])])
+    await world.follower.catch_up()
+    _recovered(world, lost, ("state:VA",))
+    # the status says why the look refused that full, naming the wait's bar: the restored record's epoch
+    said = await _refused_full_at(world, _RESET, lost)
+    assert said.endswith(f"from before the lost epoch log at {at}"), said
+    assert _RESET in world.follower.status().waiting_for_full, "a full before the restored record was taken"
+    # a full held at exactly the record's epoch is taken: the bar includes the record itself
+    _recovered(world, at, ("state:VA",))
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    assert world.same()
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_copy_hearing_an_unmarked_keys_unknown_bracket_still_pages_it(_volume: Path) -> None:
+    """Flips if a keys-unknown record with a bracket that is not marked restored (a lost write's window, a broker's
+    commit too big to list, a keeper built before the field) is no longer paged as before: its keys are read from the
+    notes and the copy is current, never waiting for a full."""
+    world = _World(_volume)
+    await world.started()
+    notes = SimpleNamespace(pages=0)
+
+    async def noted_keys(table: str, **kwargs: Any) -> NotedKeysPage:
+        notes.pages += 1
+        return NotedKeysPage(keys=(("VA", "2"),), whole_table=False, next=None)
+
+    world.registry.set_noted_keys_reader(SimpleNamespace(noted_keys=noted_keys))
+    _restored(world, _RESET, [("VA", 2, 222)], restored=False)
+    assert await world.follower.catch_up()
+    assert notes.pages == 1
+    assert _RESET not in world.follower.status().waiting_for_full
+    assert world.same()
+    world.follower.stop()
+
+
+def _held_keys(world: _World) -> int:
+    """the keys a table waiting for its full holds as Arrow batches heard: what such a wait held without bound."""
+    return world.follower.status().held_keys.get(_RESET, 0)
+
+
+def _label_holds(world: _World, scope: str) -> bool:
+    stamp = world.follower.status().stamp
+    return isinstance(stamp, PartialStamp) and scope in stamp.held
+
+
+def _held_gauge() -> float:
+    return REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _RESET}) or 0.0
+
+
+async def test_a_table_waiting_for_its_full_holds_the_files_it_hears_never_their_keys(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a table waiting for the writer's full holds the key batches it hears (decision 58): past its held cap
+    and with its full withheld, it hears 20 commits of 100,000 keys each, and what it holds as keys must not grow with
+    them. Today's state, local run 15 (2026-12-07): two LSF tables waited 9-12 min with 0.85-3.8M keys heard, the
+    serving process's live mmapped blocks went from 4 MiB to 2,998 MiB, and the pod was killed for memory. What it
+    holds is counted: the gauge says the keys the held files name, the status the files."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    world = _World(_volume, recreate=_JoinAsks())
+    bar = await _past_cap(world)
+    held = _held_keys(world)
+    count = split_generation_token(bar)
+    assert count is not None
+    for n in range(20):
+        geo = pa.array(range(n * 100_000, (n + 1) * 100_000), pa.int64())
+        keys = pa.table({"k0": pa.array(["VA"] * 100_000, pa.string()), "k1": geo.cast(pa.string())})
+        # a commit's keys told to the copy (as a delta file's or a local write's are), at its own epoch
+        with world.registry.keys_told(_RESET, keys, f"inc:{count[1] + 1 + n}"):
+            pass
+        await world.follower.catch_up()
+        assert _held_keys(world) == held, f"after {n + 1} commits of 100,000 keys"
+    assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET]
+    assert world.follower.status().held_files[_RESET] == 20
+    assert _held_gauge() == 2_000_000
+    # the label still holds the states those changes name: a reader is never told they are current
+    assert _label_holds(world, "state:VA")
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+class _Asked(_JoinAsks):
+    """the writer's side, each ask to recreate a file recorded (answered ``pending``: its loader alive)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.files: list[str] = []
+
+    async def __call__(self, table: str, file: str, epoch: str) -> str:
+        self.files.append(file)
+        return await super().__call__(table, file, epoch)
+
+
+@dataclasses.dataclass
+class _FilesTaken:
+    """each pass's read of the files a table held by name (``held_files_job``, in the copy's worker): its files' epochs
+    in order, and the keys the copy held as keys of the table when it began."""
+
+    epochs: list[list[str]] = dataclasses.field(default_factory=list)
+    files: list[str] = dataclasses.field(default_factory=list)
+    held_then: list[int] = dataclasses.field(default_factory=list)
+
+
+def _files_taken(monkeypatch: pytest.MonkeyPatch, world: _World) -> _FilesTaken:
+    """every read of the files a table held by name, as the copy's worker is sent it."""
+    taken = _FilesTaken()
+    real = COPY_WORKERS.run
+
+    async def run(job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
+        if job.__name__ == "held_files_job":
+            files = args[4]
+            taken.epochs.append([epoch for _, epoch, *_ in files])
+            taken.files.extend(Path(file).name for file, *_ in files)
+            status = world.follower.status()
+            # as keys: ``pending`` less the changes still in their files (``held_file_keys``)
+            as_keys = status.pending.get(_RESET, 0) - status.held_file_keys.get(_RESET, 0)
+            taken.held_then.append(as_keys + status.held_keys.get(_RESET, 0))
+        return await real(job, *args, inline=inline)
+
+    monkeypatch.setattr(COPY_WORKERS, "run", run)
+    return taken
+
+
+def _file_of(world: _World, epoch: str) -> str:
+    file = world.log.records[(_RESET, epoch)].delta_file
+    assert file is not None
+    return file
+
+
+async def _waiting_with_four_files(world: _World) -> tuple[str, list[str], list[tuple[str, int, int]]]:
+    """the table past its held cap, waiting for its full of VA; then four commits heard while it waits, held by file
+    name: VA and IL at or below the full's version, two VA after it (one changing the first's key again). Returns the
+    full's version (the IL commit's), the four epochs in order, and VA's rows as L3 held them at that version."""
+    await _past_cap(world)
+    world.write(_RESET, [("VA", 10, 1000)])
+    first = f"inc:{world.log.count[_RESET]}"
+    world.write(_RESET, [("IL", 11, 1100)])
+    at = f"inc:{world.log.count[_RESET]}"
+    va = [row for row in world.l3.held(_RESET) if row[0] == "VA"]
+    world.write(_RESET, [("VA", 12, 1200)])
+    world.write(_RESET, [("VA", 10, 1300)])
+    await world.follower.catch_up()
+    epochs = [first, at, f"inc:{world.log.count[_RESET] - 1}", f"inc:{world.log.count[_RESET]}"]
+    assert world.follower.status().held_files[_RESET] == 4
+    assert _held_keys(world) == 0, "the four commits are held by file name, not by key"
+    return at, epochs, va
+
+
+def _publish_va_at(world: _World, at: str, va: list[tuple[str, int, int]]) -> None:
+    publish_full_manifest(
+        world.volume,
+        term=2,
+        tables={
+            _RESET: FullTable(
+                version=at,
+                parts=(
+                    write_full_part(world.volume, _RESET, "state:VA", _part_rows(va), at),
+                    write_full_part(
+                        world.volume, _RESET, "state:IL", _part_rows([("IL", i, 20 + i) for i in range(4)]), "inc:1"
+                    ),
+                ),
+            )
+        },
+    )
+
+
+async def test_when_the_full_lands_each_change_held_by_file_it_does_not_hold_is_read_from_its_file_once(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if, once the full a table waited for lands, a change it held by file name is lost, read again though the
+    full holds it, or read from L3 (decision 58): the VA commit at or below the full's VA part is let go unread; the IL
+    commit (a state the full did not reload) and the two VA commits after the full are each read from their delta file
+    once, by key, and applied; the copy ends equal to L3 with no L3 statement."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    world = _World(_volume, recreate=_JoinAsks())
+    at, epochs, va = await _waiting_with_four_files(world)
+    taken = _files_taken(monkeypatch, world)
+    _publish_va_at(world, at, va)
+    await world.reloaded(_RESET)
+    assert await world.follower.catch_up()
+    read = taken.files
+    assert sorted(read) == sorted(Path(_file_of(world, epoch)).name for epoch in epochs[1:]), read
+    assert world.follower.status().held_files.get(_RESET) is None
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+async def test_a_change_held_by_file_whose_file_is_gone_when_the_full_lands_waits_for_the_writer_to_recreate_it(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a change held by file name whose delta file is gone when the full lands is lost, read from L3, or
+    applied around (decision 58): the pass that reads it finds it gone, and the table waits for that file by the
+    existing path (the writer asked to recreate it, the copy looking again), it and the change after it still held by
+    name and their states held in the label; once the file is back its keys are heard from it and applied, and the copy
+    ends equal to L3 with no L3 statement."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    asks = _Asked()
+    world = _World(_volume, recreate=asks)
+    at, epochs, va = await _waiting_with_four_files(world)
+    gone = _file_of(world, epochs[2])
+    saved = (_volume / gone).read_bytes()
+    (_volume / gone).unlink()
+    _publish_va_at(world, at, va)
+    await world.reloaded(_RESET)
+    await world.follower.catch_up()
+    for _ in range(500):
+        if gone in asks.files:
+            break
+        await asyncio.sleep(0.01)
+    assert gone in asks.files, asks.files
+    assert gone in world.follower.status().waiting_for_file[_RESET]
+    # the gone file's change and the one after it: never heard ahead of it
+    assert world.follower.status().held_files[_RESET] == 2
+    assert world.follower.status().held_keys.get(_RESET) is None, "no longer waiting for its full"
+    await world.follower.catch_up()
+    assert _label_holds(world, "state:VA")
+    assert ("VA", 12, 1200) not in world.copy(_RESET)
+    assert world.l3.statements[_RESET] == 0
+    # the writer recreates it: the copy reads it at its next look, hears its keys, and applies every held change
+    (_volume / gone).write_bytes(saved)
+    for _ in range(500):
+        if _RESET not in world.follower.status().waiting_for_file:
+            break
+        await asyncio.sleep(0.01)
+    assert _RESET not in world.follower.status().waiting_for_file
+    for _ in range(5):
+        await world.follower.catch_up()
+        if world.follower.status().held_files.get(_RESET) is None and not world.follower.status().pending:
+            break
+    assert world.follower.status().held_files.get(_RESET) is None
+    assert world.same(_RESET)
+    assert world.l3.statements[_RESET] == 0
+    world.follower.stop()
+
+
+def _big_commit(world: _World, rows: list[tuple[str, int, int]]) -> str:
+    """a commit too big to list its rows (decision 21): L3 changed, its delta file saved, its record naming the file
+    with its keys unknown, as the writer records a commit past a record's bound. Its epoch."""
+    world.l3.put(_RESET, rows)
+    world.writes += 1
+    delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
+    delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+    file = write_delta_file(world.volume, delta, f"w{world.writes}")
+    world.log.count[_RESET] += 1
+    token = f"{world.log.incarnation[_RESET]}:{world.log.count[_RESET]}"
+    world.log.records[(_RESET, token)] = EpochChange(
+        table=_RESET,
+        token=token,
+        keys_unknown=True,
+        noted_between=(datetime.now(UTC), datetime.now(UTC)),
+        delta_file=file,
+    )
+    world.lock.commit(*{f"state:{row[0]}" for row in rows})
+    return token
+
+
+async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch_order_each_once(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if, once the full lands, the changes a table held by file name are read back as keys all at once, or out
+    of order, twice, or from L3 (decision 58): the full is withheld while 40 commits of 100,000 keys each are heard,
+    and it holds the first 5. Each pass then reads whole files, oldest first, while their keys fit PASS_STAGE_KEYS, in
+    the copy's worker; at no point does the copy hold more than one pass's bound of the table's keys as keys. Every
+    one of the other 35 is read exactly once, in epoch order (each commit rewrites the same keys, so a commit applied
+    out of order leaves the copy unlike L3), and the copy ends equal to L3 with no L3 statement. Today's state, local
+    run 15 (2026-12-07): a table waited 17 min while some 3.8M of its rows were written, fulls 9-11 min apart."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
+    bound = copy_follower.PASS_STAGE_KEYS
+    world = _World(_volume, recreate=_JoinAsks())
+    await _past_cap(world)
+    epochs: list[str] = []
+    va: list[tuple[str, int, int]] = []
+    for n in range(40):
+        # the writer's side, off the loop: a commit of 100,000 rows, too big to list (decision 21), its keys in its
+        # delta file as the writer records such a commit
+        epochs.append(await asyncio.to_thread(_big_commit, world, [("VA", geo, 10_000 + n) for geo in range(100_000)]))
+        if n == 4:
+            va = [row for row in await asyncio.to_thread(world.l3.held, _RESET) if row[0] == "VA"]
+        await world.follower.catch_up()
+    assert world.follower.status().held_files[_RESET] == 40
+    taken = _files_taken(monkeypatch, world)
+    publish_full_manifest(
+        world.volume,
+        term=2,
+        tables={
+            _RESET: FullTable(
+                version=epochs[4],
+                parts=(write_full_part(world.volume, _RESET, "state:VA", _part_rows(va), epochs[4]),),
+            )
+        },
+    )
+    await world.reloaded(_RESET)
+    # the keys held AS KEYS: ``pending`` counts every change not yet applied, the ones still in their files included
+    # (``held_file_keys``), and those cost an entry a file, not a key each, so they are taken off
+    first = world.follower.status()
+    held = [first.pending.get(_RESET, 0) - first.held_file_keys.get(_RESET, 0)]
+    for _ in range(60):
+        await world.follower.catch_up()
+        status = world.follower.status()
+        as_keys = status.pending.get(_RESET, 0) - status.held_file_keys.get(_RESET, 0)
+        assert as_keys >= 0, "more keys named in files than changes pending"
+        held.append(as_keys + status.held_keys.get(_RESET, 0))
+        if status.held_files.get(_RESET) is None and not status.pending.get(_RESET):
+            break
+    assert max(held) <= bound, held
+    assert taken.epochs, "no file read in the worker"
+    assert all(len(epochs_read) * 100_000 <= bound for epochs_read in taken.epochs), taken.epochs
+    assert taken.held_then == [0] * len(taken.epochs), "a pass read files while keys of the table were held as keys"
+    assert [epoch for read in taken.epochs for epoch in read] == epochs[5:]
+    assert world.follower.status().held_files.get(_RESET) is None
+    assert await asyncio.to_thread(world.same, _RESET)
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()

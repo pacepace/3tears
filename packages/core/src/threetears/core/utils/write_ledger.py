@@ -45,6 +45,7 @@ from threetears.observe.metrics import counter, gauge
 __all__ = [
     "CLOCK_SKEW",
     "WRITE_GRACE",
+    "LostAdvance",
     "WriteLedger",
     "process_write_ledger",
     "write_ledger_connection_class",
@@ -79,7 +80,7 @@ _PENDING = gauge(
 
 
 @dataclass
-class _LostAdvance:
+class LostAdvance:
     """one advance that did not land after its write committed, held until a retry lands.
 
     :ivar table: the table
@@ -120,7 +121,7 @@ class WriteLedger:
         #: replaced whole only when a second's oldest start changes, not per write
         self._ended: Mapping[int, float] = MappingProxyType({})
         #: the advances held for retry, by key; replaced whole
-        self._lost: Mapping[int, _LostAdvance] = MappingProxyType({})
+        self._lost: Mapping[int, LostAdvance] = MappingProxyType({})
         self._lost_keys = count(1)
         #: whether a backstop retries this ledger's lost advances (:meth:`attach_repairer`)
         self.repairing = False
@@ -180,7 +181,7 @@ class WriteLedger:
         at = datetime.fromtimestamp(min(oldest, now), tz=UTC)
         return at if held is None else min(at, held)
 
-    def lost_advance(self, table: str, retry: Callable[[], Awaitable[Any]], *, error: str = "") -> _LostAdvance:
+    def lost_advance(self, table: str, retry: Callable[[], Awaitable[Any]], *, error: str = "") -> LostAdvance:
         """hold an advance that did not land, from the watermark now, until :meth:`repair_pending` lands it.
 
         :param table: the table
@@ -190,11 +191,9 @@ class WriteLedger:
         :param error: why it failed
         :ptype error: str
         :return: what is held
-        :rtype: _LostAdvance
+        :rtype: LostAdvance
         """
-        lost = _LostAdvance(
-            table=table, retry=retry, held_from=self.watermark(), error=error, key=next(self._lost_keys)
-        )
+        lost = LostAdvance(table=table, retry=retry, held_from=self.watermark(), error=error, key=next(self._lost_keys))
         self._lost = MappingProxyType({**self._lost, lost.key: lost})
         _REPAIRS.labels(outcome="queued").inc()
         _PENDING.set(len(self._lost))
@@ -207,11 +206,11 @@ class WriteLedger:
         return lost
 
     @property
-    def lost(self) -> tuple[_LostAdvance, ...]:
+    def lost(self) -> tuple[LostAdvance, ...]:
         """the advances held for retry, oldest first.
 
         :return: them
-        :rtype: tuple[_LostAdvance, ...]
+        :rtype: tuple[LostAdvance, ...]
         """
         return tuple(self._lost.values())
 

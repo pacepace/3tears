@@ -33,7 +33,14 @@ a table that opts in to delta files still refuses the record and reloads the sta
 writer's next full, and any other follower drops the prefixes (``docs/design-pod-delta-files.md`` decision 56 says
 what the reading half needs). The window's whole changes are recorded
 before its named or bracketed rows: a follower that clears a prefix at its record's epoch then reads the rows the
-window wrote again after it at a later epoch, never the other way round.
+window wrote again after it at a later epoch, never the other way round. A run deleted's prefixes too many for one
+record are one advance a run of them, in order, each record within the bound (:func:`_whole_parts`).
+
+**Redo.** A table's window is announced whole or not at all: an advance of it that fails (one run of a split change
+too) fails the table (:func:`announce_window`). A dead writer's key is deleted only once no table of its window failed,
+and a table that failed is announced again, every advance of it, at the recoverer's next try
+(:meth:`WriteBackstop._recover_dead`, its ``landed`` tables aside); a migration's table is held in the ledger and
+announced again the same way. So a prefix may be named twice (a follower drops it twice, harmlessly), never not at all.
 
 **What a table is switched on by.** Its epoch: every table whose writes advance a generation carries ``epoch BIGINT
 NOT NULL`` (:func:`tables_switched_by_epoch`), versioned or stamped, its restore index declaring it in the catalog
@@ -61,7 +68,12 @@ from threetears.observe import contain, get_logger
 from threetears.observe.periodic import PeriodicTask
 from threetears.observe.metrics import counter, gauge
 
-from threetears.core.collections.epoch_change import ChangedRow, advance_recording
+from threetears.core.collections.epoch_change import (
+    ChangedRow,
+    advance_recording,
+    changed_prefix_runs,
+    records_changes,
+)
 from threetears.core.collections.epoch_reads import epoch_range, range_rows, tenant_of_relation, whole_changes
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
@@ -389,34 +401,81 @@ async def _announce_table_window(
         tenants=tenants,
     ):
         whole = advance.whole
-        # the caller holds the window itself for a retry: a failed advance here is not handed to the ledger again
-        token = await advance_recording(
-            generation_source,
-            table,
-            advance.rows,
-            keys_unknown=advance.keys_unknown,
-            tenant=advance.tenant,
-            noted_between=advance.noted_between,
-            prefixes=list(whole.prefixes) or None if whole is not None else None,
-            reason=whole.reason if whole is not None else None,
-            # a run deleted names each prefix's delete epoch (module docstring); a reset names none
-            run_deleted_at=list(whole.prefix_epochs) or None if whole is not None and whole.prefixes else None,
-            repair=False,
-        )
-        tokens.append(token)
-        records.append(
-            {
-                "epoch": token,
-                "tenant": advance.tenant,
-                "rows": None if advance.rows is None else len(advance.rows),
-                "keys_unknown": advance.keys_unknown,
-                "bracket": None if advance.noted_between is None else [t.isoformat() for t in advance.noted_between],
-                "whole": None
-                if whole is None
-                else {"reason": whole.reason, "prefixes": len(whole.prefixes), "dated": bool(whole.prefix_epochs)},
-            }
-        )
+        parts = _whole_parts(table, whole, generation_source)
+        for part, (prefixes, deleted_at) in enumerate(parts):
+            # the caller holds the window itself for a retry: a failed advance here is not handed to the ledger again.
+            # One run's advance failing fails the table: the whole table, every run, is announced again by the retry
+            # (module docstring, "redo"), so no prefix is left unnamed; one named twice is dropped twice, harmlessly
+            token = await advance_recording(
+                generation_source,
+                table,
+                advance.rows,
+                keys_unknown=advance.keys_unknown,
+                tenant=advance.tenant,
+                noted_between=advance.noted_between,
+                prefixes=prefixes,
+                reason=whole.reason if whole is not None else None,
+                run_deleted_at=deleted_at,
+                repair=False,
+            )
+            tokens.append(token)
+            named: dict[str, Any] | None = None
+            if whole is not None:
+                named = {
+                    "reason": whole.reason,
+                    "prefixes": len(whole.prefixes) if prefixes is None else len(prefixes),
+                    "dated": bool(whole.prefix_epochs),
+                }
+                if len(parts) > 1:
+                    # which run of the change this record is: the change is one reload, counted at run 0
+                    # (announce_window)
+                    named["run"], named["runs"] = part, len(parts)
+            records.append(
+                {
+                    "epoch": token,
+                    "tenant": advance.tenant,
+                    "rows": None if advance.rows is None else len(advance.rows),
+                    "keys_unknown": advance.keys_unknown,
+                    "bracket": None
+                    if advance.noted_between is None
+                    else [t.isoformat() for t in advance.noted_between],
+                    "whole": named,
+                }
+            )
     return _TableAnnounced(table=table, tokens=tuple(tokens), records=tuple(records))
+
+
+def _whole_parts(
+    table: str, whole: NotedChange | None, generation_source: GenerationSource
+) -> list[tuple[list[Mapping[str, str]] | None, list[int] | None]]:
+    """the prefixes (and their delete epochs) of each advance one announced change is recorded as: one, but for a run
+    deleted's prefixes too many for one record, which are one a run of them, in order, each record within the bound.
+
+    Why (2026-12-05): one whole-table record of a window's every run deleted passes the 262,144-byte record bound past
+    about 2,500 runs (the restore's of a 3,734-run load was 392,639 bytes); the advance raised on every try and the
+    dead writer's window was never repaired. Split by :func:`~threetears.core.collections.epoch_change
+    .changed_prefix_runs`, as a commit of too many rows is one advance a run of ``changed_row_runs``. Only a source
+    that records the change has the bound: any other makes one plain advance as before, never one a run. One run is
+    the call (and the record) as it always was.
+
+    :param table: the table
+    :ptype table: str
+    :param whole: the advance's whole change; ``None`` for one of rows or keys unknown
+    :ptype whole: NotedChange | None
+    :param generation_source: the source the advances go through
+    :ptype generation_source: GenerationSource
+    :return: per advance, its prefixes and their delete epochs (``None`` for none)
+    :rtype: list[tuple[list[Mapping[str, str]] | None, list[int] | None]]
+    :raises GenerationUnavailableError: when one prefix alone is past the bound (the advance would refuse it too)
+    """
+    if whole is None:
+        return [(None, None)]
+    if whole.prefixes and records_changes(generation_source):
+        runs = changed_prefix_runs(table, whole.prefixes, whole.prefix_epochs)
+        if len(runs) > 1:
+            return [(list(run.prefixes), list(run.deleted_at) or None) for run in runs]
+    # a run deleted names each prefix's delete epoch (module docstring); a reset names none
+    return [(list(whole.prefixes) or None, list(whole.prefix_epochs) or None if whole.prefixes else None)]
 
 
 @dataclass(frozen=True)
@@ -504,7 +563,8 @@ async def announce_window(
                 # silent (counted and said at WARNING, a replay fails on it; Pace, 2026-11-26). A migration's window
                 # (and its retry, ``repair``) is the run's own write, not a lost one
                 for record in done.records:
-                    if record["whole"] is not None:
+                    # a change recorded as several runs of its prefixes is one reload, counted at its first run
+                    if record["whole"] is not None and record["whole"].get("run", 0) == 0:
                         WHOLE_RELOADS.count(LOST_WRITES, table=table)
             log.info(
                 "a table was advanced from the change notes of a lost write's window",

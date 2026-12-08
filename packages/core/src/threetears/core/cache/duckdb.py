@@ -60,6 +60,7 @@ __all__ = [
     "StagedChange",
     "arrow_rows",
     "fetch_arrow",
+    "fetch_arrow_sized",
     "query_arrow",
 ]
 
@@ -252,6 +253,47 @@ def _fetch_arrow_pieces(result: Any) -> Any:
     return pa.Table.from_batches(list(reader), schema=reader.schema)
 
 
+def fetch_arrow_sized(result: Any) -> Any:
+    """a DuckDB result, or relation, as one Arrow table whose buffers are sized by its rows: the one reader every
+    DuckDB answer of unknown size made one Arrow table goes through (:func:`fetch_arrow` where the rows are known).
+
+    DuckDB sizes every column's buffers of an Arrow batch for the rows the batch is asked for and fills only the rows
+    the answer has. One batch of a million rows (its default) held 21.6 MB of glibc heap for a 50-row answer whose
+    Arrow ``nbytes`` said 1,325 (22.7 MB a kept answer, whatever its rows, for every unsized form), invisible to
+    anything bounding Arrow bytes; a report's page memo and an LSF load worker keeping such answers held 5-16 GiB of
+    it (Linux aarch64, DuckDB 1.5.5, memray, 2026-12-06). Keeping any piece of such a batch (``cast``, ``select``,
+    ``slice``, a column) keeps all of it.
+
+    So the result is fetched exactly as before, :data:`_ARROW_BATCH_ROWS` a batch: a large result costs what it
+    always did (2,000,000 rows, nothing copied: 0.144-0.148 s and 226 MiB peak against 0.132-0.162 s and 226-231 MiB;
+    50 rows: 285-303 us a call against 271-292 us; macOS, fresh processes), and its chunks keep their row boundaries. Only a batch at most half
+    full is copied, once, into buffers sized by its rows from Arrow's own pool (``concat_arrays`` a column: a copy
+    sharing no buffer with the batch, where ``combine_chunks`` of one chunk hands back the batch's own buffers), and
+    the batch is let go at once. A fuller batch's spare room is under its own size, and copying it would cost the
+    time and the peak the large reads cannot spare: read a vector a piece and joined into million-row chunks, a
+    2,000,000-row read took 0.157 s against 0.135 s and peaked 63 MiB higher (macOS, 2026-12-06).
+
+    :param result: an executed DuckDB statement (a connection or cursor after ``execute``), or a relation
+    :ptype result: duckdb.DuckDBPyConnection | duckdb.DuckDBPyRelation
+    :return: the rows
+    :rtype: pyarrow.Table
+    """
+    fetched = fetch_arrow(result, _ARROW_BATCH_ROWS)
+    batches = fetched.to_batches()
+    if not any(batch.num_rows * 2 <= _ARROW_BATCH_ROWS for batch in batches):
+        return fetched
+    schema = fetched.schema
+    del fetched
+    for at, batch in enumerate(batches):
+        if batch.num_rows * 2 <= _ARROW_BATCH_ROWS:
+            # the copy replaces the batch in the list, so the oversized batch is let go as soon as its copy is made
+            batches[at] = pa.RecordBatch.from_arrays(
+                [pa.concat_arrays([column]) for column in batch.columns], schema=schema
+            )
+        del batch
+    return pa.Table.from_batches(batches, schema=schema)
+
+
 #: the field metadata key :meth:`DuckDBBackend.execute_arrow` names each column's DuckDB type under
 _DUCKDB_TYPE_KEY: Final = b"duckdb_type"
 
@@ -348,7 +390,8 @@ def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
 
 def _typed_arrow(result: Any) -> Any:
     described = [(str(column[0]), str(column[1])) for column in result.description]
-    return _typed_answer(fetch_arrow(result, _ARROW_BATCH_ROWS), described)
+    # buffers sized by the answer's rows, never a million-row batch's (fetch_arrow_sized)
+    return _typed_answer(fetch_arrow_sized(result), described)
 
 
 def _described_rows(result: Any) -> tuple[list[str], list[tuple[Any, ...]]]:

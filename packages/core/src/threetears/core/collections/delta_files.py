@@ -26,7 +26,7 @@ each key once, the file says so (:data:`ORDERED_METADATA`): the fold names such 
 and a copy loads that part as it is, never sorting it. A file written zstd and in the order written (before 0.96.2)
 still reads, applies and loads: Arrow's reader decodes either, and order is never assumed without the metadata. Why
 (cobalt prod 2026-12-01): a reused delta was the one part of a full still zstd and unordered, decoded and sorted at
-every start, and every copy decoded every nightly change; Pace: "I don't care at all about EFS space in this regard".
+every start, and every copy decoded every nightly change; Pace ruled EFS space no concern here.
 
 **Which columns each write set** (decision 19). L3 merges an upsert of a row it already holds: the ``DO UPDATE``
 sets only the columns its statement names (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`), so a
@@ -129,11 +129,14 @@ __all__ = [
     "fold_delta_tables",
     "in_key_order",
     "joined_key_texts",
+    "keys_lacking",
     "key_text_table",
     "one_batch",
     "packed_entity_keys",
     "part_rows_of",
+    "read_delta_file_key_scopes",
     "read_delta_file_keys",
+    "read_delta_file_states",
     "read_delta_table",
     "read_delta_table_checked",
     "read_volume_file",
@@ -190,6 +193,21 @@ _FORMAT_METADATA: Final = b"threetears.delta.format"
 _CONFIRMED_METADATA: Final = b"threetears.delta.confirmed"
 #: the value of :data:`_CONFIRMED_METADATA`: where the rows were read from
 _CONFIRMED_FROM_L3: Final = b"l3"
+#: the file's schema metadata: how it was made, :data:`_ORIGIN_WRITE` or :data:`_ORIGIN_L3`; on every file written
+#: (:func:`build_file_table`). Why: a file a write saved holds only that write's rows, but one the writer wrote
+#: from L3 (recreated by key for a lost or unreadable file, or confirmed for a failed load request) holds the rows as L3
+#: holds them when it was read, which may include a load still running. The copy applies finished loads under a
+#: running write only from a write's own files (the decision "the copy applies finished loads under a write"); a file
+#: from L3 keeps the older rule, applied once its states are not pending. A file without it (an older writer's) reads
+#: None (:attr:`DeltaKeys.origin`) and keeps the older rule too. A reader built before it ignores it: the reads check
+#: only format, table and write (:func:`_checked_metadata`), as with :data:`_CONFIRMED_METADATA`, so the format's
+#: version stays
+_ORIGIN_METADATA: Final = b"threetears.delta.origin"
+#: the value of :data:`_ORIGIN_METADATA` on a file a write saved, its rows the write's own
+_ORIGIN_WRITE: Final = b"write"
+#: the value of :data:`_ORIGIN_METADATA` on a file the writer wrote from L3 (``delta_recreate``: recreated by key, or
+#: confirmed for a failed load request, empty or not)
+_ORIGIN_L3: Final = b"l3"
 #: this format's version: rows and delete markers in one table, as :data:`_DELETED_COLUMN` tells them apart, each
 #: row naming the columns its write set (:data:`_WRITTEN_COLUMN`), the key prefixes it clears first
 #: (:data:`_PREFIXES_METADATA`), the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`). Uncompressed and in
@@ -403,6 +421,8 @@ class TableDelta:
     :ivar state_scope: the state each row and delete marker is of, as the writer's seqlock names it,
         ``(column, prefix)`` (:attr:`~threetears.core.collections.schema_backed.TableSchema.delta_state_scope`): what
         :meth:`named_states` reads off the delta; None when the table declares none
+    :ivar from_l3: its rows were read from L3 by the writer (``delta_recreate``), not written by a transaction: its
+        file says so (:data:`_ORIGIN_METADATA`), so a copy never applies it as a finished write's own rows
     """
 
     name: str
@@ -414,6 +434,7 @@ class TableDelta:
     prefixes: tuple[dict[str, str], ...] = ()
     scope_column: str | None = None
     state_scope: tuple[str, str] | None = None
+    from_l3: bool = False
 
     def named_states(self) -> frozenset[str] | None:
         """every state the delta's rows and delete markers are of, as scopes (``prefix + str(value)``, the form a
@@ -596,6 +617,7 @@ class TableDelta:
             self.segments(),
             write_id,
             confirmed=confirmed,
+            from_l3=self.from_l3,
         )
 
 
@@ -752,6 +774,7 @@ def build_file_table(
     write_id: str,
     *,
     confirmed: bool = False,
+    from_l3: bool = False,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -775,6 +798,9 @@ def build_file_table(
     :ptype write_id: str
     :param confirmed: mark the file confirmed from L3 (:data:`_CONFIRMED_METADATA`)
     :ptype confirmed: bool
+    :param from_l3: mark the file made from L3, not saved by a write (:data:`_ORIGIN_METADATA`); ``confirmed`` implies
+        it, since a confirmed file's rows are read from L3
+    :ptype from_l3: bool
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
@@ -830,6 +856,7 @@ def build_file_table(
         _WRITTEN_METADATA: json.dumps([list(named) for named in sets]).encode(),
         _PREFIXES_METADATA: json.dumps(list(prefixes)).encode(),
         _FORMAT_METADATA: _DELTA_FORMAT,
+        _ORIGIN_METADATA: _ORIGIN_L3 if from_l3 or confirmed else _ORIGIN_WRITE,
     }
     if confirmed:
         metadata[_CONFIRMED_METADATA] = _CONFIRMED_FROM_L3
@@ -916,6 +943,9 @@ class DeltaKeys:
     :ivar table: the table the file holds rows of
     :ivar confirmed: the writer wrote it again from L3 for a failed load request's keys (:data:`_CONFIRMED_METADATA`):
         a record naming it unconfirmed may be applied from it
+    :ivar origin: how the file was made (:data:`_ORIGIN_METADATA`): ``"write"`` saved by a write, its rows the write's
+        own; ``"l3"`` written by the writer from L3; None for a file without the key (an older writer's): read as
+        ``"l3"`` is, never as a write's own rows
     """
 
     key: tuple[str, ...]
@@ -923,6 +953,7 @@ class DeltaKeys:
     prefixes: tuple[dict[str, str], ...]
     table: str = ""
     confirmed: bool = False
+    origin: Literal["write", "l3"] | None = None
 
 
 @contextmanager
@@ -1383,7 +1414,95 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         keys.validate(full=True)
         texts = key_text_table(keys, key)
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
-    return DeltaKeys(key=key, keys=_first_written(texts, key), prefixes=prefixes, table=named, confirmed=confirmed)
+        said_origin = metadata.get(_ORIGIN_METADATA)
+        # any other value (none, an older writer's file) reads None: the older rule, never a write's own rows
+        origin: Literal["write", "l3"] | None = (
+            "write" if said_origin == _ORIGIN_WRITE else "l3" if said_origin == _ORIGIN_L3 else None
+        )
+    return DeltaKeys(
+        key=key, keys=_first_written(texts, key), prefixes=prefixes, table=named, confirmed=confirmed, origin=origin
+    )
+
+
+def read_delta_file_key_scopes(path: Path, *, table: str | None, column: str) -> Any:
+    """a delta file's key columns and one more column of each of its rows and delete markers, in the file's order: for
+    a table keyed without its state, the state column (a delete marker carries its row's state there, decision 27), as
+    the file holds it. Those columns alone are read, validated in full, as :func:`read_delta_file_keys` reads the keys.
+    Blocking: run it in a worker.
+
+    Why: a copy's pass bounds the keys it stages by whole states
+    (:data:`~threetears.core.collections.copy_follower.PASS_STAGE_KEYS`), and the state of a key heard of a table keyed
+    without it is only in its row (2026-12-06: such tables were left out of the bound, and one pass staged 1,824,868
+    keys, seven times it).
+
+    :param path: the file
+    :ptype path: Path
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :param column: the column read beside the key
+    :ptype column: str
+    :return: the key columns as the file types them, and ``column``, one row a row of the file
+    :rtype: pyarrow.Table
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is not a delta file of this format and of ``table``, holds no such
+        column, or its columns do not decode
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)[0]
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        metadata = schema.metadata or {}
+        _checked_metadata(path, metadata, table)
+        key = tuple(json.loads(metadata[_KEY_METADATA]))
+        names = [*key, column] if column not in key else list(key)
+        at = [schema.get_field_index(name) for name in names]
+        if -1 in at:
+            raise KeyError(f"the file holds no column {column!r}")
+        options = pa_ipc.IpcReadOptions(included_fields=at)
+        read = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
+        read.validate(full=True)
+    return read
+
+
+def read_delta_file_states(path: Path, *, table: str | None, column: str) -> Any:
+    """one column of a delta file, its state column, over every row and delete marker (a marker carries its row's
+    state there, decision 27), as the file holds it: that column alone is read, validated in full, never a key column.
+    Blocking: run it in a worker.
+
+    Why: a copy's pass past its bound takes whole states across every table, and a change it holds by file name of a
+    table keyed without its state names no state until its file is looked at. The states are all the copy keeps of the
+    file, one set a change, never its keys (``copy_follower.CopyFollower._take_held_files``).
+
+    :param path: the file
+    :ptype path: Path
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :param column: the state column
+    :ptype column: str
+    :return: the column's values, one a row or delete marker of the file
+    :rtype: pyarrow.ChunkedArray
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is not a delta file of this format and of ``table``, holds no such
+        column, or the column does not decode
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)[0]
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        _checked_metadata(path, schema.metadata or {}, table)
+        at = schema.get_field_index(column)
+        if at == -1:
+            raise KeyError(f"the file holds no column {column!r}")
+        options = pa_ipc.IpcReadOptions(included_fields=[at])
+        read = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
+        read.validate(full=True)
+    return read.column(0)
 
 
 def key_text_table(rows: Any, key: Sequence[str], instants: Collection[str] = ()) -> Any:
@@ -1417,6 +1536,38 @@ def joined_key_texts(rows: Any, key: Sequence[str]) -> Any:
     columns = [rows.column(column).combine_chunks() for column in key]
     joined = _key_texts(columns)
     return joined.combine_chunks() if isinstance(joined, pa.ChunkedArray) else joined
+
+
+def keys_lacking(
+    named: Any, held: Any, prefixes: Sequence[Mapping[str, str]], key: Sequence[str], instants: Collection[str] = ()
+) -> int:
+    """how many of the keys a change record names its delta file holds no change of, nor clears a prefix of: matched
+    in Arrow, never a key made Python. The one rule the writer answers a copy's request by and the copy judges a file
+    by, so the two never disagree on a file (a copy that judged a file short the writer called whole would ask for
+    ever).
+
+    :param named: the record's keys, each key column as text in its canonical spelling (:func:`key_text_table` with
+        ``instants``), named as the key's columns
+    :ptype named: pyarrow.Table
+    :param held: the file's keys, spelled the same way
+    :ptype held: pyarrow.Table
+    :param prefixes: the key prefixes the file clears
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param key: the key columns, in key order
+    :ptype key: Sequence[str]
+    :param instants: the key columns of a ``timestamptz`` column
+    :ptype instants: Collection[str]
+    :return: how many keys it lacks
+    :rtype: int
+    """
+    if not named.num_rows:
+        return 0
+    found = pc.is_in(joined_key_texts(named, key), value_set=joined_key_texts(held, key))
+    lacking = np.asarray(pc.invert(found).to_numpy(zero_copy_only=False), dtype=bool)
+    if not lacking.any():
+        return 0
+    under = _under_texts({column: named.column(column) for column in key}, len(lacking), prefixes, instants)
+    return int((lacking & ~under).sum())
 
 
 def text_key_batch(keys: Sequence[Sequence[str]]) -> Any:

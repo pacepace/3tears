@@ -135,7 +135,7 @@ def test_a_full_part_is_written_uncompressed_its_rows_each_key_once_in_key_order
     part = write_full_part(tmp_path, _TABLE, "state:TX", folded, "inc:4", key=_KEY)
     pool = pa.default_memory_pool()
     before = pa.total_allocated_bytes()
-    rows = read_volume_file(tmp_path / part.file)
+    rows = read_volume_file(tmp_path / part.whole_file)
     allocated = pa.total_allocated_bytes() - before
     assert allocated == 0, (
         f"reading the part allocated {allocated} bytes: it was decoded, not mapped ({pool.backend_name})"
@@ -177,7 +177,9 @@ async def test_a_part_that_says_it_is_in_key_order_and_is_not_fails_the_load_lou
     """Flips if the copy re-sorts a part its writer said was in key order: an order the writer broke is a bug to see,
     never one the copy hides by sorting a whole state in its apply worker."""
     good = write_full_part(tmp_path, _TABLE, "state:TX", _votes("TX", [1, 2, 3]), "inc:9", key=_KEY)
-    lying = _votes("TX", [3, 1, 2]).replace_schema_metadata(read_volume_file(tmp_path / good.file).schema.metadata)
+    lying = _votes("TX", [3, 1, 2]).replace_schema_metadata(
+        read_volume_file(tmp_path / good.whole_file).schema.metadata
+    )
     file = f".fulls/parts/{_TABLE}/lying.arrow"
     with (tmp_path / file).open("wb") as sink:
         write_volume_file(sink, lying)
@@ -191,9 +193,9 @@ async def test_a_damaged_part_or_one_of_other_rows_fails_the_load_in_the_apply_w
     part = write_full_part(tmp_path, _TABLE, "state:TX", _votes("TX", [1, 2, 3]), "inc:9", key=_KEY)
     with pytest.raises(ValueError, match="its manifest says"):
         await _loaded(tmp_path, (replace(part, rows=4),))
-    damaged = bytearray((tmp_path / part.file).read_bytes())
+    damaged = bytearray((tmp_path / part.whole_file).read_bytes())
     damaged[len(damaged) // 2] ^= 0xFF
-    (tmp_path / part.file).write_bytes(bytes(damaged))
+    (tmp_path / part.whole_file).write_bytes(bytes(damaged))
     with pytest.raises(DeltaFileUnreadableError):
         await _loaded(tmp_path, (part,))
 

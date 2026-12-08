@@ -438,7 +438,13 @@ jobs:
       postgres:
         # pgvector, not plain postgres: the shared fixture is vector-capable for
         # every consumer regardless of collection order (see `db_image`).
-        image: pgvector/pgvector:pg16
+        # Pinned by release tag AND digest, the same image as
+        # threetears.core.testing.fixtures.PGVECTOR_IMAGE (held equal by
+        # tests/enforcement/test_testament_image_services.py): the floating
+        # `pg16` tag moved to pgvector 1.0.0 under every run on 2026-12-08.
+        # Move it on purpose: change both in one commit, with the new tag's
+        # digest from `docker buildx imagetools inspect pgvector/pgvector:<tag>`.
+        image: pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
