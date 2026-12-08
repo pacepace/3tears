@@ -1096,6 +1096,7 @@ def as_host(
         guardrails=guardrails,
         derived=[descriptor for graded in claims.values() for descriptor in graded.derived],
         claim_readers={name: graded.read for name, graded in claims.items() if graded.derived},
+        claim_cuts=[graded.segmentation for graded in claims.values()],
     )
 
 

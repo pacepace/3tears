@@ -40,7 +40,7 @@ from threetears.evals.kernel.metrics import (
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.metrics import MeasureFamily, MeritAxis, MetricDescriptor
-    from threetears.evals.schema.models import EvalResult, EvalRun, EvalTrace
+    from threetears.evals.schema.models import ClaimEvidence, EvalResult, EvalRun, EvalTrace
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +68,31 @@ class MeasureRereadRequest:
 #: answered: the re-measure refuses the run otherwise, since the stored value was read under another definition and
 #: nothing may guess the new one. Raise to refuse a result outright.
 MeasureRereader = Callable[[MeasureRereadRequest], "Mapping[str, bool | float | str]"]
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimRecutRequest:
+    """PROVISIONAL. One stored cell a re-measure asks the host to cut again, because its claim evidence was cut under a
+    cut the host no longer declares current (:attr:`~threetears.evals.kernel.host.profile.HostProfile.claim_cuts`).
+
+    :ivar run: The cell's run, as stored.
+    :ivar result: The stored result (one trial).
+    :ivar trace: What the cell stored beside it: its output entries, the world it left behind, and the claim evidence
+        as it was cut (``trace.claim_evidence``, never None here).
+    """
+
+    run: EvalRun
+    result: EvalResult
+    trace: EvalTrace
+
+
+#: PROVISIONAL. Cut a stored cell's claim evidence again under one of the host's current cuts, from what its trace
+#: stores and nothing else. Host code the engine calls from a re-measure (``threetears.evals.run.remeasure_run``). It
+#: answers the cell's :class:`~threetears.evals.schema.ClaimEvidence` under the new cut, named in its ``segmentation``:
+#: the same segments, in the same order, with the same text, documents and session record, and only each segment's
+#: ``unit`` and ``tags`` moved, since the stored grade's claims sit in those segments by position. The engine refuses
+#: anything else as the host's defect. Raise to refuse a cell outright.
+ClaimRecutter = Callable[[ClaimRecutRequest], "ClaimEvidence"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,6 +440,8 @@ class MeasureRegistry(HostAttributed):
 __all__ = [
     "ClaimReader",
     "ClaimReaderDefect",
+    "ClaimRecutRequest",
+    "ClaimRecutter",
     "ClaimView",
     "ViewedClaim",
     "ViewedSegment",

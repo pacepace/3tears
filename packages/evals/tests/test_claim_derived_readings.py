@@ -61,6 +61,7 @@ from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.kernel.host import (
     ClaimReader,
     ClaimReaderDefect,
+    ClaimRecutRequest,
     ClaimView,
     HostProfile,
     MeasureRegistry,
@@ -966,6 +967,124 @@ async def test_a_re_measure_with_a_fixed_reader_recovers_the_unread_readings_fro
     assert tally.session_claims == result.claim_tallies[_SHOW].session_claims
     again = await remeasure_run(fixed, run.id, "u")
     assert again.already_current, "a run with nothing unread and nothing moved has nothing to read"
+
+
+# =============================================================================
+# A re-measure and the cut (#1439): a stale cut is refused, or re-cut through the host's hook
+# =============================================================================
+
+#: How many stops a back-announce's session claims sit in: a reading of each claim's stop, so it moves with the cut.
+_STOPS = f"{_SHOW}_stops_announcing"
+_RECUT_DERIVED = (_derived(_STOPS, _SHOW, diagnostic=True, nonnegative=True), *_DERIVED[2:])
+
+#: The show as cut before its segmenter counted the greeting as a stop, and after.
+_BEFORE, _AFTER = "lines-v1", "lines-v2"
+
+
+def stops_announcing(view: ClaimView) -> Mapping[str, float | bool]:
+    """The stops holding a session claim, each claim's stop read off the view."""
+    return {_STOPS: float(len({claim.unit for claim in _session_claims(view) if claim.unit is not None}))}
+
+
+def _greeted() -> list[dict[str, Any]]:
+    """The back-announce's session claims, with one in the greeting, which only the later cut makes a stop."""
+    greeting = {
+        **_announced("Lowland Air")[0],
+        "segment": 0,
+        "claim": "this is the late show",
+        "excerpt": "this is the late show",
+    }
+    return [greeting, *_announced("Lowland Air", "Copper Bells")]
+
+
+def _recut_profile(**fields: Any) -> HostProfile:
+    return replace(_profile({_SHOW: stops_announcing, _TABLE: game_state}, derived=_RECUT_DERIVED), **fields)
+
+
+def _cut_after(request: ClaimRecutRequest) -> ClaimEvidence:
+    """The host's segmenter as fixed: the greeting is a stop, the two lines after it the next two."""
+    evidence = request.trace.claim_evidence
+    assert evidence is not None and evidence.segmentation == _BEFORE
+    return evidence.model_copy(
+        update={
+            "segmentation": _AFTER,
+            "segments": tuple(
+                segment.model_copy(update={"unit": place}) for place, segment in enumerate(evidence.segments)
+            ),
+        }
+    )
+
+
+async def _graded_under_the_old_cut() -> tuple[EvalHost, EvalRun, EvalResult]:
+    profile = _recut_profile()
+    judge = _FakeListingJudge(listings=[_greeted()])
+    host = _host(profile, judge)
+    run, result, _ = await _stored(host, judge, _template(), measure_definitions=profile.measures.definition_digests())
+    tally = result.claim_tallies[_SHOW]
+    assert (tally.segmentation, tally.units, tally.derived) == (_BEFORE, 2, {_STOPS: 2.0})
+    return host, run, result
+
+
+async def test_a_re_measure_refuses_a_cut_the_host_no_longer_declares_current_naming_both() -> None:
+    host, run, _ = await _graded_under_the_old_cut()
+    moved = toyhost_host(profile=_recut_profile(claim_cuts=frozenset({_AFTER})), storage=host.storage)
+
+    with pytest.raises(ValidationFailedError, match=rf"cut '{_BEFORE}'.*current cuts are '{_AFTER}'"):
+        await remeasure_run(moved, run.id, "u", apply=True)
+
+
+async def test_a_re_measure_re_cuts_through_the_hosts_hook_and_a_claim_counts_toward_the_stop_only_the_new_cut_makes() -> (
+    None
+):
+    host, run, result = await _graded_under_the_old_cut()
+    moved = toyhost_host(
+        profile=_recut_profile(claim_cuts=frozenset({_AFTER}), claim_recut=_cut_after), storage=host.storage
+    )
+
+    report = await remeasure_run(moved, run.id, "u", apply=True)
+
+    assert (report.recut, report.reread, report.values_changed) == (1, [_STOPS], 1)
+    stored = off_loop(moved.storage.load_eval_result, result.id, "u")
+    assert stored is not None
+    tally = stored.claim_tallies[_SHOW]
+    assert (tally.segmentation, tally.units) == (_AFTER, 3), "the engine's own count, under the new cut"
+    assert tally.derived == {_STOPS: 3.0}, "the greeting's claim counts toward the stop the new cut makes it"
+    assert tally.session_claims == result.claim_tallies[_SHOW].session_claims
+    trace = off_loop(moved.storage.load_eval_trace, result.id, "u")
+    assert trace is not None and trace.claim_evidence is not None
+    assert trace.claim_evidence.segmentation == _BEFORE, "the trace keeps the evidence its grade graded"
+    (reread,) = stored.measure_rereads
+    assert reread.was == {_STOPS: 2.0}
+    assert (await remeasure_run(moved, run.id, "u")).already_current
+
+
+async def test_a_re_cut_that_moves_a_segments_text_is_the_hosts_defect_naming_the_segment() -> None:
+    host, run, _ = await _graded_under_the_old_cut()
+
+    def rewritten(request: ClaimRecutRequest) -> ClaimEvidence:
+        cut = _cut_after(request)
+        return cut.model_copy(update={"segments": (Segment(text="Good evening.", unit=0), *cut.segments[1:])})
+
+    moved = toyhost_host(
+        profile=_recut_profile(claim_cuts=frozenset({_AFTER}), claim_recut=rewritten), storage=host.storage
+    )
+    with pytest.raises(ValueError, match=r"changed the text of segment\(s\) \[0\]"):
+        await remeasure_run(moved, run.id, "u", apply=True)
+
+
+async def test_a_host_declaring_no_cut_records_a_stored_tallys_cut_from_its_trace_and_moves_no_count() -> None:
+    host, run, result = await _graded_under_the_old_cut()
+    trace = off_loop(host.storage.load_eval_trace, result.id, "u")
+    uncut = {_SHOW: result.claim_tallies[_SHOW].model_copy(update={"segmentation": None})}
+    off_loop(host.storage.save_eval_result, result.model_copy(update={"claim_tallies": uncut}), trace)
+
+    report = await remeasure_run(host, run.id, "u", apply=True)
+
+    assert (report.cuts_recorded, report.recut, report.reread) == (1, 0, [])
+    stored = off_loop(host.storage.load_eval_result, result.id, "u")
+    assert stored is not None and stored.claim_tallies == result.claim_tallies, "the cut recorded, nothing else"
+    assert stored.measure_rereads == [], "no measure was read again"
+    assert (await remeasure_run(host, run.id, "u")).already_current
 
 
 def test_unread_cells_are_counted_apart_on_each_arm_and_raise_a_class_b_caveat_naming_the_arm() -> None:

@@ -228,6 +228,70 @@ def grade_tally(
     return tally.model_copy(update={"derived": derived})
 
 
+def recut_tally(
+    grade: ClaimGrade,
+    stored: ClaimEvidence,
+    recut: ClaimEvidence,
+    criterion: ClaimCriterion,
+    *,
+    derivation: ClaimDerivation | None,
+) -> ClaimTally:
+    """The tally a stored grade gives under another cut of the evidence it graded: what a re-measure stores for a cell
+    the host cut again (:data:`~threetears.evals.kernel.host.measures.ClaimRecutter`).
+
+    A cut moves which unit each segment belongs to and its tags, never the segments: the stored grade's claims sit in
+    segments by position, so each claim counts toward the unit the NEW cut gives its segment, never the unit stored on
+    the grade. Every count is recomputed under the new cut, the engine's and the host's derived readings alike, and
+    the tally records the new cut. The grade and the evidence it graded are left as stored.
+
+    :param grade: The criterion's grade of the cell, as the trace stores it.
+    :param stored: The claim evidence it graded, as the trace stores it.
+    :param recut: The same evidence under the new cut, as the host's re-cut answered it.
+    :param criterion: The criterion, whose ``grounded_in`` the counts read.
+    :param derivation: The host's readings of the criterion, or None for a criterion no measure derives from.
+    :return: The tally under the new cut.
+    :raises ValueError: The grade does not grade ``stored``; the re-cut moved anything but units and tags (a segment
+        added, dropped or reordered, a segment's text, the documents or the session record), each named: the host's
+        defect; or the grade gives no tally under the new cut.
+    :raises ClaimReaderDefect: The host's claim reader raised, or answered what its measures cannot hold.
+    """
+    if grade.claim_evidence_digest != claim_evidence_digest(stored):
+        raise ValueError(
+            f"claim criterion {criterion.name!r}'s grade names claim evidence {grade.claim_evidence_digest[:12]}, "
+            f"and the trace stores {claim_evidence_digest(stored)[:12]}"
+        )
+    if len(recut.segments) != len(stored.segments):
+        raise ValueError(
+            f"the host's re-cut into {recut.segmentation!r} holds {len(recut.segments)} segment(s), and the evidence "
+            f"cut under {stored.segmentation!r} holds {len(stored.segments)}: a re-cut moves units and tags, never "
+            "the segments the grade's claims sit in"
+        )
+    if moved := [
+        place for place, (now, was) in enumerate(zip(recut.segments, stored.segments)) if now.text != was.text
+    ]:
+        raise ValueError(
+            f"the host's re-cut into {recut.segmentation!r} changed the text of segment(s) {moved}: a re-cut moves "
+            "units and tags, never the segments the grade's claims sit in"
+        )
+    if (recut.documents, recut.session) != (stored.documents, stored.session):
+        raise ValueError(
+            f"the host's re-cut into {recut.segmentation!r} changed the cell's documents or session record: a re-cut "
+            "moves units and tags alone"
+        )
+    # Each claim's unit read off its segment under the new cut: the number stored on the grade is the old cut's.
+    regraded = grade.model_copy(
+        update={
+            "claims": tuple(
+                claim.model_copy(update={"unit": recut.segments[claim.segment].unit}) for claim in grade.claims
+            )
+        }
+    )
+    tally = claim_tally(regraded, recut, grounded_in=criterion.grounded_in, ground_loss=grade.ground_loss)
+    if derivation is None or tally.silent:
+        return tally
+    return tally.model_copy(update={"derived": derive_claim_readings(derivation, grade, recut)})
+
+
 def claim_evidence_digest(evidence: ClaimEvidence) -> str:
     """The digest a grade names the evidence it graded by.
 

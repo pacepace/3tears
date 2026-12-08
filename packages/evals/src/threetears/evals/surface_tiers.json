@@ -692,6 +692,8 @@
 "threetears.evals.kernel.host.CheckName": "provisional",
 "threetears.evals.kernel.host.ClaimReader": "host-contract",
 "threetears.evals.kernel.host.ClaimReaderDefect": "provisional",
+"threetears.evals.kernel.host.ClaimRecutRequest": "provisional",
+"threetears.evals.kernel.host.ClaimRecutter": "provisional",
 "threetears.evals.kernel.host.ClaimView": "host-contract",
 "threetears.evals.kernel.host.Comparability": "provisional",
 "threetears.evals.kernel.host.CompletionClients": "host-contract",

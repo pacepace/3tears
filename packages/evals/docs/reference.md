@@ -1103,6 +1103,8 @@ Everything the engine knows about one consuming product.
 | `tool_actions` | `ToolActionReader \| None` | `None` | How a goal check learns which actions a tool has, so a misspelled one is refused at authoring. |
 | `measure_rereader` | `MeasureRereader \| None` | `None` | How this host reads a stored result's measures again under its current definitions. See `MeasureRereader`. |
 | `claim_readers` | `Mapping[str, ClaimReader]` | `dict()` | How this host reads each claim criterion's grade into its own readings of it, by criterion name. See `ClaimReader`. |
+| `claim_cuts` | `frozenset[str]` | `frozenset()` | PROVISIONAL. The names of the cuts this host's kinds cut claim evidence under today (`ClaimEvidence.segmentation`): more than one where two kinds cut differently (live cells, witnessed journals). |
+| `claim_recut` | `ClaimRecutter \| None` | `None` | PROVISIONAL. How this host cuts a stored cell's claim evidence again under one of its current cuts, from its trace. See `ClaimRecutter`. |
 | `kinds` | `tuple[KindContract, ...]` | `()` | What each candidate kind's runs carry beyond the engine's own fields: its overlays and its spec. |
 | `listing_elisions` | `frozenset[str]` | `frozenset()` | Paths inside `EvalRun.host_payload` that a read LISTING many runs leaves out. |
 | `release_label` | `str \| None` | `None` | The `label` sweepable whose value names the BUILD of the product that ran — an app version. |

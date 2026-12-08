@@ -88,7 +88,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from threetears.evals.kernel.host.bars import BarRegistry
 from threetears.evals.kernel.host.kinds import KindContract
-from threetears.evals.kernel.host.measures import ClaimReader, MeasureRegistry, MeasureRereader
+from threetears.evals.kernel.host.measures import ClaimReader, ClaimRecutter, MeasureRegistry, MeasureRereader
 from threetears.evals.kernel.host.sweepables import CANDIDATE_KIND_LEVER, CANDIDATE_MODEL_LEVER, SweepableRegistry
 from threetears.evals.schema.values import SweepableValue
 from threetears.evals.kernel.host.world import WorldRegistry
@@ -298,6 +298,26 @@ class HostProfile:
     case. A reader no measure derives from, or a derived measure whose criterion has no reader, is refused here.
     """
 
+    claim_cuts: frozenset[str] = frozenset()
+    """PROVISIONAL. The names of the cuts this host's kinds cut claim evidence under today
+    (``ClaimEvidence.segmentation``): more than one where two kinds cut differently (live cells, witnessed journals).
+
+    A cut decides which unit each claim counts toward and how many units a cell has, so a tally counted under a cut
+    outside this set holds readings of another definition. A re-measure (``threetears.evals.run.remeasure_run``)
+    re-cuts such a cell through :attr:`claim_recut`, or refuses the run naming both cuts. Rename a cut whenever the
+    cutting changes, and list the new name here. Empty, the default, declares none: nothing is refused on a cut, and a
+    re-measure only records each stored tally's cut from its trace. The quick path's ``Claims`` grader declares its own.
+    """
+
+    claim_recut: ClaimRecutter | None = None
+    """PROVISIONAL. How this host cuts a stored cell's claim evidence again under one of its current cuts, from its
+    trace. See :data:`~threetears.evals.kernel.host.measures.ClaimRecutter`.
+
+    ``None`` for a host that cannot: a re-measure then refuses a run holding a tally counted under a cut outside
+    :attr:`claim_cuts`, and such a run stays in the cell of the cut it was counted under. Refused here without a
+    declared current cut to cut into.
+    """
+
     kinds: tuple[KindContract, ...] = ()
     """What each candidate kind's runs carry beyond the engine's own fields: its overlays and its spec.
 
@@ -412,6 +432,7 @@ class HostProfile:
         self._refuse_a_malformed_listing_elision()
         self._refuse_a_release_label_that_is_not_a_label()
         self._refuse_an_unmatched_claim_reader()
+        self._refuse_an_unsound_claim_cut()
 
     def kind_contract(self, kind: str) -> KindContract:
         """The contract this host declares for ``kind`` — a contract declaring nothing when it declares none.
@@ -584,6 +605,23 @@ class HostProfile:
             for criterion, reader in sorted(self.claim_readers.items())
             if not callable(reader)
         ]
+        if defects:
+            raise ProfileRegistrationError(f"host {self.host_id!r}: " + "; ".join(defects))
+
+    def _refuse_an_unsound_claim_cut(self) -> None:
+        """Refuse a blank current cut, a re-cut that is not callable, or a re-cut with no current cut to cut into.
+
+        :raises ProfileRegistrationError: One of those.
+        """
+        defects: list[str] = []
+        if any(not isinstance(cut, str) or not cut.strip() for cut in self.claim_cuts):
+            defects.append(
+                f"claim_cuts names each current cut, and one is blank or not a string: {sorted(map(repr, self.claim_cuts))}"
+            )
+        if self.claim_recut is not None and not callable(self.claim_recut):
+            defects.append(f"claim_recut is a {type(self.claim_recut).__name__}, not a callable")
+        if self.claim_recut is not None and not self.claim_cuts:
+            defects.append("claim_recut re-cuts stored claim evidence into a current cut, and claim_cuts declares none")
         if defects:
             raise ProfileRegistrationError(f"host {self.host_id!r}: " + "; ".join(defects))
 

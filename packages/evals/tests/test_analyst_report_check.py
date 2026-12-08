@@ -525,7 +525,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: campaign_disposition action (its help page, its line in help and its parameters), and the descriptions of arm,
 #: made_by, call_model and on_behalf_of, which it shares with campaign_record and which now say "decision" where they
 #: said "call". Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "98ed76783d4067d255d9891a63a59395f8ed780786712f421e40fe06e18d5981"
+#: The evals tool moved again when a re-measure came to hold claim tallies to the host's current cuts (#1439): the
+#: Remeasure that run_remeasure returns gained cuts_recorded and recut on its help page. Diffed against the text served
+#: before: nothing else moved.
+_EVALS_BYTES = "bdeda357d5fa47f1b3563e665c0d8dcd611b2f82e900d1a2c1dc3fcd5b6f23c0"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

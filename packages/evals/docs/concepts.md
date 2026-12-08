@@ -292,6 +292,16 @@ its claim evidence names it (`ClaimEvidence.segmentation`). Every tally records 
 changing your cut needs no `definition_revision` raised by hand: runs under the new cut stand apart from runs under the
 old one on their own, and runs under a cut that did not move (a second kind's) keep pooling.
 
+Name the cuts your kinds cut under today in `HostProfile.claim_cuts` (the quick path's `Claims` declares its own).
+`remeasure_run` then holds every stored tally to them. A tally under a cut you still declare, or any tally where you
+declare none, keeps its counts, and one stored before tallies recorded their cut has it read off its trace. A tally under
+a cut you no longer declare is cut again through your `HostProfile.claim_recut`, which answers the cell's claim
+evidence under a current cut from its trace. The engine then counts the stored grade again with each claim's unit read
+off its segment under the new cut, the engine's counts and your derived readings together, and the trace keeps the
+evidence its grade graded. A re-cut moves units and tags only: one that adds, drops, reorders or rewrites a segment is
+your defect, named by segment. With no `claim_recut`, such a run is refused, naming the cut it was counted under and
+your current ones, and it stays in its old cut's cell.
+
 A contestant's pass^k pools per case over the runs of one pass^k cell (`PassHatKCell`): one context (read at
 today's identity version), one template revision (the template's id and the digest of what it measured that
 the run froze, `EvalRun.template_digest`), one definition of each host measure, one apparatus provenance and one
