@@ -920,9 +920,9 @@ class TestAWorkerDeathIsSaid:
         assert overlapped == []
 
 
-def _reaped(pid: int) -> bool:
-    """whether process ``pid`` is gone, its exit collected: by the fork server, which forked it and reaps it, never
-    by the executor. The executor and the pool's watch may not have heard the death yet.
+def _exited(pid: int) -> bool:
+    """whether process ``pid`` is gone, its exit collected by its parent (the fork server, which forked it): what it
+    held, its locks among them, is let go. Not whether the pool can see the exit yet: :func:`_died` is that.
 
     :return: whether it is
     :rtype: bool
@@ -932,6 +932,24 @@ def _reaped(pid: int) -> bool:
     except ProcessLookupError:
         return True
     return False
+
+
+def _died(pid: int) -> bool:
+    """whether worker ``pid`` has died as far as anyone in this process can observe it: its process object, the one
+    the pool's executor holds, says it ended, the fork server having written its exit to the process's sentinel. The
+    pool checks the same sentinel before it gives a job (``a_worker_died``), so a job given after this goes to the
+    replacement. :func:`_exited` turns true a moment sooner (the fork server collects the exit, then writes it), so a
+    test waiting on it could give its job in between, as if the pool were blind to a death it cannot yet see.
+
+    Whether the executor's thread or the pool's watch has heard the death is left open, as it is in production:
+    ``test_a_job_given_after_its_worker_died_unheard_runs_on_the_replacement`` holds both deaf and proves that case.
+
+    :return: whether it has
+    :rtype: bool
+    """
+    # active_children() asks every child process object of this process whether it ended (its sentinel, no wait):
+    # the executor's workers are among them, the same objects the pool reads
+    return pid not in {child.pid for child in multiprocessing.active_children()}
 
 
 class _Deaf:
@@ -1065,7 +1083,7 @@ class TestADeadWorkersPoolIsReplaced:
             store.publish("v2", {TABLE: _table(2)})
             assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
             os.kill(dead, signal.SIGKILL)
-        await _until(lambda: _reaped(dead), "the executor joining its dead worker")
+        await _until(lambda: _died(dead), "the worker's death observable")
 
         assert (await single.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS, "the job ran on a fresh pool"
         assert single.replaced == 1
@@ -1158,7 +1176,7 @@ class TestADeadWorkersPoolIsReplaced:
                 store.publish("v2", {TABLE: _table(2)})
                 assert set(store.versions()) == {"v1", "v2"}, "the idle worker still maps v1"
                 os.kill(dead, signal.SIGKILL)
-            await _until(lambda: _reaped(dead), "the executor joining its dead worker")
+            await _until(lambda: _died(dead), "the worker's death observable")
             (signals / "let-start").touch()
 
             assert (await bounded.run(jobs.column_sum, TABLE, "a")).value == 2 * ROWS, "the job ran on a fresh pool"
@@ -1213,7 +1231,7 @@ class TestADeadWorkersPoolIsReplaced:
             assert _held(store, "v1"), "the third pool's worker still maps v1"
             (signals / "let-start").touch()
 
-            await _until(lambda: _reaped(mapping), "the third pool's worker shut down")
+            await _until(lambda: _exited(mapping), "the third pool's worker shut down")
             await asyncio.to_thread(store.settle)
             assert not _held(store, "v1"), "the third pool's worker let v1 go"
             await asyncio.to_thread(store.publish, "v2", {TABLE: _table(2)})
