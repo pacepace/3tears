@@ -586,14 +586,17 @@ def _free_port() -> int:
 
 
 def _postgres_major(image: str) -> int:
-    """the Postgres major an image tag names: ``pgvector/pgvector:pg16`` and ``postgres:16-alpine`` are 16.
+    """the Postgres major an image tag names: ``pgvector/pgvector:pg16``, ``pgvector/pgvector:1.0.0-pg16@sha256:...``
+    and ``postgres:16-alpine`` are 16.
 
     :param image: the image the test asked for
     :ptype image: str
     :return: the major
     :rtype: int
     """
-    found = re.fullmatch(r"(?:[\w.-]+/)*(?:postgres|pgvector):(?:pg)?(\d+)(?:[.-][\w.-]*)?", image)
+    found = re.fullmatch(
+        r"(?:[\w.-]+/)*(?:postgres|pgvector):(?:[\d.]+-)?(?:pg)?(\d+)(?:[.-][\w.-]*)?(?:@sha256:[0-9a-f]{64})?", image
+    )
     if found is None:
         pytest.fail(
             f"process-mode Postgres stands in for postgres:<major> and pgvector/pgvector:pg<major> images; "

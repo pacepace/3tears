@@ -9,6 +9,19 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: the test database image is pinned; the nearest-read test names its own plan and settings
+
+**Fixed:** 3tears CI's integration job failed every run from 2026-12-08: the floating `pgvector/pgvector:pg16` tag
+moved from pgvector 0.8.7 (Debian 12) to 1.0.0 (Debian 13), and 1.0.0 turns HNSW's iterative scan on by default
+(`hnsw.iterative_scan = strict_order`), so the test's bare pool got 10 of 10 rows where it asserts fewer. The plan was
+the same `Index Scan using m_hnsw` on both. Now the test sets `hnsw.ef_search = 40` and, on its bare pool,
+`hnsw.iterative_scan = off` itself, its table has no index but the HNSW one, and each read asserts its plan walks it.
+New test support: `threetears.core.testing.fixtures.PGVECTOR_IMAGE`, `db_image`'s default, pinned by tag and digest
+(`pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e3…`); CI's `postgres` service runs the same image, held equal by an
+enforcement test. Process mode reads the Postgres major from a pinned reference. Platform pools already send
+`hnsw.iterative_scan = relaxed_order`, so production reads are unchanged on pgvector 1.0.0. Consumers: a suite that
+names `pgvector/pgvector:pg16` itself still floats; use `PGVECTOR_IMAGE`.
+
 ### core: a job given after its shared Arrow worker died, unheard, runs on the replacement
 
 **Fixed:** a `SharedArrowPool` job given while its worker was dead, before the executor's thread or the pool's watch

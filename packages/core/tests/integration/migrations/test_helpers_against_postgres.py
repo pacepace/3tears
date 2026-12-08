@@ -38,6 +38,7 @@ from threetears.core.data.migrations.helpers import (
     replace_check_constraint,
     replace_primary_key,
 )
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 # canonical testcontainer harness; see test-harness-task-01.
 
@@ -47,7 +48,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16 to match the rest of the core integration suite."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 @pytest.fixture(scope="module")
