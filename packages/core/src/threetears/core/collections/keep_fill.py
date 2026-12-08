@@ -46,20 +46,23 @@ import pyarrow.compute as pc
 from threetears.core.collections.copy_key_work import from_ipc, ipc_bytes
 from threetears.core.collections.delta_fold import FoldedTable
 from threetears.core.collections.delta_keep import DeltaKeepRule, has_records
-from threetears.core.collections.keep_record import RUN_SCHEMA, KeepRecord, cover_rows, decision_rows
+from threetears.core.collections.keep_record import (
+    EVERY_STATE_COVER,
+    RUN_SCHEMA,
+    KeepRecord,
+    cover_rows,
+    decision_rows,
+)
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, rail_arrow_types, sql_cast
 from threetears.core.keyset import keyset_scope_pages, keyset_scope_values
 from threetears.core.process_workers import ProcessWorkers
 from threetears.observe import get_logger
 
-#: the exported surface: what a product calls. EVERY_STATE_COVER and the two worker jobs stay importable (the workers
-#: pickle the jobs by name) but are not exported: no caller outside this module uses them.
+#: the exported surface: what a product calls. The two worker jobs stay importable (the workers pickle the jobs by
+#: name) but are not exported: no caller outside this module uses them.
 __all__ = ["FillReport", "fill_decisions"]
 
 log = get_logger(__name__)
-
-#: the cover row of every state that held no rows when a fill of every state ran (``keep_record.COVER_SCHEMA``)
-EVERY_STATE_COVER: Final = "*"
 
 #: what a decision the fill writes says decided it, before its fill run's id
 _DECIDED_BY: Final = "fill:"

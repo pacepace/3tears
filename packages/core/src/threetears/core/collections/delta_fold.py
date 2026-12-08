@@ -210,7 +210,13 @@ from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks, computed_reach
 from threetears.core.ddl.row_epoch import GONE_COLUMN
 from threetears.core.collections.delta_keep import DeltaKeepRule, Removed, has_per_change_form, has_records
-from threetears.core.collections.keep_record import KeepRecord, KeptRecordMissingError, read_cover, read_decisions
+from threetears.core.collections.keep_record import (
+    EVERY_STATE_COVER,
+    KeepRecord,
+    KeptRecordMissingError,
+    read_cover,
+    read_decisions,
+)
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RESET_REASON,
@@ -4776,18 +4782,18 @@ def _refuse_uncovered(table: str, states: Sequence[Any], cover: Any, version: in
     :raises KeptRecordMissingError: for the first state not covered: ``no cover``, or ``rule version N, rule is M``
     """
     current = cover.filter(pc.equal(cover.column("rule_version"), version)).column("state").combine_chunks()
-    if pc.any(pc.equal(current, "*")).as_py():
+    if pc.any(pc.equal(current, EVERY_STATE_COVER)).as_py():
         return
     held = pa.array(states).cast(pa.string())
     missing = held.filter(pc.invert(pc.is_in(held, value_set=current)))
     if len(missing) == 0:
         return
     state = str(missing[0].as_py())
-    named = cover.filter(pc.is_in(cover.column("state"), value_set=pa.array([state, "*"], pa.string())))
+    named = cover.filter(pc.is_in(cover.column("state"), value_set=pa.array([state, EVERY_STATE_COVER], pa.string())))
     if named.num_rows == 0:
         why = "no cover"
     else:
-        # the state's own row first, else the fill's ``*``: the version the record was filled at
+        # the state's own row first, else the fill's every-state row: the version the record was filled at
         own = named.filter(pc.equal(named.column("state"), state))
         why = f"rule version {(own if own.num_rows else named).column('rule_version')[0].as_py()}, rule is {version}"
     raise KeptRecordMissingError(table, state, why, record.fill_command.format(table=table, state=state))

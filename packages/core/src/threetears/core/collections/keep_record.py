@@ -127,6 +127,10 @@ COVER_SCHEMA: Final = pa.schema(
     ]
 )
 
+#: the cover row's state that covers every state with no rows when a fill of every state ran; the fill writes it and
+#: the rebuild's cover check reads it, so both spell it from here
+EVERY_STATE_COVER: Final = "*"
+
 #: a rule's group in one state of one table: the decisions' key up to the run
 GROUP_SCHEMA: Final = pa.schema([field for field in RUN_SCHEMA if field.name not in ("instant", "run_id")])
 
