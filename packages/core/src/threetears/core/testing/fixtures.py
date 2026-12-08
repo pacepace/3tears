@@ -190,7 +190,7 @@ NATS_TEST_IMAGE: Final[str] = "nats:2.14.2-alpine"
 
 #: the Postgres image a test database runs (:func:`db_image`'s default): an exact pgvector release on Postgres 16, by
 #: tag AND digest. The floating ``pgvector/pgvector:pg16`` moved under every run at once on 2026-12-08 (pgvector 0.8.7
-#: on Debian 12, ``484e838076e0``, to 1.0.0 on Debian 13, ``e6d8e5e37ceb``), and 1.0.0 turned HNSW's iterative scan on
+#: on Debian 12 to 1.0.0 on Debian 13), and 1.0.0 turned HNSW's iterative scan on
 #: by default. Move it deliberately, in one commit: take the new tag's digest (``docker buildx imagetools inspect``),
 #: change it here and in ``.github/workflows/ci.yml``'s ``postgres`` service (the enforcement test
 #: ``tests/enforcement/test_testament_image_services.py`` holds the two equal), and run the integration suite on it.

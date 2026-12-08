@@ -13,7 +13,7 @@ table has no other index (no primary key), so the planner has no other path; eve
 (``EXPLAIN``) walks ``m_hnsw``. On PostgreSQL the HNSW settings the scenario rests on are the test's own, never the
 image's: ``hnsw.ef_search = 40`` on every pool, and the bare pool sets ``hnsw.iterative_scan = off``. pgvector 1.0.0
 (2026-12-08) turned the iterative scan on by default (``strict_order``): measured on ``pgvector/pgvector:pg16``
-``e6d8e5e37ceb`` (1.0.0) the bare read got 10 of 10 (3,909 rows filtered), on ``484e838076e0`` (0.8.7) 0 of 10 (40
+the 1.0.0 image the bare read got 10 of 10 (3,909 rows filtered), on the 0.8.7 image 0 of 10 (40
 filtered), the same ``Index Scan using m_hnsw`` plan on both. ``off`` is what a server before 1.0 does, the case the
 platform's setting is there for. The re-sort's cost is budgeted against the same read unwrapped (the hand-written
 statement it was) on the same session.
