@@ -37,6 +37,13 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   naming `ensure_kv_bucket(subject_delete_marker_ttl=)`): it reads the bucket's live setting with
   `NatsKvBucket.limit_marker_ttl()`, one `STREAM.INFO`, which every pod's KV grant carries (the bind's own request),
   so a pod that only binds `leases` is refused too. `KvPrefixWatching` gains `limit_marker_ttl`; the double answers it.
+- `LandedFollow.run()` survives a disconnect: a watch that stops while the client's connection is lost resumes when
+  the client reconnects (the reconnect signal's future, taken before each start; an event, no timer), then catches up
+  (latest per key redelivered, a claim gone in the gap heard ended). A watch failure while the connection lives (a
+  refused grant, a closed client) ends `run()` with that error, raised as itself; the consumer treats an ended `run()`
+  as the pod's fault. `KvPrefixWatching` gains `next_reconnect()` and `connection_lost`, answered by `NatsKvBucket`
+  and the double; `FakeNatsClient.disconnect()` fails every prefix watch until `reconnect()`, and
+  `FakeKvBucket.fail_watches(error)` fails them while connected.
 - `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
   advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
   own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the

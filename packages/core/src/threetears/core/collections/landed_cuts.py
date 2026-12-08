@@ -43,12 +43,13 @@ both watches' pushes counted); a renewal keeps the entry's ``holder`` and ``acqu
 comparison a key:* each watch first replays every key's latest, compared in memory; nothing is called unless a note is
 above what the consumer holds. *A reconnect loses nothing:* the NATS layer's watch catches up after every reconnect
 (each key's latest redelivered, a key gone in the gap reported removed). *No clock of its own:* no timer, poll, sleep
-or TTL here; the only clock is the lease's TTL, enforced by NATS. A watch that fails is started again at once, as
-``TableFollower`` starts its watches again, and after a start a claim seen held and not replayed is heard ended (the
-NATS watch's own catch-up covers one consumer's life). ``watch_prefix`` already retries its consumer and catches up
-after a reconnect, so a watch fails only on a closed connection or a server that keeps ending it: a watch started
-again that fails before it hears anything ends the follow, raised from :meth:`LandedFollow.run` for the caller's
-supervisor, rather than waiting on a timer of its own. Memory is keys and ints: the highest note heard per cut, the
+or TTL here; the only clock is the lease's TTL, enforced by NATS. *A disconnect ends nothing:* ``watch_prefix`` already
+retries its consumer and catches up after a reconnect, and a watch that still stops while the client's connection is
+lost (``KvPrefixWatching.connection_lost``) is started again when the client reconnects -- the reconnect signal's
+future (``next_reconnect``, taken before each start, so a reconnect that races the failure is never missed), an event,
+not a timer; after a start a claim seen held and not replayed is heard ended (the NATS watch's own catch-up covers one
+consumer's life). A watch that fails while the connection lives (a refused grant, a closed client) ends
+:meth:`LandedFollow.run` with that error, for the caller to treat as the pod's fault. Memory is keys and ints: the highest note heard per cut, the
 holding seen per cut, the cuts skipped.
 
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
@@ -239,11 +240,6 @@ Landed = Callable[[CutKey, int], Awaitable[None]]
 #: cut and wakes the pass (an event, a queue's ``put_nowait``); the work is never done in it
 Reclaim = Callable[[CutKey], None]
 
-#: how many times in a row a watch may fail with nothing heard between before the follow ends: the first failure is
-#: started again at once (a consumer the server ended); a second with nothing heard since is a closed connection or a
-#: server that keeps refusing, which no restart here mends and no timer of this module's should wait out
-_FAILURES_TO_END: Final = 2
-
 #: what a follow did, by event: ``landed`` (the consumer told of a note above what it held), ``handed_back`` (a skipped
 #: cut's claim ended short of what this replica wanted and the consumer was told to claim it), ``failed`` (a cut's
 #: callback or read raised; logged, the follow goes on)
@@ -332,15 +328,16 @@ class LandedFollow:
         return self._caught_up == {self._claim_prefix, self._note_prefix}
 
     async def run(self) -> None:
-        """follow the set until cancelled: both watches, each started again at once when it fails (the module says
-        how).
+        """follow the set until cancelled: both watches, each resumed on the client's reconnect when it stops with the
+        connection lost (the module says how). An ended ``run()`` is a fault: the consumer fails loudly.
 
         :return: nothing; it ends only when cancelled, or raises
         :rtype: None
         :raises TypeError: when the leases bucket cannot watch a prefix (a bucket handle that is not 3tears' own)
         :raises KvConfigMismatch: when the leases bucket places no limit markers, so a dead holder's expired claim
             would never be heard
-        :raises KvError: when a watch started again fails before it hears anything (a closed NATS connection)
+        :raises Exception: what a watch raised while the connection lived (a refused grant, a closed client): no
+            reconnect mends it
         """
         claims = await self._watching(self._claims.lease)
         notes = await self._watching(self._notes.lease)
@@ -350,6 +347,9 @@ class LandedFollow:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self._follow(notes, self._note_prefix, self._on_note))
                 group.create_task(self._follow(claims, self._claim_prefix, self._on_claim))
+        except ExceptionGroup as ended:
+            # one watch's fault ends both; raised as itself, so the caller sees the watch's error, not a group
+            raise ended.exceptions[0] from None
         finally:
             self._running = False
             self._caught_up = set()
@@ -387,16 +387,18 @@ class LandedFollow:
     async def _follow(
         self, bucket: KvPrefixWatching, prefix: str, heard: Callable[[str, KvKeyUpdate], Awaitable[None]]
     ) -> None:
-        """one watch, started again at once when it fails; a second failure with nothing heard between is raised. After
-        a start, a cut seen before and not redelivered by the time the watch has caught up is heard as removed (the
-        watch's own catch-up covers only one consumer's life)."""
-        failures = 0
+        """one watch for as long as the follow runs. A watch that fails (or ends) while the connection is lost is
+        started again when the client reconnects; any other failure is raised, ending :meth:`run`. After a start, a cut
+        seen before and not redelivered by the time the watch has caught up is heard as removed (the watch's own
+        catch-up covers only one consumer's life)."""
         while True:
+            # taken BEFORE the watch starts, as the key watch takes its own: a reconnect at any moment of this watch's
+            # life resolves it, so a failure that races the reconnect is restarted at once, never left waiting
+            reconnect = bucket.next_reconnect()
             replayed: set[str] | None = set()
             try:
                 async with aclosing(bucket.watch_prefix(prefix=prefix)) as watch:
                     async for update in watch:
-                        failures = 0
                         if update is None:
                             if replayed is not None:
                                 await self._gone_unseen(prefix, replayed, heard)
@@ -411,29 +413,21 @@ class LandedFollow:
                         await heard(name, update)
             except asyncio.CancelledError:
                 raise
-            # prawduct:allow prawduct/broad-except -- a watch that fails is started again once, and raised on a second
-            # failure with nothing heard between
+            # prawduct:allow prawduct/broad-except -- a watch that fails with the connection lost resumes on the
+            # reconnect; any other failure is raised, ending run()
             except Exception as exc:  # noqa: BLE001
                 self._caught_up.discard(prefix)
-                failures += 1
-                if failures >= _FAILURES_TO_END:
+                if reconnect is None or not _resumable(bucket, reconnect):
                     raise
-                contain(
-                    exc,
-                    log=log,
-                    what="landed follow: a watch failed; starting it again",
-                    extra={"set": self._set, "prefix": prefix},
-                )
+                contain(exc, log=log, what=_RESUMING, extra={"set": self._set, "prefix": prefix})
+                await asyncio.wait({reconnect})
                 continue
             # the watch ended on its own, which a prefix watch never does while its connection lives
             self._caught_up.discard(prefix)
-            failures += 1
-            if failures >= _FAILURES_TO_END:
-                raise RuntimeError(f"landed follow: the watch of {prefix!r} ended twice with nothing heard between")
-            log.warning(
-                "landed follow: a watch ended; starting it again",
-                extra={"extra_data": {"set": self._set, "prefix": prefix}},
-            )
+            if reconnect is None or not _resumable(bucket, reconnect):
+                raise RuntimeError(f"landed follow: the watch of {prefix!r} ended while its connection lives")
+            log.warning(_RESUMING, extra={"extra_data": {"set": self._set, "prefix": prefix}})
+            await asyncio.wait({reconnect})
 
     async def _gone_unseen(
         self, prefix: str, replayed: set[str], heard: Callable[[str, KvKeyUpdate], Awaitable[None]]
@@ -590,6 +584,18 @@ class LandedFollow:
         bucket = await self._claims.lease.bucket()
         key = self._claims.lease.stored_key(cut_lease_key(cut, self._claims.key_prefix))
         return await bucket.get_entry(key=key) is None
+
+
+#: what the follow logs when a watch stopped with the connection lost
+_RESUMING: Final = "landed follow: a watch stopped with the connection lost; it resumes when the client reconnects"
+
+
+def _resumable(bucket: KvPrefixWatching, reconnect: asyncio.Future[None]) -> bool:
+    """whether a watch that stopped is mended by a reconnect: one came during its life (``reconnect`` done, so it is
+    started again at once), or the connection is down and one will come. Connected, or closed for good, nothing will:
+    no timer of this module's waits that out. The follow waits with ``asyncio.wait``, which never cancels the shared
+    future, even when the follow's own task is."""
+    return reconnect.done() or bucket.connection_lost
 
 
 def _cut_of(key: str, prefix: str) -> str | None:

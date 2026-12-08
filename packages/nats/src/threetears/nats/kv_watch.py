@@ -16,6 +16,7 @@ key and the server checks it against the body.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
@@ -107,8 +108,32 @@ class KvPrefixWatching(Protocol):
 
     It also answers whether the bucket places the server's limit markers (:meth:`limit_marker_ttl`): a follower that
     must hear a key expire refuses a bucket without them at its start, where a process that only binds the bucket can
-    still read its stream's configuration (the bind's own ``STREAM.INFO``).
+    still read its stream's configuration (the bind's own ``STREAM.INFO``). And it tells a follower about its
+    connection (:meth:`next_reconnect`, :attr:`connection_lost`), so a follower whose watch failed while the connection
+    was down resumes on the reconnect itself -- an event, never a timer -- and ends only on a failure that is not a lost
+    connection.
     """
+
+    def next_reconnect(self) -> asyncio.Future[None] | None:
+        """the future the client's next reconnect resolves (every caller before it gets the same one); ``None`` for a
+        handle no client tells of its reconnects. Take it before starting a watch, as the key watch takes its own: a
+        reconnect at any moment of that watch's life then resolves it. Wait on it with ``asyncio.wait``, which never
+        cancels it (it is shared).
+
+        :return: the future, or ``None``
+        :rtype: asyncio.Future[None] | None
+        """
+        ...
+
+    @property
+    def connection_lost(self) -> bool:
+        """whether the client's connection is down and the client is reconnecting; ``False`` while connected, and
+        once the client is closed for good (no reconnect will come).
+
+        :return: ``True`` while a reconnect is awaited
+        :rtype: bool
+        """
+        ...
 
     async def limit_marker_ttl(self) -> timedelta | None:
         """the lifetime of the markers the server places when a key goes by age (``subject_delete_marker_ttl``), as

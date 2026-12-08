@@ -26,7 +26,7 @@ from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError, NoStream
 
 from threetears.nats import KvError, NatsKvBucket
 from threetears.nats.errors import PublishTimeoutError
-from threetears.nats.kv import KvTimings
+from threetears.nats.kv import KvTimings, ReconnectSignal
 
 #: a bucket whose operations give up after 50ms, so a test of a wedged broker spends milliseconds.
 _FAST_OPS = KvTimings(op_timeout_seconds=0.05)
@@ -656,6 +656,41 @@ class TestLimitMarkerTtl:
         js = _StreamInfoJetStream(error=NatsTimeoutError())
         with pytest.raises(KvError, match="stream info failed"):
             await _bucket_over(js).limit_marker_ttl()
+
+
+class TestReconnectTold:
+    """a follower of the bucket hears the client's reconnects through the handle, and whether one is awaited."""
+
+    @staticmethod
+    def _bucket(*, connected: bool, closed: bool, reconnects: ReconnectSignal | None) -> NatsKvBucket:
+        client = MagicMock(is_closed=closed, raw=MagicMock(is_connected=connected))
+        return NatsKvBucket(
+            client=client,
+            full_name="3tears-tests",
+            kv=_FakeKv(),  # type: ignore[arg-type]
+            ttl=timedelta(seconds=60),
+            reconnects=reconnects,
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_future_handed_out_is_the_client_signal_s_and_its_reconnect_resolves_it(self) -> None:
+        signal = ReconnectSignal()
+        bucket = self._bucket(connected=True, closed=False, reconnects=signal)
+        waiting = bucket.next_reconnect()
+        assert waiting is not None and waiting is signal.next_reconnect() and not waiting.done()
+        signal.reconnected()
+        assert waiting.done()
+
+    def test_a_handle_no_client_tells_hands_out_nothing(self) -> None:
+        assert self._bucket(connected=True, closed=False, reconnects=None).next_reconnect() is None
+
+    @pytest.mark.parametrize(
+        ("connected", "closed", "lost"), [(True, False, False), (False, False, True), (False, True, False)]
+    )
+    def test_the_connection_is_lost_only_while_down_and_not_closed_for_good(
+        self, connected: bool, closed: bool, lost: bool
+    ) -> None:
+        assert self._bucket(connected=connected, closed=closed, reconnects=None).connection_lost is lost
 
 
 @pytest.mark.asyncio

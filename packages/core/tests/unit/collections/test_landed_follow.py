@@ -1,7 +1,8 @@
 """``landed_cuts.LandedFollow``: a replica that skipped a claimed cut hears the holder land it, and when the holder
 releases without landing what it wanted, or dies, the follow hands the cut back (``reclaim``) exactly once and the
 replica's next pass claims it through the same ``CutClaims``; a normal landing hands nothing back, renewals cost
-nothing, a late start acts only on newer notes, and a reconnect loses nothing. The world (one leases bucket declared
+nothing, a late start acts only on newer notes, a reconnect loses nothing, a disconnect ends nothing (the follow resumes
+on the reconnect), and a watch failure while connected ends ``run()`` with the error. The world (one leases bucket declared
 with limit markers, one volume, real writers): ``landed_world``.
 
 The holder is replica ``pod-a``; ``pod-b`` skipped the cut (``Outcome.HELD_ELSEWHERE``) and follows the set. A dead
@@ -22,7 +23,7 @@ from packages.core.tests.unit.collections.landed_world import SET, Replica, Worl
 from threetears.core.collections.cut_claims import CutClaims, CutKey, cut_lease_key
 from threetears.core.collections.landed_cuts import LandedFollow
 from threetears.core.testing.kv import FakeNatsClient
-from threetears.nats.errors import KvConfigMismatch
+from threetears.nats.errors import KvConfigMismatch, KvError
 from threetears.nats.kv import KvBucketLike
 
 _WANTED = {"items": "i:2"}
@@ -188,6 +189,78 @@ async def test_a_reconnect_mid_hold_loses_neither_the_landing_nor_the_end(tmp_pa
             await asyncio.sleep(0.05)
     assert b.landed == [(cut("TX"), 1)]
     assert b.reclaimed == [], "a landing heard at the catch-up handed the cut back"
+
+
+async def test_a_disconnect_stops_nothing_and_the_reconnect_catches_up_the_landing_and_the_end(tmp_path: Path) -> None:
+    async with world(tmp_path) as at:
+        for name in ("TX", "PA"):
+            await at.list_at(cut(name), {"items": "i:1"})
+        gate = asyncio.Event()
+        a, b = Replica("pod-a", at, gate=gate), Replica("pod-b", at)
+        b.versions[cut("TX")] = 0
+        follow = b.follow()
+        task = asyncio.create_task(follow.run())
+        try:
+            await until(lambda: follow.caught_up, "the follow caught up")
+            work = asyncio.create_task(a.pass_over({cut("TX"): _WANTED}))
+            await asyncio.wait_for(a.started.wait(), timeout=10)
+            other = await a.lease.acquire(cut_lease_key(cut("PA")), ttl_seconds=30, max_wait_seconds=0)
+            await b.pass_over({cut("TX"): _WANTED, cut("PA"): _WANTED})
+            # the skipper's connection drops: both watches fail, and the follow waits for the reconnect
+            at.client.disconnect()
+            await until(lambda: not follow.caught_up, "the watches stopped")
+            # meanwhile the holder lands one cut and lets the other go without landing it
+            gate.set()
+            await work
+            await other.release()
+            await asyncio.sleep(0.05)
+            assert not task.done(), "a lost connection ended the follow"
+            assert b.landed == [] and b.reclaimed == []
+            await at.client.reconnect()
+            await until(lambda: bool(b.landed) and bool(b.reclaimed), "the catch-up was heard")
+            assert follow.caught_up and not task.done()
+            # and it goes on hearing what happens next
+            await a.notes.announce(cut("PA"), 7)
+            await until(lambda: (cut("PA"), 7) in b.landed, "a note after the reconnect was heard")
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert b.landed == [(cut("TX"), 1), (cut("PA"), 7)]
+    assert b.reclaimed == [cut("PA")], "the end lost in the gap was not handed back exactly once"
+
+
+async def test_a_watch_failure_while_connected_ends_run_with_the_error(tmp_path: Path) -> None:
+    async with world(tmp_path) as at:
+        b = Replica("pod-b", at)
+        follow = b.follow()
+        task = asyncio.create_task(follow.run())
+        try:
+            await until(lambda: follow.caught_up, "the follow caught up")
+            at.bucket.fail_watches(KvError("permissions violation for subscription"))
+            with pytest.raises(KvError, match="permissions violation"):
+                await asyncio.wait_for(task, timeout=10)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_watch_failure_after_a_reconnect_restarts_the_watch_at_once(tmp_path: Path) -> None:
+    async with world(tmp_path) as at:
+        b = Replica("pod-b", at)
+        follow = b.follow()
+        task = asyncio.create_task(follow.run())
+        try:
+            await until(lambda: follow.caught_up, "the follow caught up")
+            # a reconnect during the watches' life, then a failure it caused: started again, not ended
+            await at.client.reconnect()
+            at.bucket.fail_watches(KvError("the consumer went with the old connection"))
+            await b.notes.announce(cut("TX"), 2)
+            await until(lambda: bool(b.landed), "the restarted watch heard a note")
+            assert not task.done()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert b.landed == [(cut("TX"), 2)]
 
 
 async def test_a_fault_in_one_cut_s_callback_fails_that_cut_and_the_follow_goes_on(tmp_path: Path) -> None:

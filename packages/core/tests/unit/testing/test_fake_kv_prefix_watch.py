@@ -17,6 +17,7 @@ from datetime import timedelta
 import pytest
 
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
+from threetears.nats.errors import KvError
 from threetears.nats.kv import KvDeclaring
 from threetears.nats.kv_watch import KvKeyUpdate, KvPrefixWatching
 
@@ -176,3 +177,38 @@ async def test_the_declaration_turns_limit_markers_on_and_never_off() -> None:
 async def test_a_marker_lifetime_under_a_second_is_refused() -> None:
     with pytest.raises(ValueError, match="at least one second"):
         await FakeNatsClient().ensure_kv_bucket(name="leases", subject_delete_marker_ttl=timedelta(milliseconds=500))
+
+
+async def test_a_disconnect_fails_every_prefix_watch_and_the_reconnect_resolves_the_future_taken_before() -> None:
+    client = FakeNatsClient()
+    bucket = await client.kv_bucket(name="leases")
+    reconnect = bucket.next_reconnect()
+    assert bucket.next_reconnect() is reconnect, "callers before one reconnect got different futures"
+    async with _reading(bucket.watch_prefix(prefix="s.")) as watch:
+        assert await watch.next() is None
+        client.disconnect()
+        assert bucket.connection_lost
+        with pytest.raises(KvError, match="connection was lost"):
+            await watch.next()
+    assert not reconnect.done()
+    await client.reconnect()
+    assert reconnect.done() and not bucket.connection_lost
+    assert bucket.next_reconnect() is not reconnect
+
+
+async def test_fail_watches_fails_each_open_prefix_watch_with_the_error_given() -> None:
+    bucket = FakeKvBucket("t-pw")
+    async with _reading(bucket.watch_prefix(prefix="s.")) as watch:
+        assert await watch.next() is None
+        bucket.fail_watches(KvError("permissions violation"))
+        with pytest.raises(KvError, match="permissions violation"):
+            await watch.next()
+    assert not bucket.connection_lost
+
+
+async def test_the_double_answers_its_limit_marker_setting_as_the_server_would() -> None:
+    client = FakeNatsClient()
+    marked = await client.ensure_kv_bucket(name="leases", subject_delete_marker_ttl=timedelta(seconds=5))
+    plain = await client.kv_bucket(name="other")
+    assert await marked.limit_marker_ttl() == timedelta(seconds=5)
+    assert await plain.limit_marker_ttl() is None
