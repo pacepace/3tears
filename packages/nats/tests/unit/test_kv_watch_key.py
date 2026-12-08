@@ -26,6 +26,7 @@ from nats.aio.msg import Msg
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 
 from threetears.nats import KvError, NatsKvBucket
+from threetears.nats.kv import ReconnectSignal
 from threetears.nats.kv_watch import KvKeyUpdate, KvKeyWatching
 
 _BUCKET = "3tears-dv"
@@ -836,3 +837,101 @@ class TestAServerMarkerIsARemoval:
 
         assert updates == [KvKeyUpdate(key=_KEY, value=b"", revision=7)]
         assert not updates[0].deleted
+
+
+# parity-exempt: the scripted JetStream context above, each consumer created reporting its own pending count
+class _PendingPerConsumer(_JetStream):
+    def __init__(self, log: list[str], pendings: list[int]) -> None:
+        super().__init__(log)
+        self.pendings = list(pendings)
+
+    async def add_consumer(self, stream: str, config: ConsumerConfig) -> object:
+        await super().add_consumer(stream, config)
+        return _ConsumerInfo(num_pending=self.pendings.pop(0))
+
+
+class TestAReconnectCatchesTheWatchUp:
+    """a consumer acknowledges nothing, so what the server pushed while the connection was down is never sent again,
+    and a blip short enough to keep the consumer brings its heartbeats back: the watch would never notice. The
+    client's reconnect ends the consumer at once -- no heartbeat waited out, no timer -- and the replacement
+    redelivers each key's latest message."""
+
+    async def test_watch_key_hears_the_write_the_blip_lost(self) -> None:
+        signal = ReconnectSignal()
+        log: list[str] = []
+        # the first consumer delivers the value, then nothing: the write of b"4" was pushed while the connection was
+        # down, and its heartbeats carry on after it, so nothing but the reconnect says anything was lost
+        raw = _Raw([[_delivered(b"3", sequence=7)], [_delivered(b"4", sequence=8)]], log)
+        js = _JetStream(log)
+        bucket = NatsKvBucket(
+            client=_Client(raw, js),  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=_ForbiddenKv(),  # type: ignore[arg-type]
+            ttl=None,
+            reconnects=signal,
+        )
+
+        # a heartbeat far longer than the test's budget: only the reconnect can replace the consumer
+        async with aclosing(bucket.watch_key(key=_KEY, heartbeat=timedelta(seconds=30))) as watch:
+            assert await asyncio.wait_for(anext(watch), timeout=2) == KvKeyUpdate(key=_KEY, value=b"3", revision=7)
+            signal.reconnected()
+            assert await asyncio.wait_for(anext(watch), timeout=2) == KvKeyUpdate(key=_KEY, value=b"4", revision=8)
+
+        assert len(js.creates) == 2
+        assert raw.inboxes[0].unsubscribed
+
+    async def test_watch_prefix_hears_a_key_that_went_during_the_blip(self) -> None:
+        """the key expired and its marker lapsed while the connection was down: the replacement no longer delivers
+        it, and the watch says it went once it has caught up again."""
+        signal = ReconnectSignal()
+        log: list[str] = []
+        raw = _Raw(
+            [
+                [_prefixed("a", b"1", sequence=1), _prefixed("b", b"2", sequence=2)],
+                [_prefixed("a", b"1", sequence=1)],
+            ],
+            log,
+        )
+        js = _PendingPerConsumer(log, [2, 1])
+        bucket = NatsKvBucket(
+            client=_Client(raw, js),  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=_ForbiddenKv(),  # type: ignore[arg-type]
+            ttl=None,
+            reconnects=signal,
+        )
+
+        async with aclosing(bucket.watch_prefix(prefix="snap.", heartbeat=timedelta(seconds=30))) as watch:
+            first = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(3)]
+            signal.reconnected()
+            after = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(2)]
+
+        assert first == [
+            KvKeyUpdate(key="snap.a", value=b"1", revision=1),
+            KvKeyUpdate(key="snap.b", value=b"2", revision=2),
+            None,
+        ]
+        # a's redelivery is the message already yielded, and is not yielded again
+        assert after == [KvKeyUpdate(key="snap.b", value=None, revision=0), None]
+        assert len(js.creates) == 2
+
+    async def test_a_reconnect_before_any_watch_ends_nothing(self) -> None:
+        """the signal resolves the reconnect it was taken for: a consumer made after it waits for the next one."""
+        signal = ReconnectSignal()
+        signal.reconnected()
+        log: list[str] = []
+        js = _JetStream(log)
+        bucket = NatsKvBucket(
+            client=_Client(_Raw([[_delivered(b"3", sequence=7)]], log), js),  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=_ForbiddenKv(),  # type: ignore[arg-type]
+            ttl=None,
+            reconnects=signal,
+        )
+
+        updates = await asyncio.wait_for(
+            _take(bucket.watch_key(key=_KEY, heartbeat=timedelta(seconds=30)), 1), timeout=2
+        )
+
+        assert updates == [KvKeyUpdate(key=_KEY, value=b"3", revision=7)]
+        assert len(js.creates) == 1

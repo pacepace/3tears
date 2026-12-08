@@ -154,6 +154,7 @@ from threetears.nats.kv import (
     DEFAULT_KV_TIMINGS,
     NatsChangeLog,
     NatsKvBucket,
+    ReconnectSignal,
     build_kv_stream_config,
     marker_ttl_seconds,
     reconcile_kv_stream,
@@ -3339,6 +3340,7 @@ class NatsClient:
         "_refilling",
         "_pull_consumers",
         "_restoration",
+        "_reconnect_signal",
     )
 
     def __init__(
@@ -3430,6 +3432,9 @@ class NatsClient:
         # (wired in :meth:`connect` to a dispatcher that fans out to this list), so the wrapper owns
         # the fan-out here. :meth:`connect` rebinds this to the same holder the dispatcher closes over.
         self._reconnect_callbacks = _ReconnectHooks()
+        # told of every reconnect of the current connection (:meth:`_announce_reconnect`), and handed to every KV
+        # bucket this client opens, so each key watch on it replaces its consumer and catches up
+        self._reconnect_signal = ReconnectSignal()
         # the liveness signals (:meth:`is_healthy`) and refused subjects (:meth:`publish_refused_since`);
         # :meth:`connect` rebinds this to the one its connections' error/reconnect dispatchers write, so
         # the counts reflect the live connection
@@ -3657,7 +3662,7 @@ class NatsClient:
         # before anything registered later runs against it. it only starts a task, so it never
         # holds up the hooks after it.
         hooks = client._reconnect_callbacks
-        hooks.held = (client._restore_after_reconnect, *hooks.held)
+        hooks.held = (client._restore_after_reconnect, client._announce_reconnect, *hooks.held)
         return client
 
     def add_reconnect_callback(self, callback: ReconnectCallback) -> None:
@@ -3682,6 +3687,20 @@ class NatsClient:
         """
         hooks = self._reconnect_callbacks
         hooks.held = (*hooks.held, callback)
+
+    async def _announce_reconnect(self) -> None:
+        """tell every key watch on this client's buckets that the current connection reconnected; registered by
+        :meth:`connect`, beside the restoration.
+
+        A key watch's consumer acknowledges nothing (``AckPolicy.NONE``), so a message the server pushed while the
+        connection was down is counted delivered and never sent again; a blip short enough to keep the consumer
+        alive brings its heartbeats back and the watch would never notice. On this, each watch replaces its
+        consumer, which redelivers every watched key's latest message (:meth:`NatsKvBucket.watch_prefix`).
+
+        :return: nothing
+        :rtype: None
+        """
+        self._reconnect_signal.reconnected()
 
     async def _restore_after_reconnect(self) -> None:
         """start putting back what a NATS restart may have wiped; registered first by :meth:`connect`.
@@ -6216,6 +6235,7 @@ class NatsClient:
                 direct=direct,
                 timings=self._kv_timings if self._kv_timings is not None else DEFAULT_KV_TIMINGS,
                 replicas=replicas,
+                reconnects=self._reconnect_signal,
             )
             self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         return bucket
@@ -6463,6 +6483,7 @@ class NatsClient:
                 max_bytes=max_bytes,
                 replicas=replicas,
                 subject_delete_marker_ttl=subject_delete_marker_ttl,
+                reconnects=self._reconnect_signal,
             )
             self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         if create_if_missing:

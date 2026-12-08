@@ -28,6 +28,7 @@ from nats.js.api import StorageType, StreamConfig
 from nats.js.errors import APIError, BadRequestError, NotFoundError
 
 from threetears.nats import NatsClient, Subjects, set_default_namespace
+from threetears.observe import cancel_and_wait
 from threetears.nats.kv import build_kv_stream_config
 
 _NS = "3tears"
@@ -1292,3 +1293,40 @@ async def test_a_stream_on_its_declared_storage_takes_its_declared_bound() -> No
     live = server.streams[f"{_NS}-audit"]
     assert (live.storage, live.max_age, live.max_bytes) == (StorageType.MEMORY, 604800.0, 1024)
     await client.shutdown()
+
+
+# parity-exempt: the deliver inbox of a key watch's consumer on a connection that delivers nothing; the watch calls next_msg and unsubscribe
+class _SilentInbox:
+    async def next_msg(self, timeout: float) -> Any:
+        await asyncio.sleep(timeout)
+        raise TimeoutError
+
+    async def unsubscribe(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_replaces_every_key_watchs_consumer() -> None:
+    """a key watch's consumer acknowledges nothing, so a push lost while the connection was down is never sent again;
+    the client's reconnect hook is what tells the watch to replace its consumer and catch up."""
+    server = _ScriptedServer()
+    client, reconnected = await _connected(server)
+    raw = client.raw
+    raw.new_inbox = MagicMock(return_value="_INBOX.watch")
+    raw.subscribe = AsyncMock(return_value=_SilentInbox())
+    bucket = await client.kv_bucket(name="leases", history=1)
+
+    async def _watch() -> None:
+        async for _update in bucket.watch_key(key="claim.cut-1", heartbeat=timedelta(seconds=30)):
+            pass
+
+    watching = asyncio.create_task(_watch())
+    try:
+        await _until(lambda: raw.subscribe.await_count == 1)
+        assert (f"KV_{_NS}-leases", None) in server.consumers, "the watch created no consumer on the bucket"
+        await reconnected()
+        # a heartbeat far longer than the settle budget: only the reconnect can have replaced the consumer
+        await _until(lambda: raw.subscribe.await_count == 2)
+    finally:
+        await cancel_and_wait(watching)
+        await client.shutdown()

@@ -72,7 +72,7 @@ from nats.js.errors import (
 )
 from nats.js.errors import NoStreamResponseError as NatsNoStreamResponseError
 from nats.js.errors import NotFoundError as NatsNotFoundError
-from threetears.observe import BuildOnce, contain, get_logger
+from threetears.observe import BuildOnce, cancel_and_wait, contain, get_logger
 from threetears.observe.resilience import retry_bounded
 
 from threetears.nats.diagnostics import kv_grant_remedy, kv_timeout_remedy
@@ -1850,6 +1850,48 @@ async def _bind_kv_handle(
     return _KvHandleBinding(kv=opening.kv, entry_ttl=entry_ttl, bound_to=bound_to, created=opening.created)
 
 
+class ReconnectSignal:
+    """told of each reconnect of a client's current connection; hands each key watch a future for the next one.
+
+    :class:`threetears.nats.NatsClient` owns one, fires it from its reconnect hook, and gives it to every bucket it
+    opens. A key watch takes the future when it creates a consumer and ends that consumer when it resolves, so the
+    replacement redelivers each watched key's latest message: nothing heard on a timer or by asking, and the future
+    resolves once for every watch waiting on it.
+
+    **Why a watch needs it.** Its consumer acknowledges nothing (``AckPolicy.NONE``): a message the server pushed
+    while the connection was down is counted delivered and never sent again. A blip shorter than the consumer's
+    inactivity threshold keeps the consumer, and its heartbeats resume, so the missed-heartbeat replacement never
+    runs and the watcher would never hear of a key that changed -- or expired -- in the gap.
+    """
+
+    __slots__ = ("_next",)
+
+    def __init__(self) -> None:
+        self._next: asyncio.Future[None] | None = None
+
+    def next_reconnect(self) -> asyncio.Future[None]:
+        """the future the next reconnect resolves; every caller before it gets the same one.
+
+        :return: a future, resolved with ``None`` at the next reconnect
+        :rtype: asyncio.Future[None]
+        """
+        pending = self._next
+        if pending is None or pending.done():
+            pending = asyncio.get_running_loop().create_future()
+            self._next = pending
+        return pending
+
+    def reconnected(self) -> None:
+        """resolve the pending future: the connection just reconnected.
+
+        :return: nothing
+        :rtype: None
+        """
+        pending, self._next = self._next, None
+        if pending is not None and not pending.done():
+            pending.set_result(None)
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class AgedMarkerPurge:
     """what one page of :meth:`NatsKvBucket.purge_aged_removal_markers` read and purged.
@@ -1911,6 +1953,9 @@ class NatsKvBucket:
     :param subject_delete_marker_ttl: the lifetime of the server's limit markers as declared, kept for a
         self-heal re-open; ``None`` for not asked
     :ptype subject_delete_marker_ttl: timedelta | None
+    :param reconnects: told of every reconnect of the client's connection, so each key watch catches up after one;
+        ``None`` for a handle no client tells
+    :ptype reconnects: ReconnectSignal | None
     """
 
     __slots__ = (
@@ -1927,6 +1972,7 @@ class NatsKvBucket:
         "_max_bytes",
         "_on_recreated",
         "_owns_bucket",
+        "_reconnects",
         "_replicas",
         "_storage",
         "_timings",
@@ -1953,8 +1999,12 @@ class NatsKvBucket:
         max_bytes: int | None = None,
         replicas: int | None = None,
         subject_delete_marker_ttl: timedelta | None = None,
+        reconnects: ReconnectSignal | None = None,
     ) -> None:
         self._client = client
+        # each key watch ends its consumer at the client's next reconnect and catches up (ReconnectSignal); None for a
+        # handle no client tells, whose watches replace a consumer only when it goes quiet or the server ends it
+        self._reconnects = reconnects
         # retained for self-heal with the rest of the shape: a re-open that forgot it would recreate a wiped
         # memory bucket with no limit markers, and every watcher of it would stop hearing that a key expired
         self._marker_ttl = subject_delete_marker_ttl
@@ -2039,6 +2089,7 @@ class NatsKvBucket:
         max_bytes: int | None = None,
         replicas: int | None = None,
         subject_delete_marker_ttl: timedelta | None = None,
+        reconnects: ReconnectSignal | None = None,
     ) -> NatsKvBucket:
         """open, create or reconcile a JetStream KV bucket.
 
@@ -2090,6 +2141,8 @@ class NatsKvBucket:
         :param subject_delete_marker_ttl: turn on the server's limit markers with this lifetime
             (:func:`build_kv_stream_config`); ``None`` asks for none. only a declaring open sets it
         :ptype subject_delete_marker_ttl: timedelta | None
+        :param reconnects: the client's reconnect signal, which every key watch on the handle follows
+        :ptype reconnects: ReconnectSignal | None
         :return: ready bucket
         :rtype: NatsKvBucket
         :raises ValueError: if ``owns_bucket`` is asked of a bind-only open or a file bucket, or
@@ -2135,6 +2188,7 @@ class NatsKvBucket:
             max_bytes=max_bytes,
             replicas=replicas,
             subject_delete_marker_ttl=subject_delete_marker_ttl,
+            reconnects=reconnects,
         )
 
     # ------------------------------------------------------------------
@@ -2938,6 +2992,7 @@ class NatsKvBucket:
                 retry=retry,
                 op_timeout_seconds=self._timings.op_timeout_seconds,
                 absence=absence,
+                reconnects=self._reconnects,
             )
             if consumer is None:
                 await asyncio.sleep(retry.total_seconds())
@@ -3014,6 +3069,7 @@ class NatsKvBucket:
                 retry=retry,
                 op_timeout_seconds=self._timings.op_timeout_seconds,
                 absence=absence,
+                reconnects=self._reconnects,
             )
             if consumer is None:
                 await asyncio.sleep(retry.total_seconds())
@@ -3405,6 +3461,9 @@ class _KeyWatchConsumer:
     :param pending: how many messages the consumer held for delivery when it was created -- the
         latest message of each matching key, which a prefix watch counts down to know it has caught up
     :ptype pending: int
+    :param reconnected: resolved at the client's first reconnect after this consumer's create began, which ends
+        :meth:`updates` so the caller replaces it (:class:`ReconnectSignal`); ``None`` for no such signal
+    :ptype reconnected: asyncio.Future[None] | None
     """
 
     __slots__ = (
@@ -3413,6 +3472,7 @@ class _KeyWatchConsumer:
         "_heartbeat",
         "_name",
         "_pending",
+        "_reconnected",
         "_stream",
         "_subject",
         "_subscription",
@@ -3428,7 +3488,9 @@ class _KeyWatchConsumer:
         heartbeat: timedelta,
         client: KvStreamClient,
         pending: int = 0,
+        reconnected: asyncio.Future[None] | None = None,
     ) -> None:
+        self._reconnected = reconnected
         self._subscription = subscription
         self._name = name
         self._stream = stream
@@ -3468,6 +3530,7 @@ class _KeyWatchConsumer:
         op_timeout_seconds: float,
         absence: _StreamAbsence,
         start_seq: int | None = None,
+        reconnects: ReconnectSignal | None = None,
     ) -> _KeyWatchConsumer | None:
         """subscribe a fresh inbox, then create a freshly named consumer delivering to it.
 
@@ -3496,6 +3559,9 @@ class _KeyWatchConsumer:
         :param start_seq: deliver every message from this stream sequence on, instead of each subject's
             latest; for a bounded read of a key's records after a mark
         :ptype start_seq: int | None
+        :param reconnects: the client's reconnect signal; the consumer ends at the first reconnect after this
+            create begins, so its replacement catches up on whatever the reconnect lost
+        :ptype reconnects: ReconnectSignal | None
         :return: the consumer, or ``None`` when it could not be created
         :rtype: _KeyWatchConsumer | None
         :raises KvError: when the NATS connection is closed
@@ -3503,6 +3569,9 @@ class _KeyWatchConsumer:
         raw = client.raw
         if raw.is_closed:
             raise KvError(f"cannot watch {subject}: the NATS connection is closed")
+        # taken BEFORE the inbox and the create: a reconnect while the consumer is being made may already have lost
+        # one of its first deliveries, so that one ends it too
+        reconnected = reconnects.next_reconnect() if reconnects is not None else None
         name = random_consumer_name(_KEY_WATCH_CONSUMER_PREFIX)
         inbox = raw.new_inbox()
         # sender-posture: own-consumer -- an update counts only with the watch consumer's own ack reply
@@ -3534,6 +3603,7 @@ class _KeyWatchConsumer:
                 heartbeat=heartbeat,
                 client=client,
                 pending=int(getattr(info, "num_pending", 0) or 0),
+                reconnected=reconnected,
             )
         # NOSILENT: logged -- an absent bucket by the watch's absence record, anything else naming the
         # grant to check; the caller pauses and creates another
@@ -3588,7 +3658,7 @@ class _KeyWatchConsumer:
             try:
                 if remaining <= 0.0:
                     raise TimeoutError
-                msg = await self._subscription.next_msg(timeout=remaining)
+                msg = await self._next_unless_reconnected(remaining)
             except _NatsConnectionClosedError as exc:
                 if self._client.is_closed:
                     raise KvError(f"key watch on {self._subject} ended: the NATS connection is closed") from exc
@@ -3609,6 +3679,17 @@ class _KeyWatchConsumer:
                     self._name,
                     self._subject,
                     _KEY_WATCH_MISSED_HEARTBEATS,
+                    extra={"extra_data": {"subject": self._subject, "consumer": self._name}},
+                )
+                return
+            if msg is None:
+                # the connection reconnected: what the server pushed while it was down is lost for good (nothing is
+                # acknowledged, so nothing is sent again). the caller replaces the consumer, and the replacement
+                # redelivers each watched key's latest message, which catches the watch up
+                log.info(
+                    "key watch consumer %s on %s: the connection reconnected; replacing it to catch up",
+                    self._name,
+                    self._subject,
                     extra={"extra_data": {"subject": self._subject, "consumer": self._name}},
                 )
                 return
@@ -3658,6 +3739,37 @@ class _KeyWatchConsumer:
             yield self._update_of(
                 msg, key=key if key is not None else msg.subject[len(key_prefix) :], revision=revision
             )
+
+    async def _next_unless_reconnected(self, timeout: float) -> Msg | None:
+        """the inbox's next frame, or ``None`` once the client has reconnected since this consumer was created.
+
+        Waits on the reconnect itself beside the inbox, so a reconnect ends the wait at once -- not at the next
+        heartbeat, and not after a timer. With no signal it is the inbox's ``next_msg`` alone.
+
+        :param timeout: the most seconds to wait for a frame
+        :ptype timeout: float
+        :return: the frame, or ``None`` when the connection has reconnected
+        :rtype: Msg | None
+        :raises TimeoutError: when no frame arrived within ``timeout``
+        :raises nats.errors.ConnectionClosedError: when the consumer's connection closed
+        """
+        reconnected = self._reconnected
+        if reconnected is None:
+            msg: Msg = await self._subscription.next_msg(timeout=timeout)
+            return msg
+        if reconnected.done():
+            return None
+        # one task a frame: a watch hears a few frames a heartbeat, so this is never a hot path
+        receiving = asyncio.create_task(self._subscription.next_msg(timeout=timeout))
+        try:
+            await asyncio.wait({receiving, reconnected}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if not receiving.done():
+                await cancel_and_wait(receiving)
+        if receiving.done() and not receiving.cancelled():
+            # a frame that arrived with the reconnect is still this consumer's: yielded, and the next wait ends it
+            return receiving.result()
+        return None
 
     @staticmethod
     def _update_of(msg: Msg, *, key: str, revision: int) -> KvKeyUpdate:

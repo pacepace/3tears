@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: a key watch catches up after every reconnect
+
+A key watch's consumer acknowledges nothing, so a message the server pushed while the connection was down is counted
+delivered and never sent again; a blip short enough to keep the consumer brings its heartbeats back, and the watch
+only ever replaced a consumer that went quiet or that the server ended. Now the client's reconnect hook ends every
+`watch_key` / `watch_prefix` consumer on its buckets at once, and the replacement redelivers each key's latest message:
+a changed value is yielded, a key gone in the gap is yielded as deleted once the prefix watch has caught up, and what
+was already yielded is not yielded again -- the path a lost consumer already took. No timer, no polling.
+
+**Consumers:** nothing to change. A bucket handle built by hand (not through `NatsClient`) has no reconnect signal and
+behaves as before.
+
 ### nats: a marker the server placed reads as a removal everywhere, a key watch included
 
 A marker the SERVER writes when a key goes by age (`Nats-Marker-Reason: MaxAge`; `Purge`, `Remove` from a later
