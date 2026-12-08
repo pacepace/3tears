@@ -29,6 +29,7 @@ from threetears.core.collections.delta_files import (
     key_text_table,
     read_delta_file_key_scopes,
     read_delta_file_keys,
+    read_delta_file_states,
     read_delta_table,
     read_delta_table_checked,
 )
@@ -50,6 +51,9 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 
 __all__ = [
     "held_files_job",
+    "held_file_states_job",
+    "held_file_states_of",
+    "scopes_by_epoch",
     "as_is_answer",
     "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
@@ -2383,6 +2387,88 @@ def held_files_job(
     _one_cpu()
     heard, read, why, left = _held_files_of(table, key, instants, root, files, scope, versions, incarnation, states)
     return ipc_bytes(heard), read, why, left
+
+
+def held_file_states_of(
+    table: str, root: str, files: Sequence[str], column: str, prefix: str
+) -> tuple[tuple[str, ...] | None, ...]:
+    """the states each of some delta files a copy holds by name holds rows of, for a table keyed without its state:
+    each file's state column alone read off the volume
+    (:func:`~threetears.core.collections.delta_files.read_delta_file_states`), its distinct values made scopes. One
+    set of states a file, never a key: what the copy keeps of the change (``copy_follower.CopyFollower
+    ._take_held_files``). None for a file not known that way: missing or unreadable (the pass's own read of it waits
+    for it, decision 29), or a row that left its state out.
+
+    :param table: the table whose files they must be
+    :ptype table: str
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: the files, under ``root``
+    :ptype files: Sequence[str]
+    :param column: the state column
+    :ptype column: str
+    :param prefix: the scopes' prefix
+    :ptype prefix: str
+    :return: each file's states as scopes, sorted, or None, in the order given
+    :rtype: tuple[tuple[str, ...] | None, ...]
+    """
+    found: list[tuple[str, ...] | None] = []  # function-local: one a file
+    for file in files:
+        try:
+            values = read_delta_file_states(Path(root) / file, table=table, column=column)
+        except FileNotFoundError, DeltaFileUnreadableError:
+            # NOSILENT: returned as not known; the pass takes the change as before, and its read waits for the file
+            found.append(None)
+            continue
+        if values.null_count:
+            # a row that left its state out: a state not known
+            found.append(None)
+            continue
+        found.append(tuple(str(scope) for scope in _distinct_scopes(_scope_texts(prefix, values))))
+    return tuple(found)
+
+
+def held_file_states_job(
+    table: str, root: str, files: tuple[str, ...], column: str, prefix: str
+) -> tuple[tuple[str, ...] | None, ...]:
+    """:func:`held_file_states_of`: the worker's job. The files are read here, off the volume.
+
+    :param table: the table
+    :ptype table: str
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: the files, under ``root``
+    :ptype files: tuple[str, ...]
+    :param column: the state column
+    :ptype column: str
+    :param prefix: the scopes' prefix
+    :ptype prefix: str
+    :return: each file's states, or None
+    :rtype: tuple[tuple[str, ...] | None, ...]
+    """
+    _one_cpu()
+    return held_file_states_of(table, root, files, column, prefix)
+
+
+def scopes_by_epoch(heard: Any, named: Sequence[tuple[str, str]]) -> Any:
+    """each key heard's scope, for keys whose every epoch's change holds rows of one state alone: that state, looked up
+    by the key's epoch; null for a key of any other epoch. Arrow throughout, one value an epoch given, never a Python
+    object a key, so a thread runs it with the interpreter lock mostly released.
+
+    Why: a pass that takes a state past its bound alone stages it a slice at a time, by its keys' states
+    (``copy_follower.CopyFollower._deferred_scopes``); found here from what the copy already knows of each change, its
+    files are not read a second time for them.
+
+    :param heard: the keys heard (``__epoch``)
+    :ptype heard: pyarrow.Table
+    :param named: each epoch and the one state its change holds rows of
+    :ptype named: Sequence[tuple[str, str]]
+    :return: each key's scope, in the order heard
+    :rtype: pyarrow.Array
+    """
+    epochs = pa.array([epoch for epoch, _ in named], pa.string())
+    scopes = pa.array([scope for _, scope in named], pa.string())
+    return scopes.take(pc.index_in(heard.column(_EPOCH).combine_chunks(), value_set=epochs))
 
 
 def heard_scopes_of(prefix: str, column: Any) -> tuple[str, ...]:
