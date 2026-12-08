@@ -107,6 +107,7 @@ from threetears.core.collections.delta_files import (
     in_key_order,
     one_batch,
     read_volume_file,
+    unverified_volume_body,
     write_volume_file,
 )
 from threetears.core.collections.generation import split_generation_token
@@ -122,6 +123,7 @@ try:
     import numpy as np
     import pyarrow as pa
     import pyarrow.compute as pc
+    import pyarrow.ipc as pa_ipc
 
     from threetears.core.arrow_keys import instant_seconds
     from threetears.core.collections.copy_parts import (
@@ -129,8 +131,12 @@ try:
         TIER_TARGET,
         newest_runs,
         part_name,
+        run_list,
+        run_list_of,
         tier_of,
         tier_part,
+        tier_scope,
+        with_run_list,
     )
     from threetears.core.collections.full_newest import PIECES_SCHEMA, newest_flags
     from threetears.core.collections.full_pieces import Piece, PiecesPlan, Written
@@ -1379,24 +1385,42 @@ def _in_key_order(table: str, scope: str | None, rows: Any, key: tuple[str, ...]
     return rows
 
 
-def pieces_of(part: FullPart) -> tuple[Piece, ...]:
+#: a writer's marked piece name that dropped its range (``copy_parts.tier_part``: a scope over 60 characters,
+#: ``<scope>-r-<level>-w<seq>.<ordinal>``): its level, which ``copy_parts.tier_of`` gives only for a ranged name
+_UNRANGED_LEVEL: Final = re.compile(r"-r-(?P<level>\d+)-[cw]\d+\.\d+$")
+
+
+def pieces_of(part: FullPart, root: Path | None = None) -> tuple[Piece, ...]:
     """a :data:`PIECES_2_LAYOUT` part's pieces as the stable cut's planner takes them
     (:class:`~threetears.core.collections.full_pieces.Piece`, for ``full_pieces.reach``), lowest range first: each its
-    run range, rows, store bytes and newest time from the manifest, its level from its name, its store file as the
-    piece's ``file``, by which :func:`write_state_pieces` finds the piece a plan keeps. Nothing is read.
+    run range, rows, store bytes and newest time from the manifest, its level from its name (any form
+    ``copy_parts.tier_part`` writes: unmarked, marked ``-w<seq>.<ordinal>``, or marked without its range), its store
+    file as the piece's ``file``, by which :func:`write_state_pieces` finds the piece a plan keeps, and with ``root``
+    its run list (``Piece.runs``) from its side file's footer (:func:`write_state_pieces` writes it there).
+
+    **The run list** (``design-copy-writes-only-what-changed.md`` 2.1 and section 4, order C11) is what the fold
+    routes by: a piece holds the runs its list names, so a run no piece holds is new whatever its number, and ranges may
+    overlap. It is read from the side file's footer alone (``ipc.open_file`` on the mapped file reads the footer and
+    no page of rows): one small read a piece, at most about 20 a state, never a row; it is not checksummed (hashing
+    would read the whole state each fold), so it is checked against the manifest instead: its rows must be the piece's
+    and its runs inside the piece's range, else the piece is refused. A piece written before the list (no key in its footer) has
+    ``runs`` None: it holds every run in its range, as before.
 
     :param part: the state's part
     :ptype part: FullPart
+    :param root: the delta files' root, to read each piece's run list from; None reads nothing (every ``runs`` None)
+    :ptype root: Path | None
     :return: the pieces, lowest range first
     :rtype: tuple[Piece, ...]
-    :raises ValueError: for a part of another layout, or a piece not named as a tier
+    :raises ValueError: for a part of another layout, a piece not named as a tier, or a run list that does not match
+        its piece
     """
     if part.layout != PIECES_2_LAYOUT:
         raise ValueError(f"part {part.scope!r} of layout {part.layout!r} is not cut by the stable cut")
     pieces: list[Piece] = []  # function-local: one a piece
     for piece in part.pieces:
-        tier = tier_of(piece.part)
-        if tier is None or piece.first is None or piece.last is None:
+        level = _piece_level(piece.part)
+        if level is None or piece.first is None or piece.last is None:
             raise ValueError(f"piece {piece.part!r} of part {part.scope!r} is not a run range")
         pieces.append(
             Piece(
@@ -1405,12 +1429,45 @@ def pieces_of(part: FullPart) -> tuple[Piece, ...]:
                 rows=piece.rows,
                 bytes=int(piece.bytes or 0),
                 at=float(piece.at if piece.at is not None else -math.inf),
-                level=tier[1],
+                level=level,
                 part=piece.part,
                 file=piece.file,
+                runs=None if root is None else _footer_runs(root, piece),
             )
         )
     return tuple(sorted(pieces, key=lambda piece: piece.first))
+
+
+def _piece_level(name: str) -> int | None:
+    """a piece's level from its name, in any form ``copy_parts.tier_part`` writes; None for a name not a tier's."""
+    tier = tier_of(name)
+    if tier is not None:
+        return tier[1]
+    found = _UNRANGED_LEVEL.search(name) if tier_scope(name) is not None else None
+    return None if found is None else int(found["level"])
+
+
+def _footer_runs(root: Path, piece: FullPiece) -> Any:
+    """a piece's run list from its side file's footer (``copy_parts.run_list_of``), None when it carries none,
+    checked against its manifest entry (its rows the piece's, its runs inside the piece's range).
+
+    :raises ValueError: when the list does not match the piece
+    """
+    if piece.side is None:
+        return None
+    body, _digest = unverified_volume_body(root / piece.side)
+    listed = run_list_of(pa_ipc.open_file(pa.BufferReader(body)).schema.metadata)
+    if listed is None:
+        return None
+    runs = np.asarray(listed.column("run").to_numpy(zero_copy_only=False), dtype=np.int64)
+    rows = int(pc.sum(listed.column("rows")).as_py() or 0)
+    first, last = int(piece.first or 0), int(piece.last or 0)  # set: pieces_of checked them
+    if rows != piece.rows or (len(runs) and (int(runs[0]) < first or int(runs[-1]) > last)):
+        raise ValueError(
+            f"piece {piece.part!r}: its run list ({rows} rows, runs {runs[:1].tolist()}..{runs[-1:].tolist()}) does "
+            f"not match its manifest ({piece.rows} rows, runs {piece.first}..{piece.last})"
+        )
+    return listed
 
 
 def write_state_pieces(
@@ -1436,7 +1493,8 @@ def write_state_pieces(
     (:data:`PIECES_2_LAYOUT`). Blocking, CPU: run it in the writer's fold worker, as :func:`write_full_part`.
 
     **What is written follows the change.** Only ``rows`` are written, and they must be exactly the rows of the pieces
-    the plan writes: every row in one written piece's run range, and each written piece's row count the plan's.
+    the plan writes: every row's run in one written piece's run list (in its range for a piece of no list), and each
+    written piece's row count the plan's.
     Anything else is refused, never written partly: a row in no written piece would be lost from the full, a count
     other than the plan's means the fold planned other rows than it hands.
 
@@ -1446,8 +1504,9 @@ def write_state_pieces(
     keeps its own: nothing of it is read.
 
     **Newest flags** come from the state's newest index (``full_newest.newest_flags``): a written piece's fresh, a
-    kept piece's only gaining (its flag as the previous part holds it, or set when the index now names a run in its
-    range), so the flagged pieces always hold every group's newest row.
+    kept piece's only gaining (its flag as the previous part holds it, or set when the index now names a run its run
+    list names, or, with no list, a run in its range), so the flagged pieces always hold every group's newest row.
+    Each written piece's side file carries its run list in its footer (:func:`pieces_of` reads it back).
 
     :param root: the delta files' root
     :ptype root: Path
@@ -1503,16 +1562,20 @@ def write_state_pieces(
     }
     side_metadata = {**metadata, ORDERED_METADATA: json.dumps(list(ordered_key)).encode()}
     fresh: list[FullPiece] = []  # function-local: one a piece written
+    fresh_lists: list[Any] = []  # function-local: each written piece's run list, as its side file's footer carries it
     for at, one in enumerate(written):
         # take keeps the rows' key order
         side_rows = rows.take(pa.array(np.flatnonzero(place == at), pa.int64()))
-        fresh.append(
-            _written_piece(root, table, scope, one.piece, side_rows, side_metadata, ordered_key, time_column, stored)
+        made, listed = _written_piece(
+            root, table, scope, one.piece, side_rows, side_metadata, ordered_key, (run, time_column), stored
         )
+        fresh.append(made)
+        fresh_lists.append(listed)
     kept = _kept_pieces(scope, plan.kept, previous)
     if not fresh and not kept:
         return None
-    pieces = _flagged(fresh, kept, newest, run)
+    kept_lists = {piece.file: piece.runs for piece in plan.kept}  # function-local, read-only: one a piece
+    pieces = _flagged(fresh, kept, newest, run, [*fresh_lists, *(kept_lists.get(piece.file) for piece in kept)])
     newest_file = _index_file(root, table, newest, metadata)
     keep_file = None if keep is None else _index_file(root, table, keep, metadata)
     return FullPart.of_pieces(
@@ -1522,20 +1585,30 @@ def write_state_pieces(
 
 def _written_place(table: str, scope: str, column: Any, written: Sequence[Written]) -> Any:
     """each row's written piece (its place in ``written``, lowest range first), by its run: NumPy over the run column,
-    never a Python object a row. Refused when a row lies in no written piece's range, or a piece's rows are not the
-    plan's count.
+    never a Python object a row. Refused when a row lies in no written piece, or a piece's rows are not the plan's
+    count.
 
-    :raises ValueError: when they are not
+    **By run list** when every written piece carries one (``Piece.runs``: the plan's, and every plan of a fold that
+    routes by run list): a row goes to the piece whose list names its run. Pieces' ranges may then overlap (a run no
+    piece held is a piece of its own whatever its number, ``design-copy-writes-only-what-changed.md`` section 4), so a
+    range would place a row in the wrong piece. **By range** otherwise (a plan whose merge took a piece written before
+    the list, so ranges apart).
+
+    :raises ValueError: when they are not, or two written pieces list one run
     """
     numbers = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
     if numbers.null_count:
         raise ValueError(f"a full's part of {table} {scope}: a row's run is null")
     values = np.asarray(numbers.to_numpy(zero_copy_only=False), dtype=np.int64)
-    firsts = np.fromiter((one.piece.first for one in written), np.int64, len(written))
-    lasts = np.fromiter((one.piece.last for one in written), np.int64, len(written))
-    place = np.searchsorted(firsts, values, side="right") - 1
-    inside = place >= 0
-    inside[inside] = values[inside] <= lasts[place[inside]]
+    lists = [one.piece.runs for one in written]  # function-local: one a piece
+    if written and all(listed is not None for listed in lists):
+        place, inside = _listed_place(table, scope, values, lists)
+    else:
+        firsts = np.fromiter((one.piece.first for one in written), np.int64, len(written))
+        lasts = np.fromiter((one.piece.last for one in written), np.int64, len(written))
+        place = np.searchsorted(firsts, values, side="right") - 1
+        inside = place >= 0
+        inside[inside] = values[inside] <= lasts[place[inside]]
     if not inside.all():
         raise ValueError(
             f"a full's part of {table} {scope}: {int((~inside).sum())} rows lie in no piece the plan writes: they would "
@@ -1551,6 +1624,28 @@ def _written_place(table: str, scope: str, column: Any, written: Sequence[Writte
     return place
 
 
+def _listed_place(table: str, scope: str, values: Any, lists: Sequence[Any]) -> tuple[Any, Any]:
+    """each run's written piece by the pieces' run lists (sorted runs searched, one NumPy step), and whether a list
+    names it.
+
+    :raises ValueError: when two written pieces list one run
+    """
+    runs = np.concatenate(
+        [np.asarray(listed.column("run").to_numpy(zero_copy_only=False), np.int64) for listed in lists]
+    )
+    owner = np.concatenate([np.full(listed.num_rows, at, np.int64) for at, listed in enumerate(lists)])
+    order = np.argsort(runs, kind="stable")
+    runs, owner = runs[order], owner[order]
+    if len(runs) > 1 and bool((runs[1:] == runs[:-1]).any()):
+        raise ValueError(f"a full's part of {table} {scope}: two pieces the plan writes list one run")
+    found = np.searchsorted(runs, values)
+    inside = found < len(runs)
+    inside[inside] = runs[found[inside]] == values[inside]
+    place = np.full(len(values), -1, np.int64)
+    place[inside] = owner[found[inside]]
+    return place, inside
+
+
 def _written_piece(
     root: Path,
     table: str,
@@ -1559,23 +1654,38 @@ def _written_piece(
     side_rows: Any,
     metadata: Mapping[bytes, bytes],
     key: tuple[str, ...],
-    time_column: str,
+    runs: tuple[str, str],
     stored: Callable[[Any], Any],
-) -> FullPiece:
-    """one piece a plan writes: its side file (the fold's columns), its store file (the copy's, its column tokens
-    stamped), each under a new name, and its manifest entry with both files' bytes, the side rows' fingerprint and
-    newest time. Its newest flag is set later, from the index (:func:`_flagged`)."""
+) -> tuple[FullPiece, Any]:
+    """one piece a plan writes: its side file (the fold's columns, its run list in its footer), its store file (the
+    copy's, its column tokens stamped), each under a new name, and its manifest entry with both files' bytes, the side
+    rows' fingerprint and newest time. Its newest flag is set later, from the index (:func:`_flagged`).
+
+    **The run list** (``copy_parts.with_run_list``) is computed from the rows written, never taken from the plan: it
+    is what the next fold routes by (:func:`pieces_of`), so it must be the file's own runs.
+
+    **Why the side file's footer, not the store file's** (order C11, measured 2026-12-07): an Arrow IPC file carries
+    its schema's metadata twice (its first message and its footer), so the list adds 1,136 bytes to a file of one run,
+    1,664 to one of 12 runs and 49,088 to one of 1,000. A piece's store bytes are what the planner sizes it by
+    (:attr:`FullPiece.bytes`, ``FullPart.store_bytes``), so a list there moves every piece's size and with it every
+    cut and merge; the side file's bytes size nothing. The copy's adoption of a piece by its run list
+    (``design-copy-writes-only-what-changed.md`` 2.4) needs it in the store file too: that is not written here.
+
+    :return: the manifest entry and the run list
+    """
+    run, time_column = runs
     store_rows = _stored_rows(table, scope, side_rows, stored(side_rows), key)
     store_metadata = dict(metadata)
     store_metadata[COLUMN_TOKENS_KEY] = stamped(store_rows, None).schema.metadata[COLUMN_TOKENS_KEY]
+    listed = run_list(side_rows, run, time_column)
     side = f"{_FULLS}/{_PARTS}/{table}/{uuid.uuid7().hex}{_SUFFIX}"
     file = f"{_FULLS}/{_PARTS}/{table}/{uuid.uuid7().hex}{_SUFFIX}"
-    side_held = one_batch(side_rows.replace_schema_metadata(dict(metadata)))
+    side_held = one_batch(with_run_list(side_rows.replace_schema_metadata(dict(metadata)), listed))
     store_held = one_batch(store_rows.replace_schema_metadata(store_metadata))
     side_bytes = _written_file(root / side, side_held)
     store_bytes = _written_file(root / file, store_held)
     seconds = pc.max(instant_seconds(side_rows.column(time_column))).as_py()
-    return FullPiece(
+    made = FullPiece(
         file=file,
         part=piece.part,
         rows=side_held.num_rows,
@@ -1589,6 +1699,7 @@ def _written_piece(
         # a null time below every other, as the planner and the newest index read it
         at=-math.inf if seconds is None else float(seconds),
     )
+    return made, listed
 
 
 def _kept_pieces(scope: str, kept: Sequence[Piece], previous: FullPart | None) -> list[FullPiece]:
@@ -1608,10 +1719,13 @@ def _kept_pieces(scope: str, kept: Sequence[Piece], previous: FullPart | None) -
     return [one for one in found if one is not None]
 
 
-def _flagged(fresh: Sequence[FullPiece], kept: Sequence[FullPiece], newest: Any, run: str) -> tuple[FullPiece, ...]:
+def _flagged(
+    fresh: Sequence[FullPiece], kept: Sequence[FullPiece], newest: Any, run: str, lists: Sequence[Any]
+) -> tuple[FullPiece, ...]:
     """the state's pieces, highest range first as the manifest lists them, each with its newest flag from the state's
-    newest index (``full_newest.newest_flags``): a written piece's judged fresh, a kept piece's only gaining. One row a
-    piece, never a row of the state."""
+    newest index (``full_newest.newest_flags``, by each piece's run list, by range for a piece with none): a written
+    piece's judged fresh, a kept piece's only gaining. One row a piece, never a row of the state. ``lists`` are the
+    pieces' run lists, ``fresh`` then ``kept``."""
     held = [*fresh, *kept]  # function-local
     order = sorted(range(len(held)), key=lambda at: int(held[at].first or 0), reverse=True)
     pieces = pa.table(
@@ -1623,7 +1737,7 @@ def _flagged(fresh: Sequence[FullPiece], kept: Sequence[FullPiece], newest: Any,
         schema=PIECES_SCHEMA,
     )
     before = pa.array([None if at < len(fresh) else held[at].newest for at in order], pa.bool_())
-    flags = newest_flags(newest, run, pieces, before).to_numpy(zero_copy_only=False)
+    flags = newest_flags(newest, run, pieces, before, lists=[lists[at] for at in order]).to_numpy(zero_copy_only=False)
     return tuple(replace(held[at], newest=bool(flag)) for at, flag in zip(order, flags, strict=True))
 
 

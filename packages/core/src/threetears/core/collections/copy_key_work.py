@@ -2291,6 +2291,11 @@ def _held_files_of(
     so no change of a state is taken ahead of an older one of it. Why (design "the copy applies finished loads under a
     write", 2.2): only a file the write itself saved is fixed at its commit.
 
+    A file of a table of no scope given no states to take alone (its fourth item empty, order B5 of the same design: a
+    finished change taken to the table's committed bound) is taken whole when its write saved it; otherwise it, and
+    every later file of this read, is left whole in its file: its keys are not taken (each file's left count is all of
+    its keys, naming no state), so the table keeps it held by name until no write is in progress.
+
     :param table: the table whose files they must be
     :ptype table: str
     :param key: the table's key columns
@@ -2319,6 +2324,7 @@ def _held_files_of(
     batches: list[Any] = []  # function-local: one batch a file
     left: list[tuple[tuple[str, ...], int]] = []  # function-local: one a file
     spoiled: set[str] = set()  # function-local: the states a rewritten file stopped, one a state
+    stopped = False  # a table of no scope taken alone: a file not its write's stops every later one
     why: str | None = None
     for file, epoch, leave, only in files:
         try:
@@ -2330,7 +2336,14 @@ def _held_files_of(
             why = "file_unreadable"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
             break
         taken: Collection[str] | None = None
-        if only is not None:
+        if only is not None and not only:
+            stopped = stopped or reach.origin != "write"
+            if stopped:
+                keys = heard_of(key, instants, reach.keys, epoch)
+                batches.append(keys.slice(0, 0))
+                left.append(((), keys.num_rows))
+                continue
+        elif only is not None:
             if reach.origin != "write":
                 spoiled.update(only)
             taken = frozenset(only) - spoiled
