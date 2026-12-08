@@ -162,7 +162,7 @@ import os
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from functools import partial
@@ -5682,19 +5682,8 @@ def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[F
     :rtype: tuple[FullPart, ...]
     """
     rows = rows.select(list(table.columns)).replace_schema_metadata(None)
-    states: list[tuple[str | None, Any]] = []
-    if table.scope_column is None:
-        states.append((None, rows))
-    else:
-        values = rows.column(table.scope_column)
-        # the values grouped by the state they name (each value's text, under the scope's prefix): one part a state
-        by_state: dict[str, list[Any]] = {}
-        for value in pc.unique(values).to_pylist():
-            by_state.setdefault(table.scope_of(value), []).append(value)
-        for state, named in by_state.items():
-            states.append((state, rows.filter(pc.is_in(values, value_set=pa.array(named, values.type)))))
     parts: list[FullPart] = []
-    for scope, held in sorted(states, key=lambda state: str(state[0])):
+    for scope, held in _by_state(table, rows):
         kept = table.keep.keep(held) if table.keep is not None else held
         if kept.num_rows:
             # in key order, each key once, uncompressed: a copy loads it as it is (volume_fulls, 0.96.2)
@@ -5712,6 +5701,54 @@ def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[F
                 )
             )
     return tuple(parts)
+
+
+def _by_state(table: Folding, rows: Any) -> Iterator[tuple[str | None, Any]]:
+    """a table's rows split by state in one pass over the table, each state's rows in the order ``rows`` holds them,
+    the states in their names' order, one state's rows taken at a time (the whole table for a table with no scope).
+
+    Why one pass (run 18, 2026-12-08, a pod started with an empty folder: the whole rebuild's publish took 249 s in
+    its worker, lsf_projections' ~126 s of it, the worker at 7.9 GiB): the split was one ``is_in`` and one whole-table
+    ``filter`` a state, 51 passes over lsf_projections' 12.57M rows, and every state's rows were held at once before
+    the first part was written, a copy of the whole table. Now each row's state is found once (``index_in`` of its
+    value among the distinct values, each distinct value's state judged once), one stable sort of those state numbers
+    gives every state's rows as a run of row numbers, and each state's rows are taken from that run when its part is
+    written: the passes no longer grow with the states, and one state's rows are held, not the table's. Measured
+    2026-12-08 on a 12.6M-row, 51-state table of lsf_projections' kinds of columns, mapped as the rebuild maps it:
+    the split 3.3 s to 2.5 s, its Arrow memory over the table 798 MB (a copy of every row) to 315 MB (the row
+    numbers, a state's rows). The parts are the same rows in the same order as the per-state filter gave
+    (``test_full_rebuild_splits_by_state_once``).
+
+    :param table: the table
+    :ptype table: Folding
+    :param rows: its rows
+    :ptype rows: pyarrow.Table
+    :return: each state and its rows
+    :rtype: Iterator[tuple[str | None, pyarrow.Table]]
+    """
+    if table.scope_column is None:
+        yield None, rows
+        return
+    values = rows.column(table.scope_column)
+    distinct = pc.unique(values)
+    # a distinct value each (a table's few states), never a row each: the state each value names, as a number in the
+    # states' order
+    named = [table.scope_of(value) for value in distinct.to_pylist()]
+    states = sorted(set(named))
+    number = {state: index for index, state in enumerate(states)}
+    numbers = pa.array([number[state] for state in named], pa.int32())
+    # each row's state number, then the row numbers in state order: a stable sort, so each state's rows stay in the
+    # order the table holds them (as a filter keeps them); a null value is one of the distinct values, found as one
+    of_row = pc.take(numbers, pc.index_in(values, value_set=distinct))
+    order = pc.sort_indices(of_row)
+    counts = pc.value_counts(of_row)
+    del of_row
+    held = dict(zip(counts.field("values").to_pylist(), counts.field("counts").to_pylist(), strict=True))
+    start = 0
+    for index, state in enumerate(states):
+        count = held.get(index, 0)
+        yield state, rows.take(order.slice(start, count))
+        start += count
 
 
 def column_hooks(name: str) -> ColumnHooks:
