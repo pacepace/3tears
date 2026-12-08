@@ -75,6 +75,12 @@ except ImportError:  # NOSILENT: pyarrow is an optional extra of core; without i
 try:
     import duckdb
 
+    from threetears.core.utils.duckdb_module import release_default_threads
+
+    # whichever module imports DuckDB first lets its default database's threads go: a thread a core, idle in every
+    # process that imports it, ran a 64-core pool host out of pids (2026-11-25)
+    release_default_threads()
+
     #: what a registered connection's read may raise: a connection closed under it, said and skipped
     _DUCKDB_ERRORS: tuple[type[Exception], ...] = (duckdb.Error,)
 except ImportError:  # NOSILENT: DuckDB is optional; without it no process can register a connection
