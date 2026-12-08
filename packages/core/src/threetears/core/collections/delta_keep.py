@@ -36,13 +36,18 @@ from typing import Any, ClassVar
 from threetears.core.collections.delta_files import joined_key_texts, key_text_table
 
 try:
+    import pyarrow as pa
     import pyarrow.compute as pc
 
     _PYARROW = True
-except ImportError:  # NOSILENT: the snapshot extra is optional; kept() refuses without it, saying so
+except ImportError:  # NOSILENT: the snapshot extra is optional; kept() and kept_prefixes() refuse without it, saying so
     _PYARROW = False
 
-__all__ = ["DeltaKeepRule", "KeptChange", "Removed", "has_per_change_form"]
+__all__ = ["DeltaKeepRule", "KeptChange", "Removed", "has_per_change_form", "has_records"]
+
+#: the column a decision names its run by (``keep_record.RUN_SCHEMA``'s ``run_id``): the first column of every key
+#: prefix :meth:`DeltaKeepRule.kept_prefixes` answers
+_RUN_ID = "run_id"
 
 #: the methods a rule overrides to have a per-change form (:func:`has_per_change_form`); kept() has a default that
 #: serves every rule (the rows let_go names, matched on its columns)
@@ -89,9 +94,85 @@ class DeltaKeepRule:
         fold keeps runs that young in smaller pieces, since they are rewritten as they thin (for LSF projections
         120 + 15 minutes, 8,100 s; for the 30-minute window feeds, 1,800 s). None: the rule ages no runs, and every
         piece is judged settled
+    :cvar version: the rule's version; 0 means the table keeps no decisions record and its rebuild reads as today. A
+        rule change that can change any decision raises it; the fill then runs again (a rebuild refuses until it has)
+    :cvar run_columns: the table's columns :meth:`runs_of` reads; the fill reads only these, by key
+
+    **The decisions record** (:mod:`~threetears.core.collections.keep_record`). A rule whose :attr:`version` is above 0
+    decides per run: :meth:`runs_of` names a table's runs, :meth:`decide` keeps or lets go each, and a rebuild reads
+    only the rows of the kept runs (:meth:`kept_prefixes`). WHY a decision is safe even when wrong in one direction:
+    the rule is monotone, so a run let go is never kept again, and a decision made over any subset of a group's runs
+    that holds the run never drops a run the full set keeps. A decision made from part of the history can only keep
+    too much, never drop too much. Keeping too much costs rows read at a rebuild (run 18: about 16.0M rows kept of the
+    48.6M a cold start read whole), and the publish step still applies the keep rule to what was read, so the full is
+    exact either way. Dropping too much would be missing data; no path can do it, because every dropped decision comes
+    from real runs.
     """
 
     young_seconds: ClassVar[float | None] = None
+
+    version: ClassVar[int] = 0
+    """the rule's version; 0 means the table keeps no decisions record and its rebuild reads as today. A rule change
+    that can change any decision raises it; the fill then runs again (a rebuild refuses until it has)."""
+
+    run_columns: ClassVar[tuple[str, ...]] = ()
+    """the table's columns runs_of reads; the fill reads only these, by key."""
+
+    @classmethod
+    def runs_of(cls, table: str, rows: Any) -> Any:
+        """the distinct runs in rows, RUN_SCHEMA. rows holds at least run_columns. Raises TypeError when version is 0.
+
+        Runs in a worker process (the load's typing of a state, the fill's pages). Pure.
+
+        :param table: the folded table the rows are of (a decision's ``tbl``)
+        :ptype table: str
+        :param rows: the table's rows, at least :attr:`run_columns`
+        :ptype rows: pyarrow.Table
+        :return: the distinct runs, ``keep_record.RUN_SCHEMA``
+        :rtype: pyarrow.Table
+        :raises TypeError: when :attr:`version` is 0 (the table keeps no record), or a rule of a higher version does
+            not override it
+        """
+        _refuse_unrecorded(cls, "runs_of")
+        raise TypeError(f"{cls.__qualname__} declares version {cls.version} but does not say how to name its runs")
+
+    @classmethod
+    def decide(cls, runs: Any) -> Any:
+        """each run in runs with its decision: RUN_SCHEMA plus kept (bool). runs is any subset of the groups' runs that
+        holds each group's newest (contract: kept=False is final; kept=True may be too many). Raises TypeError at 0.
+
+        Runs in a worker process. Pure. The class docstring says why a decision over part of a group's runs is safe.
+
+        :param runs: runs, ``keep_record.RUN_SCHEMA``
+        :ptype runs: pyarrow.Table
+        :return: each run with its decision, ``RUN_SCHEMA`` plus ``kept``
+        :rtype: pyarrow.Table
+        :raises TypeError: when :attr:`version` is 0, or a rule of a higher version does not override it
+        """
+        _refuse_unrecorded(cls, "decide")
+        raise TypeError(f"{cls.__qualname__} declares version {cls.version} but does not say how to decide its runs")
+
+    @classmethod
+    def kept_prefixes(cls, kept: Any) -> Any:
+        """the key prefixes to read for one state's kept decisions (DECISION_SCHEMA rows, kept=True). Columns: run_id
+        (int64), then zero or more of the table's key columns that follow run_id in its key, nullable (null: every
+        value). Each run_id at most once.
+
+        The base names each kept run whole: its ``run_id`` alone. A rule that keeps only part of some runs (reports:
+        a run kept only by the needle's window keeps its 15-minute window's rows) overrides it.
+
+        :param kept: one state's kept decisions, ``keep_record.DECISION_SCHEMA``
+        :ptype kept: pyarrow.Table
+        :return: the prefixes, ``run_id`` first
+        :rtype: pyarrow.Table
+        :raises TypeError: when :attr:`version` is 0
+        :raises ImportError: without pyarrow
+        """
+        _refuse_unrecorded(cls, "kept_prefixes")
+        if not _PYARROW:
+            raise ImportError("a keep rule's kept_prefixes() needs pyarrow: install 3tears[snapshot]")
+        runs = pc.unique(kept.column(_RUN_ID).combine_chunks()).cast(pa.int64())
+        return pa.table({_RUN_ID: runs})
 
     @classmethod
     def keep(cls, rows: Any) -> Any:
@@ -205,6 +286,34 @@ def has_per_change_form(rule: type[DeltaKeepRule] | None) -> bool:
     if all(overridden):
         return True
     return not any(overridden) and not _overrides(rule, "keep")
+
+
+def has_records(rule: type[DeltaKeepRule] | None) -> bool:
+    """whether a table's keep rule keeps a decisions record (:attr:`DeltaKeepRule.version` above 0), so its rebuild
+    reads only the kept runs' rows (:mod:`~threetears.core.collections.keep_record`).
+
+    :param rule: the table's keep rule, or None
+    :ptype rule: type[DeltaKeepRule] | None
+    :return: whether it does
+    :rtype: bool
+    """
+    return rule is not None and rule.version > 0
+
+
+def _refuse_unrecorded(rule: type[DeltaKeepRule], method: str) -> None:
+    """refuse a decisions-record method of a rule whose :attr:`~DeltaKeepRule.version` is 0: its table keeps no record.
+
+    :param rule: the rule
+    :ptype rule: type[DeltaKeepRule]
+    :param method: the method asked
+    :ptype method: str
+    :raises TypeError: when the rule's version is 0
+    """
+    if rule.version <= 0:
+        raise TypeError(
+            f"{rule.__qualname__}.{method}(): the rule's version is {rule.version}, so its table keeps no decisions "
+            "record; raise version and override runs_of() and decide() to keep one"
+        )
 
 
 def _overrides(rule: type[DeltaKeepRule], name: str) -> bool:
