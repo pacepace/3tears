@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a traced job no longer counts the worker's memory sampler
+
+A shared Arrow worker's private memory sampler (`_PrivatePeak`, every 20 ms on Linux while a job runs) read
+`/proc/self/status` in text mode, which allocates a 131,072-byte read buffer on Python 3.14. In a pool made with
+`trace_allocations=True`, `tracemalloc` counts every thread, so a job that ran past one sample period reported it in
+`JobCost.allocated_bytes` (an idle 0.2 s job: 142,385 bytes, now 1,528, the harness's own about 1,450 of them;
+`test_cut_updates`' night-size five-key change: 213,548 against its 200,896 bound on a loaded host). The sampler now
+opens the file once before the job's meter starts and reads it into one 4 KiB buffer, parsing `RssAnon` in place; the
+file is closed however the run ends. What is sampled, how often, and `private_bytes()`'s answer are unchanged.
+Production pools do not trace allocations: only tests' figures move.
+
 ### core: a failed cut says why
 
 `CutOutcome.error` (and `CutUpdate.error`, the same) carries why a claim came to `Outcome.FAILED`: the exception the
