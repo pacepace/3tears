@@ -409,3 +409,32 @@ async def test_a_pass_past_the_bound_that_stages_nothing_publishes_nothing_and_a
         running.cancel()
         with pytest.raises(asyncio.CancelledError):
             await running
+
+
+async def test_a_state_left_in_its_file_keeps_its_keys_heard_untaken_never_read_and_put_back(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the keys heard of a state the pass leaves in its file for the bound are taken, their rows read and put
+    back, pass after pass: local run 18 (2026-12-08, ``diagnosis-copy-spins-past-bound-run18``) read 337,116 such keys
+    a pass. TX's 4 keys are heard in the snapshots (a table whose state is only in its rows) and its newer change is in
+    a file; AK's change is the one the pass takes, bound 5. TX is left for the bound, so the pass takes AK's 4 keys
+    alone: TX's stay heard, untaken, as a state held back for the bound always has."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    world = World(_volume, workers=HereWorkers())
+    await world.started([])
+    world.write(SNAPS, [*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 10)])
+    await world.follower.catch_up()
+    assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10)), "the first pass applies IL alone"
+    world.write(VOTES, geos("AK", 300, 4, 10))
+    world.write(SNAPS, geos("TX", 200, 4, 50))
+    caplog.set_level(logging.INFO, logger=copy_follower.log.name)
+
+    await world.follower.catch_up()
+
+    assert world.copy(VOTES) == sorted(geos("AK", 300, 4, 10)), "the pass applies AK"
+    lines = [r for r in caplog.records if r.getMessage() == "copy follower pass applied"]
+    taken = [getattr(r, "extra_data", {}).get("taken", {}).get("keys") for r in lines]
+    assert taken == [4], f"keys taken by the pass, AK's 4 alone: {taken}"
+    passes = await world.passes()
+    assert passes <= 3, f"{passes} passes"
+    assert sum(world.l3.statements.values()) == 0, world.l3.statements

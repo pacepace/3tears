@@ -9627,7 +9627,7 @@ class CopyFollower:
         newly = sum(len(column) for _, column in columns) + sum(
             batch.num_rows for batches in rowed.values() for batch in batches
         )
-        if newly + always <= PASS_STAGE_KEYS:
+        if newly + always <= PASS_STAGE_KEYS and not left:
             return _NO_DEFERRAL
         keyed = await asyncio.to_thread(heard_scope_counts, columns)
         row_scopes = await self._heard_row_scopes(rowed)
@@ -9661,9 +9661,13 @@ class CopyFollower:
                 took = True
             else:
                 deferred.add(scope)
-        if not deferred and sliced is None:
+        # the states the take left in their files keep their keys heard here too, split off untaken as a scope held
+        # back is. Why (local run 18, 2026-12-08, diagnosis-copy-spins-past-bound-run18): skipped above but not split
+        # off, their keys of a table whose state is only in its rows were taken, their rows read and put back, every
+        # pass the backlog lasted (337,116 keys a pass)
+        scopes = frozenset(deferred) | (left & frozenset(merged))
+        if not scopes and sliced is None:
             return _NO_DEFERRAL
-        scopes = frozenset(deferred)
         splits: dict[str, _HeardSplit] = {}  # function-local: one a table, frozen when returned
         for name, batches in heard.items():
             table = self._tables[name]
