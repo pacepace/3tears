@@ -1,7 +1,7 @@
 """Integration: the states a versioned table holds a live row of (``keyset_scope_values``) are read by one probe a
 state that stops at the state's first live key, its run markers sought a kept key at a time, never joined.
 
-The writer's rebuild of its fulls from L3 (``delta_fold._read_table``) asks this for every table its state leads.
+The writer's rebuild of its fulls from L3 (``DeltaFolds._one_read``) asks this for every table its state leads.
 Each state's probe was its newest relation pinned to the state, its run markers a ``LEFT JOIN``; on YugabyteDB, with
 bound parameters, that planned as a "YB Batched Nested Loop Anti Join", which takes 1,024 keys before it answers one
 and filters each against every run marker of the state. Measured 2026-12-05 on a real-size local L3

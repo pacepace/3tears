@@ -3287,6 +3287,24 @@ class DeltaFolds:
         reads at once (:class:`RebuildConcurrency`), saying each table's read as it ends, and keeping it
         (:class:`_KeptRead`) so a failure of another table's read never costs it a second read.
 
+        The reads are dealt by this one coroutine (:func:`_next_read` says the order): a free stream takes a table's
+        first read while a table may start, else a further part, spread over the tables. A table holds one of the
+        ``tables`` only while a read of it is in flight, never while its parts wait for a stream. Each read's task
+        hands its result back whole; only this coroutine keeps the tallies.
+
+        Why (run 18, 2026-12-08, 19 tables, 48.6M rows, 1,560 s): tables started in name order, each held its table
+        slot while it waited for a stream, and a big table was cut into just ``streams`` parts. So
+        result_snapshots_geography (6,853 rows, ~3 s of reading) logged 370 s, ~367 of them queued behind the LSF
+        tables' parts, and lsf_projections (12.57M rows) read alone for the last 254 s as its six parts ended one by
+        one, the other streams idle. Now the small tables are read whole in their first read, in the first seconds; a
+        table that cannot be split starts first (no other stream can share it later); the big tables share the streams
+        by rows read; and a big table's parts are many (:data:`_PARTS_PER_STREAM`) and pulled one at a time, so streams
+        stay busy until the last part. No row count is known before the read (no full is on the volume; L3's planner
+        estimate is zero on YugabyteDB until an ANALYZE, and costs a catalog statement a table), so what the order knows
+        of size is whether a table can be split, whether its first page ended it, and the rows read so far. Rows in
+        memory are as before: at most one page a stream, never a table; tables at once are at most ``tables``, as
+        before. Proof: ``tests/unit/collections/test_delta_fold_rebuild_schedule.py``.
+
         :param reader: how L3 is read
         :ptype reader: _Reader
         :param reads: each table's ``(table, why, its FoldedTable, generation)``, the generation read before its rows
@@ -3304,50 +3322,110 @@ class DeltaFolds:
         # read one statement at a time, as before: read at once its reads only contend for the lock (Postgres 16, 1M
         # rows: 1.8 s one at a time, 4.8 s six at once, 2026-11-25); the rail's proxy parses its replies off it
         concurrency = self.rebuild if isinstance(reader.l3, ArrowL3Reader) else _ONE_AT_A_TIME
-        streams = asyncio.Semaphore(concurrency.streams)
-        tables = asyncio.Semaphore(concurrency.tables)
         began = time.monotonic()
+        tokens = {name: token for name, _, _, token in reads}
+        whys = {name: why for name, why, _, _ in reads}
+        folded = {name: table for name, _, table, _ in reads}
+        # a table its state leads is split past its first page; one it does not lead is read whole by one stream, so it
+        # starts first: no other stream can take a share of it later. Python's sort is stable: name order within each
+        order = sorted(
+            (name for name, _, _, _ in reads),
+            key=lambda name: _splits(folded[name], concurrency.streams),
+        )
+        # the dealer's own state, this coroutine's alone: each read's task hands its result back whole
+        waiting: list[_TableRead] = [_TableRead(name, _first_read(folded[name], concurrency.streams)) for name in order]
+        rank = {name: index for index, name in enumerate(order)}
+        tallies = {name: _Tally() for name in order}
+        running: dict[asyncio.Task[_ReadDone], tuple[_TableRead, float]] = {}
         read: list[tuple[str, tuple[str, ...], str, int]] = []
         self._rebuilding = f"rebuilding from L3: 0 of {len(reads)} tables read"
         async with asyncio.TaskGroup() as group:
-            tasks = [
-                group.create_task(self._read_table(reader, table, why, concurrency.streams, streams, tables))
-                for _, why, table, _ in reads
-            ]
-            tokens = {name: token for name, _, _, token in reads}
-            for index, done in enumerate(asyncio.as_completed(tasks), start=1):
-                name, why, files, rows, seconds = await done
-                # the round's own status, its one writer: each table said as its read ends, so a stall is told from
-                # slow (2026-11-24: 532 s, silent between its start and its publish)
-                self._rebuilding = f"rebuilding from L3: {index} of {len(reads)} tables read"
-                log.info(
-                    "a table read from L3 for its full's rebuild",
-                    extra={
-                        "extra_data": {
-                            "table": name,
-                            "why": why,
-                            "rows": rows,
-                            "seconds": round(seconds, 3),
-                            "rows_per_second": round(rows / seconds) if seconds > 0 else None,
-                            "streams": len(files),
-                            "of": f"{index} of {len(reads)}",
-                        }
-                    },
-                )
-                read.append((name, files, tokens[name], rows))
-                self._kept_reads = with_entry(
-                    self._kept_reads,
-                    name,
-                    _KeptRead(
-                        term=term,
-                        why=why,
-                        files=files,
-                        token=tokens[name],
-                        rows=rows,
-                        known=known[name],
-                        asked=asked[name],
-                    ),
-                )
+            while True:
+                while len(running) < concurrency.streams:
+                    chosen = _next_read(
+                        waiting,
+                        Counter(each.table for each, _ in running.values()),
+                        concurrency.tables,
+                        rank,
+                        {name: tally.rows for name, tally in tallies.items()},
+                    )
+                    if chosen is None:
+                        break
+                    waiting.remove(chosen)
+                    tally = tallies[chosen.table]
+                    now = time.monotonic()
+                    if tally.first is None:
+                        tally.first = now
+                    task = group.create_task(self._one_read(reader, folded[chosen.table], whys[chosen.table], chosen))
+                    running[task] = (chosen, now)
+                if not running:
+                    break
+                done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                failed = False
+                for task in sorted(done, key=lambda each: rank[running[each][0].table]):
+                    chosen, started = running.pop(task)
+                    if task.cancelled() or task.exception() is not None:
+                        failed = True
+                        continue
+                    answer = task.result()
+                    tally = tallies[chosen.table]
+                    ended = time.monotonic()
+                    tally.stream_seconds += ended - started
+                    tally.ended = ended
+                    if answer.file is not None:
+                        tally.files = (*tally.files, answer.file)
+                        tally.rows += answer.rows
+                    waiting.extend(_TableRead(chosen.table, step) for step in answer.follows)
+                    if any(each.table == chosen.table for each in waiting) or any(
+                        each.table == chosen.table for each, _ in running.values()
+                    ):
+                        continue
+                    name = chosen.table
+                    index = len(read) + 1
+                    files = tally.files
+                    seconds = tally.ended - (tally.first or tally.ended)
+                    # the round's own status, its one writer: each table said as its read ends, so a stall is told
+                    # from slow (2026-11-24: 532 s, silent between its start and its publish)
+                    self._rebuilding = f"rebuilding from L3: {index} of {len(reads)} tables read"
+                    log.info(
+                        "a table read from L3 for its full's rebuild",
+                        extra={
+                            "extra_data": {
+                                "table": name,
+                                "why": whys[name],
+                                "rows": tally.rows,
+                                # from its first read's start to its last read's end: its parts may wait for a
+                                # stream between, which stream_seconds leaves out
+                                "seconds": round(seconds, 3),
+                                # from the rebuild's read's start to its first read: waiting for a stream or a table
+                                "queued_seconds": round((tally.first or began) - began, 3),
+                                # its reads' own seconds added up, stream by stream
+                                "stream_seconds": round(tally.stream_seconds, 3),
+                                "rows_per_second": round(tally.rows / seconds) if seconds > 0 else None,
+                                # the reads (one file each) its rows came in
+                                "streams": len(files),
+                                "of": f"{index} of {len(reads)}",
+                            }
+                        },
+                    )
+                    read.append((name, files, tokens[name], tally.rows))
+                    self._kept_reads = with_entry(
+                        self._kept_reads,
+                        name,
+                        _KeptRead(
+                            term=term,
+                            why=whys[name],
+                            files=files,
+                            token=tokens[name],
+                            rows=tally.rows,
+                            known=known[name],
+                            asked=asked[name],
+                        ),
+                    )
+                if failed:
+                    # no read starts after one failed: the task group cancels the rest and raises it as the read's
+                    # failure, the tables read whole before it kept (_KeptRead)
+                    break
         seconds = time.monotonic() - began
         rows = sum(count for _, _, _, count in read)
         log.info(
@@ -3365,22 +3443,10 @@ class DeltaFolds:
         )
         return tuple(sorted(read))
 
-    async def _read_table(
-        self,
-        reader: _Reader,
-        table: FoldedTable,
-        why: str,
-        split: int,
-        streams: asyncio.Semaphore,
-        tables: asyncio.Semaphore,
-    ) -> tuple[str, str, tuple[str, ...], int, float]:
-        """one table's rows from L3, beside the full: its first page by its plain keyset read, and when more follow,
-        the rest split by its states (the lead of its key) into up to ``streams`` reads of a part of them each, all at
-        once. A table its state does not lead is read whole by one stream.
-
-        Why split by the lead: the rebuild's rows are ~86% three LSF tables (a cold rebuild of 2026-11-24), so reading
-        tables at once alone leaves the biggest table's one stream the whole rebuild's time; its states (the lead) split
-        it into reads that each seek their own states.
+    async def _one_read(self, reader: _Reader, table: FoldedTable, why: str, chosen: _TableRead) -> _ReadDone:
+        """one read of a table's rebuild, on one stream, its result handed back whole: the table's first page by its
+        plain keyset read (``probe``), its whole read by one stream (``whole``), the states past its first page
+        (``states``), or the rows of a part of them (``part``).
 
         :param reader: how L3 is read
         :ptype reader: _Reader
@@ -3388,76 +3454,47 @@ class DeltaFolds:
         :ptype table: FoldedTable
         :param why: why it is rebuilt (``cold_start``, ``reset``, ``schema_change``)
         :ptype why: str
-        :param split: the most parts its states are read in (one: read whole by its plain read)
-        :ptype split: int
-        :param streams: the reads at once, across every table
-        :ptype streams: asyncio.Semaphore
-        :param tables: the tables at once
-        :ptype tables: asyncio.Semaphore
-        :return: ``(table, why, files of its rows, rows, seconds)``
-        :rtype: tuple
+        :param chosen: the read
+        :ptype chosen: _TableRead
+        :return: its file and rows, if it read rows, and the reads it leaves to follow
+        :rtype: _ReadDone
         """
-        async with tables:
-            began = time.monotonic()
-            async with streams:
-                if split > 1 and table.scope is not None and table.key[0] == table.scope[0]:
-                    first, rows, after = await self._probed_beside(
-                        table, _declared_pages(reader, table, why), reader.page_size
-                    )
-                else:
-                    # one stream, or a table its state does not lead (or with no state): read whole by its one stream
-                    first, rows = await self._written_beside(table, _declared_pages(reader, table, why))
-                    after = None
-            files = [first]
-            if after is not None:
-                async with streams:
-                    assert table.scope is not None  # noqa: S101 -- probed only when its state leads its key
-                    states = await keyset_scope_values(
-                        reader.l3,
-                        table.name,
-                        scope_column=table.scope[0],
-                        scope_type=_table_types(table)[table.scope[0]],
-                        page_size=reader.page_size,
-                        after=after[0],
-                    )
-                # an ordered lead (Postgres) is split into runs of its states, each one index range read in key order;
-                # a hashed one (YugabyteDB) into sets of them dealt in turn, each walked state by state (keyset's "A
-                # hashed lead a set filter pins"). Measured on Postgres 16, a 766k-row table in six: runs 0.16 s, sets
-                # 0.32 s (2026-11-25)
-                ranged = not await known_on_yugabyte(reader.l3)
-                # a failed or cut stream's file goes with it; the others' with the rebuild's directory (_fresh_fulls)
-                async with asyncio.TaskGroup() as group:
-                    # the first part holds the state the first page ended in: read past its last key
-                    parts = [
-                        group.create_task(
-                            self._stream_beside(
-                                table,
-                                _state_part_pages(reader, table, part, after if index == 0 else None, ranged=ranged),
-                                streams,
-                            )
-                        )
-                        for index, part in enumerate(_spread(states, split, contiguous=ranged))
-                    ]
-                files.extend(task.result()[0] for task in parts)
-                rows += sum(task.result()[1] for task in parts)
-            return table.name, why, tuple(files), rows, time.monotonic() - began
-
-    async def _stream_beside(
-        self, table: FoldedTable, pages: AsyncIterator[Any], streams: asyncio.Semaphore
-    ) -> tuple[str, int]:
-        """:meth:`_written_beside` holding one of the rebuild's ``streams`` while it reads.
-
-        :param table: the table
-        :ptype table: FoldedTable
-        :param pages: its pages
-        :ptype pages: AsyncIterator[pyarrow.Table]
-        :param streams: the reads at once
-        :ptype streams: asyncio.Semaphore
-        :return: the file and its rows
-        :rtype: tuple[str, int]
-        """
-        async with streams:
-            return await self._written_beside(table, pages)
+        step = chosen.step
+        if step.kind == "whole":
+            file, rows = await self._written_beside(table, _declared_pages(reader, table, why))
+            return _ReadDone(file, rows, ())
+        if step.kind == "probe":
+            file, rows, after = await self._probed_beside(table, _declared_pages(reader, table, why), reader.page_size)
+            return _ReadDone(file, rows, () if after is None else (replace(step, kind="states", after=after),))
+        if step.kind == "states":
+            assert table.scope is not None and step.after is not None  # noqa: S101 -- probed only when its state leads
+            states = await keyset_scope_values(
+                reader.l3,
+                table.name,
+                scope_column=table.scope[0],
+                scope_type=_table_types(table)[table.scope[0]],
+                page_size=reader.page_size,
+                after=step.after[0],
+            )
+            # an ordered lead (Postgres) is split into runs of its states, each one index range read in key order;
+            # a hashed one (YugabyteDB) into sets of them dealt in turn, each walked state by state (keyset's "A
+            # hashed lead a set filter pins"). Measured on Postgres 16, a 766k-row table in six: runs 0.16 s, sets
+            # 0.32 s (2026-11-25)
+            ranged = not await known_on_yugabyte(reader.l3)
+            # the first part holds the state the first page ended in: read past its last key
+            return _ReadDone(
+                None,
+                0,
+                tuple(
+                    _ReadStep("part", step.after if index == 0 else None, part, ranged)
+                    for index, part in enumerate(_spread(states, step.parts, contiguous=ranged))
+                ),
+            )
+        # a failed or cut stream's file goes with it; the others' with the rebuild's directory (_fresh_fulls)
+        file, rows = await self._written_beside(
+            table, _state_part_pages(reader, table, step.states, step.after, ranged=step.ranged)
+        )
+        return _ReadDone(file, rows, ())
 
     async def _probed_beside(
         self, table: FoldedTable, pages: AsyncGenerator[Any, None], page_size: int
@@ -4351,7 +4388,7 @@ def _declared_pages(
 ) -> AsyncGenerator[Any, None]:
     """a table's whole read for its rebuild, declared as its situation (each read function holds its own declaration,
     and its call says it again): its first page, the rest read by its states when it has more
-    (:meth:`DeltaFolds._read_table`).
+    (:meth:`DeltaFolds._one_read`).
 
     :param reader: how L3 is read
     :ptype reader: _Reader
@@ -4383,6 +4420,156 @@ def _declared_pages(
         proof="packages/core/tests/unit/collections/test_delta_fold.py::test_the_writer_reads_l3_whole_only_for_a_table_owed_a_rebuild",
         speed="packages/core/tests/integration/test_delta_fold_rebuild_streams_live.py::test_rebuild_streams_speed_at_real_size",
     )
+
+
+#: how many parts per stream a table its state leads is cut into past its first page (at most; one state at least a
+#: part). Why: cut into just ``streams`` parts, a big table's parts ended one by one and the last ran alone: in run 18
+#: (2026-12-08) lsf_projections, 12.57M rows in 6 parts of ~8 states each, read alone for the last 254 s with streams
+#: idle. Pulled one at a time from one list (:func:`_next_read`), many smaller parts keep every stream busy until the
+#: last one; 8 a stream (48 at 6 streams) cuts 51 states about one a part, while a table's files beside the full stay
+#: bounded (one a part, and its first page's)
+_PARTS_PER_STREAM: Final = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadStep:
+    """one read of a table's rebuild (:meth:`DeltaFolds._one_read`).
+
+    :ivar kind: ``whole`` (read whole by one stream), ``probe`` (its first page), ``states`` (the states past its
+        first page, cut into parts), ``part`` (the rows of a part of them)
+    :ivar after: the key the read starts past (``states``, the first ``part``)
+    :ivar states: the part's states (``part``)
+    :ivar ranged: the part's states read as one range (an ordered lead), not a set (``part``)
+    :ivar parts: the most parts its states are cut into (``probe``, ``states``)
+    """
+
+    kind: Literal["whole", "probe", "states", "part"]
+    after: tuple[Any, ...] | None = None
+    states: tuple[Any, ...] = ()
+    ranged: bool = False
+    parts: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _TableRead:
+    """a read of a table waiting for a stream, or in flight.
+
+    :ivar table: the table
+    :ivar step: the read
+    """
+
+    table: str
+    step: _ReadStep
+
+
+class _ReadDone(NamedTuple):
+    """what a read hands back, whole: the file it wrote and its rows (None, 0 when it read none), and the reads it
+    leaves to follow."""
+
+    file: str | None
+    rows: int
+    follows: tuple[_ReadStep, ...]
+
+
+@dataclass(slots=True)
+class _Tally:
+    """a table's read so far, kept by :meth:`DeltaFolds._read_tables` alone (never reached by a read's task).
+
+    :ivar first: when its first read began
+    :ivar ended: when its last read so far ended
+    :ivar stream_seconds: its reads' seconds added up
+    :ivar rows: its rows read so far
+    :ivar files: its reads' files so far
+    """
+
+    first: float | None = None
+    ended: float = 0.0
+    stream_seconds: float = 0.0
+    rows: int = 0
+    files: tuple[str, ...] = ()
+
+
+def _splits(table: FoldedTable, streams: int) -> bool:
+    """whether a table's read is split by its states past its first page: more than one stream, and its state leads
+    its key.
+
+    :param table: the table
+    :ptype table: FoldedTable
+    :param streams: the reads at once
+    :ptype streams: int
+    :return: whether it is split
+    :rtype: bool
+    """
+    return streams > 1 and table.scope is not None and table.key[0] == table.scope[0]
+
+
+def _first_read(table: FoldedTable, streams: int) -> _ReadStep:
+    """a table's first read: its first page when it is split past it, else the whole of it by one stream.
+
+    :param table: the table
+    :ptype table: FoldedTable
+    :param streams: the reads at once
+    :ptype streams: int
+    :return: the read
+    :rtype: _ReadStep
+    """
+    if _splits(table, streams):
+        return _ReadStep("probe", parts=streams * _PARTS_PER_STREAM)
+    return _ReadStep("whole")
+
+
+def _next_read(
+    waiting: Sequence[_TableRead],
+    running: Mapping[str, int],
+    tables: int,
+    rank: Mapping[str, int],
+    served: Mapping[str, int],
+) -> _TableRead | None:
+    """the read a free stream takes next, or None when none may start now. A table holds one of ``tables`` only while
+    a read of it is in flight.
+
+    1. A table's first read, while a table may start: the small tables are read whole in it, so none waits behind a
+       big table's parts (run 18: 6,853 rows queued ~367 s). One table is left for a further part when parts wait and
+       no table in flight has one, so a stream is not left idle for want of a table.
+    2. A further read of a table, the one with the fewest reads in flight first, then the fewest rows read so far: of a
+       table not in flight only while a table may start. So the streams are spread over up to ``tables`` tables.
+
+    While a read waits for a table and two or more tables in flight have parts waiting, the one of those with the most
+    rows read so far takes no more: it ends the reads it has in flight and gives its table to the read waiting, and
+    the streams it frees go to the others' parts. So big tables in flight never keep a small one out, and every big
+    table is read beside the others, sharing the streams by rows, instead of the last in order (run 18:
+    lsf_projections, the biggest) waiting for a table and then reading alone at the end.
+
+    :param waiting: the reads waiting, first reads in the tables' order first (read-only here)
+    :ptype waiting: Sequence[_TableRead]
+    :param running: each table in flight's reads in flight (read-only here)
+    :ptype running: Mapping[str, int]
+    :param tables: the most tables at once
+    :ptype tables: int
+    :param rank: each table's place in the order its reads start in (read-only here)
+    :ptype rank: Mapping[str, int]
+    :param served: each table's rows read so far (read-only here)
+    :ptype served: Mapping[str, int]
+    :return: the read, or None
+    :rtype: _TableRead | None
+    """
+    held = sum(1 for count in running.values() if count > 0)
+    first = next((each for each in waiting if each.step.kind in ("whole", "probe")), None)
+    further = [each for each in waiting if each.step.kind in ("states", "part")]
+    in_flight = [each for each in further if running.get(each.table, 0) > 0]
+    outside = [each for each in further if running.get(each.table, 0) == 0]
+    starts = tables - 1 if further and not in_flight and tables > 1 else tables
+    if first is not None and held < starts:
+        return first
+    going = {each.table for each in in_flight}
+    if (first is not None or outside) and held >= tables and len(going) > 1:
+        # the table that gives way: the most rows read so far, the last in order of those
+        giving = max(going, key=lambda name: (served[name], rank[name]))
+        in_flight = [each for each in in_flight if each.table != giving]
+    open_to = [*in_flight, *outside] if held < tables else in_flight
+    if not open_to:
+        return None
+    return min(open_to, key=lambda each: (running.get(each.table, 0), served[each.table], rank[each.table]))
 
 
 def _spread(values: Sequence[Any], streams: int, *, contiguous: bool) -> tuple[tuple[Any, ...], ...]:
