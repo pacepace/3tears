@@ -17,7 +17,9 @@ from collections.abc import Sequence
 
 from threetears.evals.analysis import AnalysisContextBundle, Cell, assemble_context_bundle
 from threetears.evals.analysis.lenses.comparison_sets import measure_definition_disclosure
+from threetears.evals.analysis.lenses.frontier import PassHatKCellReading
 from threetears.evals.analysis.reads import bisect_runs
+from threetears.evals.ops.lenses import scope_frontier
 from threetears.evals.kernel.claims.cuts import counted_evidence, cut_of, recorded_cut
 from threetears.evals.kernel import ControlDeclaration, EvalStorage, SweptAxis, resolve_variant_identity
 from threetears.evals.kernel.scoring import (
@@ -36,6 +38,7 @@ from packages.evals.tests.fixtures.toyhost.corpus import (
     toyhost_batch,
     toyhost_measurements,
 )
+from packages.evals.tests.fixtures.toyhost.launch import toyhost_launch_host
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.v15_shapes import V15Design
@@ -220,6 +223,35 @@ def test_a_bisection_names_the_cut_as_what_differs() -> None:
     assert _DEFINITIONS in found["differs"]
     shown = found["details"][_DEFINITIONS]
     assert (shown["a"]["claim_cuts"], shown["b"]["claim_cuts"]) == (["v1"], ["v2"])
+
+
+def _frontier_cells(storage: EvalStorage) -> dict[tuple[str, ...], PassHatKCellReading]:
+    """The candidate's pass^k cells as the public frontier read answers them, by the runs each pools."""
+    host, _client = toyhost_launch_host(storage=storage)
+    frontier = off_loop(scope_frontier, host.eval_host, TOYHOST_SCOPE)
+    (subject,) = frontier.subjects
+    (point,) = [point for point in subject.points if point.model == _CANDIDATE]
+    return {tuple(cell.run_ids): cell for cell in point.pass_hat_k_cells}
+
+
+def test_the_frontier_says_a_cell_apart_was_cut_otherwise_and_names_both_cuts() -> None:
+    a, b, other = _run(_CANDIDATE, "a", "v2"), _run(_CANDIDATE, "b", "v2"), _run(_CANDIDATE, "c", "v1")
+    cells = _frontier_cells(_stored([_run(_CONTROL, "control", "v2"), a, b, other]))
+
+    apart = cells[(other[0].id,)]
+    assert apart.reason == "other_measure_definition"
+    assert "its claims were cut into units under v1 and the headline's under v2" in (apart.detail or "")
+    assert "attest_measure_definitions" not in (apart.detail or ""), "an attestation states no cut"
+
+
+def test_the_frontier_sends_a_cell_with_no_recorded_cut_to_a_re_measure_never_an_attestation() -> None:
+    a, b, uncut = _run(_CANDIDATE, "a", "v2"), _run(_CANDIDATE, "b", "v2"), _run(_CANDIDATE, "c", None)
+    cells = _frontier_cells(_stored([_run(_CONTROL, "control", "v2"), a, b, uncut]))
+
+    alone = cells[(uncut[0].id,)]
+    assert "stored before the cut they were counted under was recorded" in (alone.detail or "")
+    assert "run_remeasure" in (alone.detail or "")
+    assert "attest_measure_definitions" not in (alone.detail or "")
 
 
 def test_a_comparison_set_says_the_claims_were_cut_two_ways_and_names_an_unrecorded_cut() -> None:
