@@ -87,7 +87,13 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from threetears.core.http_cache import CacheClass, item_placeholder, narrow_cache_class, template_item_param
+from threetears.core.http_cache import (
+    CacheClass,
+    item_placeholder,
+    narrow_cache_class,
+    split_gated_scope,
+    template_item_param,
+)
 
 __all__ = [
     "CACHEABLE_METHODS",
@@ -279,6 +285,14 @@ class RestAffordance(PathTemplateBinding):
         URL's scope, ``~s1-va`` (:func:`threetears.core.http_cache.gated_scope`), so the edge admits the
         URL only to a reader of that gate. ``None``: no gate. A dotted namespace name, no empty segment,
         neither of the other two nodes; only with ``scope_node``
+    :ivar gate_scope_max_age: with ``scope_gate_node`` and ``cache_max_age``, the seconds a shared cache
+        may hold the answer read at a gate's part ALONE (scope ``~s1``, no state part), where the serving
+        side purges that address whenever the answer moves. One route serves both a gate's own answer
+        (purged) and every scope's (``~s1-va``, which nothing purges and which keep ``cache_max_age``),
+        so the hold is per answer, not per route. Honoured only when the serving side says it purges the
+        gate's address (:meth:`resolve_cache_max_age`): a serving side that does not, or predates the
+        field, holds the gate's answer ``cache_max_age`` like every other, the safe direction. From one
+        to :data:`MAX_POINTER_AGE_SECONDS`. ``None``: the gate's answer is held as every other
     :ivar item_param: with ``item_node``, the path placeholder carrying the item a URL reads, so a route
         can be granted per item as well as per scope. Written ``{item}`` in the template as authored; the
         declaration spells that segment ``~{item}`` (:func:`threetears.core.http_cache.item_placeholder`), the
@@ -303,6 +317,8 @@ class RestAffordance(PathTemplateBinding):
     scope_gate_node: str | None = None
     item_param: str | None = None
     item_node: str | None = None
+    # last, so every positional or keyword construction from before it reads as it did
+    gate_scope_max_age: int | None = None
 
     def __post_init__(self) -> None:
         """normalize the method, then check everything knowable without a schema.
@@ -344,6 +360,7 @@ class RestAffordance(PathTemplateBinding):
             raise RestAffordanceError(msg)
         self._check_max_age()
         self._check_scope_nodes()
+        self._check_gate_scope_max_age()
         self._check_item()
 
     def _spell_item(self) -> None:
@@ -480,6 +497,35 @@ class RestAffordance(PathTemplateBinding):
         if problem is not None:
             raise RestAffordanceError(f"REST affordance on {self.path_template!r}: {problem}")
 
+    def _check_gate_scope_max_age(self) -> None:
+        """refuse a gate's own hold out of range, or without the gate and the route hold it differs from.
+
+        ``cache_max_age`` is required beside it: it is the hold of every other answer on the route and
+        the hold of the gate's own answer wherever the serving side does not purge it, so a route with
+        none would hold the gate's answer only where purged and every other answer nowhere, two rules on
+        one address. Its own checks (versioned, private, method) then cover this field too.
+
+        :return: nothing
+        :rtype: None
+        :raises RestAffordanceError: when ``gate_scope_max_age`` is out of range, or declared without
+            ``scope_gate_node`` or ``cache_max_age``
+        """
+        age = self.gate_scope_max_age
+        problem: str | None = None
+        if age is None:
+            problem = None
+        elif isinstance(age, bool) or not isinstance(age, int) or not 1 <= age <= MAX_POINTER_AGE_SECONDS:
+            problem = f"gate_scope_max_age must be whole seconds from 1 to {MAX_POINTER_AGE_SECONDS}, not {age!r}"
+        elif self.scope_gate_node is None:
+            problem = "gate_scope_max_age holds the answer at a gate's part alone, so it needs a scope_gate_node"
+        elif self.cache_max_age is None:
+            problem = (
+                "gate_scope_max_age needs cache_max_age: the hold of every other answer on the route, and of "
+                "the gate's own wherever the serving side does not purge it"
+            )
+        if problem is not None:
+            raise RestAffordanceError(f"REST affordance on {self.path_template!r}: {problem}")
+
     def bind(self, input_schema: dict[str, Any]) -> ParameterBinding:
         """split a tool's declared properties into path, query and body.
 
@@ -549,18 +595,52 @@ class RestAffordance(PathTemplateBinding):
         """
         return narrow_cache_class(inherited, self.cache)
 
-    def resolve_cache_max_age(self, inherited: CacheClass) -> int | None:
+    def resolve_cache_max_age(
+        self, inherited: CacheClass, *, scope: str | None = None, gate_scope_purged: bool = False
+    ) -> int | None:
         """the seconds a shared cache may hold this short-lived pointer, given the resource's own class.
 
-        The sanctioned way to read ``cache_max_age``, beside :meth:`resolve_cache_class`: a max age
-        is honoured only where the effective class may reach a shared cache at all, so a pointer
-        declared ``INHERIT`` over a resource that resolves ``PRIVATE`` is held nowhere.
+        The sanctioned way to read ``cache_max_age`` and ``gate_scope_max_age``, beside
+        :meth:`resolve_cache_class`: a max age is honoured only where the effective class may reach a
+        shared cache at all, so a pointer declared ``INHERIT`` over a resource that resolves ``PRIVATE``
+        is held nowhere. The answer at a gate's part alone is held ``gate_scope_max_age`` only when the
+        caller names that scope and says it purges that address; called as before (no scope), every
+        answer is held ``cache_max_age``, exactly as before the field.
 
         :param inherited: the resolved resource's own classification
         :ptype inherited: CacheClass
+        :param scope: the scope the URL reads (its scope segment), or ``None`` when not known
+        :ptype scope: str | None
+        :param gate_scope_purged: whether the serving side purges the address of the answer at a gate's
+            part alone whenever that answer moves
+        :ptype gate_scope_purged: bool
         :return: the max age, or ``None`` when the read is not a short-lived shared one
         :rtype: int | None
         """
         effective = self.resolve_cache_class(inherited)
         shared = effective in (CacheClass.PUBLIC, CacheClass.AUTHENTICATED)
-        return self.cache_max_age if shared else None
+        age = self.cache_max_age
+        if self.gate_scope_max_age is not None and gate_scope_purged and _gate_part_alone(scope):
+            age = self.gate_scope_max_age
+        return age if shared else None
+
+
+def _gate_part_alone(scope: str | None) -> bool:
+    """whether a URL's scope is a gate's part and nothing more (``~s1``, never ``~s1-va`` nor ``va``).
+
+    Read by :func:`~threetears.core.http_cache.split_gated_scope`, the one reading of a gated scope;
+    a scope it refuses is no gate's part alone.
+
+    :param scope: the URL's scope, or ``None``
+    :ptype scope: str | None
+    :return: True for a gate's part alone
+    :rtype: bool
+    """
+    alone = False
+    if scope is not None:
+        try:
+            gate, parts = split_gated_scope(scope)
+        except ValueError:
+            gate, parts = None, ()
+        alone = gate is not None and not parts
+    return alone

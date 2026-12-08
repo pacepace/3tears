@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a route holds its gate's own answer longer, where that answer is purged
+
+One route can serve two kinds of answer: a gate's own (scope `~s1`, the gate's part alone), which a serving side may
+purge whenever it moves, and every scope's (`~s1-va`), which nothing purges. The CDN hold was one number per route, so
+the purged answer was held as briefly as the rest. `RestAffordance.gate_scope_max_age` declares the gate's own hold;
+`resolve_cache_max_age(inherited, *, scope=..., gate_scope_purged=...)` returns it only for a gate's part alone and
+only when the caller says it purges that address; every other answer, and every call made as before (the class
+alone), returns `cache_max_age` exactly as before. Declared only with `scope_gate_node` and `cache_max_age`, from one to
+`MAX_POINTER_AGE_SECONDS`. Expand/contract: a manifest from before reads `None`; a serving side from before ignores
+the field and holds the gate's answer `cache_max_age`, the safe direction; no route declaring nothing changes.
+
+**Added:** `RestAffordance.gate_scope_max_age`; `scope` and `gate_scope_purged` keywords on
+`RestAffordance.resolve_cache_max_age`.
+
 ### core: a file set's live chain carries its newest first view forward
 
 A version that writes no first view of its own no longer leaves its cut with none: the live chain lists the newest
