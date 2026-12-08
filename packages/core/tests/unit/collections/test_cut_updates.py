@@ -32,7 +32,7 @@ import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
-from threetears.core.collections.cut_claims import CutKey, Outcome, Recorded, cut_lease_key, reaches
+from threetears.core.collections.cut_claims import CutKey, Outcome, Recorded, cut_lease_key, reaches, standing_of
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
 from threetears.core.collections.file_sets import (
@@ -65,11 +65,13 @@ from threetears.core.collections.cut_updates import (
     CutUpdate,
     SetUpdate,
     UpdatePass,
+    VersionChoice,
     Wrote,
     set_position_key,
     update_cut,
     update_cuts,
     update_set,
+    write_cut_update,
 )
 
 from packages.core.tests.unit.collections.moved_keys_world import (
@@ -1224,6 +1226,58 @@ async def test_a_reset_the_empty_prefix_and_its_rows_applies_to_exactly_those_ro
         applied = _applied(volume, spec, record)[RESULTS_TABLE]
         expected = _as_files(spec, RESULTS_TABLE, newer_va if cut == "VA" else newer_va.slice(0, 0))
         assert _same_rows(applied, expected, PART_RULES[RESULTS_TABLE].key), cut
+
+
+async def test_a_caller_writing_resets_whole_is_answered_reset_with_the_copy_unread_and_nothing_written(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a caller that asked for resets whole (``VersionChoice(whole_on_reset=True)``: its readers cannot apply
+    the empty prefix as a delta) is written the reset as a delta, or has the copy read for the reset's rows (the whole
+    table of the cut, which the caller's own full reads once). Answered ``Wrote.RESET`` with the positions the keys
+    reached, so the caller's full records them; nothing listed."""
+    spec = _spec("VA")
+    writer = volume.writer()
+    await _full(writer, spec, night_parts["VA"], volume.start)
+    reset = results_delta([("VA", geo) for geo in night_parts["VA"]["geo_id"].to_numpy()[:3].tolist()])
+    reset.prefixes = ({},)
+    volume.commit(RESULTS_TABLE, reset)
+    at = _at(pool, lists, volume, copy)
+    standing = standing_of(await writer.live_positions(spec.set_name, spec.cut))
+    with copy.store.lease(at.copy.version):
+        done = await write_cut_update(at, writer, spec, standing, choice=VersionChoice(whole_on_reset=True))
+    assert done.wrote is Wrote.RESET
+    assert done.version is None and done.costs.parts_read == 0, "the copy was read for a reset written whole"
+    assert done.reached is not None and done.reached[RESULTS_TABLE] == volume.log.at(volume.log.head())
+    assert _files(volume, "VA", "d") == [] and _files(volume, "VA", "md") == []
+
+
+async def test_a_callers_version_number_and_time_are_the_ones_written(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a caller's own version number (its data's version, not the listing's next) or its time from the rows
+    (asked with the upserts it is lent) is not the version written: a caller whose readers compare a cut's version
+    with its data's would read the cut behind for ever."""
+    spec = _spec("VA")
+    writer = volume.writer()
+    await _full(writer, spec, night_parts["VA"], volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    asked: list[tuple[str, ...]] = []
+    when = _T0 + timedelta(hours=5)
+
+    async def data_time(upserts: Mapping[str, Any]) -> datetime:
+        asked.append(tuple(sorted(upserts)))
+        return when
+
+    at = _at(pool, lists, volume, copy)
+    standing = standing_of(await writer.live_positions(spec.set_name, spec.cut))
+    with copy.store.lease(at.copy.version):
+        done = await write_cut_update(
+            at, writer, spec, standing, choice=VersionChoice(version=41, data_time=data_time)
+        )
+    assert done.wrote is Wrote.WRITTEN and done.version is not None
+    assert int(done.version.live["version"]) == 41
+    assert asked == [(RESULTS_TABLE,)]
+    assert str(done.version.live["data_time"]).startswith(when.strftime("%Y-%m-%dT%H:%M:%S"))
 
 
 async def test_a_prefix_not_a_leading_slice_of_the_key_is_never_applied_and_its_file_is_asked_for(

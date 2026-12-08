@@ -83,7 +83,7 @@ Nothing here knows who reads a page: work is caused by a data change, never by a
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -91,7 +91,9 @@ from pathlib import Path
 from typing import Final
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
+from threetears.core.arrow_keys import PREFIX_WIDTH
 from threetears.core.collections.cut_claims import (
     CUT_LEASE_PREFIX,
     CutClaims,
@@ -143,6 +145,7 @@ __all__ = [
     "CutWrite",
     "SetUpdate",
     "UpdatePass",
+    "VersionChoice",
     "Wrote",
     "set_position_key",
     "update_cut",
@@ -180,6 +183,10 @@ class Wrote(StrEnum):
     CANNOT_ADVANCE = "a table cannot advance by its keys"
     #: the cut has no file: its first is a full, the cold start's
     NO_FILE = "the cut has no file"
+    #: a commit in the range reset a table (its file clears the empty prefix) and the caller asked to write a reset
+    #: whole (``write_cut_update(whole_on_reset=True)``): nothing written here, no row read; the caller writes the cut's
+    #: full from the copy, reaching :attr:`CutWrite.reached`
+    RESET = "a table was reset: the caller writes the cut whole"
 
 
 class CannotAdvanceKind(StrEnum):
@@ -363,8 +370,10 @@ async def _write(
     standing: Recorded,
     moved: MovedKeys,
     rows: MovedRows,
+    choice: VersionChoice,
 ) -> tuple[FileSetVersion, CutPosition]:
-    """the cut's next version: its rows lent to the writer, its positions the listing's and the moved keys'.
+    """the cut's next version: its rows lent to the writer, its positions the listing's and the moved keys'; its number
+    and time the caller's when it gives them (:class:`VersionChoice`).
 
     :raises LookupError: when the cut's listing went between the claim's read and this one
     """
@@ -376,12 +385,14 @@ async def _write(
     # set's pass, a cut standing before the set's position starts from its own: nothing between named it)
     start = {name: standing.reached[name] for name in reached}
     upserts, deletes, cleared = _changes(rows)
+    number = int(live["version"]) + 1 if choice.version is None else choice.version
+    data_time = at.data_time if choice.data_time is None else await choice.data_time(upserts)
     record = await writer.write_version(
         spec,
-        int(live["version"]) + 1,
+        number,
         upserts,
         deletes,
-        data_time=at.data_time,
+        data_time=data_time,
         start=start,
         reached=reached,
         # only when some table clears: a version without one crosses to the writer as it always did
@@ -409,6 +420,7 @@ async def _pass(
     made: Making,
     shared: MovedKeys | None = None,
     start: CutPosition | None = None,
+    choice: VersionChoice | None = None,
 ) -> CutWrite:
     """the reads and the write, inside one tally (``making``), so the L3 requests of all of them are counted. With
     ``shared`` (a set's one read, :func:`update_set`) the cut's keys are taken from it and it is not closed here;
@@ -427,14 +439,25 @@ async def _pass(
             asks=at.asks,
         )
     counted = moved if owned else _unread(moved)
+    chosen = VersionChoice() if choice is None else choice
     rows: MovedRows | None = None
     try:
         answer = CutWrite(cut, Wrote.CANNOT_ADVANCE, _NO_COSTS, cannot_advance=_unknown(cut, moved))
-        if not answer.cannot_advance:
+        if not answer.cannot_advance and chosen.whole_on_reset and _resets(moved):
+            # decided before the copy is read: the reset's rows written back are the whole table of the cut, which
+            # the caller's full reads once; a keyed read of them here would be that read twice
+            answer = CutWrite(
+                cut,
+                Wrote.RESET,
+                made.costs(counted, []),
+                reached={name: table.recorded for name, table in moved.tables.items()},
+                own_read=start is not None,
+            )
+        elif not answer.cannot_advance:
             rows = await moved_rows(made.pool, moved, spec, at.copy, every=at.every)
             answer = _decided(cut, rows)
         if answer.wrote is Wrote.WRITTEN and rows is not None:
-            record, reached = await _write(at, writer, spec, standing, moved, rows)
+            record, reached = await _write(at, writer, spec, standing, moved, rows, chosen)
             files, written = _sizes(record)
             costs = made.costs(
                 counted,
@@ -454,7 +477,7 @@ async def _pass(
                 reached=reached,
                 own_read=start is not None,
             )
-        else:
+        elif answer.wrote is not Wrote.RESET:
             nothing_moved = answer.wrote is Wrote.NOTHING_MOVED
             answer = CutWrite(
                 cut,
@@ -472,6 +495,40 @@ async def _pass(
         if owned and moved.segment is not None:
             moved.segment.close()
     return answer
+
+
+@dataclass(frozen=True, slots=True)
+class VersionChoice:
+    """what a caller of :func:`write_cut_update` decides of the version written, beyond its rows.
+
+    WHY (reports, 2026-12-07, the owner's rulings on the browser's fulls): a caller whose version numbers are its data's
+    own (a cut's version is the epoch of the data it holds, which its finish check and its readers compare) cannot
+    take the listing's next number; one whose version's time is its rows' newest data time cannot give one time for a
+    whole pass; and one whose readers cannot apply a reset's clear (the empty prefix) as a delta writes a reset as the
+    cut's full, once, on the move that carries it.
+
+    :ivar version: the version's number; None for the listing's next (the default). The writer refuses a number at or
+        below the listing's
+    :ivar data_time: the version's time from its upserts as the writer is lent them (``table -> SegmentRows``), asked
+        once the rows are read and before the write; None for the pass's :attr:`UpdatePass.data_time`
+    :ivar whole_on_reset: a range that reset a table (its file clears the empty prefix) writes nothing and answers
+        :attr:`Wrote.RESET` with the positions the keys reached, the copy not read; False writes the clear and the rows
+        as a delta (the default)
+    """
+
+    version: int | None = None
+    data_time: Callable[[Mapping[str, SegmentRows]], Awaitable[datetime]] | None = None
+    whole_on_reset: bool = False
+
+
+def _resets(moved: MovedKeys) -> bool:
+    """whether a table's range clears the empty prefix (a reset: every row of the table, so of every cut). The prefixes
+    are a few a commit, typed (``arrow_keys.prefix_table_schema``): a compare over their width column."""
+    for table in moved.tables.values():
+        prefixes = table.prefixes
+        if prefixes is not None and prefixes.num_rows and bool(pc.any(pc.equal(prefixes[PREFIX_WIDTH], 0)).as_py()):
+            return True
+    return False
 
 
 def _decided(cut: CutKey, rows: MovedRows) -> CutWrite:
@@ -511,9 +568,17 @@ def _logged(answer: CutWrite) -> CutWrite:
     return answer
 
 
-async def write_cut_update(at: UpdatePass, writer: FileSetWriter, spec: FileSetSpec, standing: CutStanding) -> CutWrite:
+async def write_cut_update(
+    at: UpdatePass,
+    writer: FileSetWriter,
+    spec: FileSetSpec,
+    standing: CutStanding,
+    *,
+    choice: VersionChoice | None = None,
+) -> CutWrite:
     """one claimed cut's next file, for one pass: what moved since its listing, the copy's rows of it, written as its
-    next version; or nothing, and why (:class:`Wrote`). Run under the cut's claim (:func:`update_cuts`).
+    next version; or nothing, and why (:class:`Wrote`). Run under the cut's claim (:func:`update_cuts`), or by a caller
+    whose writes of one version are refused but the first (the writer's version names are created once).
 
     :param at: what the pass reads from
     :ptype at: UpdatePass
@@ -523,6 +588,8 @@ async def write_cut_update(at: UpdatePass, writer: FileSetWriter, spec: FileSetS
     :ptype spec: FileSetSpec
     :param standing: where the cut's listing stands, read under the claim
     :ptype standing: CutStanding
+    :param choice: the version's number, time and reset rule (:class:`VersionChoice`); None for the defaults
+    :ptype choice: VersionChoice | None
     :return: what it wrote and cost
     :rtype: CutWrite
     :raises GenerationUnavailableError: when the epoch log cannot be read
@@ -535,7 +602,7 @@ async def write_cut_update(at: UpdatePass, writer: FileSetWriter, spec: FileSetS
     answer = CutWrite(cut, Wrote.NO_FILE, _NO_COSTS)
     if isinstance(standing, Recorded):
         async with making(at.pool) as made:
-            answer = await _pass(at, writer, spec, cut, standing, made)
+            answer = await _pass(at, writer, spec, cut, standing, made, choice=choice)
     return _logged(answer)
 
 
