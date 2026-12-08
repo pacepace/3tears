@@ -165,8 +165,10 @@ from threetears.core.collections.copy_parts import (
     pack_name,
     part_name,
     parts_of_keys,
+    run_list_of,
     tier_of,
     tier_part,
+    tier_scope,
 )
 from threetears.core.collections.delta_files import (
     CHECKED_FILE_TYPE,
@@ -179,6 +181,7 @@ from threetears.core.collections.delta_files import (
     part_rows_of,
     unverified_volume_body,
 )
+from threetears.core.collections.run_pieces import ARRIVAL, route
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -1036,6 +1039,8 @@ class _Outcome:
     tables: tuple[tuple[str, int, int, int, int], ...] = ()
     #: the bytes of let-go rows held in the result for the job after (:meth:`_Result.hold`), within ``written_bytes``
     held_bytes: int = 0
+    #: the held parts whose rows this job's changes read (:attr:`_Result.read`)
+    read: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -1720,18 +1725,160 @@ def _row_parts(
     return _routed(names, scopes, index), renamed
 
 
-def _key_parts(
-    rule: PartRule, keys: pa.Table, held: Collection[str], locator: Locator, index: pa.Table | None = None
-) -> pa.Array:
+@dataclass(frozen=True, slots=True)
+class _KeyRoute:
+    """where a change's keys are held (:func:`_key_route`).
+
+    :ivar parts: each key's held part; null for none
+    :ivar found: each key's part as its state's run index found it (``design-copy-writes-only-what-changed.md`` 2.3
+        step 3); null for a key the index found in no part (``run_pieces.ARRIVAL``) and for a key no index routed (a
+        state routed by run range, a table with no run column)
+    :ivar probed: the held parts whose rows were read to find the keys
+    :ivar routed: per key, whether its state's run index routed it (a key routed and not found is
+        ``run_pieces.ARRIVAL``'s); none for a table routed with no index
+    """
+
+    parts: pa.Array
+    found: pa.Array
+    probed: frozenset[str]
+    routed: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+
+    def found_of(self, rows: pa.Table, keys: pa.Table, key: Sequence[str]) -> pa.Array:
+        """each of ``rows``' part as the run index found its key among ``keys`` (the keys routed); null for a row whose
+        key the index found in no part or did not route. One coding of both sides' keys, no Python object a row.
+
+        :param rows: the rows (a change's rows written; their keys are among ``keys``)
+        :ptype rows: pa.Table
+        :param keys: the keys this route was made for, in its order
+        :ptype keys: pa.Table
+        :param key: the key's columns
+        :ptype key: Sequence[str]
+        :return: each row's found part, or null
+        :rtype: pa.Array
+        """
+        if not rows.num_rows or self.found.null_count == len(self.found):
+            return pa.nulls(rows.num_rows, pa.string())
+        row_codes, named_codes = key_codes([rows, keys], key)
+        at = pc.index_in(pa.array(row_codes), value_set=pa.array(named_codes))
+        taken: pa.Array = self.found.take(at)
+        return taken
+
+
+def _run_list_at(path: Path) -> pa.Table | None:
+    """a part file's run list, from its footer alone (``copy_parts.run_list_of``): no page of rows is read; None for a
+    part written without one."""
+    with pa.memory_map(str(path), "r") as source:
+        return run_list_of(ipc.open_file(source).schema.metadata)
+
+
+def _indexed(
+    rule: PartRule, keys: pa.Table, scopes: pa.Array, runs: pa.Array, held: Mapping[str, Path]
+) -> tuple[pa.Array, np.ndarray, frozenset[str]]:
+    """each key routed by its state's run index (``design-copy-writes-only-what-changed.md`` 2.3 steps 1, 3, 4): the
+    union of the state's parts' footer run lists (``run_pieces.route``), each key of a run the index holds looked for
+    (``arrow_keys.rows_named``) in only the parts whose list names its run. A key found is held in that part; a key of
+    a run no list names, or not found, is held in none (``run_pieces.ARRIVAL``): no part whose list does not name the
+    key's run is opened. A key never changes runs (the run column is a key column: ``copy_parts.PartRule`` refuses any
+    other), so a key's held row is in a part whose list names its run.
+
+    **The expand step** (the design's section 9): a state any of whose per-run parts carries no run list (every part
+    written before order C5 writes them) is not routed here; its keys keep their range routing (:func:`_run_parts`),
+    and nothing is read for it but its parts' footers. Order C6 retires this: it refuses a per-run part without a list.
+
+    Python objects one a state or a part; keys and runs Arrow and NumPy.
+
+    :param rule: the table's rule, per run
+    :ptype rule: PartRule
+    :param keys: the keys
+    :ptype keys: pa.Table
+    :param scopes: each key's scope part name (null for none)
+    :ptype scopes: pa.Array
+    :param runs: each key's run
+    :ptype runs: pa.Array
+    :param held: the table's held parts and their files
+    :ptype held: Mapping[str, Path]
+    :return: each key's part found (null for none), whether each key was routed here, and the parts probed
+    :rtype: tuple[pa.Array, np.ndarray, frozenset[str]]
+    """
+    count = keys.num_rows
+    chosen = np.full(count, ARRIVAL, dtype=np.int64)
+    routed = np.zeros(count, dtype=bool)
+    names: list[str] = []  # function-local: the routed states' parts, one entry a part
+    probed: list[str] = []  # function-local: one entry a part
+    by_scope: dict[str, list[str]] = {}  # function-local: each state's per-run parts, one entry a part
+    for part in held:
+        scope = tier_scope(part)
+        if scope is not None:
+            by_scope.setdefault(scope, []).append(part)
+    encoded = pc.dictionary_encode(scopes)
+    codes = np.asarray(pc.fill_null(encoded.indices, -1).to_numpy(zero_copy_only=False), dtype=np.int64)
+    order = np.argsort(codes, kind="stable")
+    ordered = codes[order]
+    numbers = np.asarray(pc.cast(runs, pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64)
+    for code, scope in enumerate(encoded.dictionary.to_pylist()):
+        own = sorted(by_scope.get(scope, ()))
+        held_lists: list[pa.Table] = []  # function-local: one run list a part
+        for part in own:
+            listed = _run_list_at(held[part])
+            if listed is None:
+                break  # the first list-less part settles it: no other footer of the state is read
+            held_lists.append(listed)
+        if not own or len(held_lists) < len(own):
+            continue  # the expand step: range routing for this state (order C6 refuses a list-less part)
+        index = pa.table(
+            {
+                "part": pa.array(
+                    np.repeat(np.arange(len(own), dtype=np.int32), [listed.num_rows for listed in held_lists])
+                ),
+                "run": pa.array(np.concatenate([listed.column("run").to_numpy() for listed in held_lists])),
+            }
+        )
+        at = order[np.searchsorted(ordered, code, side="left") : np.searchsorted(ordered, code, side="right")]
+        state_runs = numbers[at]
+        way = route(index, state_runs)
+        found = np.full(len(at), ARRIVAL, dtype=np.int64)
+        asked = np.flatnonzero(way.held)
+        for place in way.probe.tolist():
+            mine = asked[np.isin(state_runs[asked], held_lists[place].column("run").to_numpy())]
+            wanted = keys.take(pa.array(at[mine])).select(list(rule.key))
+            part_rows = _map(held[own[place]])
+            probed.append(own[place])
+            hits = rows_named(part_rows, wanted, rule.key)
+            if len(hits):
+                got = rows_named(wanted, part_rows.select(list(rule.key)).take(pa.array(hits)), rule.key)
+                found[mine[got]] = place
+            del part_rows
+        places = way.places(found)
+        chosen[at] = np.where(places != ARRIVAL, len(names) + places, ARRIVAL)
+        routed[at] = True
+        names.extend(own)
+    picked: pa.Array = pa.array(names, pa.string()).take(pa.array(chosen, pa.int64(), mask=chosen == ARRIVAL))
+    return picked, routed, frozenset(probed)
+
+
+def _key_route(
+    rule: PartRule, keys: pa.Table, held: Mapping[str, Path], locator: Locator, index: pa.Table | None = None
+) -> _KeyRoute:
     """each key's held part: by its scope column, or its locator value's part as the version held it, a packed scope's
-    in its pack (``index``); null for none."""
+    in its pack (``index``); a per-run table's by its state's run index (:func:`_indexed`), or by run range for a
+    state whose parts carry no run lists (:func:`_run_parts`)."""
+    nothing = pa.nulls(keys.num_rows, pa.string())
     if not rule.split:
-        return pa.repeat(pa.scalar(WHOLE_PART, pa.string()), keys.num_rows)
+        return _KeyRoute(pa.repeat(pa.scalar(WHOLE_PART, pa.string()), keys.num_rows), nothing, frozenset())
     scopes = parts_of_keys(rule, keys, locator)
-    names = scopes
-    if rule.run_column is not None:
-        names = _run_parts(scopes, keys[rule.run_column].combine_chunks(), held)
-    return _routed(names, scopes, index)
+    if rule.run_column is None or not keys.num_rows:
+        return _KeyRoute(_routed(scopes, scopes, index), nothing, frozenset())
+    runs = keys[rule.run_column].combine_chunks()
+    found, routed, probed = _indexed(rule, keys, scopes, runs, held)
+    names: pa.Array = pc.if_else(pa.array(routed), found, _run_parts(scopes, runs, held))
+    return _KeyRoute(_routed(names, scopes, index), found, probed, routed)
+
+
+def _key_parts(
+    rule: PartRule, keys: pa.Table, held: Mapping[str, Path], locator: Locator, index: pa.Table | None = None
+) -> pa.Array:
+    """each key's held part (:func:`_key_route`); null for none."""
+    return _key_route(rule, keys, held, locator, index).parts
 
 
 def _sliced(rows: pa.Table, names: pa.Array) -> Mapping[str, pa.Table]:
@@ -1771,13 +1918,20 @@ def _cut(
 
 
 def _placed(
-    rule: PartRule, rows: pa.Table, held: Collection[str], index: pa.Table | None = None
+    rule: PartRule, rows: pa.Table, held: Collection[str], index: pa.Table | None = None, found: pa.Array | None = None
 ) -> tuple[Mapping[str, pa.Table], Mapping[str, str]]:
     """a change's rows by the part each lands in over ``held`` (:func:`_sliced`), and each held tier they rename (its
-    new name -> its held name: :func:`_placed_run_parts`)."""
+    new name -> its held name: :func:`_placed_run_parts`). A row whose key the run index found (``found``, null for
+    none: :attr:`_KeyRoute.found`) lands in the part holding its key, under that part's new name if renamed, so the
+    change's row replaces the held one there; every other row as :func:`_row_parts` places it (order C5 sends the
+    rows of runs no part holds, and keys found in none, to the change's arrival part instead)."""
     if not rows.num_rows:
         return EMPTY, EMPTY
     names, renamed = _row_parts(rule, rows, held, None, index)
+    if found is not None and found.null_count < len(found):
+        for now, was in renamed.items():
+            found = pc.if_else(pc.equal(found, was), now, found)
+        names = pc.if_else(pc.is_valid(found), found, names)
     return _sliced(rows, names), renamed
 
 
@@ -2043,6 +2197,9 @@ class _Result:
     by_table: dict[str, list[int]] = field(default_factory=dict)
     #: the bytes of the rows held that are no part (:meth:`hold`), within ``written_bytes``
     held_bytes: int = 0
+    #: the held parts whose rows the job's changes read (probed for their keys, or rewritten): what a change cost in
+    #: reads, which routing by run index holds to the parts holding its runs (``_key_route``)
+    read: int = 0
 
     def bring(self, table: str, rows: int) -> None:
         """count rows the job brought to ``table`` (a change's, a full's): the rest of its rows written are carried,
@@ -2235,6 +2392,7 @@ def _apply_table(
         before = None
         if held and table not in tables.whole:
             before = pa.concat_tables([_map(path, schema) for _, path in sorted(held.items())])
+            result.read += len(held)
             if (found := _deleted_of(before, change.deleted, key)) is not None:
                 gone.append(found)
         rows = change.rows if before is None else (_part_rows(schema, before, written, key, named) or before)
@@ -2258,7 +2416,11 @@ def _apply_table(
         return _TableApplied(frozen(after), _concat(schema, gone), touched)
     # a held tier the change's new runs land in past copy_parts.TIER_LIMIT is renamed to cover them: its rows are
     # read under its held name, written under its new one, and the held name dropped
-    by_part, renamed = _placed(rule, change.rows, held, index)
+    # the change's keys found by their state's run index first (_key_route): a row whose key is found lands in the
+    # part holding it; every other row as before (order C5: the change's arrival part)
+    keyed = None if named is None else _key_route(rule, named, held, locator, index)
+    found_rows = None if keyed is None else keyed.found_of(change.rows, named, key)
+    by_part, renamed = _placed(rule, change.rows, held, index, found_rows)
     #: the index pairs of packs this change made new or cut again
     recut: list[pa.Table] = []
     if tables.packing(table):
@@ -2266,15 +2428,18 @@ def _apply_table(
         if fresh.num_rows:
             recut.append(fresh)
     targets = set(by_part)
-    if named is not None:
-        named_parts = _key_parts(rule, named, held, locator, index)
+    #: the held parts whose rows this change read: probed for its keys, or rewritten
+    opened = set(() if keyed is None else keyed.probed)
+    if keyed is not None:
         moved = {was: now for now, was in renamed.items()}
-        targets |= {moved.get(part, part) for part in set(pc.unique(named_parts.drop_null()).to_pylist()) & set(held)}
+        targets |= {moved.get(part, part) for part in set(pc.unique(keyed.parts.drop_null()).to_pylist()) & set(held)}
     #: the packs this change emptied or cut again
     repacked: list[str] = []
     for part in sorted(targets):
         source = renamed.get(part, part)
         held_rows = _map(held[source], schema) if source in held else None
+        if held_rows is not None:
+            opened.add(source)
         if source != part:
             result.drop(table, source)
         if held_rows is not None and (found := _deleted_of(held_rows, change.deleted, key)) is not None:
@@ -2302,6 +2467,7 @@ def _apply_table(
             continue
         after[part] = result.write(table, part, rows)
         del rows  # its private rows let go now, never beside the next part's
+    result.read += len(opened)
     if repacked or recut:
         kept = index.filter(pc.invert(pc.is_in(index[_INDEX_PACK], value_set=pa.array(repacked, pa.string()))))
         _write_index(result, packed, pa.concat_tables([kept, *recut]))
@@ -4007,6 +4173,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         adopted=result.adopted,
         tables=result.figures(),
         held_bytes=result.held_bytes,
+        read=result.read,
     )
 
 
@@ -5004,6 +5171,9 @@ class SharedCopyBackend:
                     # part files of a full taken as the parts they are written as, no row converted (Pace, 2026-12-02)
                     "parts_adopted": outcome.adopted,
                     "parts_written": len(outcome.parts) + len(outcome.staged),
+                    # held parts whose rows the change read, probed for its keys or rewritten (order C4: only the
+                    # parts whose run lists name the change's runs)
+                    "parts_read": outcome.read,
                     "written_bytes": outcome.written_bytes + landed_bytes,
                     # the job's own writes (no landed bytes): with held_bytes they sum to its written bytes
                     "written_by_table": _by_table(outcome.tables),

@@ -259,10 +259,22 @@ def renew_newest(
     return NewestRenewal(pa.concat_tables([kept, renewed]), looked, reads)
 
 
-def newest_flags(index: pa.Table, run: str, pieces: pa.Table, flagged: pa.Array | None = None) -> pa.Array:
-    """each piece's newest flag: whether its run range holds one of the index's runs, or it was flagged already.
-    The flags of untouched pieces only gain (``flagged``: their flags as the manifest holds them, null for a piece
-    rewritten or new), so the flagged set is always a superset of the truth (module docstring).
+def newest_flags(
+    index: pa.Table,
+    run: str,
+    pieces: pa.Table,
+    flagged: pa.Array | None = None,
+    *,
+    lists: Sequence[pa.Table | None] | None = None,
+) -> pa.Array:
+    """each piece's newest flag: whether it holds one of the index's runs, or it was flagged already. A piece with a
+    run list (``lists``) holds the runs its list names; one without holds every run in its range. The flags of
+    untouched pieces only gain (``flagged``: their flags as the manifest holds them, null for a piece rewritten or
+    new), so the flagged set is always a superset of the truth (module docstring).
+
+    **Why by run list** (``design-copy-writes-only-what-changed.md`` section 4, order C11): a run no piece holds is a
+    piece of its own whatever its number, so pieces' ranges may overlap. Judged by range, a wide piece is flagged for
+    a newest run that a narrower piece inside its range holds, and a start loads it before it serves for nothing.
 
     :param index: the state's newest index
     :ptype index: pyarrow.Table
@@ -272,13 +284,28 @@ def newest_flags(index: pa.Table, run: str, pieces: pa.Table, flagged: pa.Array 
     :ptype pieces: pyarrow.Table
     :param flagged: each piece's flag kept from before, null where it is judged fresh; None judges all fresh
     :ptype flagged: pyarrow.Array | None
+    :param lists: each piece's run list (``copy_parts.RUN_LIST_SCHEMA``), a piece's at its row number, None in it for
+        a piece with no list (judged by its range); None judges every piece by its range
+    :ptype lists: Sequence[pyarrow.Table | None] | None
     :return: each piece's flag, a piece's at its row number
     :rtype: pyarrow.Array
+    :raises ValueError: when ``lists`` does not hold one entry a piece
     """
-    newest = np.unique(np.asarray(index.column(run).to_numpy(zero_copy_only=False)))
+    newest = np.unique(np.asarray(index.column(run).to_numpy(zero_copy_only=False), dtype=np.int64))
     first = np.asarray(pieces.column("first").to_numpy(zero_copy_only=False))
     last = np.asarray(pieces.column("last").to_numpy(zero_copy_only=False))
     holds = np.searchsorted(newest, last, side="right") - np.searchsorted(newest, first, side="left") > 0
+    if lists is not None:
+        if len(lists) != pieces.num_rows:
+            raise ValueError(f"{len(lists)} run lists for {pieces.num_rows} pieces")
+        for at, listed in enumerate(lists):
+            if listed is None:
+                continue
+            # one NumPy step a piece: its listed runs against the sorted newest runs
+            runs = np.asarray(listed.column("run").to_numpy(zero_copy_only=False), dtype=np.int64)
+            found = np.searchsorted(newest, runs)
+            inside = found < len(newest)
+            holds[at] = bool((newest[found[inside]] == runs[inside]).any())
     if flagged is not None:
         holds |= np.asarray(pc.fill_null(flagged, False).to_numpy(zero_copy_only=False), dtype=bool)
     return pa.array(holds, pa.bool_())

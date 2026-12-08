@@ -6626,7 +6626,9 @@ def _fold_pieces(
     not the change. Here it follows the change:
 
     1. the change's runs (its rows' and delete markers', and each run a cleared prefix names; a prefix naming no run
-       reaches every piece, its own reach) are mapped to the state's pieces (``full_pieces.reach``);
+       reaches every piece, its own reach) are mapped to the state's pieces by each piece's run list, read from its
+       side file's footer (``full_pieces.reach``, ``volume_fulls.pieces_of``): a run no list names is new, a piece
+       of its own whatever its number;
     2. only the reached pieces' side files are read, and the deltas folded onto their rows (``fold_delta_tables``);
     3. the keep rule settles the change against the state's keep index (``DeltaKeepRule.settle``: the index renewed,
        and the rows the change lets go named). Its ``held`` reader answers from the folded rows and, for a run in a
@@ -6670,7 +6672,8 @@ def _fold_pieces(
     :return: the new part
     :rtype: FullPart
     :raises ValueError: for a table not cut by run or of no store schema, a part naming no newest index, a keep rule
-        with no per-change form, a part of a rule that lets rows go naming no keep index, or a let-go naming no run
+        with no per-change form, a part of a rule that lets rows go naming no keep index, a let-go naming no run, or a
+        version that is not a generation token
     """
     started = time.monotonic()
     if table.runs is None or table.store is None or scope is None or part.part is None or part.newest_index is None:
@@ -6691,7 +6694,15 @@ def _fold_pieces(
         )
     run, time_column = table.runs[0], table.runs[1]
     columns = list(table.columns)
-    pieces = pieces_of(part)  # lowest range first: one small object a piece
+    # lowest range first: one small object a piece, each with its run list read from its side file's footer
+    pieces = pieces_of(part, root)
+    # by run list (``design-copy-writes-only-what-changed.md`` section 4, order C11): a run no piece's list names is a
+    # piece of its own whatever its number, so in a newest-first backfill a fold writes the older run's own piece and
+    # never rewrites the held piece whose range it falls in (run 16, 2026-12-07: the covering piece, up to its cap, at
+    # every fold). A state holding a piece written before the list routes by range, as before: such a piece holds
+    # every run in its range, and the plan then keeps ranges apart
+    by_runs = all(piece.runs is not None for piece in pieces)
+    seq = _fold_seq(table, scope, version)
     sides = {piece.file: piece for piece in part.pieces}  # function-local, read-only: a store file onto its piece
     place = {piece.file: at for at, piece in enumerate(pieces)}  # function-local, read-only
     read: dict[int, Any] = {}  # function-local: each piece read (its place in ``pieces``), read once
@@ -6702,7 +6713,7 @@ def _fold_pieces(
         return read[at]
 
     changed = _change_runs(table, scope, deltas, pieces)
-    reached = full_pieces.reach(pieces, changed)
+    reached = full_pieces.reach(pieces, changed, by_runs=by_runs)
     held_pieces = [side_rows(at) for at in reached.touched]
     held = pa.concat_tables(held_pieces) if held_pieces else schema.empty_table()
     folded = fold_delta_tables(
@@ -6727,7 +6738,9 @@ def _fold_pieces(
         # one of the columns it is matched on), and no other piece is read for it. A piece the change did not reach
         # is unchanged by it, so its side rows are its rows before and after the change
         first = frozenset(reached.touched)
-        reached = full_pieces.reach(pieces, np.concatenate([changed, _run_numbers(let_go.column(run))]))
+        reached = full_pieces.reach(
+            pieces, np.concatenate([changed, _run_numbers(let_go.column(run))]), by_runs=by_runs
+        )
         extra = tuple(at for at in reached.touched if at not in first)
         if extra:
             others = [side_rows(at).cast(folded.schema) for at in extra]
@@ -6737,7 +6750,9 @@ def _fold_pieces(
     # a run's store bytes judged from the part's own store bytes a row (its manifest, nothing read): the scale the
     # kept pieces' bytes are on (``pieces_of``: their store files' bytes), so the planner compares like with like
     per_row = part.store_bytes(root) / max(part.rows, 1)
-    planned = full_pieces.plan(part.part, reached, _held_runs(kept_rows, run, time_column, per_row), rule.young_seconds)
+    planned = full_pieces.plan(
+        part.part, reached, _held_runs(kept_rows, run, time_column, per_row), rule.young_seconds, seq=seq
+    )
     merged = [side_rows(place[piece.file]) for piece in planned.merged_in]
     added, removed = _added_removed(table, before, kept_rows, deltas, gone=let_go is not None)
     renewal = renew_newest(
@@ -6844,8 +6859,10 @@ def _side_rows(root: Path, piece: FullPiece, columns: Sequence[str], schema: Any
 
 def _change_runs(table: Folding, scope: str, deltas: Sequence[DeltaTable], pieces: Sequence[Any]) -> Any:
     """the runs one state's change reaches: its rows' and delete markers' runs (the run column is in the key), each
-    run a prefix it clears names, and, for a prefix of this state naming no run, every piece's first run (such a
-    prefix reaches the whole state). NumPy, never a Python object a row.
+    run a prefix it clears names, and, for a prefix of this state naming no run, a run of every piece (such a prefix
+    reaches the whole state): the first its run list names, or, for a piece with no list, its range's first. A piece's
+    range is no longer its runs (ranges may overlap, a rewritten piece keeps its range as its runs thin), so its
+    range's first may be a run it does not hold, or one another piece holds. NumPy, never a Python object a row.
 
     :param table: the table, cut by run
     :ptype table: Folding
@@ -6871,8 +6888,43 @@ def _change_runs(table: Folding, scope: str, deltas: Sequence[DeltaTable], piece
             if run in prefix:
                 found.append(np.asarray([int(prefix[run])], dtype=np.int64))
             else:
-                found.append(np.fromiter((piece.first for piece in pieces), np.int64, len(pieces)))
+                found.append(np.fromiter((_a_run_of(piece) for piece in pieces), np.int64, len(pieces)))
     return np.concatenate(found) if found else np.empty(0, dtype=np.int64)
+
+
+def _a_run_of(piece: Any) -> int:
+    """one run a piece holds (``full_pieces.Piece``): the first its run list names, or its range's first for a piece
+    with no list (it holds every run in its range).
+
+    :param piece: the piece
+    :ptype piece: Piece
+    :return: the run
+    :rtype: int
+    """
+    if piece.runs is None or not piece.runs.num_rows:
+        return int(piece.first)
+    return int(piece.runs.column("run")[0].as_py())
+
+
+def _fold_seq(table: Folding, scope: str, version: str) -> int:
+    """the fold's number, which marks the pieces it writes (``full_pieces.plan``'s ``seq``: ``-w<seq>.<ordinal>``):
+    the count of the generation the state is current to after the change. A state's folds move its generation on, so
+    no two of its folds share a count within an incarnation, and two pieces of one range keep two names.
+
+    :param table: the table
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str
+    :param version: the generation token after the change
+    :ptype version: str
+    :return: the count
+    :rtype: int
+    :raises ValueError: when the token is not a generation token
+    """
+    parsed = split_generation_token(version)
+    if parsed is None:
+        raise ValueError(f"{table.name} {scope}: a fold's version {version!r} is not a generation token")
+    return parsed[1]
 
 
 def _held_runs(folded: Any, run: str, time_column: str, per_row: float) -> Any:
@@ -7007,7 +7059,9 @@ def _held_of(
     """the keep rule's ``held`` reader (``DeltaKeepRule.settle``): the state's rows of the runs named, as the change
     leaves them, before its let-go. A run the change reached (or a new run) is answered from the folded rows; a run of
     a piece the change did not reach from that piece's side file alone, which the change left as it was. Only the
-    pieces whose run range holds a run asked are read; each is noted in ``asked`` (the fold's own, function-local).
+    pieces holding a run asked are read: those whose run list names one, or, for a piece with no list, whose range
+    holds one (ranges may overlap: a wide piece's range may hold a run another piece holds). Each is noted in
+    ``asked`` (the fold's own, function-local).
 
     :param folded: the reached pieces' rows after the change, with the new runs'
     :ptype folded: pyarrow.Table
@@ -7030,7 +7084,11 @@ def _held_of(
     named = pa.array(numbers, pa.int64()).cast(folded.schema.field(run).type)
     found = [folded.filter(pc.is_in(folded.column(run), value_set=named))]
     for at, piece in enumerate(pieces):
-        if at in touched or not bool(((numbers >= piece.first) & (numbers <= piece.last)).any()):
+        if piece.runs is None:
+            holds = (numbers >= piece.first) & (numbers <= piece.last)
+        else:
+            holds = np.isin(numbers, np.asarray(piece.runs.column("run").to_numpy(zero_copy_only=False), np.int64))
+        if at in touched or not bool(holds.any()):
             continue
         if at not in asked:
             asked.append(at)

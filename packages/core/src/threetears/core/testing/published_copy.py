@@ -322,8 +322,13 @@ class SharedCopy:
                 self.store, schemas, held, hooks=hooks, preload=preload, declared=declared, columns=columns
             )
         )
-        #: the follower's query pool over the store
-        self.queries = CopyQueries(self.store, workers=workers)
+        #: the follower's query pool over the store, given each located table's locator column from the copy's rules
+        #: (a keyed read of a table keyed without its scope finds its parts through it, ``CopyQueries.lookup``)
+        self.queries = CopyQueries(
+            self.store,
+            workers=workers,
+            locators={name: rule.locator for name, rule in held.items() if rule.locator is not None},
+        )
         _OPEN.append(self)
 
     async def started(self) -> SharedCopy:

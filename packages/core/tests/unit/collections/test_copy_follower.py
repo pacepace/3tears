@@ -2073,12 +2073,20 @@ def _office_world(lock: _Scopes) -> tuple[_L3, _Log, Any, CopyFollower]:
     return l3, log, backend, follower
 
 
-async def test_a_prefix_whose_scope_is_in_its_rows_applies_beside_a_held_write_unless_a_row_is_held() -> None:
+async def test_a_prefix_that_leaves_out_the_scope_is_refused_loudly_and_nothing_is_dropped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a load's prefix of the key that leaves out the scope (key ``(geo_id, state)``, prefix ``geo_id``) is
+    read in the copy: no part can be told from it, so the read would be every state's parts, the whole table, every
+    pass. The owner's ruling (2026-12-07): refused, never scanned. The pass fails loudly (counted, its error with the
+    table and the columns in the follower's line), applies nothing of the change, and asks the same again next pass:
+    nothing is dropped, nothing half-applied, nothing read in its place."""
     lock = _Scopes()
     l3, log, backend, follower = _office_world(lock)
     l3.put([("VA", 3, 1), ("VA", 7, 1), ("IL", 7, 1)])
     log.commit([("3", "VA"), ("7", "VA"), ("7", "IL")])
     await follower.warm()
+    # keyed changes of this key shape apply: a whole key names its state
     assert await follower.catch_up()
     settled = _copy(backend)
     lock.held = frozenset({"state:IL"})
@@ -2087,13 +2095,22 @@ async def test_a_prefix_whose_scope_is_in_its_rows_applies_beside_a_held_write_u
     _record_whole(log, prefixes=[{"geo_id": "3"}])
     _record_whole(log, prefixes=[{"geo_id": "7"}])
     lock.commit("state:VA")
-    assert await follower.catch_up()
-    assert ("VA", 3, 9) in _copy(backend)
-    assert [row for row in _copy(backend) if row[1] == 7] == [row for row in settled if row[1] == 7]
+    refused = r"'votes' by \['geo_id'\].*split by 'state' names 'state'"
+    failed = _failures_counted("pass")
+    with caplog.at_level(logging.INFO, logger=copy_follower.__name__), pytest.raises(ValueError, match=refused):
+        await follower.catch_up()
+    assert _copy(backend) == settled
+    assert _failures_counted("pass") == failed + 1
+    assert follower.status().failures == 1
+    said = [record.extra_data["detail"] for record in caplog.records if hasattr(record, "extra_data")]
+    assert any("'votes'" in str(detail) and "geo_id" in str(detail) for detail in said)
+    # the prefixes stay asked: the next pass is refused the same, the copy as it was
     lock.commit("state:IL")
     lock.held = None
-    assert await follower.catch_up()
-    assert _copy(backend) == l3.held()
+    with pytest.raises(ValueError, match=refused):
+        await follower.catch_up()
+    assert _copy(backend) == settled
+    assert follower.status().failures == 2
 
 
 async def test_a_table_the_log_lost_is_caught_up_from_its_notes_never_read_whole(noted_world: Any) -> None:
