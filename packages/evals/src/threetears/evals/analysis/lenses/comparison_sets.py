@@ -17,7 +17,13 @@ from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.identity import case_set_fingerprint, resolve_context_identity
 from threetears.evals.kernel.metrics import holds_host_measure
-from threetears.evals.kernel.scoring import claim_cuts, definitions_unrecorded, remeasure_unfinished
+from threetears.evals.kernel.scoring import (
+    claim_cuts,
+    cut_unrecorded,
+    definitions_unrecorded,
+    ordered_cuts,
+    remeasure_unfinished,
+)
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.analysis.reporting import (
     _subject_id_of,
@@ -202,8 +208,8 @@ def _listed(run_ids: Iterable[str]) -> str:
 
 
 class MeasureDefinitionReading(NamedTuple):
-    """What a group's runs recorded about their measures' definitions: their host measures', and the cuts their claim
-    tallies were counted under."""
+    """What a group's runs recorded about their measures' definitions: their host measures', and the cuts their cells
+    were counted under."""
 
     #: Two runs recorded different definitions, or claim tallies counted under different cuts
     #: (``measure_definitions_differ``).
@@ -224,8 +230,8 @@ def measure_definition_disclosure(
     off what its results hold: a run that recorded none is named only when one of its supplied results holds a host
     measure (:func:`~threetears.evals.kernel.metrics.holds_host_measure`), since a run with no host measure has no
     value a definition could have moved. A caller that supplies no results therefore hears of no silent run. The cuts
-    a run's claim tallies were counted under (``ClaimTally.segmentation``) are read off its results the same way: two
-    cuts of one criterion are two definitions of its per-unit readings, and a tally that recorded none is a silence.
+    a run's cells were counted under (``EvalResult.claim_cut``) are read off its results the same way: two cuts are two
+    definitions of every claim reading, and a cell holding a claim tally whose cut was never recorded is a silence.
 
     **What it says is kept apart is what is kept apart**: the frontier's pass^k cells, and a campaign's own cells,
     where a host measure's definition is a dimension of the rig
@@ -249,17 +255,14 @@ def measure_definition_disclosure(
             holds_host_measures=any(
                 holds_host_measure(result.host_measures) for result in results_by_run.get(run.id, ())
             ),
-            cuts={},
+            # The host-measure silence alone: a cut never recorded is its own sentence (``uncut``).
+            cuts=(),
         )
     ]
-    uncut = sorted(run.id for run in runs if any(None in held for held in cuts[run.id].values()))
-    criteria = sorted({criterion for held in cuts.values() for criterion in held})
-    recut = [
-        criterion
-        for criterion in criteria
-        # A run whose tallies of it recorded no cut is named as a silence, never counted as another cut.
-        if len({known for run in runs if (known := frozenset(cuts[run.id].get(criterion, ())) - {None})}) > 1
-    ]
+    uncut = sorted(run.id for run in runs if cut_unrecorded(cuts[run.id]))
+    # A run's recorded cuts; one holding an unrecorded cut is named as a silence, never counted as another cut.
+    known = {run.id: tuple(cut for cut in ordered_cuts(cuts[run.id]) if cut is not None) for run in runs}
+    recut = len({held for held in known.values() if held}) > 1
     remeasured = [run.id for run in runs if run.measure_remeasures and not remeasure_unfinished(run)]
     unfinished = [run.id for run in runs if remeasure_unfinished(run)]
     attested = [run.id for run in runs if run.measure_attestation is not None]
@@ -280,20 +283,16 @@ def measure_definition_disclosure(
             "A re-measure reads a run again under the current definitions."
         )
     if recut:
-        by_cut: dict[tuple[tuple[str, ...], ...], list[str]] = {}
+        by_cut: dict[tuple[str, ...], list[str]] = {}
         for run in runs:
-            if any(criterion in cuts[run.id] for criterion in recut):
-                held_cuts = tuple(
-                    tuple(sorted(cut for cut in cuts[run.id].get(criterion, ()) if cut is not None))
-                    for criterion in recut
-                )
-                by_cut.setdefault(held_cuts, []).append(run.id)
+            if known[run.id]:
+                by_cut.setdefault(known[run.id], []).append(run.id)
         groups = "; ".join(_listed(run_ids) for _held, run_ids in sorted(by_cut.items(), key=lambda kv: kv[1]))
         sentences.append(
-            f"The claims of {', '.join(recut)} were cut into units in more than one way across these runs (runs "
-            f"counted under one cut together: {groups}), so their per-unit readings, and every reading derived from "
-            "the criterion, are not one quantity. They are kept apart as two definitions are. A re-measure re-cuts a "
-            "run into its host's current cut, where its host can re-cut it."
+            "The claims were cut into units in more than one way across these runs (runs counted under one cut "
+            f"together: {groups}), so their per-unit readings, and every reading a host derives from a claim "
+            "criterion, are not one quantity. They are kept apart as two definitions are. A re-measure re-cuts a run "
+            "into its host's current cut, where its host can re-cut it."
         )
     if silent:
         sentences.append(

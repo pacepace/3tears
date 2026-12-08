@@ -116,7 +116,9 @@ from threetears.evals.schema.models import (
     CalibrationRating,
     CaseSetRef,
     ClaimJudgeCounts,
+    ClaimCut,
     ClaimTally,
+    CutSegment,
     ClientRequestSettings,
     ContextComponents,
     EvalCaseStratum,
@@ -322,6 +324,12 @@ _CLAIM_TALLY: Final[Mapping[str, Any]] = {
     "by_judge": _Each(_CLAIM_COUNTS),
 }
 
+#: The cut a cell's claim tallies are counted under: part of the definitions its claim readings are read under.
+_CLAIM_CUT: Final[Mapping[str, Any]] = {
+    "segmentation": _AS_STORED,
+    "segments": _Each({"unit": _AS_STORED, "tags": _AS_STORED}),
+}
+
 #: A result's evidence: what its trial recorded, as the readers read it. Each is a stored value, copied from the
 #: result and never recomputed (:meth:`~threetears.evals.kernel.result_reading.ResultReading.of`).
 _RESULT: Final[Mapping[str, Any]] = {
@@ -378,6 +386,8 @@ _RESULT: Final[Mapping[str, Any]] = {
     "judge_cut_short": _Keyed(_CUT_SHORT),
     "claim_tallies": _Keyed(_CLAIM_TALLY),
     "claim_failures": _AS_STORED,
+    # Left out while unset, so naming it moves no fingerprint of a result stored before cuts were recorded.
+    "claim_cut": _CLAIM_CUT,
     "usage": _Each(_USAGE),
     "latency": _LATENCY,
     "async_deliveries": _Each(_DELIVERY),
@@ -444,7 +454,7 @@ _SERVED_ATTESTATION_NOT: Final[Mapping[str, str]] = {
 
 #: One re-measure of a run: the definitions it held before and after, and what was read again.
 _REMEASURE: Final[Mapping[str, Any]] = dict.fromkeys(
-    ("remeasured_at", "completed_at", "was", "now", "reread", "results_reread"), _AS_STORED
+    ("remeasured_at", "completed_at", "was", "now", "reread", "results_reread", "cuts_recorded", "recut"), _AS_STORED
 )
 
 #: A member run's evidence, as stored: everything the run was launched with and how it ended.
@@ -750,6 +760,8 @@ _census(ClientRequestSettings, _SETTINGS)
 _census(AsyncDelivery, _DELIVERY, {**_PRICING, "summary": "prose the delivery returned; what it delivered is counted"})
 _census(AsyncExternalSpend, _EXTERNAL_SPEND)
 _census(JudgeCutShort, _CUT_SHORT)
+_census(ClaimCut, _CLAIM_CUT)
+_census(CutSegment, _CLAIM_CUT["segments"].of)
 _census(EvalRun, _RUN, _RUN_NOT)
 _census(MeasureAttestation, _ATTESTATION, _ATTESTATION_NOT)
 _census(ServedModelAttestation, _SERVED_ATTESTATION, _SERVED_ATTESTATION_NOT)

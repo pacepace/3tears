@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -40,6 +41,7 @@ from threetears.evals.kernel.claims.readings import claim_readings
 from threetears.evals.quick.one_call import JUDGED_CALLABLE_KIND
 from threetears.evals.run import get_result_trace, list_results, list_runs
 from threetears.evals.run.authoring import get_template
+from threetears.evals.run.remeasure import remeasure_run
 from threetears.evals.schema import CompletionClient, EvalTrace, Segment, WebBudget, WebPage, WebSearchResult
 from threetears.evals.schema.models import CLAIM_DOCUMENT_BYTES
 
@@ -310,6 +312,25 @@ async def test_an_answer_that_says_nothing_of_what_it_read_fails_a_run_grounded_
 
     assert result.summary.status == "failed"
     assert "return Answer(value, documents=[...]), with documents=() where it read none" in result.render()
+
+
+async def test_a_quick_host_declares_its_claims_cut_current_and_a_renamed_cut_refuses_a_re_measure(
+    tmp_path: Path,
+) -> None:
+    """A Claims grader's cut is the host's current one (#1439): renamed, a re-measure of a run counted under the old
+    name is refused naming both, since nothing re-cuts a quick eval's answers."""
+    store = tmp_path / "evals.sqlite"
+    claims = Claims(cast(CompletionClient, _FakeClaimsGrader()), case_documents="source")
+    first = await Eval(CASES, careless, [claims], k=1).run(store=store)
+    assert first.host.profile.claim_cuts == frozenset({claims.segmentation})
+    (run,) = off_loop(list_runs, first.host, first.scope_id)
+
+    renamed = Claims(cast(CompletionClient, _FakeClaimsGrader()), case_documents="source", segmentation="answers-v2")
+    host = as_host([Eval(CASES, careless, [renamed], k=1)], store=store)
+
+    assert host.profile.claim_cuts == frozenset({"answers-v2"})
+    with pytest.raises(ValidationFailedError, match=rf"cut '{re.escape(claims.segmentation)}'.*'answers-v2'"):
+        await remeasure_run(host, run.id, first.scope_id, apply=True)
 
 
 async def test_a_cut_makes_each_entry_a_unit_and_names_it() -> None:

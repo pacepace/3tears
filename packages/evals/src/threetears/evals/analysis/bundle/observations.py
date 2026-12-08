@@ -83,7 +83,7 @@ def measure_definition_levels(
 
     Read as pass^k reads it (:func:`~threetears.evals.kernel.scoring.pass_hat_k_cell`), off what each run RECORDED
     (``EvalRun.measure_definitions``: its launch's, a re-measure's or its host's attestation) and what its results
-    hold, the cuts its claim tallies were counted under among it (``ClaimTally.segmentation``), never off the host's
+    hold, the cuts its cells were counted under among it (``EvalResult.claim_cut``), never off the host's
     registry as it is today. The assembly adds the answer to the runs' apparatus levels,
     so the cells, the confound scans, the coverage rows, the divergences and the factor aliasing all read it as they
     read any dimension of the rig.
@@ -94,7 +94,7 @@ def measure_definition_levels(
         (:func:`~threetears.evals.kernel.scoring.definitions_level`);
         :data:`~threetears.evals.analysis.cells.NO_MEASURE_DEFINITIONS` where it has none to record (an empty map,
         or none recorded and no host measure held); ``None`` where nothing says which definition its values were
-        read under: its results hold a host measure and it recorded none, a claim tally of it recorded no cut, or a
+        read under: its results hold a host measure and it recorded none, a cell holding a claim tally recorded no cut, or a
         re-measure of it began and did not finish. EMPTY where every run says one known thing: the dimension separates nothing, so it is no dimension
         of this campaign's rig and no class id moves.
     """

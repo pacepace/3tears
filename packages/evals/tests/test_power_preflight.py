@@ -43,7 +43,7 @@ from threetears.evals.kernel import EvalStorage, ValidationFailedError
 from threetears.evals.kernel import storage as storage_module
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.result_condition import candidate_failure_cause, harness_faulted
-from threetears.evals.schema.models import ClaimTally, EvalResult, EvalRun, RubricScore
+from threetears.evals.schema.models import ClaimCut, ClaimTally, EvalResult, EvalRun, RubricScore
 from threetears.evals.ops import DetectableEffect, DetectableEffects, LaunchArguments, launch_estimate
 from threetears.evals.ops.lenses import (
     DETECTABLE_EFFECT_ASSUMPTIONS,
@@ -381,11 +381,11 @@ def _over_definitions(*recorded: dict[str, str] | None, cuts: Sequence[Sequence[
                         test_case_id=case,
                         k_iteration=repeat,
                         host_measures={READING: float(repeat)},
+                        claim_cut=(ClaimCut(segmentation=cuts[index][counted % len(cuts[index])]) if cuts else None),
                         claim_tallies=(
                             {
                                 "answer.claims": ClaimTally(
                                     criterion_fingerprint="c" * 64,
-                                    segmentation=cuts[index][counted % len(cuts[index])],
                                     documents_declared=False,
                                     units=1,
                                     units_with_false=0,
@@ -417,7 +417,7 @@ def test_the_block_says_its_variance_pools_definitions_only_where_the_runs_it_re
 
 def test_the_block_says_its_variance_pools_claim_cuts_where_the_runs_it_read_were_counted_under_two() -> None:
     """A claim cut is part of the definitions the planning read pools (#1439): two runs recording one definitions map
-    whose claim tallies were counted under two cuts are pooled across definitions, and under one cut they are not. A
+    whose cells were counted under two cuts are pooled across definitions, and under one cut they are not. A
     run whose later results alone were counted under another cut is read whole, never by its first result."""
     defined = {READING: "a" * 64}
     assert _over_definitions(defined, defined, cuts=(("v1",), ("v1",))).assumptions == DETECTABLE_EFFECT_ASSUMPTIONS

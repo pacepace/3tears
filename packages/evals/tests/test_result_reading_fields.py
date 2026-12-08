@@ -622,6 +622,7 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_cannot_tell_boundary",
             "judge_config_ids",
             "judge_cut_short",
+            "claim_cut",
             "claim_failures",
             "claim_tallies",
             "judge_error",
@@ -809,6 +810,7 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_cannot_tell_boundary",
             "judge_config_ids",
             "judge_cut_short",
+            "claim_cut",
             "claim_failures",
             "claim_tallies",
             "judge_error",
@@ -940,6 +942,7 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_cannot_tell_boundary",
             "judge_config_ids",
             "judge_cut_short",
+            "claim_cut",
             "claim_failures",
             "claim_tallies",
             "judge_error",
@@ -1755,6 +1758,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
         "toyhost": frozenset(
             {
                 "candidate_code_raised",
+                "claim_cut",
                 "claim_failures",
                 "claim_tallies",
                 "written_over",

@@ -246,10 +246,10 @@ your statement of the model that answered them. An arm answered by one model thr
 alone, is one cell under the rig's own class. What each host measure counts is part of the rig: runs that recorded
 two definitions of a measure are under two classes, so they share no cell and no contrast, and a run whose results
 hold a host measure and that recorded no definition is a class of its own, compared with nothing until you state
-its definitions (`runs_attest`, coordinate `measure_definition`) or re-measure it. The cut a claim criterion's
-tallies were counted under is part of the same definition (`ClaimTally.segmentation`): it decides how many units a
-cell has and which unit each claim counts toward, so runs counted under two cuts share no cell and no contrast, and a
-run holding a tally stored before its cut was recorded is compared with nothing until a re-measure records it.
+its definitions (`runs_attest`, coordinate `measure_definition`) or re-measure it. The cut a cell's claims are
+counted under is part of the same definition (`EvalResult.claim_cut`): it decides how many units a cell has and which
+unit each claim counts toward, so runs counted under two cuts share no cell and no contrast, and a run holding a tally
+stored before cuts were recorded is compared with nothing until a re-measure records it.
 pass^k splits further: on the measurement context and
 the template revision (see [Measurement context](#measurement-context)).
 
@@ -287,18 +287,20 @@ Nothing is guessed: a stored value your reader does not answer refuses the run, 
 declares `shapes_run` (its definition decided what the run did).
 
 A claim criterion's readings are defined by the cut too: how your kind cut each output into segments and units, as
-its claim evidence names it (`ClaimEvidence.segmentation`). Every tally records the cut it was counted under
-(`ClaimTally.segmentation`), and a run's definitions are its recorded map together with the cuts its tallies hold. So
+its claim evidence names it (`ClaimEvidence.segmentation`). A cell has one claim evidence, so its result records the
+one cut its claims are counted under (`EvalResult.claim_cut`), graded or lost, and a run's definitions are its
+recorded map together with the cuts its cells hold. So
 changing your cut needs no `definition_revision` raised by hand: runs under the new cut stand apart from runs under the
 old one on their own, and runs under a cut that did not move (a second kind's) keep pooling.
 
 Name the cuts your kinds cut under today in `HostProfile.claim_cuts` (the quick path's `Claims` declares its own).
-`remeasure_run` then holds every stored tally to them. A tally under a cut you still declare, or any tally where you
-declare none, keeps its counts, and one stored before tallies recorded their cut has it read off its trace. A tally under
+`remeasure_run` then holds every stored cell to them. A cell under a cut you still declare, or any cell where you
+declare none, keeps its counts, and one stored before cells recorded their cut has it read off its trace. A cell under
 a cut you no longer declare is cut again through your `HostProfile.claim_recut`, which answers the cell's claim
-evidence under a current cut from its trace. The engine then counts the stored grade again with each claim's unit read
-off its segment under the new cut, the engine's counts and your derived readings together, and the trace keeps the
-evidence its grade graded. A re-cut moves units and tags only: one that adds, drops, reorders or rewrites a segment is
+evidence under a current cut from its trace. The engine then counts each stored grade again with each claim's unit read
+off its segment under the new cut, the engine's counts and your derived readings together. The trace keeps the
+evidence its grade graded, and the result's cut records where each segment now sits, so every later count of the cell
+(a re-measure of a moved definition, a re-judge, settling a pending row) is under the new cut. A re-cut moves units and tags only: one that adds, drops, reorders or rewrites a segment is
 your defect, named by segment. With no `claim_recut`, such a run is refused, naming the cut it was counted under and
 your current ones, and it stays in its old cut's cell.
 

@@ -98,6 +98,7 @@ from threetears.evals.kernel.scoring import (
     ClaimCuts,
     capability_scores,
     claim_cuts,
+    ordered_cuts,
     compute_composite_summary,
     compute_async_delivery_summary,
     compute_cost_summary,
@@ -2030,17 +2031,11 @@ def bisect_runs(
 
 
 def _definitions_shown(run: EvalRun, cuts: ClaimCuts, *, cut: bool) -> Any:
-    """A run's definitions as a bisection shows them: its recorded map, beside the cuts its claim tallies were counted
-    under (``None`` for one that recorded none) where either run holds a claim tally."""
+    """A run's definitions as a bisection shows them: its recorded map, beside the cuts its cells were counted under
+    (``None`` for a cell holding a claim tally whose cut was never recorded) where either run's cells were cut."""
     if not cut:
         return run.measure_definitions
-    return {
-        "measure_definitions": run.measure_definitions,
-        "claim_cuts": {
-            criterion: sorted(held, key=lambda value: (value is not None, value or ""))
-            for criterion, held in sorted(cuts.items())
-        },
-    }
+    return {"measure_definitions": run.measure_definitions, "claim_cuts": ordered_cuts(cuts)}
 
 
 def _identity_coordinates(

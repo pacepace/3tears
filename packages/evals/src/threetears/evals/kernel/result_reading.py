@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from threetears.evals.schema.models import (
         AsyncDelivery,
         CellTermination,
+        ClaimCut,
         ClaimTally,
         ClientRequestSettings,
         ConversationStopCause,
@@ -409,6 +410,8 @@ class ResultView(Protocol):
     def claim_tallies(self) -> Mapping[str, ClaimTally]: ...
     @property
     def claim_failures(self) -> Mapping[str, str]: ...
+    @property
+    def claim_cut(self) -> ClaimCut | None: ...
     @property
     def candidate_error(self) -> str | None: ...
     @property
@@ -863,6 +866,8 @@ class ResultReading:
     #: Each claim criterion's tally of the cell, carried whole (frozen stored models), and the criteria it lost.
     claim_tallies: Mapping[str, ClaimTally]
     claim_failures: Mapping[str, str]
+    #: The cut the cell's tallies are counted under (a frozen stored model).
+    claim_cut: ClaimCut | None
     candidate_error: str | None
     candidate_code_raised: bool | None
     infra_error: str | None
@@ -944,6 +949,7 @@ class ResultReading:
             judge_cut_short=held.mapping(result.judge_cut_short, texts),
             claim_tallies=held.mapping(result.claim_tallies, texts),
             claim_failures=held.mapping(result.claim_failures, texts),
+            claim_cut=result.claim_cut,
             candidate_error=result.candidate_error,
             candidate_code_raised=result.candidate_code_raised,
             infra_error=result.infra_error,

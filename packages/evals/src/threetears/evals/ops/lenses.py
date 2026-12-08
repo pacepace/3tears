@@ -92,7 +92,7 @@ from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale
 from threetears.evals.schema.store_port import GroupMeasure
 
 
-from threetears.evals.kernel.scoring import CompositeBasis
+from threetears.evals.kernel.scoring import CompositeBasis, claim_cuts
 
 from threetears.evals.ops.host import OpsHost
 
@@ -948,7 +948,8 @@ def _counted(
 ) -> Iterator[ResultView]:
     """``readings``, each handed on as it is read, counted per run into ``counts``: which runs the planning read found
     results of, and how many, known once the walk ends; and kept in ``holding``, per run, the first that holds a host
-    measure and each that holds a claim tally counted under a cut none kept before it holds, all
+    measure and each counted under a claim cut none kept before it holds (or holding a claim tally whose cut was never
+    recorded, where none kept before it does), all
     :func:`~threetears.evals.analysis.bundle.observations.measure_definition_levels` asks of them.
 
     :param readings: The read's readings, walked once.
@@ -956,13 +957,14 @@ def _counted(
     :param holding: Where each run's kept results are, by run id.
     :return: The readings, in their order.
     """
-    cut: dict[str, set[tuple[str, str | None]]] = {}
+    cut: dict[str, set[str | None]] = {}
     measured: set[str] = set()
     for reading in readings:
         run_id = reading.eval_run_id
         counts[run_id] = counts.get(run_id, 0) + 1
         held = cut.setdefault(run_id, set())
-        cuts = {(criterion, tally.segmentation) for criterion, tally in reading.claim_tallies.items()}
+        # The cut its cells were counted under, as claim_cuts reads it: one per result.
+        cuts = claim_cuts([reading])
         measures = run_id not in measured and holds_host_measure(reading.host_measures)
         if measures or not cuts <= held:
             holding.setdefault(run_id, []).append(reading)

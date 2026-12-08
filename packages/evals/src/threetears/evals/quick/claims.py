@@ -94,6 +94,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import ValidationError
 
+from threetears.evals.kernel.claims.cuts import counted_evidence
 from threetears.evals.kernel.claims.derived import claim_view
 from threetears.evals.kernel.claims.readings import claim_reading_names, claim_readings
 from threetears.evals.kernel.host import ClaimView, CompletionClients, CompletionRole
@@ -575,7 +576,12 @@ def claim_cell(arm: str, case: str, result: EvalResult, trace: EvalTrace | None,
         repeat=result.k_iteration,
         criterion=criterion,
         readings=MappingProxyType(claim_readings(criterion, outcome)),
-        view=claim_view(grade, evidence) if grade is not None and evidence is not None and tally is not None else None,
+        # Viewed as the cell is counted: under the cut its result records, which a re-measure may have re-cut.
+        view=(
+            claim_view(grade, counted_evidence(result.claim_cut, evidence))
+            if grade is not None and evidence is not None and tally is not None
+            else None
+        ),
         lost=lost,
         unread=tally.derived_unread if tally is not None else None,
     )

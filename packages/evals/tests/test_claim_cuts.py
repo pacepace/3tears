@@ -1,20 +1,24 @@
-"""#1439: a claim tally records the cut its units were counted under, and runs counted under two cuts never pool.
+"""#1439: a cell records the cut its claims are counted under, and runs counted under two cuts never pool.
 
 The cut (``ClaimEvidence.segmentation``) decides how many units a cell has and which unit each claim counts toward, so
-it is part of the definition of every per-unit reading and of every reading a host derives from the criterion. It
-joins the measure-definition coordinate: a campaign, pass^k and a two-run bisection keep runs under two cuts apart, a
-run under one cut pools as it always did, and a run holding a tally stored before the cut was recorded pools with
-nothing (two silences are no match).
+it is part of the definition of every per-unit reading and of every reading a host derives from a claim criterion. One
+cell has one claim evidence, so its result records one cut (``EvalResult.claim_cut``), graded or lost. The cut joins
+the measure-definition coordinate: a campaign, pass^k and a two-run bisection keep runs under two cuts apart, a run
+under one cut pools as it always did, a run that lost a criterion on every cell pools with its siblings cut the same
+way, and a run holding a tally stored before cuts were recorded pools with nothing (two silences are no match).
 """
 
 from __future__ import annotations
 
 import uuid
+
+import pytest
 from collections.abc import Sequence
 
 from threetears.evals.analysis import AnalysisContextBundle, Cell, assemble_context_bundle
 from threetears.evals.analysis.lenses.comparison_sets import measure_definition_disclosure
 from threetears.evals.analysis.reads import bisect_runs
+from threetears.evals.kernel.claims.cuts import counted_evidence, cut_of, recorded_cut
 from threetears.evals.kernel import ControlDeclaration, EvalStorage, SweptAxis, resolve_variant_identity
 from threetears.evals.kernel.scoring import (
     PassHatKCell,
@@ -23,7 +27,7 @@ from threetears.evals.kernel.scoring import (
     pass_hat_k_cell_alone,
     pass_hat_k_cell_reason,
 )
-from threetears.evals.schema import ClaimTally, EvalResult, EvalRun, SweepableValue
+from threetears.evals.schema import ClaimCut, ClaimEvidence, ClaimTally, EvalResult, EvalRun, Segment, SweepableValue
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import make_campaign
 from packages.evals.tests.fixtures.toyhost.corpus import (
@@ -49,9 +53,10 @@ _TALLY = ClaimTally(
 )
 
 
-def _run(model: str, salt: str, cut: str | None) -> tuple[EvalRun, list[EvalResult]]:
-    """One toy batch asking for ``model``, every result's claim tally counted under ``cut`` (None: stored before the
-    cut was recorded), every candidate row naming ``model`` as what answered it."""
+def _run(model: str, salt: str, cut: str | None, *, lost: bool = False) -> tuple[EvalRun, list[EvalResult]]:
+    """One toy batch asking for ``model``, every result's claims counted under ``cut`` (None: a tally stored before
+    cuts were recorded), every candidate row naming ``model`` as what answered it. ``lost``: every cell lost the
+    criterion (no tally), its cut recorded all the same."""
     batch = toyhost_batch(
         chunk_tokens=512,
         retriever_top_k=3,
@@ -75,7 +80,9 @@ def _run(model: str, salt: str, cut: str | None) -> tuple[EvalRun, list[EvalResu
                     row.model_copy(update={"served_model": model}) if row.role == "candidate" else row
                     for row in result.usage
                 ],
-                "claim_tallies": {_CRITERION: _TALLY.model_copy(update={"segmentation": cut})},
+                "claim_tallies": {} if lost else {_CRITERION: _TALLY},
+                "claim_failures": {_CRITERION: "provider_error"} if lost else {},
+                "claim_cut": None if cut is None else ClaimCut(segmentation=cut),
             }
         )
         for result in toyhost_measurements(
@@ -164,6 +171,15 @@ def test_runs_of_one_arm_counted_under_two_cuts_share_no_cell() -> None:
     assert (refused.reason, refused.dimensions) == ("apparatus_differs", [_DEFINITIONS])
 
 
+def test_a_run_that_lost_the_criterion_on_every_cell_shares_the_cell_of_its_siblings_cut_the_same_way() -> None:
+    bundle = _bundle(
+        _stored([_run(_CONTROL, "control", "v2"), _run(_CANDIDATE, "a", "v2"), _run(_CANDIDATE, "b", "v2", lost=True)])
+    )
+    (cell,) = _candidate_cells(bundle)
+    assert _DEFINITIONS not in cell.unknown_dimensions
+    assert bundle.refused_merges == []
+
+
 def test_runs_holding_tallies_stored_before_the_cut_was_recorded_pool_with_nothing() -> None:
     bundle = _bundle(
         _stored([_run(_CONTROL, "control", None), _run(_CANDIDATE, "a", None), _run(_CANDIDATE, "b", None)])
@@ -182,7 +198,7 @@ def test_runs_holding_tallies_stored_before_the_cut_was_recorded_pool_with_nothi
 
 def _cell(run: EvalRun, results: list[EvalResult]) -> PassHatKCell:
     """The run's cell read as stamped (no host to re-derive its context)."""
-    return pass_hat_k_cell(run, None, served=(run.candidate_model,), claim_cuts=claim_cuts(results))
+    return pass_hat_k_cell(run, None, served=(run.candidate_model,), cuts=claim_cuts(results))
 
 
 def test_pass_hat_k_keeps_runs_under_two_cuts_apart_and_a_run_with_no_recorded_cut_alone() -> None:
@@ -203,7 +219,7 @@ def test_a_bisection_names_the_cut_as_what_differs() -> None:
     found = off_loop(lambda: bisect_runs(storage, run_a.id, run_b.id, TOYHOST_SCOPE, profile=toyhost_profile()))
     assert _DEFINITIONS in found["differs"]
     shown = found["details"][_DEFINITIONS]
-    assert (shown["a"]["claim_cuts"], shown["b"]["claim_cuts"]) == ({_CRITERION: ["v1"]}, {_CRITERION: ["v2"]})
+    assert (shown["a"]["claim_cuts"], shown["b"]["claim_cuts"]) == (["v1"], ["v2"])
 
 
 def test_a_comparison_set_says_the_claims_were_cut_two_ways_and_names_an_unrecorded_cut() -> None:
@@ -211,5 +227,66 @@ def test_a_comparison_set_says_the_claims_were_cut_two_ways_and_names_an_unrecor
     reading = measure_definition_disclosure([run for run, _ in runs], {run.id: results for run, results in runs})
     assert reading.differ and reading.silent
     assert reading.disclosure is not None
-    assert f"The claims of {_CRITERION} were cut into units in more than one way" in reading.disclosure
+    assert "The claims were cut into units in more than one way" in reading.disclosure
     assert "stored before the cut they were counted under was recorded" in reading.disclosure
+
+
+# =============================================================================
+# The one owner of the evidence a cell is counted under
+# =============================================================================
+
+_EVIDENCE = ClaimEvidence(
+    segmentation="v1",
+    segments=(Segment(text="Hello."), Segment(text="First.", unit=0), Segment(text="Second.", unit=1)),
+    session={"played": ["a"]},
+)
+_RECUT = _EVIDENCE.model_copy(
+    update={
+        "segmentation": "v2",
+        "segments": tuple(
+            segment.model_copy(update={"unit": place, "tags": {"stop": str(place)}})
+            for place, segment in enumerate(_EVIDENCE.segments)
+        ),
+    }
+)
+
+
+def test_a_cell_graded_under_its_own_evidence_is_counted_under_it_as_stored() -> None:
+    assert counted_evidence(None, _EVIDENCE) is _EVIDENCE, "a result stored before cuts were"
+    assert counted_evidence(cut_of(_EVIDENCE), _EVIDENCE) is _EVIDENCE
+
+
+def test_a_recorded_re_cut_places_each_segments_unit_and_tags_and_moves_nothing_else() -> None:
+    cut = recorded_cut(_EVIDENCE, _RECUT)
+    counted = counted_evidence(cut, _EVIDENCE)
+    assert counted == _RECUT
+    assert [segment.text for segment in counted.segments] == [segment.text for segment in _EVIDENCE.segments]
+
+
+@pytest.mark.parametrize(
+    ("recut", "refused"),
+    [
+        (_RECUT.model_copy(update={"segments": _RECUT.segments[:2]}), r"holds 2 segment\(s\)"),
+        (
+            _RECUT.model_copy(update={"segments": (Segment(text="Hi.", unit=0), *_RECUT.segments[1:])}),
+            r"changed the text of segment\(s\) \[0\]",
+        ),
+        (_RECUT.model_copy(update={"session": {"played": ["b"]}}), "documents or session record"),
+    ],
+    ids=["dropped", "rewritten", "session"],
+)
+def test_a_re_cut_that_moves_anything_but_units_and_tags_is_refused(recut: ClaimEvidence, refused: str) -> None:
+    with pytest.raises(ValueError, match=refused):
+        recorded_cut(_EVIDENCE, recut)
+
+
+def test_a_cut_that_does_not_place_the_trace_s_evidence_is_refused() -> None:
+    placed = recorded_cut(_EVIDENCE, _RECUT)
+    assert placed.segments is not None
+    with pytest.raises(ValueError, match="records no segments"):
+        counted_evidence(ClaimCut(segmentation="v2"), _EVIDENCE)
+    with pytest.raises(ValueError, match="places 2 segment"):
+        counted_evidence(placed.model_copy(update={"segments": placed.segments[:2]}), _EVIDENCE)
+    gapped = (*placed.segments[:2], placed.segments[2].model_copy(update={"unit": 5}))
+    with pytest.raises(ValueError, match=r"numbered 0\.\.n-1"):
+        counted_evidence(placed.model_copy(update={"segments": gapped}), _EVIDENCE)

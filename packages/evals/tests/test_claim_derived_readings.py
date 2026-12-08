@@ -87,7 +87,7 @@ from threetears.evals.run.runner import (
     refuse_misfit_host_measures,
     run_one_result,
 )
-from threetears.evals.schema import ClaimEvidence, EvalResult, EvalRun, Segment
+from threetears.evals.schema import ClaimCut, ClaimEvidence, CutReread, EvalResult, EvalRun, Segment
 from threetears.evals.schema.models import (
     ClaimCriterion,
     ClaimTally,
@@ -1015,39 +1015,55 @@ def _cut_after(request: ClaimRecutRequest) -> ClaimEvidence:
     )
 
 
-async def _graded_under_the_old_cut() -> tuple[EvalHost, EvalRun, EvalResult]:
+async def _graded_under_the_old_cut(
+    listings: list[Any] | None = None, *, trace_stored: bool = True
+) -> tuple[EvalHost, EvalRun, EvalResult, _FakeListingJudge]:
     profile = _recut_profile()
-    judge = _FakeListingJudge(listings=[_greeted()])
+    judge = _FakeListingJudge(listings=listings or [_greeted()])
     host = _host(profile, judge)
-    run, result, _ = await _stored(host, judge, _template(), measure_definitions=profile.measures.definition_digests())
-    tally = result.claim_tallies[_SHOW]
-    assert (tally.segmentation, tally.units, tally.derived) == (_BEFORE, 2, {_STOPS: 2.0})
-    return host, run, result
+    run, result, _ = await _stored(
+        host,
+        judge,
+        _template(),
+        trace_stored=trace_stored,
+        measure_definitions=profile.measures.definition_digests(),
+    )
+    assert result.claim_cut == ClaimCut(segmentation=_BEFORE), "recorded with the cell, graded or lost"
+    if _SHOW in result.claim_tallies:
+        tally = result.claim_tallies[_SHOW]
+        assert (tally.units, tally.derived) == (2, {_STOPS: 2.0})
+    return host, run, result, judge
+
+
+def _moved_host(host: EvalHost, judge: Any = None, **profile: Any) -> EvalHost:
+    """The same store under the host as it is after its segmenter moved to the later cut."""
+    clients = None if judge is None else (lambda role, model, *, temperature=None: judge)
+    return toyhost_host(
+        profile=_recut_profile(claim_cuts=frozenset({_AFTER}), **profile), storage=host.storage, clients=clients
+    )
 
 
 async def test_a_re_measure_refuses_a_cut_the_host_no_longer_declares_current_naming_both() -> None:
-    host, run, _ = await _graded_under_the_old_cut()
-    moved = toyhost_host(profile=_recut_profile(claim_cuts=frozenset({_AFTER})), storage=host.storage)
+    host, run, _, _ = await _graded_under_the_old_cut()
 
     with pytest.raises(ValidationFailedError, match=rf"cut '{_BEFORE}'.*current cuts are '{_AFTER}'"):
-        await remeasure_run(moved, run.id, "u", apply=True)
+        await remeasure_run(_moved_host(host), run.id, "u", apply=True)
 
 
 async def test_a_re_measure_re_cuts_through_the_hosts_hook_and_a_claim_counts_toward_the_stop_only_the_new_cut_makes() -> (
     None
 ):
-    host, run, result = await _graded_under_the_old_cut()
-    moved = toyhost_host(
-        profile=_recut_profile(claim_cuts=frozenset({_AFTER}), claim_recut=_cut_after), storage=host.storage
-    )
+    host, run, result, _ = await _graded_under_the_old_cut()
+    moved = _moved_host(host, claim_recut=_cut_after)
 
     report = await remeasure_run(moved, run.id, "u", apply=True)
 
     assert (report.recut, report.reread, report.values_changed) == (1, [_STOPS], 1)
     stored = off_loop(moved.storage.load_eval_result, result.id, "u")
-    assert stored is not None
+    assert stored is not None and stored.claim_cut is not None
+    assert stored.claim_cut.segmentation == _AFTER
     tally = stored.claim_tallies[_SHOW]
-    assert (tally.segmentation, tally.units) == (_AFTER, 3), "the engine's own count, under the new cut"
+    assert tally.units == 3, "the engine's own count, under the new cut"
     assert tally.derived == {_STOPS: 3.0}, "the greeting's claim counts toward the stop the new cut makes it"
     assert tally.session_claims == result.claim_tallies[_SHOW].session_claims
     trace = off_loop(moved.storage.load_eval_trace, result.id, "u")
@@ -1055,36 +1071,154 @@ async def test_a_re_measure_re_cuts_through_the_hosts_hook_and_a_claim_counts_to
     assert trace.claim_evidence.segmentation == _BEFORE, "the trace keeps the evidence its grade graded"
     (reread,) = stored.measure_rereads
     assert reread.was == {_STOPS: 2.0}
+    assert reread.cut == CutReread(was=ClaimCut(segmentation=_BEFORE), tallies={_SHOW: result.claim_tallies[_SHOW]})
+    rerun = off_loop(moved.storage.load_eval_run, run.id, "u")
+    assert rerun is not None and (rerun.measure_remeasures[-1].recut, rerun.measure_remeasures[-1].cuts_recorded) == (
+        1,
+        0,
+    )
     assert (await remeasure_run(moved, run.id, "u")).already_current
 
 
+async def test_a_re_cut_cell_read_again_under_a_moved_derived_definition_is_read_under_the_re_cut() -> None:
+    host, run, result, _ = await _graded_under_the_old_cut()
+    await remeasure_run(_moved_host(host, claim_recut=_cut_after), run.id, "u", apply=True)
+    revised = tuple(d.model_copy(update={"definition_revision": 1}) if d.name == _STOPS else d for d in _RECUT_DERIVED)
+    stricter = _moved_host(host, claim_recut=_cut_after, measures=_profile(derived=revised).measures)
+
+    report = await remeasure_run(stricter, run.id, "u", apply=True)
+
+    assert (report.moved, report.reread, report.recut, report.values_changed) == ([_STOPS], [_STOPS], 0, 0)
+    stored = off_loop(stricter.storage.load_eval_result, result.id, "u")
+    assert stored is not None
+    assert stored.claim_tallies[_SHOW].derived == {_STOPS: 3.0}, "under the re-cut, never the cut it was graded under"
+
+
+async def test_a_pending_row_settled_after_a_re_cut_is_counted_under_the_re_cut() -> None:
+    host, run, result, judge = await _graded_under_the_old_cut()
+    moved = _moved_host(host, judge, claim_recut=_cut_after)
+    await remeasure_run(moved, run.id, "u", apply=True)
+    recut = off_loop(moved.storage.load_eval_result, result.id, "u")
+    trace = off_loop(moved.storage.load_eval_trace, result.id, "u")
+    assert recut is not None
+    pending = recut.model_copy(update={"claim_tallies": {}, "claim_failures": {_SHOW: "trace_pending"}})
+    off_loop(moved.storage.save_eval_result, pending, trace)
+
+    settled = await rejudge_result(moved, result.id, "u")
+
+    assert settled.claim_tallies == recut.claim_tallies, "counted under the re-cut, as before it was pending"
+    assert settled.claim_cut == recut.claim_cut
+
+
+async def test_a_criterion_lost_in_a_re_cut_cell_is_graded_again_under_the_re_cut() -> None:
+    host, run, result, judge = await _graded_under_the_old_cut([ConnectionError("unavailable"), _greeted()])
+    assert result.claim_failures == {_SHOW: "provider_error"}
+    moved = _moved_host(host, judge, claim_recut=_cut_after)
+    report = await remeasure_run(moved, run.id, "u", apply=True)
+    assert report.recut == 1, "a lost cell's cut is moved too, with nothing to count again"
+
+    rejudged = await rejudge_result(moved, result.id, "u")
+
+    assert rejudged.claim_cut is not None and rejudged.claim_cut.segmentation == _AFTER
+    assert (rejudged.claim_tallies[_SHOW].units, rejudged.claim_tallies[_SHOW].derived) == (3, {_STOPS: 3.0})
+
+
 async def test_a_re_cut_that_moves_a_segments_text_is_the_hosts_defect_naming_the_segment() -> None:
-    host, run, _ = await _graded_under_the_old_cut()
+    host, run, _, _ = await _graded_under_the_old_cut()
 
     def rewritten(request: ClaimRecutRequest) -> ClaimEvidence:
         cut = _cut_after(request)
         return cut.model_copy(update={"segments": (Segment(text="Good evening.", unit=0), *cut.segments[1:])})
 
-    moved = toyhost_host(
-        profile=_recut_profile(claim_cuts=frozenset({_AFTER}), claim_recut=rewritten), storage=host.storage
-    )
     with pytest.raises(ValueError, match=r"changed the text of segment\(s\) \[0\]"):
-        await remeasure_run(moved, run.id, "u", apply=True)
+        await remeasure_run(_moved_host(host, claim_recut=rewritten), run.id, "u", apply=True)
 
 
-async def test_a_host_declaring_no_cut_records_a_stored_tallys_cut_from_its_trace_and_moves_no_count() -> None:
-    host, run, result = await _graded_under_the_old_cut()
+@pytest.mark.parametrize(
+    ("answer", "refused"),
+    [
+        (lambda request: _cut_after(request).model_copy(update={"segmentation": "lines-v3"}), "do not declare current"),
+        (lambda request: {"segmentation": _AFTER}, "not the cell's ClaimEvidence"),
+    ],
+    ids=["undeclared-cut", "not-evidence"],
+)
+async def test_a_re_cut_answering_what_no_current_cut_is_is_the_hosts_defect(answer: Any, refused: str) -> None:
+    host, run, _, _ = await _graded_under_the_old_cut()
+
+    with pytest.raises(ValueError, match=refused):
+        await remeasure_run(_moved_host(host, claim_recut=answer), run.id, "u", apply=True)
+
+
+async def test_a_re_cut_the_host_refuses_propagates_naming_the_result_it_was_cutting() -> None:
+    host, run, result, _ = await _graded_under_the_old_cut()
+
+    def refusing(request: ClaimRecutRequest) -> ClaimEvidence:
+        raise LookupError("no journal for this cell")
+
+    with pytest.raises(LookupError, match="no journal") as raised:
+        await remeasure_run(_moved_host(host, claim_recut=refusing), run.id, "u", apply=True)
+    assert any(result.id in note for note in raised.value.__notes__)
+
+
+async def test_a_re_cut_of_a_cell_whose_trace_holds_no_evidence_is_refused() -> None:
+    host, run, _, _ = await _graded_under_the_old_cut(trace_stored=False)
+
+    with pytest.raises(ValidationFailedError, match="holds no claim evidence to re-cut"):
+        await remeasure_run(_moved_host(host, claim_recut=_cut_after), run.id, "u", apply=True)
+
+
+async def test_a_re_cut_whose_template_no_longer_declares_the_criterion_is_refused() -> None:
+    host, run, _, _ = await _graded_under_the_old_cut()
+    assert run.template_id is not None
+    template = off_loop(host.storage.load_template, run.template_id, "u")
+    assert template is not None
+    off_loop(host.storage.save_template, template.model_copy(update={"claim_criteria": [_criterion(_TABLE)]}))
+
+    with pytest.raises(ValidationFailedError, match="no longer declares it"):
+        await remeasure_run(_moved_host(host, claim_recut=_cut_after), run.id, "u", apply=True)
+
+
+async def test_a_host_declaring_no_cut_records_a_stored_cells_cut_from_its_trace_and_moves_no_count() -> None:
+    host, run, result, _ = await _graded_under_the_old_cut()
     trace = off_loop(host.storage.load_eval_trace, result.id, "u")
-    uncut = {_SHOW: result.claim_tallies[_SHOW].model_copy(update={"segmentation": None})}
-    off_loop(host.storage.save_eval_result, result.model_copy(update={"claim_tallies": uncut}), trace)
+    off_loop(host.storage.save_eval_result, result.model_copy(update={"claim_cut": None}), trace)
 
     report = await remeasure_run(host, run.id, "u", apply=True)
 
-    assert (report.cuts_recorded, report.recut, report.reread) == (1, 0, [])
+    assert (report.cuts_recorded, report.recut, report.reread, report.results_reread) == (1, 0, [], 1)
     stored = off_loop(host.storage.load_eval_result, result.id, "u")
-    assert stored is not None and stored.claim_tallies == result.claim_tallies, "the cut recorded, nothing else"
-    assert stored.measure_rereads == [], "no measure was read again"
+    assert stored is not None and stored.claim_tallies == result.claim_tallies, "no count moved"
+    assert stored.claim_cut == ClaimCut(segmentation=_BEFORE)
+    (reread,) = stored.measure_rereads
+    assert (reread.definitions, reread.cut) == ({}, CutReread(was=None)), "no measure read again; the cut recorded"
+    rerun = off_loop(host.storage.load_eval_run, run.id, "u")
+    assert rerun is not None and rerun.measure_remeasures[-1].cuts_recorded == 1
     assert (await remeasure_run(host, run.id, "u")).already_current
+
+
+async def test_a_stored_cell_with_no_cut_and_no_trace_stays_unrecorded_and_blocks_nothing() -> None:
+    host, run, result, _ = await _graded_under_the_old_cut(trace_stored=False)
+    off_loop(host.storage.save_eval_result, result.model_copy(update={"claim_cut": None}), None)
+
+    report = await remeasure_run(host, run.id, "u", apply=True)
+
+    assert (report.cuts_unrecorded, report.cuts_recorded) == (1, 0)
+    stored = off_loop(host.storage.load_eval_result, result.id, "u")
+    assert stored is not None and stored.claim_cut is None
+
+
+@pytest.mark.parametrize(
+    ("fields", "refused"),
+    [
+        ({"claim_recut": _cut_after}, "claim_cuts declares none"),
+        ({"claim_cuts": frozenset({" "})}, "one is blank"),
+        ({"claim_cuts": frozenset({_AFTER}), "claim_recut": "lines-v2"}, "not a callable"),
+    ],
+    ids=["recut-without-cut", "blank-cut", "not-callable"],
+)
+def test_the_profile_refuses_an_unsound_claim_cut(fields: dict[str, Any], refused: str) -> None:
+    with pytest.raises(ProfileRegistrationError, match=refused):
+        replace(toyhost_profile(), **fields)
 
 
 def test_unread_cells_are_counted_apart_on_each_arm_and_raise_a_class_b_caveat_naming_the_arm() -> None:

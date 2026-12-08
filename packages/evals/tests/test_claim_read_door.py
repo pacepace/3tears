@@ -173,7 +173,7 @@ def _world(
                 grounded=[verdict != "unverifiable"],
                 fingerprint="b" * 64 if other else fingerprint,
             )
-            tally = grade_tally(cell.grade, cell.evidence, CRITERION, derivation=None)
+            tally = grade_tally(cell.grade, cell.evidence, CRITERION, derivation=None, cut=None)
             trace = EvalTrace(
                 id=eval_trace_doc_id(result.id),
                 scope_id=TOYHOST_SCOPE,

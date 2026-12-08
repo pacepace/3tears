@@ -83,6 +83,7 @@ from threetears.evals.kernel.candidate_kind import (
 )
 from threetears.evals.kernel.capped_completion import call_ceiling, refresh_prices
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
+from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.grading import (
@@ -134,6 +135,7 @@ from threetears.evals.schema.models import (
     ClaimEvidence,
     ClaimGrade,
     ClaimLossRecord,
+    ClaimCut,
     ClaimTally,
     CLAIM_TRACE_BYTES,
     ConversationStopCause,
@@ -696,6 +698,9 @@ class _ClaimsRecord:
     :ivar grades: criterion -> its grade, for each tallied criterion (``EvalTrace.claim_grades``).
     :ivar fingerprints: criterion -> the fingerprint of its definition, for every criterion the phase was due
         (``EvalResult.claim_fingerprints``).
+    :ivar cut: The cut the cell's tallies are counted under, its evidence's own (``EvalResult.claim_cut``): recorded
+        however the phase ended, so a cell that lost every criterion still says how it was cut, and a run that lost a
+        criterion on every cell pools with its siblings cut the same way.
     :ivar losses: criterion -> its calls and the failure that lost it, for each criterion that lost the cell or lost a
         step while it ran and made a call (``EvalTrace.claim_losses``).
     """
@@ -705,6 +710,7 @@ class _ClaimsRecord:
     failures: Mapping[str, KnownClaimLoss]
     grades: Mapping[str, ClaimGrade]
     fingerprints: Mapping[str, str]
+    cut: ClaimCut
     losses: Mapping[str, ClaimLossRecord] = field(default_factory=dict)
 
 
@@ -776,6 +782,7 @@ class _ClaimsPhase:
             failures=lost,
             grades=grades,
             fingerprints=dict(self.fingerprints),
+            cut=cut_of(self.evidence),
             losses={
                 name: record
                 for name, sink in self.sinks.items()
@@ -2618,6 +2625,7 @@ async def _run_claims_phase(
                     client=client,
                     graded=phase.grades,
                     derivation=derivations.get(name),
+                    cut=None,
                 )
                 phase.grades[name] = silent.grade
                 phase.tallies[name] = silent.tally
@@ -2676,6 +2684,8 @@ async def _run_claims_phase(
                     graded=phase.grades,
                     what=f"Eval run {eval_run_id}: claim criterion {name} for case={test_case.id}",
                     derivation=derivations.get(name),
+                    # Graded now, under its own evidence's cut.
+                    cut=None,
                     truth_kept=partial(phase.provisional.__setitem__, name),
                     search=claims_client.search if web is not None and criterion.web is not None else None,
                     sink=calls_made,
@@ -3358,6 +3368,7 @@ def assemble_completed_cell(
         claim_tallies=dict(judged.claims.tallies) if judged.claims is not None else {},
         claim_failures=dict(judged.claims.failures) if judged.claims is not None else {},
         claim_fingerprints=dict(judged.claims.fingerprints) if judged.claims is not None else {},
+        claim_cut=judged.claims.cut if judged.claims is not None else None,
         variant_key=variant.variant_key,
         identity_version=variant.identity_version,
         # Reached the end of the cell. Stated on the success path too, and not only on the
@@ -3508,6 +3519,7 @@ def _cut_short_cell(
             "claim_tallies": dict(claims.tallies),
             "claim_failures": dict(claims.failures),
             "claim_fingerprints": dict(claims.fingerprints),
+            "claim_cut": claims.cut,
         }
         if claims is not None
         else {}

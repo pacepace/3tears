@@ -18,6 +18,7 @@ from pydantic import Field
 from threetears.evals.actions import render
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
 from threetears.evals.actions.params import CampaignId
+from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
 from threetears.evals.kernel.claims.grading import grade_tally
 from threetears.evals.kernel.host.eval_host import EvalHost
@@ -304,7 +305,7 @@ def _graded_copy(eval_host: EvalHost, run_id: str, scope_id: str, fingerprint: s
         evidence=(),
         claims=(claim,),
     )
-    tally = grade_tally(grade, evidence, _CONFORMANCE_CRITERION, derivation=None)
+    tally = grade_tally(grade, evidence, _CONFORMANCE_CRITERION, derivation=None, cut=None)
     name = _CONFORMANCE_CRITERION.name
     for result in storage.query_eval_results(scope_id, run_id=run_id):
         stored = result.model_copy(
@@ -313,6 +314,8 @@ def _graded_copy(eval_host: EvalHost, run_id: str, scope_id: str, fingerprint: s
                 "eval_run_id": copy.id,
                 "claim_tallies": {**result.claim_tallies, name: tally},
                 "claim_fingerprints": {**result.claim_fingerprints, name: fingerprint},
+                # The copy's trace holds this evidence, so its tallies are counted under this evidence's own cut.
+                "claim_cut": cut_of(evidence),
                 "has_trace": True,
             }
         )

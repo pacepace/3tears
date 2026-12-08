@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.storage import EvalStorage
     from threetears.evals.schema.completion import CompletionClient
     from threetears.evals.schema.models import (
+        ClaimCut,
         ClaimEvidence,
         ClaimGrade,
         ClaimLoss,
@@ -234,6 +235,9 @@ class ReproducibleClaimInputs(NamedTuple):
     regrade: tuple[str, ...]
     #: The completed criteria whose lost web step alone is finished, in the template's order.
     web_steps: tuple[str, ...] = ()
+    #: The cut the cell's tallies are counted under (``EvalResult.claim_cut``): a criterion graded again is graded from
+    #: the trace's evidence and counted under this cut, so a re-judge of a re-cut cell keeps it counted under the re-cut.
+    cut: ClaimCut | None = None
 
     @property
     def claim_evidence(self) -> ClaimEvidence:
@@ -400,6 +404,7 @@ def reproducible_claim_inputs(
         trace=trace,
         regrade=regrade,
         web_steps=web_steps,
+        cut=result.claim_cut,
     )
 
 
@@ -538,7 +543,12 @@ def settled_pending_claims(
         if name not in trace.claim_grades or name not in criteria:
             continue
         tallies[name] = grade_tally(
-            trace.claim_grades[name], evidence, criteria[name], derivation=derivations.get(name)
+            trace.claim_grades[name],
+            evidence,
+            criteria[name],
+            derivation=derivations.get(name),
+            # Counted under the cut the result records, as its other tallies are.
+            cut=result.claim_cut,
         )
         failures.pop(name)
     if failures == result.claim_failures:

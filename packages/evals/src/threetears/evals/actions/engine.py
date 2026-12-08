@@ -3546,8 +3546,11 @@ def _engine_actions() -> tuple[Action, ...]:
                 "that recorded none. The host's reader (HostProfile.measure_rereader) reads each stored result "
                 "again from what its cell stored; no model is called and nothing is guessed. A stored value the "
                 "reader does not answer, a host with no reader, or a moved measure that shaped the run refuses it "
-                "before anything is written. With store, each result keeps the value it held, the run is marked "
-                "re-measured and pools with the runs of the current definitions."
+                "before anything is written. A cell whose claims were counted under a cut the host no longer "
+                "declares current (HostProfile.claim_cuts) is cut again through HostProfile.claim_recut and counted "
+                "again from its stored grade, or the run is refused naming both cuts; a cell stored before cuts were "
+                "recorded has its cut recorded from its trace. With store, each result keeps the value it held, the "
+                "run is marked re-measured and pools with the runs of the current definitions."
             ),
         ),
         Action(

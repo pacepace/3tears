@@ -769,8 +769,8 @@ class PassHatKCell:
     :ivar measure_definitions: The digest of the definitions the run's values were read under
         (:func:`definitions_level`): its recorded measure definitions (``EvalRun.measure_definitions``: each host
         measure's definition when the run's values were read, a re-measure's or a host's attestation included),
-        composed with the cuts its claim tallies were counted under. ``None`` where the run recorded none or an empty
-        map and holds no claim tally, as the context key leaves both out. Its own
+        composed with the cuts its cells were counted under. ``None`` where the run recorded none or an empty
+        map and none of its cells was cut, as the context key leaves both out. Its own
         field beside the context key, which composes the same
         map: read without a host, a re-measured run's stamped key is the one its launch wrote, and this is what then
         keeps it out of the cell of the definitions it was launched under.
@@ -844,24 +844,53 @@ def _cell_field_reasons() -> tuple[tuple[str, UnpooledReason], ...]:
 _CELL_FIELD_REASONS: tuple[tuple[str, UnpooledReason], ...] = _cell_field_reasons()
 
 
-#: A run's claim cuts (:func:`claim_cuts`): each claim criterion its results hold a tally of, and the cuts those
-#: tallies were counted under, ``None`` for a tally stored before its cut was recorded.
-ClaimCuts = Mapping[str, Collection[str | None]]
+#: The cuts a run's cells were counted under (:func:`claim_cuts`): ``None`` among them for a cell holding a claim tally
+#: stored before its cut was recorded.
+ClaimCuts = Collection[str | None]
 
 
-def claim_cuts(results: Iterable[ResultView]) -> dict[str, frozenset[str | None]]:
-    """The cuts a run's claim tallies were counted under, by criterion: part of the definition of every per-unit
-    reading and of every reading a host derives from the criterion (``ClaimTally.segmentation``).
+def _cut_order(cut: str | None) -> tuple[bool, str]:
+    """One order for a run's cuts, the unrecorded one first: what a digest and a shown coordinate both list them in."""
+    return (cut is not None, cut or "")
 
-    :param results: The run's results (all of them, or every one holding a claim tally).
-    :return: criterion -> the cuts its tallies hold, ``None`` among them for a tally that recorded none; empty for a
-        run holding no claim tally.
+
+def ordered_cuts(cuts: ClaimCuts) -> list[str | None]:
+    """A run's cuts in one order, the unrecorded one first.
+
+    :param cuts: The run's cuts (:func:`claim_cuts`).
+    :return: Each once, ordered.
     """
-    cuts: dict[str, set[str | None]] = {}
+    return sorted(set(cuts), key=_cut_order)
+
+
+def claim_cuts(results: Iterable[ResultView]) -> frozenset[str | None]:
+    """The cuts a run's cells were counted under (``EvalResult.claim_cut``): part of the definition of every per-unit
+    reading and of every reading a host derives from a claim criterion.
+
+    One per cell, recorded whenever its claims phase had evidence, graded or lost, so a run that lost a criterion on
+    every cell still says how it was cut. A cell holding a claim tally and no recorded cut (stored before cuts were)
+    gives ``None``.
+
+    :param results: The run's results (all of them, or every one its claims phase reached).
+    :return: The cuts; empty for a run none of whose cells was cut.
+    """
+    held: set[str | None] = set()
     for result in results:
-        for criterion, tally in result.claim_tallies.items():
-            cuts.setdefault(criterion, set()).add(tally.segmentation)
-    return {criterion: frozenset(held) for criterion, held in cuts.items()}
+        if result.claim_cut is not None:
+            held.add(result.claim_cut.segmentation)
+        elif result.claim_tallies:
+            held.add(None)
+    return frozenset(held)
+
+
+def cut_unrecorded(cuts: ClaimCuts) -> bool:
+    """Whether one of a run's cells holds a claim tally whose cut was never recorded: the run pools with nothing until a
+    re-measure records it from the trace.
+
+    :param cuts: The run's cuts (:func:`claim_cuts`).
+    :return: True where one is unrecorded.
+    """
+    return None in cuts
 
 
 def definitions_unrecorded(run: EvalRun, *, holds_host_measures: bool, cuts: ClaimCuts) -> bool:
@@ -869,39 +898,33 @@ def definitions_unrecorded(run: EvalRun, *, holds_host_measures: bool, cuts: Cla
 
     The one rule every reader applies (pass^k's cell, a campaign's cells, a comparison set's disclosure): the run
     recorded no measure definitions (``None``; an empty map is a recording) and its results hold a host measure, or one
-    of its claim tallies recorded no cut. A run that recorded none and holds none has no value a definition could have
-    moved.
+    of its cells holds a claim tally whose cut was never recorded (:func:`cut_unrecorded`). A run that recorded none
+    and holds none has no value a definition could have moved.
 
     :param run: The run.
     :param holds_host_measures: Whether any of the run's results holds a host measure
         (:func:`~threetears.evals.kernel.metrics.holds_host_measure`).
-    :param cuts: The run's claim cuts (:func:`claim_cuts`).
+    :param cuts: The run's cuts (:func:`claim_cuts`).
     :return: True where the run's definitions are unrecorded and matter.
     """
-    return (run.measure_definitions is None and holds_host_measures) or any(None in held for held in cuts.values())
+    return (run.measure_definitions is None and holds_host_measures) or cut_unrecorded(cuts)
 
 
 def definitions_level(run: EvalRun, cuts: ClaimCuts) -> str | None:
     """One digest of the definitions a run's values were read under: its recorded measure definitions
-    (``EvalRun.measure_definitions``) composed with the cuts its claim tallies were counted under, in any key order.
+    (``EvalRun.measure_definitions``) composed with the cuts its cells were counted under, in any order.
 
-    Two runs pool on this coordinate only where it is equal. A run holding no claim tally reads exactly as its recorded
-    map alone always read, so nothing moves for it.
+    Two runs pool on this coordinate only where it is equal. A run none of whose cells was cut reads exactly as its
+    recorded map alone always read, so nothing moves for it.
 
     :param run: The run.
-    :param cuts: The run's claim cuts (:func:`claim_cuts`).
-    :return: The digest; ``None`` where the run recorded no definitions (or an empty map) and holds no claim tally.
+    :param cuts: The run's cuts (:func:`claim_cuts`).
+    :return: The digest; ``None`` where the run recorded no definitions (or an empty map) and none of its cells was cut.
     """
     if not cuts:
         return canonical_digest(run.measure_definitions) if run.measure_definitions else None
     return canonical_digest(
-        {
-            "measure_definitions": dict(run.measure_definitions or {}),
-            "claim_cuts": {
-                criterion: sorted(held, key=lambda cut: (cut is not None, cut or ""))
-                for criterion, held in sorted(cuts.items())
-            },
-        }
+        {"measure_definitions": dict(run.measure_definitions or {}), "claim_cuts": ordered_cuts(cuts)}
     )
 
 
@@ -922,7 +945,7 @@ def pass_hat_k_cell(
     served: Collection[str] = (),
     served_unrecorded: bool = False,
     holds_host_measures: bool = False,
-    claim_cuts: ClaimCuts,
+    cuts: ClaimCuts,
 ) -> PassHatKCell:
     """The cell a run's attempts pool in, for one contestant.
 
@@ -950,8 +973,8 @@ def pass_hat_k_cell(
         (:func:`~threetears.evals.kernel.metrics.holds_host_measure` over each ``EvalResult.host_measures``). Read
         from what the run stored, never assumed: a run that recorded no definitions stands alone only where it is
         true.
-    :param claim_cuts: The cuts the run's claim tallies were counted under (:func:`claim_cuts` over its results):
-        part of its definitions, so runs counted under two cuts are two cells.
+    :param cuts: The cuts the run's cells were counted under (:func:`claim_cuts` over its results): part of its
+        definitions, and unrecorded where one of its cells holds a claim tally whose cut was never recorded.
     :return: The cell.
     """
     if run.context_key is None:
@@ -960,12 +983,12 @@ def pass_hat_k_cell(
         "template_id": run.template_id,
         "template_digest": run.template_digest,
         # One digest of the recorded map, in any key order (a jsonb store hands the keys back in its own).
-        "measure_definitions": definitions_level(run, claim_cuts),
+        "measure_definitions": definitions_level(run, cuts),
         "apparatus_provenance": run.apparatus_provenance,
         "served": tuple(sorted(set(served))),
         "served_unrecorded": served_unrecorded,
     }
-    unrecorded = definitions_unrecorded(run, holds_host_measures=holds_host_measures, cuts=claim_cuts)
+    unrecorded = definitions_unrecorded(run, holds_host_measures=holds_host_measures, cuts=cuts)
     shared["definitions_unrecorded"] = unrecorded
     alone = run.id if run.template_digest is None or unrecorded or served_unrecorded else None
     if remeasure_unfinished(run):
@@ -1753,6 +1776,8 @@ __all__ = [
     "composite_basis",
     "compute_async_delivery_summary",
     "ClaimCuts",
+    "cut_unrecorded",
+    "ordered_cuts",
     "claim_cuts",
     "definitions_level",
     "definitions_unrecorded",

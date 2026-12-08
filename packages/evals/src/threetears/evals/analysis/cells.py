@@ -92,9 +92,9 @@ from threetears.evals.schema.reading_states import Coordinate
 #: (:func:`split_on_served_model`, in the package since the build before this one under 14); two runs whose responses
 #: each named no model no longer share a cell; and the definitions of the host's measures a run's values were read
 #: under are a dimension of the rig (:data:`MEASURE_DEFINITIONS_DIMENSION`), a run holding host measures that recorded
-#: none being a rig of its own. 16: the cuts a run's claim tallies were counted under (``ClaimTally.segmentation``)
-#: join that dimension, since a cut decides every per-unit reading and every reading a host derives from a claim
-#: criterion: runs counted under two cuts are under two rigs, and a run holding a tally that recorded no cut is a rig
+#: none being a rig of its own. 16: the cuts a run's cells were counted under (``EvalResult.claim_cut``) join that
+#: dimension, since a cut decides every per-unit reading and every reading a host derives from a claim criterion:
+#: runs counted under two cuts are under two rigs, and a run holding a claim tally whose cut was never recorded is a rig
 #: of its own.
 CELL_MODEL_VERSION: int = 16
 
@@ -109,9 +109,9 @@ _NO_CANDIDATE_CALL = "no candidate call"
 
 #: The rig dimension the definitions of the host's measures are read under, present where a campaign's runs were not
 #: all read under one (the assembly adds it to the runs' apparatus levels, so every reader of the rig sees it):
-#: recorded at the digest of the definitions a run recorded or its host stated, composed with the cuts its claim
-#: tallies were counted under (:func:`~threetears.evals.kernel.scoring.definitions_level`), and unrecorded for a run
-#: whose results hold a host measure and that recorded none, or hold a claim tally that recorded no cut, whose class is
+#: recorded at the digest of the definitions a run recorded or its host stated, composed with the cuts its cells
+#: were counted under (:func:`~threetears.evals.kernel.scoring.definitions_level`), and unrecorded for a run whose
+#: results hold a host measure and that recorded none, or hold a claim tally whose cut was never recorded, whose class is
 #: then alone to it (:func:`apparatus_class_of`).
 MEASURE_DEFINITIONS_DIMENSION = "measure_definitions"
 

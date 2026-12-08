@@ -302,11 +302,11 @@ class HostProfile:
     """PROVISIONAL. The names of the cuts this host's kinds cut claim evidence under today
     (``ClaimEvidence.segmentation``): more than one where two kinds cut differently (live cells, witnessed journals).
 
-    A cut decides which unit each claim counts toward and how many units a cell has, so a tally counted under a cut
-    outside this set holds readings of another definition. A re-measure (``threetears.evals.run.remeasure_run``)
+    A cut decides which unit each claim counts toward and how many units a cell has, so a cell counted under a cut
+    outside this set (``EvalResult.claim_cut``) holds readings of another definition. A re-measure (``threetears.evals.run.remeasure_run``)
     re-cuts such a cell through :attr:`claim_recut`, or refuses the run naming both cuts. Rename a cut whenever the
     cutting changes, and list the new name here. Empty, the default, declares none: nothing is refused on a cut, and a
-    re-measure only records each stored tally's cut from its trace. The quick path's ``Claims`` grader declares its own.
+    re-measure only records each stored cell's cut from its trace. The quick path's ``Claims`` grader declares its own.
     """
 
     claim_recut: ClaimRecutter | None = None

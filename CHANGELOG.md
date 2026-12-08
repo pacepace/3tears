@@ -8,8 +8,9 @@ packages (bumped in lock-step).
 
 ### evals: runs counted under two claim cuts never pool (#1439)
 
-**Changed:** a claim tally records the cut its units were counted under (`ClaimTally.segmentation`, core minor 15.26),
-and the cut is part of the definitions a run's readings were read under: a campaign's cells, pass^k and every
+**Changed:** a result records the cut its claims are counted under (`EvalResult.claim_cut`, a `ClaimCut`, core minor
+15.26), written whenever the claims phase had evidence, graded or lost, and the cut is part of the definitions a run's
+readings were read under: a campaign's cells, pass^k and every
 contrast keep runs under two cuts apart, as they keep two definitions of a host measure apart (cell model 16). This
 covers the engine's per-unit counts (`units`, `units_with_false`) and every reading a host derives from the criterion,
 so a host changing its cut raises no `definition_revision` by hand, and runs under a cut that did not move keep
@@ -17,9 +18,13 @@ pooling. A two-run bisection names the cut, and a comparison set says the claims
 
 **Added:** `HostProfile.claim_cuts` names the cuts a host's kinds cut under today, and `HostProfile.claim_recut`
 (`ClaimRecutter`, handed a `ClaimRecutRequest`) cuts a stored cell's claim evidence again under one of them. A
-re-measure records a stored tally's missing cut from its trace (`Remeasure.cuts_recorded`), and re-cuts a tally under a
-cut the host no longer declares through the hook, counting the stored grade again under the new cut, the engine's
-counts and the host's derived readings together (`Remeasure.recut`). The trace keeps the evidence its grade graded. A
+re-measure records a stored cell's missing cut from its trace (`Remeasure.cuts_recorded`; a cell with no trace stays
+unrecorded, `Remeasure.cuts_unrecorded`), and re-cuts a cell under a cut the host no longer declares through the hook,
+counting each stored grade again under the new cut, the engine's counts and the host's derived readings together
+(`Remeasure.recut`). The trace keeps the evidence its grade graded; the result's cut records each segment's unit and
+tags under the new one, and every later count of the cell (a re-measure of a moved definition, a re-judge, settling a
+pending row) reads it, so a re-cut cell stays re-cut. The run records the counts (`MeasureRemeasure.cuts_recorded`,
+`recut`) and each re-cut result the cut and tallies it held before (`MeasureReread.cut`, a `CutReread`). A
 re-cut that adds, drops, reorders or rewrites a segment, or touches the documents or session record, is refused as the
 host's defect. With no hook, the run is refused naming the stored cut and the current ones. The quick path's `Claims`
 declares its own cut.
@@ -27,7 +32,7 @@ declares its own cut.
 **Changed:** a claim reader's view (`ClaimView`) reads each claim's unit off its segment, never off the grade. The two
 agree on every cell graded under its own cut, so no reading moves for a cell that was not re-cut.
 
-**For hosts:** a tally stored before this release recorded no cut, so a run holding one pools with nothing until it
+**For hosts:** a result stored before this release recorded no cut, so a run holding one pools with nothing until it
 is re-measured (`run_remeasure`), which records each cell's cut from its trace. Re-measure stored claim-graded runs
 once this lands. A stored call or disposition reads its evidence as moved, since every campaign bundle now carries
 cell model 16. Declare `claim_cuts` once you rename a cut, and wire `claim_recut` to bring runs under the old cut

@@ -528,7 +528,7 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when a re-measure came to hold claim tallies to the host's current cuts (#1439): the
 #: Remeasure that run_remeasure returns gained cuts_recorded and recut on its help page. Diffed against the text served
 #: before: nothing else moved.
-_EVALS_BYTES = "bdeda357d5fa47f1b3563e665c0d8dcd611b2f82e900d1a2c1dc3fcd5b6f23c0"
+_EVALS_BYTES = "37ada7cec33118ab4dcbda21d168d83c7162a8959e639b5bc919834125be84e7"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

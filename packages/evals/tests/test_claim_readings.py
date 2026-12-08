@@ -513,18 +513,6 @@ def test_a_cell_whose_candidate_said_nothing_carries_no_reading_and_no_loss() ->
         claim_tally(grade, silent, grounded_in=_RUN_ONLY, ground_loss="documents_undeclared")
 
 
-def test_the_tally_records_the_cut_its_units_were_counted_under() -> None:
-    """The cut decides the units, so it is part of every per-unit reading's definition: a silent cell's tally records
-    it too, since its absence of units is the cut's as well."""
-    counted = claim_tally(_grade(_BASELINE), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY)
-    silent = claim_tally(
-        ClaimGrade(criterion_fingerprint=_SHA, claim_evidence_digest=_SHA, calls=()),
-        ClaimEvidence(segmentation="guide-v2", segments=(), documents=None),
-        grounded_in=_RUN_ONLY,
-    )
-    assert (counted.segmentation, silent.segmentation) == ("guide-v1", "guide-v2")
-
-
 def test_a_lost_ground_step_gives_no_grounded_share_and_every_truth_reading_stands() -> None:
     """The arm's own pages failed to read, so groundedness is lost alone: no R2 (never 0, the no-research reading),
     the loss counted, and the truth readings exactly where they were, a planted lie among them."""
