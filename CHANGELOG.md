@@ -6,6 +6,51 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: a key watch catches up after every reconnect
+
+A key watch's consumer acknowledges nothing, so a message the server pushed while the connection was down is counted
+delivered and never sent again; a blip short enough to keep the consumer brings its heartbeats back, and the watch
+only ever replaced a consumer that went quiet or that the server ended. Now the client's reconnect hook ends every
+`watch_key` / `watch_prefix` consumer on its buckets at once, and the replacement redelivers each key's latest message:
+a changed value is yielded, a key gone in the gap is yielded as deleted once the prefix watch has caught up, and what
+was already yielded is not yielded again -- the path a lost consumer already took. No timer, no polling.
+
+**Consumers:** nothing to change. A bucket handle built by hand (not through `NatsClient`) has no reconnect signal and
+behaves as before.
+
+### nats: a marker the server placed reads as a removal everywhere, a key watch included
+
+A marker the SERVER writes when a key goes by age (`Nats-Marker-Reason: MaxAge`; `Purge`, `Remove` from a later
+server) has no body and no `KV-Operation`, and every read that looked only at `KV-Operation` took it for a live key
+holding an empty value. ADR-48 says to read `MaxAge`/`Purge` as a purge and `Remove` as a delete, as nats-py 2.16's
+own watcher does. Now `watch_key` and `watch_prefix` yield it as deleted (a prefix watch drops one for a key it never
+yielded, as before), and `list_keys`, `live_kv_keys`, `purge_removal_markers`, `purge_aged_removal_markers`,
+`get_latest_many(batched=True)` and the file-to-memory stream move all treat it as a marker. `get`, `get_entry` and
+`get_latest` already did: nats-py reads its empty body as no value. An unknown reason is a removal too (nats-py's
+watcher skips it; here a prefix watch's catch-up count needs it delivered). A value written empty stays a value.
+
+**Consumers:** nothing to change. A listing that meets a key with an empty body re-reads that one key with its
+headers (and, on a handle opened without `direct`, asks the stream once whether it allows direct reads).
+
+### nats: a declared KV bucket can ask the server to mark a key that expired
+
+A key that went by age -- its per-entry `Nats-TTL` ran out, or the bucket's expiry -- left no message behind, so a
+watcher was never told it went. NATS 2.11+ writes a marker in its place (`Nats-Marker-Reason: MaxAge`) when the
+stream sets `subject_delete_marker_ttl` (ADR-43 "Limit Markers", ADR-48), and 3tears always built it unset.
+
+**New:** `NatsClient.ensure_kv_bucket(subject_delete_marker_ttl=)` (a `timedelta`, default `None`) and
+`build_kv_stream_config(subject_delete_marker_ttl_seconds=)` (default `None`). At least one second. It is in the
+compared and reconciled fields (`RECONCILED_KV_STREAM_FIELDS`) ENABLE-ONLY: turned on in place on a live bucket that
+lacks it, never turned off (a declaration not asking asks nothing), a different live lifetime changed only by a
+declarer that owns the bucket; remembered with the declaration, so a memory bucket a NATS restart wiped comes back with
+it, and kept by a handle's self-heal re-open. A server that accepts the create or update without it (older than 2.11)
+is refused with a `KvError` naming the fix. On a bucket keeping more than one revision per key the server raises any
+shorter per-entry TTL to the marker lifetime (ADR-43); with `history=1` it does not.
+
+**Consumers:** nothing changes until a declarer passes it; no bucket asks for it in this release. The keyword is on
+`NatsClient.ensure_kv_bucket` only, not yet on the `KvDeclaring` protocol (whose implementers, the core testing fake
+among them, would all have to take it first).
+
 ### core: a route holds its gate's own answer longer, where that answer is purged
 
 One route can serve two kinds of answer: a gate's own (scope `~s1`, the gate's part alone), which a serving side may

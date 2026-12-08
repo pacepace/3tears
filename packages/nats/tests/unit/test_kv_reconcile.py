@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
@@ -55,18 +56,26 @@ class _ScriptedJetStream:
         self.info_calls: list[str] = []
         self.update_raises: Exception | None = None
         self.info_raises: Exception | None = None
+        # when set, add_stream and update_stream answer a StreamInfo carrying the config this returns for the
+        # config sent -- the server's own answer, which may drop a field it does not know
+        self.answers: Callable[[StreamConfig], StreamConfig] | None = None
+
+    def _answer(self, config: StreamConfig) -> Any:
+        if self.answers is None:
+            return object()
+        return type("_Info", (), {"config": self.answers(config)})()
 
     async def add_stream(self, config: StreamConfig) -> Any:
         if self.add_raises is not None:
             raise self.add_raises
         self.added.append(config)
-        return object()
+        return self._answer(config)
 
     async def update_stream(self, config: StreamConfig) -> Any:
         if self.update_raises is not None:
             raise self.update_raises
         self.updated.append(config)
-        return object()
+        return self._answer(config)
 
     async def stream_info(self, name: str) -> Any:
         self.info_calls.append(name)
@@ -152,10 +161,12 @@ class TestTheComparedFieldSetIsNarrow:
     in the dataclass and another on the server.
     """
 
-    def test_only_direct_and_per_entry_ttl_are_reconciled(self) -> None:
+    def test_only_direct_per_entry_ttl_and_limit_markers_are_reconciled(self) -> None:
         # allow_direct for read scoping; allow_msg_ttl so entries nothing deletes can carry a
-        # server-side lifetime. every other requestable field stays set-at-create.
-        assert RECONCILED_KV_STREAM_FIELDS == ("allow_direct", "allow_msg_ttl")
+        # server-side lifetime; subject_delete_marker_ttl so a declaration asking a watcher be told of
+        # an expiry gets it on a bucket made before it asked (enable-only, ADR-48). every other
+        # requestable field stays set-at-create.
+        assert RECONCILED_KV_STREAM_FIELDS == ("allow_direct", "allow_msg_ttl", "subject_delete_marker_ttl")
 
     def test_a_field_the_caller_did_not_request_is_not_a_difference(self) -> None:
         requested = build_kv_stream_config(
@@ -1168,3 +1179,170 @@ class TestABugInTheOpenerIsNotARefusal:
                 owns_bucket=True,
                 drop_file_storage=True,
             )
+
+
+def _name_taken() -> APIError:
+    return _server_answer(
+        code=400, err_code=10058, description="stream name already in use with a different configuration"
+    )
+
+
+def _with_markers(seconds: int | None) -> StreamConfig:
+    return build_kv_stream_config(
+        bucket="probe",
+        ttl_seconds=0,
+        history=1,
+        storage_type=StorageType.MEMORY,
+        direct=True,
+        subject_delete_marker_ttl_seconds=seconds,
+    )
+
+
+# parity-exempt: a nats-py KeyValue handle whose first read fails on the transport, so the bucket self-heals once
+class _OnceUnreachableKv:
+    def __init__(self) -> None:
+        self.reads = 0
+
+    async def get(self, key: str) -> Any:
+        self.reads += 1
+        if self.reads == 1:
+            raise NoRespondersError
+        return type("_Entry", (), {"value": b"v", "revision": 1})()
+
+
+# parity-exempt: the scripted JetStream above, binding a handle that fails its first read on the transport
+class _SelfHealingJetStream(_ScriptedJetStream):
+    def __init__(self) -> None:
+        super().__init__()
+        self.kv = _OnceUnreachableKv()
+
+    async def key_value(self, _name: str) -> Any:
+        return self.kv
+
+
+class TestLimitMarkers:
+    """the option that makes the server tell a watcher a key went by age (NATS ADR-43 "Limit Markers", ADR-48).
+
+    off unless asked, so no existing bucket's shape changes; enable-only on a live bucket, as NATS allows it; never
+    turned off; carried by every path that creates the stream again; and a server that drops it is refused loudly.
+    """
+
+    def test_the_default_shape_asks_for_no_markers(self) -> None:
+        config = build_kv_stream_config(
+            bucket="probe", ttl_seconds=0, history=1, storage_type=StorageType.MEMORY, direct=True
+        )
+        assert config.subject_delete_marker_ttl is None
+        assert "subject_delete_marker_ttl" not in config.as_dict(), "an unasked option was sent to the server"
+
+    def test_asked_for_it_is_built_with_what_the_server_needs_beside_it(self) -> None:
+        config = _with_markers(60)
+        assert config.subject_delete_marker_ttl == 60.0
+        assert config.as_dict()["subject_delete_marker_ttl"] == 60 * 1_000_000_000
+        # ADR-43: markers need roll-ups allowed and purges not denied, and per-entry TTLs on
+        assert config.allow_rollup_hdrs is True
+        assert config.deny_purge is False
+        assert config.allow_msg_ttl is True
+
+    @pytest.mark.parametrize("seconds", [0, -5])
+    def test_a_lifetime_under_one_second_is_refused_naming_the_rule(self, seconds: int) -> None:
+        with pytest.raises(ValueError, match="at least 1 second"):
+            _with_markers(seconds)
+
+    def test_a_live_bucket_without_them_differs_from_a_declaration_asking(self) -> None:
+        differences = kv_stream_differences(
+            requested=_with_markers(60), actual=_live(allow_direct=True, subject_delete_marker_ttl=None)
+        )
+        assert differences == {"subject_delete_marker_ttl": (60.0, None)}
+
+    def test_a_declaration_not_asking_does_not_differ_from_a_live_bucket_that_has_them(self) -> None:
+        differences = kv_stream_differences(
+            requested=_with_markers(None), actual=_live(allow_direct=True, subject_delete_marker_ttl=60.0)
+        )
+        assert differences == {}
+
+    @pytest.mark.asyncio
+    async def test_an_absent_bucket_is_created_with_them(self) -> None:
+        js = _ScriptedJetStream()
+        await open_kv_stream(js=js, full_name="probe", config=_with_markers(60), create_if_missing=True)
+        assert js.added[0].subject_delete_marker_ttl == 60.0
+        assert js.updated == []
+
+    @pytest.mark.asyncio
+    async def test_a_live_bucket_without_them_has_them_turned_on_in_place(self) -> None:
+        js = _ScriptedJetStream(add_raises=_name_taken(), live=_live(allow_direct=True, max_age=30.0))
+        await open_kv_stream(js=js, full_name="probe", config=_with_markers(60), create_if_missing=True)
+        assert len(js.updated) == 1
+        assert js.updated[0].subject_delete_marker_ttl == 60.0
+        assert js.updated[0].max_age == 30.0, "the in-place enable carried a field it does not reconcile"
+
+    @pytest.mark.asyncio
+    async def test_a_declaration_not_asking_never_turns_them_off(self) -> None:
+        js = _ScriptedJetStream(add_raises=_name_taken(), live=_live(allow_direct=True, subject_delete_marker_ttl=60.0))
+        await open_kv_stream(js=js, full_name="probe", config=_with_markers(None), create_if_missing=True)
+        await open_kv_stream(
+            js=js, full_name="probe", config=_with_markers(None), create_if_missing=True, owns_bucket=True
+        )
+        assert js.updated == []
+
+    @pytest.mark.asyncio
+    async def test_another_lifetime_on_a_live_bucket_is_left_and_reported_unless_the_declarer_owns_it(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        js = _ScriptedJetStream(add_raises=_name_taken(), live=_live(allow_direct=True, subject_delete_marker_ttl=30.0))
+        with caplog.at_level("WARNING"):
+            await open_kv_stream(js=js, full_name="probe", config=_with_markers(60), create_if_missing=True)
+        assert js.updated == [], "a declarer that does not own the bucket changed the markers another one set"
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert any("subject_delete_marker_ttl" in w for w in warnings), "the differing lifetime went unreported"
+
+        await open_kv_stream(
+            js=js, full_name="probe", config=_with_markers(60), create_if_missing=True, owns_bucket=True
+        )
+        assert len(js.updated) == 1
+        assert js.updated[0].subject_delete_marker_ttl == 60.0
+
+    @pytest.mark.asyncio
+    async def test_a_binder_neither_asks_for_them_nor_refuses_a_bucket_without_them(self) -> None:
+        js = _ScriptedJetStream(live=_live(allow_direct=True))
+        await open_kv_stream(js=js, full_name="probe", config=_with_markers(None), create_if_missing=False)
+        assert js.added == [] and js.updated == []
+
+    @pytest.mark.asyncio
+    async def test_a_server_that_creates_the_bucket_without_them_is_refused_loudly(self) -> None:
+        """a server before 2.11 drops the field it does not know and accepts the create (ADR-43: API level 1)."""
+        js = _ScriptedJetStream()
+        js.answers = lambda sent: dataclasses.replace(sent, subject_delete_marker_ttl=None)
+        with pytest.raises(KvError, match=r"2\.11"):
+            await open_kv_stream(js=js, full_name="probe", config=_with_markers(60), create_if_missing=True)
+
+    @pytest.mark.asyncio
+    async def test_a_server_that_updates_the_bucket_without_them_is_refused_loudly(self) -> None:
+        js = _ScriptedJetStream(add_raises=_name_taken(), live=_live(allow_direct=True))
+        js.answers = lambda sent: dataclasses.replace(sent, subject_delete_marker_ttl=None)
+        with pytest.raises(KvError, match="subject_delete_marker_ttl"):
+            await open_kv_stream(js=js, full_name="probe", config=_with_markers(60), create_if_missing=True)
+
+    @pytest.mark.asyncio
+    async def test_a_server_that_keeps_them_is_not_refused(self) -> None:
+        js = _ScriptedJetStream()
+        js.answers = lambda sent: sent
+        await open_kv_stream(js=js, full_name="probe", config=_with_markers(60), create_if_missing=True)
+        assert js.added[0].subject_delete_marker_ttl == 60.0
+
+    @pytest.mark.asyncio
+    async def test_a_self_healing_re_open_creates_the_bucket_with_them_again(self) -> None:
+        """a memory bucket a restart wiped is recreated by the handle's self-heal from what it was declared with."""
+        js = _SelfHealingJetStream()
+        bucket = await NatsKvBucket.open(
+            client=_ScriptedClient(js),  # type: ignore[arg-type]
+            full_name="probe",
+            ttl=None,
+            storage="memory",
+            create_if_missing=True,
+            history=1,
+            direct=True,
+            subject_delete_marker_ttl=timedelta(seconds=60),
+        )
+        assert await bucket.get(key="k") == b"v"
+        assert len(js.added) == 2, "the transport failure did not re-open the bucket"
+        assert [config.subject_delete_marker_ttl for config in js.added] == [60.0, 60.0]

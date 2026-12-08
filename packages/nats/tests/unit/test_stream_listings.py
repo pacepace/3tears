@@ -80,6 +80,49 @@ class TestAKeyListing:
         assert stream.purged == [(f"$KV.{_BUCKET}.b", 3)]
 
 
+def _expired_and_empty() -> ListedStream:
+    """a live key, a key the SERVER marked expired (NATS ADR-43: no body, only ``Nats-Marker-Reason``), and a key
+    written with an empty value -- the two read alike through nats-py's ``KeyValue.get`` (an empty body, no
+    ``KV-Operation``), so only the message's own headers tell them apart."""
+    return ListedStream(
+        _KV_STREAM,
+        [
+            (f"$KV.{_BUCKET}.a", b"v", None),
+            (f"$KV.{_BUCKET}.expired", b"", {"Nats-Marker-Reason": "MaxAge", "Nats-TTL": "1m0s"}),
+            (f"$KV.{_BUCKET}.empty", b"", None),
+        ],
+    )
+
+
+class TestAKeyTheServerMarkedRemoved:
+    async def test_it_is_not_listed_and_a_value_written_empty_is(self) -> None:
+        stream = _expired_and_empty()
+
+        assert await _bucket(stream).list_keys() == ["a", "empty"]
+        # the bucket's handle was opened without saying whether the stream allows direct reads, so the re-read of
+        # an empty body asks the stream once (the read nats-py's own handle makes is the one it allows)
+        assert stream.infos.count((None, 0)) == 1
+
+    async def test_a_handle_that_knows_its_stream_reads_direct_without_asking(self) -> None:
+        stream = _expired_and_empty()
+        bucket = NatsKvBucket(
+            client=ListedClient(stream),  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=ListedKv(stream, _BUCKET),  # type: ignore[arg-type]
+            ttl=None,
+            direct=True,
+        )
+
+        assert await bucket.list_keys() == ["a", "empty"]
+        assert (None, 0) not in stream.infos
+
+    async def test_the_owners_sweep_counts_it_as_a_marker(self) -> None:
+        stream = _expired_and_empty()
+
+        assert await _bucket(stream).purge_removal_markers() == 1
+        assert stream.purged == [(f"$KV.{_BUCKET}.expired", 3)]
+
+
 class TestAnObjectListing:
     async def test_a_large_store_lists_its_objects_by_direct_read_with_no_consumer(self) -> None:
         latest: list[tuple[str, bytes, dict[str, str] | None]] = [

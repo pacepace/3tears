@@ -154,7 +154,9 @@ from threetears.nats.kv import (
     DEFAULT_KV_TIMINGS,
     NatsChangeLog,
     NatsKvBucket,
+    ReconnectSignal,
     build_kv_stream_config,
+    marker_ttl_seconds,
     reconcile_kv_stream,
 )
 from threetears.nats.object_store import NatsObjectStore, object_store_stream_name
@@ -3338,6 +3340,7 @@ class NatsClient:
         "_refilling",
         "_pull_consumers",
         "_restoration",
+        "_reconnect_signal",
     )
 
     def __init__(
@@ -3429,6 +3432,9 @@ class NatsClient:
         # (wired in :meth:`connect` to a dispatcher that fans out to this list), so the wrapper owns
         # the fan-out here. :meth:`connect` rebinds this to the same holder the dispatcher closes over.
         self._reconnect_callbacks = _ReconnectHooks()
+        # told of every reconnect of the current connection (:meth:`_announce_reconnect`), and handed to every KV
+        # bucket this client opens, so each key watch on it replaces its consumer and catches up
+        self._reconnect_signal = ReconnectSignal()
         # the liveness signals (:meth:`is_healthy`) and refused subjects (:meth:`publish_refused_since`);
         # :meth:`connect` rebinds this to the one its connections' error/reconnect dispatchers write, so
         # the counts reflect the live connection
@@ -3656,7 +3662,7 @@ class NatsClient:
         # before anything registered later runs against it. it only starts a task, so it never
         # holds up the hooks after it.
         hooks = client._reconnect_callbacks
-        hooks.held = (client._restore_after_reconnect, *hooks.held)
+        hooks.held = (client._restore_after_reconnect, client._announce_reconnect, *hooks.held)
         return client
 
     def add_reconnect_callback(self, callback: ReconnectCallback) -> None:
@@ -3681,6 +3687,20 @@ class NatsClient:
         """
         hooks = self._reconnect_callbacks
         hooks.held = (*hooks.held, callback)
+
+    async def _announce_reconnect(self) -> None:
+        """tell every key watch on this client's buckets that the current connection reconnected; registered by
+        :meth:`connect`, beside the restoration.
+
+        A key watch's consumer acknowledges nothing (``AckPolicy.NONE``), so a message the server pushed while the
+        connection was down is counted delivered and never sent again; a blip short enough to keep the consumer
+        alive brings its heartbeats back and the watch would never notice. On this, each watch replaces its
+        consumer, which redelivers every watched key's latest message (:meth:`NatsKvBucket.watch_prefix`).
+
+        :return: nothing
+        :rtype: None
+        """
+        self._reconnect_signal.reconnected()
 
     async def _restore_after_reconnect(self) -> None:
         """start putting back what a NATS restart may have wiped; registered first by :meth:`connect`.
@@ -6215,6 +6235,7 @@ class NatsClient:
                 direct=direct,
                 timings=self._kv_timings if self._kv_timings is not None else DEFAULT_KV_TIMINGS,
                 replicas=replicas,
+                reconnects=self._reconnect_signal,
             )
             self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         return bucket
@@ -6245,6 +6266,7 @@ class NatsClient:
         max_bytes: int | None = None,
         still_wanted: Callable[[], Awaitable[bool]] | None = None,
         replicas: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> NatsKvBucket:
         """DECLARE a KV bucket's configuration, reconciling a live one.
 
@@ -6396,11 +6418,24 @@ class NatsClient:
             bucket on more servers than asked stays on them. a restoration after a reconnect creates
             it again with them
         :ptype replicas: int | None
+        :param subject_delete_marker_ttl: turn on the server's limit markers: when a key's last message
+            is removed by age (its per-entry TTL running out, or the bucket's ``ttl``), the server writes a
+            marker carrying ``Nats-Marker-Reason: MaxAge`` in its place, which lasts this long, so every
+            watcher of the key is told it went (NATS ADR-43, ADR-48). ``None`` (the default) asks nothing,
+            so no live bucket's markers are ever turned off. ENABLE-ONLY: a live bucket without them gets
+            them in place, entries kept; one that has them with another lifetime is changed only by a
+            declarer that owns the bucket (:data:`threetears.nats.kv.RECONCILED_KV_STREAM_FIELDS`).
+            remembered with the declaration, so a bucket a NATS restart wiped comes back with them. at
+            least one second; NATS server 2.11 or later -- a server that accepts the declaration without
+            them is refused loudly (a ``KvError``). on a bucket keeping more than one revision per key the
+            server raises any shorter per-entry TTL to this lifetime
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: ready KV bucket handle, also installed in the client's cache
         :rtype: NatsKvBucket
         :raises ValueError: if ``owns_bucket=True`` with ``create_if_missing=False``
             or ``storage="file"``, or ``drop_file_storage=True`` without ``owns_bucket``,
             or ``replicas`` is given and not positive,
+            or ``subject_delete_marker_ttl`` is under one second,
             or ``on_restored`` with ``create_if_missing=False`` -- a binder never
             creates the bucket, so the refill could never run
         :raises KvBucketNotFoundError: if the bucket does not exist and this call could not create it --
@@ -6429,6 +6464,7 @@ class NatsClient:
             direct=direct,
             max_bytes=max_bytes,
             replicas=replicas,
+            subject_delete_marker_ttl_seconds=marker_ttl_seconds(subject_delete_marker_ttl),
         )
         stream = declared.name or full_name
         async with self._kv_lock(full_name):
@@ -6446,6 +6482,8 @@ class NatsClient:
                 on_recreated=functools.partial(self._note_refill_owed, stream) if create_if_missing else None,
                 max_bytes=max_bytes,
                 replicas=replicas,
+                subject_delete_marker_ttl=subject_delete_marker_ttl,
+                reconnects=self._reconnect_signal,
             )
             self._buckets = MappingProxyType({**self._buckets, full_name: bucket})
         if create_if_missing:

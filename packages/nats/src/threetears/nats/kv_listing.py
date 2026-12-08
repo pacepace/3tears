@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
+from threetears.nats._kv_markers import is_kv_removal
 from threetears.nats._stream_listing import latest_messages, stream_subjects
 from threetears.nats.errors import KvBucketNotFoundError, KvError
 from threetears.nats.raw_errors import is_bucket_not_found
@@ -25,9 +26,6 @@ __all__ = ["live_kv_keys"]
 
 #: the ceiling on each request a listing makes (a ``STREAM.INFO`` page, a key's read)
 _DEFAULT_TIMEOUT_SECONDS: Final[float] = 10.0
-
-#: the ``KV-Operation`` header values that mark a removed key: its latest message is the marker, not a value
-_REMOVAL_MARKERS: Final[frozenset[str]] = frozenset({"DEL", "PURGE"})
 
 
 async def live_kv_keys(
@@ -76,5 +74,6 @@ async def live_kv_keys(
     return [
         str(message.subject)[len(prefix) :]
         for message in messages
-        if (message.headers or {}).get("KV-Operation") not in _REMOVAL_MARKERS
+        # a client's DEL/PURGE marker, or one the server placed when the key expired (ADR-43/48), is no live key
+        if not is_kv_removal(message.headers)
     ]

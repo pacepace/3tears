@@ -63,7 +63,10 @@ class ListedStream:
     async def stream_info(self, name: str, subjects_filter: str | None = None) -> Any:
         assert name == self.stream
         self.infos.append((subjects_filter, 0))
-        return SimpleNamespace(state=SimpleNamespace(subjects=self._subjects(subjects_filter, 0)))
+        return SimpleNamespace(
+            state=SimpleNamespace(subjects=self._subjects(subjects_filter, 0)),
+            config=SimpleNamespace(allow_direct=True),
+        )
 
     async def get_last_msg(self, stream: str, subject: str, *, direct: bool = False) -> Any:
         assert stream == self.stream and direct, "a listing reads by subject-carried DIRECT.GET"
@@ -135,7 +138,8 @@ class ListedKv:
             message = await self._stream.get_last_msg(self._stream.stream, self._prefix + key, direct=True)
         except NotFoundError:
             raise KeyNotFoundError from None
-        entry = SimpleNamespace(key=key, revision=message.seq, value=message.data)
+        # as nats-py's KeyValue.get builds its Entry: an empty body reads as None (its get_msg lifts b"" to None)
+        entry = SimpleNamespace(key=key, revision=message.seq, value=message.data or None)
         operation = (message.headers or {}).get("KV-Operation")
         if operation in ("DEL", "PURGE"):
             raise KeyNotFoundError(entry, operation)

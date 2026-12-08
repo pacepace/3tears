@@ -26,6 +26,7 @@ from nats.aio.msg import Msg
 from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 
 from threetears.nats import KvError, NatsKvBucket
+from threetears.nats.kv import ReconnectSignal
 from threetears.nats.kv_watch import KvKeyUpdate, KvKeyWatching
 
 _BUCKET = "3tears-dv"
@@ -737,3 +738,200 @@ class TestForgeriesAreNoProofOfLife:
 
         assert updates == [KvKeyUpdate(key=_KEY, value=b"3", revision=7)]
         assert len(js.creates) == 2, "the dead consumer was not replaced while forgeries arrived"
+
+
+def _server_marker(reason: str, *, sequence: int, subject: str = _SUBJECT) -> Msg:
+    """a marker the SERVER placed, as a push consumer delivers it (NATS ADR-43 "Limit Markers").
+
+    No body and no ``KV-Operation``: ``Nats-Marker-Reason`` names why, and ``Nats-TTL`` is the stream's
+    ``subject_delete_marker_ttl`` as a Go duration.
+
+    :param reason: ``MaxAge``, ``Purge`` or ``Remove``
+    :ptype reason: str
+    :param sequence: the marker's stream sequence
+    :ptype sequence: int
+    :param subject: the key's subject
+    :ptype subject: str
+    :return: the message
+    :rtype: Msg
+    """
+    reply = f"$JS.ACK.{_STREAM}.{_OWN}.1.{sequence}.{sequence}.1700000000000000000.0"
+    headers = {"Nats-Marker-Reason": reason, "Nats-TTL": "1m0s"}
+    return Msg(_client=None, subject=subject, reply=reply, data=b"", headers=headers)  # type: ignore[arg-type]
+
+
+def _prefixed(key: str, data: bytes, *, sequence: int) -> Msg:
+    reply = f"$JS.ACK.{_STREAM}.{_OWN}.1.{sequence}.{sequence}.1700000000000000000.0"
+    return Msg(_client=None, subject=f"$KV.{_BUCKET}.snap.{key}", reply=reply, data=data, headers=None)  # type: ignore[arg-type]
+
+
+class TestAServerMarkerIsARemoval:
+    """a key that went by age reaches a watcher as a marker the server placed (``Nats-Marker-Reason``), with no
+    ``KV-Operation``. ADR-48 "Retrieving Values": ``MaxAge`` and ``Purge`` read as a purge, ``Remove`` as a delete
+    -- never a live key holding an empty value, which is how a watch reading only ``KV-Operation`` took it."""
+
+    @pytest.mark.parametrize("reason", ["MaxAge", "Purge", "Remove", "SomeFutureReason"])
+    async def test_watch_key_yields_it_as_deleted(self, reason: str) -> None:
+        bucket, _raw, _js, _log = _bucket([[_delivered(b"held", sequence=7), _server_marker(reason, sequence=9)]])
+
+        updates = await asyncio.wait_for(_take(bucket.watch_key(key=_KEY, heartbeat=_FAST), 2), timeout=2)
+
+        assert updates[0] == KvKeyUpdate(key=_KEY, value=b"held", revision=7)
+        assert (updates[1].value, updates[1].revision, updates[1].deleted) == (None, 9, True)
+
+    @pytest.mark.parametrize("reason", ["MaxAge", "Purge", "Remove"])
+    async def test_watch_prefix_yields_an_expired_key_it_had_yielded_as_deleted(self, reason: str) -> None:
+        log: list[str] = []
+        raw = _Raw(
+            [
+                [
+                    _prefixed("a", b"held", sequence=1),
+                    _server_marker(reason, sequence=5, subject=f"$KV.{_BUCKET}.snap.a"),
+                ]
+            ],
+            log,
+        )
+        js = _JetStream(log, pending=1)
+        bucket = NatsKvBucket(client=_Client(raw, js), full_name=_BUCKET, kv=_ForbiddenKv(), ttl=None)  # type: ignore[arg-type]
+
+        async with aclosing(bucket.watch_prefix(prefix="snap.", heartbeat=_FAST, retry=_FAST)) as watch:
+            seen = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(3)]
+
+        assert seen[0] == KvKeyUpdate(key="snap.a", value=b"held", revision=1)
+        assert seen[1] is None
+        update = seen[2]
+        assert update is not None
+        assert (update.key, update.value, update.revision, update.deleted) == ("snap.a", None, 5, True)
+
+    async def test_watch_prefix_drops_a_marker_of_a_key_it_never_yielded_and_still_catches_up(self) -> None:
+        """the consumer's first delivery is each key's latest message, a marker among them: counted towards caught
+        up, never yielded, as a client's delete marker is."""
+        log: list[str] = []
+        raw = _Raw(
+            [
+                [
+                    _prefixed("a", b"held", sequence=1),
+                    _server_marker("MaxAge", sequence=2, subject=f"$KV.{_BUCKET}.snap.b"),
+                    _prefixed("c", b"new", sequence=3),
+                ]
+            ],
+            log,
+        )
+        js = _JetStream(log, pending=2)
+        bucket = NatsKvBucket(client=_Client(raw, js), full_name=_BUCKET, kv=_ForbiddenKv(), ttl=None)  # type: ignore[arg-type]
+
+        async with aclosing(bucket.watch_prefix(prefix="snap.", heartbeat=_FAST, retry=_FAST)) as watch:
+            seen = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(3)]
+
+        assert seen == [
+            KvKeyUpdate(key="snap.a", value=b"held", revision=1),
+            None,
+            KvKeyUpdate(key="snap.c", value=b"new", revision=3),
+        ]
+
+    async def test_a_value_written_empty_is_still_a_value(self) -> None:
+        """only the headers make a marker: a key written with no bytes and no marker header is live."""
+        bucket, _raw, _js, _log = _bucket([[_delivered(b"", sequence=7)]])
+
+        updates = await asyncio.wait_for(_take(bucket.watch_key(key=_KEY, heartbeat=_FAST), 1), timeout=2)
+
+        assert updates == [KvKeyUpdate(key=_KEY, value=b"", revision=7)]
+        assert not updates[0].deleted
+
+
+# parity-exempt: the scripted JetStream context above, each consumer created reporting its own pending count
+class _PendingPerConsumer(_JetStream):
+    def __init__(self, log: list[str], pendings: list[int]) -> None:
+        super().__init__(log)
+        self.pendings = list(pendings)
+
+    async def add_consumer(self, stream: str, config: ConsumerConfig) -> object:
+        await super().add_consumer(stream, config)
+        return _ConsumerInfo(num_pending=self.pendings.pop(0))
+
+
+class TestAReconnectCatchesTheWatchUp:
+    """a consumer acknowledges nothing, so what the server pushed while the connection was down is never sent again,
+    and a blip short enough to keep the consumer brings its heartbeats back: the watch would never notice. The
+    client's reconnect ends the consumer at once -- no heartbeat waited out, no timer -- and the replacement
+    redelivers each key's latest message."""
+
+    async def test_watch_key_hears_the_write_the_blip_lost(self) -> None:
+        signal = ReconnectSignal()
+        log: list[str] = []
+        # the first consumer delivers the value, then nothing: the write of b"4" was pushed while the connection was
+        # down, and its heartbeats carry on after it, so nothing but the reconnect says anything was lost
+        raw = _Raw([[_delivered(b"3", sequence=7)], [_delivered(b"4", sequence=8)]], log)
+        js = _JetStream(log)
+        bucket = NatsKvBucket(
+            client=_Client(raw, js),  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=_ForbiddenKv(),  # type: ignore[arg-type]
+            ttl=None,
+            reconnects=signal,
+        )
+
+        # a heartbeat far longer than the test's budget: only the reconnect can replace the consumer
+        async with aclosing(bucket.watch_key(key=_KEY, heartbeat=timedelta(seconds=30))) as watch:
+            assert await asyncio.wait_for(anext(watch), timeout=2) == KvKeyUpdate(key=_KEY, value=b"3", revision=7)
+            signal.reconnected()
+            assert await asyncio.wait_for(anext(watch), timeout=2) == KvKeyUpdate(key=_KEY, value=b"4", revision=8)
+
+        assert len(js.creates) == 2
+        assert raw.inboxes[0].unsubscribed
+
+    async def test_watch_prefix_hears_a_key_that_went_during_the_blip(self) -> None:
+        """the key expired and its marker lapsed while the connection was down: the replacement no longer delivers
+        it, and the watch says it went once it has caught up again."""
+        signal = ReconnectSignal()
+        log: list[str] = []
+        raw = _Raw(
+            [
+                [_prefixed("a", b"1", sequence=1), _prefixed("b", b"2", sequence=2)],
+                [_prefixed("a", b"1", sequence=1)],
+            ],
+            log,
+        )
+        js = _PendingPerConsumer(log, [2, 1])
+        bucket = NatsKvBucket(
+            client=_Client(raw, js),  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=_ForbiddenKv(),  # type: ignore[arg-type]
+            ttl=None,
+            reconnects=signal,
+        )
+
+        async with aclosing(bucket.watch_prefix(prefix="snap.", heartbeat=timedelta(seconds=30))) as watch:
+            first = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(3)]
+            signal.reconnected()
+            after = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(2)]
+
+        assert first == [
+            KvKeyUpdate(key="snap.a", value=b"1", revision=1),
+            KvKeyUpdate(key="snap.b", value=b"2", revision=2),
+            None,
+        ]
+        # a's redelivery is the message already yielded, and is not yielded again
+        assert after == [KvKeyUpdate(key="snap.b", value=None, revision=0), None]
+        assert len(js.creates) == 2
+
+    async def test_a_reconnect_before_any_watch_ends_nothing(self) -> None:
+        """the signal resolves the reconnect it was taken for: a consumer made after it waits for the next one."""
+        signal = ReconnectSignal()
+        signal.reconnected()
+        log: list[str] = []
+        js = _JetStream(log)
+        bucket = NatsKvBucket(
+            client=_Client(_Raw([[_delivered(b"3", sequence=7)]], log), js),  # type: ignore[arg-type]
+            full_name=_BUCKET,
+            kv=_ForbiddenKv(),  # type: ignore[arg-type]
+            ttl=None,
+            reconnects=signal,
+        )
+
+        updates = await asyncio.wait_for(
+            _take(bucket.watch_key(key=_KEY, heartbeat=timedelta(seconds=30)), 1), timeout=2
+        )
+
+        assert updates == [KvKeyUpdate(key=_KEY, value=b"3", revision=7)]
+        assert len(js.creates) == 1
