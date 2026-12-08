@@ -60,6 +60,7 @@ from typing import Any, Final
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.core.arrow_keys import distinct_keys
 from threetears.core.backends.protocol import L3_RAIL_ROW_CAP
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
@@ -454,8 +455,7 @@ async def read_spans(l3: Any, record: KeepRecord, spans: pa.Table) -> pa.Table:
         return decided
     # overlapping spans of one group answer a run once each: every column of the two rows is the same newest version,
     # so the distinct rows are the runs (a load's spans hold a few hundred to a few thousand rows)
-    distinct = decided.group_by(DECISION_SCHEMA.names, use_threads=False).aggregate([])
-    return distinct.select(DECISION_SCHEMA.names).cast(DECISION_SCHEMA)
+    return distinct_keys(decided, DECISION_SCHEMA.names).cast(DECISION_SCHEMA)
 
 
 def decision_rows(runs: pa.Table, *, rule_version: int, decided_by: str) -> pa.Table:
