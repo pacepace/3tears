@@ -135,6 +135,7 @@ __all__ = [
     "part_rows_of",
     "read_delta_file_key_scopes",
     "read_delta_file_keys",
+    "read_delta_file_states",
     "read_delta_table",
     "read_delta_table_checked",
     "read_volume_file",
@@ -1463,6 +1464,44 @@ def read_delta_file_key_scopes(path: Path, *, table: str | None, column: str) ->
         read = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
         read.validate(full=True)
     return read
+
+
+def read_delta_file_states(path: Path, *, table: str | None, column: str) -> Any:
+    """one column of a delta file, its state column, over every row and delete marker (a marker carries its row's
+    state there, decision 27), as the file holds it: that column alone is read, validated in full, never a key column.
+    Blocking: run it in a worker.
+
+    Why: a copy's pass past its bound takes whole states across every table, and a change it holds by file name of a
+    table keyed without its state names no state until its file is looked at. The states are all the copy keeps of the
+    file, one set a change, never its keys (``copy_follower.CopyFollower._take_held_files``).
+
+    :param path: the file
+    :ptype path: Path
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :param column: the state column
+    :ptype column: str
+    :return: the column's values, one a row or delete marker of the file
+    :rtype: pyarrow.ChunkedArray
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is not a delta file of this format and of ``table``, holds no such
+        column, or the column does not decode
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)[0]
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        _checked_metadata(path, schema.metadata or {}, table)
+        at = schema.get_field_index(column)
+        if at == -1:
+            raise KeyError(f"the file holds no column {column!r}")
+        options = pa_ipc.IpcReadOptions(included_fields=[at])
+        read = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
+        read.validate(full=True)
+    return read.column(0)
 
 
 def key_text_table(rows: Any, key: Sequence[str], instants: Collection[str] = ()) -> Any:
