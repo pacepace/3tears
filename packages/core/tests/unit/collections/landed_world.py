@@ -240,9 +240,10 @@ class Replica:
 
 
 @asynccontextmanager
-async def following(replica: Replica) -> AsyncIterator[LandedFollow]:
-    """the replica's follow of the set, running and caught up, stopped on the way out."""
-    follow = replica.follow()
+async def following(replica: Replica, follow: LandedFollow | None = None) -> AsyncIterator[LandedFollow]:
+    """the replica's follow of the set (``follow``, already built, or a new one), running and caught up, stopped on
+    the way out."""
+    follow = replica.follow() if follow is None else follow
     task = asyncio.create_task(follow.run())
     try:
         await until(lambda: follow.caught_up or task.done(), "the follow caught up")

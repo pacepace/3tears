@@ -35,7 +35,10 @@ leases bucket (``NatsKvBucket.watch_prefix``: the set's landed notes, and the se
 
 Which cuts this replica skipped is pushed to the follow by the claims themselves (``CutClaims.on_outcome``), at the
 claim's end, so a release that lands before the consumer's own pass ends is not missed; when the follow has not yet
-seen the holding it skipped, it reads that one claim key (a keyed read) and settles the cut if it is already free.
+seen the holding it skipped, it reads that one claim key (a keyed read) and settles the cut if it is already free. A
+skip pushed before :meth:`LandedFollow.run` is running (or while a watch is down) is settled the same way once the
+claims watch has caught up: each skip whose claim the catch-up does not show held has its key read once, so a holder
+that let go before the replay (whose key the replay never shows) still ends in ``landed`` or ``reclaim``.
 
 *Renewals cost nothing.* A held cut's key is renewed every third of its TTL (about 6 messages a minute a held cut,
 both watches' pushes counted); a renewal keeps the entry's ``holder`` and ``acquired_at``
@@ -404,6 +407,8 @@ class LandedFollow:
                                 await self._gone_unseen(prefix, replayed, heard)
                                 replayed = None
                             self._caught_up.add(prefix)
+                            if prefix == self._claim_prefix:
+                                self._skips_unseen()
                             continue
                         name = _cut_of(update.key, prefix)
                         if name is None:
@@ -438,6 +443,18 @@ class LandedFollow:
         for name in sorted(set(self._seen) - replayed):
             if self._seen[name] is not None:
                 await heard(name, KvKeyUpdate(key=f"{prefix}{name}", value=None, revision=0))
+
+    def _skips_unseen(self) -> None:
+        """the claims watch caught up (its first replay, and again after every restart or reconnect catch-up): each
+        skip whose claim it does not show held is settled, its claim key read first (one keyed read). WHY: a skip
+        pushed before :meth:`run` was running was recorded and never started (there was no task to start it on), and
+        when its holder also let go before the replay, the replay never shows the key and no end is pushed: without
+        this the skip waited forever and no ``reclaim`` came. The key is read, not taken as ended, because a holding
+        made after the watch started may still be on its way behind the catch-up; a cut found held waits for its end
+        to be pushed. Bounded by the cuts skipped, and caused by a watch's start, never by a page load."""
+        for name in sorted(self._skipped):
+            if self._seen.get(name) is None:
+                self._start(name, check=True)
 
     def _cut(self, name: str) -> CutKey:
         return CutKey(self._set, name)
@@ -495,7 +512,9 @@ class LandedFollow:
     def _claimed(self, outcome: CutOutcome) -> None:
         """every claim's outcome, as it ends (``CutClaims.on_outcome``): a skip is remembered with what it wanted, and
         when the follow has not seen the holding that was skipped, its claim key is read once: it may already have
-        ended. Any other outcome means this replica held the cut, so it is not skipped."""
+        ended. Any other outcome means this replica held the cut, so it is not skipped. A skip pushed before
+        :meth:`run` is running is only recorded here, and settled at the claims watch's catch-up
+        (:meth:`_skips_unseen`)."""
         if outcome.cut.set_name != self._set:
             return
         name = outcome.cut.cut

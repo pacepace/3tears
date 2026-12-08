@@ -132,6 +132,54 @@ async def test_a_holder_that_dies_after_listing_before_announcing_is_handed_back
     assert await at.note(cut("TX")) == 1
 
 
+async def test_a_skip_pushed_before_the_follow_runs_whose_holder_released_before_the_replay_is_handed_back_once(
+    tmp_path: Path,
+) -> None:
+    async with world(tmp_path) as at:
+        await at.list_at(cut("TX"), {"items": "i:1"})
+        gate = asyncio.Event()
+        a, b = Replica("pod-a", at, gate=gate), Replica("pod-b", at)
+        a.fail = True
+        b.versions[cut("TX")] = 0
+        # built (so the skip is pushed to it) but not yet running
+        follow = b.follow()
+        work = asyncio.create_task(a.pass_over({cut("TX"): _WANTED}))
+        await asyncio.wait_for(a.started.wait(), timeout=10)
+        await b.pass_over({cut("TX"): _WANTED})
+        gate.set()
+        await work
+        # the holder failed and let go before the follow's replay: the replay never shows the key
+        assert a.ended(cut("TX")) == ["failed"]
+        async with following(b, follow):
+            await until(lambda: bool(b.reclaimed), "the skip recorded before run() was handed back")
+            await asyncio.sleep(0.05)
+    assert b.reclaimed == [cut("TX")], "the cut was not handed back exactly once"
+    assert b.landed == [] and b.ended(cut("TX")) == ["held_elsewhere"]
+
+
+async def test_a_skip_pushed_before_the_follow_runs_whose_holder_landed_before_the_replay_is_not_handed_back(
+    tmp_path: Path,
+) -> None:
+    async with world(tmp_path) as at:
+        await at.list_at(cut("TX"), {"items": "i:1"})
+        gate = asyncio.Event()
+        a, b = Replica("pod-a", at, gate=gate), Replica("pod-b", at)
+        b.versions[cut("TX")] = 0
+        follow = b.follow()
+        work = asyncio.create_task(a.pass_over({cut("TX"): _WANTED}))
+        await asyncio.wait_for(a.started.wait(), timeout=10)
+        await b.pass_over({cut("TX"): _WANTED})
+        gate.set()
+        await work
+        assert a.ended(cut("TX")) == ["advanced"]
+        async with following(b, follow):
+            await until(lambda: bool(b.landed), "the landing was heard at the replay")
+            # the skip is settled at the catch-up too: the holder landed what it wanted, so nothing is handed back
+            await asyncio.sleep(0.05)
+    assert b.landed == [(cut("TX"), 1)]
+    assert b.reclaimed == [], "a normal landing before the replay handed the cut back"
+
+
 async def test_renewals_of_a_held_cut_call_nothing(tmp_path: Path) -> None:
     async with world(tmp_path) as at:
         await at.list_at(cut("TX"), {"items": "i:1"})

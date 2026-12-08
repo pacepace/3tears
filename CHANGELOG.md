@@ -44,6 +44,10 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   as the pod's fault. `KvPrefixWatching` gains `next_reconnect()` and `connection_lost`, answered by `NatsKvBucket`
   and the double; `FakeNatsClient.disconnect()` fails every prefix watch until `reconnect()`, and
   `FakeKvBucket.fail_watches(error)` fails them while connected.
+- `LandedFollow` settles a skip pushed before `run()` was running: once the claims watch has caught up (its first
+  replay, and every restart or reconnect catch-up), each recorded skip whose claim it does not show held has its claim
+  key read once and is settled (`landed` runs from the note, or `reclaim`). Before, a holder that let go before the
+  replay left the skip waiting forever.
 - `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
   advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
   own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the
