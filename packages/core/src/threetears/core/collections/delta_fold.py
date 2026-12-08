@@ -265,7 +265,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 
-from threetears.core.arrow_keys import instant_seconds, key_codes
+from threetears.core.arrow_keys import distinct_rows, instant_seconds, key_codes
 
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
@@ -4832,12 +4832,15 @@ def _prefix_reads(prefixes: Any) -> list[tuple[dict[str, Any], Any]]:
     run, past = prefixes.column_names[0], prefixes.column_names[1:]
     if not past:
         return [({}, pc.unique(prefixes.column(run).combine_chunks()))]
-    grouped = prefixes.group_by(past, use_threads=False).aggregate([(run, "distinct")])
-    runs = grouped.column(f"{run}_distinct")
+    # the sets by Arrow's hash kernels and NumPy over the codes, never Acero's group_by
+    # (:mod:`threetears.core.arrow_keys`)
+    grouped, places = distinct_rows(prefixes, past)
+    runs = prefixes.column(run).combine_chunks()
     reads: list[tuple[dict[str, Any], Any]] = []
     for index in range(grouped.num_rows):
         pins = {column: grouped.column(column)[index] for column in past}
-        reads.append(({column: value.as_py() for column, value in pins.items() if value.is_valid}, runs[index].values))
+        held = pc.unique(runs.take(pa.array(np.flatnonzero(places == index))))
+        reads.append(({column: value.as_py() for column, value in pins.items() if value.is_valid}, held))
     return reads
 
 

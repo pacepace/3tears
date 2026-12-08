@@ -24,9 +24,9 @@ import pytest
 from threetears.core.collections.schema_backed import BIGINT_TYPE, INT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import row_versions
 from threetears.core.keyed import KeyBatch, ThreadedDuckDB
-from threetears.core.keyed._filters import newest_of
 from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.interfaces.keyed.keys import versioned_table
 
 _TABLE = "pp_feed"
 
@@ -178,7 +178,7 @@ async def test_the_set_is_judged_inside_the_newest_relation(db: duckdb.DuckDBPyC
             reader, _TABLE, key=_KEY, prefix=_prefix("CA"), types=_TYPES, page_size=100, among=_runs(1, 3)
         )
     )
-    versioned = newest_of(reader, _TABLE)
+    versioned = versioned_table(_TABLE, l3=True)
     assert versioned is not None
     for sql, _ in reader.reads():
         # the newest relation's own filter: the rows its DISTINCT ON chooses each key's newest version among

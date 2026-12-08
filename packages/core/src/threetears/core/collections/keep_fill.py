@@ -43,6 +43,7 @@ from typing import Any, Final
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from threetears.core.arrow_keys import distinct_keys
 from threetears.core.collections.copy_key_work import from_ipc, ipc_bytes
 from threetears.core.collections.delta_fold import FoldedTable
 from threetears.core.collections.delta_keep import DeltaKeepRule, has_records
@@ -284,7 +285,7 @@ def decide_job(rule: type[DeltaKeepRule], pieces: tuple[bytes, ...], decided_by:
     """
     joined = pa.concat_tables([from_ipc(piece) for piece in pieces])
     # a run spans many rows, so many pages name it: one row a run
-    runs = joined.group_by(RUN_SCHEMA.names, use_threads=False).aggregate([]).select(RUN_SCHEMA.names).cast(RUN_SCHEMA)
+    runs = distinct_keys(joined, RUN_SCHEMA.names).cast(RUN_SCHEMA)
     decisions = decision_rows(rule.decide(runs), rule_version=rule.version, decided_by=decided_by)
     kept = pc.sum(decisions.column("kept").cast(pa.int64())).as_py() or 0
     return ipc_bytes(decisions), decisions.num_rows, int(kept)
