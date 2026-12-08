@@ -6119,6 +6119,17 @@ class CopyFollower:
         _, chosen, part = self._whole_states(
             carries, oldest, room - used, whole_files=True, alone=alone and not used, versions=versions
         )
+        if not chosen and not taken and carries:
+            # Nothing fitted the room the keys heard left, and nothing else is taken: the oldest state is taken alone,
+            # its oldest load in every table. Why (local run 18, 2026-12-08, diagnosis-copy-spins-past-bound-run18):
+            # the keys heard can all be of states that also hold a change in a file. Those states are left for the
+            # bound here, and the pass's split (_deferred_scopes) never takes a left state's keys heard, so nothing
+            # was taken: 337,116 keys read and put back, 51 states held back, an empty change published twice a
+            # second for as long as the run lasted. A state taken here is whole (its keys heard and its file), so the
+            # split may take it; the stage stays bounded there
+            _, chosen, part = self._whole_states(
+                carries, oldest, room - used, whole_files=True, alone=True, versions=versions
+            )
         for name, epochs in chosen.items():
             taken.setdefault(name, set()).update(epochs)
         return {name: frozenset(epochs) for name, epochs in taken.items()}, frozenset(part), read

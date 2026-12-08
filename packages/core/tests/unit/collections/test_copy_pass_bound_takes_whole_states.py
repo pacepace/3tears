@@ -294,3 +294,43 @@ async def test_a_change_left_in_its_file_is_held_as_its_states_and_a_count_never
     assert await _key_bytes() <= since, "a key of a change left in its file was held in memory"
     assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10))
     assert sum(world.l3.statements.values()) == 0, world.l3.statements
+
+
+async def test_a_state_held_back_as_keys_with_a_newer_change_in_its_file_is_taken_never_spun_on(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a pass past its bound stages nothing, publishes an empty change and pokes the next pass, which does the
+    same, for ever: the shape of local run 18 (2026-12-08, ``diagnosis-copy-spins-past-bound-run18``), where 337,116
+    keys were taken and put back and 51 states held back every pass, about twice a second, with nothing applied.
+
+    One snapshots change writes IL's 4 keys and TX's 4 (one file, both states), bound 5. The first pass takes the file
+    whole and applies IL; TX's 4 keys stay heard, held back for the bound. Then TX's next load (4 keys) is held in its
+    file. The keys heard used the room, so the pass took no file and held TX back as a state left in a file, and the
+    same pass's split skipped TX's keys heard as a state left in a file: no state could be taken, ever. A pass must take
+    TX whole (its keys heard and its file), and every version the copy publishes must hold rows."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    world = World(_volume, workers=HereWorkers())
+    await world.started([])
+    world.counted(monkeypatch)
+    world.write(SNAPS, [*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 10)])
+
+    await world.follower.catch_up()
+
+    assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10)), "the first pass applies IL alone"
+    assert dict(world.follower.status().pending) == {SNAPS: 4}, world.follower.status()
+    world.write(SNAPS, geos("TX", 200, 4, 50))
+
+    # each pass's rows staged and the copy's applies, after it: a pass that staged nothing applies nothing
+    seen: list[tuple[int, int]] = []
+
+    def staged_and_applied() -> None:
+        seen.append((world.staged_now, world.follower.status().applied))
+
+    applied = world.follower.status().applied
+    await world.passes(most=6, between=staged_and_applied)
+
+    assert world.copy(SNAPS) == sorted([*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 50)])
+    for staged, now in seen:
+        assert staged or now == applied, f"a pass staged nothing and still applied a change: {seen}"
+        applied = now
+    assert sum(world.l3.statements.values()) == 0, world.l3.statements
