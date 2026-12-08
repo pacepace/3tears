@@ -1,10 +1,12 @@
 """a set's files brought from elsewhere, read by name, and a cut removed (:func:`~threetears.core.collections.
 file_set_files.import_file_set_part`, :func:`~threetears.core.collections.file_set_files.read_file_set_full`,
+:func:`~threetears.core.collections.file_set_files.read_file_set_first`,
 :func:`~threetears.core.collections.file_set_files.remove_cut`).
 
 Why: a set's history built away from the pods (a local replay) is brought onto a volume file by file under the names
 its writer gave them (the reports pod's ``report_set_files_import``), each written once and never over another's, and
 a listing never landing before the files it names; a built set is checked against a reference full read by its name;
+a writer carrying a first view's rows forward reads the previous first view by its name;
 and a cut a writer cannot carry on (its listing records no position) is removed by an operator's step, whole or not
 at all, never one whose listing records positions.
 
@@ -30,6 +32,7 @@ from threetears.core.collections.file_set_files import (
     FileSetImportMissingError,
     file_set_dir,
     import_file_set_part,
+    read_file_set_first,
     read_file_set_full,
     read_live_record,
     remove_cut,
@@ -375,6 +378,46 @@ async def test_a_full_read_by_name_is_what_the_writer_wrote(writer: FileSetWrite
             read_file_set_full(root, _SET, _CUT, name)
     with pytest.raises(FileNotFoundError):
         read_file_set_full(root, _SET, _CUT, "full/9-9.arrow")
+
+
+async def test_a_first_view_read_by_name_is_what_the_writer_wrote(source: Path) -> None:
+    # the source's first view is at its last version, its one table the caller's own "view"
+    tables = read_file_set_first(source, _SET, _CUT, f"first/{_LAST}-{_LAST}.arrow")
+    assert sorted(tables) == ["view"]
+    held = tables["view"]
+    assert held.schema.metadata[b"table"] == b"view"
+    assert held.column_names == _COUNTS.names
+    assert held.to_pylist() == _counts(0, 3, 1).to_pylist()
+    # the name the live chain gives it is the one it reads by
+    live = read_live_record(source, _SET, _CUT)
+    assert live is not None
+    named = [entry["name"] for entry in live["files"] if entry["kind"] == "first"]
+    assert named == [f"first/{_LAST}-{_LAST}.arrow"]
+    assert read_file_set_first(source, _SET, _CUT, named[0])["view"].to_pylist() == held.to_pylist()
+
+
+async def test_a_first_view_read_refuses_any_name_not_a_first_views(source: Path) -> None:
+    refused = (
+        "full/0-0.arrow",
+        "d/0-1.arrow",
+        "b1/0-2.arrow",
+        "md/0-1.arrow",
+        f"first/{_LAST}-{_LAST}.arrow.gz",
+        "first/2-3.arrow",
+        f"firsts/{_LAST}.json",
+        "versions/0.json",
+        "live.json",
+        f"../first/{_LAST}-{_LAST}.arrow",
+        f"first/0{_LAST}-0{_LAST}.arrow",
+    )
+    for name in refused:
+        with pytest.raises(ValueError, match="first view"):
+            read_file_set_first(source, _SET, _CUT, name)
+    # a full's name read as a first view is refused before any file is opened, and a first view's as a full
+    with pytest.raises(ValueError, match="full"):
+        read_file_set_full(source, _SET, _CUT, f"first/{_LAST}-{_LAST}.arrow")
+    with pytest.raises(FileNotFoundError):
+        read_file_set_first(source, _SET, _CUT, "first/9-9.arrow")
 
 
 async def test_a_cut_whose_listing_records_positions_is_never_removed(

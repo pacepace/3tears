@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's first view read by name
+
+`read_file_set_first(root, set_name, cut, name)` reads one first view's tables (the caller's own, as given to
+`write_first`) by the set, cut and its name, `first/<v>-<v>.arrow`, as `read_file_set_full` reads a full's; it refuses
+any name that is not a first view's (a full's, a delta's or bundle's, a record's included). One read of the one file,
+nothing listed; blocking IO, for a worker thread or process. Why: a writer carrying a first view's rows forward from the
+cut's previous one reads it by the name the live chain gives, rather than copying the file format into the product.
+
+**Added:** `read_file_set_first` in `threetears.core.collections.file_set_files`.
+
 ### core: a caller of `write_cut_update` writes its computed tables in the same version, group by group
 
 `VersionChoice(computed=...)` is asked, with the pass's moved keys, for tables the caller computes from the sources
