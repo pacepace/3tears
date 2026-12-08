@@ -443,5 +443,5 @@ async def test_the_claims_read_a_cut_s_live_chain_for_a_landed_callback(tmp_path
         b = Replica("pod-b", at)
         live = await b.claims.live(cut("TX"), with_times=True)
         absent = await b.claims.live(cut("PA"))
-    assert live is not None and live["version"] == 1 and "times" in live
+    assert live is not None and int(live["version"]) == 1 and "times" in live
     assert absent is None
