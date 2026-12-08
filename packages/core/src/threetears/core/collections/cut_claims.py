@@ -101,6 +101,7 @@ __all__ = [
     "CUT_LEASE_PREFIX",
     "CUT_LEASE_TTL",
     "Advance",
+    "AdvanceNotListedError",
     "CutClaims",
     "CutKey",
     "CutOutcome",
@@ -234,8 +235,31 @@ class Outcome(StrEnum):
     #: the lease was lost mid-work: the work was cancelled and nothing more listed
     LOST = "lost"
     #: the work failed, or listed a position other than the one it answered; logged, the lease let go, and a later
-    #: pass tries the cut again
+    #: pass tries the cut again. Why is :attr:`CutOutcome.error`
     FAILED = "failed"
+
+
+class AdvanceNotListedError(RuntimeError):
+    """an advance answered a position its cut's listing, read again under the lease, does not reach (it listed other
+    positions, none, or a version another writer listed first): the :attr:`CutOutcome.error` of that
+    :attr:`Outcome.FAILED`, made here and never raised, so every failed claim says why.
+
+    :param cut: the cut
+    :ptype cut: CutKey
+    :param answered: the position the advance answered
+    :ptype answered: CutPosition
+    :param listed: the position the listing reaches, or None when it records none (no file)
+    :ptype listed: CutPosition | None
+    """
+
+    def __init__(self, cut: CutKey, answered: CutPosition, listed: CutPosition | None) -> None:
+        super().__init__(
+            f"file set {cut.set_name}/{cut.cut}: the advance answered {dict(answered)}, the listing reaches "
+            f"{None if listed is None else dict(listed)}"
+        )
+        self.cut = cut
+        self.answered = answered
+        self.listed = listed
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +277,15 @@ class CutOutcome:
         :mod:`~threetears.core.collections.landed_cuts`); None otherwise, or when the cut has no file
     :ivar wanted: for :attr:`Outcome.HELD_ELSEWHERE`, the position this pod asked the cut's files to reach (what a
         follower of the set compares the holder's landing with); None otherwise
+    :ivar error: for :attr:`Outcome.FAILED`, why: the exception the work raised, as raised (its type, its text and
+        any fields a caller branches on, such as a refused version's ``ValueError`` or a consumer's own error with the
+        tables it names), or :class:`AdvanceNotListedError` when the listing disagreed with the answer; None otherwise.
+        WHY (reports, 2026-12-08, "Gaps for the reports switch" in ``design-frontend-full-and-delta-loads.md``): a
+        consumer moving from its own call a cut to one pass a set branched on the error (another replica wrote this
+        version; a groups failure) and reported it, and a bare ``FAILED`` lost it. It is the logged exception itself,
+        its traceback kept (the log already holds it, and stripping it would change the caller's exception under it):
+        it holds the failed pass's frames for as long as the caller holds the outcome, so keep the outcome for the
+        pass, not past it
     """
 
     cut: CutKey
@@ -261,6 +294,7 @@ class CutOutcome:
     reached: CutPosition | None = None
     version: int | None = None
     wanted: CutPosition | None = None
+    error: Exception | None = None
 
 
 def cut_lease_key(cut: CutKey, prefix: str = CUT_LEASE_PREFIX) -> str:
@@ -507,7 +541,8 @@ class CutClaims:
                 outcome = work.result()
             except Exception as exc:  # prawduct:allow prawduct/broad-except -- one cut's failure must not stop the others; the next pass tries it again
                 contain(exc, log=log, what="file-set cut: making the cut's next file failed", extra=dict(extra))
-                outcome = CutOutcome(cut, Outcome.FAILED)
+                # the exception rides on the outcome, so a caller can tell why without the log (``CutOutcome.error``)
+                outcome = CutOutcome(cut, Outcome.FAILED, error=exc)
         return outcome
 
     async def _held_work(self, cut: CutKey, wanted: CutPosition, advance: Advance) -> CutOutcome:
@@ -579,7 +614,13 @@ class CutClaims:
                     }
                 },
             )
-            outcome = CutOutcome(cut, Outcome.FAILED, standing=standing, reached=reached)
+            outcome = CutOutcome(
+                cut,
+                Outcome.FAILED,
+                standing=standing,
+                reached=reached,
+                error=AdvanceNotListedError(cut, reached, listed.reached if isinstance(listed, Recorded) else None),
+            )
         return outcome
 
     async def advance_behind(

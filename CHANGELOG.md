@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a failed cut says why
+
+`CutOutcome.error` (and `CutUpdate.error`, the same) carries why a claim came to `Outcome.FAILED`: the exception the
+cut's work raised, as raised (a `ValueError` from the writer refusing a version another process already passed, a
+caller's own error from its `VersionChoice` callables, a `ListingWithoutPositionsError`), or the new
+`cut_claims.AdvanceNotListedError` (fields `cut`, `answered`, `listed`) when the listing read again does not reach the
+advance's answer. None for every other outcome. Which outcomes hold a set's position, and the logging and counting of
+a failure, are unchanged. The exception keeps its traceback, so hold the result for the pass, not past it.
+
+**Consumers (the reports product):** `browser_files._write_by_keys` walks `SetUpdate.updates` and branches on
+`update.error` where `_keyed_pass` caught today: `ValueError` (another replica wrote this version or a later one:
+`_took_over`), `GroupsFailedError` (its `tables` and `why` into `KeyedTableFailedError`).
+
 ### core: a set's pass asks each cut's choice with its live record
 
 `update_set(choices=)` now takes `VersionChoices = Callable[[CutKey, Mapping[str, Any]], Awaitable[VersionChoice]]`

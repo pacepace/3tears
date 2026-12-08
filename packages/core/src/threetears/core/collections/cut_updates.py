@@ -268,12 +268,25 @@ class CutUpdate:
     """one cut's claim and, when this process held it and was behind, its pass.
 
     :ivar outcome: the claim's outcome (``cut_claims.Outcome``: ``ADVANCED`` when a file was listed, ``UNCHANGED``
-        when the pass wrote nothing, ``HELD_ELSEWHERE`` with nothing read, ``CURRENT``, ``LOST``, ``FAILED``)
+        when the pass wrote nothing, ``HELD_ELSEWHERE`` with nothing read, ``CURRENT``, ``LOST``, ``FAILED``, its
+        exception on ``CutOutcome.error``)
     :ivar write: the pass; None when none ran (held elsewhere, current) or it failed
     """
 
     outcome: CutOutcome
     write: CutWrite | None
+
+    @property
+    def error(self) -> Exception | None:
+        """why the cut's claim failed (``CutOutcome.error``): the exception its pass raised (the writer refusing a
+        version at or below the listing's, a caller's choice or computed tables failing, a read failing) or
+        ``cut_claims.AdvanceNotListedError``; None unless the outcome is ``FAILED``. Which outcomes hold a set's
+        position is unchanged by it (:func:`_held_at` reads the outcome alone).
+
+        :return: the exception, or None
+        :rtype: Exception | None
+        """
+        return self.outcome.error
 
 
 @dataclass(frozen=True, slots=True)

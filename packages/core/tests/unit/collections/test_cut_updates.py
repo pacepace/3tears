@@ -1928,3 +1928,41 @@ async def test_a_pass_takes_a_lease_or_the_callers_claims_never_both_nor_neither
         await update_cuts(lease, writer, at, [_spec("VA")], concurrency=1, claims=claims)
     with pytest.raises(ValueError, match="give one"):
         await update_cut(None, writer, at, _spec("VA"))
+
+
+async def test_a_cut_whose_version_the_writer_refuses_says_why_on_its_result_and_the_other_cuts_writes_stand(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut failed inside the set's claims arrives as a bare ``FAILED`` (the caller loses the error it
+    branched on: another replica wrote this version or a later one), if the failure stops another cut's write, or if it
+    changes which outcomes hold the set: VA's listing stands at version 5 (another replica got there first) and its
+    choice asks for 3, so the writer refuses it; VA's result carries that ``ValueError``, nothing of VA is written, S07
+    is written at its listing's next number, and the set stays where it was, as for any failed cut."""
+    spec = _spec("VA")
+    await volume.writer().write_full(
+        spec, 5, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=volume.start
+    )
+    await _set_up(volume, night_parts, ("S07",))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(version=3) if cut.cut == "VA" else VersionChoice()
+
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    by_cut = _by_cut(done)
+    va, s07 = by_cut["VA"], by_cut["S07"]
+    assert va.outcome.outcome is Outcome.FAILED and va.write is None
+    assert isinstance(va.error, ValueError), va.error
+    assert va.error is va.outcome.error
+    assert "version 3 is not after the live 5" in str(va.error), va.error
+    assert _files(volume, "VA", "d") == [], "the refused version was written"
+    assert s07.outcome.outcome is Outcome.ADVANCED and s07.error is None
+    assert int(_written(s07).live["version"]) == 1
+    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert not done.advanced and await _stored(positions) == dict(volume.start), "a failed cut no longer holds the set"

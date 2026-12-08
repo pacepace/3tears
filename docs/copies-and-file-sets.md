@@ -136,6 +136,12 @@ bytes under 1/500 of the cut's whole file (726 times smaller when measured). Wit
 writes and the other reads nothing (`Outcome.HELD_ELSEWHERE`). `update_cuts` and `update_cut` run the same pass
 over named cuts, without the set's position.
 
+A cut whose pass raised is `Outcome.FAILED`, and its result says why: `CutUpdate.error` (the same as
+`CutOutcome.error`) is the exception as raised. A `ValueError` from the writer means another process listed this
+version or a later one first; a caller's own error from its choice or computed tables comes back as itself, fields and
+all. `cut_claims.AdvanceNotListedError` means the listing, read again, does not reach what the pass answered. A failed
+cut holds the set's position; the other cuts' writes stand.
+
 To choose each cut's version yourself, pass `choices=` to `update_set`: an async function from the cut (`CutKey`) and
 its live record to its `VersionChoice`, the same one `write_cut_update(choice=)` takes (its number, its time,
 `whole_on_reset`, `computed`). The record is the cut's `live.json` as the pass read it under the cut's claim

@@ -44,6 +44,7 @@ from threetears.nats.kv import KvBucketLike
 
 from threetears.core.collections.moved_keys import position_text
 from threetears.core.collections.cut_claims import (
+    AdvanceNotListedError,
     CutClaims,
     CutKey,
     CutOutcome,
@@ -393,13 +394,15 @@ def test_a_listing_without_positions_is_an_error_that_says_so() -> None:
 @in_virtual_time
 async def test_a_claim_over_a_listing_without_positions_fails_and_makes_nothing(tmp_path: Path) -> None:
     """Flips if a cut whose listing records no position is advanced (a full written over it) or stops the pass: the
-    claim fails, the callback is never called, and the listing is left as it was."""
+    claim fails, saying why (``CutOutcome.error``, the read's own error), the callback is never called, and the
+    listing is left as it was."""
     async with _volume(tmp_path) as volume:
         await volume.list_at(_cut("MI"), None, None)  # files listed with no position: no writer of this system's
         a = _Pod("pod-a", await _bucket(), volume)
         (failed, made) = await a.pass_over({_cut("MI"): {"items": "i:9"}, _cut("GA"): {"items": "i:9"}})
     assert failed.outcome is Outcome.FAILED and failed.standing is None
-    assert made.outcome is Outcome.ADVANCED
+    assert isinstance(failed.error, ListingWithoutPositionsError), failed.error
+    assert made.outcome is Outcome.ADVANCED and made.error is None
     assert a.advanced == [(_cut("GA"), NoFile())], "the listing without positions was advanced"
     assert volume.positions(_cut("MI")) == FileSetPositions()
 
@@ -415,6 +418,9 @@ async def test_a_cut_with_no_file_needs_a_full(tmp_path: Path) -> None:
 
 @in_virtual_time
 async def test_an_advance_whose_listing_is_not_its_answer_fails_once_and_lets_the_cut_go(tmp_path: Path) -> None:
+    """Flips if an advance whose listing does not reach its answer is taken as advanced, retried in the pass, kept
+    from the next claim, or fails without saying why (``AdvanceNotListedError`` on ``CutOutcome.error``, naming the
+    answer and what the listing reaches)."""
     async with _volume(tmp_path) as volume:
         await volume.list_at(_cut("AZ"), {"items": "i:1"})
         bucket = await _bucket()
@@ -423,6 +429,8 @@ async def test_an_advance_whose_listing_is_not_its_answer_fails_once_and_lets_th
         # the lease was let go: the next claim anywhere takes the cut, and finds the listing at i:4
         (next_claim,) = await _Pod("pod-b", bucket, volume).pass_over({_cut("AZ"): {"items": "i:4"}})
     assert failed.outcome is Outcome.FAILED and failed.reached == {"items": "other:1"}
+    assert isinstance(failed.error, AdvanceNotListedError), failed.error
+    assert failed.error.answered == {"items": "other:1"} and failed.error.listed == {"items": "i:4"}
     assert len(wrong.advanced) == 1, "the failed advance was retried"
     assert next_claim.outcome is Outcome.CURRENT
 
