@@ -706,6 +706,8 @@ module = [
     "threetears.core.keyed.prefix_bounds",
     # and the kept-rows record: its runs, decisions, cover rows, groups and spans as Arrow tables
     "threetears.core.collections.keep_record",
+    # and the kept-rows fill: a state's pages reduced to runs and decided as Arrow in worker processes
+    "threetears.core.collections.keep_fill",
     "threetears.datasources.export_read",
     "threetears.datasources.partitioned_export",
     # and a datasource read's rows as Arrow (its catalogue types, its pages joined)
