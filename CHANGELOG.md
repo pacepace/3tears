@@ -9,15 +9,7 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
-## v0.96.7
-
 ### core: a rebuild reads only the rows the fulls keep
-
-In short: a rebuild from L3 reads only the rows the files keep, not every row the table holds. Each load writes its
-keep rule's decisions to a record in L3 (`decision_rows`); a hand-run fill (`fill_decisions`) writes them once for the
-rows already in L3; the rebuild reads that record by key and then only the kept rows by key. When a state's record is
-missing or was made by another rule version, the rebuild refuses with `KeptRecordMissingError`, whose message names
-the fill command to run; it never falls back to reading the whole table.
 
 **New:** a rebuild of a feed table read every row the table holds in L3 and let the keep rule drop most of them: run
 19 read 48,247,186 rows in 1,344.9 s at a cold start, of which about 16.0M are kept (run 18 data). Now a product can
@@ -50,9 +42,7 @@ runs' rows by key: about 16.0M rows plus at most about 1.1M decision rows.
   at most 1,000 prefixes a statement; their statements are `threetears.interfaces.keyed.prefix_bounds`'
   `prefix_heads_statement` and `prefix_ranges_statement`. Also
   `threetears.core.keyed.prefix_pages.read_prefix_pages_arrow` (one key prefix's rows, narrowed to a set of a later
-  key column's values, as Arrow pages), whose set condition is spelled by
-  `threetears.interfaces.keyed.prefix_bounds.among_condition(column, place, cast, kind)`, the same rule the batch
-  reads above use.
+  key column's values, as Arrow pages).
 
 **Consumers:** a product that gives `kept_record=` and a rule with `version > 0` declares both record tables, has
 every load write its decisions, and runs the fill once for runs already in L3. A pod that starts on an empty volume
