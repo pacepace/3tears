@@ -2103,12 +2103,14 @@ class _StagesPartFiles(Protocol):
         lengths: Any = None,
         checked: CheckedFile | None = None,
         part: str | None = None,
+        side: str | None = None,
     ) -> int:
         """stage the part at ``path`` (``rows`` rows, ``nbytes`` bytes on the volume) under ``stage``, or only its
         ranges (``starts``, ``lengths``: each range's first row and rows, ascending); ``checked``, the file as the
         start's plan verified it (its apply worker skips the hash while the file is still that one); ``part``, the
         copy's part the file is written as (:data:`STORE_LAYOUT`), which the apply worker takes as is when its rule
-        holds the table so; the rows staged."""
+        holds the table so; ``side``, with ``part``, the piece's side file, whose footer carries its run list (passed
+        only for a piece that has one); the rows staged."""
         ...
 
 
@@ -2162,6 +2164,9 @@ START_PLAN_SCHEMA: Final[Any] = (
             pa.field("checked", CHECKED_FILE_TYPE),
             # the copy's part the range's file is as a whole (a piece, FullPiece): staged whole, never cut by a step
             pa.field("part", pa.string()),
+            # with ``part``, the piece's side file, absolute (FullPiece.side; null for a piece written before it): its
+            # footer carries the piece's run list, which the copy adopts the piece by (shared_copy._side_run_list)
+            pa.field("side", pa.string()),
         ]
     )
     if _PYARROW
@@ -2549,6 +2554,7 @@ class VolumeFulls:
                 *(runs.column(column) for column in ("run", "at", "start", "length", "newest")),
                 pa.repeat(pa.scalar(None if checked is None else checked.as_row(), CHECKED_FILE_TYPE), count),
                 pa.nulls(count, pa.string()),
+                pa.nulls(count, pa.string()),
             ],
             schema=START_PLAN_SCHEMA,
         )
@@ -2578,6 +2584,9 @@ class VolumeFulls:
                 pa.array([piece.newest for piece in pieces], pa.bool_()),
                 pa.nulls(count, CHECKED_FILE_TYPE),
                 pa.array([piece.part for piece in pieces], pa.string()),
+                pa.array(
+                    [None if piece.side is None else str(self.root / piece.side) for piece in pieces], pa.string()
+                ),
             ],
             schema=START_PLAN_SCHEMA,
         )
@@ -2633,6 +2642,7 @@ class VolumeFulls:
                         part=as_part,
                     )
                     said = group.column("checked")[0].as_py()
+                    side = group.column("side")[0].as_py()
                     starts, lengths = group.column("start").to_numpy(), group.column("length").to_numpy()
                     if as_part is not None and len(starts) == 1 and starts[0] == 0 and lengths[0] == part.rows:
                         starts = lengths = None  # a piece, whole: the apply worker takes it as its part
@@ -2645,6 +2655,7 @@ class VolumeFulls:
                         starts,
                         lengths,
                         None if said is None else CheckedFile(**said),
+                        side,
                     )
                     begin = int(end)
         except BaseException:
@@ -2733,12 +2744,14 @@ class VolumeFulls:
         starts: Any = None,
         lengths: Any = None,
         checked: CheckedFile | None = None,
+        side: str | None = None,
     ) -> int:
         """one part read off the volume and staged, on the caller's worker thread, or only its ranges (``starts``,
         ``lengths``: each range's first row and rows, ascending); staged by its file alone for a backend that loads it
         in its apply worker (:class:`_StagesPartFiles`), which checks it there (its checksum, then the rows its
         manifest says, raising as this does), its hash skipped while the file is still the one the start's plan
-        verified (``checked``).
+        verified (``checked``). A piece named as the copy's part is staged with its side file (``side``, absolute):
+        its footer carries the run list the copy adopts the piece by.
 
         A :data:`PIECES_2_LAYOUT` part has no whole file: its rows are staged from its pieces' side files, one at a
         time, each as an old part's whole file (the fold's columns, converted the same way; never adopted as a store
@@ -2776,7 +2789,12 @@ class VolumeFulls:
             _PART_CHECKS.labels(outcome="handed").inc()
             # a whole file written as the copy's store holds a part: named, so the apply worker can take it as is (and
             # only then: a backend that knows no layout is asked as before)
-            named = {"part": part.part} if part.layout == STORE_LAYOUT and part.part and starts is None else {}
+            named: dict[str, str] = (
+                {"part": part.part} if part.layout == STORE_LAYOUT and part.part and starts is None else {}
+            )
+            if named and side is not None:
+                # the piece's run list is in its side file's footer (order C11): the copy adopts it by that list
+                named["side"] = side
             return int(
                 backend.stage_part_file(
                     stage,

@@ -31,12 +31,14 @@ re-cut as it is rewritten; and the small parts a change leaves (a new small scop
 :meth:`SharedCopyBackend.merge`, a publish of its own, like a tier merge. A version holding more files than its bound
 (:data:`_MAX_VERSION_FILES`) makes a merge due, which then packs every scope under ``PACK_TARGET_BYTES``.
 
-A whole change of a per-run table (a cold start, a reload) lands in the tiers its :class:`MergePolicy`'s merges would
-leave, never a part a run (:func:`_merged_tiers`), or in tiers of about ``copy_parts.TIER_BYTES`` where they would
-leave ``copy_parts.TIER_MERGE_AT`` or more (:func:`_folded`). A change lands a scope's new runs in one part a gap
-between its held tiers, or past ``copy_parts.TIER_LIMIT`` in its newest tier, renamed to cover them
-(:func:`_placed_run_parts`); the merge on the copy's clock brings a scope back under the bound (:func:`_bound_job`). A part's name is its scope value's (``copy_parts.part_name``):
-escaped, or hashed, for a value the store would refuse as a name.
+A whole change of a per-run table (a cold start, a reload) lands in the parts the shared planner cuts each state's
+runs into (``run_pieces.whole_cut``, :func:`_whole_tiers`), never a part a run. A change finds its keys by its state's
+run index, the union of its parts' footer run lists (:func:`_indexed`), never by a part's run range: a key held lands
+in its part, every other row of the state in the change's arrival part (:func:`_arrival_parts`), or past
+``copy_parts.TIER_LIMIT`` in its newest part, renamed to cover them; the merge on the copy's clock brings a scope back
+under the bound (:func:`_bound_job`). A per-run part with no run list is refused (:func:`_refused_listless`); a
+writer's piece is adopted with its list (:func:`_store_part_file`). A part's name is its scope value's
+(``copy_parts.part_name``): escaped, or hashed, for a value the store would refuse as a name.
 
 **A change** is pages in the order they were staged (:class:`ChangePage`): a rows page upserts its rows, a keys page
 deletes its keys, and a key's last page wins (a key named in a keys page after its rows page is gone, a rows page after
@@ -115,7 +117,6 @@ reload publish or a whole settle, is counted by table (``shared_copy_let_go_rows
 from __future__ import annotations
 
 import asyncio
-import bisect
 import hashlib
 import json
 import os
@@ -152,7 +153,6 @@ from threetears.core.collections.copy_pieces import (
 )
 from threetears.core.collections.copy_parts import (
     PACK_TARGET_BYTES,
-    TIER_BYTES,
     TIER_LIMIT,
     TIER_MERGE_AT,
     TIER_TARGET,
@@ -184,7 +184,7 @@ from threetears.core.collections.delta_files import (
     part_rows_of,
     unverified_volume_body,
 )
-from threetears.core.collections.run_pieces import ARRIVAL, HELD_COLUMNS, arrival_cut, route
+from threetears.core.collections.run_pieces import ARRIVAL, HELD_COLUMNS, arrival_cut, route, whole_cut
 from threetears.core.declared import whole_read
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.shared_arrow import (
@@ -305,10 +305,6 @@ INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
 #: characters at most (``copy_parts.tier_part``: a scope's name of 96 and 30 more for levels under 100)
 _TOP_LEVEL: Final = 99
 
-#: the most of its merge policy's merges a whole change's scope is cut by (:func:`_merged_tiers`); a policy due after
-#: them has the scope cut into ``copy_parts.TIER_TARGET`` tiers instead (:func:`_folded`)
-_WHOLE_MERGES: Final = 8
-
 #: the most files a version of the copy holds before a merge is due to pack its small parts (every table's parts, its
 #: schema file, its locator and packs index, the mark). A version over it is said at WARNING; for a copy that packs
 #: (``pack_below``) it makes a merge due (:meth:`SharedCopyBackend.merge`) that packs every scope value under
@@ -403,7 +399,8 @@ class ChangePage:
 #: file as the start's plan verified it (``delta_files.CheckedFile``; null when none did): the worker skips its hash
 #: while the file on disk is still that one, and verifies it in full otherwise; and the copy's part the file is written
 #: as (``volume_fulls.STORE_LAYOUT``; null for a file of no such layout): the worker takes its bytes as that part when
-#: its rule holds the table so (:func:`_store_part_file`)
+#: its rule holds the table so (:func:`_store_part_file`); and, for a writer's per-run piece, its side file (null for
+#: none), whose footer carries the piece's run list (:func:`_side_run_list`)
 _PART_FILES: Final = pa.schema(
     [
         ("file", pa.string()),
@@ -413,6 +410,7 @@ _PART_FILES: Final = pa.schema(
         ("lengths", pa.list_(pa.int64())),
         ("checked", CHECKED_FILE_TYPE),
         ("part", pa.string()),
+        ("side", pa.string()),
     ]
 )
 
@@ -431,6 +429,7 @@ def part_files_page(
     lengths: Any = None,
     checked: CheckedFile | None = None,
     part: str | None = None,
+    side: str | None = None,
 ) -> ChangePage:
     """a page naming one of a full's part files (``volume_fulls``): the apply worker maps the file and loads its rows
     as they are, a part at a time (:func:`_loaded_as_is`), so the serving process never reads them.
@@ -456,6 +455,9 @@ def part_files_page(
     :ptype checked: CheckedFile | None
     :param part: the copy's part the file is written as (``volume_fulls.STORE_LAYOUT``); None for none
     :ptype part: str | None
+    :param side: with ``part``, a writer's piece's side file, absolute, whose footer carries the piece's run list (order
+        C11); None for none
+    :ptype side: str | None
     :return: the page
     :rtype: ChangePage
     :raises ValueError: when ``starts`` and ``lengths`` are not given together, of one length
@@ -479,6 +481,7 @@ def part_files_page(
             *ranges,
             identity,
             pa.array([part], pa.string()),
+            pa.array([side], pa.string()),
         ],
         schema=_PART_FILES,
     )
@@ -1041,6 +1044,9 @@ class _Outcome:
     resorted: int = 0
     #: part files of a full this job took as the parts they are written as (:meth:`_Result.adopt`)
     adopted: int = 0
+    #: per-run pieces this job took as is, their run list read from their side file / made from their run column
+    lists_from_side: int = 0
+    lists_from_rows: int = 0
     #: each table written: (table, bytes, rows written, parts, rows carried) (:meth:`_Result.figures`)
     tables: tuple[tuple[str, int, int, int, int], ...] = ()
     #: the bytes of let-go rows held in the result for the job after (:meth:`_Result.hold`), within ``written_bytes``
@@ -1107,9 +1113,6 @@ class _Tables:
     pack_target: int = PACK_TARGET_BYTES
     unpacked: frozenset[str] = frozenset()
     canonical: Mapping[str, Mapping[str, str]] = EMPTY
-    #: each scope's held runs (:data:`RUNS_SCHEMA`) by its part name, as the merges see them; None until read, or for no
-    #: :class:`RunTimes`
-    times: Mapping[str, pa.Table] | None = None
     #: where the runs' times are held; None for none
     run_times: RunTimes | None = None
     #: the product's computed columns; None for none
@@ -1128,11 +1131,6 @@ class _Tables:
     def packing(self, table: str) -> bool:
         """whether ``table``'s small scopes are packed as it is cut."""
         return self.rules[table].split and self.pack_below > 0 and table not in self.unpacked
-
-    @property
-    def merging(self) -> _Merges:
-        """the merges a whole change's runs land in, and the runs' times they see."""
-        return _Merges(self.merges, self.times)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1402,89 +1400,64 @@ def _tiers(held: Collection[str]) -> Mapping[str, tuple[tuple[int, int, str], ..
     return frozen((scope, tuple(sorted(parts))) for scope, parts in by_scope.items())
 
 
-def _merged_tiers(
-    rule: PartRule, policy: _Merges, scope: str, runs: Sequence[int]
-) -> list[tuple[int, int, int, str]] | None:
-    """the parts ``policy``'s tier merges leave a scope's runs in, each its first run, last run, level and name, by
-    first run: the merges in turn, until none is due, as :meth:`SharedCopyBackend.merge` would make them one publish at
-    a time.
+def _whole_tiers(scope: str, runs: np.ndarray, rows: np.ndarray, row_bytes: float) -> list[tuple[int, int, int, str]]:
+    """a scope's every run of a whole change (a cold start, a reload, a whole settle, a re-cut) cut by the shared
+    planner (``run_pieces.whole_cut``, ``design-copy-writes-only-what-changed.md`` 2.4): runs in order, filled oldest
+    first to their class's cap (``run_pieces.YOUNG_PIECE_BYTES``, ``SETTLED_PIECE_BYTES``, ``PIECE_ROWS``), a run never
+    split. Each part's rows are written with their run list (:meth:`_Result.write`), so the state is routed by its run
+    index from its first change on.
 
-    **Why** (reports' ``follower_parts._whole_tiers``). A whole change of a per-run table (a cold start, a reload) cut
-    a part a run wrote the full start's 68 runs as 10,880 parts, each a file written, linked and mapped, and 365 merges
-    after, one publish each, each holding the copy's next change (reports' full start measured 2026-11-17). Routed
-    here, the change lands in the parts the merges would leave, and none is due after it. Each merge replaces its group
-    in place (its neighbours, found by their first run), never a scan of every run a merge.
+    **Order by run.** The copy is told no run's time (:func:`_with_runs`' ``-inf``), so every run is of one class and
+    the cut orders them by number: each part is a run range, the ranges disjoint and ascending, and
+    :func:`_scope_tiers` slices a scope's key-ordered rows by them.
 
-    A policy still due after :data:`_WHOLE_MERGES` merges leaves None: the scope is cut by :func:`_folded` instead,
-    and its merges are never asked one by one (merges by count leave ~22 tiers of 670 runs after ~73 of them, each a
-    call over every part; a scope's tiers are bounded by ``copy_parts.TIER_TARGET`` anyway).
+    **Names and levels.** A part is named by its range (``copy_parts.tier_part``, unmarked: the ranges of one cut never
+    overlap, and the cut replaces every part of its scope). Its level is its rank from the newest (the newest 0, the
+    oldest the highest), so no two neighbours share a level and no merge by level (:class:`ByCount`) is due after it:
+    the merges by size band replace that in order C8.
 
-    :param rule: the table's rule
-    :ptype rule: PartRule
-    :param policy: the merges, and the runs' times they see
-    :ptype policy: _Merges
+    **Why** (replacing ``_merged_tiers`` and ``_folded``): the merge policy's tiers and the byte-sized fold cut a scope
+    by the old range merges, at most ``copy_parts.TIER_TARGET`` (8) tiers of about ``TIER_BYTES`` (2 MiB) each; the
+    planner's cut is the one the writer's pieces and the copy's merges by band share (order C1), so a start, a merge and
+    a fold leave one shape. At run 16's end (about 186,000 ``lsf_projections`` rows a state, about 245 bytes a row: 45
+    MB) that is 6 parts a state of the young cap's 8 MiB, against 8 tiers.
+
     :param scope: the scope value's part name
     :ptype scope: str
     :param runs: its runs, ascending, each once
-    :ptype runs: Sequence[int]
-    :return: the parts, by first run (function-local: one a run at most); None for a policy still due after
-        :data:`_WHOLE_MERGES` merges
-    :rtype: list[tuple[int, int, int, str]] | None
-    :raises ValueError: for a policy naming a group of fewer than two parts (it would never be done), or one that is
-        not neighbouring tiers
-    """
-    parts = [(run, run, 0, tier_part(scope, 0, run, run)) for run in runs]
-    for _ in range(_WHOLE_MERGES):
-        if (due := policy.due(rule, scope, parts)) is None:
-            break
-        level, group = due
-        if len(group) < 2:
-            raise ValueError(f"{rule.table}: a merge takes two parts at least, not {list(group)}")
-        tiers = [tier for tier in (tier_of(name) for name in group) if tier is not None]
-        if len(tiers) != len(group):
-            raise ValueError(f"{rule.table}: a merge takes tiers alone, not {list(group)}")
-        at = bisect.bisect_left(parts, (tiers[0][2],))
-        if [part[3] for part in parts[at : at + len(group)]] != list(group):
-            raise ValueError(f"{rule.table}: a merge takes neighbouring tiers, not {list(group)}")
-        first, last = tiers[0][2], tiers[-1][3]
-        parts[at : at + len(group)] = [(first, last, level + 1, tier_part(scope, level + 1, first, last))]
-    else:
-        return None
-    return parts
-
-
-def _folded(scope: str, runs: np.ndarray, rows: np.ndarray, row_bytes: float) -> list[tuple[int, int, int, str]]:
-    """a scope's runs cut into tiers of about ``copy_parts.TIER_BYTES`` (``row_bytes`` a row), ``copy_parts.
-    TIER_TARGET`` at most: the newest run a part of its own, the rest in neighbouring groups of about equal rows, each
-    tier's level its age's rank (the oldest the highest), so no two neighbours share a level and no merge by level is
-    due after it.
-
-    :param scope: the scope value's part name
-    :ptype scope: str
-    :param runs: its runs, ascending, each once (two at least)
     :ptype runs: np.ndarray
     :param rows: each run's rows
     :ptype rows: np.ndarray
     :param row_bytes: a row's bytes (the change's ``nbytes`` over its rows)
     :ptype row_bytes: float
-    :return: the tiers, each its first run, last run, level and name, by first run
+    :return: the parts, each its first run, last run, level and name, by first run (function-local: one a part)
     :rtype: list[tuple[int, int, int, str]]
     """
-    older = len(runs) - 1
-    cumulative = np.cumsum(rows[:older], dtype=np.float64)
-    wanted = int(np.ceil(cumulative[-1] * row_bytes / TIER_BYTES))
-    groups = max(1, min(TIER_TARGET - 1, older, wanted))
-    # each group's end (exclusive), but the last's: where the cumulative rows pass each equal share
-    ends = np.searchsorted(cumulative, cumulative[-1] * np.arange(1, groups) / groups, side="left") + 1
-    bounds = np.unique(np.concatenate([[0], np.clip(ends, 1, older), [older]]))
-    count = len(bounds) - 1
-    tiers = []
-    for at in range(count):
-        first, last = int(runs[bounds[at]]), int(runs[bounds[at + 1] - 1])
-        tiers.append((first, last, count - at, tier_part(scope, count - at, first, last)))
-    newest = int(runs[-1])
-    tiers.append((newest, newest, 0, tier_part(scope, 0, newest, newest)))
-    return tiers
+    counts = np.asarray(rows, dtype=np.int64)
+    cut = whole_cut(
+        pa.table(
+            dict(
+                zip(
+                    HELD_COLUMNS,
+                    (
+                        pa.array(np.asarray(runs, dtype=np.int64), pa.int64()),
+                        pa.array(counts, pa.int64()),
+                        pa.array(np.ceil(counts * row_bytes).astype(np.int64), pa.int64()),
+                        pa.array(np.full(len(counts), -np.inf), pa.float64()),
+                    ),
+                    strict=True,
+                )
+            )
+        ),
+        None,
+    )
+    order = np.argsort(cut.first, kind="stable")
+    count = len(order)
+    parts = []  # function-local: one a part
+    for rank, at in enumerate(order.tolist()):
+        first, last, level = int(cut.first[at]), int(cut.last[at]), min(count - 1 - rank, _TOP_LEVEL)
+        parts.append((first, last, level, tier_part(scope, level, first, last)))
+    return parts
 
 
 @dataclass(frozen=True, slots=True)
@@ -1586,77 +1559,10 @@ def _run_parts(scopes: pa.Array, runs: pa.Array, held: Collection[str]) -> pa.Ar
     return _named_pairs(pairs, names, chosen)
 
 
-def _placed_run_parts(scopes: pa.Array, runs: pa.Array, held: Collection[str]) -> tuple[pa.Array, Mapping[str, str]]:
-    """each written row's part (a change's rows, not a whole one's): a run a held tier covers lands in it; the runs
-    no held tier covers land, each gap between a scope's held tiers, in one part of their own (a single new run its
-    own level-0 part, as ever), while the scope holds under ``copy_parts.TIER_LIMIT`` tiers; past it, in the held tier
-    before the gap (the newest, for runs newer than every held one), renamed to cover them.
+def _whole_run_parts(scopes: pa.Array, runs: pa.Array, row_bytes: float) -> pa.Array:
+    """each row's part of a whole change (nothing held): the parts the shared planner cuts its scope's runs into
+    (:func:`_whole_tiers`).
 
-    **Why** (Pace, 2026-11-29): a part a (scope, run) let one change appending 400 runs write 7,362 files, and a
-    scope's tiers had no bound but its merge policy's. A change now adds at most one part a gap a scope, never one a
-    run, and none past the limit; the merges on the copy's clock bring a scope back under it (:func:`_bound_due`).
-
-    :param scopes: each row's scope value as text
-    :ptype scopes: pa.Array
-    :param runs: each row's run
-    :ptype runs: pa.Array
-    :param held: the table's held parts
-    :ptype held: Collection[str]
-    :return: each row's part, and each held tier renamed: its new name -> its held name
-    :rtype: tuple[pa.Array, Mapping[str, str]]
-    """
-    pairs = _run_pairs(scopes, runs)
-    tiers = _tiers(held)
-    names: list[str] = []
-    renamed: list[tuple[str, str]] = []
-    chosen = np.full(len(pairs.runs), -1, dtype=np.int64)
-    for at, scope in enumerate(pairs.scopes):
-        if scope == _NO_SCOPE:
-            continue
-        start, end = int(pairs.bounds[at]), int(pairs.bounds[at + 1])
-        scope_runs = pairs.runs[start:end]
-        own = tiers.get(scope, ())
-        firsts, lasts = _held_tiers(own)
-        found, covered = _covered(scope_runs, firsts, lasts)
-        base = len(names)
-        names.extend(name for _, _, name in own)
-        picked = np.where(covered, base + found, -1)
-        # each gap's runs: gap g is after the held tier g - 1 (0: before the first), the newest gap first
-        gaps = found + 1
-        room = TIER_LIMIT - len(own)
-        reach: dict[int, tuple[int, int]] = {}
-        for gap in np.unique(gaps[~covered])[::-1]:
-            landing = ~covered & (gaps == gap)
-            low, high = int(scope_runs[landing].min()), int(scope_runs[landing].max())
-            if room > 0:
-                picked[landing] = len(names)
-                names.append(tier_part(scope, 0, low, high))
-                room -= 1
-                continue
-            into = int(gap) - 1 if gap > 0 else 0
-            was = reach.get(into, (low, high))
-            reach[into] = (min(was[0], low), max(was[1], high))
-            picked[landing] = base + into
-        for into, (low, high) in reach.items():
-            first, last, name = own[into]
-            tier = tier_of(name)
-            level = 0 if tier is None else tier[1]
-            names[base + into] = tier_part(scope, level, min(first, low), max(last, high))
-            renamed.append((names[base + into], name))
-        chosen[start:end] = picked
-    return _named_pairs(pairs, names, chosen), frozen(renamed)
-
-
-def _whole_run_parts(rule: PartRule, merges: _Merges, scopes: pa.Array, runs: pa.Array, row_bytes: float) -> pa.Array:
-    """each row's part of a whole change (nothing held): the tiers ``merges`` would leave its scope's runs in
-    (:func:`_merged_tiers`), or, where they would leave ``copy_parts.TIER_MERGE_AT`` or more (a bound merge due at
-    once) or take more than :data:`_WHOLE_MERGES` merges to find, tiers of about ``copy_parts.TIER_BYTES``, at most
-    ``copy_parts.TIER_TARGET`` (:func:`_folded`): a start's files a scope are bounded whatever the policy.
-
-    :param rule: the table's rule
-    :ptype rule: PartRule
-    :param merges: the merges, and the runs' times they see
-    :ptype merges: _Merges
     :param scopes: each row's scope value as text
     :ptype scopes: pa.Array
     :param runs: each row's run
@@ -1674,9 +1580,7 @@ def _whole_run_parts(rule: PartRule, merges: _Merges, scopes: pa.Array, runs: pa
             continue
         start, end = int(pairs.bounds[at]), int(pairs.bounds[at + 1])
         scope_runs = pairs.runs[start:end]
-        tiers = _merged_tiers(rule, merges, scope, scope_runs.tolist())
-        if tiers is None or len(tiers) >= TIER_MERGE_AT:
-            tiers = _folded(scope, scope_runs, pairs.rows[start:end], row_bytes)
+        tiers = _whole_tiers(scope, scope_runs, pairs.rows[start:end], row_bytes)
         firsts = np.array([tier[0] for tier in tiers], dtype=np.int64)
         chosen[start:end] = len(names) + np.searchsorted(firsts, scope_runs, side="right") - 1
         names.extend(tier[3] for tier in tiers)
@@ -1710,26 +1614,25 @@ def _row_parts(
     rule: PartRule,
     rows: pa.Table,
     held: Collection[str],
-    merges: _Merges | None = None,
+    whole: bool = False,
     index: pa.Table | None = None,
     row_bytes: float | None = None,
 ) -> tuple[pa.Array, Mapping[str, str]]:
-    """each row's part, by its own columns (a split table's rows hold its scope column), and each held tier the rows
-    rename (:func:`_placed_run_parts`); with ``merges``, a whole change's runs in the tiers those merges leave, bounded
-    (:func:`_whole_run_parts`, a row taken at ``row_bytes``, None for ``rows``' own); a packed scope's in its pack
-    (``index``)."""
+    """each row's part, by its own columns (a split table's rows hold its scope column): a per-run table's whole
+    change (``whole``) in the shared planner's parts (:func:`_whole_run_parts`, a row taken at ``row_bytes``, None for
+    ``rows``' own); a packed scope's in its pack (``index``). A per-run table's change that is not whole is placed by
+    its run index (:func:`_placed`), never here: refused. Nothing is renamed here (the second value is empty)."""
     if not rule.split:
         return pa.repeat(pa.scalar(WHOLE_PART, pa.string()), rows.num_rows), EMPTY
     scopes = parts_of_keys(rule, rows)
     names = scopes
     renamed: Mapping[str, str] = EMPTY
     if rule.run_column is not None:
+        if not whole:
+            raise ValueError(f"{rule.table}: a per-run table's change is placed by its run index, never by run range")
         runs = rows[rule.run_column].combine_chunks()
-        if merges is not None:
-            each = rows.nbytes / max(rows.num_rows, 1) if row_bytes is None else row_bytes
-            names = _whole_run_parts(rule, merges, scopes, runs, each)
-        else:
-            names, renamed = _placed_run_parts(scopes, runs, held)
+        each = rows.nbytes / max(rows.num_rows, 1) if row_bytes is None else row_bytes
+        names = _whole_run_parts(scopes, runs, each)
     return _routed(names, scopes, index), renamed
 
 
@@ -1840,8 +1743,23 @@ def _merged_listed(root: str, version: str, table: str, group: Sequence[str], fi
     return pa.RecordBatchReader.from_batches(reader.schema.with_metadata(metadata), reader)
 
 
+def _refused_listless(table: str, part: str) -> ValueError:
+    """the error a per-run part with no run list in its footer is refused with (``design-copy-writes-only-what-
+    changed.md`` section 3): every part the copy writes or adopts carries its list, so one without is a bug, never a
+    cue to read the state and rebuild an index."""
+    return ValueError(
+        f"{table}'s per-run part {part!r} carries no run list in its footer: every per-run part the copy writes or "
+        "adopts carries one (copy_parts.with_run_list), so the copy refuses it rather than read its state to rebuild one"
+    )
+
+
 def _indexed(
-    rule: PartRule, keys: pa.Table, scopes: pa.Array, runs: pa.Array, held: Mapping[str, Path]
+    rule: PartRule,
+    keys: pa.Table,
+    scopes: pa.Array,
+    runs: pa.Array,
+    held: Mapping[str, Path],
+    packed: Collection[str] = frozenset(),
 ) -> tuple[pa.Array, np.ndarray, frozenset[str]]:
     """each key routed by its state's run index (``design-copy-writes-only-what-changed.md`` 2.3 steps 1, 3, 4): the
     union of the state's parts' footer run lists (``run_pieces.route``), each key of a run the index holds looked for
@@ -1850,9 +1768,12 @@ def _indexed(
     key's run is opened. A key never changes runs (the run column is a key column: ``copy_parts.PartRule`` refuses any
     other), so a key's held row is in a part whose list names its run.
 
-    **The expand step** (the design's section 9): a state any of whose per-run parts carries no run list (every part
-    written before order C5 writes them) is not routed here; its keys keep their range routing (:func:`_run_parts`),
-    and nothing is read for it but its parts' footers. Order C6 retires this: it refuses a per-run part without a list.
+    **A part with no run list is refused** (the design's section 3, order C6): every per-run part the copy writes
+    carries its list (:meth:`_Result.write`, :meth:`_Result.adopt`), so a part without one is a bug, and the apply
+    fails loudly naming it (:func:`_refused_listless`). It never reads the state to rebuild an index, and never routes
+    the state by run range (a part's range is informative only: arrival parts' ranges overlap). A state holding no
+    part is routed too: its every key is held in none. A packed scope (``packed``) is not routed here: its keys are in
+    its pack (:func:`_routed`); and a key naming no scope (a located key the locator never placed) is held in none.
 
     Python objects one a state or a part; keys and runs Arrow and NumPy.
 
@@ -1866,8 +1787,11 @@ def _indexed(
     :ptype runs: pa.Array
     :param held: the table's held parts and their files
     :ptype held: Mapping[str, Path]
+    :param packed: the scope part names the table's packs hold (read-only)
+    :ptype packed: Collection[str]
     :return: each key's part found (null for none), whether each key was routed here, and the parts probed
     :rtype: tuple[pa.Array, np.ndarray, frozenset[str]]
+    :raises ValueError: for a per-run part of a routed state that carries no run list
     """
     count = keys.num_rows
     chosen = np.full(count, ARRIVAL, dtype=np.int64)
@@ -1884,16 +1808,22 @@ def _indexed(
     order = np.argsort(codes, kind="stable")
     ordered = codes[order]
     numbers = np.asarray(pc.cast(runs, pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64)
+    # a key naming no scope is held in no part: routed, found in none
+    routed[codes < 0] = True
     for code, scope in enumerate(encoded.dictionary.to_pylist()):
+        if scope in packed:
+            continue  # its keys are in its pack (_routed)
         own = sorted(by_scope.get(scope, ()))
         held_lists: list[pa.Table] = []  # function-local: one run list a part
         for part in own:
             listed = _run_list_at(held[part])
             if listed is None:
-                break  # the first list-less part settles it: no other footer of the state is read
+                raise _refused_listless(rule.table, part)
             held_lists.append(listed)
-        if not own or len(held_lists) < len(own):
-            continue  # the expand step: range routing for this state (order C6 refuses a list-less part)
+        at = order[np.searchsorted(ordered, code, side="left") : np.searchsorted(ordered, code, side="right")]
+        routed[at] = True
+        if not own:
+            continue  # a state holding no part: every key of it is held in none
         index = pa.table(
             {
                 "part": pa.array(
@@ -1902,7 +1832,6 @@ def _indexed(
                 "run": pa.array(np.concatenate([listed.column("run").to_numpy() for listed in held_lists])),
             }
         )
-        at = order[np.searchsorted(ordered, code, side="left") : np.searchsorted(ordered, code, side="right")]
         state_runs = numbers[at]
         way = route(index, state_runs)
         found = np.full(len(at), ARRIVAL, dtype=np.int64)
@@ -1919,7 +1848,6 @@ def _indexed(
             del part_rows
         places = way.places(found)
         chosen[at] = np.where(places != ARRIVAL, len(names) + places, ARRIVAL)
-        routed[at] = True
         names.extend(own)
     picked: pa.Array = pa.array(names, pa.string()).take(pa.array(chosen, pa.int64(), mask=chosen == ARRIVAL))
     return picked, routed, frozenset(probed)
@@ -1929,8 +1857,7 @@ def _key_route(
     rule: PartRule, keys: pa.Table, held: Mapping[str, Path], locator: Locator, index: pa.Table | None = None
 ) -> _KeyRoute:
     """each key's held part: by its scope column, or its locator value's part as the version held it, a packed scope's
-    in its pack (``index``); a per-run table's by its state's run index (:func:`_indexed`), or by run range for a
-    state whose parts carry no run lists (:func:`_run_parts`)."""
+    in its pack (``index``); a per-run table's by its state's run index (:func:`_indexed`), never by run range."""
     nothing = pa.nulls(keys.num_rows, pa.string())
     if not rule.split:
         return _KeyRoute(pa.repeat(pa.scalar(WHOLE_PART, pa.string()), keys.num_rows), nothing, frozenset())
@@ -1938,9 +1865,9 @@ def _key_route(
     if rule.run_column is None or not keys.num_rows:
         return _KeyRoute(_routed(scopes, scopes, index), nothing, frozenset())
     runs = keys[rule.run_column].combine_chunks()
-    found, routed, probed = _indexed(rule, keys, scopes, runs, held)
-    names: pa.Array = pc.if_else(pa.array(routed), found, _run_parts(scopes, runs, held))
-    return _KeyRoute(_routed(names, scopes, index), found, probed, routed)
+    packed = frozenset() if index is None else frozenset(index[_INDEX_SCOPE].to_pylist())  # one a packed scope
+    found, routed, probed = _indexed(rule, keys, scopes, runs, held, packed)
+    return _KeyRoute(_routed(found, scopes, index), found, probed, routed)
 
 
 def _key_parts(
@@ -1976,14 +1903,14 @@ def _cut(
     rule: PartRule,
     rows: pa.Table,
     held: Collection[str],
-    merges: _Merges | None = None,
+    whole: bool = False,
     row_bytes: float | None = None,
 ) -> Mapping[str, pa.Table]:
-    """a whole change's rows by part (:func:`_sliced`; a scope's part, or its tier for a per-run table): with
-    ``merges``, the tiers those merges leave, bounded, a row taken at ``row_bytes`` (None: ``rows``' own)."""
+    """a whole change's rows by part (:func:`_sliced`; a scope's part, or for a per-run table, ``whole``, the shared
+    planner's parts of its scope, a row taken at ``row_bytes``, None: ``rows``' own)."""
     if not rows.num_rows:
         return EMPTY
-    return _sliced(rows, _row_parts(rule, rows, held, merges, None, row_bytes)[0])
+    return _sliced(rows, _row_parts(rule, rows, held, whole, None, row_bytes)[0])
 
 
 def _arrival_parts(
@@ -2088,13 +2015,14 @@ def _placed(
     publish: int = 0,
 ) -> tuple[Mapping[str, pa.Table], Mapping[str, str]]:
     """a change's rows by the part each lands in over ``held`` (:func:`_sliced`), and each held tier they rename (its
-    new name -> its held name: :func:`_placed_run_parts`).
+    new name -> its held name, at the tier limit: :func:`_arrival_parts`).
 
     A row of a state its run index routed (:class:`_KeyRoute`) lands in the part holding its key (``found``), so the
     change's row replaces the held one there; an arrival row (``arrival``: routed, found in no part) in its state's
     arrival part (:func:`_arrival_parts`), so no held part is opened for it (at the tier limit, its newest part,
-    renamed). Every other row (a state routed by run range, a table with no run index) as :func:`_row_parts` places it,
-    those rows alone.
+    renamed). A per-run table's every other row is a packed scope's, in its pack (``index``); a row neither routed nor
+    packed is refused, never placed by run range (order C6: a range is informative only). A table with no run index
+    as :func:`_row_parts` places it.
 
     :param rule: the table's rule
     :ptype rule: PartRule
@@ -2112,17 +2040,18 @@ def _placed(
     :ptype publish: int
     :return: the rows by part, and each held tier renamed
     :rtype: tuple[Mapping[str, pa.Table], Mapping[str, str]]
+    :raises ValueError: for a per-run table's row neither routed by its state's run index nor in a pack
     """
     count = rows.num_rows
     if not count:
         return EMPTY, EMPTY
+    if not rule.split or rule.run_column is None:
+        names, by_range = _row_parts(rule, rows, held, False, index)
+        return _sliced(rows, names), by_range
     hit = (
         np.zeros(count, dtype=bool) if found is None else np.asarray(pc.is_valid(found).to_numpy(zero_copy_only=False))
     )
     arriving = np.zeros(count, dtype=bool) if arrival is None else arrival
-    if not hit.any() and not arriving.any():
-        names, by_range = _row_parts(rule, rows, held, None, index)
-        return _sliced(rows, names), by_range
     rest = ~(hit | arriving)
     pieces: list[pa.Array] = []  # function-local: three arrays at most
     where = np.empty(count, dtype=np.int64)
@@ -2134,7 +2063,7 @@ def _placed(
             continue
         if kind == "found" and found is not None:
             piece: pa.Array = found.take(pa.array(rows_at))
-        elif kind == "arrival" and rule.run_column is not None:
+        elif kind == "arrival":
             arrived = rows.take(pa.array(rows_at))
             piece, stretched = _arrival_parts(
                 parts_of_keys(rule, arrived),
@@ -2144,11 +2073,14 @@ def _placed(
                 held,
             )
             renamed.update(stretched)
-        elif kind == "arrival":
-            raise ValueError(f"{rule.table}: arrival rows of a table with no run column")
         else:
-            piece, placed_by_range = _row_parts(rule, rows.take(pa.array(rows_at)), held, None, index)
-            renamed.update(placed_by_range)
+            scopes = parts_of_keys(rule, rows.take(pa.array(rows_at)))
+            piece = _routed(pa.nulls(len(rows_at), pa.string()), scopes, index)
+            if piece.null_count:
+                raise ValueError(
+                    f"{rule.table}: {piece.null_count} rows of a change neither routed by their state's run index nor "
+                    "in a pack: a per-run table's row is never placed by run range"
+                )
         where[rows_at] = taken + np.arange(len(rows_at))
         taken += len(rows_at)
         pieces.append(piece.cast(pa.string()))
@@ -2162,7 +2094,7 @@ def _placed(
 def _packed_cut(rule: PartRule, rows: pa.Table, tables: _Tables) -> tuple[Mapping[str, pa.Table], pa.Table]:
     """a split table's rows cut afresh with its small scopes packed: each scope value under ``tables.pack_below``
     bytes (all its runs) filled into a pack, in their part names' order, until the pack holds ``tables.pack_target``;
-    every other scope cut as a whole change's (by tier, the merges' tiers, for a per-run table). A pack of one scope is
+    every other scope cut as a whole change's (for a per-run table, the shared planner's parts). A pack of one scope is
     that scope's own part.
 
     One stable sort of the scope's part names and one run-end encoding, each scope a slice; Python objects one a scope.
@@ -2215,7 +2147,7 @@ def _packed_cut(rule: PartRule, rows: pa.Table, tables: _Tables) -> tuple[Mappin
         packed_scopes.extend(scope for scope, _ in pack)
         packed_into.extend([name] * len(pack))
     if own:
-        parts.extend(_cut(rule, pa.concat_tables(own), (), tables.merging).items())
+        parts.extend(_cut(rule, pa.concat_tables(own), (), True).items())
     index = pa.Table.from_arrays(
         [pa.array(packed_scopes, pa.string()), pa.array(packed_into, pa.string())], schema=_INDEX
     )
@@ -2230,7 +2162,8 @@ def _misshapen(rule: PartRule, held: Collection[str]) -> bool:
     if not rule.split:
         return set(held) != {WHOLE_PART}
     own = [part for part in held if not is_pack(part)]
-    tiered = [tier_of(part) is not None for part in own]
+    # a per-run part in any name form copy_parts.tier_part writes (marked, ranged or not): a range is informative only
+    tiered = [tier_scope(part) is not None for part in own]
     return WHOLE_PART in held or (bool(own) and any(tiered) != (rule.run_column is not None)) or len(set(tiered)) > 1
 
 
@@ -2417,6 +2350,10 @@ class _Result:
     resorted: int = 0
     #: part files of a full taken as the parts they are written as (:meth:`adopt`)
     adopted: int = 0
+    #: per-run pieces taken as is with their run list read from their side file / made from their run column
+    #: (:attr:`_Scanned.lists_from_side`, :attr:`_Scanned.lists_from_rows`)
+    lists_from_side: int = 0
+    lists_from_rows: int = 0
     #: each table's [bytes, rows, parts] written and rows brought (:meth:`bring`): keyed by table, never a row or key
     by_table: dict[str, list[int]] = field(default_factory=dict)
     #: the bytes of the rows held that are no part (:meth:`hold`), within ``written_bytes``
@@ -2456,10 +2393,26 @@ class _Result:
         counted[1] += rows
         counted[2] += 1
 
-    def adopt(self, table: str, part: str, file: str, body: pa.Buffer, digest: bytes) -> pa.Table:
+    def adopt(
+        self, table: str, part: str, file: str, body: pa.Buffer, digest: bytes, runs: pa.Table | None = None
+    ) -> pa.Table:
         """take a full's part file, written as the store holds ``part``, as that part: its IPC bytes copied into the
         result as they are (``WriteStep.copy``), hashed as they pass and held to the digest its trailer carries. No
         row is decoded or written again, and its column tokens are the writer's (fresh for the file's own content).
+
+        A writer's per-run piece (``runs``, its side file's run list, :func:`_side_run_list`) is written with that list
+        in its footer instead: its bytes hashed and held to the digest first, then its one mapped record batch written
+        under the list (``copy_parts.with_run_list``; the writer's column tokens kept). No row is decoded, cast, sorted
+        or cut; each buffer is copied once from the mapped file.
+
+        **Why rewrite the adopted bytes** (``design-copy-writes-only-what-changed.md`` 2.4, the C11 correction): the
+        copy routes a state by its parts' footer run lists and refuses a part without one (:func:`_refused_listless`),
+        but the writer keeps the list in the side file's footer, not the store file's: in the store file it grew the
+        planner's store-byte sizes and broke three fold tests (an Arrow file holds its schema metadata twice: 1,136
+        bytes a 1-run file, 49,088 a 1,000-run file, measured 2026-12-07). Copied as they are, the bytes would carry
+        no list. Writing the list into the copy's own file costs the same copy of the bytes as before plus one hash
+        pass over the mapped file before it (the hash was done as the bytes passed): one piece at a time, its pages
+        the volume's, never the table's or a state's at once, in the apply worker.
 
         :param table: the table
         :ptype table: str
@@ -2471,6 +2424,9 @@ class _Result:
         :ptype body: pyarrow.Buffer
         :param digest: the sha256 its trailer carries
         :ptype digest: bytes
+        :param runs: a per-run piece's run list (its side file's footer), written into the part's footer; None copies
+            the bytes as they are
+        :ptype runs: pa.Table | None
         :return: the part as written, mapped back from the result
         :rtype: pa.Table
         :raises DeltaFileUnreadableError: when its bytes do not match its checksum (the job fails: nothing is kept)
@@ -2480,9 +2436,15 @@ class _Result:
             raise TypeError("a part file is taken as is only by a result's write step")
         name = f"p{len(self.parts)}"
         hashed = hashlib.sha256()
-        wrote = step.copy(name, body, hashed.update)
+        if runs is None:
+            wrote = step.copy(name, body, hashed.update)
+        else:
+            hashed.update(memoryview(body))
         if hashed.digest() != digest:
             raise DeltaFileUnreadableError(f"{file}: its bytes do not match its checksum: the file is damaged")
+        if runs is not None:
+            # the mapped batch's buffers, written once under the list; nothing decoded (its pages the volume's)
+            wrote = step({name: with_run_list(ipc.open_file(pa.BufferReader(body)).read_all(), runs)})
         self.written_bytes += wrote
         self.sizes[(table, part)] = wrote
         self.parts.append((table, part, name))
@@ -2499,8 +2461,8 @@ class _Result:
 
         **Why every write** (``design-copy-writes-only-what-changed.md``, the C4 correction): a part rewritten from
         mapped rows lost its list (:func:`_map` puts the table's metadata over the file's), and a state with one part
-        lacking a list is routed by run range again (:func:`_indexed`'s expand step), which with arrival parts' ranges
-        overlapping finds the wrong part. A list made from the rows written can never be another part's.
+        lacking a list is refused (:func:`_refused_listless`, order C6), and routing by run range with arrival parts'
+        ranges overlapping would find the wrong part. A list made from the rows written can never be another part's.
 
         :param table: the table
         :ptype table: str
@@ -2633,12 +2595,12 @@ def _apply_table(
             if (found := _deleted_of(before, change.deleted, key)) is not None:
                 gone.append(found)
         rows = change.rows if before is None else (_part_rows(schema, before, written, key, named) or before)
-        # a per-run table's runs land in the tiers the merges would leave them in, never a part a run; small scopes
+        # a per-run table's runs land in the shared planner's parts (_whole_tiers), never a part a run; small scopes
         # land in packs
         if tables.packing(table):
             cut, fresh_index = _packed_cut(rule, rows, tables)
         else:
-            cut, fresh_index = _cut(rule, rows, (), tables.merging), _INDEX.empty_table()
+            cut, fresh_index = _cut(rule, rows, (), True), _INDEX.empty_table()
         cut_names, pending = tuple(cut), dict(cut)  # function-local: each part's rows until it is written
         del cut
         for part in cut_names:
@@ -2713,9 +2675,7 @@ def _apply_table(
     return _TableApplied(frozen(after), _concat(schema, gone), touched)
 
 
-def _scope_tiers(
-    rule: PartRule, rows: pa.Table, merges: _Merges, row_bytes: float
-) -> list[tuple[str, pa.Table]] | None:
+def _scope_tiers(rule: PartRule, rows: pa.Table, row_bytes: float) -> list[tuple[str, pa.Table]] | None:
     """one scope's rows of a whole change in the tiers :func:`_whole_run_parts` gives them, each in key order, for a
     per-run table whose key runs scope, then run: the scope's rows put in key order once, each tier then a slice of
     them (its runs are a range, and key order is run order within a scope). None for any other table, which
@@ -2731,8 +2691,6 @@ def _scope_tiers(
     :ptype rule: PartRule
     :param rows: one scope's rows (every row the same scope value)
     :ptype rows: pa.Table
-    :param merges: the merges a whole change's runs land in
-    :ptype merges: _Merges
     :param row_bytes: a row's bytes over the whole change (:func:`_whole_run_parts`)
     :ptype row_bytes: float
     :return: each tier's name and rows, in key order; None where :func:`_cut` cuts
@@ -2750,9 +2708,7 @@ def _scope_tiers(
     ordered = _in_key_order(rows, key)
     runs = np.asarray(pc.cast(ordered[run_column], pa.int64()).to_numpy(), dtype=np.int64)
     distinct, counts = np.unique(runs, return_counts=True)
-    tiers = _merged_tiers(rule, merges, scope, distinct.tolist())
-    if tiers is None or len(tiers) >= TIER_MERGE_AT:
-        tiers = _folded(scope, distinct, counts, row_bytes)
+    tiers = _whole_tiers(scope, distinct, counts, row_bytes)
     firsts = np.array([tier[0] for tier in tiers], dtype=np.int64)
     bounds = np.searchsorted(runs, firsts, side="left").tolist() + [len(runs)]
     if bounds[0] != 0:
@@ -2797,7 +2753,7 @@ def _whole_by_scope(
     tables: _Tables, table: str, rows: pa.Table, result: _Result
 ) -> tuple[Mapping[str, pa.Table], pa.Table]:
     """a split table's whole change cut and written a scope value at a time, in its part names' order: each scope's
-    rows taken out (one scope's copy), cut (by tier, the merges' tiers, for a per-run table), each part put in key
+    rows taken out (one scope's copy), cut (for a per-run table, the shared planner's parts), each part put in key
     order, written and mapped back, then let go before the next scope. Small scopes are packed as :func:`_packed_cut`
     packs them (a pack filled to ``pack_target``, a pack of one its scope's own part), each pack written once full.
 
@@ -2845,12 +2801,12 @@ def _whole_by_scope(
     filled = 0
 
     def own(scope_rows: pa.Table) -> None:
-        tiered = _scope_tiers(rule, scope_rows, tables.merging, row_bytes)
+        tiered = _scope_tiers(rule, scope_rows, row_bytes)
         if tiered is not None:
             for part, part_rows in tiered:
                 after.append((part, result.write(table, part, part_rows)))
             return
-        for part, part_rows in _cut(rule, scope_rows, (), tables.merging, row_bytes).items():
+        for part, part_rows in _cut(rule, scope_rows, (), True, row_bytes).items():
             after.append((part, result.write(table, part, _in_key_order(part_rows, rule.key))))
 
     def pack(group: list[tuple[str, pa.Table]]) -> None:
@@ -2996,6 +2952,8 @@ def _apply_pages(
         if tables.unread(table) and not _all_taken(tables, table, pieces, adopting):
             continue  # its computed columns are in no piece it cannot take as is: read and settled, so computed
         scanned = _scanned(tables, table, pieces, adopting=True)
+        result.lists_from_side += scanned.lists_from_side
+        result.lists_from_rows += scanned.lists_from_rows
         rest = _files_read(others)
         if _adds_apart(tables, table, scanned, files, _row_scopes(tables.rules[table], rest)):
             added[table] = (scanned, rest)
@@ -3013,11 +2971,8 @@ def _apply_pages(
         settled = _computing(tables, tables.columns, files, settled, locators, root, version)
     writing = settled if leave_out is None else _left_out(tables, leave_out, files, settled, locators, root, version)
     scans = frozen((table, _scanned(tables, table, by_table[table], adopting=adopting)) for table in sorted(as_is))
-    routes = _routes_whole_runs(tables, files, settled) or any(tables.rules[table].run_column for table in as_is)
-    if tables.run_times is not None and tables.times is None and routes:
-        spec = tables.run_times
-        times = scans[spec.table].times if spec.table in scans else _change_run_times(tables, files, settled)
-        tables = replace(tables, times=times)
+    result.lists_from_side += sum(scan.lists_from_side for scan in scans.values())
+    result.lists_from_rows += sum(scan.lists_from_rows for scan in scans.values())
     loaded = frozen(
         [
             *((table, _loaded_as_is(tables, table, scans[table], files, result)) for table in sorted(as_is)),
@@ -3055,8 +3010,8 @@ def _split_pieces(
     for kind, page in pages:
         flags = pa.array(
             [
-                ranges is None and part is not None and tier_of(part) is not None
-                for _file, _rows, ranges, _checked, part in _part_files(page)
+                ranges is None and part is not None and tier_scope(part) is not None
+                for _file, _rows, ranges, _checked, part, _side in _part_files(page)
             ],
             pa.bool_(),
         )
@@ -3128,9 +3083,11 @@ def _all_taken(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]
     """whether every file of a change's part-file pages is taken as the part it names (:func:`_store_part_file`,
     from its footer alone): a table with computed columns is loaded as it is only then."""
     return adopting and all(
-        ranges is None and part is not None and _store_part_file(tables, table, file, rows, part) is not None
+        ranges is None
+        and part is not None
+        and _store_part_file(tables, table, file, rows, part, _side_run_list(part, side, rows)) is not None
         for _, page in pages
-        for file, rows, ranges, _checked, part in _part_files(page)
+        for file, rows, ranges, _checked, part, side in _part_files(page)
     )
 
 
@@ -3139,7 +3096,7 @@ def _names_parts(pages: Sequence[tuple[str, pa.Table]]) -> bool:
     return all(
         ranges is None and part is not None
         for _, page in pages
-        for _file, _rows, ranges, _checked, part in _part_files(page)
+        for _file, _rows, ranges, _checked, part, _side in _part_files(page)
     )
 
 
@@ -3161,9 +3118,9 @@ def _adds_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table
         and not tables.instants.get(table)
         and not tables.canonical.get(table)
         and any(
-            ranges is None and part is not None and tier_of(part) is not None
+            ranges is None and part is not None and tier_scope(part) is not None
             for _, page in pages
-            for _file, _rows, ranges, _checked, part in _part_files(page)
+            for _file, _rows, ranges, _checked, part, _side in _part_files(page)
         )
     )
 
@@ -3171,28 +3128,40 @@ def _adds_as_is(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table
 def _adds_apart(
     tables: _Tables, table: str, scanned: _Scanned, files: Mapping[str, Any], others: frozenset[str] = frozenset()
 ) -> bool:
-    """whether every scanned piece is taken as is and lies apart from every tier the version holds of its scope and
-    from each other (no run in two): then adding its file adds exactly its rows, since a run no held tier covers has
-    no held row. A table held in another shape (_misshapen) never is: its next change re-cuts it.
+    """whether every scanned piece is taken as is (its run list read from its side file's footer) and holds no run its
+    state's run index holds, nor one another piece holds: then adding its file adds exactly its rows, since a run no
+    part of the state lists has no held row (a key never changes runs). The check is by run list, exact, never by run
+    range: a piece whose range overlaps a held part's but whose runs are new is adopted
+    (``design-copy-writes-only-what-changed.md`` 2.4). A table held in another shape (_misshapen) never is: its next
+    change re-cuts it. The state's index is its parts' footers alone (:func:`_run_list_at`), no row read; a held part
+    with no list is refused (:func:`_refused_listless`).
 
-    One Python object a part, never one a row."""
+    One Python object a part, never one a row or a run: the runs are Arrow and NumPy."""
     rule = tables.rules[table]
     held = _parts_of(files, table)
-    if _misshapen(rule, held) or any(part.as_part is None for part in scanned.parts):
+    if _misshapen(rule, held) or any(part.as_part is None or part.runs is None for part in scanned.parts):
         return False
-    ranges: dict[str, list[tuple[int, int]]] = {}  # function-local: each scope's tiers' run ranges
-    for scope, own in _tiers(held).items():
-        ranges[scope] = [(first, last) for first, last, _name in own]
+    pieces: dict[str, list[np.ndarray]] = {}  # function-local: each state's pieces' runs, one entry a piece
     for part in scanned.parts:
-        tier = tier_of(part.as_part) if part.as_part is not None else None
-        if tier is None or part.as_part in held or tier[0] in others:
-            # a state the change's other files write too would be settled over held tiers that miss its pieces
+        scope = None if part.as_part is None else tier_scope(part.as_part)
+        if scope is None or part.as_part in held or scope in others or part.runs is None:
+            # a state the change's other files write too would be settled over held parts that miss its pieces
             return False
-        ranges.setdefault(tier[0], []).append((tier[2], tier[3]))
-    for spans in ranges.values():
-        spans.sort()
-        if any(later[0] <= earlier[1] for earlier, later in zip(spans, spans[1:], strict=False)):
-            return False
+        pieces.setdefault(scope, []).append(np.asarray(part.runs.column("run").to_numpy(), dtype=np.int64))
+    for scope, lists in pieces.items():
+        runs = np.concatenate(lists)
+        if len(np.unique(runs)) != len(runs):
+            return False  # two pieces share a run
+        listed: list[np.ndarray] = []  # function-local: one a held part of the state
+        for name, path in held.items():
+            if tier_scope(name) != scope:
+                continue
+            held_list = _run_list_at(path)
+            if held_list is None:
+                raise _refused_listless(table, name)
+            listed.append(np.asarray(held_list.column("run").to_numpy(), dtype=np.int64))
+        if listed and np.isin(runs, np.concatenate(listed)).any():
+            return False  # a run the state holds: its keys may be held, so the piece is settled, not added
     return True
 
 
@@ -3209,7 +3178,7 @@ def _added_as_is(tables: _Tables, table: str, scanned: _Scanned, result: _Result
     for part in scanned.parts:
         assert part.as_part is not None  # noqa: S101 -- _adds_apart took only these
         touched.add(_scope_part(part.as_part))
-        after.append((part.as_part, result.adopt(table, part.as_part, part.file, part.body, part.digest)))
+        after.append((part.as_part, result.adopt(table, part.as_part, part.file, part.body, part.digest, part.runs)))
     rows = _concat(schema, [part_rows for _, part_rows in sorted(after)])
     change = _Settled(
         rows=rows, deleted=pa.schema([schema.field(c) for c in key]).empty_table(), named=rows.select(list(key))
@@ -3217,14 +3186,15 @@ def _added_as_is(tables: _Tables, table: str, scanned: _Scanned, result: _Result
     return change, _TableApplied(frozen(sorted(after)), schema.empty_table(), frozenset(touched))
 
 
-def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges, CheckedFile | None, str | None]]:
+def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges, CheckedFile | None, str | None, str | None]]:
     """a page of part files' paths, their manifests' rows, the ranges of each the change takes, each as the start's
-    plan verified it and the copy's part each is written as (one Python object a file, its ranges numpy arrays: never
-    one a row or a run)."""
-    found: list[tuple[str, int, _Ranges, CheckedFile | None, str | None]] = []
+    plan verified it, the copy's part each is written as and its side file (one Python object a file, its ranges numpy
+    arrays: never one a row or a run)."""
+    found: list[tuple[str, int, _Ranges, CheckedFile | None, str | None, str | None]] = []
     starts, lengths = page.column("starts").combine_chunks(), page.column("lengths").combine_chunks()
     identities = page.column("checked").to_pylist()  # one a file
     as_parts = page.column("part").to_pylist()  # one a file
+    sides = page.column("side").to_pylist()  # one a file
     for at, (file, rows) in enumerate(
         zip(page.column("file").to_pylist(), page.column("rows").to_pylist(), strict=True)
     ):
@@ -3235,7 +3205,7 @@ def _part_files(page: pa.Table) -> list[tuple[str, int, _Ranges, CheckedFile | N
                 lengths.values.slice(lengths.offsets[at].as_py(), len(lengths[at])).to_numpy(),
             )
         said = identities[at]
-        found.append((file, rows, ranges, None if said is None else CheckedFile(**said), as_parts[at]))
+        found.append((file, rows, ranges, None if said is None else CheckedFile(**said), as_parts[at], sides[at]))
     return found
 
 
@@ -3278,7 +3248,7 @@ def _files_read(pages: Sequence[tuple[str, pa.Table]]) -> list[tuple[str, pa.Tab
             continue
         read.extend(
             (ROWS, _part_read(file, rows, ranges=ranges, checked=checked))
-            for file, rows, ranges, checked, _part in _part_files(page)
+            for file, rows, ranges, checked, _part, _side in _part_files(page)
         )
     return read
 
@@ -3306,6 +3276,9 @@ class _ScannedPart:
     as_part: str | None = None
     #: with ``as_part``, the sha256 its trailer carries
     digest: bytes = b""
+    #: with ``as_part`` of a per-run table, the piece's run list, from its side file's footer (:func:`_side_run_list`):
+    #: the adopted part carries it (:meth:`_Result.adopt`); None for any other part
+    runs: pa.Table | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -3316,6 +3289,11 @@ class _Scanned:
     parts: tuple[_ScannedPart, ...]
     #: each scope's runs as the merges see them, when the table is the one :class:`RunTimes` names; else None
     times: Mapping[str, pa.Table] | None
+    #: per-run pieces taken as is whose run list was read from their side file's footer (:func:`_side_run_list`)
+    lists_from_side: int = 0
+    #: per-run pieces taken as is whose run list was made from their own run column (an older writer's piece with no
+    #: list, :func:`_store_part_file`): it falls to 0 once the writer has written every piece in the newer layout
+    lists_from_rows: int = 0
 
 
 def _in_columns(rows: pa.Table, schema: pa.Schema) -> pa.Table:
@@ -3325,27 +3303,68 @@ def _in_columns(rows: pa.Table, schema: pa.Schema) -> pa.Table:
     return rows if rows.schema.equals(schema) else rows.cast(schema)
 
 
+def _side_run_list(part: str | None, side: str | None, rows: int) -> pa.Table | None:
+    """a writer's per-run piece's run list, read from its side file's footer (order C11 writes it there,
+    ``volume_fulls.write_state_pieces``): the mapped file's footer alone, no row and no page of rows read. None for a
+    part that is no per-run piece, a piece with no side file, or a side file with no list (a piece written before C11):
+    the copy then makes the list from the piece's own run column as it adopts it (:func:`_store_part_file`).
+
+    :param part: the copy's part the piece is written as; None for none
+    :ptype part: str | None
+    :param side: the piece's side file, absolute; None for none
+    :ptype side: str | None
+    :param rows: the piece's rows, as its manifest says
+    :ptype rows: int
+    :return: the run list (``copy_parts.RUN_LIST_SCHEMA``), or None
+    :rtype: pa.Table | None
+    :raises ValueError: when the list's rows are not the piece's (a list that is not the piece's own is never adopted)
+    :raises FileNotFoundError: when the side file is not on the volume
+    :raises DeltaFileUnreadableError: when it carries no checksum trailer
+    """
+    if part is None or side is None or tier_scope(part) is None:
+        return None
+    body, _digest = unverified_volume_body(Path(side))
+    listed = run_list_of(ipc.open_file(pa.BufferReader(body)).schema.metadata)
+    if listed is None:
+        return None
+    counted = int(pc.sum(listed.column("rows")).as_py() or 0)
+    if counted != rows:
+        raise ValueError(f"piece {part!r}: its side file's run list counts {counted} rows, its manifest {rows}")
+    return listed
+
+
 def _store_part_file(
-    tables: _Tables, table: str, file: str, rows: int, part: str
-) -> tuple[pa.Buffer, bytes, int] | None:
+    tables: _Tables, table: str, file: str, rows: int, part: str, runs: pa.Table | None = None
+) -> tuple[pa.Buffer, bytes, int, pa.Table | None] | None:
     """a whole part file its writer wrote as the copy's store holds ``part`` (``volume_fulls.STORE_LAYOUT``), when this
     copy holds the table so: its IPC bytes (mapped, their checksum not verified yet: they are hashed as they are
-    copied, :meth:`_Result.adopt`), the digest its trailer carries and its rows' bytes; None to convert it as any part.
+    copied, :meth:`_Result.adopt`), the digest its trailer carries, its rows' bytes and, for a per-run piece, its run
+    list; None to convert it as any part.
 
     Judged from the file's footer and the copy's own rules alone, no row read: the table cut a part a scope value (no
-    run tiers, no pack), the file one record batch of the manifest's rows, its columns the table's (names, order, types
-    and nulls), in the table's key order, its first row's scope value naming ``part``. Why each: a part a copy cuts
-    otherwise (tiers, packs) is not one file of the writer's; a file of other columns would be cast, which is a copy of
-    them; and a file a copy's key order or part could not trust is never served as that part.
+    pack), the file one record batch of the manifest's rows, its columns the table's (names, order, types and nulls),
+    in the table's key order, its first row's scope value naming ``part``. Why each: a part a copy cuts otherwise
+    (packs) is not one file of the writer's; a file of other columns would be cast, which is a copy of them; and a
+    file a copy's key order or part could not trust is never served as that part. A per-run piece (a name of any form
+    ``copy_parts.tier_part`` writes) is taken with its run list: its side file's (``runs``, :func:`_side_run_list`),
+    its first row's run one the list names; or, for a piece with none (an older writer's, ``volume_fulls.
+    PIECES_LAYOUT``, still on prod's volume), one made from the piece's own run column. A per-run part the copy holds
+    always carries its list (:func:`_refused_listless`).
+
+    **Why make the list, not convert the piece** (owner, 2026-12-07): a start from a volume holding older pieces would
+    otherwise read, cut and write every row of them again. Made here, the list costs one pass over the mapped piece's
+    run column (8 bytes a row: about 280 KB for a 35,000-row piece) and a sort of it, in the apply worker, a piece at a
+    time; no other column is read and no row converted. Its times are ``-inf``, as the copy's own lists'
+    (:func:`_with_runs`). Exact: the list is the piece's own runs, its rows each run's count.
 
     :raises DeltaFileUnreadableError: when it carries no checksum trailer
     :raises FileNotFoundError: when it is not on the volume
     """
     rule, schema = tables.rules[table], tables.schemas[table]
-    tier = tier_of(part)
-    # a tier (a per-run state's piece) only into a table the copy holds in tiers, a state's part only into one it
-    # holds a part a state: a part of another shape would be re-cut by the next change (_misshapen)
-    if not rule.split or (rule.run_column is None) != (tier is None) or tables.packing(table):
+    scope = tier_scope(part)
+    # a per-run state's piece only into a table the copy holds per run, a state's part only into one it holds a part a
+    # state: a part of another shape would be re-cut by the next change (_misshapen)
+    if not rule.split or (rule.run_column is None) != (scope is None) or tables.packing(table):
         return None
     if tables.run_times is not None and tables.run_times.table == table:
         # the merges read this table's runs' times from its rows, which are verified before any is read
@@ -3368,17 +3387,18 @@ def _store_part_file(
         or not rows
     ):
         return None
-    # its first row alone is read (the writer held every row to one scope value, and a piece to its run range)
+    # its first row alone is read (the writer held every row to one scope value, and a piece to its run list)
     first = pa.Table.from_batches([batch.slice(0, 1)])
-    if str(parts_of_keys(rule, first)[0].as_py()) != (part if tier is None else tier[0]):
+    if str(parts_of_keys(rule, first)[0].as_py()) != (part if scope is None else scope):
         return None
-    if (
-        tier is not None
-        and rule.run_column is not None
-        and not tier[2] <= int(first[rule.run_column][0].as_py()) <= tier[3]
-    ):
+    if scope is None or rule.run_column is None:
+        return body, digest, int(batch.nbytes), None
+    if runs is None:
+        # the piece's own runs: its run column alone, mapped (no other column's pages read), one sort
+        runs = run_list(pa.Table.from_batches([batch]).select([rule.run_column]), rule.run_column, None)
+    elif not pc.any(pc.equal(runs.column("run"), pc.cast(first[rule.run_column][0], pa.int64()))).as_py():
         return None
-    return body, digest, int(batch.nbytes)
+    return body, digest, int(batch.nbytes), runs
 
 
 def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]], *, adopting: bool = False) -> _Scanned:
@@ -3396,16 +3416,20 @@ def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]],
     spec = tables.run_times if tables.run_times is not None and tables.run_times.table == table else None
     found: list[_ScannedPart] = []
     times: dict[str, pa.Table] = {}  # function-local: each scope's runs, a part's at a time
+    from_side = from_rows = 0
     for _, page in pages:
-        for file, count, ranges, checked, as_part in _part_files(page):
-            store = (
-                _store_part_file(tables, table, file, count, as_part)
-                if adopting and as_part is not None and ranges is None
-                else None
-            )
+        for file, count, ranges, checked, as_part, side in _part_files(page):
+            taking = adopting and as_part is not None and ranges is None
+            listed = _side_run_list(as_part, side, count) if taking and rule.run_column is not None else None
+            store = _store_part_file(tables, table, file, count, as_part, listed) if taking and as_part else None
             if store is not None and as_part is not None:
-                body, digest, nbytes = store
-                found.append(_ScannedPart(file, count, body, (as_part,), nbytes, True, None, count, as_part, digest))
+                body, digest, nbytes, runs = store
+                if runs is not None:
+                    # counted in the apply's log: how many pieces still lack a list of the writer's (an older layout)
+                    from_side, from_rows = from_side + (listed is not None), from_rows + (listed is None)
+                found.append(
+                    _ScannedPart(file, count, body, (as_part,), nbytes, True, None, count, as_part, digest, runs)
+                )
                 continue
             # once a start: a part its plan verified is hashed again only if the file is no longer that one
             body = checked_volume_body(Path(file), checked)
@@ -3424,7 +3448,10 @@ def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]],
                     times[scope] = runs
     first = {part.file: part.scopes[0] if part.scopes else "" for part in found}
     return _Scanned(
-        parts=tuple(sorted(found, key=lambda part: first[part.file])), times=None if spec is None else frozen(times)
+        parts=tuple(sorted(found, key=lambda part: first[part.file])),
+        times=None if spec is None else frozen(times),
+        lists_from_side=from_side,
+        lists_from_rows=from_rows,
     )
 
 
@@ -3450,11 +3477,11 @@ def _by_scope_in_order(rule: PartRule, rows: pa.Table) -> list[tuple[str, pa.Tab
     return sorted(_sliced(rows, names).items())
 
 
-def _cut_in_order(rule: PartRule, rows: pa.Table, merges: _Merges, row_bytes: float) -> list[tuple[str, pa.Table]]:
+def _cut_in_order(rule: PartRule, rows: pa.Table, row_bytes: float) -> list[tuple[str, pa.Table]]:
     """a scope's rows, in key order, cut into its parts as a whole change's are (:func:`_cut`: a tier a run range for a
     per-run table): slices where each part's rows lie together (a per-run table keyed by its run after its scope), a
     stable take of each otherwise. Either way each part's rows keep the key order they came in."""
-    names = _row_parts(rule, rows, (), merges, None, row_bytes)[0]
+    names = _row_parts(rule, rows, (), True, None, row_bytes)[0]
     names = names.combine_chunks() if isinstance(names, pa.ChunkedArray) else names
     encoded = pc.run_end_encode(names)
     values = [str(value) for value in encoded.values.to_pylist()]  # one a part, never one a row
@@ -3513,7 +3540,7 @@ def _loaded_as_is(
     touched: set[str] = set()
 
     def own(scope_rows: pa.Table) -> None:
-        for part, part_rows in _cut_in_order(rule, scope_rows, tables.merging, row_bytes):
+        for part, part_rows in _cut_in_order(rule, scope_rows, row_bytes):
             after.append((part, result.write(table, part, part_rows)))
 
     def pack(group: list[tuple[str, pa.Table]]) -> None:
@@ -3536,7 +3563,12 @@ def _loaded_as_is(
                 (
                     scanned_part.as_part,
                     result.adopt(
-                        table, scanned_part.as_part, scanned_part.file, scanned_part.body, scanned_part.digest
+                        table,
+                        scanned_part.as_part,
+                        scanned_part.file,
+                        scanned_part.body,
+                        scanned_part.digest,
+                        scanned_part.runs,
                     ),
                 )
             )
@@ -3839,29 +3871,6 @@ def _with_computed(
         deleted=change.deleted,
         named=pa.concat_tables([change.named, held.select(list(key))]),
     )
-
-
-def _routes_whole_runs(tables: _Tables, files: Mapping[str, Any], settled: Mapping[str, _Settled]) -> bool:
-    """whether a change cuts a per-run table afresh (whole, or in a new shape), so its runs land in the tiers the
-    merges would leave (:func:`_merged_tiers`), which see the runs' times."""
-    return any(
-        rule.split
-        and rule.run_column is not None
-        and (table in tables.whole or _misshapen(rule, _parts_of(files, table)))
-        for table, rule in ((table, tables.rules[table]) for table in settled)
-    )
-
-
-def _change_run_times(
-    tables: _Tables, files: Mapping[str, Any], settled: Mapping[str, _Settled]
-) -> Mapping[str, pa.Table]:
-    """the runs' times a change's whole cut sees: the change's own rows of the runs table when it replaces that table
-    whole (a cold start carries it), else the version's."""
-    spec = tables.run_times
-    assert spec is not None  # noqa: S101 -- read only with a RunTimes
-    if spec.table in settled and spec.table in tables.whole:
-        return _runs_by_scope(settled[spec.table].rows, spec)
-    return _run_times(files, spec) or EMPTY
 
 
 # -- the runs' times a merge policy sees ---------------------------------------------------------------------------
@@ -4409,6 +4418,8 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         let_go=let_go,
         resorted=result.resorted,
         adopted=result.adopted,
+        lists_from_side=result.lists_from_side,
+        lists_from_rows=result.lists_from_rows,
         tables=result.figures(),
         held_bytes=result.held_bytes,
         read=result.read,
@@ -4523,9 +4534,10 @@ class _ReloadView:
 
 
 def _scope_part(part: str) -> str:
-    """the scope value's part name a part is of: a tier's scope, else the part's own name."""
-    tier = tier_of(part)
-    return part if tier is None else tier[0]
+    """the scope value's part name a part is of: a per-run part's scope (any name form ``copy_parts.tier_part``
+    writes, marked or not, ranged or not), else the part's own name."""
+    scope = tier_scope(part)
+    return part if scope is None else scope
 
 
 def _held_scope_keys(
@@ -4704,13 +4716,13 @@ def _level(part: str) -> int:
     return -1 if tier is None else tier[1]
 
 
-def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any], merges: _Merges) -> _MergeOutcome | None:
+def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -> _MergeOutcome | None:
     """the first per-run table held in another shape than its rule names (it crossed ``copy_parts.TIER_FLOOR_BYTES``
     as a reload or a publish landed, its rule tiered after), cut afresh in its rule's shape as a publish of its own,
     so no change of the night pays for it (reports' change-cost night: the first LSF run after a start rewrote all
-    91,233 ``lsf_projections`` rows, 2026-11-28). Its rows mapped once and cut as a whole change's, into the tiers the
-    merges would leave; None when every table is in its shape. A table with packs or a locator is left to its next
-    change (none is per-run).
+    91,233 ``lsf_projections`` rows, 2026-11-28). Its rows mapped once and cut as a whole change's, into the parts the
+    shared planner cuts (:func:`_whole_tiers`); None when every table is in its shape. A table with packs or a locator
+    is left to its next change (none is per-run).
 
     :param context: the job's version and result slot
     :ptype context: JobContext
@@ -4718,8 +4730,6 @@ def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any], merg
     :ptype plan: _MergePlan
     :param files: the version's files
     :ptype files: Mapping[str, Any]
-    :param merges: the merges a whole change's runs land in
-    :ptype merges: _Merges
     :return: what it wrote; None when none is due
     :rtype: _MergeOutcome | None
     """
@@ -4733,7 +4743,7 @@ def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any], merg
         if not _misshapen(rule, held):
             continue
         rows = pa.concat_tables([_map(path, schemas[table]) for _, path in sorted(held.items())])
-        cut = _cut(rule, rows, (), merges)
+        cut = _cut(rule, rows, (), True)
         written: list[tuple[str, str]] = []
         with context.result.writing() as step:
             for at, (part, part_rows) in enumerate(cut.items()):
@@ -4840,7 +4850,7 @@ def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
     best: tuple[int, str, tuple[str, ...]] | None = None
     per_run = any(rule.run_column is not None and rule.split for _, rule in plan.rules)
     merges = _Merges(plan.policy, _run_times(files, plan.run_times) if per_run else None)
-    recut = _recut(context, plan, files, merges)
+    recut = _recut(context, plan, files)
     if recut is not None:
         return recut
     # a scope over the tier bound first: it is what keeps every change's new runs a part of their own
@@ -4905,7 +4915,6 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
         merges=plan.policy,
         pack_below=below,
         pack_target=plan.pack_target,
-        times=_run_times(files, plan.run_times) if rule.run_column is not None else None,
         run_times=plan.run_times,
     )
     cut, cut_index = _packed_cut(rule, rows, tables)
@@ -5283,7 +5292,7 @@ class SharedCopyBackend:
             for page in pages
             if page.kind == PARTS
             and page.table in runs
-            and any(part is not None and tier_of(part) is not None for part in page.rows.column("part").to_pylist())
+            and any(part is not None and tier_scope(part) is not None for part in page.rows.column("part").to_pylist())
         )
         if pieced - self._pieced:
             self._pieced = self._pieced | pieced
@@ -5412,6 +5421,11 @@ class SharedCopyBackend:
                     "parts_resorted": outcome.resorted,
                     # part files of a full taken as the parts they are written as, no row converted (Pace, 2026-12-02)
                     "parts_adopted": outcome.adopted,
+                    # per-run pieces taken as is: their run list read from the writer's side file (order C11), or
+                    # made from their own run column (an older writer's piece, no list): the second falls to 0 once
+                    # the writer has rewritten every piece in the newer layout
+                    "pieces_listed_from_side": outcome.lists_from_side,
+                    "pieces_listed_from_rows": outcome.lists_from_rows,
                     "parts_written": len(outcome.parts) + len(outcome.staged),
                     # held parts whose rows the change read, probed for its keys or rewritten (order C4: only the
                     # parts whose run lists name the change's runs)
@@ -5524,7 +5538,7 @@ class SharedCopyBackend:
             and sum(page.rows.num_rows for page in mine) > 1
             # a state's pieces land together, never a job a piece (each job switches its states whole)
             and not any(
-                part is not None and tier_of(part) is not None
+                part is not None and tier_scope(part) is not None
                 for page in mine
                 for part in page.rows.column("part").to_pylist()
             )
