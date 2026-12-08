@@ -4034,6 +4034,7 @@ class KvDeclaring(Protocol):
         max_bytes: int | None = None,
         still_wanted: Callable[[], Awaitable[bool]] | None = None,
         replicas: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> KvBucketLike:
         """declare a KV bucket's configuration, or bind to one somebody else declared.
 
@@ -4074,11 +4075,18 @@ class KvDeclaring(Protocol):
         :param replicas: how many servers hold the bucket; ``None`` creates it on one and asks nothing
             of a live one's placement. an owner reconciles a live bucket's replicas in place
         :ptype replicas: int | None
+        :param subject_delete_marker_ttl: turn on the server's limit markers, so a key that goes by age
+            (its per-entry TTL, or the bucket's) leaves a ``Nats-Marker-Reason: MaxAge`` marker every
+            watcher is told of, living this long (NATS ADR-43, ADR-48); ``None`` asks nothing.
+            Enable-only, at least one second, NATS server 2.11+ (:meth:`threetears.nats.NatsClient.
+            ensure_kv_bucket` says the whole of it). A declarer passes it for a bucket whose watchers
+            must hear an expired key: the platform's ``leases``, whose per-cut claims a replica watches
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: ready bucket handle
         :rtype: KvBucketLike
         :raises ValueError: if ``owns_bucket`` is asked of a bind (``create_if_missing=False``) or of a
             bucket on file storage, or ``drop_file_storage`` without ``owns_bucket``, or ``on_restored``
-            of a bind
+            of a bind, or ``subject_delete_marker_ttl`` is under one second
         :raises KvBucketNotFoundError: if the bucket does not exist and this call could not create it
         :raises KvError: if bucket creation or binding fails for any other reason
         :raises KvConfigMismatch: if ``create_if_missing`` is ``False`` and the live bucket differs
