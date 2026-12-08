@@ -8474,8 +8474,10 @@ class CopyFollower:
                 else:
                     self._current_at = with_entry(self._current_at, name, now)
             # what asked for a pass up to here was this pass's own catch-up, its messages drained above with no await
-            # since: a pass that makes no progress waits for anything asked after this (a key, a file, the stamp)
+            # since; and what the copy holds back now. A pass that makes no progress waits for anything asked after
+            # this (a key, a file, the stamp), unless it changed what is held back itself (_held_shape)
             wakes = self._poked.wakes
+            shape = self._held_shape()
             self._status.behind = frozen(behind)
             if behind:
                 self._say(FollowerPhase.BEHIND, f"behind on {sorted(behind)}; serving the copy at {self._status.stamp}")
@@ -8704,8 +8706,9 @@ class CopyFollower:
                     # second with no end, an empty version each time. The plan takes a state whenever it can, so this
                     # should never be reached: it warns and counts when it is
                     self._stalled_at_bound(deferred, taken)
-                    if self._poked.wakes == wakes:
-                        # only this pass's own "the next pass takes the rest" asked: nothing new to take
+                    if self._poked.wakes == wakes and self._held_shape() == shape:
+                        # nothing heard since, and this pass changed nothing the next would plan from: only its own
+                        # "the next pass takes the rest" asked, and the next pass would be this one again
                         self._poked.clear()
                     writes_held = held - deferred
                     return await self._applied_nothing(label, writes_held, taken, began, bound=deferred)
@@ -9022,6 +9025,26 @@ class CopyFollower:
         for listener in tuple(self._listeners):
             listener(label)
         self._checkpoint_when_due(0, {}, {}, {})
+
+    def _held_shape(self) -> tuple[int, int, frozenset[str]]:
+        """what the copy holds back, as a pass plans from it: the changes held by file name, the keys heard, and the
+        tables waiting for a file or a full. One count a table summed, never one a key.
+
+        Why (local run 18, 2026-12-08, ``diagnosis-copy-spins-past-bound-run18``): a pass past the bound that staged
+        nothing waits for what is heard next, but only when it changed none of these. One that did (a state's change
+        read from its file into keys heard, a table set waiting for a file its take found missing) plans differently
+        next time, so the next pass runs at once: a table that began waiting has its changes left out of the next
+        plan, and the state behind it is taken. Never a loop: with nothing heard, changes held only shrink, waits only
+        begin, and keys put back keep their count from one pass to the next.
+
+        :return: the changes held by file name, the keys heard, and the tables waiting
+        :rtype: tuple[int, int, frozenset[str]]
+        """
+        return (
+            sum(len(state.files_heard) for state in self._states.values()),
+            sum(state.heard_count for state in self._states.values()),
+            frozenset(name for name, state in self._states.items() if state.file_waits or state.full_after is not None),
+        )
 
     def _stalled_at_bound(self, deferred: frozenset[str], taken: Mapping[str, int]) -> None:
         """say, loudly, that a pass past the bound held states back and staged nothing, and count it
