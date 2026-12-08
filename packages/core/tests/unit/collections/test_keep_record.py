@@ -30,6 +30,8 @@ from threetears.core.collections.keep_record import (  # noqa: E402
     KeptRecordMissingError,
     cover_rows,
     decision_rows,
+    decode_run_keys,
+    encode_run_keys,
     instant_micros,
     keep_cover_schema,
     keep_decisions_schema,
@@ -212,6 +214,52 @@ def test_instants_convert_to_whole_microseconds_rounded() -> None:
         0,
     ]
     assert instant_micros(seconds).type == pa.int64()
+
+
+def test_a_null_group_and_a_null_instant_round_trip_through_the_record(db: Any) -> None:
+    """Flips if a run with no office or no data time cannot be written (both are key columns), or reads back as
+    anything but NULL."""
+    runs = _runs(2).set_column(2, "grp", pa.array([None, "pres"], pa.string()))
+    runs = runs.set_column(5, "instant", pa.array([_T0, None], pa.int64()))
+    decided = decision_rows(runs.append_column("kept", pa.array([True, False])), rule_version=1, decided_by="load:3")
+    assert decided.column("grp").to_pylist() == ["", "pres"]
+    assert decided.column("instant").to_pylist() == [_T0, 0]
+    assert decided.column("grp").null_count == 0 and decided.column("instant").null_count == 0
+    back = decode_run_keys(decided)
+    assert back.column("grp").to_pylist() == [None, "pres"]
+    assert back.column("instant").to_pylist() == [_T0, None]
+    assert encode_run_keys(back).equals(decided)
+
+
+@pytest.mark.parametrize(
+    ("column", "value", "kind"), [("grp", "", pa.string()), ("instant", 0, pa.int64())], ids=["grp", "instant"]
+)
+def test_a_real_empty_group_or_zero_instant_is_refused_on_the_way_in(column: str, value: Any, kind: Any) -> None:
+    """Flips if a real empty office or a real instant of 0 is stored: it would read back as NULL."""
+    runs = _runs(1)
+    runs = runs.set_column(runs.schema.get_field_index(column), column, pa.array([value], kind))
+    with pytest.raises(ValueError, match=f"real {column}"):
+        decision_rows(runs.append_column("kept", pa.array([True])), rule_version=1, decided_by="load:1")
+
+
+async def test_reads_decode_the_stored_null_group_and_instant(db: Any) -> None:
+    """Flips if a decision stored with the sentinels reads back with them rather than NULL."""
+    db.execute(
+        f"INSERT INTO {_DECISIONS} VALUES ('PA', 'lsf_feed_race', '', 'm1', 1, 0, 5, true, 1, 'load:1', 10, false)"
+    )
+    read = await read_decisions(_L3(db), _RECORD, "lsf_feed_race", "PA")
+    assert read.column("grp").to_pylist() == [None]
+    assert read.column("instant").to_pylist() == [None]
+
+
+async def test_a_null_group_is_asked_for_as_its_stored_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the heads read asks for a NULL group as NULL (no key matches it) rather than as its stored ''."""
+    asked = _Asked(DECISION_SCHEMA.empty_table())
+    monkeypatch.setattr(keep_record, "read_prefix_heads_arrow", asked)
+    groups = _groups("pres").set_column(2, "grp", pa.array([None], pa.string()))
+    await read_heads(object(), _RECORD, groups)
+    ((_, _, call),) = asked.calls
+    assert [column.to_pylist() for column in call["prefixes"].keys][2] == [""]
 
 
 # -- the refusal -------------------------------------------------------------------------------------------------------

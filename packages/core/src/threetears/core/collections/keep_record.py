@@ -27,6 +27,13 @@ Dropping too much would be missing data; no path here can do it, because every d
 every Arrow schema here (L3 declares no float column, and a whole number is an exact key that range-scans cleanly).
 The keep rule's float-seconds index converts once at the edge (:func:`instant_micros`).
 
+**A NULL group or instant is a stored sentinel** (lead ruling, 2026-12-08). Reports' feeds hold rows with no office
+(``grp``) and runs with no data time (``instant``), and both are key columns, which hold no NULL. One place encodes
+them: :func:`encode_run_keys` stores a NULL ``grp`` as the empty string and a NULL ``instant`` as 0, and refuses a real
+empty ``grp`` or a real instant of 0 (it would read back as NULL); :func:`decode_run_keys` turns them back. Every
+writer here (:func:`decision_rows`) and every reader (:func:`read_decisions`, :func:`read_heads`, :func:`read_spans`,
+and the groups they are asked for) goes through them, so the sentinels never leave this module.
+
 **Reads, each by key** (rows touched a change; never the table whole):
 
 - :func:`read_cover`: the table's cover rows by the prefix ``(tbl)``: the states covered, plus ``*``; at most 52 a
@@ -80,6 +87,8 @@ __all__ = [
     "KeptRecordMissingError",
     "cover_rows",
     "decision_rows",
+    "decode_run_keys",
+    "encode_run_keys",
     "instant_micros",
     "keep_cover_schema",
     "keep_decisions_schema",
@@ -148,6 +157,12 @@ _PAGE: Final = L3_RAIL_ROW_CAP - 1
 
 #: microseconds a second (:func:`instant_micros`)
 _MICROS: Final = 1_000_000
+
+#: what a NULL group is stored as in the record's key (:func:`encode_run_keys`)
+_NO_GROUP: Final = ""
+
+#: what a NULL instant is stored as in the record's key (:func:`encode_run_keys`)
+_NO_INSTANT: Final = 0
 
 #: neither record table is cached in a process's SQLite L1: only the writer reads them, by key from L3
 _EVICTION: Final = Declared(Policy.EVICTABLE, "read only by the LSF writer, by key from L3; never cached in an L1")
@@ -273,6 +288,49 @@ def instant_micros(seconds: Any) -> Any:
     return pc.round(pc.multiply(seconds.cast(pa.float64()), float(_MICROS))).cast(pa.int64())
 
 
+def encode_run_keys(rows: pa.Table) -> pa.Table:
+    """``rows`` as the record's key stores them: a NULL ``grp`` as the empty string, a NULL ``instant`` as 0 (each
+    column only where ``rows`` holds it). The one encoder: every write and every key a read asks for goes through it.
+
+    :param rows: rows holding ``grp``, ``instant`` or both (runs, decisions, groups)
+    :ptype rows: pyarrow.Table
+    :return: the rows, those columns encoded
+    :rtype: pyarrow.Table
+    :raises ValueError: when a real ``grp`` is the empty string or a real ``instant`` is 0: stored as they are, each
+        would read back as NULL
+    """
+    for name, sentinel, kind in (("grp", _NO_GROUP, pa.string()), ("instant", _NO_INSTANT, pa.int64())):
+        if name not in rows.column_names:
+            continue
+        column = rows.column(name)
+        if pc.any(pc.equal(column, pa.scalar(sentinel, kind))).as_py():
+            raise ValueError(
+                f"the keep record stores a NULL {name} as {sentinel!r}, so a real {name} of {sentinel!r} would read "
+                "back as NULL; it is refused"
+            )
+        rows = rows.set_column(rows.schema.get_field_index(name), name, pc.fill_null(column, pa.scalar(sentinel, kind)))
+    return rows
+
+
+def decode_run_keys(rows: pa.Table) -> pa.Table:
+    """``rows`` as read from the record's key, its sentinels NULL again: an empty ``grp`` and an ``instant`` of 0
+    (each column only where ``rows`` holds it). The one decoder: every read of the record goes through it.
+
+    :param rows: rows read from the record
+    :ptype rows: pyarrow.Table
+    :return: the rows, those columns decoded
+    :rtype: pyarrow.Table
+    """
+    for name, sentinel in (("grp", _NO_GROUP), ("instant", _NO_INSTANT)):
+        if name not in rows.column_names:
+            continue
+        column = rows.column(name)
+        stored = pc.equal(column, pa.scalar(sentinel, column.type))
+        decoded = pc.if_else(stored, pa.scalar(None, column.type), column)
+        rows = rows.set_column(rows.schema.get_field_index(name), name, decoded)
+    return rows
+
+
 async def read_cover(l3: Any, record: KeepRecord, table: str) -> pa.Table:
     """the cover rows of one table: each state the fill decided, and ``*``.
 
@@ -309,9 +367,10 @@ async def read_decisions(l3: Any, record: KeepRecord, table: str, state: str) ->
     :return: the decisions, ``DECISION_SCHEMA``
     :rtype: pyarrow.Table
     """
-    return await _paged(
+    read = await _paged(
         l3, record.decisions, _DECISIONS_KEY, _DECISION_TYPES, DECISION_SCHEMA, {"state": state, "tbl": table}
     )
+    return decode_run_keys(read)
 
 
 async def read_heads(l3: Any, record: KeepRecord, groups: pa.Table) -> pa.Table:
@@ -333,7 +392,7 @@ async def read_heads(l3: Any, record: KeepRecord, groups: pa.Table) -> pa.Table:
     if groups.num_rows == 0:
         return DECISION_SCHEMA.empty_table()
     heads = await read_prefix_heads_arrow(
-        l3, record.decisions, prefixes=_group_batch(groups), order_by=_RUN_ORDER, types=_DECISION_TYPES
+        l3, record.decisions, prefixes=_group_batch(encode_run_keys(groups)), order_by=_RUN_ORDER, types=_DECISION_TYPES
     )
     return _decisions(heads)
 
@@ -360,7 +419,7 @@ async def read_spans(l3: Any, record: KeepRecord, spans: pa.Table) -> pa.Table:
     read = await read_prefix_ranges_arrow(
         l3,
         record.decisions,
-        prefixes=_group_batch(spans),
+        prefixes=_group_batch(encode_run_keys(spans)),
         column="instant",
         lo=spans.column("lo").combine_chunks(),
         hi=spans.column("hi").combine_chunks(),
@@ -395,7 +454,9 @@ def decision_rows(runs: pa.Table, *, rule_version: int, decided_by: str) -> pa.T
     if missing:
         raise ValueError(f"a decision names its run and whether it is kept; the runs lack {missing}")
     count = runs.num_rows
-    stamped = runs.select(needed).append_column("rule_version", pa.repeat(pa.scalar(rule_version, pa.int32()), count))
+    stamped = encode_run_keys(runs.select(needed)).append_column(
+        "rule_version", pa.repeat(pa.scalar(rule_version, pa.int32()), count)
+    )
     stamped = stamped.append_column("decided_by", pa.repeat(pa.scalar(decided_by, pa.string()), count))
     return stamped.cast(DECISION_SCHEMA)
 
@@ -487,11 +548,11 @@ def _group_batch(rows: pa.Table) -> KeyBatch:
 
 
 def _decisions(read: pa.Table) -> pa.Table:
-    """a read's decisions in ``DECISION_SCHEMA``'s columns and types.
+    """a read's decisions in ``DECISION_SCHEMA``'s columns and types, their stored sentinels NULL again.
 
     :param read: the read's rows
     :ptype read: pyarrow.Table
     :return: the decisions
     :rtype: pyarrow.Table
     """
-    return read.select(DECISION_SCHEMA.names).cast(DECISION_SCHEMA)
+    return decode_run_keys(read.select(DECISION_SCHEMA.names).cast(DECISION_SCHEMA))
