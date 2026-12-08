@@ -577,3 +577,48 @@ class CountedTableRows:
             pages=[ChangePage(ROWS, TABLE_ROWS, _table_rows(applied, self.sources, "whole"))],
             whole=frozenset({TABLE_ROWS}),
         )
+
+
+#: :class:`ThinsSettledRuns`' derived table: a row a (state, run) of its source, the run's rows
+SETTLED_RUNS = pa.schema([pa.field("state", pa.string()), pa.field("run_id", pa.int64()), pa.field("rows", pa.int64())])
+
+
+@dataclass(frozen=True, slots=True)
+class ThinsSettledRuns:
+    """derives, from each change's rows of ``source``, a row a (state, run) into ``table`` (a derived per-run table,
+    as reports' ``lsf_settle_runs``); and when a change's rows of ``source`` hold run ``at``, lets go of ``thin``'s
+    runs of ``table`` in the touched states, found by :meth:`AppliedTables.table`'s ``runs`` (a thinning step).
+
+    :ivar source: the table whose changes are settled
+    :ivar table: the derived table (:data:`SETTLED_RUNS`)
+    :ivar thin: the runs let go
+    :ivar at: the run whose arrival lets them go
+    """
+
+    source: str
+    table: str
+    thin: tuple[int, ...]
+    at: int
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the change's runs settled, and the thinned runs let go.
+
+        :param applied: what the change did, the version with it applied
+        :ptype applied: AppliedTables
+        :return: the derived pages and the let-go rows
+        :rtype: DerivedPages
+        """
+        rows = applied.rows.get(self.source)
+        if rows is None or not rows.num_rows:
+            return DerivedPages()
+        counted = rows.group_by(["state", "run_id"]).aggregate([("run_id", "count")])
+        settled = pa.table(
+            {"state": counted["state"], "run_id": counted["run_id"], "rows": counted["run_id_count"]},
+            schema=SETTLED_RUNS,
+        )
+        let_go: list[LetGoRows] = []
+        if pc.any(pc.equal(rows["run_id"], self.at)).as_py():
+            held = applied.table(self.table, scopes=applied.touched, runs=pa.array(self.thin, pa.int64()))
+            if held.num_rows:
+                let_go.append(LetGoRows(self.table, held.select(["state", "run_id"])))
+        return DerivedPages(pages=[ChangePage(ROWS, self.table, settled)], let_go=let_go)

@@ -527,18 +527,31 @@ class AppliedTables:
     rules: Mapping[str, PartRule] = EMPTY
     schemas: Mapping[str, pa.Schema] = EMPTY
 
-    def table(self, table: str, scopes: Collection[str] | None = None) -> pa.Table:
+    def table(self, table: str, scopes: Collection[str] | None = None, runs: pa.Array | None = None) -> pa.Table:
         """a table's rows as the version holds them with the change applied: its parts as the change leaves them,
         mapped (never read into this process's memory but for the parts the change wrote).
+
+        With ``runs`` (a per-run table's), only those runs' rows, read from only the parts whose run lists name one of
+        them (``design-copy-writes-only-what-changed.md`` 2.7, order C7): each asked state's per-run parts are found by
+        their footer lists (:func:`_parts_naming_runs`), never by the run range a name carries, and no other part is
+        mapped. A pack, and a split table's one part, are mapped and filtered as for ``scopes``.
+
+        WHY: a product's retention (reports' settle) lets go of a few runs of a state, yet read the whole touched state
+        to find their rows: every part of it mapped, each run's rows then filtered out of all of them.
 
         :param table: the table
         :ptype table: str
         :param scopes: the scope values' part names whose rows are read (:attr:`touched`, say) of a split table; a
             table held as one part by its rule is read whole. None for every row
         :ptype scopes: Collection[str] | None
+        :param runs: the runs whose rows are read, of a table with a run column (``PartRule.run_column``); None for
+            every run
+        :ptype runs: pa.Array | None
         :return: the rows, in the table's schema
         :rtype: pa.Table
         :raises KeyError: for a table the copy does not hold
+        :raises ValueError: for ``runs`` of a table with no run column, or a per-run part of an asked state that
+            carries no run list (:func:`_refused_listless`)
         """
         schema = self.schemas[table]
         rule = self.rules[table]
@@ -547,6 +560,23 @@ class AppliedTables:
         else:
             held = _parts_of(self.files, table)
         wanted = None if scopes is None or not rule.split else frozenset(scopes)
+        asked: pa.Array | None = None
+        listed: frozenset[str] | None = None
+        if runs is not None:
+            if rule.run_column is None:
+                raise ValueError(f"{table} holds no run column, so its rows are not read by run")
+            asked = pc.unique(pc.cast(runs, pa.int64()).drop_null())
+            if rule.split:
+                # each asked state (every held state for no scopes) paired with each asked run: one pair a state and run
+                states = sorted(
+                    wanted if wanted is not None else {s for part in held if (s := tier_scope(part)) is not None}
+                )
+                listed = _parts_naming_runs(
+                    rule,
+                    held,
+                    pa.array(np.repeat(np.array(states, dtype=object), len(asked)), pa.string()),
+                    pa.array(np.tile(asked.to_numpy(), len(states)), pa.int64()),
+                )
         chunks: list[pa.Table] = []
         for part, source in sorted(held.items()):
             # a pack holds many scopes, and so does a split table's one part (it crossed the floor and is re-cut by its
@@ -554,9 +584,13 @@ class AppliedTables:
             many = is_pack(part) or part == WHOLE_PART
             if wanted is not None and not many and _scope_part(part) not in wanted:
                 continue
+            if listed is not None and not many and tier_scope(part) is not None and part not in listed:
+                continue
             rows = source if isinstance(source, pa.Table) else _map(source, schema)
             if wanted is not None and many:
                 rows = rows.filter(pc.is_in(parts_of_keys(rule, rows), value_set=pa.array(sorted(wanted), pa.string())))
+            if asked is not None:
+                rows = rows.filter(pc.is_in(pc.cast(rows[str(rule.run_column)], pa.int64()), value_set=asked))
             chunks.append(rows.select(schema.names).cast(schema))
         return pa.concat_tables(chunks) if chunks else schema.empty_table()
 
@@ -1513,52 +1547,6 @@ def _named_pairs(pairs: _RunPairs, names: Sequence[str], chosen: np.ndarray) -> 
     return named
 
 
-def _held_tiers(
-    tiers: Sequence[tuple[int, int, str]],
-) -> tuple[np.ndarray, np.ndarray]:
-    """a scope's held tiers' first and last runs, as NumPy, by first run."""
-    return (
-        np.array([tier[0] for tier in tiers], dtype=np.int64),
-        np.array([tier[1] for tier in tiers], dtype=np.int64),
-    )
-
-
-def _covered(runs: np.ndarray, firsts: np.ndarray, lasts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """each run's held tier (the last whose first run is at or before it) and whether that tier covers it."""
-    found = np.searchsorted(firsts, runs, side="right") - 1
-    covered = found >= 0
-    covered[covered] = runs[covered] <= lasts[found[covered]]
-    return found, covered
-
-
-def _run_parts(scopes: pa.Array, runs: pa.Array, held: Collection[str]) -> pa.Array:
-    """each (scope value, run)'s held tier: the one covering the run; null for a run no held tier covers, and for a
-    null scope (a key the copy never held). The tiers found by a search a scope over their first runs, NumPy.
-
-    :param scopes: each row's scope value as text (null for none)
-    :ptype scopes: pa.Array
-    :param runs: each row's run
-    :ptype runs: pa.Array
-    :param held: the table's held parts
-    :ptype held: Collection[str]
-    :return: each row's part
-    :rtype: pa.Array
-    """
-    pairs = _run_pairs(scopes, runs)
-    tiers = _tiers(held)
-    names: list[str] = []
-    chosen = np.full(len(pairs.runs), -1, dtype=np.int64)
-    for at, scope in enumerate(pairs.scopes):
-        start, end = int(pairs.bounds[at]), int(pairs.bounds[at + 1])
-        own = tiers.get(scope, ())
-        if scope == _NO_SCOPE or not own:
-            continue
-        found, covered = _covered(pairs.runs[start:end], *_held_tiers(own))
-        chosen[start:end] = np.where(covered, len(names) + found, -1)
-        names.extend(name for _, _, name in own)
-    return _named_pairs(pairs, names, chosen)
-
-
 def _whole_run_parts(scopes: pa.Array, runs: pa.Array, row_bytes: float) -> pa.Array:
     """each row's part of a whole change (nothing held): the parts the shared planner cuts its scope's runs into
     (:func:`_whole_tiers`).
@@ -1751,6 +1739,56 @@ def _refused_listless(table: str, part: str) -> ValueError:
         f"{table}'s per-run part {part!r} carries no run list in its footer: every per-run part the copy writes or "
         "adopts carries one (copy_parts.with_run_list), so the copy refuses it rather than read its state to rebuild one"
     )
+
+
+def _parts_naming_runs(rule: PartRule, held: Mapping[str, Any], scopes: pa.Array, runs: pa.Array) -> frozenset[str]:
+    """the per-run parts of a split table whose run lists name one of the asked (scope, run) pairs: each asked state's
+    run index (the union of its parts' footer lists, ``design-copy-writes-only-what-changed.md`` 2.1) read from the
+    footers alone, so a run's rows are found in every part holding them, wherever they sit (2.7). No page of rows is
+    read, and no part is found by the run range its name carries: arrival parts' ranges overlap (order C5), so the
+    part a range covers is not the part holding a run.
+
+    A held part given as rows (a part a change wrote, :attr:`AppliedTables.parts`) is matched by its own run column;
+    a part file by its footer list, and one with no list is refused (:func:`_refused_listless`). A null scope names no
+    part. Python objects one a state and one a part; rows and runs Arrow and NumPy.
+
+    :param rule: the table's rule, split and per run
+    :ptype rule: PartRule
+    :param held: the table's held parts, files or rows, by name (read-only)
+    :ptype held: Mapping[str, Any]
+    :param scopes: each asked pair's scope part name (null for none)
+    :ptype scopes: pa.Array
+    :param runs: each asked pair's run
+    :ptype runs: pa.Array
+    :return: the parts holding an asked pair's run in its state
+    :rtype: frozenset[str]
+    :raises ValueError: for a per-run part file of an asked state that carries no run list
+    """
+    if not len(scopes):
+        return frozenset()
+    pairs = _run_pairs(scopes, runs)
+    by_scope: dict[str, list[str]] = {}  # function-local: each state's per-run parts, one entry a part
+    for part in held:
+        scope = tier_scope(part)
+        if scope is not None:
+            by_scope.setdefault(scope, []).append(part)
+    found: list[str] = []  # function-local: one entry a part
+    for at, scope in enumerate(pairs.scopes):
+        if scope == _NO_SCOPE:
+            continue
+        asked = pairs.runs[int(pairs.bounds[at]) : int(pairs.bounds[at + 1])]
+        for part in sorted(by_scope.get(scope, ())):
+            source = held[part]
+            if isinstance(source, pa.Table):
+                listed = np.asarray(pc.cast(source.column(str(rule.run_column)), pa.int64()).to_numpy(), dtype=np.int64)
+            else:
+                listing = _run_list_at(Path(source))
+                if listing is None:
+                    raise _refused_listless(rule.table, part)
+                listed = listing.column("run").to_numpy()
+            if np.isin(listed, asked).any():
+                found.append(part)
+    return frozenset(found)
 
 
 def _indexed(
@@ -3284,11 +3322,10 @@ class _ScannedPart:
 @dataclass(frozen=True, slots=True)
 class _Scanned:
     """a table's part files, each scanned once before any is written: what the cut needs of the whole table (a row's
-    bytes over it, each scope's size and the runs' times), a part's rows at a time."""
+    bytes over it and each scope's size), a part's rows at a time. No run's time is collected here: the copy's run
+    lists carry their own (order C6), and the merges read the :class:`RunTimes` table from the version they merge."""
 
     parts: tuple[_ScannedPart, ...]
-    #: each scope's runs as the merges see them, when the table is the one :class:`RunTimes` names; else None
-    times: Mapping[str, pa.Table] | None
     #: per-run pieces taken as is whose run list was read from their side file's footer (:func:`_side_run_list`)
     lists_from_side: int = 0
     #: per-run pieces taken as is whose run list was made from their own run column (an older writer's piece with no
@@ -3366,9 +3403,6 @@ def _store_part_file(
     # state: a part of another shape would be re-cut by the next change (_misshapen)
     if not rule.split or (rule.run_column is None) != (scope is None) or tables.packing(table):
         return None
-    if tables.run_times is not None and tables.run_times.table == table:
-        # the merges read this table's runs' times from its rows, which are verified before any is read
-        return None
     body, digest = unverified_volume_body(Path(file))
     try:
         reader = ipc.open_file(pa.BufferReader(body))
@@ -3403,19 +3437,16 @@ def _store_part_file(
 
 def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]], *, adopting: bool = False) -> _Scanned:
     """each part file of a table's whole change checked (its checksum, its rows' count) and looked at once: its scopes,
-    its bytes, whether its writer ordered it by the table's key, and, for the table :class:`RunTimes` names, its runs'
-    times. Mapped, a part's columns are the volume's pages; a zstd part (an older writer's) is decoded and let go.
+    its bytes, and whether its writer ordered it by the table's key. Mapped, a part's columns are the volume's pages; a zstd part (an older writer's) is decoded and let go.
 
     With ``adopting`` (the job's result can take a file's bytes, ``WriteStep.copy``), a file written as the copy's
     store holds a part (:func:`_store_part_file`) is judged from its footer alone and taken as is by
     :func:`_loaded_as_is`; its checksum is verified as it is copied.
 
-    :raises ValueError: when a part holds other rows than its manifest says, or a scope value is in two parts
+    :raises ValueError: when a part holds other rows than its manifest says
     """
     rule, schema = tables.rules[table], tables.schemas[table]
-    spec = tables.run_times if tables.run_times is not None and tables.run_times.table == table else None
     found: list[_ScannedPart] = []
-    times: dict[str, pa.Table] = {}  # function-local: each scope's runs, a part's at a time
     from_side = from_rows = 0
     for _, page in pages:
         for file, count, ranges, checked, as_part, side in _part_files(page):
@@ -3441,15 +3472,9 @@ def _scanned(tables: _Tables, table: str, pages: Sequence[tuple[str, pa.Table]],
             found.append(
                 _ScannedPart(file, count, body, tuple(sorted(scopes)), rows.nbytes, ordered, ranges, rows.num_rows)
             )
-            if spec is not None and rows.num_rows:
-                for scope, runs in _runs_by_scope(rows, spec).items():
-                    if scope in times:
-                        raise ValueError(f"{table}'s scope {scope} is in two of its full's parts")
-                    times[scope] = runs
     first = {part.file: part.scopes[0] if part.scopes else "" for part in found}
     return _Scanned(
         parts=tuple(sorted(found, key=lambda part: first[part.file])),
-        times=None if spec is None else frozen(times),
         lists_from_side=from_side,
         lists_from_rows=from_rows,
     )
@@ -4064,8 +4089,16 @@ def _let_go_parts(
 def _let_go_split_parts(
     rule: PartRule, gone: pa.Table, held: Mapping[str, Path], files: Mapping[str, Any], table: str
 ) -> frozenset[str]:
-    """:func:`_let_go_parts` for a split table's cut parts: by scope column (and run), else locator, a packed scope's
-    pack among them; every part when the rows name no scope."""
+    """:func:`_let_go_parts` for a split table's cut parts: by scope column, else locator, a packed scope's pack among
+    them; every part when the rows name no scope. Rows naming the run column too (a per-run table's) find their parts
+    by their states' run index (:func:`_parts_naming_runs`, ``design-copy-writes-only-what-changed.md`` 2.7, order
+    C7): only the parts whose footer lists name a let-go run of their state are mapped and matched.
+
+    **Why by run list, never by run range** (run 16, 2026-12-07): since order C5 a new run, and a key of a held run no
+    part holds, lands in an arrival part whose range overlaps the state's other parts. The let-go found a run's part
+    as the one tier whose range covered it, so a run held both in a range-named part and in an arrival part kept the
+    rows of the part it did not find, past their retention; and when the run sat elsewhere the covering part was
+    mapped and matched for nothing."""
     columns = set(gone.column_names)
     scopes: pa.Array | None = None
     if rule.scope_column in columns:
@@ -4075,13 +4108,17 @@ def _let_go_split_parts(
     if scopes is None:
         return frozenset(held)
     index = _index_of(files, table)
-    if rule.run_column is not None and rule.run_column in columns:
-        names = _routed(_run_parts(scopes, gone[rule.run_column].combine_chunks(), held), scopes, index)
-        return frozenset(pc.unique(names.drop_null()).to_pylist()) & frozenset(held)
-    named = frozenset(pc.unique(scopes.drop_null()).to_pylist())
+    named = frozenset(pc.unique(scopes.drop_null()).to_pylist())  # one a state
     packs = index.filter(pc.is_in(index[_INDEX_SCOPE], value_set=pa.array(sorted(named), pa.string())))
-    own = {part for part in held if not is_pack(part) and _scope_part(part) in named}
-    return frozenset(own | set(packs[_INDEX_PACK].to_pylist())) & frozenset(held)
+    packed = frozenset(packs[_INDEX_PACK].to_pylist())  # one a pack
+    if rule.run_column is not None and rule.run_column in columns:
+        # a packed scope's rows are in its pack, whatever their run: the pack is matched, never routed by run
+        unpacked = pc.invert(pc.fill_null(pc.is_in(scopes, value_set=packs[_INDEX_SCOPE].combine_chunks()), False))
+        runs = gone[rule.run_column].combine_chunks()
+        own = _parts_naming_runs(rule, held, scopes.filter(unpacked), runs.filter(unpacked))
+        return (own | packed) & frozenset(held)
+    own = frozenset(part for part in held if not is_pack(part) and _scope_part(part) in named)
+    return (own | packed) & frozenset(held)
 
 
 def _let_go_table(tables: _Tables, table: str, gone: pa.Table, files: Mapping[str, Any], result: _Result) -> int:
@@ -4099,6 +4136,7 @@ def _let_go_table(tables: _Tables, table: str, gone: pa.Table, files: Mapping[st
     emptied: list[str] = []
     for part in sorted(_let_go_parts(rule, gone, held, files, table)):
         rows = _map(held[part], schema)
+        result.read += 1
         hits = rows_named(rows, gone, columns)
         if not len(hits):
             continue
@@ -4191,6 +4229,7 @@ def _let_go_job(context: JobContext, plan: _LetGoPlan) -> _Outcome:
         pack_due=due,
         lost=lost,
         tables=result.figures(),
+        read=result.read,
     )
 
 
@@ -4316,6 +4355,8 @@ def _log_let_go(version: str, outcome: _Outcome) -> None:
                 "after_version": version,
                 "written_bytes": outcome.written_bytes,
                 "parts": len(outcome.parts),
+                # held parts the let-go mapped and matched (order C7: only those whose run lists name a let-go run)
+                "parts_read": outcome.read,
                 "rows_lost": dict(outcome.lost),
                 "written_by_table": _by_table(outcome.tables),
             }
