@@ -76,8 +76,9 @@ from threetears.core.keyed.prefix_bounds import read_prefix_heads_arrow, read_pr
 from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.tenancy import TENANT_BY_SCHEMA
 
+#: the exported surface: what a product or another module calls. COVER_SCHEMA, the cover reads' answer, is not
+#: exported: no caller outside this module names it.
 __all__ = [
-    "COVER_SCHEMA",
     "DECISION_SCHEMA",
     "GROUP_SCHEMA",
     "RUN_SCHEMA",

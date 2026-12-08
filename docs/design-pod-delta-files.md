@@ -674,6 +674,49 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     ahead (a write that began between the pass's two stamp reads, a key whose state is only in its row and not named
     there, keys of no epoch, a clear's keys of a held state, a failed pass), at most a pass's keys and parked as before;
     and a waiting table's keys read up to its missing file. None grows with the epochs behind.
+60. **A rebuild reads only kept rows** (2026-12-08; build plan `build-plan-rebuild-reads-only-kept-rows` in
+    reports). **Bottom line:** a rebuild of a feed table now reads a small record of which runs the keep rule keeps,
+    then only those runs' rows, by key. Rows read at a cold start drop from 48.6M to about 16.0M, plus at most about
+    1.1M record rows (run 18 data). If a state's record cannot be trusted, the rebuild refuses and names the command
+    that fills it; it never reads the state whole.
+    **Before:** a rebuild (a lost or empty volume, a newly folded table, a reset) read every row the table holds in
+    L3 and let the keep rule drop most of them in the fold. Run 18: 48.6M rows read at a cold start, about 16.0M of
+    them kept. Run 19: 48,247,186 rows in 1,344.9 s.
+    **What changes:** the product declares two small versioned tables (`keep_record.keep_decisions_schema`,
+    `keep_cover_schema`) and names them in a `KeepRecord`. The decisions hold one row per (state, table, group,
+    model, rule, instant, run), each saying whether the rule keeps that run. They are insert-only: a decision that
+    turns a kept run to let go is a newer version of the same key, and the newest wins. Every LSF load writes its
+    decisions under its own write version, beside its rows. A rule opts in by `version > 0` and four parts:
+    `run_columns`, `runs_of`, `decide` and `kept_prefixes`. Given `DeltaFolds(..., kept_record=...)`, the rebuild of
+    such a table reads, per state: its decisions by the key prefix (state, table); the kept ones at the rule's
+    current version; then the rows of those runs by key (`keyed.prefix_pages.read_prefix_pages_arrow`). The publish
+    step still applies the keep rule to what it read, so the full is exact. Run 18 sizes: 538,566 decisions at rest
+    for the six feeds, 45,231 kept; a load writes 518 to 4,681 new decisions plus 74 to 292 that turn kept to let go,
+    under 1% of its rows. A load finds the decisions it needs by two keyed reads (`read_heads`: each group's newest;
+    `read_spans`: each group's decisions inside its young window), built on two shared keyed reads
+    (`keyed.prefix_bounds`), at most 1,000 groups a statement, so they do not grow with the night.
+    **Why a decision is safe even when wrong in one direction:** the rule never keeps a run it once let go, and a
+    decision made from part of a group's runs can only keep too much, never drop too much. Too much costs rows read
+    at a rebuild, and the publish fixes the full. Dropping too much would be missing data, and no path here does it.
+    **The refusal:** a state that holds rows refuses its rebuild (`KeptRecordMissingError`) when the fill has not
+    covered it, covered it at another rule version, or it holds no kept run (every state keeps at least its newest,
+    so none means the record was lost). The message names the table, the state, why, and the fill command. The
+    rebuild fails as any failed read does: logged at ERROR, counted `delta_fold_rebuilds_total{outcome="refused"}`,
+    tried again after the recheck wait. Loads and the fill keep writing. So a pod that starts on an empty volume
+    refuses to rebuild a record table until the fill has run.
+    **The fill** (`keep_fill.fill_decisions`): hand-run, never on a start or load path. It reads each state's rows
+    once, by key, only the columns the rule names, decides in worker processes, writes every state's decisions, then
+    the cover rows last. Until the cover lands, the rebuild trusts only the old cover or refuses: the record is built
+    beside and swapped whole. Run twice, it writes the same decisions.
+    **A missing group or time:** the record's key holds no NULL, but some feed rows have no group (office) or no time.
+    They are stored as group `""` and instant `0`, and only through the one pair `keep_record.encode_run_keys` and
+    `decode_run_keys`; a real `""` group or `0` instant is refused. Instants are whole microseconds (BIGINT), converted
+    once from the keep index's float seconds (`instant_micros`).
+    **Open item:** the shared keyed binder sends a set of values as one text split back in SQL. A versioned read judges
+    that split outside its newest-version step today (`keys._key_only` does not know the spelling), so it would read
+    every version of the state before narrowing. Until `_key_only` knows it, the kept read binds its run set as a list,
+    in one place inside `prefix_pages` (`_set_condition`). The set is a state's kept runs of one table, about 150 at
+    run 18, never one a row.
 
 ## How it works
 

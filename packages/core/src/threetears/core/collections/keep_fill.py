@@ -52,7 +52,9 @@ from threetears.core.keyset import keyset_scope_pages, keyset_scope_values
 from threetears.core.process_workers import ProcessWorkers
 from threetears.observe import get_logger
 
-__all__ = ["EVERY_STATE_COVER", "FillReport", "decide_job", "fill_decisions", "runs_job"]
+#: the exported surface: what a product calls. EVERY_STATE_COVER and the two worker jobs stay importable (the workers
+#: pickle the jobs by name) but are not exported: no caller outside this module uses them.
+__all__ = ["FillReport", "fill_decisions"]
 
 log = get_logger(__name__)
 

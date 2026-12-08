@@ -22,6 +22,7 @@ pc = pytest.importorskip("pyarrow.compute")
 duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.collections import keep_fill  # noqa: E402
+from threetears.core.collections.copy_key_work import from_ipc  # noqa: E402
 from threetears.core.collections.delta_fold import FoldedTable  # noqa: E402
 from threetears.core.collections.delta_keep import DeltaKeepRule  # noqa: E402
 from threetears.core.collections.keep_fill import FillReport, fill_decisions  # noqa: E402
@@ -186,7 +187,7 @@ class _Workers:
     async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
         require_plain(args, what=job.__name__)
         if job is keep_fill.runs_job:
-            self.events.seen.append(("runs_job", keep_fill.from_ipc(args[2]).num_rows))
+            self.events.seen.append(("runs_job", from_ipc(args[2]).num_rows))
         else:
             self.events.seen.append((job.__name__, None))
         answer = job(*args)
