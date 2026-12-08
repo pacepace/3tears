@@ -54,6 +54,10 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   and the callbacks are given the full `CutKey`. A set nested under the name given (`<sets>/<more>`) is followed too.
   `LandedFollow.follows(set_name)` and `.sets` say which; `FakeKvBucket.watched_prefixes` lists the open prefix
   watches.
+- `CutClaims.on_outcome(hook)` answers a remover (that registration only; a second call does nothing), and
+  `LandedFollow.close()` removes the follow's own hook. `CutClaims.live(cut, with_times=)` reads the cut's live chain
+  through the claims' listing, so a follower's `landed` callback needs no writer of its own (`listed(cut)` answers
+  positions and the version only, not the chain an index takes).
 - `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
   advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
   own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the

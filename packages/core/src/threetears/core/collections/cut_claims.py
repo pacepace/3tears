@@ -82,7 +82,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, ClassVar, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
 from threetears.core.collections.delta_list import RecordedPosition
@@ -375,7 +375,7 @@ class CutClaims:
         """
         return self._landed
 
-    def on_outcome(self, hook: Callable[[CutOutcome], None]) -> None:
+    def on_outcome(self, hook: Callable[[CutOutcome], None]) -> Callable[[], None]:
         """call ``hook`` with every claim's outcome, as the claim ends, before :meth:`claim` returns. For a follower of
         the set (``landed_cuts.LandedFollow``) that must know, at the moment, which cuts this process skipped: the
         claim's end is pushed to it, and a skip it learned of late could miss the end. It runs on the loop, so it must
@@ -383,10 +383,25 @@ class CutClaims:
 
         :param hook: called with each outcome
         :ptype hook: Callable[[CutOutcome], None]
-        :return: None
-        :rtype: None
+        :return: a remover: called, ``hook`` is called no more (this registration only, once; again, nothing)
+        :rtype: Callable[[], None]
         """
         self._outcome_hooks = (*self._outcome_hooks, hook)
+        registered = [True]
+
+        def remove() -> None:
+            # this registration alone: the first entry that is this very hook, so a hook given twice stays once
+            if not registered[0]:
+                return
+            registered[0] = False
+            hooks = list(self._outcome_hooks)
+            for at, held in enumerate(hooks):
+                if held is hook:
+                    del hooks[at]
+                    break
+            self._outcome_hooks = tuple(hooks)
+
+        return remove
 
     async def standing(self, cut: CutKey) -> CutStanding:
         """where ``cut`` stands, read from its listing on the volume (``live.json`` alone, no data file opened).
@@ -400,7 +415,8 @@ class CutClaims:
 
     async def listed(self, cut: CutKey) -> tuple[CutStanding, int | None]:
         """where ``cut`` stands and the version its listing names, from one read of ``live.json`` (no data file
-        opened, no lease taken).
+        opened, no lease taken). Positions and the version only: a follower's ``landed`` callback that hands the cut's
+        chain to an index reads it with :meth:`live` instead.
 
         :param cut: the cut
         :ptype cut: CutKey
@@ -410,6 +426,21 @@ class CutClaims:
         """
         positions = await self._listing.live_positions(cut.set_name, cut.cut)
         return standing_of(positions), None if positions is None else positions.version
+
+    async def live(self, cut: CutKey, *, with_times: bool = False) -> Mapping[str, Any] | None:
+        """the cut's live chain, read by name through the claims' own listing
+        (:meth:`~threetears.core.collections.file_sets.FileSetWriter.live`: ``live.json``, and its time index with
+        ``with_times``). For a follower's ``landed`` callback (``landed_cuts.LandedFollow``), so it hands the landed
+        chain to its index through the claims it already holds, with no listing of its own.
+
+        :param cut: the cut
+        :ptype cut: CutKey
+        :param with_times: add the cut's time index under ``times``, from the same read
+        :ptype with_times: bool
+        :return: ``{version, data_time, files}`` (and ``times``), or None before the cut's first full
+        :rtype: Mapping[str, Any] | None
+        """
+        return await self._listing.live(cut.set_name, cut.cut, with_times=with_times)
 
     async def claim(self, cut: CutKey, wanted: CutPosition, *, advance: Advance) -> CutOutcome:
         """claim ``cut`` and, held, bring its files to ``wanted`` through ``advance``; skip it when another pod holds

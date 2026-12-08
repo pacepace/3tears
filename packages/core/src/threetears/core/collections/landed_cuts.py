@@ -279,7 +279,8 @@ class LandedFollow:
     - ``held(cut)``: answer the version this replica's index names for the cut (None: none). Read-only and quick; may
       be called from the follow's task at any time, also while a pass runs.
     - ``landed(cut, version)``: a note is above what ``held`` answered: read that one cut's listing and hand it to the
-      index (after which ``held`` answers at least ``version``). May raise: that cut fails loudly, the follow goes on.
+      index (after which ``held`` answers at least ``version``); ``claims.live(cut, with_times=)`` reads it, so the
+      consumer needs no listing of its own. May raise: that cut fails loudly, the follow goes on.
     - ``reclaim(cut)``: a cut this replica skipped came back: claim it in the next pass, through the same ``claims``,
       with that pass's ``advance`` and wanted position. Called once per ended claim that did not land what the skip
       wanted, from the follow's task; it must not block, await or do the work (record the cut, wake the pass).
@@ -332,7 +333,17 @@ class LandedFollow:
         self._tasks: set[asyncio.Task[None]] = set()
         self._caught_up: set[str] = set()
         self._running = False
-        claims.on_outcome(self._claimed)
+        # hooked at construction, not in run(), so a skip pushed before run() is recorded (settled at the catch-up)
+        self._unhook = claims.on_outcome(self._claimed)
+
+    def close(self) -> None:
+        """stop hearing the claims' outcomes (``CutClaims.on_outcome``'s remover), for a follow given up for good
+        while its claims live on; cancel :meth:`run` first. Called again, nothing.
+
+        :return: nothing
+        :rtype: None
+        """
+        self._unhook()
 
     @property
     def sets(self) -> str:

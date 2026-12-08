@@ -20,7 +20,7 @@ from typing import cast
 import pytest
 
 from packages.core.tests.unit.collections.landed_world import SET, Replica, World, cut, following, until, world
-from threetears.core.collections.cut_claims import CutClaims, CutKey, cut_lease_key
+from threetears.core.collections.cut_claims import CutClaims, CutKey, CutOutcome, cut_lease_key
 from threetears.core.collections.landed_cuts import LandedFollow
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.nats.errors import KvConfigMismatch, KvError
@@ -412,3 +412,36 @@ async def test_a_follow_of_sets_with_an_empty_segment_is_refused(tmp_path: Path)
         for sets in ("items//counts", "items/", "/items"):
             with pytest.raises(ValueError, match="plain and '/'-joined"):
                 b.follow(sets)
+
+
+async def test_an_outcome_hook_removed_is_called_no_more_and_a_closed_follow_records_no_skip(tmp_path: Path) -> None:
+    async with world(tmp_path) as at:
+        await at.list_at(cut("TX"), {"items": "i:1"})
+        b = Replica("pod-b", at)
+        heard: list[CutOutcome] = []
+        remove = b.claims.on_outcome(heard.append)
+        follow = b.follow()
+        follow.close()
+        handle = await Replica("pod-a", at).lease.acquire(cut_lease_key(cut("TX")), ttl_seconds=30, max_wait_seconds=0)
+        await b.pass_over({cut("TX"): _WANTED})
+        remove()
+        remove()
+        follow.close()
+        await b.pass_over({cut("TX"): _WANTED})
+        await handle.release()
+        # the closed follow was told of neither skip, so its catch-up has nothing to settle
+        async with following(b, follow):
+            await asyncio.sleep(0.05)
+    assert [outcome.outcome.value for outcome in heard] == ["held_elsewhere"], "a removed hook was called"
+    assert b.ended(cut("TX")) == ["held_elsewhere", "held_elsewhere"], "removing one hook removed another"
+    assert b.reclaimed == [], "a closed follow settled a skip"
+
+
+async def test_the_claims_read_a_cut_s_live_chain_for_a_landed_callback(tmp_path: Path) -> None:
+    async with world(tmp_path) as at:
+        await at.list_at(cut("TX"), {"items": "i:1"}, _WANTED)
+        b = Replica("pod-b", at)
+        live = await b.claims.live(cut("TX"), with_times=True)
+        absent = await b.claims.live(cut("PA"))
+    assert live is not None and live["version"] == 1 and "times" in live
+    assert absent is None
