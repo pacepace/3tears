@@ -228,6 +228,7 @@ from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSche
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
+from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import ArrowL3Reader
@@ -4807,43 +4808,39 @@ def _refusals(error: BaseException) -> tuple[KeptRecordMissingError, ...]:
     return ()
 
 
-def _prefix_reads(prefixes: Any) -> list[tuple[dict[str, Any], list[Any]]]:
+def _prefix_reads(prefixes: Any) -> list[tuple[dict[str, Any], Any]]:
     """a state's kept runs' key prefixes (a rule's :meth:`~threetears.core.collections.delta_keep.DeltaKeepRule.
     kept_prefixes`: ``run_id`` first, then key columns that follow it, null for every value) as keyed reads: one a
     distinct set of the columns past the run, each pinning those of them not null, and the set of runs it holds.
 
-    The runs are a Python list because the shared keyset helper binds a set filter as one array parameter it builds
-    with ``list()`` (:func:`~threetears.core.keyset.keyset_arrow_pages`' ``where_any``, as a split read's states): one
-    value a kept run of the state, about 150 at run 18's 45,231 kept decisions over six tables and 51 states, never
-    one a row. The sets past the run are few (reports: a whole run, or the needle's 15-minute window).
+    The runs stay an Arrow array, handed to the shared prefix read
+    (:func:`~threetears.core.keyed.prefix_pages.read_prefix_pages_arrow`), which binds them as one parameter: about 150 a state at run 18's 45,231 kept
+    decisions over six tables and 51 states, never a Python object a run. The pins are Python values, one a column a
+    set past the run, and those sets are few (reports: a whole run, or the needle's 15-minute window).
 
     :param prefixes: the prefixes, ``run_id`` (int64) first
     :ptype prefixes: pyarrow.Table
     :return: each read's pinned columns and its runs
-    :rtype: list[tuple[dict[str, Any], list[Any]]]
+    :rtype: list[tuple[dict[str, Any], pyarrow.Array]]
     """
     run, past = prefixes.column_names[0], prefixes.column_names[1:]
     if not past:
-        return [({}, pc.unique(prefixes.column(run).combine_chunks()).to_pylist())]
+        return [({}, pc.unique(prefixes.column(run).combine_chunks()))]
     grouped = prefixes.group_by(past, use_threads=False).aggregate([(run, "distinct")])
     runs = grouped.column(f"{run}_distinct")
-    reads: list[tuple[dict[str, Any], list[Any]]] = []
+    reads: list[tuple[dict[str, Any], Any]] = []
     for index in range(grouped.num_rows):
         pins = {column: grouped.column(column)[index] for column in past}
-        reads.append(
-            (
-                {column: value.as_py() for column, value in pins.items() if value.is_valid},
-                runs[index].values.to_pylist(),
-            )
-        )
+        reads.append(({column: value.as_py() for column, value in pins.items() if value.is_valid}, runs[index].values))
     return reads
 
 
 async def _kept_pages(reader: _Reader, table: FoldedTable, prefixed: Sequence[tuple[Any, Any]]) -> AsyncIterator[Any]:
     """the kept runs' rows of each state, a keyset page at a time.
 
-    By key: the state pinned (``where``), the kept runs a set filter (``where_any`` on ``run_id``), and any key column
-    a prefix pins past the run (``where``), each key's newest live version. Rows touched: the kept runs' rows of the
+    By key: the state the key's lead (the prefix), the kept runs a set of the key's ``run_id`` handed on as Arrow,
+    and any key column a prefix pins past the run, each key's newest live version
+    (:func:`~threetears.core.keyed.prefix_pages.read_prefix_pages_arrow`). Rows touched: the kept runs' rows of the
     state, about a third of what the state holds at run 18 (16.0M of 48.6M), never the state whole.
 
     :param reader: how L3 is read
@@ -4854,25 +4851,26 @@ async def _kept_pages(reader: _Reader, table: FoldedTable, prefixed: Sequence[tu
     :ptype prefixed: Sequence[tuple[Any, pyarrow.Table]]
     :return: the pages, as read
     :rtype: AsyncIterator[pyarrow.Table]
+    :raises ValueError: when the table's state is not its key's lead (the kept read pins the state as the key's prefix)
     """
     assert table.scope is not None  # noqa: S101 -- a kept read is of a scoped table (DeltaFolds' check)
-    column = table.scope[0]
+    if table.key[0] != table.scope[0]:
+        raise ValueError(f"{table.name}: a kept read pins the state as its key's lead; the key is {table.key}")
     types = _table_types(table)
     kinds = dict(table.kinds)
-    selected = ", ".join(quote_identifier(name) for name in types)
+    lead_cast = (sql_cast(kinds[table.key[0]]),)
     for state, prefixes in prefixed:
         run = prefixes.column_names[0]
         for pins, runs in _prefix_reads(prefixes):
-            async for page in keyset_arrow_pages(
+            async for page in read_prefix_pages_arrow(
                 reader.l3,
-                f"SELECT {selected} FROM {quote_identifier(table.name)}",  # noqa: S608 - trusted identifiers
-                table.key,
+                table.name,
+                key=table.key,
+                prefix=KeyBatch(table.key[:1], [pa.array([state], types[table.key[0]])], lead_cast),
                 types=types,
-                where={column: state, **pins},
-                where_any={run: (f"{sql_cast(kinds[run])}[]", runs)},
                 page_size=reader.page_size,
-                lead_array=_lead_array(table),
-                table=table.name,
+                among=KeyBatch((run,), [runs], (sql_cast(kinds[run]),)),
+                pins=pins,
             ):
                 yield page
 

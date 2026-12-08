@@ -52,7 +52,7 @@ Writes are appends of new versions (3tears' versioned append: one COPY a page, n
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Final
@@ -71,10 +71,9 @@ from threetears.core.collections.schema_backed import (
 )
 from threetears.core.ddl.row_epoch import row_versions
 from threetears.core.eviction import Declared, Policy
-from threetears.core.keyed import KeyBatch
+from threetears.core.keyed import KeyBatch, KeyColumns
 from threetears.core.keyed.prefix_bounds import read_prefix_heads_arrow, read_prefix_ranges_arrow
-from threetears.core.keyset import keyset_arrow_pages
-from threetears.core.sql_fragments import quote_identifier
+from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.tenancy import TENANT_BY_SCHEMA
 
 __all__ = [
@@ -138,6 +137,9 @@ _DECISIONS_KEY: Final = ("state", "tbl", "grp", "model", "rule", "instant", "run
 
 #: the cover's key, in order
 _COVER_KEY: Final = ("tbl", "state")
+
+#: how many of the decisions' key columns a group is (its prefix: state, tbl, grp, model, rule)
+_GROUP_WIDTH: Final = len(GROUP_SCHEMA.names)
 
 #: the group columns' SQL types, as a key batch of groups casts them
 _GROUP_CASTS: Final = ("text", "text", "text", "text", "integer")
@@ -346,7 +348,15 @@ async def read_cover(l3: Any, record: KeepRecord, table: str) -> pa.Table:
     :return: the rows, ``COVER_SCHEMA``
     :rtype: pyarrow.Table
     """
-    return await _paged(l3, record.cover, _COVER_KEY, _COVER_TYPES, COVER_SCHEMA, {"tbl": table})
+    pages = read_prefix_pages_arrow(
+        l3,
+        record.cover,
+        key=_keep_cover_key(),
+        prefix=KeyBatch(_keep_cover_key()[:1], [[table]], ("text",)),
+        types=_COVER_TYPES,
+        page_size=_PAGE,
+    )
+    return await _joined(pages, COVER_SCHEMA)
 
 
 async def read_decisions(l3: Any, record: KeepRecord, table: str, state: str) -> pa.Table:
@@ -367,10 +377,15 @@ async def read_decisions(l3: Any, record: KeepRecord, table: str, state: str) ->
     :return: the decisions, ``DECISION_SCHEMA``
     :rtype: pyarrow.Table
     """
-    read = await _paged(
-        l3, record.decisions, _DECISIONS_KEY, _DECISION_TYPES, DECISION_SCHEMA, {"state": state, "tbl": table}
+    pages = read_prefix_pages_arrow(
+        l3,
+        record.decisions,
+        key=_keep_decisions_key(),
+        prefix=KeyBatch(_keep_decisions_key()[:2], [[state], [table]], ("text", "text")),
+        types=_DECISION_TYPES,
+        page_size=_PAGE,
     )
-    return decode_run_keys(read)
+    return decode_run_keys(await _joined(pages, DECISION_SCHEMA))
 
 
 async def read_heads(l3: Any, record: KeepRecord, groups: pa.Table) -> pa.Table:
@@ -392,7 +407,11 @@ async def read_heads(l3: Any, record: KeepRecord, groups: pa.Table) -> pa.Table:
     if groups.num_rows == 0:
         return DECISION_SCHEMA.empty_table()
     heads = await read_prefix_heads_arrow(
-        l3, record.decisions, prefixes=_group_batch(encode_run_keys(groups)), order_by=_RUN_ORDER, types=_DECISION_TYPES
+        l3,
+        record.decisions,
+        prefixes=KeyBatch(_keep_decisions_key()[:_GROUP_WIDTH], _group_columns(encode_run_keys(groups)), _GROUP_CASTS),
+        order_by=_RUN_ORDER,
+        types=_DECISION_TYPES,
     )
     return _decisions(heads)
 
@@ -419,7 +438,7 @@ async def read_spans(l3: Any, record: KeepRecord, spans: pa.Table) -> pa.Table:
     read = await read_prefix_ranges_arrow(
         l3,
         record.decisions,
-        prefixes=_group_batch(encode_run_keys(spans)),
+        prefixes=KeyBatch(_keep_decisions_key()[:_GROUP_WIDTH], _group_columns(encode_run_keys(spans)), _GROUP_CASTS),
         column="instant",
         lo=spans.column("lo").combine_chunks(),
         hi=spans.column("hi").combine_chunks(),
@@ -496,55 +515,48 @@ def cover_rows(
     )
 
 
-async def _paged(
-    l3: Any, name: str, key: Sequence[str], types: Mapping[str, Any], schema: pa.Schema, pins: Mapping[str, str]
-) -> pa.Table:
-    """the newest versions of the record's rows ``pins`` names, a keyset page at a time.
+def _keep_decisions_key() -> KeyColumns:
+    """the decisions' key, declared as one (``KeyColumns``): each read names a leading part of it as its prefix, which
+    the no-whole-reads walk then judges a keyed read.
 
-    :param l3: the L3 reader
-    :ptype l3: Any
-    :param name: the record's table
-    :ptype name: str
-    :param key: its key
-    :ptype key: Sequence[str]
-    :param types: its columns' Arrow types
-    :ptype types: Mapping[str, pyarrow.DataType]
-    :param schema: its Arrow schema
+    :return: the key
+    :rtype: KeyColumns
+    """
+    return _DECISIONS_KEY
+
+
+def _keep_cover_key() -> KeyColumns:
+    """the cover's key, declared as one (``KeyColumns``), as :func:`_keep_decisions_key`.
+
+    :return: the key
+    :rtype: KeyColumns
+    """
+    return _COVER_KEY
+
+
+async def _joined(pages: AsyncIterator[pa.Table], schema: pa.Schema) -> pa.Table:
+    """a prefix read's pages as one table of ``schema`` (zero-copy: the pages' batches side by side).
+
+    :param pages: the pages
+    :ptype pages: AsyncIterator[pyarrow.Table]
+    :param schema: the record's Arrow schema
     :ptype schema: pyarrow.Schema
-    :param pins: the key prefix read
-    :ptype pins: Mapping[str, str]
     :return: the rows
     :rtype: pyarrow.Table
     """
-    selected = ", ".join(quote_identifier(column) for column in types)
-    pages = [
-        page
-        async for page in keyset_arrow_pages(
-            l3,
-            f"SELECT {selected} FROM {quote_identifier(name)}",  # noqa: S608 - trusted identifiers
-            key,
-            types=types,
-            where=pins,
-            page_size=_PAGE,
-            table=name,
-        )
-    ]
-    return pa.concat_tables([page.cast(schema) for page in pages]) if pages else schema.empty_table()
+    read = [page.cast(schema) async for page in pages]
+    return pa.concat_tables(read) if read else schema.empty_table()
 
 
-def _group_batch(rows: pa.Table) -> KeyBatch:
-    """the groups ``rows`` name as a key batch of the decisions' key prefix, each column an Arrow array.
+def _group_columns(rows: pa.Table) -> list[pa.Array]:
+    """the group columns of ``rows`` (``GROUP_SCHEMA``'s, the decisions' key up to the run), each one Arrow array.
 
     :param rows: rows holding the group columns (``GROUP_SCHEMA``, or ``SPAN_SCHEMA``)
     :ptype rows: pyarrow.Table
-    :return: the batch
-    :rtype: KeyBatch
+    :return: the columns, in key order
+    :rtype: list[pyarrow.Array]
     """
-    return KeyBatch(
-        tuple(GROUP_SCHEMA.names),
-        [rows.column(column).combine_chunks() for column in GROUP_SCHEMA.names],
-        _GROUP_CASTS,
-    )
+    return [rows.column(column).combine_chunks() for column in GROUP_SCHEMA.names]
 
 
 def _decisions(read: pa.Table) -> pa.Table:
