@@ -39,7 +39,13 @@ from packages.core.tests.unit.collections.copy_computed import (  # noqa: E402
 from threetears.core.cache.duckdb import StagedChange  # noqa: E402
 from threetears.core.collections import shared_copy, volume_fulls  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
-from threetears.core.collections.copy_parts import PartDeclaration, PartRule, tier_of  # noqa: E402
+from threetears.core.collections.copy_parts import (  # noqa: E402
+    RUN_LIST_KEY,
+    PartDeclaration,
+    PartRule,
+    run_list_of,
+    tier_of,
+)
 from threetears.core.collections.delta_files import read_volume_file  # noqa: E402
 from threetears.core.collections.delta_fold import FoldedTable, Folding  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
@@ -157,10 +163,14 @@ class _Applied(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.INFO)
         self.adopted: list[int] = []
+        #: per change, the pieces whose run list the copy made from their own runs (an older writer's, no list)
+        self.listed_from_rows: list[int] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.getMessage() == "copy applied a change":
-            self.adopted.append(int((getattr(record, "extra_data", None) or {}).get("parts_adopted", 0)))
+            said = getattr(record, "extra_data", None) or {}
+            self.adopted.append(int(said.get("parts_adopted", 0)))
+            self.listed_from_rows.append(int(said.get("pieces_listed_from_rows", 0)))
 
 
 def _copy(rules: dict[str, PartRule] | None = None, **kwargs: Any) -> SharedCopy:
@@ -201,6 +211,27 @@ def _served(shared: SharedCopy, table: str = STORED) -> dict[str, bytes]:
 
 def _body(root: Path, file: str) -> bytes:
     return (root / file).read_bytes()[:-_TRAILER]
+
+
+def _as_written(served: bytes, written: bytes, run: str) -> bool:
+    """whether a served per-run part is the writer's piece as it is: one record batch, the same rows and columns, the
+    same schema metadata (the writer's column tokens among it), and in its footer one thing more, the piece's run list,
+    naming exactly its runs and each run's rows. Why not byte for byte (order C6): the copy writes the list an older
+    writer's piece lacks into the adopted part's footer, so the copy can route its state by run list."""
+    served_file = pa.ipc.open_file(pa.BufferReader(served))
+    served_rows = served_file.read_all()
+    written_rows = pa.ipc.open_file(pa.BufferReader(written)).read_all()
+    served_said = dict(served_rows.schema.metadata or {})
+    listed = run_list_of(served_said)
+    served_said.pop(RUN_LIST_KEY, None)
+    if listed is None or served_file.num_record_batches != 1 or served_said != dict(written_rows.schema.metadata or {}):
+        return False
+    runs, counts = np.unique(written_rows.column(run).to_numpy(), return_counts=True)
+    return bool(
+        served_rows.replace_schema_metadata(None).equals(written_rows.replace_schema_metadata(None))
+        and listed.column("run").to_pylist() == runs.tolist()
+        and listed.column("rows").to_pylist() == counts.tolist()
+    )
 
 
 # --- what the writer writes ------------------------------------------------------------------------------------------
@@ -341,7 +372,8 @@ def _run_rows(state: str, runs: int, races: int) -> Any:
 async def test_a_small_per_run_tables_pieces_are_taken_as_cut_below_the_tier_floor(tmp_path: Path) -> None:
     """Flips if a per-run table under the copy's tier floor (``copy_parts.TIER_FLOOR_BYTES``) has the writer's pieces
     re-cut into a part a state (its rule untiered refuses tier parts): the copy holds a pieced table in tiers at any
-    size and serves each piece as its bytes."""
+    size and serves each piece as written, none converted (:func:`_as_written`: only its footer gains the run list the
+    copy made from the piece's own runs, since order C6)."""
     rows = _run_rows("TX", runs=40, races=50)
     folded = FoldedTable(
         name=_RUNS_TABLE,
@@ -406,5 +438,7 @@ async def test_a_small_per_run_tables_pieces_are_taken_as_cut_below_the_tier_flo
         logger.setLevel(level)
         await shared.close()
     assert all(tier_of(name) is not None for name in served)
-    assert served == {piece.part: _body(tmp_path, piece.file) for piece in part.pieces}
+    assert served.keys() == {piece.part for piece in part.pieces}
+    assert all(_as_written(served[piece.part], _body(tmp_path, piece.file), "run") for piece in part.pieces)
     assert sum(applied.adopted) == len(part.pieces), applied.adopted
+    assert sum(applied.listed_from_rows) == len(part.pieces), applied.listed_from_rows

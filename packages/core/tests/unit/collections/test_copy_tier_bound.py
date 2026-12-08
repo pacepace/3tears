@@ -205,8 +205,9 @@ async def test_a_start_of_the_nights_runs_holds_a_bounded_number_of_tiers_a_stat
 ) -> None:
     """Flips if a whole change lands a part a (state, run) where the policy merges none (34,154 files on 34c258ddb),
     or the tiers merges by count leave (~22 a state, 1,106 files): a start holds ``TIER_TARGET`` tiers a state at
-    most, so a version holds 51 * 8 + 1 = 409 files at most; with ~1 MiB a state, under ``TIER_BYTES``, it holds
-    two (its runs but the newest, and the newest), and no merge is due after it."""
+    most, so a version holds 51 * 8 + 1 = 409 files at most; with ~1 MiB a state, under a part's cap
+    (``run_pieces.YOUNG_PIECE_BYTES``, the shared planner's whole cut since order C6), it holds one, and no merge is
+    due after it."""
     rows = await _rows_of(range(_RUNS))
     backend = _backend(store, merges=merges)
     try:
@@ -215,7 +216,7 @@ async def test_a_start_of_the_nights_runs_holds_a_bounded_number_of_tiers_a_stat
         assert sorted(tiers) == sorted(_STATES)
         assert max(len(held) for held in tiers.values()) <= TIER_TARGET
         assert _files(store) <= _START_FILES, f"{_files(store)} files a version"
-        assert _files(store) == 2 * len(_STATES) + 1
+        assert _files(store) == len(_STATES) + 1
         assert await backend.merge() is None
         assert await _holds(store, rows)
     finally:

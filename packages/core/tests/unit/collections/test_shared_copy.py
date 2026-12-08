@@ -336,11 +336,11 @@ class TestTheVersionEqualsDuckDB:
             assert merged is not None
             # the lowest level due, the first scope by name: NC's runs 1-10, its newest (12) and 11 left alone
             assert (merged.table, merged.into) == ("runs", tier_part("NC", 1, 1, 10))
-            # run 1 makes NC's first part (a new state, placed as before); each later run is one NC never held, so it
-            # lands in its change's arrival part, marked with that change's publish (owner's ruling, 2026-12-07)
-            assert merged.parts == (
-                tier_part("NC", 0, 1, 1),
-                *(tier_part("NC", 0, run, run, origin="c", seq=run - 1, ordinal=0) for run in range(2, 11)),
+            # each run is one NC never held (run 1 too: a state holding no part is routed by its empty run index since
+            # order C6, never placed by range), so it lands in its change's arrival part, marked with that change's
+            # publish (owner's ruling, 2026-12-07)
+            assert merged.parts == tuple(
+                tier_part("NC", 0, run, run, origin="c", seq=run - 1, ordinal=0) for run in range(1, 11)
             )
             after = _files(store, "runs")
             assert sorted(set(after) - set(before)) == [merged.into]
@@ -609,22 +609,15 @@ class TestAWholeChangeLandsInItsFinalTiers:
                 }
             )
             await backend.apply([ChangePage(ROWS, "runs", rows)], whole={"runs"})
-            # VA's 25 runs as the merges leave them: 1-10 and 11-20 a tier each, 21-24 and the newest each its own;
-            # NC's three runs, too few to merge, each its own
-            assert sorted(_files(store, "runs")) == sorted(
-                [
-                    tier_part("VA", 1, 1, 10),
-                    tier_part("VA", 1, 11, 20),
-                    *(tier_part("VA", 0, run, run) for run in range(21, 26)),
-                    *(tier_part("NC", 0, run, run) for run in range(1, 4)),
-                ]
-            )
+            # each state's runs as the shared planner cuts them (run_pieces.whole_cut, order C6): filled to a part's
+            # cap, a run never split, so VA's 25 small runs are one part and NC's three another, never a part a run
+            assert sorted(_files(store, "runs")) == sorted([tier_part("VA", 0, 1, 25), tier_part("NC", 0, 1, 3)])
             assert await backend.merge() is None
             assert _sorted(_version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(_sorted(rows, _RUN_KEY))
-            # a change after it lands in the tier holding its run
+            # a change after it lands in the part holding its key
             fix = rows.slice(30, 1).set_column(3, "votes", pa.array([-1], pa.int64()))
             applied = await backend.apply([ChangePage(ROWS, "runs", fix)])
-            assert applied.parts == {"runs": {tier_part("VA", 1, 1, 10): True}}
+            assert applied.parts == {"runs": {tier_part("VA", 0, 1, 25): True}}
         finally:
             await backend.close()
 
@@ -725,7 +718,8 @@ class TestAWholeChangeInArrow:
         segment = store.claim(slot)
         assert segment is not None
         segment.close()
-        # five scopes of 40 runs: 1-10, 11-20 and 21-30 a tier each, 31-39 and the newest their own
-        assert len(outcome[0].parts) == 5 * 13
+        # five scopes of 40 runs, each about 2.7 MB, under a part's cap (run_pieces.YOUNG_PIECE_BYTES): one part a
+        # scope, as the shared planner cuts a whole change (order C6)
+        assert len(outcome[0].parts) == 5
         assert peak < 14 << 20, f"{peak} bytes of Python objects for a whole change of {count} rows"
         assert pages[0].rows.num_rows == count

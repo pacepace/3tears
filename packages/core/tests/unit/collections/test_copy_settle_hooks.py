@@ -547,7 +547,11 @@ class TestMergeSeesRunTimes:
                 await backend.apply([ChangePage(ROWS, "by_run", _run_rows("VA", run, 5))])
             merged = await backend.merge()
             assert merged is not None
-            assert merged.parts == tuple(tier_part("VA", 0, run, run) for run in (1, 2, 3))
+            # each run VA never held lands in its change's arrival part (order C5; run 1 too since C6), marked with
+            # the publish that made it: the held runs' change was publish 0, run r's publish r
+            assert merged.parts == tuple(
+                tier_part("VA", 0, run, run, origin="c", seq=run, ordinal=0) for run in (1, 2, 3)
+            )
             assert merged.into == tier_part("VA", 1, 1, 3)
             assert await backend.merge() is None
         finally:

@@ -7,8 +7,11 @@ The contract this pins (``volume_fulls._cut_pieces``, ``VolumeFulls.part_plan``,
 
 - the pieces of a state are disjoint run ranges, highest first, every row in one, a run never split, each the
   copy's tier name, those holding some key's newest row flagged;
-- a start serves the flagged pieces first and back fills the others, each served part the writer's bytes byte for
-  byte (``parts_adopted`` the piece count), no piece cut by a step;
+- a start serves the flagged pieces first and back fills the others, each served part the writer's piece as it is:
+  its rows, columns and record batch unchanged, only its footer carrying the piece's run list (``parts_adopted`` the
+  piece count, none converted), no piece cut by a step. Byte for byte no longer holds since order C6: the copy routes
+  a state by its parts' footer run lists and refuses a part without one, and an older writer's piece carries none, so
+  the copy writes the list it makes from the piece's own runs into the adopted part's footer;
 - a change after the start lands in the piece its run is in (or a new tier for a new run), every other piece kept;
 - a state written the old way (one file, no pieces) loads beside pieced ones;
 - a table whose readers take the newest run per more than the key (each model's, ``FollowedTable.runs`` past the time)
@@ -33,7 +36,7 @@ from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange  # noqa: E40
 from threetears.core.collections import shared_copy, volume_fulls  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
 from threetears.core.collections.copy_key_work import from_ipc  # noqa: E402
-from threetears.core.collections.copy_parts import PartRule, tier_of  # noqa: E402
+from threetears.core.collections.copy_parts import RUN_LIST_KEY, PartRule, run_list_of, tier_of  # noqa: E402
 from threetears.core.collections.delta_files import CheckedFile, read_volume_file  # noqa: E402
 from threetears.core.collections.delta_fold import Folding  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
@@ -148,10 +151,14 @@ class _Applied(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.INFO)
         self.adopted: list[int] = []
+        #: per change, the pieces whose run list the copy made from their own runs (an older writer's, no list)
+        self.listed_from_rows: list[int] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         if record.getMessage() == "copy applied a change":
-            self.adopted.append(int((getattr(record, "extra_data", None) or {}).get("parts_adopted", 0)))
+            said = getattr(record, "extra_data", None) or {}
+            self.adopted.append(int(said.get("parts_adopted", 0)))
+            self.listed_from_rows.append(int(said.get("pieces_listed_from_rows", 0)))
 
 
 def _served(shared: SharedCopy) -> dict[str, bytes]:
@@ -167,6 +174,27 @@ def _span(piece: FullPiece) -> tuple[int, int]:
 
 def _body(root: Path, file: str) -> bytes:
     return (root / file).read_bytes()[:-_TRAILER]
+
+
+def _as_written(served: bytes, written: bytes) -> bool:
+    """whether a served part is the writer's piece as it is: one record batch, the same rows and columns, the same
+    schema metadata (the writer's column tokens among it), and in its footer one thing more, the piece's run list,
+    naming exactly the piece's runs and each run's rows. Why not byte for byte (order C6): the copy writes the list an
+    older writer's piece lacks into the adopted part's footer, so the copy can route its state by run list."""
+    served_file = pa.ipc.open_file(pa.BufferReader(served))
+    written_file = pa.ipc.open_file(pa.BufferReader(written))
+    served_rows, written_rows = served_file.read_all(), written_file.read_all()
+    served_said = dict(served_rows.schema.metadata or {})
+    listed = run_list_of(served_said)
+    served_said.pop(RUN_LIST_KEY, None)
+    if listed is None or served_file.num_record_batches != 1 or served_said != dict(written_rows.schema.metadata or {}):
+        return False
+    runs, counts = np.unique(written_rows.column("run").to_numpy(), return_counts=True)
+    return bool(
+        served_rows.replace_schema_metadata(None).equals(written_rows.replace_schema_metadata(None))
+        and listed.column("run").to_pylist() == runs.tolist()
+        and listed.column("rows").to_pylist() == counts.tolist()
+    )
 
 
 async def _start(
@@ -253,14 +281,16 @@ def test_the_writer_cuts_a_per_run_state_into_disjoint_run_ranges_newest_first(t
 async def test_a_start_serves_the_newest_pieces_then_back_fills_each_as_the_writers_bytes(tmp_path: Path) -> None:
     """Flips if a writer-cut piece is converted (read, settled, cut into the copy's own tiers, written again) on the
     start or its back fill, if the start serves before its newest pieces or loads the old ones first, or a step cuts
-    a piece: each served part must be a piece's file byte for byte, counted ``parts_adopted``."""
+    a piece: each served part must be a piece's rows as written (:func:`_as_written`: only its footer gains the run
+    list the copy made from the piece's own runs), counted ``parts_adopted`` and ``pieces_listed_from_rows``."""
     tx, ga = await _written(tmp_path, "TX"), await _written(tmp_path, "GA", runs=40, races=3_000)
     manifest = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=(tx, ga))})
     shared = await SharedCopy([_FOLLOWED], rules=_RULES).started()
     try:
         first, plan, applied = await _start(shared, tmp_path, manifest)
         newest = {piece.part: _body(tmp_path, piece.file) for part in (tx, ga) for piece in part.pieces if piece.newest}
-        assert first == newest, "the start serves exactly the newest pieces, as the writer's bytes"
+        assert first.keys() == newest.keys(), "the start serves exactly the newest pieces"
+        assert all(_as_written(first[name], body) for name, body in newest.items()), "each as the writer wrote it"
         assert plan.column("run").to_pylist() == sorted(plan.column("run").to_pylist(), reverse=True), "newest first"
         steps = await _back_fill(shared, tmp_path, plan, applied)
         served = await asyncio.to_thread(_served, shared)
@@ -268,15 +298,18 @@ async def test_a_start_serves_the_newest_pieces_then_back_fills_each_as_the_writ
     finally:
         await shared.close()
     every = {piece.part: _body(tmp_path, piece.file) for part in (tx, ga) for piece in part.pieces}
-    assert served == every, "every piece is served as the writer cut it"
+    assert served.keys() == every.keys(), "every piece is served as the writer cut it"
+    assert all(_as_written(served[name], body) for name, body in every.items()), "each as the writer wrote it"
     assert sum(applied.adopted) == len(every), applied.adopted
+    assert sum(applied.listed_from_rows) == len(every), "an older writer's pieces carry no list: made from their runs"
     assert steps >= 2 and len(rows) == tx.rows + ga.rows
 
 
 async def test_a_change_after_the_start_lands_in_its_runs_piece(tmp_path: Path) -> None:
     """Flips if a change after a start over writer-cut pieces lands a run's row in another piece (the copy's tier
     lookup finds a run by the ranges the names carry), re-cuts the table, or loses a row: the change's run's piece is
-    rewritten, a new run lands in a tier of its own, every other piece stays the writer's bytes."""
+    rewritten, a new run lands in the change's arrival part (order C5), every other piece stays the writer's rows
+    (:func:`_as_written`)."""
     tx = await _written(tmp_path, "TX")
     manifest = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=(tx,))})
     shared = await SharedCopy([_FOLLOWED], rules=_RULES).started()
@@ -302,9 +335,12 @@ async def test_a_change_after_the_start_lands_in_its_runs_piece(tmp_path: Path) 
     finally:
         await shared.close()
     kept = {piece.part for piece in tx.pieces if piece is not middle}
-    assert all(served[name] == _body(tmp_path, piece.file) for piece in tx.pieces if (name := piece.part) in kept)
-    assert served[middle.part] != _body(tmp_path, middle.file), "the change's run's piece is rewritten"
-    assert set(served) - {piece.part for piece in tx.pieces} == {"TX-r000000000061-000000000061-0"}
+    assert all(
+        _as_written(served[name], _body(tmp_path, piece.file)) for piece in tx.pieces if (name := piece.part) in kept
+    )
+    assert not _as_written(served[middle.part], _body(tmp_path, middle.file)), "the change's run's piece is rewritten"
+    (arrival,) = set(served) - {piece.part for piece in tx.pieces}
+    assert tier_of(arrival) is not None and tier_of(arrival)[2:] == (61, 61) and "-c" in arrival, arrival  # type: ignore[index]
     assert len(rows) == tx.rows + 1
     assert (middle.last, 0, -1) in rows and (61, 0, -2) in rows
 
@@ -326,7 +362,7 @@ async def test_old_and_pieced_states_load_side_by_side(tmp_path: Path) -> None:
         rows = await asyncio.to_thread(shared.rows, _TABLE, ["state", "run", "race"])
     finally:
         await shared.close()
-    assert all(served[piece.part] == _body(tmp_path, piece.file) for piece in tx.pieces)
+    assert all(_as_written(served[piece.part], _body(tmp_path, piece.file)) for piece in tx.pieces)
     assert len(rows) == len(set(rows)) == tx.rows + ga.rows
     assert sum(applied.adopted) == len(tx.pieces), applied.adopted
 
