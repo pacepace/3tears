@@ -702,6 +702,8 @@ module = [
     "threetears.core.keyed.changed",
     # and a key batch's columns bound in Arrow (each column one literal text, written in Arrow's kernels)
     "threetears.core.keyed.binding",
+    # and the prefix-bounded reads' answers joined into one Arrow table, their bounds typed by its Arrow types
+    "threetears.core.keyed.prefix_bounds",
     "threetears.datasources.export_read",
     "threetears.datasources.partitioned_export",
     # and a datasource read's rows as Arrow (its catalogue types, its pages joined)
