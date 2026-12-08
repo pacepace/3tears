@@ -94,6 +94,9 @@ _ARROW_MODULES: dict[str, str] = {
     "threetears.core.collections.delta_fold": (
         "the writer's fold of delta files into the full: Arrow rows, and the copy's FollowedTable and typed_text"
     ),
+    "threetears.core.collections.keep_record": (
+        "the kept-rows record of a table: its runs, decisions and cover rows as Arrow tables"
+    ),
     "threetears.core.keyed.prefix_bounds": (
         "the prefix-bounded reads of a versioned table: each chunk's answer joined into one Arrow table"
     ),
