@@ -16,22 +16,32 @@ already been pushed the note; and repairs it on ``Outcome.CURRENT`` (the holder 
 announced, or NATS lost the note), from the listing it read under the lease. A note is a key and an int: no TTL (it
 lives as long as the bucket; a lost one is put back by the next claim of the cut that finds it current).
 
-**The follow** (:class:`LandedFollow`): one object a replica runs per set it holds, over two prefix watches in the
-leases bucket (``NatsKvBucket.watch_prefix``: the set's landed notes, and the set's claims). It calls the consumer back:
+**The follow** (:class:`LandedFollow`): one object a replica runs over the sets it holds, named by the leading
+segments their names share (one set's name is the one-set case), over two prefix watches in the leases bucket
+(``NatsKvBucket.watch_prefix``: the sets' landed notes, and the sets' claims), however many sets: a cut's keys carry its
+set's segments, so the set is read back from each key and every callback is given the full ``CutKey``. WHY one over
+many: a consumer with one set a report (30 or more a replica) ran two watches a set. It calls the consumer back:
 
 - ``landed(cut, version)`` when a note is above the version the consumer says it holds (``held(cut)``): the consumer
   reads that one cut's listing and hands it to its index. 3tears reads no file for it.
-- when a claim of a cut THIS replica skipped ends -- released (a purge marker), lapsed under a dead holder (the server's
-  ``MaxAge`` marker; ``CutClaims`` requires expiring keys), or gone across a reconnect -- 3tears takes the cut over
-  itself: it asks the consumer for the position its copy holds for the cut (``wanted(cut)``; None: no longer wanted)
-  and runs the same ``CutClaims.claim`` the consumer's own pass runs (claimed: the listing read again, CURRENT or the
-  consumer's ``advance``; held by another again: skipped again). The decision to take over is 3tears', not the
-  consumer's. A holder that died after listing and before announcing is found CURRENT, the note repaired, and the
-  ``landed`` path runs from that note.
+- ``reclaim(cut)`` when a claim of a cut THIS replica skipped ends -- released (a purge marker), lapsed under a dead
+  holder (the server's ``MaxAge`` marker; ``CutClaims`` requires expiring keys), or gone across a reconnect -- and the
+  holder did not land what this replica wanted: the cut is handed back, and the consumer claims it in its own next pass
+  through the same ``CutClaims`` (claimed: the listing read again, CURRENT or the pass's own ``advance``; held by
+  another again: skipped again, and followed again). The decision is 3tears'; the work stays in the consumer's pass,
+  the only place it can run (its pins, its sources, its per-pass state). "Landed what this replica wanted" is read,
+  not asked: the cut's listing (``live.json``, one read by name) reaches the position the skip carried
+  (``CutOutcome.wanted``) and the cut's note (one read by key, or the push already heard) names that listed version.
+  So a normal landing hands nothing back (the ``landed`` path runs from the note), and a holder that failed, died,
+  landed short of this replica's position, or died after listing and before announcing is handed back: its next pass
+  finds the cut CURRENT, repairs the note, and the ``landed`` path runs from that note.
 
 Which cuts this replica skipped is pushed to the follow by the claims themselves (``CutClaims.on_outcome``), at the
 claim's end, so a release that lands before the consumer's own pass ends is not missed; when the follow has not yet
-seen the holding it skipped, it reads that one claim key (a keyed read) and takes the cut over if it is already free.
+seen the holding it skipped, it reads that one claim key (a keyed read) and settles the cut if it is already free. A
+skip pushed before :meth:`LandedFollow.run` is running (or while a watch is down) is settled the same way once the
+claims watch has caught up: each skip whose claim the catch-up does not show held has its key read once, so a holder
+that let go before the replay (whose key the replay never shows) still ends in ``landed`` or ``reclaim``.
 
 *Renewals cost nothing.* A held cut's key is renewed every third of its TTL (about 6 messages a minute a held cut,
 both watches' pushes counted); a renewal keeps the entry's ``holder`` and ``acquired_at``
@@ -39,12 +49,13 @@ both watches' pushes counted); a renewal keeps the entry's ``holder`` and ``acqu
 comparison a key:* each watch first replays every key's latest, compared in memory; nothing is called unless a note is
 above what the consumer holds. *A reconnect loses nothing:* the NATS layer's watch catches up after every reconnect
 (each key's latest redelivered, a key gone in the gap reported removed). *No clock of its own:* no timer, poll, sleep
-or TTL here; the only clock is the lease's TTL, enforced by NATS. A watch that fails is started again at once, as
-``TableFollower`` starts its watches again, and after a start a claim seen held and not replayed is heard ended (the
-NATS watch's own catch-up covers one consumer's life). ``watch_prefix`` already retries its consumer and catches up
-after a reconnect, so a watch fails only on a closed connection or a server that keeps ending it: a watch started
-again that fails before it hears anything ends the follow, raised from :meth:`LandedFollow.run` for the caller's
-supervisor, rather than waiting on a timer of its own. Memory is keys and ints: the highest note heard per cut, the
+or TTL here; the only clock is the lease's TTL, enforced by NATS. *A disconnect ends nothing:* ``watch_prefix`` already
+retries its consumer and catches up after a reconnect, and a watch that still stops while the client's connection is
+lost (``KvPrefixWatching.connection_lost``) is started again when the client reconnects -- the reconnect signal's
+future (``next_reconnect``, taken before each start, so a reconnect that races the failure is never missed), an event,
+not a timer; after a start a claim seen held and not replayed is heard ended (the NATS watch's own catch-up covers one
+consumer's life). A watch that fails while the connection lives (a refused grant, a closed client) ends
+:meth:`LandedFollow.run` with that error, for the caller to treat as the pod's fault. Memory is keys and ints: the highest note heard per cut, the
 holding seen per cut, the cuts skipped.
 
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
@@ -57,8 +68,17 @@ from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Final
 
-from threetears.core.collections.cut_claims import CutClaims, CutKey, CutOutcome, CutPosition, Outcome, cut_lease_key
+from threetears.core.collections.cut_claims import (
+    CutClaims,
+    CutKey,
+    CutOutcome,
+    CutPosition,
+    Outcome,
+    cut_lease_key,
+    reaches,
+)
 from threetears.core.coordination.lease import LeaseHolding
+from threetears.nats.errors import KvConfigMismatch
 from threetears.nats.kv_watch import KvKeyUpdate, KvPrefixWatching
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
@@ -73,7 +93,7 @@ __all__ = [
     "LandedCuts",
     "LandedFollow",
     "LandedNoteContendedError",
-    "Wanted",
+    "Reclaim",
 ]
 
 log = get_logger(__name__)
@@ -204,26 +224,36 @@ class LandedCuts:
             "claim of the cut repairs it"
         )
 
+    async def read(self, cut: CutKey) -> int | None:
+        """the version the cut's note holds now: one read by key.
+
+        :param cut: the cut
+        :ptype cut: CutKey
+        :return: the version, or None when the cut has no note (or its value is no version)
+        :rtype: int | None
+        """
+        bucket = await self._lease.bucket()
+        entry = await bucket.get_entry(key=self.stored_key(cut))
+        return None if entry is None else _version_of(entry[0])
+
 
 #: the version this replica holds for a cut (the one its index names), or None when it holds none
 Held = Callable[[CutKey], Awaitable[int | None]]
 #: a note for a cut above what this replica holds: the consumer reads that cut's listing and hands it to its index
 Landed = Callable[[CutKey, int], Awaitable[None]]
-#: the position this replica's copy holds for a cut it skipped, which the cut's files should reach; None when it no
-#: longer wants the cut brought anywhere (nothing is claimed then)
-Wanted = Callable[[CutKey], Awaitable[CutPosition | None]]
+#: a cut this replica skipped is handed back: its holder let go without landing what this replica wanted, so the
+#: consumer claims it in its own next pass. Synchronous on purpose: it runs on the follow's task and only records the
+#: cut and wakes the pass (an event, a queue's ``put_nowait``); the work is never done in it
+Reclaim = Callable[[CutKey], None]
 
-#: how many times in a row a watch may fail with nothing heard between before the follow ends: the first failure is
-#: started again at once (a consumer the server ended); a second with nothing heard since is a closed connection or a
-#: server that keeps refusing, which no restart here mends and no timer of this module's should wait out
-_FAILURES_TO_END: Final = 2
-
-#: what a follow did, by event: ``landed`` (the consumer told of a note above what it held), ``claimed`` (a skipped
-#: cut's claim ended and the follow claimed it), ``failed`` (a cut's callback or claim raised; logged, the follow goes on)
+#: what a follow did, by event: ``landed`` (the consumer told of a note above what it held), ``handed_back`` (a skipped
+#: cut's claim ended short of what this replica wanted and the consumer was told to claim it), ``failed`` (a cut's
+#: callback or read raised; logged, the follow goes on)
 _FOLLOWED = counter(
     "file_set_landed_follow_total",
     description="what a replica's follow of a file set did: landed (told the consumer of a note above what it held), "
-    "claimed (a skipped cut's claim ended and it claimed the cut), failed (a cut's callback or claim raised)",
+    "handed_back (a skipped cut's claim ended short of what it wanted; the consumer's next pass claims it), failed (a "
+    "cut's callback or read raised)",
     label_names=("event",),
 )
 
@@ -233,51 +263,106 @@ _Seen = LeaseHolding | bytes | None
 
 
 class LandedFollow:
-    """one replica's follow of one file set: its landed notes and its cuts' claims, heard by push (the module's "The
-    follow"). Run :meth:`run` as a task for as long as the replica holds the set; cancel it to stop.
+    """one replica's follow of its file sets: their landed notes and their cuts' claims, heard by push (the module's
+    "The follow"). Run :meth:`run` as a task for as long as the replica holds the sets; cancel it to stop.
+
+    **Which sets** (``sets``): one set's name, or the leading segments every followed set's name shares (a report
+    set's ``<category>/<set>``, whose sets are ``<category>/<set>/<report>``); ``""`` follows every set under the
+    claims' key prefix. A set is followed when its name is ``sets`` or continues it past a ``/``. Two watches in all,
+    whatever the number of sets (the notes under the common prefix, the claims under it): a cut's keys carry its set's
+    segments (``<prefix>.<set segments>.<cut>``, the cut the last token), so the set is read back from the key and every
+    callback is given the full :class:`CutKey`, which names its set. Following one set is the case where ``sets`` is
+    that set's name; a set nested under it (``<set>/<more>``) is followed too.
+
+    **The consumer's contract** (three callbacks; the follow runs no work of the consumer's):
+
+    - ``held(cut)``: answer the version this replica's index names for the cut (None: none). Read-only and quick; may
+      be called from the follow's task at any time, also while a pass runs.
+    - ``landed(cut, version)``: a note is above what ``held`` answered: read that one cut's listing and hand it to the
+      index (after which ``held`` answers at least ``version``); ``claims.live(cut, with_times=)`` reads it, so the
+      consumer needs no listing of its own. May raise: that cut fails loudly, the follow goes on.
+    - ``reclaim(cut)``: a cut this replica skipped came back: claim it in the next pass, through the same ``claims``,
+      with that pass's ``advance`` and wanted position. Called once per ended claim that did not land what the skip
+      wanted, from the follow's task; it must not block, await or do the work (record the cut, wake the pass).
+    - The claims must be the ones the passes run (``CutClaims(..., landed=LandedCuts(lease))``), so every skip is
+      pushed to the follow as it ends (``CutClaims.on_outcome``).
 
     :param claims: this replica's claims (the ones its own passes run), announcing to their notes
-        (``CutClaims(..., landed=LandedCuts(lease))``); a skipped cut is taken over through them
+        (``CutClaims(..., landed=LandedCuts(lease))``)
     :ptype claims: CutClaims
-    :param set_name: the file set followed
-    :ptype set_name: str
+    :param sets: the set followed, or the leading segments of every set followed (``""``: every set)
+    :ptype sets: str
     :param held: the version this replica holds for a cut (:data:`Held`)
     :ptype held: Held
     :param landed: told of a note above what this replica holds (:data:`Landed`)
     :ptype landed: Landed
-    :param wanted: the position this replica's copy holds for a cut it skipped (:data:`Wanted`)
-    :ptype wanted: Wanted
-    :raises ValueError: when ``claims`` announce no notes
+    :param reclaim: told of a skipped cut whose claim ended short of what this replica wanted (:data:`Reclaim`)
+    :ptype reclaim: Reclaim
+    :raises ValueError: when ``claims`` announce no notes, or ``sets`` has an empty segment
     """
 
-    def __init__(self, claims: CutClaims, set_name: str, *, held: Held, landed: Landed, wanted: Wanted) -> None:
+    def __init__(self, claims: CutClaims, sets: str, *, held: Held, landed: Landed, reclaim: Reclaim) -> None:
         notes = claims.landed
         if notes is None:
             raise ValueError(
                 "a landed follow hears the notes its claims announce: build the claims with "
                 "CutClaims(lease, ..., landed=LandedCuts(lease))"
             )
+        segments = tuple(sets.split("/")) if sets else ()
+        if not all(segments):
+            raise ValueError(f"a followed set's leading segments are plain and '/'-joined, got {sets!r}")
         self._claims = claims
         self._notes = notes
-        self._set = set_name
+        self._sets = sets
+        self._segments = segments
         self._held = held
         self._landed = landed
-        self._wanted = wanted
-        segments = set_name.split("/")
+        self._reclaim = reclaim
         self._claim_prefix = claims.lease.stored_key(".".join((claims.key_prefix, *segments))) + "."
         self._note_prefix = notes.lease.stored_key(".".join((notes.prefix, *segments))) + "."
         self._own = claims.lease.pod_id
-        # keys and ints only: the highest note heard per cut, the last claim message seen per cut, the cuts skipped
-        self._heard: dict[str, int] = {}
-        self._seen: dict[str, _Seen] = {}
-        self._skipped: set[str] = set()
-        # the cuts with a take-over (or a check of their claim) running, and those whose claim may have ended meanwhile
-        self._busy: set[str] = set()
-        self._again: set[str] = set()
+        # keys and small values only: the highest note heard per cut, the last claim message seen per cut, and per cut
+        # skipped the position the skip wanted (one per cut, so all three grow with the sets' cuts, never with time)
+        self._heard: dict[CutKey, int] = {}
+        self._seen: dict[CutKey, _Seen] = {}
+        self._skipped: dict[CutKey, CutPosition] = {}
+        # the cuts being settled (their claim's end read against what was wanted), and those whose claim may have ended
+        # meanwhile
+        self._busy: set[CutKey] = set()
+        self._recheck: set[CutKey] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._caught_up: set[str] = set()
         self._running = False
-        claims.on_outcome(self._claimed)
+        # hooked at construction, not in run(), so a skip pushed before run() is recorded (settled at the catch-up)
+        self._unhook = claims.on_outcome(self._claimed)
+
+    def close(self) -> None:
+        """stop hearing the claims' outcomes (``CutClaims.on_outcome``'s remover), for a follow given up for good
+        while its claims live on; cancel :meth:`run` first. Called again, nothing.
+
+        :return: nothing
+        :rtype: None
+        """
+        self._unhook()
+
+    @property
+    def sets(self) -> str:
+        """the set followed, or the leading segments of every set followed (``""``: every set).
+
+        :return: the sets
+        :rtype: str
+        """
+        return self._sets
+
+    def follows(self, set_name: str) -> bool:
+        """whether ``set_name`` is one of the sets followed: ``sets`` itself, or a name continuing it past a ``/``.
+
+        :param set_name: a file set's name
+        :ptype set_name: str
+        :return: True when followed
+        :rtype: bool
+        """
+        return not self._sets or set_name == self._sets or set_name.startswith(f"{self._sets}/")
 
     @property
     def caught_up(self) -> bool:
@@ -290,21 +375,28 @@ class LandedFollow:
         return self._caught_up == {self._claim_prefix, self._note_prefix}
 
     async def run(self) -> None:
-        """follow the set until cancelled: both watches, each started again at once when it fails (the module says
-        how).
+        """follow the sets until cancelled: both watches, each resumed on the client's reconnect when it stops with the
+        connection lost (the module says how). An ended ``run()`` is a fault: the consumer fails loudly.
 
         :return: nothing; it ends only when cancelled, or raises
         :rtype: None
         :raises TypeError: when the leases bucket cannot watch a prefix (a bucket handle that is not 3tears' own)
-        :raises KvError: when a watch started again fails before it hears anything (a closed NATS connection)
+        :raises KvConfigMismatch: when the leases bucket places no limit markers, so a dead holder's expired claim
+            would never be heard
+        :raises Exception: what a watch raised while the connection lived (a refused grant, a closed client): no
+            reconnect mends it
         """
         claims = await self._watching(self._claims.lease)
         notes = await self._watching(self._notes.lease)
+        await self._markers_on(claims, self._claims.lease)
         self._running = True
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(self._follow(notes, self._note_prefix, self._on_note))
                 group.create_task(self._follow(claims, self._claim_prefix, self._on_claim))
+        except ExceptionGroup as ended:
+            # one watch's fault ends both; raised as itself, so the caller sees the watch's error, not a group
+            raise ended.exceptions[0] from None
         finally:
             self._running = False
             self._caught_up = set()
@@ -324,71 +416,92 @@ class LandedFollow:
             )
         return bucket
 
+    @staticmethod
+    async def _markers_on(bucket: KvPrefixWatching, lease: KVLease) -> None:
+        """refuse a leases bucket without the server's limit markers, at the start: a dead holder's claim then lapses
+        under its per-key TTL with no message, the follow is never told, and the cut waits for the next data change.
+        Checked here, not only where the bucket is declared (the declarer already refuses a server that drops the
+        setting): a process that only binds the bucket reads its stream's configuration with the bind's own
+        ``STREAM.INFO``, which every KV grant carries, so the refusal is in 3tears, not left to each consumer."""
+        if await bucket.limit_marker_ttl() is None:
+            raise KvConfigMismatch(
+                f"the leases bucket {lease.bucket_name!r} places no limit markers, so a claim that expires under a "
+                "dead holder leaves no message and no replica following the set is told: its declarer (the hub) must "
+                "declare it with ensure_kv_bucket(..., subject_delete_marker_ttl=<at least 1 s>) on NATS server "
+                "2.11+; a declaration only turns them on, so redeclaring the live bucket is enough"
+            )
+
     async def _follow(
-        self, bucket: KvPrefixWatching, prefix: str, heard: Callable[[str, KvKeyUpdate], Awaitable[None]]
+        self, bucket: KvPrefixWatching, prefix: str, heard: Callable[[CutKey, KvKeyUpdate], Awaitable[None]]
     ) -> None:
-        """one watch, started again at once when it fails; a second failure with nothing heard between is raised. After
-        a start, a cut seen before and not redelivered by the time the watch has caught up is heard as removed (the
-        watch's own catch-up covers only one consumer's life)."""
-        failures = 0
+        """one watch for as long as the follow runs. A watch that fails (or ends) while the connection is lost is
+        started again when the client reconnects; any other failure is raised, ending :meth:`run`. After a start, a cut
+        seen before and not redelivered by the time the watch has caught up is heard as removed (the watch's own
+        catch-up covers only one consumer's life)."""
         while True:
-            replayed: set[str] | None = set()
+            # taken BEFORE the watch starts, as the key watch takes its own: a reconnect at any moment of this watch's
+            # life resolves it, so a failure that races the reconnect is restarted at once, never left waiting
+            reconnect = bucket.next_reconnect()
+            replayed: set[CutKey] | None = set()
             try:
                 async with aclosing(bucket.watch_prefix(prefix=prefix)) as watch:
                     async for update in watch:
-                        failures = 0
                         if update is None:
                             if replayed is not None:
                                 await self._gone_unseen(prefix, replayed, heard)
                                 replayed = None
                             self._caught_up.add(prefix)
+                            if prefix == self._claim_prefix:
+                                self._skips_unseen()
                             continue
-                        name = _cut_of(update.key, prefix)
-                        if name is None:
+                        cut = _cut_of(update.key, prefix, self._segments)
+                        if cut is None:
                             continue
                         if replayed is not None:
-                            replayed.add(name)
-                        await heard(name, update)
+                            replayed.add(cut)
+                        await heard(cut, update)
             except asyncio.CancelledError:
                 raise
-            # prawduct:allow prawduct/broad-except -- a watch that fails is started again once, and raised on a second
-            # failure with nothing heard between
+            # prawduct:allow prawduct/broad-except -- a watch that fails with the connection lost resumes on the
+            # reconnect; any other failure is raised, ending run()
             except Exception as exc:  # noqa: BLE001
                 self._caught_up.discard(prefix)
-                failures += 1
-                if failures >= _FAILURES_TO_END:
+                if reconnect is None or not _resumable(bucket, reconnect):
                     raise
-                contain(
-                    exc,
-                    log=log,
-                    what="landed follow: a watch failed; starting it again",
-                    extra={"set": self._set, "prefix": prefix},
-                )
+                contain(exc, log=log, what=_RESUMING, extra={"sets": self._sets, "prefix": prefix})
+                await asyncio.wait({reconnect})
                 continue
             # the watch ended on its own, which a prefix watch never does while its connection lives
             self._caught_up.discard(prefix)
-            failures += 1
-            if failures >= _FAILURES_TO_END:
-                raise RuntimeError(f"landed follow: the watch of {prefix!r} ended twice with nothing heard between")
-            log.warning(
-                "landed follow: a watch ended; starting it again",
-                extra={"extra_data": {"set": self._set, "prefix": prefix}},
-            )
+            if reconnect is None or not _resumable(bucket, reconnect):
+                raise RuntimeError(f"landed follow: the watch of {prefix!r} ended while its connection lives")
+            log.warning(_RESUMING, extra={"extra_data": {"sets": self._sets, "prefix": prefix}})
+            await asyncio.wait({reconnect})
 
     async def _gone_unseen(
-        self, prefix: str, replayed: set[str], heard: Callable[[str, KvKeyUpdate], Awaitable[None]]
+        self, prefix: str, replayed: set[CutKey], heard: Callable[[CutKey, KvKeyUpdate], Awaitable[None]]
     ) -> None:
         """a restarted watch caught up: each claim seen held before and not replayed went while it was down."""
         if prefix != self._claim_prefix:
             return
-        for name in sorted(set(self._seen) - replayed):
-            if self._seen[name] is not None:
-                await heard(name, KvKeyUpdate(key=f"{prefix}{name}", value=None, revision=0))
+        for cut in sorted(set(self._seen) - replayed, key=_order):
+            if self._seen[cut] is not None:
+                key = self._claims.lease.stored_key(cut_lease_key(cut, self._claims.key_prefix))
+                await heard(cut, KvKeyUpdate(key=key, value=None, revision=0))
 
-    def _cut(self, name: str) -> CutKey:
-        return CutKey(self._set, name)
+    def _skips_unseen(self) -> None:
+        """the claims watch caught up (its first replay, and again after every restart or reconnect catch-up): each
+        skip whose claim it does not show held is settled, its claim key read first (one keyed read). WHY: a skip
+        pushed before :meth:`run` was running was recorded and never started (there was no task to start it on), and
+        when its holder also let go before the replay, the replay never shows the key and no end is pushed: without
+        this the skip waited forever and no ``reclaim`` came. The key is read, not taken as ended, because a holding
+        made after the watch started may still be on its way behind the catch-up; a cut found held waits for its end
+        to be pushed. Bounded by the cuts skipped, and caused by a watch's start, never by a page load."""
+        for cut in sorted(self._skipped, key=_order):
+            if self._seen.get(cut) is None:
+                self._start(cut, check=True)
 
-    async def _on_note(self, name: str, update: KvKeyUpdate) -> None:
+    async def _on_note(self, cut: CutKey, update: KvKeyUpdate) -> None:
         """a note: compared in memory with the highest heard, then with what the consumer holds; the consumer told
         only of a note above it. A fault in this cut's callbacks fails this cut, loudly, and the follow goes on."""
         if update.value is None:
@@ -399,12 +512,11 @@ class LandedFollow:
         if version is None:
             log.error(
                 "landed follow: a landed note holds no version; ignored",
-                extra={"extra_data": {"set": self._set, "cut": name, "key": update.key}},
+                extra={"extra_data": {"set": cut.set_name, "cut": cut.cut, "key": update.key}},
             )
             return
-        if version <= self._heard.get(name, -1):
+        if version <= self._heard.get(cut, -1):
             return
-        cut = self._cut(name)
         try:
             held = await self._held(cut)
             if held is None or held < version:
@@ -418,91 +530,113 @@ class LandedFollow:
                 exc,
                 log=log,
                 what="landed follow: the consumer's landed callback failed for this cut; the follow goes on",
-                extra={"set": self._set, "cut": name, "version": version},
+                extra={"set": cut.set_name, "cut": cut.cut, "version": version},
             )
             return
-        self._heard[name] = version
+        self._heard[cut] = version
 
-    async def _on_claim(self, name: str, update: KvKeyUpdate) -> None:
+    async def _on_claim(self, cut: CutKey, update: KvKeyUpdate) -> None:
         """a claim message: a renewal (the same holding) or a new holder is only recorded; a removal of another
-        replica's holding of a cut this replica skipped starts the take-over."""
-        before = self._seen.get(name)
+        replica's holding of a cut this replica skipped settles the cut."""
+        before = self._seen.get(cut)
         if update.value is not None:
             holding = LeaseHolding.of(update.value)
-            self._seen[name] = update.value if holding is None else holding
+            self._seen[cut] = update.value if holding is None else holding
             return
-        self._seen[name] = None
-        if before is None or name not in self._skipped:
+        self._seen[cut] = None
+        if before is None or cut not in self._skipped:
             return
         if isinstance(before, LeaseHolding) and before.holder == self._own:
             return
-        self._start(name, check=False)
+        self._start(cut, check=False)
 
     def _claimed(self, outcome: CutOutcome) -> None:
-        """every claim's outcome, as it ends (``CutClaims.on_outcome``): a skip is remembered, and when the follow has
-        not seen the holding that was skipped, its claim key is read once: it may already have ended. Any other outcome
-        means this replica held the cut, so it is not skipped."""
-        if outcome.cut.set_name != self._set:
+        """every claim's outcome, as it ends (``CutClaims.on_outcome``): a skip is remembered with what it wanted, and
+        when the follow has not seen the holding that was skipped, its claim key is read once: it may already have
+        ended. Any other outcome means this replica held the cut, so it is not skipped. A skip pushed before
+        :meth:`run` is running is only recorded here, and settled at the claims watch's catch-up
+        (:meth:`_skips_unseen`). A cut of a set not followed is ignored."""
+        cut = outcome.cut
+        if not self.follows(cut.set_name):
             return
-        name = outcome.cut.cut
-        if outcome.outcome is not Outcome.HELD_ELSEWHERE:
-            self._skipped.discard(name)
+        if outcome.outcome is not Outcome.HELD_ELSEWHERE or outcome.wanted is None:
+            self._skipped.pop(cut, None)
             return
-        self._skipped.add(name)
-        if self._seen.get(name) is None:
+        self._skipped[cut] = outcome.wanted
+        if self._seen.get(cut) is None:
             # the follow has not seen the holding that was skipped (its message is still on the way, or it ended
             # before this claim's answer arrived): its key is read once
-            self._start(name, check=True)
+            self._start(cut, check=True)
 
-    def _start(self, name: str, *, check: bool) -> None:
-        """the cut's take-over (after reading its claim key, with ``check``), unless one is running: then a checked one
+    def _start(self, cut: CutKey, *, check: bool) -> None:
+        """settle the cut (after reading its claim key, with ``check``), unless that is running: then a checked one
         runs once that one ends, since the claim it found held may end meanwhile."""
         if not self._running:
             return
-        if name in self._busy:
-            self._again.add(name)
+        if cut in self._busy:
+            self._recheck.add(cut)
             return
-        self._busy.add(name)
-        task = asyncio.create_task(self._take_over(name, check), name=f"landed-follow:{self._set}/{name}")
+        self._busy.add(cut)
+        task = asyncio.create_task(self._settle(cut, check), name=f"landed-follow:{cut.set_name}/{cut.cut}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _take_over(self, name: str, check: bool) -> None:
-        """a skipped cut whose claim ended (or may have): claimed through the same ``CutClaims`` path a pass runs, for
-        the position the consumer's copy holds now. With ``check`` (the end was not heard, only possible), its key is
-        read first (one keyed read): a cut still held waits for the end to be pushed. A fault fails this cut, loudly."""
-        cut = self._cut(name)
+    async def _settle(self, cut: CutKey, check: bool) -> None:
+        """a skipped cut whose claim ended (or may have): handed back to the consumer (``reclaim``) unless the holder
+        landed what the skip wanted. With ``check`` (the end was not heard, only possible), its key is read first (one
+        keyed read): a cut still held waits for the end to be pushed. A fault fails this cut, loudly; the consumer's
+        next pass, a data change's, claims it again."""
         try:
             if check and not await self._free(cut):
                 return
-            wanted = await self._wanted(cut)
+            wanted = self._skipped.get(cut)
             if wanted is None:
-                self._skipped.discard(name)
                 return
-            outcome = await self._claims.claim(cut, wanted)
-            _FOLLOWED.labels(event="claimed").inc()
+            landed = await self._landed_as_wanted(cut, wanted)
+            if self._skipped.get(cut) is not wanted:
+                # the consumer's own pass claimed the cut meanwhile (held it, or skipped it again): its outcome rules
+                return
+            del self._skipped[cut]
+            if landed:
+                # the holder landed it: the note's own push runs ``landed``, nothing is handed back
+                return
+            self._reclaim(cut)
+            _FOLLOWED.labels(event="handed_back").inc()
             log.info(
-                "landed follow: a skipped cut's claim ended; claimed it",
-                extra={"extra_data": {"set": self._set, "cut": name, "outcome": outcome.outcome.value}},
+                "landed follow: a skipped cut's claim ended short of what this replica wanted; handed back",
+                extra={"extra_data": {"set": cut.set_name, "cut": cut.cut}},
             )
         except asyncio.CancelledError:
             raise
         except (
             Exception
-        ) as exc:  # prawduct:allow prawduct/broad-except -- one cut's take-over must not stop the follow of the others
+        ) as exc:  # prawduct:allow prawduct/broad-except -- one cut's fault must not stop the follow of the others
             _FOLLOWED.labels(event="failed").inc()
             contain(
                 exc,
                 log=log,
-                what="landed follow: taking over a skipped cut failed; a later pass or claim end tries it again",
-                extra={"set": self._set, "cut": name},
+                what="landed follow: settling a skipped cut's ended claim failed; the next pass claims it again",
+                extra={"set": cut.set_name, "cut": cut.cut},
             )
         finally:
-            self._busy.discard(name)
-            if name in self._again:
-                self._again.discard(name)
-                if name in self._skipped:
-                    self._start(name, check=True)
+            self._busy.discard(cut)
+            if cut in self._recheck:
+                self._recheck.discard(cut)
+                if cut in self._skipped:
+                    self._start(cut, check=True)
+
+    async def _landed_as_wanted(self, cut: CutKey, wanted: CutPosition) -> bool:
+        """whether the holder landed what the skip wanted: the cut's listing reaches ``wanted`` (one read of its
+        ``live.json``) and its note names that listed version (the note heard, else one read by key; a holder that
+        listed and died before it announced leaves the note behind, so the cut is handed back and the next claim
+        repairs it)."""
+        standing, version = await self._claims.listed(cut)
+        if version is None or not reaches(standing, wanted):
+            return False
+        if self._heard.get(cut, -1) >= version:
+            return True
+        note = await self._notes.read(cut)
+        return note is not None and note >= version
 
     async def _free(self, cut: CutKey) -> bool:
         """whether the cut's claim key holds nothing now: one read by key."""
@@ -511,8 +645,32 @@ class LandedFollow:
         return await bucket.get_entry(key=key) is None
 
 
-def _cut_of(key: str, prefix: str) -> str | None:
-    """the cut a key under ``prefix`` names: the one token after it, or None (a key of a longer set's name, whose
-    segments continue past this set's)."""
-    rest = key[len(prefix) :] if key.startswith(prefix) else ""
-    return rest if rest and "." not in rest else None
+#: what the follow logs when a watch stopped with the connection lost
+_RESUMING: Final = "landed follow: a watch stopped with the connection lost; it resumes when the client reconnects"
+
+
+def _resumable(bucket: KvPrefixWatching, reconnect: asyncio.Future[None]) -> bool:
+    """whether a watch that stopped is mended by a reconnect: one came during its life (``reconnect`` done, so it is
+    started again at once), or the connection is down and one will come. Connected, or closed for good, nothing will:
+    no timer of this module's waits that out. The follow waits with ``asyncio.wait``, which never cancels the shared
+    future, even when the follow's own task is."""
+    return reconnect.done() or bucket.connection_lost
+
+
+def _cut_of(key: str, prefix: str, segments: tuple[str, ...]) -> CutKey | None:
+    """the cut a key under ``prefix`` names, read back from the key (``<prefix>.<set segments>.<cut>``,
+    :func:`~threetears.core.collections.cut_claims.cut_lease_key`, :func:`_landed_key`): the last token is the cut,
+    the tokens between the follow's prefix and it continue the set's name after ``segments`` (the follow's leading
+    segments). None for a key not under ``prefix``, with an empty token, or naming no set."""
+    if not key.startswith(prefix):
+        return None
+    *inner, cut = key[len(prefix) :].split(".")
+    set_segments = (*segments, *inner)
+    if not cut or not set_segments or not all(set_segments):
+        return None
+    return CutKey("/".join(set_segments), cut)
+
+
+def _order(cut: CutKey) -> tuple[str, str]:
+    """a cut's place in a sorted walk (by set, then cut), so a catch-up settles cuts in the same order every time."""
+    return cut.set_name, cut.cut

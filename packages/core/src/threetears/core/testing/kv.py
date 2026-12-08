@@ -59,6 +59,11 @@ use:
   removal only of a key it yielded, a key that went while its pushes were lost
   (:meth:`FakeKvBucket.lose_watch_pushes`) reported as deleted at the catch-up a reconnect forces
   (:meth:`FakeKvBucket.catch_up_watches`, run by :meth:`FakeNatsClient.reconnect`).
+  :meth:`FakeNatsClient.disconnect` loses the connection: every open prefix watch fails with
+  :class:`threetears.nats.KvError`, :attr:`FakeKvBucket.connection_lost` answers ``True`` and pushes are lost until
+  :meth:`FakeNatsClient.reconnect`, which catches the watches up and resolves the future
+  :meth:`FakeKvBucket.next_reconnect` handed out, as the real client's reconnect signal does.
+  :meth:`FakeKvBucket.fail_watches` fails every open prefix watch with a given error while connected (a refusal).
 - a bucket given ``subject_delete_marker_ttl`` (``FakeNatsClient.ensure_kv_bucket``) places the
   server's ``MaxAge`` marker when a per-entry TTL runs out -- at the moment
   :meth:`FakeKvBucket.advance_clock` passes it -- and every watch of the key is told it went, as
@@ -278,10 +283,15 @@ class FakeKvBucket:
         self._elapsed = timedelta(0)
         # one queue per open watch_key iterator, keyed by the key it watches.
         self._key_watchers: Mapping[str, tuple[asyncio.Queue[KvKeyUpdate], ...]] = frozen()
-        # one (prefix, queue) per open watch_prefix iterator; a None in a queue asks it to catch up
-        self._prefix_watchers: tuple[tuple[str, asyncio.Queue[KvKeyUpdate | None]], ...] = ()
+        # one (prefix, queue) per open watch_prefix iterator; a None in a queue asks it to catch up, an exception
+        # fails it
+        self._prefix_watchers: tuple[tuple[str, asyncio.Queue[KvKeyUpdate | Exception | None]], ...] = ()
         # set by lose_watch_pushes(): changes are not pushed to prefix watches until they catch up
         self._pushes_lost = False
+        # set by lose_connection(), cleared by reconnected(); the future the next reconnect resolves, as the real
+        # client's ReconnectSignal hands it out
+        self._connection_lost = False
+        self._next_reconnect: asyncio.Future[None] | None = None
 
     async def _arrive(self) -> None:
         """what every operation does first: yield to the loop, fail if unreachable, heal if vanished.
@@ -591,6 +601,16 @@ class FakeKvBucket:
             else:
                 self._key_watchers = without_entry(self._key_watchers, key)
 
+    @property
+    def watched_prefixes(self) -> tuple[str, ...]:
+        """the prefix of every :meth:`watch_prefix` open now, one per watch, so a test can count the watches a
+        follower keeps.
+
+        :return: the prefixes, in the order the watches opened
+        :rtype: tuple[str, ...]
+        """
+        return tuple(prefix for prefix, _queue in self._prefix_watchers)
+
     async def watch_prefix(
         self,
         *,
@@ -622,7 +642,7 @@ class FakeKvBucket:
         if any(char in _PREFIX_WATCH_FORBIDDEN for char in prefix) or (prefix and not prefix.endswith(".")):
             raise ValueError(f"watch_prefix needs '' or a literal prefix ending in '.', got {prefix!r}")
         await self._arrive()
-        queue: asyncio.Queue[KvKeyUpdate | None] = asyncio.Queue()
+        queue: asyncio.Queue[KvKeyUpdate | Exception | None] = asyncio.Queue()
         watcher = (prefix, queue)
         # registered and read with no await between, so no write can fall between the two
         self._prefix_watchers = (*self._prefix_watchers, watcher)
@@ -632,6 +652,8 @@ class FakeKvBucket:
                 yield update
             while True:
                 pushed = await queue.get()
+                if isinstance(pushed, Exception):
+                    raise pushed
                 if pushed is None:
                     for update in self._caught_up(prefix, known):
                         yield update
@@ -682,6 +704,66 @@ class FakeKvBucket:
         """
         self._pushes_lost = True
 
+    def lose_connection(self) -> None:
+        """the client's connection is lost (:meth:`FakeNatsClient.disconnect`): every open prefix watch fails with a
+        :class:`threetears.nats.KvError`, :attr:`connection_lost` answers ``True`` and pushes are lost until
+        :meth:`reconnected`. Writes land as ever (another process's connection lives).
+
+        :return: None
+        :rtype: None
+        """
+        self._connection_lost = True
+        self._pushes_lost = True
+        for prefix, queue in self._prefix_watchers:
+            queue.put_nowait(KvError(f"watch of {prefix!r} on {self._bucket_name}: the connection was lost"))
+
+    def reconnected(self) -> None:
+        """the client's connection is back (:meth:`FakeNatsClient.reconnect`): every prefix watch catches up
+        (:meth:`catch_up_watches`), then the future :meth:`next_reconnect` handed out resolves.
+
+        :return: None
+        :rtype: None
+        """
+        self._connection_lost = False
+        self.catch_up_watches()
+        pending, self._next_reconnect = self._next_reconnect, None
+        if pending is not None and not pending.done():
+            pending.set_result(None)
+
+    def fail_watches(self, error: Exception) -> None:
+        """every open prefix watch fails with ``error`` while the connection lives: a refusal, never a lost
+        connection.
+
+        :param error: what each watch raises
+        :ptype error: Exception
+        :return: None
+        :rtype: None
+        """
+        for _prefix, queue in self._prefix_watchers:
+            queue.put_nowait(error)
+
+    def next_reconnect(self) -> asyncio.Future[None]:
+        """the future the client's next reconnect resolves, as :meth:`threetears.nats.NatsKvBucket.next_reconnect`
+        hands it out: every caller before it gets the same one.
+
+        :return: the future
+        :rtype: asyncio.Future[None]
+        """
+        pending = self._next_reconnect
+        if pending is None or pending.done():
+            pending = asyncio.get_running_loop().create_future()
+            self._next_reconnect = pending
+        return pending
+
+    @property
+    def connection_lost(self) -> bool:
+        """whether the client's connection is down and reconnecting (:meth:`lose_connection`).
+
+        :return: ``True`` while a reconnect is awaited
+        :rtype: bool
+        """
+        return self._connection_lost
+
     def catch_up_watches(self) -> None:
         """every prefix watch catches up, as one does when a reconnect replaces its consumer: each key changed or gone
         since it last saw it is yielded, then ``None``; pushes are delivered again.
@@ -700,6 +782,16 @@ class FakeKvBucket:
         :return: the marker lifetime
         :rtype: timedelta | None
         """
+        return self._marker_ttl
+
+    async def limit_marker_ttl(self) -> timedelta | None:
+        """the lifetime of the server's limit markers on this bucket, as the server would report it now
+        (:meth:`threetears.nats.NatsKvBucket.limit_marker_ttl`); ``None`` when it places none.
+
+        :return: the marker lifetime, or ``None``
+        :rtype: timedelta | None
+        """
+        await self._arrive()
         return self._marker_ttl
 
     def _expiry(self, ttl: timedelta | None) -> timedelta | None:
@@ -1784,9 +1876,19 @@ class FakeNatsClient:
         """
         self._reconnect_callbacks.append(callback)
 
+    def disconnect(self) -> None:
+        """lose the connection, as a network blip does: every bucket's open prefix watches fail and their pushes are
+        lost until :meth:`reconnect` (:meth:`FakeKvBucket.lose_connection`).
+
+        :return: None
+        :rtype: None
+        """
+        for bucket in self._buckets.values():
+            bucket.lose_connection()
+
     async def reconnect(self) -> None:
-        """run every owed refill, make every prefix watch catch up (:meth:`FakeKvBucket.catch_up_watches`), then every
-        reconnect hook in registration order, as the real client does.
+        """run every owed refill, make every prefix watch catch up and resolve each bucket's reconnect future
+        (:meth:`FakeKvBucket.reconnected`), then every reconnect hook in registration order, as the real client does.
 
         The real client's restoration, registered ahead of every hook, takes up any refill still
         owed; the fake runs those first, in line. A hook that raises is logged and does not stop the
@@ -1797,8 +1899,9 @@ class FakeNatsClient:
         """
         await self._run_owed_refills()
         for bucket in self._buckets.values():
-            # the real reconnect hook replaces every key watch's consumer, which redelivers each key's latest
-            bucket.catch_up_watches()
+            # the real reconnect hook replaces every key watch's consumer, which redelivers each key's latest, and
+            # resolves the reconnect signal a follower waits on
+            bucket.reconnected()
         for callback in list(self._reconnect_callbacks):
             try:
                 await callback()

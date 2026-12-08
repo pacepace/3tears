@@ -6,6 +6,60 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a failed cut says why
+
+`CutOutcome.error` (and `CutUpdate.error`, the same) carries why a claim came to `Outcome.FAILED`: the exception the
+cut's work raised, as raised (a `ValueError` from the writer refusing a version another process already passed, a
+caller's own error from its `VersionChoice` callables, a `ListingWithoutPositionsError`), or the new
+`cut_claims.AdvanceNotListedError` (fields `cut`, `answered`, `listed`) when the listing read again does not reach the
+advance's answer. None for every other outcome. Which outcomes hold a set's position, and the logging and counting of
+a failure, are unchanged. The exception keeps its traceback, so hold the result for the pass, not past it.
+
+**Consumers (the reports product):** `browser_files._write_by_keys` walks `SetUpdate.updates` and branches on
+`update.error` where `_keyed_pass` caught today: `ValueError` (another replica wrote this version or a later one:
+`_took_over`), `GroupsFailedError` (its `tables` and `why` into `KeyedTableFailedError`).
+
+### core: a set's pass asks each cut's choice with its live record
+
+`update_set(choices=)` now takes `VersionChoices = Callable[[CutKey, Mapping[str, Any]], Awaitable[VersionChoice]]`
+(exported from `cut_updates`): each cut is asked with its live record, read once under its claim
+(`FileSetWriter.live(with_times=True)`: `version`, `data_time`, `files`, `times`), and the version written is numbered
+from that same read rather than a second one at the write. A caller works out its data time and a first view's carry
+from it with no `live.json` read of its own per named cut. Given no `choices`, nothing changes: the record is read at
+the write, as before. Breaking for any caller of the one-argument form (added in this release, not yet released).
+
+**Consumers (the reports product):** `browser_files`' choice (what `_keyed_pass` gives `write_cut_update` today) takes
+`(cut, live)` and drops its own per-cut read (`_lives` for the cuts the pass writes).
+
+### core: a pass runs under the caller's long-lived claims
+
+`cut_updates.update_set`, `update_cuts` and `update_cut` take `claims: CutClaims | None = None`. Given the replica's
+one long-lived `CutClaims` (built with `landed=LandedCuts(lease)`, the claims its `LandedFollow` holds), the pass claims
+every cut through them: each cut written has its landed note raised under its lease, and each cut held elsewhere
+reaches the follow as a skip as its claim ends. Before, each pass built its own `CutClaims` with no `landed=`, so no
+note was raised and no skip reached a follow. The lease is now `KVLease | None` and `key_prefix` `str | None = None`
+(None: `CUT_LEASE_PREFIX`, as before); exactly one of a lease and `claims` is taken, and a `key_prefix` beside `claims`
+is refused (`ValueError`, before anything is read). Given a lease, the pass builds its claims as before, through the
+same code. What a pass reads, writes and holds is the same either way.
+
+**Consumers (the reports product):** `update_files.update_report_set` builds its claims once a replica,
+`CutClaims(lease, listing=writer, key_prefix=BROWSER_CUT_LEASE_PREFIX, landed=LandedCuts(lease))`, the same ones its
+follow is built over, and passes `update_set(positions, None, writer, ..., claims=claims)` with no `key_prefix=`.
+
+### core: a set's pass takes each cut's version choice
+
+`cut_updates.update_set(..., choices=)` takes `Callable[[CutKey], Awaitable[VersionChoice]]`: each named cut that this
+process holds and that has a file is asked once, under its claim and before its pass, and its answer is the cut's
+`VersionChoice` exactly as `write_cut_update(choice=)` takes it (its version number, its time from its own rows, a
+reset written whole, its computed tables). A cut the changes do not name, held elsewhere, current or with no file is
+never asked. An error from `choices` fails that cut alone (`Outcome.FAILED`) and holds the set's position. None (the
+default) is today's pass, through the same code. A cut answered `Wrote.RESET` now holds the set's position at the
+position the pass read, as a failed cut does: its full is the caller's, after the pass, and until its listing records
+it the cut must still read the reset's range (a set's pass could not answer `RESET` before a choice could ask for it).
+
+**Consumers (the reports product):** the browser files' keyed pass can move from `write_cut_update` a cut to one
+`update_set` a report set, giving through `choices` what `_keyed_pass` gives each cut today.
+
 ### core: a cut's claim expires at the server, and a landed cut is announced
 
 A replica that skipped a claimed cut (`Outcome.HELD_ELSEWHERE`) learned of the holder's write, failure or death only
@@ -21,18 +75,53 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   `FileSetPositions.version` carries it from `read_live_positions`' one read (not compared by equality).
   `file_set_landed_announced_total{result}` counts the announcements.
 
-- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, wanted=)`: run per set a replica holds. Over two
+- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, reclaim=)`: run per set a replica holds. Over two
   prefix watches (the set's notes and its claims) it calls `landed(cut, version)` when a note is above what `held(cut)`
   answers, and when the claim of a cut this replica skipped ends (released, purged, or expired by the server's
-  `MaxAge` marker) it claims the cut itself through the same `CutClaims`, for the position `wanted(cut)` answers.
-  Renewals are compared in memory (`LeaseHolding.of` reads a pushed entry) and cost nothing; a start replays and
-  compares; a failed watch is started again (doubling delay, as `TableFollower`); a fault in one cut's callback fails
-  that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it.
-  `file_set_landed_follow_total{event}` counts what it did.
+  `MaxAge` marker) short of what the skip wanted, it hands the cut back: `reclaim(cut)`, once per ended claim, and the
+  consumer claims it in its own next pass through the same `CutClaims`. The follow runs none of the consumer's work.
+  "Short" is read, not asked: the cut's listing does not reach the skip's position (`CutOutcome.wanted`), or the note
+  does not name the listed version (a holder that listed and died before announcing; the next pass's claim finds it
+  CURRENT and repairs the note). A normal landing hands nothing back. Renewals are compared in memory
+  (`LeaseHolding.of` reads a pushed entry) and cost nothing; a start replays and compares; a fault in one cut's
+  callback fails that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it;
+  `LandedCuts.read(cut)` reads a note by key. `file_set_landed_follow_total{event}` (`landed`, `handed_back`,
+  `failed`) counts what it did.
+- `LandedFollow.run()` refuses, at its start, a leases bucket that places no limit markers (`KvConfigMismatch`
+  naming `ensure_kv_bucket(subject_delete_marker_ttl=)`): it reads the bucket's live setting with
+  `NatsKvBucket.limit_marker_ttl()`, one `STREAM.INFO`, which every pod's KV grant carries (the bind's own request),
+  so a pod that only binds `leases` is refused too. `KvPrefixWatching` gains `limit_marker_ttl`; the double answers it.
+- `LandedFollow.run()` survives a disconnect: a watch that stops while the client's connection is lost resumes when
+  the client reconnects (the reconnect signal's future, taken before each start; an event, no timer), then catches up
+  (latest per key redelivered, a claim gone in the gap heard ended). A watch failure while the connection lives (a
+  refused grant, a closed client) ends `run()` with that error, raised as itself; the consumer treats an ended `run()`
+  as the pod's fault. `KvPrefixWatching` gains `next_reconnect()` and `connection_lost`, answered by `NatsKvBucket`
+  and the double; `FakeNatsClient.disconnect()` fails every prefix watch until `reconnect()`, and
+  `FakeKvBucket.fail_watches(error)` fails them while connected.
+- `LandedFollow` settles a skip pushed before `run()` was running: once the claims watch has caught up (its first
+  replay, and every restart or reconnect catch-up), each recorded skip whose claim it does not show held has its claim
+  key read once and is settled (`landed` runs from the note, or `reclaim`). Before, a holder that let go before the
+  replay left the skip waiting forever.
+- One `LandedFollow` covers many sets: `LandedFollow(claims, sets, ...)` takes one set's name or the leading segments
+  the followed sets' names share (`""`: every set), and keeps two watches in all, whatever the number of sets; the set
+  is read back from each key (a cut's keys carry its set's segments, the cut the last token; no stored key changed),
+  and the callbacks are given the full `CutKey`. A set nested under the name given (`<sets>/<more>`) is followed too.
+  `LandedFollow.follows(set_name)` and `.sets` say which; `FakeKvBucket.watched_prefixes` lists the open prefix
+  watches.
+- `CutClaims.on_outcome(hook)` answers a remover (that registration only; a second call does nothing), and
+  `LandedFollow.close()` removes the follow's own hook. `CutClaims.live(cut, with_times=)` reads the cut's live chain
+  through the claims' listing, so a follower's `landed` callback needs no writer of its own (`listed(cut)` answers
+  positions and the version only, not the chain an index takes).
+- `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
+  advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
+  own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the
+  listed version from one `live.json` read.
 
 **Consumers:** a caller of `CutClaims`, `update_cuts`, `update_cut` or `update_set` builds its claims' lease with
 `expire_entries=True` (reports: the browser files' cut lease), over a bucket whose declarer turns on limit markers
-(the hub: `leases` with `subject_delete_marker_ttl`).
+(the hub: `leases` with `subject_delete_marker_ttl`). A caller of `CutClaims` passes its advance to `claim` /
+`advance_behind` instead of the constructor (reports: `BrowserFiles._claimed` keeps one `CutClaims` and passes each
+move's advance), and a follower gives `reclaim=` (record the cut, wake the next pass) instead of `wanted=`.
 
 ### nats, core testing: a declarer passes limit markers through the KV slice, and the double hears an expired key
 

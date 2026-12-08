@@ -46,7 +46,9 @@ the copy holds under it now was written after the last clear of ``P`` in the ran
 
 **Claimed, several at once** (:func:`update_cuts`): each cut under its lease (``cut_claims.CutClaims``). A second
 caller for the same cut gets ``Outcome.HELD_ELSEWHERE`` having read nothing and written nothing; at most
-``concurrency`` held by this process at once. Nothing is held between passes.
+``concurrency`` held by this process at once. Nothing is held between passes. The claims are the caller's long-lived
+``CutClaims`` (``claims=``: its landed notes announced, its skips pushed to its ``landed_cuts.LandedFollow``) or, given
+a lease, built for the pass alone.
 
 **What it costs, counted** (``cut_update_costs``): one tally per cut written: delta files and key rows read, list
 blocks, parts mapped, values compared and rows taken, files, bytes and rows written, the L3 requests sent while it ran
@@ -59,6 +61,11 @@ set from there (one ``moved_keys`` read, its costs :attr:`SetUpdate.read_costs`)
 cleared prefixes are filed under through the sources' ``CutRule`` (a delete of no scope every scope cut, a prefix of no
 scope every cut but the shared one), and claims and writes those cuts alone, each under its lease as above. A cut the
 changes did not name is not claimed, its listing not read: nothing of the range is its, so it holds nothing back.
+
+*Each named cut's version is the caller's* (``update_set(choices=)``): the :class:`VersionChoice` a caller gives
+:func:`write_cut_update` for one cut (its number, its time, a reset written whole, its computed tables), asked per cut
+under its claim with the cut's live record (read once there, and the version numbered from it), so a caller can pass a whole set with what it passed cut by cut. A cut answered :attr:`Wrote.RESET`
+holds the set's position, as a failed cut does: its full is the caller's, written after the pass.
 
 *Each cut's own listed position stays the truth.* A named cut whose listing stands at or before the set's position
 takes its keys from the set's one read (nothing between named it, or the set's position would not have passed it),
@@ -88,7 +95,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -147,6 +154,7 @@ __all__ = [
     "SetUpdate",
     "UpdatePass",
     "VersionChoice",
+    "VersionChoices",
     "Wrote",
     "set_position_key",
     "update_cut",
@@ -260,12 +268,25 @@ class CutUpdate:
     """one cut's claim and, when this process held it and was behind, its pass.
 
     :ivar outcome: the claim's outcome (``cut_claims.Outcome``: ``ADVANCED`` when a file was listed, ``UNCHANGED``
-        when the pass wrote nothing, ``HELD_ELSEWHERE`` with nothing read, ``CURRENT``, ``LOST``, ``FAILED``)
+        when the pass wrote nothing, ``HELD_ELSEWHERE`` with nothing read, ``CURRENT``, ``LOST``, ``FAILED``, its
+        exception on ``CutOutcome.error``)
     :ivar write: the pass; None when none ran (held elsewhere, current) or it failed
     """
 
     outcome: CutOutcome
     write: CutWrite | None
+
+    @property
+    def error(self) -> Exception | None:
+        """why the cut's claim failed (``CutOutcome.error``): the exception its pass raised (the writer refusing a
+        version at or below the listing's, a caller's choice or computed tables failing, a read failing) or
+        ``cut_claims.AdvanceNotListedError``; None unless the outcome is ``FAILED``. Which outcomes hold a set's
+        position is unchanged by it (:func:`_held_at` reads the outcome alone).
+
+        :return: the exception, or None
+        :rtype: Exception | None
+        """
+        return self.outcome.error
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,16 +394,17 @@ async def _write(
     rows: MovedRows,
     choice: VersionChoice,
     computed: ComputedTables | None = None,
+    live: Mapping[str, Any] | None = None,
 ) -> tuple[FileSetVersion, CutPosition]:
     """the cut's next version: its rows lent to the writer, its positions the listing's and the moved keys'; its number
     and time the caller's when it gives them (:class:`VersionChoice`); the caller's computed tables with them
-    (:attr:`VersionChoice.computed`).
+    (:attr:`VersionChoice.computed`). ``live`` is the cut's live record as the pass already read it under the claim
+    (a set's pass that asked the caller's choice with it, :func:`_live_of`); None reads it here, once.
 
     :raises LookupError: when the cut's listing went between the claim's read and this one
     """
-    live = await writer.live(spec.set_name, spec.cut)
     if live is None:
-        raise LookupError(f"file set {spec.set_name}/{spec.cut}: its listing went while the cut was claimed")
+        live = await _live_of(writer, spec.set_name, spec.cut)
     reached = {name: table.recorded for name, table in moved.tables.items()}
     # the listing's own position for every table the file reaches: the range each table's keys were read from (on a
     # set's pass, a cut standing before the set's position starts from its own: nothing between named it)
@@ -431,10 +453,14 @@ async def _pass(
     shared: MovedKeys | None = None,
     start: CutPosition | None = None,
     choice: VersionChoice | None = None,
+    live: Mapping[str, Any] | None = None,
 ) -> CutWrite:
     """the reads and the write, inside one tally (``making``), so the L3 requests of all of them are counted. With
     ``shared`` (a set's one read, :func:`update_set`) the cut's keys are taken from it and it is not closed here;
-    otherwise the cut's own range is read from ``start`` (the listing's, by default) and closed with the pass."""
+    otherwise the cut's own range is read from ``start`` (the listing's, by default) and closed with the pass. ``choice``
+    is the cut's own (:class:`VersionChoice`), the same on either path; None for the defaults. ``live`` is the cut's
+    live record when the caller already read it under the claim (the write takes its number from it, no read again);
+    None reads it at the write."""
     owned = shared is None
     moved = shared
     if moved is None:
@@ -474,7 +500,7 @@ async def _pass(
             if computed.rows or computed.cleared:
                 answer = replace(answer, wrote=Wrote.WRITTEN)
         if answer.wrote is Wrote.WRITTEN and rows is not None:
-            record, reached = await _write(at, writer, spec, standing, moved, rows, chosen, computed)
+            record, reached = await _write(at, writer, spec, standing, moved, rows, chosen, computed, live)
             files, written = _sizes(record)
             costs = made.costs(
                 counted,
@@ -516,7 +542,8 @@ async def _pass(
 
 @dataclass(frozen=True, slots=True)
 class VersionChoice:
-    """what a caller of :func:`write_cut_update` decides of the version written, beyond its rows.
+    """what a caller of :func:`write_cut_update` decides of the version written, beyond its rows; on a set's pass, one
+    a cut (``update_set(choices=)``).
 
     WHY (reports, 2026-12-07, the owner's rulings on the browser's fulls): a caller whose version numbers are its data's
     own (a cut's version is the epoch of the data it holds, which its finish check and its readers compare) cannot
@@ -541,6 +568,30 @@ class VersionChoice:
     source rows are read, when nothing stops the version (no table that cannot advance, no reset written whole). Its
     tables are the spec's tables that are not among the pass's sources: the copy is never read for them. A caller's
     error raises out of the pass, nothing written. None for none (the default)"""
+
+
+#: a set's pass's choice for each cut it writes (``update_set(choices=)``): asked with the cut and its live record as
+#: the pass read it under the cut's claim (``FileSetWriter.live(with_times=True)``: ``{version, data_time, files,
+#: times}``, never None: a cut with no file is never asked), answering the cut's :class:`VersionChoice`.
+#:
+#: WHY two arguments, not a frozen argument object (reports, 2026-12-08, "Gaps for the reports switch" in
+#: ``design-frontend-full-and-delta-loads.md``): a consumer works out the version's data time and whether the cut's
+#: first view may be carried from the cut's live record, and would otherwise read ``live.json`` again per named cut.
+#: The record is the one thing the choice needs beyond the cut, and the pair reads as the claims' own advance does
+#: (``cut_claims.Advance``: the cut, then what was read of it); an object around two fields would only be unpacked.
+VersionChoices = Callable[[CutKey, Mapping[str, Any]], Awaitable[VersionChoice]]
+
+
+async def _live_of(writer: FileSetWriter, set_name: str, cut: str) -> Mapping[str, Any]:
+    """the cut's live record, its time index with it (the same ``live.json`` read: what a choice works a data time and
+    a first view's carry from), read once under the claim.
+
+    :raises LookupError: when the cut's listing went while the cut was claimed
+    """
+    live = await writer.live(set_name, cut, with_times=True)
+    if live is None:
+        raise LookupError(f"file set {set_name}/{cut}: its listing went while the cut was claimed")
+    return live
 
 
 @dataclass(frozen=True, slots=True)
@@ -665,22 +716,53 @@ def _advanced_to(written: CutWrite) -> CutPosition | None:
     return written.reached if written.wrote is Wrote.WRITTEN else None
 
 
+def _claims_of(
+    lease: KVLease | None, claims: CutClaims | None, writer: FileSetWriter, key_prefix: str | None
+) -> CutClaims:
+    """the claims a pass runs its cuts under: the caller's long-lived ones (``claims=``), or, given a lease, claims
+    built for this pass alone over ``writer`` (as every pass built them before ``claims=``), through the same code.
+
+    WHY the caller's (reports, 2026-12-08, "Gaps for the reports switch" in ``design-frontend-full-and-delta-loads.md``):
+    claims built a pass have no ``landed=``, so the pass announces no landed note and its skips are pushed to no
+    follow (``landed_cuts.LandedFollow`` hears skips through the claims it was built over, ``CutClaims.on_outcome``).
+    A replica following its sets must run every pass through the one ``CutClaims`` its follow holds.
+
+    :raises ValueError: when both a lease and claims are given, neither is, or a key prefix is given with claims (the
+        claims carry their own, ``CutClaims.key_prefix``)
+    """
+    if claims is None:
+        if lease is None:
+            raise ValueError("a pass claims its cuts under a lease or the caller's claims (claims=): give one")
+        return CutClaims(lease, listing=writer, key_prefix=CUT_LEASE_PREFIX if key_prefix is None else key_prefix)
+    if lease is not None:
+        raise ValueError(
+            "a pass claims its cuts under a lease or the caller's claims, not both: the claims hold their own lease "
+            "(pass None for the lease)"
+        )
+    if key_prefix is not None:
+        raise ValueError("the caller's claims carry their own key prefix (CutClaims(key_prefix=)): give none with them")
+    return claims
+
+
 async def update_cuts(
-    lease: KVLease,
+    lease: KVLease | None,
     writer: FileSetWriter,
     at: UpdatePass,
     cuts: Sequence[FileSetSpec],
     *,
     concurrency: int,
-    key_prefix: str = CUT_LEASE_PREFIX,
+    key_prefix: str | None = None,
+    claims: CutClaims | None = None,
 ) -> tuple[CutUpdate, ...]:
     """one pass over cuts: each claimed (``cut_claims.CutClaims``, a lease a cut), its next file written by
     :func:`write_cut_update` when this process holds it and its listing is behind ``at.wanted``; at most
     ``concurrency`` held at once. A cut another process holds is skipped with nothing read.
 
-    :param lease: the process's lease over its leases bucket
-    :ptype lease: KVLease
-    :param writer: the file-set writer over the volume (where each cut stands is read through it)
+    :param lease: the process's lease over its leases bucket, the claims built over it for this pass; None with
+        ``claims``
+    :ptype lease: KVLease | None
+    :param writer: the file-set writer over the volume (where each cut stands is read through it, unless ``claims``
+        are given: then through theirs, which must be over the same volume)
     :ptype writer: FileSetWriter
     :param at: what the pass reads from
     :ptype at: UpdatePass
@@ -689,12 +771,18 @@ async def update_cuts(
     :param concurrency: the most cuts this process works on at once
     :ptype concurrency: int
     :param key_prefix: the claims' lease keys' leading token (``CutClaims(key_prefix=)``), the caller's, so a cut's
-        claim is never another lease's key in a shared leases bucket
-    :ptype key_prefix: str
+        claim is never another lease's key in a shared leases bucket; None for :data:`CUT_LEASE_PREFIX`. Only with
+        ``lease``
+    :ptype key_prefix: str | None
+    :param claims: the caller's long-lived claims (``CutClaims(lease, listing=, landed=)``), so the pass announces each
+        landed cut and pushes each skip to the follow over them (:func:`_claims_of`); None builds claims over ``lease``
+    :ptype claims: CutClaims | None
     :return: each cut's claim and pass, in the order given
     :rtype: tuple[CutUpdate, ...]
-    :raises ValueError: when ``concurrency`` is below one
+    :raises ValueError: when ``concurrency`` is below one, or not exactly one of ``lease`` and ``claims`` is given (a
+        key prefix with ``claims`` too)
     """
+    held = _claims_of(lease, claims, writer, key_prefix)
     specs = {CutKey(spec.set_name, spec.cut): spec for spec in cuts}
     # this pass's answers, by cut: dropped with the pass (nothing is held between passes)
     done: dict[CutKey, CutWrite] = {}
@@ -704,30 +792,38 @@ async def update_cuts(
         done[cut] = written
         return _advanced_to(written)
 
-    claims = CutClaims(lease, listing=writer, advance=advance, key_prefix=key_prefix)
-    outcomes = await claims.advance_behind([(cut, at.wanted) for cut in specs], concurrency=concurrency)
+    outcomes = await held.advance_behind([(cut, at.wanted) for cut in specs], concurrency=concurrency, advance=advance)
     return tuple(CutUpdate(outcome, done.get(outcome.cut)) for outcome in outcomes)
 
 
 async def update_cut(
-    lease: KVLease, writer: FileSetWriter, at: UpdatePass, spec: FileSetSpec, *, key_prefix: str = CUT_LEASE_PREFIX
+    lease: KVLease | None,
+    writer: FileSetWriter,
+    at: UpdatePass,
+    spec: FileSetSpec,
+    *,
+    key_prefix: str | None = None,
+    claims: CutClaims | None = None,
 ) -> CutUpdate:
     """one cut's claim and pass (:func:`update_cuts` of one).
 
-    :param lease: the process's lease over its leases bucket
-    :ptype lease: KVLease
+    :param lease: the process's lease over its leases bucket; None with ``claims``
+    :ptype lease: KVLease | None
     :param writer: the file-set writer over the volume
     :ptype writer: FileSetWriter
     :param at: what the pass reads from
     :ptype at: UpdatePass
     :param spec: the cut's files
     :ptype spec: FileSetSpec
-    :param key_prefix: the claims' lease keys' leading token
-    :ptype key_prefix: str
+    :param key_prefix: the claims' lease keys' leading token; None for :data:`CUT_LEASE_PREFIX`. Only with ``lease``
+    :ptype key_prefix: str | None
+    :param claims: the caller's long-lived claims; None builds claims over ``lease``
+    :ptype claims: CutClaims | None
     :return: its claim and pass
     :rtype: CutUpdate
+    :raises ValueError: when not exactly one of ``lease`` and ``claims`` is given (a key prefix with ``claims`` too)
     """
-    (one,) = await update_cuts(lease, writer, at, [spec], concurrency=1, key_prefix=key_prefix)
+    (one,) = await update_cuts(lease, writer, at, [spec], concurrency=1, key_prefix=key_prefix, claims=claims)
     return one
 
 
@@ -920,7 +1016,8 @@ def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdat
     """the set's position after the pass: per table, the lowest of what the read reached (where the table stays put
     when its keys are unknown) and where each named cut stands in content. A cut advanced stands at its version's
     reach, one with nothing moved at its read's, a current one holds nothing back; a cut held elsewhere, lost, failed,
-    that cannot advance or that has no file holds the table at the position the pass read. Never below it."""
+    that cannot advance, that has no file or that was answered :attr:`Wrote.RESET` holds the table at the position the
+    pass read. Never below it."""
     stands: list[CutPosition] = [
         {
             name: position[name] if table.verdict is KeysVerdict.UNKNOWN else table.recorded
@@ -933,7 +1030,17 @@ def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdat
         if outcome is Outcome.CURRENT:
             continue
         write = update.write
-        moved_on = outcome in (Outcome.ADVANCED, Outcome.UNCHANGED) and write is not None and write.reached is not None
+        # a reset answered for a full (``whole_on_reset``) carries the positions its keys reached, but nothing is
+        # listed: the caller writes the full after the pass. Counted as moved on, the set would pass the reset while
+        # the cut's listing stands before it, and the cut's next pass would take its keys from the set's read past the
+        # reset (``_own_start``: nothing between named it) and never see it. Held at the position read, the next pass
+        # reads the reset again for a cut still without its full, and a cut whose full landed is past and reads its own
+        moved_on = (
+            outcome in (Outcome.ADVANCED, Outcome.UNCHANGED)
+            and write is not None
+            and write.reached is not None
+            and write.wrote is not Wrote.RESET
+        )
         stands.append(write.reached if moved_on and write is not None and write.reached is not None else position)
     lowest = _lowest(stands, tuple(position), wanted)
     return frozen(_highest(lowest, position, wanted))
@@ -1009,14 +1116,16 @@ async def _start_of(
 
 async def update_set(
     positions: KvBucketLike,
-    lease: KVLease,
+    lease: KVLease | None,
     writer: FileSetWriter,
     at: UpdatePass,
     cuts: Sequence[FileSetSpec],
     *,
     concurrency: int,
-    key_prefix: str = CUT_LEASE_PREFIX,
+    key_prefix: str | None = None,
     position_prefix: str = SET_POSITION_PREFIX,
+    choices: VersionChoices | None = None,
+    claims: CutClaims | None = None,
 ) -> SetUpdate:
     """one pass over a whole set: the set's position read by key, the new changes' keys read ONCE from it, the cuts
     they name claimed and written (each under its lease, at most ``concurrency`` at once, each from its own listing),
@@ -1025,11 +1134,34 @@ async def update_set(
     The key's bucket is the caller's, declared as the repo's buckets are: memory storage, replicated (R3), no TTL.
     Nothing else is kept: the cuts' listings stay the truth, and a lost key is re-derived from them.
 
+    **Each cut's version, the caller's** (``choices``). WHY (reports, 2026-12-08, the 13 list jobs a cut diagnosed in
+    ``design-frontend-full-and-delta-loads.md``): a caller of :func:`write_cut_update` gives each cut its own
+    :class:`VersionChoice` (its version number, its time from its own rows, a reset written whole, its computed
+    tables); one pass over the set must take the same per cut, or the caller cannot move from one read a cut to one
+    read a set. ``choices`` is asked once for each named cut this process holds and that has a file, under its claim
+    and before its pass (a cut not named, held elsewhere, current or with no file is never asked: an unnamed cut costs
+    the caller nothing either), with the cut's live record read once under the claim (:data:`VersionChoices`: what the
+    caller works the version's time and a first view's carry from); the same record numbers the version written, so
+    the cut's ``live.json`` is read once for both. Its answer is the cut's ``choice`` exactly as
+    :func:`write_cut_update` takes it.
+    On the set's one read, :attr:`VersionChoice.computed` is asked with the set's moved keys (every named cut's, by
+    the cut column), or the cut's own when it read its own range (:attr:`CutWrite.own_read`). An error from
+    ``choices`` fails that cut alone (``Outcome.FAILED``, nothing written) and holds the set's position, as any failed
+    cut does. A cut answered :attr:`Wrote.RESET` (``whole_on_reset``) holds the set's position too: the caller writes
+    its full after the pass, and until its listing records it the cut must still read the reset's range.
+
+    **The caller's claims** (``claims``). A replica that follows its sets (``landed_cuts.LandedFollow``) passes the one
+    long-lived ``CutClaims`` its follow holds, built with its landed notes (``CutClaims(lease, listing=,
+    landed=LandedCuts(lease))``): each cut written is announced landed under its lease, and each cut held elsewhere is
+    pushed to the follow as a skip as its claim ends. Given a lease instead, the pass builds claims of its own (no
+    notes, no follow told), as it always did. Which of the two never changes what the pass reads, writes or holds.
+
     :param positions: the bucket the sets' positions are kept in
     :ptype positions: KvBucketLike
-    :param lease: the process's lease over its leases bucket (the cuts' claims)
-    :ptype lease: KVLease
-    :param writer: the file-set writer over the volume
+    :param lease: the process's lease over its leases bucket (the cuts' claims, built for this pass); None with
+        ``claims``
+    :ptype lease: KVLease | None
+    :param writer: the file-set writer over the volume (with ``claims``, over the same volume as theirs)
     :ptype writer: FileSetWriter
     :param at: what the pass reads from
     :ptype at: UpdatePass
@@ -1037,18 +1169,28 @@ async def update_set(
     :ptype cuts: Sequence[FileSetSpec]
     :param concurrency: the most cuts this process works on at once
     :ptype concurrency: int
-    :param key_prefix: the claims' lease keys' leading token
-    :ptype key_prefix: str
+    :param key_prefix: the claims' lease keys' leading token; None for :data:`CUT_LEASE_PREFIX`. Only with ``lease``
+    :ptype key_prefix: str | None
     :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
     :ptype position_prefix: str
+    :param choices: each named cut's version choice (its number, time, reset rule and computed tables), asked with the
+        cut and its live record under its claim (:data:`VersionChoices`); None for the defaults
+        (:class:`VersionChoice`), every cut alike, and the record read at the write as before
+    :ptype choices: VersionChoices | None
+    :param claims: the caller's long-lived claims, announcing to its landed notes and pushing skips to its follow;
+        None builds claims over ``lease``
+    :ptype claims: CutClaims | None
     :return: what the pass read, named, wrote and left the set's position at
     :rtype: SetUpdate
-    :raises ValueError: when the cuts are not of one set, the sources not of one cut rule, or ``concurrency`` below one
+    :raises ValueError: when the cuts are not of one set, the sources not of one cut rule, ``concurrency`` below one,
+        or not exactly one of ``lease`` and ``claims`` given (a key prefix with ``claims`` too); each before anything
+        is read
     :raises GenerationUnavailableError: when the epoch log cannot be read
     :raises DeltaListMismatchError: when a durable list disagrees with the set's position
     :raises SharedArrowFullError: when the store has no room for the keys
     :raises BrokenProcessPool: when a worker died
     """
+    held = _claims_of(lease, claims, writer, key_prefix)
     set_name, rule = _set_name(cuts), _rule(at)
     specs = {spec.cut: spec for spec in cuts}
     key = set_position_key(set_name, position_prefix)
@@ -1078,13 +1220,19 @@ async def update_set(
                 start = _own_start(standing.reached, position)
                 async with making(at.pool) as tally:
                     shared = moved if start is None else None
-                    written = await _pass(at, writer, specs[cut.cut], cut, standing, tally, shared, start)
+                    # the cut's own choice, asked inside its tally (whatever the caller runs to make it is the cut's
+                    # cost) and only now: held, behind and with a file, so a cut this pass never writes asks nothing.
+                    # Asked with the cut's live record, read here once and handed on to the write, which numbers the
+                    # version from it instead of reading it again. None keeps the defaults and the read at the write
+                    # (a cut that writes nothing then reads no record), the same path as a caller giving no choices
+                    live = None if choices is None else await _live_of(writer, set_name, cut.cut)
+                    choice = None if live is None or choices is None else await choices(cut, live)
+                    written = await _pass(at, writer, specs[cut.cut], cut, standing, tally, shared, start, choice, live)
             done[cut] = _logged(written)
             return _advanced_to(written)
 
-        claims = CutClaims(lease, listing=writer, advance=advance, key_prefix=key_prefix)
-        outcomes = await claims.advance_behind(
-            [(CutKey(set_name, cut), at.wanted) for cut in named], concurrency=concurrency
+        outcomes = await held.advance_behind(
+            [(CutKey(set_name, cut), at.wanted) for cut in named], concurrency=concurrency, advance=advance
         )
     finally:
         if moved.segment is not None:

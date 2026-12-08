@@ -2929,6 +2929,46 @@ class NatsKvBucket:
             raise KvError(f"KV stream info carries no creation time: bucket={self._full_name}")
         return info.created
 
+    def next_reconnect(self) -> asyncio.Future[None] | None:
+        """the future the client's next reconnect resolves (:class:`ReconnectSignal`), the one each key watch on this
+        handle takes; ``None`` for a handle built without the client's signal.
+
+        :return: the future, or ``None``
+        :rtype: asyncio.Future[None] | None
+        """
+        return None if self._reconnects is None else self._reconnects.next_reconnect()
+
+    @property
+    def connection_lost(self) -> bool:
+        """whether the client's current connection is down and reconnecting: not connected, and not closed for good
+        (the client reconnects without limit, so only a close ends it).
+
+        :return: ``True`` while a reconnect is awaited
+        :rtype: bool
+        """
+        return not self._client.is_closed and not self._client.raw.is_connected
+
+    async def limit_marker_ttl(self) -> timedelta | None:
+        """the lifetime of the server's limit markers on this bucket (``subject_delete_marker_ttl``), read fresh from
+        the server; ``None`` when it places none.
+
+        One ``STREAM.INFO``: the request every bind makes, so a pod's grant on a bucket the hub declared admits it
+        (``user_jwt``: ``$JS.API.STREAM.INFO.{stream}`` in every KV grant). For a follower that must hear a key expire
+        (``KvPrefixWatching``): without markers a key that lapses under its per-key TTL leaves no message, and no
+        watcher is told.
+
+        :return: the marker lifetime, or ``None``
+        :rtype: timedelta | None
+        :raises KvError: on transport failure
+        """
+        js = self._client.jetstream_context()
+        stream = kv_stream_name(self._full_name)
+        info: StreamInfo = await self._run_op(
+            lambda: js.stream_info(stream), passthrough=(), failure=f"KV stream info failed: bucket={self._full_name}"
+        )
+        seconds = float(_normalised(_MARKER_TTL_FIELD, info.config.subject_delete_marker_ttl))
+        return timedelta(seconds=seconds) if seconds else None
+
     async def watch_key(
         self,
         *,

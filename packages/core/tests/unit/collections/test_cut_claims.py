@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -44,6 +44,7 @@ from threetears.nats.kv import KvBucketLike
 
 from threetears.core.collections.moved_keys import position_text
 from threetears.core.collections.cut_claims import (
+    AdvanceNotListedError,
     CutClaims,
     CutKey,
     CutOutcome,
@@ -191,7 +192,8 @@ class _Pod:
         self.most_in_flight = 0
         self.wanted: Mapping[CutKey, CutPosition] = {}
         lease = KVLease(None, bucket=cast(KvBucketLike, self.link), pod_id=name, expire_entries=True)
-        self.claims = CutClaims(lease, listing=self.writer, advance=self._advance)
+        # built without an advance: each pass gives its own, as a consumer whose work runs only inside its pass does
+        self.claims = CutClaims(lease, listing=self.writer)
 
     async def _advance(self, cut: CutKey, standing: CutStanding) -> CutPosition:
         self.advanced.append((cut, standing))
@@ -221,7 +223,7 @@ class _Pod:
 
     async def pass_over(self, behind: Mapping[CutKey, CutPosition], concurrency: int = 3) -> tuple[CutOutcome, ...]:
         self.wanted = {**self.wanted, **behind}
-        return await self.claims.advance_behind(tuple(behind.items()), concurrency=concurrency)
+        return await self.claims.advance_behind(tuple(behind.items()), concurrency=concurrency, advance=self._advance)
 
 
 async def _bucket() -> FakeKvBucket:
@@ -392,13 +394,15 @@ def test_a_listing_without_positions_is_an_error_that_says_so() -> None:
 @in_virtual_time
 async def test_a_claim_over_a_listing_without_positions_fails_and_makes_nothing(tmp_path: Path) -> None:
     """Flips if a cut whose listing records no position is advanced (a full written over it) or stops the pass: the
-    claim fails, the callback is never called, and the listing is left as it was."""
+    claim fails, saying why (``CutOutcome.error``, the read's own error), the callback is never called, and the
+    listing is left as it was."""
     async with _volume(tmp_path) as volume:
         await volume.list_at(_cut("MI"), None, None)  # files listed with no position: no writer of this system's
         a = _Pod("pod-a", await _bucket(), volume)
         (failed, made) = await a.pass_over({_cut("MI"): {"items": "i:9"}, _cut("GA"): {"items": "i:9"}})
     assert failed.outcome is Outcome.FAILED and failed.standing is None
-    assert made.outcome is Outcome.ADVANCED
+    assert isinstance(failed.error, ListingWithoutPositionsError), failed.error
+    assert made.outcome is Outcome.ADVANCED and made.error is None
     assert a.advanced == [(_cut("GA"), NoFile())], "the listing without positions was advanced"
     assert volume.positions(_cut("MI")) == FileSetPositions()
 
@@ -414,6 +418,9 @@ async def test_a_cut_with_no_file_needs_a_full(tmp_path: Path) -> None:
 
 @in_virtual_time
 async def test_an_advance_whose_listing_is_not_its_answer_fails_once_and_lets_the_cut_go(tmp_path: Path) -> None:
+    """Flips if an advance whose listing does not reach its answer is taken as advanced, retried in the pass, kept
+    from the next claim, or fails without saying why (``AdvanceNotListedError`` on ``CutOutcome.error``, naming the
+    answer and what the listing reaches)."""
     async with _volume(tmp_path) as volume:
         await volume.list_at(_cut("AZ"), {"items": "i:1"})
         bucket = await _bucket()
@@ -422,6 +429,8 @@ async def test_an_advance_whose_listing_is_not_its_answer_fails_once_and_lets_th
         # the lease was let go: the next claim anywhere takes the cut, and finds the listing at i:4
         (next_claim,) = await _Pod("pod-b", bucket, volume).pass_over({_cut("AZ"): {"items": "i:4"}})
     assert failed.outcome is Outcome.FAILED and failed.reached == {"items": "other:1"}
+    assert isinstance(failed.error, AdvanceNotListedError), failed.error
+    assert failed.error.answered == {"items": "other:1"} and failed.error.listed == {"items": "i:4"}
     assert len(wrong.advanced) == 1, "the failed advance was retried"
     assert next_claim.outcome is Outcome.CURRENT
 
@@ -505,7 +514,6 @@ async def test_an_advance_that_lists_nothing_is_unchanged_and_the_listing_is_not
         claims = CutClaims(
             KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a", expire_entries=True),
             listing=writer,
-            advance=nothing,
         )
         listed = 0
         real = writer.live_positions
@@ -516,7 +524,7 @@ async def test_an_advance_that_lists_nothing_is_unchanged_and_the_listing_is_not
             return await real(set_name, cut)
 
         writer.live_positions = counted  # type: ignore[method-assign]
-        (outcome,) = await claims.advance_behind([(_cut("OH"), {"items": "i:4"})], concurrency=1)
+        (outcome,) = await claims.advance_behind([(_cut("OH"), {"items": "i:4"})], concurrency=1, advance=nothing)
     assert outcome.outcome is Outcome.UNCHANGED and outcome.standing == Recorded(reached={"items": "i:1"})
     assert outcome.reached is None and reads == [Recorded(reached={"items": "i:1"})]
     assert listed == 1, "the listing was read again after an advance that listed nothing"
@@ -524,13 +532,37 @@ async def test_an_advance_that_lists_nothing_is_unchanged_and_the_listing_is_not
 
 
 async def test_a_lease_whose_keys_do_not_expire_at_the_server_is_refused_saying_how_to_fix(tmp_path: Path) -> None:
-    async def nothing(cut: CutKey, standing: CutStanding) -> CutPosition | None:
-        return None
-
     async with _volume(tmp_path) as volume:
         lasting = KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a")
         with pytest.raises(ValueError, match=r"expire_entries=True"):
-            CutClaims(lasting, listing=volume.writer(), advance=nothing)
+            CutClaims(lasting, listing=volume.writer())
+
+
+@in_virtual_time
+async def test_one_long_lived_claims_runs_each_call_s_own_advance_and_no_other(tmp_path: Path) -> None:
+    """the advance is given per call: one ``CutClaims`` serves a consumer's passes, each pass's work its own."""
+    ran: list[tuple[str, CutKey]] = []
+
+    def advance_of(pass_name: str) -> Callable[[CutKey, CutStanding], Awaitable[CutPosition | None]]:
+        async def advance(cut: CutKey, standing: CutStanding) -> CutPosition | None:
+            ran.append((pass_name, cut))
+            return None
+
+        return advance
+
+    async with _volume(tmp_path) as volume:
+        for name in ("OH", "PA"):
+            await volume.list_at(_cut(name), {"items": "i:1"})
+        claims = CutClaims(
+            KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a", expire_entries=True),
+            listing=volume.writer(),
+        )
+        await claims.advance_behind([(_cut("OH"), {"items": "i:4"})], concurrency=1, advance=advance_of("first"))
+        await claims.advance_behind([(_cut("PA"), {"items": "i:4"})], concurrency=1, advance=advance_of("second"))
+        third = await claims.claim(_cut("OH"), {"items": "i:4"}, advance=advance_of("third"))
+        current = await claims.claim(_cut("PA"), {"items": "i:1"}, advance=advance_of("never"))
+    assert ran == [("first", _cut("OH")), ("second", _cut("PA")), ("third", _cut("OH"))]
+    assert third.outcome is Outcome.UNCHANGED and current.outcome is Outcome.CURRENT
 
 
 @in_virtual_time

@@ -32,7 +32,17 @@ import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
-from threetears.core.collections.cut_claims import CutKey, Outcome, Recorded, cut_lease_key, reaches, standing_of
+from threetears.core.collections.cut_claims import (
+    CutClaims,
+    CutKey,
+    CutOutcome,
+    Outcome,
+    Recorded,
+    cut_lease_key,
+    reaches,
+    standing_of,
+)
+from threetears.core.collections.landed_cuts import LandedCuts
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.file_set_files import file_set_dir, read_live_merged, read_live_positions
 from threetears.core.collections.file_sets import (
@@ -67,6 +77,7 @@ from threetears.core.collections.cut_updates import (
     SetUpdate,
     UpdatePass,
     VersionChoice,
+    VersionChoices,
     Wrote,
     set_position_key,
     update_cut,
@@ -193,6 +204,8 @@ class _CountingWriter(FileSetWriter):
     def __init__(self, root: Path, *, workers: ProcessWorkers, handoff: SharedArrowStore) -> None:
         super().__init__(root, workers=workers, handoff=handoff)
         self.calls = 0
+        #: the cut's live records read (``live``) alone: what a set's pass asking choices must read once a cut
+        self.lives = 0
 
     async def live_positions(self, set_name: str, cut: str) -> FileSetPositions | None:
         self.calls += 1
@@ -200,6 +213,7 @@ class _CountingWriter(FileSetWriter):
 
     async def live(self, set_name: str, cut: str, *, with_times: bool = False) -> Mapping[str, Any] | None:
         self.calls += 1
+        self.lives += 1
         return await super().live(set_name, cut, with_times=with_times)
 
     async def write_version(self, *args: Any, **kwargs: Any) -> FileSetVersion:
@@ -1445,6 +1459,8 @@ async def test_a_file_the_writer_will_never_rebuild_is_counted_by_its_reason_not
 
 #: the set's cuts: four scopes, the unscoped cut
 _SET_CUTS: Final = ("VA", "S07", "S01", "S02", UNSCOPED)
+#: no cut's own spec: every cut of a set's pass is ``_spec(cut)``
+_NO_SPECS: Final[Mapping[str, FileSetSpec]] = {}
 
 
 @pytest.fixture
@@ -1478,16 +1494,26 @@ async def _set_pass(
     positions: FakeKvBucket,
     pod: str,
     cuts: Sequence[str] = _SET_CUTS,
+    *,
+    choices: VersionChoices | None = None,
+    specs: Mapping[str, FileSetSpec] = _NO_SPECS,
+    claims: CutClaims | None = None,
+    writer: FileSetWriter | None = None,
 ) -> SetUpdate:
+    """a set's pass over ``cuts`` (each ``_spec(cut)`` unless ``specs`` gives its own), each cut's choice ``choices``';
+    under the caller's ``claims`` when given (``pod`` then names nothing), else under claims the pass builds over
+    ``pod``'s lease; through ``writer`` when given, else a new one."""
     at = _at(pool, lists, volume, copy)
     with copy.store.lease(at.copy.version):
         return await update_set(
             cast(KvBucketLike, positions),
-            volume.lease(pod),
-            volume.writer(),
+            volume.lease(pod) if claims is None else None,
+            volume.writer() if writer is None else writer,
             at,
-            [_spec(cut) for cut in cuts],
+            [specs.get(cut) or _spec(cut) for cut in cuts],
             concurrency=2,
+            choices=choices,
+            claims=claims,
         )
 
 
@@ -1656,3 +1682,287 @@ async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
     assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, volume.log.head()))
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "VA took its change twice"
     assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+
+
+def _when(done: CutUpdate) -> str:
+    """the data time a cut's written version lists."""
+    return str(_written(done).live["data_time"])
+
+
+async def test_each_named_cuts_own_version_choice_reaches_its_own_file_and_an_unnamed_cut_is_never_asked(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's pass gives a cut another cut's version choice, or the defaults, or asks a cut the changes did
+    not name, or asks without the cut's own live record, or reads that record twice: VA and S07, both named by one
+    change, are written at their own numbers (41, 57) and their own times, each asked once under its claim with its own
+    record as its listing stood (its full, version 0, its time index with it); S01, unnamed, is never asked. One
+    ``live.json`` read a cut written serves the choice and the version's number. A caller moving from one read a cut
+    (``write_cut_update(choice=)``) to one read a set loses nothing a cut chose, and reads nothing more."""
+    await _set_up(volume, night_parts, ("VA", "S07", "S01"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    numbers = {"VA": 41, "S07": 57}
+    times = {"VA": _T0 + timedelta(hours=5), "S07": _T0 + timedelta(hours=7)}
+    asked: list[CutKey] = []
+    records: dict[str, Mapping[str, Any]] = {}
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        asked.append(cut)
+        records[cut.cut] = live
+
+        async def data_time(upserts: Mapping[str, Any]) -> datetime:
+            return times[cut.cut]
+
+        return VersionChoice(version=numbers[cut.cut], data_time=data_time)
+
+    writer = volume.writer()
+    done = await _set_pass(
+        pool, lists, volume, copy, positions, "pod-a", ("VA", "S07", "S01"), choices=choices, writer=writer
+    )
+    assert done.named == ("VA", "S07")
+    assert sorted(asked, key=lambda cut: cut.cut) == [CutKey(_SET, "S07"), CutKey(_SET, "VA")], asked
+    for cut in ("VA", "S07"):
+        assert int(records[cut]["version"]) == 0, "the choice was asked without the cut's record as it stood"
+        assert "times" in records[cut], "the record was read without its time index"
+        assert str(records[cut]["data_time"]).startswith(_T0.strftime("%Y-%m-%dT%H:%M:%S")), cut
+    assert writer.lives == 2, "a cut's live record was read again after the choice was asked with it"
+    by_cut = _by_cut(done)
+    for cut in ("VA", "S07"):
+        assert by_cut[cut].outcome.outcome is Outcome.ADVANCED, cut
+        assert int(_written(by_cut[cut]).live["version"]) == numbers[cut], cut
+        assert _when(by_cut[cut]).startswith(times[cut].strftime("%Y-%m-%dT%H:%M:%S")), cut
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]] and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert _files(volume, "S01", "d") == []
+    assert done.advanced and done.reached is not None
+    assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, volume.log.head()))
+
+
+async def test_a_set_pass_given_no_choices_writes_each_cut_at_the_listings_next_number_and_the_pass_time(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's pass given no choices writes anything but what it wrote before ``choices`` existed: each cut's
+    version is its listing's next (1, after the full's 0) and its time the pass's (``UpdatePass.data_time``)."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    # the pass's time as ``_at`` makes it for this log
+    when = _T0 + timedelta(minutes=volume.log.seq)
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    by_cut = _by_cut(done)
+    for cut in ("VA", "S07"):
+        assert by_cut[cut].outcome.outcome is Outcome.ADVANCED, cut
+        assert int(_written(by_cut[cut]).live["version"]) == 1, cut
+        assert _when(by_cut[cut]).startswith(when.strftime("%Y-%m-%dT%H:%M:%S")), cut
+    assert done.advanced
+
+
+async def test_a_cut_choosing_resets_whole_is_answered_reset_unread_and_holds_the_set_until_its_full_lands(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut whose choice writes resets whole (``whole_on_reset``) is written the reset as a delta, has the
+    copy read for it, or lets the set's position pass the reset before its full is listed (its next pass would then
+    take its keys from past the reset and never see it), or if another cut's default choice is bent by it: VA is
+    answered ``Wrote.RESET`` with nothing written and no part read, S07 writes the reset's clear as a delta, and the
+    set stays where it was. Once the caller lists VA's full at the reset's reach, the next pass finds both cuts current
+    and the set moves to the copy's position."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    reset = results_delta([("VA", geo) for geo in night_parts["VA"]["geo_id"].to_numpy()[:3].tolist()])
+    # the record a reset writes: the empty prefix (every row of the table) before the rows
+    reset.prefixes = ({},)
+    volume.commit(RESULTS_TABLE, reset)
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(whole_on_reset=cut.cut == "VA")
+
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    assert done.named == ("VA", "S07")
+    by_cut = _by_cut(done)
+    va, s07 = by_cut["VA"].write, by_cut["S07"].write
+    assert va is not None and s07 is not None
+    assert by_cut["VA"].outcome.outcome is Outcome.UNCHANGED
+    assert va.wrote is Wrote.RESET and va.version is None
+    assert va.costs.parts_read == 0, "the copy was read for a reset written whole"
+    assert va.reached is not None and va.reached[RESULTS_TABLE] == volume.log.at(volume.log.head())
+    assert _files(volume, "VA", "d") == [] and _files(volume, "VA", "md") == []
+    assert s07.wrote is Wrote.WRITTEN and s07.costs.prefixes_written == 1, "S07's default choice was bent"
+    assert len(_files(volume, "S07", "md")) == 1
+    assert not done.advanced and done.reached == done.start, "the set passed a reset whose full is not listed"
+    assert await _stored(positions) == dict(volume.start)
+    # the caller's full, at the reach the reset was answered with
+    spec = _spec("VA")
+    await volume.writer().write_full(
+        spec, 1, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=va.reached
+    )
+    after = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    assert {update.outcome.outcome for update in after.updates} == {Outcome.CURRENT}
+    assert after.advanced and after.reached is not None
+    assert reaches(Recorded(reached=after.reached), dict.fromkeys(SOURCES, volume.log.head()))
+
+
+async def test_a_cuts_computed_tables_reach_that_cut_alone_on_a_set_pass(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut's computed tables (``VersionChoice.computed``) given on a set's pass are not asked with the set's
+    moved keys, not written in the cut's version group by group, or asked for a cut the changes did not name: VA's
+    groups ride in its version (r1 replaced, r2 gone, r3 kept); S07, unnamed, is never asked."""
+    spec = _with_panel(_spec("VA"))
+    held = _panel([("r1", 0, 1), ("r1", 1, 2), ("r2", 0, 3), ("r3", 0, 4)])
+    await volume.writer().write_full(
+        spec, 0, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"]), _PANEL: held}, data_time=_T0, reached=volume.start
+    )
+    await _set_up(volume, night_parts, ("S07",))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    chosen: list[CutKey] = []
+    asked: list[tuple[str, ...]] = []
+
+    async def computed(moved: Any) -> ComputedTables:
+        asked.append(tuple(sorted(moved.tables)))
+        return ComputedTables(
+            rows={_PANEL: _panel([("r1", 0, 9)])}, cleared={_PANEL: (pa.table({"race": ["r1", "r2"]}),)}
+        )
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        chosen.append(cut)
+        # the record the pass read under VA's claim: its full, the panel's groups and all
+        assert int(live["version"]) == 0, live
+        return VersionChoice(computed=computed)
+
+    done = await _set_pass(
+        pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices, specs={"VA": spec}
+    )
+    assert done.named == ("VA",)
+    assert chosen == [CutKey(_SET, "VA")], "a cut the changes did not name was asked"
+    assert asked == [tuple(sorted(SOURCES))]
+    (update,) = done.updates
+    assert update.outcome.outcome is Outcome.ADVANCED and update.write is not None
+    assert update.write.wrote is Wrote.WRITTEN and not update.write.own_read
+    _version, merged = read_live_merged(volume.root, spec.set_name, spec.cut, spec.plans())
+    assert merged[_PANEL].select(["race", "n", "v"]).to_pylist() == [
+        {"race": "r1", "n": 0, "v": 9},
+        {"race": "r3", "n": 0, "v": 4},
+    ]
+    assert done.advanced
+
+
+async def test_a_set_pass_under_the_callers_claims_announces_each_cut_written_and_records_a_held_cut_as_a_skip(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's pass given the caller's long-lived claims runs its cuts under claims of its own (no landed
+    note raised, no skip reaching the follow over the caller's claims): one change names VA and S07, a third process
+    holds VA. S07, written, has its landed note raised to the version listed (1) under the caller's claims; VA, held,
+    has no note and its claim's end reaches the caller's claims' outcome hook (``CutClaims.on_outcome``, which a
+    ``LandedFollow`` records skips through) as a skip carrying the position the pass wanted. The set stays where it
+    was, as it does for any held cut."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    lease = volume.lease("pod-a")
+    notes = LandedCuts(lease)
+    claims = CutClaims(lease, listing=volume.writer(), landed=notes)
+    ended: list[CutOutcome] = []
+    claims.on_outcome(ended.append)
+    holder = await volume.lease("pod-x").hold(
+        cut_lease_key(CutKey(_SET, "VA")), ttl=timedelta(seconds=30), renew_every=timedelta(seconds=10)
+    )
+    async with holder:
+        done = await _set_pass(pool, lists, volume, copy, positions, "unused", ("VA", "S07"), claims=claims)
+    by_cut = _by_cut(done)
+    assert by_cut["S07"].outcome.outcome is Outcome.ADVANCED
+    assert by_cut["VA"].outcome.outcome is Outcome.HELD_ELSEWHERE
+    assert await notes.read(CutKey(_SET, "S07")) == 1, "the written cut's landed note was not raised"
+    assert await notes.read(CutKey(_SET, "VA")) is None, "a note was raised for a cut held elsewhere"
+    by_end = {outcome.cut.cut: outcome for outcome in ended}
+    assert sorted(by_end) == ["S07", "VA"], "a claim's end did not reach the caller's claims"
+    skip = by_end["VA"]
+    assert skip.outcome is Outcome.HELD_ELSEWHERE
+    assert skip.wanted == dict.fromkeys(SOURCES, volume.log.head()), "the skip does not carry what the pass wanted"
+    assert by_end["S07"].outcome is Outcome.ADVANCED and by_end["S07"].version == 1
+    assert not done.advanced and await _stored(positions) == dict(volume.start)
+
+
+async def test_a_pass_takes_a_lease_or_the_callers_claims_never_both_nor_neither() -> None:
+    """Flips if a pass given both a lease and the caller's claims (or neither, or a key prefix beside the claims, which
+    carry their own) runs under either rather than refusing before it reads anything: which claims a pass runs under
+    decides whether its landed cuts are announced, so a mixed call is the caller's mistake, said at once."""
+    bucket = await _bucket()
+    lease = KVLease(None, bucket=cast(KvBucketLike, bucket), pod_id="pod-a", expire_entries=True)
+    # nothing is read before the refusal: no writer, pass or positions bucket is ever touched
+    writer = cast(FileSetWriter, object())
+    claims = CutClaims(lease, listing=writer)
+    at = cast(UpdatePass, object())
+    nowhere = cast(KvBucketLike, object())
+    with pytest.raises(ValueError, match="not both"):
+        await update_set(nowhere, lease, writer, at, [_spec("VA")], concurrency=1, claims=claims)
+    with pytest.raises(ValueError, match="give one"):
+        await update_set(nowhere, None, writer, at, [_spec("VA")], concurrency=1)
+    with pytest.raises(ValueError, match="key prefix"):
+        await update_set(nowhere, None, writer, at, [_spec("VA")], concurrency=1, key_prefix="p", claims=claims)
+    with pytest.raises(ValueError, match="not both"):
+        await update_cuts(lease, writer, at, [_spec("VA")], concurrency=1, claims=claims)
+    with pytest.raises(ValueError, match="give one"):
+        await update_cut(None, writer, at, _spec("VA"))
+
+
+async def test_a_cut_whose_version_the_writer_refuses_says_why_on_its_result_and_the_other_cuts_writes_stand(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut failed inside the set's claims arrives as a bare ``FAILED`` (the caller loses the error it
+    branched on: another replica wrote this version or a later one), if the failure stops another cut's write, or if it
+    changes which outcomes hold the set: VA's listing stands at version 5 (another replica got there first) and its
+    choice asks for 3, so the writer refuses it; VA's result carries that ``ValueError``, nothing of VA is written, S07
+    is written at its listing's next number, and the set stays where it was, as for any failed cut."""
+    spec = _spec("VA")
+    await volume.writer().write_full(
+        spec, 5, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=volume.start
+    )
+    await _set_up(volume, night_parts, ("S07",))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(version=3) if cut.cut == "VA" else VersionChoice()
+
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    by_cut = _by_cut(done)
+    va, s07 = by_cut["VA"], by_cut["S07"]
+    assert va.outcome.outcome is Outcome.FAILED and va.write is None
+    assert isinstance(va.error, ValueError), va.error
+    assert va.error is va.outcome.error
+    assert "version 3 is not after the live 5" in str(va.error), va.error
+    assert _files(volume, "VA", "d") == [], "the refused version was written"
+    assert s07.outcome.outcome is Outcome.ADVANCED and s07.error is None
+    assert int(_written(s07).live["version"]) == 1
+    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert not done.advanced and await _stored(positions) == dict(volume.start), "a failed cut no longer holds the set"

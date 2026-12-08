@@ -136,6 +136,21 @@ bytes under 1/500 of the cut's whole file (726 times smaller when measured). Wit
 writes and the other reads nothing (`Outcome.HELD_ELSEWHERE`). `update_cuts` and `update_cut` run the same pass
 over named cuts, without the set's position.
 
+A cut whose pass raised is `Outcome.FAILED`, and its result says why: `CutUpdate.error` (the same as
+`CutOutcome.error`) is the exception as raised. A `ValueError` from the writer means another process listed this
+version or a later one first; a caller's own error from its choice or computed tables comes back as itself, fields and
+all. `cut_claims.AdvanceNotListedError` means the listing, read again, does not reach what the pass answered. A failed
+cut holds the set's position; the other cuts' writes stand.
+
+To choose each cut's version yourself, pass `choices=` to `update_set`: an async function from the cut (`CutKey`) and
+its live record to its `VersionChoice`, the same one `write_cut_update(choice=)` takes (its number, its time,
+`whole_on_reset`, `computed`). The record is the cut's `live.json` as the pass read it under the cut's claim
+(`FileSetWriter.live(with_times=True)`: `version`, `data_time`, `files`, `times`), so work out the version's time or
+anything else from the cut's listing there, without reading it again; the pass numbers the version from the same
+read. It is asked once for each cut the pass writes; a cut the changes do not name is never asked. A cut whose choice sets `whole_on_reset=True` and whose range resets a table is answered `Wrote.RESET`
+with nothing written: write its full at `CutWrite.reached` after the pass. The set's position stays where the pass
+read it until that full is listed.
+
 The claims' lease must write its keys with a per-key TTL (`expire_entries=True`; `CutClaims` refuses one without it),
 so a dead holder's key leaves NATS and a replica watching the set's claims hears it go.
 
@@ -144,11 +159,19 @@ A replica that skipped a cut hears when it lands, and when its claim ends withou
 - Build the claims with the cut's landed notes: `CutClaims(lease, ..., landed=LandedCuts(lease))`
   (`threetears.core.collections.landed_cuts`). The holder raises the cut's note to its listed version before it lets
   the claim go; a claim that finds the cut current repairs a note behind it.
-- Run `LandedFollow(claims, set_name, held=, landed=, wanted=).run()` as a task per set the replica holds. `held(cut)`
+- Keep one `CutClaims` for the replica's passes and give each pass's advance per call
+  (`advance_behind(behind, concurrency=, advance=)`), so the follow and the passes share it. A pass through
+  `update_set`, `update_cuts` or `update_cut` takes those claims as `claims=` with `None` for the lease (and no
+  `key_prefix=`: the claims carry theirs); given a lease, the pass builds claims of its own, which announce nothing and
+  tell no follow of a skip.
+- Run one `LandedFollow(claims, sets, held=, landed=, reclaim=).run()` as a task over the sets the replica holds:
+  `sets` is one set's name, or the leading segments their names share (`"<category>/<set>"` for sets named
+  `<category>/<set>/<report>`; `""` for every set). It keeps two watches however many sets, and each callback gets the
+  full `CutKey`, whose `set_name` says which set. `held(cut)`
   answers the version the replica's index names; `landed(cut, version)` is called when a note is above it (read that
-  one cut's listing there); `wanted(cut)` answers the position the replica's copy holds for a cut it skipped. When a
-  skipped cut's claim ends (released, or expired under a dead holder), the follow claims the cut itself through the
-  same claims, for that position.
+  one cut's listing there). When a skipped cut's claim ends (released, or expired under a dead holder) without landing
+  what the skip wanted, `reclaim(cut)` is called once: record the cut and wake the next pass, which claims it through
+  the same claims. It runs on the follow's task, so it must not block or do the work.
 - The leases bucket's declarer turns on limit markers (`ensure_kv_bucket(name="leases",
   subject_delete_marker_ttl=...)`), so an expired claim is pushed to every watcher.
 
