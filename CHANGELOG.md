@@ -22,6 +22,16 @@ enforcement test. Process mode reads the Postgres major from a pinned reference.
 `hnsw.iterative_scan = relaxed_order`, so production reads are unchanged on pgvector 1.0.0. Consumers: a suite that
 names `pgvector/pgvector:pg16` itself still floats; use `PGVECTOR_IMAGE`.
 
+### interfaces: a keyset page past a row binds a timestamp sort's place as a timestamp, not as text
+
+**Fixed:** quiet-time cleanup failed every pass on page 2 of a table keyed by a timestamp (reports run 20, 2026-12-08:
+`result_snapshots_by_id`, scope AK, 1,105 versions in the window), and no table after it was cleaned. The place was
+bound as text, `$n::text::timestamptz`. The rail's broker turns any ISO datetime string into a datetime, and asyncpg
+refused that for the text placeholder (an empty `DataError`, SQLSTATE 22000). Now `next_past` gives a timestamp sort's
+place as a datetime (its text parsed, as an Arrow page of the rail holds it), and `page_statement` binds a datetime
+place of a timestamp sort as `$n::<cast>`. Other places, and every place read from a cursor token
+(`keyset_page_statement`, `keyset_page`), bind as before. Consumers: nothing to do.
+
 ### core: a job given after its shared Arrow worker died, unheard, runs on the replacement
 
 **Fixed:** a `SharedArrowPool` job given while its worker was dead, before the executor's thread or the pool's watch
