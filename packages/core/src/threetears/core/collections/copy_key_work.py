@@ -27,6 +27,7 @@ from threetears.core.collections.delta_files import (
     HeldDeltaRows,
     joined_key_texts,
     key_text_table,
+    keys_lacking,
     read_delta_file_key_scopes,
     read_delta_file_keys,
     read_delta_file_states,
@@ -2278,6 +2279,7 @@ def _held_files_of(
     versions: Sequence[tuple[str | None, str]] | None,
     incarnation: str | None,
     states: tuple[str, str | None, str] | None = None,
+    listed: Sequence[bytes | None] = (),
 ) -> tuple[Any, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
     """the keys of some delta files a copy holds by name (decision 58 of ``docs/design-pod-delta-files.md``, every
     change heard of a table on delta files since its 2026-12-07 amendment), as the batch heard: each file's keys read
@@ -2319,9 +2321,13 @@ def _held_files_of(
     :param states: the state column, the key column naming it (None: only the row names it) and the scopes' prefix,
         when a file has states to leave; else None
     :ptype states: tuple[str, str | None, str] | None
+    :param listed: by position with ``files``, the keys its epoch's record names (IPC, :func:`~threetears.core
+        .collections.delta_files.text_key_batch`'s shape), or None for a record that lists none; a file past its end
+        is judged by nothing
+    :ptype listed: Sequence[bytes | None]
     :return: the keys heard, how many files were read (a prefix of ``files``), why the next could not be
-        (``file_missing``, ``file_unreadable``) or None when every one was, and each file read's states left in it and
-        their keys (one entry a file)
+        (``file_missing``, ``file_unreadable``, ``key_not_in_file``) or None when every one was, and each file read's
+        states left in it and their keys (one entry a file)
     :rtype: tuple[pyarrow.Table, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]
     """
     batches: list[Any] = []  # function-local: one batch a file
@@ -2329,7 +2335,7 @@ def _held_files_of(
     spoiled: set[str] = set()  # function-local: the states a rewritten file stopped, one a state
     stopped = False  # a table of no scope taken alone: a file not its write's stops every later one
     why: str | None = None
-    for file, epoch, leave, only in files:
+    for at, (file, epoch, leave, only) in enumerate(files):
         try:
             reach = read_delta_file_keys(Path(root) / file, table=table)
         except FileNotFoundError:
@@ -2337,6 +2343,13 @@ def _held_files_of(
             break
         except DeltaFileUnreadableError:
             why = "file_unreadable"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
+            break
+        record = listed[at] if at < len(listed) else None
+        if record is not None and _short_of_record(key, instants, reach, from_ipc(record)):
+            # the keys come from the file now, not from the record: a file that lost a key its record names would
+            # otherwise be applied without it and the copy would differ from L3 for good. It waits and asks the writer,
+            # which recreates the file from the record (decision 29); nothing is read from L3 here
+            why = "key_not_in_file"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
             break
         taken: Collection[str] | None = None
         if only is not None and not only:
@@ -2361,6 +2374,26 @@ def _held_files_of(
     return heard, len(batches), why, tuple(left)
 
 
+def _short_of_record(key: Sequence[str], instants: Collection[str], reach: Any, record: Any) -> bool:
+    """whether a delta file lacks a key its epoch's record names (no change of it, no prefix clearing it), judged by
+    the rule the writer answers a request by (:func:`~threetears.core.collections.delta_files.keys_lacking`).
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param reach: what the file reaches
+    :ptype reach: DeltaKeys
+    :param record: the record's keys, by position (``k0``, ``k1``, ...), as text
+    :ptype record: pyarrow.Table
+    :return: whether it lacks one
+    :rtype: bool
+    """
+    named = heard_of(key, instants, record, None)
+    held = heard_of(key, instants, reach.keys, None)
+    return keys_lacking(named, held, reach.prefixes, key, instants) > 0
+
+
 def held_files_job(
     table: str,
     key: tuple[str, ...],
@@ -2371,6 +2404,7 @@ def held_files_job(
     versions: tuple[tuple[str | None, str], ...] | None,
     incarnation: str | None,
     states: tuple[str, str | None, str] | None = None,
+    listed: tuple[bytes | None, ...] = (),
 ) -> tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
     """:func:`_held_files_of`: the worker's job, the keys handed back as IPC.
 
@@ -2393,11 +2427,15 @@ def held_files_job(
     :ptype incarnation: str | None
     :param states: the state column, the key column naming it (None: the row's) and the prefix; None when none is left
     :ptype states: tuple[str, str | None, str] | None
+    :param listed: by position with ``files``, the keys its record names (IPC) or None (:func:`_held_files_of`)
+    :ptype listed: tuple[bytes | None, ...]
     :return: the keys heard (IPC), the files read, why the next could not be, and each file's states left and keys
     :rtype: tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]
     """
     _one_cpu()
-    heard, read, why, left = _held_files_of(table, key, instants, root, files, scope, versions, incarnation, states)
+    heard, read, why, left = _held_files_of(
+        table, key, instants, root, files, scope, versions, incarnation, states, listed
+    )
     return ipc_bytes(heard), read, why, left
 
 
