@@ -91,7 +91,7 @@ one or the other: stale is fine, missing is never). Older files are the history 
 **A cut brought from elsewhere, read, or removed.** :func:`import_file_set_part` brings a cut's files built elsewhere
 onto the volume piece by piece under the writer's own names, each written once (staged by digest, checked, linked as
 a writer links), a record or ``live.json`` only once every file it names is there, and never over a name taken.
-:func:`read_file_set_full` reads one full by its name. :func:`remove_cut` is the one deletion: an operator's step that
+:func:`read_file_set_full` reads one full by its name, :func:`read_file_set_first` one first view by its. :func:`remove_cut` is the one deletion: an operator's step that
 removes a cut whose listing records no source position, renamed aside whole and then deleted, and refuses one whose
 listing records positions.
 
@@ -181,6 +181,7 @@ __all__ = [
     "file_set_gzip_path",
     "file_set_time",
     "import_file_set_part",
+    "read_file_set_first",
     "read_file_set_full",
     "read_live_positions",
     "read_live_record",
@@ -808,20 +809,20 @@ def _streams_in(path: Path) -> Iterator[tuple[str, int | None, Any]]:
 
 
 def _read_file(path: Path) -> dict[str, Any]:
-    """a full's tables, by the name each stream's schema gives. Blocking.
+    """a full's (or a first view's) tables, by the name each stream's schema gives. Blocking.
 
     :param path: the file
     :ptype path: Path
     :return: table -> its rows, as written
     :rtype: dict[str, pyarrow.Table]
     :raises DeltaFileUnreadableError: (a ``ValueError``) when its bytes are not this format, a stream names no table,
-        or one is of cleared prefixes (which no full holds)
+        or one is of cleared prefixes (which no full or first view holds)
     """
     tables: dict[str, Any] = {}
     for name, clears, rows in _streams_in(path):
         if clears is not None:
             raise DeltaFileUnreadableError(
-                f"{path}: a full holds no cleared prefixes, and this one names some of {name!r}"
+                f"{path}: a full or first view holds no cleared prefixes, and this one names some of {name!r}"
             )
         tables[name] = rows
     return tables
@@ -1740,6 +1741,8 @@ _IMPORT_RECORD: Final = re.compile(
 _IMPORT_FIRST: Final = re.compile(rf"{_FIRSTS}/{_IMPORT_VERSION}{re.escape(_JSON_SUFFIX)}")
 #: a full as :func:`read_file_set_full` takes its name: ``full/<v>-<v>.arrow``
 _FULL_NAME: Final = re.compile(rf"full/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_SUFFIX)}")
+#: a first view as :func:`read_file_set_first` takes its name: ``first/<v>-<v>.arrow``
+_FIRST_NAME: Final = re.compile(rf"first/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_SUFFIX)}")
 #: a whole file's sha256 as an import names it: 64 lower-case hex digits. Checked before it becomes part of a name
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 #: the suffix of an imported file's staging name beside it, ``.<name>.<sha256>.staged``: a dot name, which no reader
@@ -2057,6 +2060,39 @@ def read_file_set_full(root: Path, set_name: str, cut: str, name: str) -> dict[s
     found = _FULL_NAME.fullmatch(name) if isinstance(name, str) else None
     if found is None or found[1] != found[2]:
         raise ValueError(f"{name!r} is no full's name: a full is full/<v>-<v>{_SUFFIX}")
+    return _read_file(directory / name)
+
+
+def read_file_set_first(root: Path, set_name: str, cut: str, name: str) -> dict[str, Any]:
+    """a first view's tables, read by its set, cut and name (as a listing names it, ``first/<v>-<v>.arrow``), each as
+    written: the caller's own tables a writer was given for the view at that version
+    (:meth:`~threetears.core.collections.file_sets.FileSetWriter.write_first`), not the set's declared ones. Blocking:
+    one read of the one file, decoded; nothing listed, no other file or record opened. For a worker thread or process.
+
+    Why (2026-12-08): a writer carrying a first view's rows forward from the cut's previous one (a page's computed rows
+    whose group did not move) reads that view by the name the live chain gives it, rather than copying this module's
+    file format into the product.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param name: the first view's name under the cut, ``first/<v>-<v>.arrow`` (its entry's ``name``)
+    :ptype name: str
+    :return: table -> its rows, as written (the caller's schema, metadata naming the table, rows as given)
+    :rtype: dict[str, pyarrow.Table]
+    :raises ValueError: when the name is not a first view's, or the set's name or the cut is not well formed
+    :raises FileNotFoundError: when the first view is not there
+    :raises ~threetears.core.collections.delta_files.DeltaFileUnreadableError: (a ``ValueError``) when its bytes are
+        not this format, or it holds cleared prefixes (which no first view holds)
+    """
+    _require_arrow()
+    directory = file_set_dir(root, set_name, cut)
+    found = _FIRST_NAME.fullmatch(name) if isinstance(name, str) else None
+    if found is None or found[1] != found[2]:
+        raise ValueError(f"{name!r} is no first view's name: a first view is first/<v>-<v>{_SUFFIX}")
     return _read_file(directory / name)
 
 
