@@ -152,7 +152,10 @@ A replica that skipped a cut hears when it lands, and when its claim ends withou
   (`threetears.core.collections.landed_cuts`). The holder raises the cut's note to its listed version before it lets
   the claim go; a claim that finds the cut current repairs a note behind it.
 - Keep one `CutClaims` for the replica's passes and give each pass's advance per call
-  (`advance_behind(behind, concurrency=, advance=)`), so the follow and the passes share it.
+  (`advance_behind(behind, concurrency=, advance=)`), so the follow and the passes share it. A pass through
+  `update_set`, `update_cuts` or `update_cut` takes those claims as `claims=` with `None` for the lease (and no
+  `key_prefix=`: the claims carry theirs); given a lease, the pass builds claims of its own, which announce nothing and
+  tell no follow of a skip.
 - Run one `LandedFollow(claims, sets, held=, landed=, reclaim=).run()` as a task over the sets the replica holds:
   `sets` is one set's name, or the leading segments their names share (`"<category>/<set>"` for sets named
   `<category>/<set>/<report>`; `""` for every set). It keeps two watches however many sets, and each callback gets the

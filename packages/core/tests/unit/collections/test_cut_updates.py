@@ -32,7 +32,17 @@ import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
-from threetears.core.collections.cut_claims import CutKey, Outcome, Recorded, cut_lease_key, reaches, standing_of
+from threetears.core.collections.cut_claims import (
+    CutClaims,
+    CutKey,
+    CutOutcome,
+    Outcome,
+    Recorded,
+    cut_lease_key,
+    reaches,
+    standing_of,
+)
+from threetears.core.collections.landed_cuts import LandedCuts
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
 from threetears.core.collections.file_set_files import file_set_dir, read_live_merged, read_live_positions
 from threetears.core.collections.file_sets import (
@@ -1483,18 +1493,22 @@ async def _set_pass(
     *,
     choices: Callable[[CutKey], Awaitable[VersionChoice]] | None = None,
     specs: Mapping[str, FileSetSpec] = _NO_SPECS,
+    claims: CutClaims | None = None,
 ) -> SetUpdate:
-    """a set's pass over ``cuts`` (each ``_spec(cut)`` unless ``specs`` gives its own), each cut's choice ``choices``'."""
+    """a set's pass over ``cuts`` (each ``_spec(cut)`` unless ``specs`` gives its own), each cut's choice ``choices``';
+    under the caller's ``claims`` when given (``pod`` then names nothing), else under claims the pass builds over
+    ``pod``'s lease."""
     at = _at(pool, lists, volume, copy)
     with copy.store.lease(at.copy.version):
         return await update_set(
             cast(KvBucketLike, positions),
-            volume.lease(pod),
+            volume.lease(pod) if claims is None else None,
             volume.writer(),
             at,
             [specs.get(cut) or _spec(cut) for cut in cuts],
             concurrency=2,
             choices=choices,
+            claims=claims,
         )
 
 
@@ -1831,3 +1845,67 @@ async def test_a_cuts_computed_tables_reach_that_cut_alone_on_a_set_pass(
         {"race": "r3", "n": 0, "v": 4},
     ]
     assert done.advanced
+
+
+async def test_a_set_pass_under_the_callers_claims_announces_each_cut_written_and_records_a_held_cut_as_a_skip(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's pass given the caller's long-lived claims runs its cuts under claims of its own (no landed
+    note raised, no skip reaching the follow over the caller's claims): one change names VA and S07, a third process
+    holds VA. S07, written, has its landed note raised to the version listed (1) under the caller's claims; VA, held,
+    has no note and its claim's end reaches the caller's claims' outcome hook (``CutClaims.on_outcome``, which a
+    ``LandedFollow`` records skips through) as a skip carrying the position the pass wanted. The set stays where it
+    was, as it does for any held cut."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    lease = volume.lease("pod-a")
+    notes = LandedCuts(lease)
+    claims = CutClaims(lease, listing=volume.writer(), landed=notes)
+    ended: list[CutOutcome] = []
+    claims.on_outcome(ended.append)
+    holder = await volume.lease("pod-x").hold(
+        cut_lease_key(CutKey(_SET, "VA")), ttl=timedelta(seconds=30), renew_every=timedelta(seconds=10)
+    )
+    async with holder:
+        done = await _set_pass(pool, lists, volume, copy, positions, "unused", ("VA", "S07"), claims=claims)
+    by_cut = _by_cut(done)
+    assert by_cut["S07"].outcome.outcome is Outcome.ADVANCED
+    assert by_cut["VA"].outcome.outcome is Outcome.HELD_ELSEWHERE
+    assert await notes.read(CutKey(_SET, "S07")) == 1, "the written cut's landed note was not raised"
+    assert await notes.read(CutKey(_SET, "VA")) is None, "a note was raised for a cut held elsewhere"
+    by_end = {outcome.cut.cut: outcome for outcome in ended}
+    assert sorted(by_end) == ["S07", "VA"], "a claim's end did not reach the caller's claims"
+    skip = by_end["VA"]
+    assert skip.outcome is Outcome.HELD_ELSEWHERE
+    assert skip.wanted == dict.fromkeys(SOURCES, volume.log.head()), "the skip does not carry what the pass wanted"
+    assert by_end["S07"].outcome is Outcome.ADVANCED and by_end["S07"].version == 1
+    assert not done.advanced and await _stored(positions) == dict(volume.start)
+
+
+async def test_a_pass_takes_a_lease_or_the_callers_claims_never_both_nor_neither() -> None:
+    """Flips if a pass given both a lease and the caller's claims (or neither, or a key prefix beside the claims, which
+    carry their own) runs under either rather than refusing before it reads anything: which claims a pass runs under
+    decides whether its landed cuts are announced, so a mixed call is the caller's mistake, said at once."""
+    bucket = await _bucket()
+    lease = KVLease(None, bucket=cast(KvBucketLike, bucket), pod_id="pod-a", expire_entries=True)
+    # nothing is read before the refusal: no writer, pass or positions bucket is ever touched
+    writer = cast(FileSetWriter, object())
+    claims = CutClaims(lease, listing=writer)
+    at = cast(UpdatePass, object())
+    nowhere = cast(KvBucketLike, object())
+    with pytest.raises(ValueError, match="not both"):
+        await update_set(nowhere, lease, writer, at, [_spec("VA")], concurrency=1, claims=claims)
+    with pytest.raises(ValueError, match="give one"):
+        await update_set(nowhere, None, writer, at, [_spec("VA")], concurrency=1)
+    with pytest.raises(ValueError, match="key prefix"):
+        await update_set(nowhere, None, writer, at, [_spec("VA")], concurrency=1, key_prefix="p", claims=claims)
+    with pytest.raises(ValueError, match="not both"):
+        await update_cuts(lease, writer, at, [_spec("VA")], concurrency=1, claims=claims)
+    with pytest.raises(ValueError, match="give one"):
+        await update_cut(None, writer, at, _spec("VA"))

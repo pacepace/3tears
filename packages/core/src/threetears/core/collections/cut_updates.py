@@ -46,7 +46,9 @@ the copy holds under it now was written after the last clear of ``P`` in the ran
 
 **Claimed, several at once** (:func:`update_cuts`): each cut under its lease (``cut_claims.CutClaims``). A second
 caller for the same cut gets ``Outcome.HELD_ELSEWHERE`` having read nothing and written nothing; at most
-``concurrency`` held by this process at once. Nothing is held between passes.
+``concurrency`` held by this process at once. Nothing is held between passes. The claims are the caller's long-lived
+``CutClaims`` (``claims=``: its landed notes announced, its skips pushed to its ``landed_cuts.LandedFollow``) or, given
+a lease, built for the pass alone.
 
 **What it costs, counted** (``cut_update_costs``): one tally per cut written: delta files and key rows read, list
 blocks, parts mapped, values compared and rows taken, files, bytes and rows written, the L3 requests sent while it ran
@@ -672,22 +674,53 @@ def _advanced_to(written: CutWrite) -> CutPosition | None:
     return written.reached if written.wrote is Wrote.WRITTEN else None
 
 
+def _claims_of(
+    lease: KVLease | None, claims: CutClaims | None, writer: FileSetWriter, key_prefix: str | None
+) -> CutClaims:
+    """the claims a pass runs its cuts under: the caller's long-lived ones (``claims=``), or, given a lease, claims
+    built for this pass alone over ``writer`` (as every pass built them before ``claims=``), through the same code.
+
+    WHY the caller's (reports, 2026-12-08, "Gaps for the reports switch" in ``design-frontend-full-and-delta-loads.md``):
+    claims built a pass have no ``landed=``, so the pass announces no landed note and its skips are pushed to no
+    follow (``landed_cuts.LandedFollow`` hears skips through the claims it was built over, ``CutClaims.on_outcome``).
+    A replica following its sets must run every pass through the one ``CutClaims`` its follow holds.
+
+    :raises ValueError: when both a lease and claims are given, neither is, or a key prefix is given with claims (the
+        claims carry their own, ``CutClaims.key_prefix``)
+    """
+    if claims is None:
+        if lease is None:
+            raise ValueError("a pass claims its cuts under a lease or the caller's claims (claims=): give one")
+        return CutClaims(lease, listing=writer, key_prefix=CUT_LEASE_PREFIX if key_prefix is None else key_prefix)
+    if lease is not None:
+        raise ValueError(
+            "a pass claims its cuts under a lease or the caller's claims, not both: the claims hold their own lease "
+            "(pass None for the lease)"
+        )
+    if key_prefix is not None:
+        raise ValueError("the caller's claims carry their own key prefix (CutClaims(key_prefix=)): give none with them")
+    return claims
+
+
 async def update_cuts(
-    lease: KVLease,
+    lease: KVLease | None,
     writer: FileSetWriter,
     at: UpdatePass,
     cuts: Sequence[FileSetSpec],
     *,
     concurrency: int,
-    key_prefix: str = CUT_LEASE_PREFIX,
+    key_prefix: str | None = None,
+    claims: CutClaims | None = None,
 ) -> tuple[CutUpdate, ...]:
     """one pass over cuts: each claimed (``cut_claims.CutClaims``, a lease a cut), its next file written by
     :func:`write_cut_update` when this process holds it and its listing is behind ``at.wanted``; at most
     ``concurrency`` held at once. A cut another process holds is skipped with nothing read.
 
-    :param lease: the process's lease over its leases bucket
-    :ptype lease: KVLease
-    :param writer: the file-set writer over the volume (where each cut stands is read through it)
+    :param lease: the process's lease over its leases bucket, the claims built over it for this pass; None with
+        ``claims``
+    :ptype lease: KVLease | None
+    :param writer: the file-set writer over the volume (where each cut stands is read through it, unless ``claims``
+        are given: then through theirs, which must be over the same volume)
     :ptype writer: FileSetWriter
     :param at: what the pass reads from
     :ptype at: UpdatePass
@@ -696,12 +729,18 @@ async def update_cuts(
     :param concurrency: the most cuts this process works on at once
     :ptype concurrency: int
     :param key_prefix: the claims' lease keys' leading token (``CutClaims(key_prefix=)``), the caller's, so a cut's
-        claim is never another lease's key in a shared leases bucket
-    :ptype key_prefix: str
+        claim is never another lease's key in a shared leases bucket; None for :data:`CUT_LEASE_PREFIX`. Only with
+        ``lease``
+    :ptype key_prefix: str | None
+    :param claims: the caller's long-lived claims (``CutClaims(lease, listing=, landed=)``), so the pass announces each
+        landed cut and pushes each skip to the follow over them (:func:`_claims_of`); None builds claims over ``lease``
+    :ptype claims: CutClaims | None
     :return: each cut's claim and pass, in the order given
     :rtype: tuple[CutUpdate, ...]
-    :raises ValueError: when ``concurrency`` is below one
+    :raises ValueError: when ``concurrency`` is below one, or not exactly one of ``lease`` and ``claims`` is given (a
+        key prefix with ``claims`` too)
     """
+    held = _claims_of(lease, claims, writer, key_prefix)
     specs = {CutKey(spec.set_name, spec.cut): spec for spec in cuts}
     # this pass's answers, by cut: dropped with the pass (nothing is held between passes)
     done: dict[CutKey, CutWrite] = {}
@@ -711,32 +750,38 @@ async def update_cuts(
         done[cut] = written
         return _advanced_to(written)
 
-    claims = CutClaims(lease, listing=writer, key_prefix=key_prefix)
-    outcomes = await claims.advance_behind(
-        [(cut, at.wanted) for cut in specs], concurrency=concurrency, advance=advance
-    )
+    outcomes = await held.advance_behind([(cut, at.wanted) for cut in specs], concurrency=concurrency, advance=advance)
     return tuple(CutUpdate(outcome, done.get(outcome.cut)) for outcome in outcomes)
 
 
 async def update_cut(
-    lease: KVLease, writer: FileSetWriter, at: UpdatePass, spec: FileSetSpec, *, key_prefix: str = CUT_LEASE_PREFIX
+    lease: KVLease | None,
+    writer: FileSetWriter,
+    at: UpdatePass,
+    spec: FileSetSpec,
+    *,
+    key_prefix: str | None = None,
+    claims: CutClaims | None = None,
 ) -> CutUpdate:
     """one cut's claim and pass (:func:`update_cuts` of one).
 
-    :param lease: the process's lease over its leases bucket
-    :ptype lease: KVLease
+    :param lease: the process's lease over its leases bucket; None with ``claims``
+    :ptype lease: KVLease | None
     :param writer: the file-set writer over the volume
     :ptype writer: FileSetWriter
     :param at: what the pass reads from
     :ptype at: UpdatePass
     :param spec: the cut's files
     :ptype spec: FileSetSpec
-    :param key_prefix: the claims' lease keys' leading token
-    :ptype key_prefix: str
+    :param key_prefix: the claims' lease keys' leading token; None for :data:`CUT_LEASE_PREFIX`. Only with ``lease``
+    :ptype key_prefix: str | None
+    :param claims: the caller's long-lived claims; None builds claims over ``lease``
+    :ptype claims: CutClaims | None
     :return: its claim and pass
     :rtype: CutUpdate
+    :raises ValueError: when not exactly one of ``lease`` and ``claims`` is given (a key prefix with ``claims`` too)
     """
-    (one,) = await update_cuts(lease, writer, at, [spec], concurrency=1, key_prefix=key_prefix)
+    (one,) = await update_cuts(lease, writer, at, [spec], concurrency=1, key_prefix=key_prefix, claims=claims)
     return one
 
 
@@ -1029,15 +1074,16 @@ async def _start_of(
 
 async def update_set(
     positions: KvBucketLike,
-    lease: KVLease,
+    lease: KVLease | None,
     writer: FileSetWriter,
     at: UpdatePass,
     cuts: Sequence[FileSetSpec],
     *,
     concurrency: int,
-    key_prefix: str = CUT_LEASE_PREFIX,
+    key_prefix: str | None = None,
     position_prefix: str = SET_POSITION_PREFIX,
     choices: Callable[[CutKey], Awaitable[VersionChoice]] | None = None,
+    claims: CutClaims | None = None,
 ) -> SetUpdate:
     """one pass over a whole set: the set's position read by key, the new changes' keys read ONCE from it, the cuts
     they name claimed and written (each under its lease, at most ``concurrency`` at once, each from its own listing),
@@ -1059,11 +1105,18 @@ async def update_set(
     cut does. A cut answered :attr:`Wrote.RESET` (``whole_on_reset``) holds the set's position too: the caller writes
     its full after the pass, and until its listing records it the cut must still read the reset's range.
 
+    **The caller's claims** (``claims``). A replica that follows its sets (``landed_cuts.LandedFollow``) passes the one
+    long-lived ``CutClaims`` its follow holds, built with its landed notes (``CutClaims(lease, listing=,
+    landed=LandedCuts(lease))``): each cut written is announced landed under its lease, and each cut held elsewhere is
+    pushed to the follow as a skip as its claim ends. Given a lease instead, the pass builds claims of its own (no
+    notes, no follow told), as it always did. Which of the two never changes what the pass reads, writes or holds.
+
     :param positions: the bucket the sets' positions are kept in
     :ptype positions: KvBucketLike
-    :param lease: the process's lease over its leases bucket (the cuts' claims)
-    :ptype lease: KVLease
-    :param writer: the file-set writer over the volume
+    :param lease: the process's lease over its leases bucket (the cuts' claims, built for this pass); None with
+        ``claims``
+    :ptype lease: KVLease | None
+    :param writer: the file-set writer over the volume (with ``claims``, over the same volume as theirs)
     :ptype writer: FileSetWriter
     :param at: what the pass reads from
     :ptype at: UpdatePass
@@ -1071,21 +1124,27 @@ async def update_set(
     :ptype cuts: Sequence[FileSetSpec]
     :param concurrency: the most cuts this process works on at once
     :ptype concurrency: int
-    :param key_prefix: the claims' lease keys' leading token
-    :ptype key_prefix: str
+    :param key_prefix: the claims' lease keys' leading token; None for :data:`CUT_LEASE_PREFIX`. Only with ``lease``
+    :ptype key_prefix: str | None
     :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
     :ptype position_prefix: str
     :param choices: each named cut's version choice (its number, time, reset rule and computed tables), asked with the
         cut under its claim; None for the defaults (:class:`VersionChoice`), every cut alike
     :ptype choices: Callable[[CutKey], Awaitable[VersionChoice]] | None
+    :param claims: the caller's long-lived claims, announcing to its landed notes and pushing skips to its follow;
+        None builds claims over ``lease``
+    :ptype claims: CutClaims | None
     :return: what the pass read, named, wrote and left the set's position at
     :rtype: SetUpdate
-    :raises ValueError: when the cuts are not of one set, the sources not of one cut rule, or ``concurrency`` below one
+    :raises ValueError: when the cuts are not of one set, the sources not of one cut rule, ``concurrency`` below one,
+        or not exactly one of ``lease`` and ``claims`` given (a key prefix with ``claims`` too); each before anything
+        is read
     :raises GenerationUnavailableError: when the epoch log cannot be read
     :raises DeltaListMismatchError: when a durable list disagrees with the set's position
     :raises SharedArrowFullError: when the store has no room for the keys
     :raises BrokenProcessPool: when a worker died
     """
+    held = _claims_of(lease, claims, writer, key_prefix)
     set_name, rule = _set_name(cuts), _rule(at)
     specs = {spec.cut: spec for spec in cuts}
     key = set_position_key(set_name, position_prefix)
@@ -1123,8 +1182,7 @@ async def update_set(
             done[cut] = _logged(written)
             return _advanced_to(written)
 
-        claims = CutClaims(lease, listing=writer, key_prefix=key_prefix)
-        outcomes = await claims.advance_behind(
+        outcomes = await held.advance_behind(
             [(CutKey(set_name, cut), at.wanted) for cut in named], concurrency=concurrency, advance=advance
         )
     finally:

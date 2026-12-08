@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pass runs under the caller's long-lived claims
+
+`cut_updates.update_set`, `update_cuts` and `update_cut` take `claims: CutClaims | None = None`. Given the replica's
+one long-lived `CutClaims` (built with `landed=LandedCuts(lease)`, the claims its `LandedFollow` holds), the pass claims
+every cut through them: each cut written has its landed note raised under its lease, and each cut held elsewhere
+reaches the follow as a skip as its claim ends. Before, each pass built its own `CutClaims` with no `landed=`, so no
+note was raised and no skip reached a follow. The lease is now `KVLease | None` and `key_prefix` `str | None = None`
+(None: `CUT_LEASE_PREFIX`, as before); exactly one of a lease and `claims` is taken, and a `key_prefix` beside `claims`
+is refused (`ValueError`, before anything is read). Given a lease, the pass builds its claims as before, through the
+same code. What a pass reads, writes and holds is the same either way.
+
+**Consumers (the reports product):** `update_files.update_report_set` builds its claims once a replica,
+`CutClaims(lease, listing=writer, key_prefix=BROWSER_CUT_LEASE_PREFIX, landed=LandedCuts(lease))`, the same ones its
+follow is built over, and passes `update_set(positions, None, writer, ..., claims=claims)` with no `key_prefix=`.
+
 ### core: a set's pass takes each cut's version choice
 
 `cut_updates.update_set(..., choices=)` takes `Callable[[CutKey], Awaitable[VersionChoice]]`: each named cut that this
