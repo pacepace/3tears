@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a set's pass takes each cut's version choice
+
+`cut_updates.update_set(..., choices=)` takes `Callable[[CutKey], Awaitable[VersionChoice]]`: each named cut that this
+process holds and that has a file is asked once, under its claim and before its pass, and its answer is the cut's
+`VersionChoice` exactly as `write_cut_update(choice=)` takes it (its version number, its time from its own rows, a
+reset written whole, its computed tables). A cut the changes do not name, held elsewhere, current or with no file is
+never asked. An error from `choices` fails that cut alone (`Outcome.FAILED`) and holds the set's position. None (the
+default) is today's pass, through the same code. A cut answered `Wrote.RESET` now holds the set's position at the
+position the pass read, as a failed cut does: its full is the caller's, after the pass, and until its listing records
+it the cut must still read the reset's range (a set's pass could not answer `RESET` before a choice could ask for it).
+
+**Consumers (the reports product):** the browser files' keyed pass can move from `write_cut_update` a cut to one
+`update_set` a report set, giving through `choices` what `_keyed_pass` gives each cut today.
+
 ### core: a cut's claim expires at the server, and a landed cut is announced
 
 A replica that skipped a claimed cut (`Outcome.HELD_ELSEWHERE`) learned of the holder's write, failure or death only

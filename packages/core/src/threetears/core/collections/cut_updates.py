@@ -60,6 +60,11 @@ cleared prefixes are filed under through the sources' ``CutRule`` (a delete of n
 scope every cut but the shared one), and claims and writes those cuts alone, each under its lease as above. A cut the
 changes did not name is not claimed, its listing not read: nothing of the range is its, so it holds nothing back.
 
+*Each named cut's version is the caller's* (``update_set(choices=)``): the :class:`VersionChoice` a caller gives
+:func:`write_cut_update` for one cut (its number, its time, a reset written whole, its computed tables), asked per cut
+under its claim, so a caller can pass a whole set with what it passed cut by cut. A cut answered :attr:`Wrote.RESET`
+holds the set's position, as a failed cut does: its full is the caller's, written after the pass.
+
 *Each cut's own listed position stays the truth.* A named cut whose listing stands at or before the set's position
 takes its keys from the set's one read (nothing between named it, or the set's position would not have passed it),
 and its version starts from its own listing. A cut already past the set's position on some table (it advanced while
@@ -434,7 +439,8 @@ async def _pass(
 ) -> CutWrite:
     """the reads and the write, inside one tally (``making``), so the L3 requests of all of them are counted. With
     ``shared`` (a set's one read, :func:`update_set`) the cut's keys are taken from it and it is not closed here;
-    otherwise the cut's own range is read from ``start`` (the listing's, by default) and closed with the pass."""
+    otherwise the cut's own range is read from ``start`` (the listing's, by default) and closed with the pass. ``choice``
+    is the cut's own (:class:`VersionChoice`), the same on either path; None for the defaults."""
     owned = shared is None
     moved = shared
     if moved is None:
@@ -516,7 +522,8 @@ async def _pass(
 
 @dataclass(frozen=True, slots=True)
 class VersionChoice:
-    """what a caller of :func:`write_cut_update` decides of the version written, beyond its rows.
+    """what a caller of :func:`write_cut_update` decides of the version written, beyond its rows; on a set's pass, one
+    a cut (``update_set(choices=)``).
 
     WHY (reports, 2026-12-07, the owner's rulings on the browser's fulls): a caller whose version numbers are its data's
     own (a cut's version is the epoch of the data it holds, which its finish check and its readers compare) cannot
@@ -922,7 +929,8 @@ def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdat
     """the set's position after the pass: per table, the lowest of what the read reached (where the table stays put
     when its keys are unknown) and where each named cut stands in content. A cut advanced stands at its version's
     reach, one with nothing moved at its read's, a current one holds nothing back; a cut held elsewhere, lost, failed,
-    that cannot advance or that has no file holds the table at the position the pass read. Never below it."""
+    that cannot advance, that has no file or that was answered :attr:`Wrote.RESET` holds the table at the position the
+    pass read. Never below it."""
     stands: list[CutPosition] = [
         {
             name: position[name] if table.verdict is KeysVerdict.UNKNOWN else table.recorded
@@ -935,7 +943,17 @@ def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdat
         if outcome is Outcome.CURRENT:
             continue
         write = update.write
-        moved_on = outcome in (Outcome.ADVANCED, Outcome.UNCHANGED) and write is not None and write.reached is not None
+        # a reset answered for a full (``whole_on_reset``) carries the positions its keys reached, but nothing is
+        # listed: the caller writes the full after the pass. Counted as moved on, the set would pass the reset while
+        # the cut's listing stands before it, and the cut's next pass would take its keys from the set's read past the
+        # reset (``_own_start``: nothing between named it) and never see it. Held at the position read, the next pass
+        # reads the reset again for a cut still without its full, and a cut whose full landed is past and reads its own
+        moved_on = (
+            outcome in (Outcome.ADVANCED, Outcome.UNCHANGED)
+            and write is not None
+            and write.reached is not None
+            and write.wrote is not Wrote.RESET
+        )
         stands.append(write.reached if moved_on and write is not None and write.reached is not None else position)
     lowest = _lowest(stands, tuple(position), wanted)
     return frozen(_highest(lowest, position, wanted))
@@ -1019,6 +1037,7 @@ async def update_set(
     concurrency: int,
     key_prefix: str = CUT_LEASE_PREFIX,
     position_prefix: str = SET_POSITION_PREFIX,
+    choices: Callable[[CutKey], Awaitable[VersionChoice]] | None = None,
 ) -> SetUpdate:
     """one pass over a whole set: the set's position read by key, the new changes' keys read ONCE from it, the cuts
     they name claimed and written (each under its lease, at most ``concurrency`` at once, each from its own listing),
@@ -1026,6 +1045,19 @@ async def update_set(
 
     The key's bucket is the caller's, declared as the repo's buckets are: memory storage, replicated (R3), no TTL.
     Nothing else is kept: the cuts' listings stay the truth, and a lost key is re-derived from them.
+
+    **Each cut's version, the caller's** (``choices``). WHY (reports, 2026-12-08, the 13 list jobs a cut diagnosed in
+    ``design-frontend-full-and-delta-loads.md``): a caller of :func:`write_cut_update` gives each cut its own
+    :class:`VersionChoice` (its version number, its time from its own rows, a reset written whole, its computed
+    tables); one pass over the set must take the same per cut, or the caller cannot move from one read a cut to one
+    read a set. ``choices`` is asked once for each named cut this process holds and that has a file, under its claim
+    and before its pass (a cut not named, held elsewhere, current or with no file is never asked: an unnamed cut costs
+    the caller nothing either), and its answer is the cut's ``choice`` exactly as :func:`write_cut_update` takes it.
+    On the set's one read, :attr:`VersionChoice.computed` is asked with the set's moved keys (every named cut's, by
+    the cut column), or the cut's own when it read its own range (:attr:`CutWrite.own_read`). An error from
+    ``choices`` fails that cut alone (``Outcome.FAILED``, nothing written) and holds the set's position, as any failed
+    cut does. A cut answered :attr:`Wrote.RESET` (``whole_on_reset``) holds the set's position too: the caller writes
+    its full after the pass, and until its listing records it the cut must still read the reset's range.
 
     :param positions: the bucket the sets' positions are kept in
     :ptype positions: KvBucketLike
@@ -1043,6 +1075,9 @@ async def update_set(
     :ptype key_prefix: str
     :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
     :ptype position_prefix: str
+    :param choices: each named cut's version choice (its number, time, reset rule and computed tables), asked with the
+        cut under its claim; None for the defaults (:class:`VersionChoice`), every cut alike
+    :ptype choices: Callable[[CutKey], Awaitable[VersionChoice]] | None
     :return: what the pass read, named, wrote and left the set's position at
     :rtype: SetUpdate
     :raises ValueError: when the cuts are not of one set, the sources not of one cut rule, or ``concurrency`` below one
@@ -1080,7 +1115,11 @@ async def update_set(
                 start = _own_start(standing.reached, position)
                 async with making(at.pool) as tally:
                     shared = moved if start is None else None
-                    written = await _pass(at, writer, specs[cut.cut], cut, standing, tally, shared, start)
+                    # the cut's own choice, asked inside its tally (whatever the caller runs to make it is the cut's
+                    # cost) and only now: held, behind and with a file, so a cut this pass never writes asks nothing.
+                    # None keeps the defaults, the same path as a caller giving no choices
+                    choice = None if choices is None else await choices(cut)
+                    written = await _pass(at, writer, specs[cut.cut], cut, standing, tally, shared, start, choice)
             done[cut] = _logged(written)
             return _advanced_to(written)
 
