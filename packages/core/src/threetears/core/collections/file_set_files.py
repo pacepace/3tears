@@ -153,6 +153,7 @@ it: no record holds it, and a record read back has none.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import gzip
 import hashlib
 import json
@@ -161,7 +162,7 @@ import re
 import shutil
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -365,10 +366,16 @@ class FileSetPositions:
         or when not recorded)
     :ivar reached: source -> the position it reaches; None when not recorded (given no positions, or written before
         positions were recorded)
+    :ivar version: the live version these positions were read at, set by :func:`read_live_positions` alone (None from
+        a file's entry or a record). Not part of what the positions ARE, so not compared: two reads naming the same
+        positions are equal whatever versions they were read at. It is carried so a claim that reads where a cut
+        stands knows, from the same one read of ``live.json``, which version to announce as landed
+        (``cut_claims.CutClaims(landed=)``)
     """
 
     start: Mapping[str, str] | None = None
     reached: Mapping[str, str] | None = None
+    version: int | None = dataclasses.field(default=None, compare=False)
 
     @property
     def recorded(self) -> bool:
@@ -1706,7 +1713,8 @@ def read_live_merged(root: Path, set_name: str, cut: str, plans: Sequence[TableP
 
 def read_live_positions(root: Path, set_name: str, cut: str) -> FileSetPositions | None:
     """where the cut's live chain stands, per source: the newest version's ``reached`` (and, for a delta version, its
-    ``start``), as ``live.json`` lists them, or None when the cut has no chain yet. A chain written without positions
+    ``start``), as ``live.json`` lists them, and that version (:attr:`FileSetPositions.version`), or None when the cut
+    has no chain yet. A chain written without positions
     (or before they were recorded) answers both None (:attr:`FileSetPositions.recorded` False), never an error.
 
     **No whole read.** One read of ``live.json``, a few KB: no data file is opened, no first view's record read, no
@@ -1723,7 +1731,9 @@ def read_live_positions(root: Path, set_name: str, cut: str) -> FileSetPositions
     :raises ValueError: when the set's name or the cut is not well formed
     """
     body = _read_json(file_set_dir(root, set_name, cut) / _LIVE)
-    return None if body is None else FileSetPositions.of(body["live"])
+    if body is None:
+        return None
+    return replace(FileSetPositions.of(body["live"]), version=int(body["live"]["version"]))
 
 
 def read_version_record(root: Path, set_name: str, cut: str, version: int) -> dict[str, Any] | None:

@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's claim expires at the server, and a landed cut is announced
+
+A replica that skipped a claimed cut (`Outcome.HELD_ELSEWHERE`) learned of the holder's write, failure or death only
+at its own next move. Two parts of the fix, in `threetears.core.collections`:
+
+- `CutClaims` refuses a lease that does not write per-key TTLs (`KVLease(..., expire_entries=True)`; ValueError
+  saying how to fix), so a dead holder's key leaves NATS one TTL later and a watcher hears it go.
+  `KVLease.expires_entries` says whether a lease does.
+- `landed_cuts.LandedCuts(lease)`: one NATS key per cut beside its claim (same bucket, same owner scope), holding the
+  version the cut's listing names; `announce(cut, version)` raises it by compare-and-set and never lowers it.
+  `CutClaims(..., landed=)` announces once an advance is confirmed listed, under the lease and before the release, and
+  repairs a note behind on `Outcome.CURRENT`. `CutOutcome.version` is that listed version;
+  `FileSetPositions.version` carries it from `read_live_positions`' one read (not compared by equality).
+  `file_set_landed_announced_total{result}` counts the announcements.
+
+**Consumers:** a caller of `CutClaims`, `update_cuts`, `update_cut` or `update_set` builds its claims' lease with
+`expire_entries=True` (reports: the browser files' cut lease), over a bucket whose declarer turns on limit markers
+(the hub: `leases` with `subject_delete_marker_ttl`).
+
 ### nats, core testing: a declarer passes limit markers through the KV slice, and the double hears an expired key
 
 `KvDeclaring.ensure_kv_bucket` takes `subject_delete_marker_ttl`, as `NatsClient.ensure_kv_bucket` already did, so a
