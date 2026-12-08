@@ -695,13 +695,13 @@ class TestPartsAreSharedAcrossVersions:
 
 
 @pytest.fixture
-def mapped_files(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """the name of each file this process memory-maps during the test."""
-    names: list[str] = []
+def mapped_files(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """each file this process memory-maps during the test: (the mapping thread's name, the file's name)."""
+    names: list[tuple[str, str]] = []
     original = pa.memory_map
 
     def recording(path: str, *args: Any, **kwargs: Any) -> Any:
-        names.append(Path(path).name)
+        names.append((threading.current_thread().name, Path(path).name))
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(pa, "memory_map", recording)
@@ -713,17 +713,25 @@ class TestANewVersionMapsOnlyWhatChanged:
     from the version it had mapped and maps only the files that changed."""
 
     def test_a_workers_kept_version_lends_the_next_its_files(
-        self, store: SharedArrowStore, mapped_files: list[str]
+        self, store: SharedArrowStore, mapped_files: list[tuple[str, str]]
     ) -> None:
         store.publish("v1", {TABLE: _parts({f"S{index}": index for index in range(10)})})
         with store.lease("v1"), read_version(store.root, "v1") as mapped:
             assert mapped.tables[TABLE].num_rows == 10_000
+        mapped_files.clear()
+        # the kept v1 mapping moves onto v2 on its own thread as the store revokes v1 (b865c2f9b), which may run before
+        # publish returns: the record starts before the publish and the move is awaited (settle), never raced. A clear
+        # after the publish lost the move's map whenever the move came first (CI run 48053861134: [])
         store.publish("v2", {TABLE: Parts(schema=_table(0, rows=0).schema, parts={"S0": _table(7, 1_000)})}, base="v1")
+        store.settle()
+        here = threading.current_thread().name
+        moved = sorted(name for thread, name in mapped_files if thread != here)
+        assert moved == ["t@S0.arrow"], "the kept mapping's move mapped only the changed file"
         mapped_files.clear()
         with store.lease("v2"), read_version(store.root, "v2") as mapped:
             column = mapped.tables[TABLE].column("a")
             assert pa.compute.sum(column).as_py() == (sum(range(10)) + 7) * 1_000
-        assert sorted(mapped_files) == ["t@S0.arrow"], "only the changed files were mapped"
+        assert mapped_files == [], "the read took the moved mapping: nothing mapped again"
 
 
 class TestNothingLeaksWhenTheCallerStopsWaiting:
