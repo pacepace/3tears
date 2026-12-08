@@ -24,6 +24,7 @@ contract this pins:
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -305,8 +306,12 @@ def _older_writers(volume: Path, name: str) -> None:
     path = volume / name
     table = read_volume_file(path)
     metadata = {k: v for k, v in (table.schema.metadata or {}).items() if k != b"threetears.delta.origin"}
-    with path.open("wb") as sink:
+    # a new name renamed over ``name``, as every production writer saves: ``table`` is mapped over ``name``'s pages,
+    # so opening ``name`` itself with "wb" would cut them while they are read (a bus error on Linux, CI 2026-12-08)
+    written = path.with_name(f".{path.name}.older.partial")
+    with written.open("wb") as sink:
         write_volume_file(sink, table.replace_schema_metadata(metadata))
+    os.replace(written, path)
 
 
 def _write(

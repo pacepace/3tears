@@ -122,7 +122,7 @@ from threetears.core.eviction import (
     policy_declare,
 )
 from threetears.core.loop_turns import LoopTurns
-from threetears.core._process_pool_internals import kill_live_workers
+from threetears.core._process_pool_internals import a_worker_died, kill_live_workers
 from threetears.core.process_memory import (
     REPORT_SECONDS,
     HolderSize,
@@ -6092,7 +6092,8 @@ class SharedArrowPool:
         (:meth:`_condemn`), so a job then never waits for a start. A generation whose worker died is unusable: the
         executor fails it whole (``_ExecutorManagerThread.terminate_broken`` marks it broken, fails every pending
         future with ``BrokenProcessPool`` and terminates its other workers), so a job then waits for the replacement,
-        begun as the death was heard (:meth:`_watch`, :meth:`_reap`), for what is left of its start.
+        begun as the death was heard (:meth:`_watch`, :meth:`_reap`), for what is left of its start. A death not yet
+        heard by any thread is found here, its processes checked before the job is given (:func:`a_worker_died`).
 
         :param given: the job (:func:`_run_job`), bound to every argument but its ``private_limit``
         :ptype given: Callable[..., Any]
@@ -6109,6 +6110,13 @@ class SharedArrowPool:
                 if self._closed:
                     raise RuntimeError(f"the shared Arrow pool {self._name!r} is closed")
                 pool = self._pool
+                if pool is not None and not self._retired(pool) and a_worker_died(pool):
+                    # dead, and not yet heard by the executor's thread or the watch (each wakes on its own schedule):
+                    # the executor would take the job and then fail it whole with BrokenProcessPool, a job that never
+                    # ran (CI 2026-12-08, a loaded host). Retired here instead, by the path a heard death takes, and
+                    # the job waits for the replacement. A check of the processes' sentinels, never a wait; a worker
+                    # that dies after it still fails the job given to it
+                    self._broken(pool)
                 if pool is not None and not self._retired(pool):
                     # a worker of a generation being replaced is judged no more: it goes once its replacement is up,
                     # what it holds with it. Judging it meant a release after every job (_release_private's full

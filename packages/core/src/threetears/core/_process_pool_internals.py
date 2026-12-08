@@ -16,15 +16,15 @@ pid to its ``multiprocessing`` process and is set to None by ``shutdown``, and r
 The surface, and why each is used:
 
 ``ProcessPoolExecutor._processes``
-    :func:`kill_live_workers`. The executor's worker processes by pid; None once it is shut down. ``kill_workers``
-    reads the same map; the standard library offers no public view of an executor's processes.
+    :func:`kill_live_workers` and :func:`a_worker_died`. The executor's worker processes by pid; None once it is shut
+    down. ``kill_workers`` reads the same map; the standard library offers no public view of an executor's processes.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
 
-__all__ = ["kill_live_workers"]
+__all__ = ["a_worker_died", "kill_live_workers"]
 
 
 def kill_live_workers(pool: ProcessPoolExecutor) -> None:
@@ -48,3 +48,24 @@ def kill_live_workers(pool: ProcessPoolExecutor) -> None:
                 process.kill()
             except ProcessLookupError:  # NOSILENT: it ended between the two, which is what the kill was for
                 continue
+
+
+def a_worker_died(pool: ProcessPoolExecutor) -> bool:
+    """whether a worker of ``pool`` has ended, as its process says it (``is_alive``): never blocks. A forked or
+    spawned worker's end shows once its exit is collected (by the fork server for a forked one, which says it on the
+    process's sentinel); the executor's own thread hears the same sentinel, on its own schedule.
+
+    :param pool: the executor
+    :ptype pool: ProcessPoolExecutor
+    :return: whether one has
+    :rtype: bool
+    """
+    # copied first: the executor's thread removes a worker it joined
+    processes = tuple((pool._processes or {}).values())
+    for process in processes:
+        try:
+            if not process.is_alive():
+                return True
+        except ValueError:  # NOSILENT: joined and closed already: it ended
+            return True
+    return False
