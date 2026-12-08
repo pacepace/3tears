@@ -1424,14 +1424,44 @@ def _by_value(page: pa.Table, column: pa.ChunkedArray, values: Sequence[Any]) ->
 # -- each row's and each key's part --------------------------------------------------------------------------------
 
 
-def _tiers(held: Collection[str]) -> Mapping[str, tuple[tuple[int, int, str], ...]]:
-    """each scope value's held tiers: first run, last run and name, by first run."""
-    by_scope: dict[str, list[tuple[int, int, str]]] = {}
+def _tiers(
+    table: str, held: Mapping[str, Any], scope: str | None = None
+) -> Mapping[str, tuple[tuple[int, int, str], ...]]:
+    """each scope value's held per-run parts (``scope``'s alone, when given): first run, last run and name, by first
+    run. A part is found by its name's scope (``copy_parts.tier_scope``, every form ``tier_part`` writes), its runs
+    from its name's range, or, for a name that dropped its range (a marked name of a scope over 60 characters), from
+    its footer run list's lowest and highest run (no page of rows read; a part with no list refused,
+    :func:`_refused_listless`).
+
+    **Why** (2026-12-07): found by ``tier_of`` alone, a scope over 60 characters whose parts were all arrival parts
+    (range-less names) showed no part: the stretch at ``copy_parts.TIER_LIMIT`` found no newest part and the bound
+    merge none to merge, so such a state took a part more with each change, past the limit, without bound.
+
+    :param table: the table (named in a refusal)
+    :ptype table: str
+    :param held: the table's held parts, files by name (read-only)
+    :ptype held: Mapping[str, Any]
+    :param scope: the one scope wanted; None for every scope
+    :ptype scope: str | None
+    :return: each scope's parts, by first run
+    :rtype: Mapping[str, tuple[tuple[int, int, str], ...]]
+    :raises ValueError: for a range-less part with no run list
+    """
+    by_scope: dict[str, list[tuple[int, int, str]]] = {}  # function-local: one entry a part
     for part in held:
+        owner = tier_scope(part)
+        if owner is None or (scope is not None and owner != scope):
+            continue
         tier = tier_of(part)
         if tier is not None:
-            by_scope.setdefault(tier[0], []).append((tier[2], tier[3], part))
-    return frozen((scope, tuple(sorted(parts))) for scope, parts in by_scope.items())
+            by_scope.setdefault(owner, []).append((tier[2], tier[3], part))
+            continue
+        listed = _run_list_at(Path(held[part]))
+        if listed is None or not listed.num_rows:
+            raise _refused_listless(table, part)
+        runs = listed.column("run")
+        by_scope.setdefault(owner, []).append((int(pc.min(runs).as_py()), int(pc.max(runs).as_py()), part))
+    return frozen((owner, tuple(sorted(parts))) for owner, parts in by_scope.items())
 
 
 def _whole_tiers(scope: str, runs: np.ndarray, rows: np.ndarray, row_bytes: float) -> list[tuple[int, int, int, str]]:
@@ -1952,7 +1982,7 @@ def _cut(
 
 
 def _arrival_parts(
-    scopes: pa.Array, runs: pa.Array, row_bytes: float, publish: int, held: Collection[str]
+    scopes: pa.Array, runs: pa.Array, row_bytes: float, publish: int, held: Mapping[str, Any], table: str = ""
 ) -> tuple[pa.Array, Mapping[str, str]]:
     """each arrival row's part (``design-copy-writes-only-what-changed.md`` 2.3 steps 2-3, 5): a state's arrival rows
     of one change (rows of runs the state never held, and keys of held runs no part holds) land in the change's
@@ -1982,8 +2012,10 @@ def _arrival_parts(
     :ptype row_bytes: float
     :param publish: the publish making the parts (:attr:`ApplyPlan.publish`)
     :ptype publish: int
-    :param held: the table's held parts
-    :ptype held: Collection[str]
+    :param held: the table's held parts, files by name (a state at the limit reads its range-less parts' footers)
+    :ptype held: Mapping[str, Any]
+    :param table: the table (named in a refusal)
+    :ptype table: str
     :return: each row's part, and each held part a state at the limit renamed (its new name -> its held name)
     :rtype: tuple[pa.Array, Mapping[str, str]]
     :raises ValueError: for an arrival part's name the version holds already (a publish counted twice)
@@ -1992,7 +2024,6 @@ def _arrival_parts(
     names: list[str] = []  # function-local: one name a part
     renamed: list[tuple[str, str]] = []  # function-local: one a state at the limit
     chosen = np.full(len(pairs.runs), -1, dtype=np.int64)
-    tiers = _tiers(held)
     counts_held: dict[str, int] = {}  # function-local: each state's per-run parts, one entry a state
     for part in held:
         if (owner := tier_scope(part)) is not None:
@@ -2020,11 +2051,11 @@ def _arrival_parts(
             -np.inf,
             None,
         )
-        own = tiers.get(scope, ())
-        if own and counts_held.get(scope, 0) + len(cut.first) > TIER_LIMIT:
+        at_limit = counts_held.get(scope, 0) + len(cut.first) > TIER_LIMIT
+        own = _tiers(table, held, scope).get(scope, ()) if at_limit else ()
+        if own:
             first, last, newest = own[-1]
-            tier = tier_of(newest)
-            level = 0 if tier is None else tier[1]
+            level = _level(newest)
             low, high = int(pairs.runs[start:end].min()), int(pairs.runs[start:end].max())
             into = tier_part(scope, level, min(first, low), max(last, high))
             if into != newest and into in held:
@@ -2046,7 +2077,7 @@ def _arrival_parts(
 def _placed(
     rule: PartRule,
     rows: pa.Table,
-    held: Collection[str],
+    held: Mapping[str, Any],
     index: pa.Table | None = None,
     found: pa.Array | None = None,
     arrival: np.ndarray | None = None,
@@ -2109,6 +2140,7 @@ def _placed(
                 rows.nbytes / count,
                 publish,
                 held,
+                rule.table,
             )
             renamed.update(stretched)
         else:
@@ -4752,9 +4784,12 @@ def _as_left(
 
 
 def _level(part: str) -> int:
-    """a tier's level (a part :func:`_tiers` found a tier)."""
+    """a per-run part's level (a part :func:`_tiers` found): its name's range form's, else 0 (a range-less name is a
+    marked arrival part's, ``copy_parts.tier_part``'s level 0); -1 for no per-run part."""
     tier = tier_of(part)
-    return -1 if tier is None else tier[1]
+    if tier is not None:
+        return tier[1]
+    return 0 if tier_scope(part) is not None else -1
 
 
 def _recut(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -> _MergeOutcome | None:
@@ -4851,17 +4886,23 @@ def _bound_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) 
             continue
         held = _parts_of(files, table)
         sizes = frozen((part, files[file_name(table, part)].nbytes) for part in held)
+        by_scope = _tiers(table, held)
         groups = [
-            group for scope, tiers in sorted(_tiers(held).items()) if (group := _bound_due(rule, scope, tiers, sizes))
+            group for scope, tiers in sorted(by_scope.items()) if (group := _bound_due(rule, scope, tiers, sizes))
         ]
         if not groups:
             continue
         written: list[tuple[str, str]] = []
         with context.result.writing() as step:
+            extents = frozen((name, (first, last)) for tiers in by_scope.values() for first, last, name in tiers)
             for at, group in enumerate(groups):
-                ends = [tier for tier in (tier_of(group[0]), tier_of(group[-1])) if tier is not None]
                 level = min(max(_level(part) for part in group) + 1, _TOP_LEVEL)
-                into = tier_part(ends[0][0], level, ends[0][2], ends[-1][3])
+                into = tier_part(
+                    str(tier_scope(group[0])),
+                    level,
+                    min(extents[part][0] for part in group),
+                    max(extents[part][1] for part in group),
+                )
                 # stamped fresh as it streams (its rows are never held to compare), as a tier merge's
                 step({f"m{at}": stamped(_merged_listed(plan.root, context.version.name, table, group, files), None)})
                 written.append((into, f"m{at}"))
@@ -4901,7 +4942,7 @@ def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
     for table, rule in sorted(plan.rules):
         if rule.run_column is None or not rule.split:
             continue
-        for scope, tiers in sorted(_tiers(_parts_of(files, table)).items()):
+        for scope, tiers in sorted(_tiers(table, _parts_of(files, table)).items()):
             parts = [(first, last, _level(name), name) for first, last, name in tiers]
             due = merges.due(rule, scope, parts)
             if due is not None and (best is None or due[0] < best[0]):
@@ -4909,8 +4950,17 @@ def _merge_job(context: JobContext, plan: _MergePlan) -> _MergeOutcome | None:
     if best is None:
         return _pack_job(context, plan, files)
     level, table, group = best
-    ends = [tier for tier in (tier_of(group[0]), tier_of(group[-1])) if tier is not None]
-    into = tier_part(ends[0][0], level + 1, ends[0][2], ends[-1][3])
+    extents = frozen(
+        (name, (first, last))
+        for tiers in _tiers(table, _parts_of(files, table)).values()
+        for first, last, name in tiers
+    )
+    into = tier_part(
+        str(tier_scope(group[0])),
+        level + 1,
+        min(extents[part][0] for part in group),
+        max(extents[part][1] for part in group),
+    )
     # stamped fresh as it streams (its rows are never held to compare), so the next change to it keeps tokens
     context.result.write({"m": stamped(_merged_listed(plan.root, version, table, group, files), None)})
     return _MergeOutcome(table=table, written=((into, "m"),), dropped=tuple(group))

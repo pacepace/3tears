@@ -27,7 +27,14 @@ import pytest
 
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core.collections import shared_copy
-from threetears.core.collections.copy_parts import PartRule, run_list, run_list_of, tier_part, with_run_list
+from threetears.core.collections.copy_parts import (
+    TIER_TARGET,
+    PartRule,
+    run_list,
+    run_list_of,
+    tier_part,
+    with_run_list,
+)
 from threetears.core.collections.shared_copy import ROWS, ChangePage, SharedCopyBackend, held_parts
 from threetears.core.shared_arrow import Parts, SharedArrowStore, read_version
 
@@ -341,27 +348,41 @@ def _seeded_range_less(store: SharedArrowStore) -> None:
         segment.close()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "known, not fixed in order C7 (its design does not cover it): the stretch at the tier limit and the bound "
-        "merge find a state's parts by copy_parts.tier_of, which reads no range-less name, so a scope over 60 "
-        "characters whose parts are all arrival parts takes a part a change past the limit; order C8 retires both "
-        "for the merges by size band, and when that lands this passes and strict xfail fails, so the marker comes off"
-    ),
-)
 async def test_a_long_scope_at_the_tier_limit_holding_only_range_less_parts_keeps_the_limit(
     store: SharedArrowStore,
 ) -> None:
     """``copy_parts.TIER_LIMIT`` (24) with range-less names: a scope over 60 characters holds 24 arrival parts, whose
     marked names carry no range (``copy_parts.tier_part``). A change brings run 13, which no part holds. The limit
-    holds only if the stretch at the limit finds the state's newest part; it finds parts by ``tier_of``, which reads
-    no range-less name, so today the state takes a 25th part (shown 2026-12-07 on order C7's head), and a part more
-    with each change after: the bound merge (``_bound_due``) finds parts by ``tier_of`` too."""
+    holds only if the stretch at the limit finds the state's newest part by its name's scope and its run list. Flips if
+    parts are found by ``tier_of`` alone, which reads no range-less name: the state then took a 25th part (shown
+    2026-12-07 on order C7's head), and a part more with each change after, the bound merge finding none either."""
     await asyncio.to_thread(_seeded_range_less, store)
+    held = _held(store)
     backend = _backend(store, None, [("lsf", SCHEMA, TIERED)])
     try:
-        await backend.apply([ChangePage(ROWS, "lsf", _run_rows(_LONG, 13))])
+        written = _run_rows(_LONG, 13)
+        await backend.apply([ChangePage(ROWS, "lsf", written)])
         assert len(_files(store)) <= 24, sorted(_files(store))
+        assert _held(store).equals(_sorted(pa.concat_tables([held, written])))
+    finally:
+        await backend.close()
+
+
+async def test_the_bound_merge_brings_a_long_scope_of_range_less_parts_back_to_its_target(
+    store: SharedArrowStore,
+) -> None:
+    """``copy_parts.TIER_MERGE_AT`` (20) with range-less names: the copy's bound merge finds a scope over 60
+    characters holding 24 arrival parts (names with no range) by its name's scope and run lists, and merges it to
+    ``copy_parts.TIER_TARGET`` (8) parts, every row kept, the merged part named by its runs' range. Flips if the
+    bound merge finds parts by ``tier_of`` alone: it found none of these and merged nothing (shown 2026-12-07)."""
+    await asyncio.to_thread(_seeded_range_less, store)
+    held = _held(store)
+    backend = _backend(store, None, [("lsf", SCHEMA, TIERED)])
+    try:
+        merged = await backend.merge()
+        assert merged is not None and merged.table == "lsf"
+        assert len(_files(store)) == TIER_TARGET, sorted(_files(store))
+        assert _held(store).equals(held)
+        assert await backend.merge() is None
     finally:
         await backend.close()
