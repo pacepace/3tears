@@ -110,6 +110,18 @@ def _dict_rows(result: Any) -> list[dict[str, Any]]:
     return [dict(zip(names, row, strict=True)) for row in result.fetchall()]
 
 
+def _rows_table(rows: Sequence[tuple[str, int, int]]) -> Any:
+    """(state, geo_id, votes) rows as an Arrow table of the tables' columns."""
+    states, geos, votes = (list(column) for column in zip(*rows, strict=True)) if rows else ([], [], [])
+    return pa.table(
+        {
+            "state": pa.array(states, pa.string()),
+            "geo_id": pa.array(geos, pa.int64()),
+            "votes": pa.array(votes, pa.int64()),
+        }
+    )
+
+
 class _L3:
     """L3 as a DuckDB of both tables answering ``fetch``; counts every statement that reads a table."""
 
@@ -122,11 +134,32 @@ class _L3:
             )
         self.statements = 0
 
-    def put(self, table: str, state: str, geo_id: int, votes: int) -> None:
-        self.db.execute(f"INSERT OR REPLACE INTO {table} VALUES (?, ?, ?)", [state, geo_id, votes])  # noqa: S608
+    async def put(self, table: str, rows: Sequence[tuple[str, int, int]]) -> None:
+        """``rows`` (state, geo_id, votes) inserted or replaced in ``table``: one statement, off the loop. A statement a
+        row on the loop held it 0.227 s of a 0.257 s turn on the pool (CI 2026-12-08, the bound test's 140 rows)."""
+        await asyncio.to_thread(self._put, table, rows)
 
-    def delete(self, table: str, state: str, geo_id: int) -> None:
-        self.db.execute(f"DELETE FROM {table} WHERE state = ? AND geo_id = ?", [state, geo_id])  # noqa: S608
+    async def delete(self, table: str, keys: Sequence[tuple[str, int]]) -> None:
+        """``keys`` (state, geo_id) deleted from ``table``: one statement, off the loop."""
+        await asyncio.to_thread(self._delete, table, keys)
+
+    def _put(self, table: str, rows: Sequence[tuple[str, int, int]]) -> None:
+        cursor = self.db.cursor()
+        try:
+            cursor.register("incoming", _rows_table(rows))
+            cursor.execute(f"INSERT OR REPLACE INTO {table} SELECT state, geo_id, votes FROM incoming")  # noqa: S608
+        finally:
+            cursor.close()
+
+    def _delete(self, table: str, keys: Sequence[tuple[str, int]]) -> None:
+        cursor = self.db.cursor()
+        try:
+            cursor.register("gone", _rows_table([(state, geo, 0) for state, geo in keys]))
+            cursor.execute(
+                f"DELETE FROM {table} USING gone WHERE {table}.state = gone.state AND {table}.geo_id = gone.geo_id"  # noqa: S608
+            )
+        finally:
+            cursor.close()
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         rows = await asyncio.to_thread(run_bound, self.db.cursor(), sql, params, _dict_rows)
@@ -260,11 +293,9 @@ async def _warmed(world: _World, states: Sequence[str]) -> dict[str, dict[tuple[
     l3, logs, _stamp, backend, follower = world
     held: dict[str, dict[tuple[str, int], int]] = {}
     for name in _TABLES:
-        held[name] = {}
-        for state in states:
-            for geo in range(_KEYS_A_STATE):
-                l3.put(name, state, geo, geo)
-                held[name][(state, geo)] = geo
+        rows = [(state, geo, geo) for state in states for geo in range(_KEYS_A_STATE)]
+        await l3.put(name, rows)
+        held[name] = {(state, geo): votes for state, geo, votes in rows}
         logs.commit(name, list(held[name]))
     await follower.warm()
     assert await follower.catch_up()
@@ -314,7 +345,7 @@ def _older_writers(volume: Path, name: str) -> None:
     os.replace(written, path)
 
 
-def _write(
+async def _write(
     world: _World,
     volume: Path,
     table: str,
@@ -326,14 +357,14 @@ def _write(
     from_l3: bool = False,
 ) -> str:
     """a write's change of ``table``: its file saved, its rows in L3 at once (committed part way, as a load's pages
-    are), its record in the log. ``version`` None names the file the older way, with no version."""
+    are), its record in the log. ``version`` None names the file the older way, with no version. The file and the
+    rows are written off the loop (the event-loop stall guard); the log's record is the loop's."""
     l3, logs, *_ = world
     write = versioned_write_id(version, label) if version is not None else label
-    file = _file(volume, table, write, rows, deletes, from_l3=from_l3)
-    for state, geo, votes in rows:
-        l3.put(table, state, geo, votes)
-    for state, geo in deletes:
-        l3.delete(table, state, geo)
+    file = await asyncio.to_thread(_file, volume, table, write, rows, deletes, from_l3=from_l3)
+    await l3.put(table, rows)
+    if deletes:
+        await l3.delete(table, deletes)
     logs.commit(table, [(s, g) for s, g, _ in rows] + list(deletes), delta_file=file)
     return file
 
@@ -380,7 +411,7 @@ async def test_back_to_back_loads_apply_each_finished_load_under_the_next_and_ne
         for name in _TABLES:
             rows = [row for state in _T1_STATES for row in _load_rows(load, state)]
             deletes = [(state, 100 + load - 1) for state in _T1_STATES] if load > 1 else []
-            _write(world, _volume, name, version, f"t1-{load}-{name}", rows, deletes)
+            await _write(world, _volume, name, version, f"t1-{load}-{name}", rows, deletes)
         # the load writes: its rows are in L3 and its records heard, and nothing of it is visible
         await follower.catch_up()
         at_one_load(_copy(backend), load - 1)
@@ -416,11 +447,11 @@ async def test_a_change_not_finished_holds_every_later_change_of_its_state_in_ev
     l3, logs, stamp, backend, follower = world
     warm = await _warmed(world, ("S", "R"))
     older = stamp.committed(["state:S"])  # noqa: F841 -- S's older change, its file named the older way
-    _write(world, _volume, _A, None, "older-s", [("S", 0, 500)])
+    await _write(world, _volume, _A, None, "older-s", [("S", 0, 500)])
     finished = stamp.committed(["state:S", "state:R"])
-    _write(world, _volume, _B, finished, "s-b", [("S", 0, 600)])
-    _write(world, _volume, _A, finished, "r-a", [("R", 0, 700)])
-    _write(world, _volume, _B, finished, "r-b", [("R", 0, 800)])
+    await _write(world, _volume, _B, finished, "s-b", [("S", 0, 600)])
+    await _write(world, _volume, _A, finished, "r-a", [("R", 0, 700)])
+    await _write(world, _volume, _B, finished, "r-b", [("R", 0, 800)])
     stamp.begin(["state:S", "state:R"])
     await follower.catch_up()
     await follower.catch_up()
@@ -453,14 +484,14 @@ async def test_a_file_not_saved_by_its_write_is_never_applied_to_a_state_a_write
     finished = stamp.committed(["state:S", "state:R"])
     if kind == "older_writer":
         # saved before its record is told, as a writer saves it
-        name = _file(_volume, _A, versioned_write_id(finished, "s-a"), [("S", 0, 900)])
-        _older_writers(_volume, name)
-        world[0].put(_A, "S", 0, 900)
+        name = await asyncio.to_thread(_file, _volume, _A, versioned_write_id(finished, "s-a"), [("S", 0, 900)])
+        await asyncio.to_thread(_older_writers, _volume, name)
+        await world[0].put(_A, [("S", 0, 900)])
         logs.commit(_A, [("S", 0)], delta_file=name)
     else:
-        _write(world, _volume, _A, finished, "s-a", [("S", 0, 900)], from_l3=True)
-    _write(world, _volume, _B, finished, "s-b", [("S", 0, 901)])
-    _write(world, _volume, _A, finished, "r-a", [("R", 0, 902)])
+        await _write(world, _volume, _A, finished, "s-a", [("S", 0, 900)], from_l3=True)
+    await _write(world, _volume, _B, finished, "s-b", [("S", 0, 901)])
+    await _write(world, _volume, _A, finished, "r-a", [("R", 0, 902)])
     stamp.begin(["state:S", "state:R"])
     for _ in range(3):
         await follower.catch_up()
@@ -491,7 +522,7 @@ async def test_a_withheld_state_in_a_multi_state_file_stays_while_its_other_stat
     stamp.commit()
     stamp.holders = {"state:W": -commit}  # the commit withheld W
     for name in _TABLES:
-        _write(world, _volume, name, commit, f"xw-{name}", [("X", 0, 300), ("W", 0, 301)])
+        await _write(world, _volume, name, commit, f"xw-{name}", [("X", 0, 300), ("W", 0, 301)])
     running = stamp.version + 1
     stamp.writes = {None: running}
     stamp.holders = {"state:X": running, "state:W": -commit}
@@ -523,12 +554,12 @@ async def test_a_state_written_by_one_lane_is_judged_by_that_lanes_own_commit_no
     stamp.laned = True
     mark = f"{LANE_PREFIX}lsf{LANE_MARK_SEPARATOR}state:S"
     c1 = stamp.committed(["state:S"])
-    _write(world, _volume, _A, c1, "lsf-1", [("S", 0, 41)])
+    await _write(world, _volume, _A, c1, "lsf-1", [("S", 0, 41)])
     lsf = stamp.version + 1
     ap = lsf + 1
     stamp.version = ap
     stamp.epochs["state:S"] = ap  # the AP lane committed S at its own version, past the LSF load still running
-    _write(world, _volume, _B, ap, "ap-1", [("S", 1, 42)])
+    await _write(world, _volume, _B, ap, "ap-1", [("S", 1, 42)])
     stamp.writes = {"lsf": lsf}
     stamp.holders = {mark: lsf}
     stamp.lane_epochs = {mark: c1, f"{LANE_PREFIX}lsf": c1, f"{LANE_PREFIX}ap": ap}
@@ -560,9 +591,9 @@ async def test_a_change_heard_after_the_passs_stamp_waits_for_a_later_pass(_volu
     await registry.start_invalidation_listener(bus)
     try:
         finished = stamp.committed(["state:S"])
-        _write(world, _volume, _A, finished, "s-1", [("S", 0, 51)])
+        await _write(world, _volume, _A, finished, "s-1", [("S", 0, 51)])
         late = stamp.committed(["state:S"])
-        late_file = _file(_volume, _A, versioned_write_id(late, "s-late"), [("S", 1, 52)])
+        late_file = await asyncio.to_thread(_file, _volume, _A, versioned_write_id(late, "s-late"), [("S", 1, 52)])
         stamp.begin(["state:S"])
 
         async def heard_late() -> None:
@@ -602,7 +633,7 @@ async def test_a_pass_takes_whole_states_within_its_bound_and_a_state_past_it_al
     for name in _TABLES:
         for state, count in (("P", 15), ("Q", 15), ("T", 15), ("Z", 25)):
             rows = [(state, 200 + geo, geo) for geo in range(count)]
-            _write(world, _volume, name, finished, f"big-{state}-{name}", rows)
+            await _write(world, _volume, name, finished, f"big-{state}-{name}", rows)
     stamp.begin([f"state:{s}" for s in ("P", "Q", "T", "Z")])
     handed: list[int] = []
     real = _WORKERS.run
@@ -646,7 +677,7 @@ async def test_finished_loads_under_a_write_cost_the_same_reads_as_at_a_settled_
         for load in range(1, 4):
             version = stamp.committed(["state:S"])
             for name in _TABLES:
-                _write(world, _volume, name, version, f"{kind}-{load}-{name}", [("S", 0, 10 * load)])
+                await _write(world, _volume, name, version, f"{kind}-{load}-{name}", [("S", 0, 10 * load)])
         if kind == "under_write":
             stamp.begin(["state:S"])
         await follower.catch_up()
