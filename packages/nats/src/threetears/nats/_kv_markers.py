@@ -24,6 +24,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Final
 
+__all__ = ["KV_OPERATION_HEADER", "KV_REMOVAL_OPERATIONS", "MARKER_REASON_HEADER", "is_kv_removal"]
+
 #: the header a client's delete or purge marker carries (ADR-8)
 KV_OPERATION_HEADER: Final = "KV-Operation"
 
