@@ -2158,11 +2158,7 @@ class FakeNatsClient:
                 bucket.wipe()
             # limit markers are enable-only: a live bucket without them gets them, and only its owner (or a
             # recreation) changes the lifetime of the ones it has
-            markers = (
-                subject_delete_marker_ttl
-                if takes_shape or bucket.subject_delete_marker_ttl is None
-                else None
-            )
+            markers = subject_delete_marker_ttl if takes_shape or bucket.subject_delete_marker_ttl is None else None
             bucket.reconcile(
                 ttl=ttl if takes_shape else bucket.ttl,
                 direct=direct,

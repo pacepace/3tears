@@ -13,7 +13,7 @@ from packages.core.tests.unit.collections.landed_world import SCOPE, Replica, cu
 from threetears.core.collections.cut_claims import Outcome, cut_lease_key
 from threetears.core.collections.file_set_files import read_live_positions
 from threetears.core.collections.file_sets import FileSetPositions
-from threetears.core.collections.landed_cuts import LandedCuts, landed_key
+from threetears.core.collections.landed_cuts import LandedCuts
 from threetears.core.coordination import KVLease
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.nats.kv import KvBucketLike
@@ -27,7 +27,6 @@ async def _notes() -> tuple[LandedCuts, KvBucketLike]:
 def test_a_note_sits_beside_the_claim_under_the_same_owner_scope() -> None:
     lease = KVLease(None, bucket=cast(KvBucketLike, object()), pod_id="pod-a", key_scope=SCOPE)
     notes = LandedCuts(lease)
-    assert landed_key(cut("TX")) == "file-set-landed.items.2026-autumn.counts.TX"
     assert notes.stored_key(cut("TX")) == f"{SCOPE}.file-set-landed.items.2026-autumn.counts.TX"
     assert lease.stored_key(cut_lease_key(cut("TX"))) == f"{SCOPE}.file-set-cut.items.2026-autumn.counts.TX"
 
@@ -116,7 +115,7 @@ class _RefusingNotes:
 async def test_a_note_that_cannot_be_written_leaves_the_advance_standing(tmp_path: Path) -> None:
     async with world(tmp_path) as at:
         await at.list_at(cut("OH"), {"items": "i:1"})
-        note = f"{SCOPE}.{landed_key(cut('OH'))}"
+        note = f"{SCOPE}.file-set-landed.items.2026-autumn.counts.OH"
         holder = Replica("pod-a", at, bucket=cast(KvBucketLike, _RefusingNotes(at.bucket, note)))
         holder.wanted = {cut("OH"): {"items": "i:2"}}
         made = await holder.claims.claim(cut("OH"), {"items": "i:2"})

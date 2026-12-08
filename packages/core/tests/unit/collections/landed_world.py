@@ -19,9 +19,9 @@ from typing import cast
 
 import pyarrow as pa
 
-from threetears.core.collections.cut_claims import CutClaims, CutKey, CutPosition, CutStanding, Recorded
+from threetears.core.collections.cut_claims import CutClaims, CutKey, CutOutcome, CutPosition, CutStanding, Recorded
 from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, FileSetWriter
-from threetears.core.collections.landed_cuts import LandedCuts
+from threetears.core.collections.landed_cuts import LandedCuts, LandedFollow
 from threetears.core.coordination import KVLease
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowStore
@@ -68,10 +68,18 @@ def _counts(version: int) -> pa.Table:
 class World:
     """the shared volume and leases bucket, and the worker processes and hand-off store every replica's writer uses."""
 
-    def __init__(self, root: Path, workers: ProcessWorkers, store: SharedArrowStore, bucket: FakeKvBucket) -> None:
+    def __init__(
+        self,
+        root: Path,
+        workers: ProcessWorkers,
+        store: SharedArrowStore,
+        client: FakeNatsClient,
+        bucket: FakeKvBucket,
+    ) -> None:
         self.root = root
         self.workers = workers
         self.store = store
+        self.client = client
         self.bucket = bucket
 
     def writer(self) -> FileSetWriter:
@@ -97,6 +105,24 @@ class World:
             start = reached
         return version
 
+    async def list_more(self, of: CutKey, reached: CutPosition) -> int:
+        """the cut's next version listed, reaching ``reached``, as a holder that then died left it; answers it."""
+        writer = self.writer()
+        live = await writer.live(of.set_name, of.cut)
+        positions = await writer.live_positions(of.set_name, of.cut)
+        assert live is not None and positions is not None and positions.reached is not None
+        version = int(live["version"]) + 1
+        await writer.write_version(
+            _spec(of),
+            version,
+            {"counts": _counts(version)},
+            {},
+            data_time=_T0 + timedelta(minutes=version),
+            start=positions.reached,
+            reached=reached,
+        )
+        return version
+
     async def note(self, of: CutKey) -> int | None:
         """the cut's landed note as the bucket holds it."""
         value = await self.bucket.get(key=f"{SCOPE}.file-set-landed.{of.set_name.replace('/', '.')}.{of.cut}")
@@ -107,8 +133,10 @@ class World:
 async def world(tmp_path: Path) -> AsyncIterator[World]:
     workers = ProcessWorkers(workers=2, name="test landed cuts")
     try:
-        bucket = await FakeNatsClient().ensure_kv_bucket(name="leases", subject_delete_marker_ttl=MARKER_TTL)
-        yield World(tmp_path / "volume", workers, SharedArrowStore(tmp_path / "shm", max_bytes=1 << 28), bucket)
+        client = FakeNatsClient()
+        bucket = await client.ensure_kv_bucket(name="leases", subject_delete_marker_ttl=MARKER_TTL)
+        store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 28)
+        yield World(tmp_path / "volume", workers, store, client, bucket)
     finally:
         await workers.close()
         await asyncio.get_running_loop().shutdown_default_executor()
@@ -143,6 +171,9 @@ class Replica:
         self.started = asyncio.Event()
         self.heard = asyncio.Event()
         self.landed_fails = False
+        #: every claim this replica's claims ended, its own passes' and its follow's take-overs alike
+        self.outcomes: list[CutOutcome] = []
+        self.claims.on_outcome(self.outcomes.append)
 
     async def _advance(self, of: CutKey, standing: CutStanding) -> CutPosition:
         self.advanced.append(of)
@@ -157,10 +188,18 @@ class Replica:
         at = _T0 + timedelta(minutes=version)
         if isinstance(standing, Recorded):
             await self.writer.write_version(
-                _spec(of), version, {"counts": _counts(version)}, {}, data_time=at, start=standing.reached, reached=reached
+                _spec(of),
+                version,
+                {"counts": _counts(version)},
+                {},
+                data_time=at,
+                start=standing.reached,
+                reached=reached,
             )
         else:
-            await self.writer.write_full(_spec(of), version, {"counts": _counts(version)}, data_time=at, reached=reached)
+            await self.writer.write_full(
+                _spec(of), version, {"counts": _counts(version)}, data_time=at, reached=reached
+            )
         self.versions[of] = version
         return reached
 
@@ -180,6 +219,28 @@ class Replica:
     async def pass_over(self, behind: Mapping[CutKey, CutPosition]) -> None:
         self.wanted = {**self.wanted, **behind}
         await self.claims.advance_behind(tuple(behind.items()), concurrency=3)
+
+    def follow(self) -> LandedFollow:
+        return LandedFollow(self.claims, SET, held=self.held, landed=self.on_landed, wanted=self.wanted_of)
+
+    def ended(self, of: CutKey) -> list[str]:
+        """what each of this replica's claims of ``of`` came to, in order."""
+        return [outcome.outcome.value for outcome in self.outcomes if outcome.cut == of]
+
+
+@asynccontextmanager
+async def following(replica: Replica) -> AsyncIterator[LandedFollow]:
+    """the replica's follow of the set, running and caught up, stopped on the way out."""
+    follow = replica.follow()
+    task = asyncio.create_task(follow.run())
+    try:
+        await until(lambda: follow.caught_up or task.done(), "the follow caught up")
+        if task.done():
+            task.result()
+        yield follow
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def until(condition: Callable[[], bool], what: str) -> None:

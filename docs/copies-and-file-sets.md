@@ -139,6 +139,19 @@ over named cuts, without the set's position.
 The claims' lease must write its keys with a per-key TTL (`expire_entries=True`; `CutClaims` refuses one without it),
 so a dead holder's key leaves NATS and a replica watching the set's claims hears it go.
 
+A replica that skipped a cut hears when it lands, and when its claim ends without landing:
+
+- Build the claims with the cut's landed notes: `CutClaims(lease, ..., landed=LandedCuts(lease))`
+  (`threetears.core.collections.landed_cuts`). The holder raises the cut's note to its listed version before it lets
+  the claim go; a claim that finds the cut current repairs a note behind it.
+- Run `LandedFollow(claims, set_name, held=, landed=, wanted=).run()` as a task per set the replica holds. `held(cut)`
+  answers the version the replica's index names; `landed(cut, version)` is called when a note is above it (read that
+  one cut's listing there); `wanted(cut)` answers the position the replica's copy holds for a cut it skipped. When a
+  skipped cut's claim ends (released, or expired under a dead holder), the follow claims the cut itself through the
+  same claims, for that position.
+- The leases bucket's declarer turns on limit markers (`ensure_kv_bucket(name="leases",
+  subject_delete_marker_ttl=...)`), so an expired claim is pushed to every watcher.
+
 ## Read a copy by key
 
 `keyed_rows_job` runs in a `SharedArrowPool` worker over a leased version. You hand it the keys and it returns the

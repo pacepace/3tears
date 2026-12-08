@@ -165,6 +165,21 @@ class LeaseHolding:
     holder: str
     acquired_at: datetime
 
+    @classmethod
+    def of(cls, value: bytes) -> LeaseHolding | None:
+        """who holds a lease, read from its stored entry's value -- what a watcher of the key is pushed. A renewal
+        keeps both fields, so a watcher tells a renewal (the same holding) from a new holder by comparing them. The
+        entry's expiry is not judged: a watcher learns a holding ended by the key's removal (a release, or the server
+        expiring it under ``expire_entries``).
+
+        :param value: the stored value
+        :ptype value: bytes
+        :return: the holding, or ``None`` when the value is not an entry a lease wrote
+        :rtype: LeaseHolding | None
+        """
+        envelope = _decoded_envelope(value)
+        return None if envelope is None else cls(holder=envelope.holder, acquired_at=envelope.date_acquired)
+
 
 @dataclass
 class _Envelope:

@@ -21,6 +21,15 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   `FileSetPositions.version` carries it from `read_live_positions`' one read (not compared by equality).
   `file_set_landed_announced_total{result}` counts the announcements.
 
+- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, wanted=)`: run per set a replica holds. Over two
+  prefix watches (the set's notes and its claims) it calls `landed(cut, version)` when a note is above what `held(cut)`
+  answers, and when the claim of a cut this replica skipped ends (released, purged, or expired by the server's
+  `MaxAge` marker) it claims the cut itself through the same `CutClaims`, for the position `wanted(cut)` answers.
+  Renewals are compared in memory (`LeaseHolding.of` reads a pushed entry) and cost nothing; a start replays and
+  compares; a failed watch is started again (doubling delay, as `TableFollower`); a fault in one cut's callback fails
+  that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it.
+  `file_set_landed_follow_total{event}` counts what it did.
+
 **Consumers:** a caller of `CutClaims`, `update_cuts`, `update_cut` or `update_set` builds its claims' lease with
 `expire_entries=True` (reports: the browser files' cut lease), over a bucket whose declarer turns on limit markers
 (the hub: `leases` with `subject_delete_marker_ttl`).
