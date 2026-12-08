@@ -111,7 +111,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, NamedTuple, Protocol, TYPE_CHECKING, runtime_checkable
+from typing import Annotated, Any, Final, Literal, NamedTuple, Protocol, TYPE_CHECKING, TypeGuard, runtime_checkable
 
 from threetears.interfaces.keyed.keys import versioned_table
 from threetears.interfaces.keyed.rows import DeclaredKey, DeclaredScope, KeyColumns
@@ -1444,7 +1444,6 @@ class _StagesDeltaFiles(Protocol):
         ...
 
 
-@runtime_checkable
 class _StagesMergedRows(Protocol):
     """a copy's backend whose stage holds tables of its store by reference (``copy_stages.SharedCopyStages``): a pass's
     merge and its pages are cut in the copy's worker and written to the store (``copy_key_work.merged_job`` with
@@ -1466,6 +1465,21 @@ class _StagesMergedRows(Protocol):
         """the copy's current version leased in the slot's store, for the worker to read the copy's rows of a pass's
         keys off it by key; the caller releases it."""
         ...
+
+
+def _stages_merged_rows(backend: object) -> TypeGuard[_StagesMergedRows]:
+    """whether a copy's backend stages a pass's merge in its store (:class:`_StagesMergedRows`): each of its four calls
+    is there and callable on this backend, asked afresh at each call.
+
+    **Why not** ``isinstance`` **on a runtime-checkable Protocol**: Python caches that answer per class (the ABC
+    cache), so a backend whose class gains or loses one of the calls after a first check (a subclass, or a test setting
+    ``merged_rows_slot`` to None to take the old path) was still answered from the cache: the old path's test failed
+    with "'NoneType' object is not callable" whenever another test had checked a ``SharedCopyStages`` first
+    (2026-12-07)."""
+    return all(
+        callable(getattr(backend, name, None))
+        for name in ("merged_rows_slot", "merged_rows", "discard_merged_rows", "merged_rows_version")
+    )
 
 
 #: a pass's merge's room in the copy's store (:func:`_merge_room`): its slot, as plain data, and its version's lease
@@ -10896,7 +10910,7 @@ class CopyFollower:
         :rtype: _Staged
         :raises _FileWaitError: when a key's epoch file is missing or unreadable (the caller holds the table)
         """
-        if table.delta_files and isinstance(self._backend, _StagesMergedRows):
+        if table.delta_files and _stages_merged_rows(self._backend):
             # the merge's rows and its pages stay in the store, cut in the copy's worker (:meth:`_stage_merged`)
             return await self._stage_merged(table, take, keys_stage, rows_stage, held, ahead=ahead)
         at = table.scope_in_key
@@ -11169,7 +11183,7 @@ class CopyFollower:
         :raises _FileWaitError: when an epoch's file is missing or unreadable
         """
         backend = self._backend
-        assert isinstance(backend, _StagesMergedRows)  # noqa: S101 -- _stage_keyed's condition
+        assert _stages_merged_rows(backend)  # noqa: S101 -- _stage_keyed's condition
         plan, named, whys, root, flags, as_is = await self._merge_inputs(table, take, ahead=ahead)
         count = take.keys.num_rows
         if flags is not None and bool(flags.all()):
