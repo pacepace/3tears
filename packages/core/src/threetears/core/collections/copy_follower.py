@@ -369,6 +369,16 @@ _RELABELS = counter(
 )
 
 
+#: passes past the bound that held states back and staged nothing: no change, no mark, and no pass asked for until
+#: something is heard. The plan takes a state whenever it can, so this stays at zero; any count is a bug to find
+#: (local run 18, 2026-12-08: such passes repeated twice a second, an empty version each, before they were stopped)
+_BOUND_STAGED_NOTHING = counter(
+    "copy_follower_bound_passes_staged_nothing_total",
+    description="copy follower passes that held states back for the pass bound and staged nothing: nothing applied, "
+    "the follower waits for the next thing heard; stays at zero",
+)
+
+
 #: keys of a table that opts in to delta files read from L3 by key instead of from their files, by table and why.
 #: Only an older writer's records, mid-roll, reach here (decision 29: anything lost is waited for, never read):
 #: ``no_file_named`` (the record names no file: a writer before delta files, 3tears < 0.95.0, or a write before the
@@ -2270,6 +2280,39 @@ class PartialStamp:
         return self.epochs.get(scope, 0)
 
 
+class _Poke(asyncio.Event):
+    """the event that asks for a pass, counting what asked from outside the pass: a key or file heard, the stamp moved,
+    a wait ended. A pass's own "the next pass takes the rest" (:meth:`due`) sets it uncounted.
+
+    Why (local run 18, 2026-12-08, ``diagnosis-copy-spins-past-bound-run18``): a pass past the bound that staged
+    nothing asked for the next pass itself, which did the same, twice a second with no end. Counted, such a pass tells
+    its own asking from anything heard while it ran, and waits when nothing was (:meth:`CopyFollower._catch_up`).
+
+    :ivar wakes: how many times anything but a pass's own bound asked
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wakes = 0
+
+    def set(self) -> None:
+        """ask for a pass: something new to read or judge.
+
+        :return: nothing
+        :rtype: None
+        """
+        self.wakes += 1
+        super().set()
+
+    def due(self) -> None:
+        """ask for a pass because this pass left part of a backlog for the next (the bound): not counted as a wake.
+
+        :return: nothing
+        :rtype: None
+        """
+        super().set()
+
+
 def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = frozenset()) -> str:
     """the status a labelled copy says: "current" only when its label is the writer's stamp itself; under a
     :class:`PartialStamp`, how many scopes it holds at an older epoch, and why.
@@ -3252,7 +3295,7 @@ class CopyFollower:
         #: the loads' partitions staged and not yet applied, by table, put back to be read again if a pass fails
         self._partitions_staged: Mapping[str, tuple[Mapping[str, str], ...]] = frozen()
         self._lock = asyncio.Lock()
-        self._poked = asyncio.Event()
+        self._poked = _Poke()
         self._removers: tuple[Callable[[], None], ...] = ()
         self._status = FollowerStatus()
         #: replaced whole on add and remove
@@ -5523,7 +5566,7 @@ class CopyFollower:
                 keys = 0
                 for epoch, count in whole_due:
                     if (whole_fit or took) and keys + count > room:
-                        self._poked.set()
+                        self._poked.due()
                         break
                     whole_fit.append(epoch)
                     keys += count
@@ -5588,7 +5631,7 @@ class CopyFollower:
                     keys += count
             if len(fit) < len(due):
                 # past the bound: the next pass takes the rest, poked so it comes at once
-                self._poked.set()
+                self._poked.due()
             if not fit:
                 continue
             heard, _, read = await self._take_files_of(name, fit, ahead=records.get(name, _NO_RECORDS))
@@ -5861,11 +5904,11 @@ class CopyFollower:
                     if count < len(carries[scope]):
                         cut.add(scope)
                     # the room is spent: the next pass, poked so it comes at once
-                    self._poked.set()
+                    self._poked.due()
                     break
                 if cost <= PASS_STAGE_KEYS:
                     # it fits a pass alone: the next, poked so it comes at once
-                    self._poked.set()
+                    self._poked.due()
                 continue
             used += cost
             ready.add(scope)
@@ -5989,7 +6032,7 @@ class CopyFollower:
             elif used + cost > room and not (whole_files and not owed):
                 if cost <= PASS_STAGE_KEYS:
                     # it fits a pass alone: the next, poked so it comes at once
-                    self._poked.set()
+                    self._poked.due()
                 continue
             used += cost
             ready.add(scope)
@@ -6119,6 +6162,17 @@ class CopyFollower:
         _, chosen, part = self._whole_states(
             carries, oldest, room - used, whole_files=True, alone=alone and not used, versions=versions
         )
+        if not chosen and not taken and carries:
+            # Nothing fitted the room the keys heard left, and nothing else is taken: the oldest state is taken alone,
+            # its oldest load in every table. Why (local run 18, 2026-12-08, diagnosis-copy-spins-past-bound-run18):
+            # the keys heard can all be of states that also hold a change in a file. Those states are left for the
+            # bound here, and the pass's split (_deferred_scopes) never takes a left state's keys heard, so nothing
+            # was taken: 337,116 keys read and put back, 51 states held back, an empty change published twice a
+            # second for as long as the run lasted. A state taken here is whole (its keys heard and its file), so the
+            # split may take it; the stage stays bounded there
+            _, chosen, part = self._whole_states(
+                carries, oldest, room - used, whole_files=True, alone=True, versions=versions
+            )
         for name, epochs in chosen.items():
             taken.setdefault(name, set()).update(epochs)
         return {name: frozenset(epochs) for name, epochs in taken.items()}, frozenset(part), read
@@ -8419,6 +8473,11 @@ class CopyFollower:
                     behind[name] = reason
                 else:
                     self._current_at = with_entry(self._current_at, name, now)
+            # what asked for a pass up to here was this pass's own catch-up, its messages drained above with no await
+            # since; and what the copy holds back now. A pass that makes no progress waits for anything asked after
+            # this (a key, a file, the stamp), unless it changed what is held back itself (_held_shape)
+            wakes = self._poked.wakes
+            shape = self._held_shape()
             self._status.behind = frozen(behind)
             if behind:
                 self._say(FollowerPhase.BEHIND, f"behind on {sorted(behind)}; serving the copy at {self._status.stamp}")
@@ -8635,11 +8694,25 @@ class CopyFollower:
             if (
                 not self._staged
                 and not any(self._partitions_staged.values())
-                and not deferred
                 and not part
                 and self._applied_mark in self._stamps
             ):
-                # every key taken named a scope a write holds and went back pending: nothing reaches the backend
+                # nothing staged and nothing cut: nothing reaches the backend, no mark, no version
+                if deferred:
+                    # States held back for the bound and nothing staged: this pass made no progress, and the next,
+                    # with nothing new heard, would do the same. It waits for what is heard: a key or a file (_post),
+                    # the writer's stamp moving (_on_stamp_moved). Why (local run 18, 2026-12-08,
+                    # diagnosis-copy-spins-past-bound-run18): published and poked again, such a pass repeated twice a
+                    # second with no end, an empty version each time. The plan takes a state whenever it can, so this
+                    # should never be reached: it warns and counts when it is
+                    self._stalled_at_bound(deferred, taken)
+                    if self._poked.wakes == wakes and self._held_shape() == shape:
+                        # nothing heard since, and this pass changed nothing the next would plan from: only its own
+                        # "the next pass takes the rest" asked, and the next pass would be this one again
+                        self._poked.clear()
+                    writes_held = held - deferred
+                    return await self._applied_nothing(label, writes_held, taken, began, bound=deferred)
+                # every key taken named a scope a write holds and went back pending
                 return await self._applied_nothing(label, held, taken, began)
             self._mark += 1
             mark = self._mark
@@ -8920,7 +8993,13 @@ class CopyFollower:
             },
         )
 
-    def _relabelled(self, label: Any, held: frozenset[str], current: Mapping[str, str | None]) -> None:
+    def _relabelled(
+        self,
+        label: Any,
+        held: frozenset[str],
+        current: Mapping[str, str | None],
+        bound: frozenset[str] = frozenset(),
+    ) -> None:
         """label the change the copy holds with ``label`` and ``current`` in place (:meth:`_relabel`): no apply, no
         publish; the listeners told once.
 
@@ -8930,6 +9009,8 @@ class CopyFollower:
         :ptype held: frozenset[str]
         :param current: each table's mark the copy is current at (:meth:`_marks_current`)
         :ptype current: Mapping[str, str | None]
+        :param bound: the scopes the pass held back for its bound, said as left for the next pass, never as a write's
+        :ptype bound: frozenset[str]
         :return: nothing
         :rtype: None
         """
@@ -8940,12 +9021,68 @@ class CopyFollower:
         self._status.stamp = label
         self._status.relabelled += 1
         _RELABELS.inc()
-        self._say(FollowerPhase.FOLLOWING, _current_said(label, held, self._files_left))
+        self._say(FollowerPhase.FOLLOWING, _current_said(label, held | bound, self._files_left | bound))
         for listener in tuple(self._listeners):
             listener(label)
         self._checkpoint_when_due(0, {}, {}, {})
 
-    async def _applied_nothing(self, label: Any, held: frozenset[str], taken: Mapping[str, int], began: float) -> bool:
+    def _held_shape(self) -> tuple[int, int, frozenset[str]]:
+        """what the copy holds back, as a pass plans from it: the changes held by file name, the keys heard, and the
+        tables waiting for a file or a full. One count a table summed, never one a key.
+
+        Why (local run 18, 2026-12-08, ``diagnosis-copy-spins-past-bound-run18``): a pass past the bound that staged
+        nothing waits for what is heard next, but only when it changed none of these. One that did (a state's change
+        read from its file into keys heard, a table set waiting for a file its take found missing) plans differently
+        next time, so the next pass runs at once: a table that began waiting has its changes left out of the next
+        plan, and the state behind it is taken. Never a loop: with nothing heard, changes held only shrink, waits only
+        begin, and keys put back keep their count from one pass to the next.
+
+        :return: the changes held by file name, the keys heard, and the tables waiting
+        :rtype: tuple[int, int, frozenset[str]]
+        """
+        return (
+            sum(len(state.files_heard) for state in self._states.values()),
+            sum(state.heard_count for state in self._states.values()),
+            frozenset(name for name, state in self._states.items() if state.file_waits or state.full_after is not None),
+        )
+
+    def _stalled_at_bound(self, deferred: frozenset[str], taken: Mapping[str, int]) -> None:
+        """say, loudly, that a pass past the bound held states back and staged nothing, and count it
+        (``copy_follower_bound_passes_staged_nothing_total``).
+
+        :param deferred: the states held back for the bound
+        :ptype deferred: frozenset[str]
+        :param taken: what the pass took (its line's ``taken``)
+        :ptype taken: Mapping[str, int]
+        :return: nothing
+        :rtype: None
+        """
+        _BOUND_STAGED_NOTHING.inc()
+        log.warning(
+            "copy follower pass past its bound staged nothing while it held states back; it applies nothing and waits "
+            "for what is heard next",
+            extra={
+                "extra_data": {
+                    "states": len(deferred),
+                    "keys_heard": sum(state.heard_count for state in self._states.values()),
+                    "file_keys": sum(
+                        entry.keys for state in self._states.values() for entry in state.files_heard.values()
+                    ),
+                    "taken": dict(taken),
+                    "bound": PASS_STAGE_KEYS,
+                }
+            },
+        )
+
+    async def _applied_nothing(
+        self,
+        label: Any,
+        held: frozenset[str],
+        taken: Mapping[str, int],
+        began: float,
+        *,
+        bound: frozenset[str] = frozenset(),
+    ) -> bool:
         """a pass that staged nothing after all: every key it took named a scope a write holds, and went back pending
         (:meth:`_stage`). Nothing reaches the backend: no apply, no settle, no publish of a version that writes no row.
         With the label and each table's current mark as they were, the copy is left as it is and no listener told; with
@@ -8971,6 +9108,9 @@ class CopyFollower:
         :ptype taken: Mapping[str, int]
         :param began: when the pass began (monotonic)
         :ptype began: float
+        :param bound: the scopes the pass held back for its bound (none staged): said as left for the next pass, never
+            as a write's
+        :ptype bound: frozenset[str]
         :return: True: the copy is labelled with this pass's stamp
         :rtype: bool
         """
@@ -8995,15 +9135,16 @@ class CopyFollower:
                     "taken": dict(taken),
                     "pending": self._pending_line(),
                     "held": len(held),
+                    "bound": len(bound),
                     "relabelled": moved,
                     "seconds": round(time.monotonic() - began, 3),
                 }
             },
         )
         if moved:
-            self._relabelled(label, held, current)
+            self._relabelled(label, held, current, bound)
         else:
-            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, self._files_left))
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held | bound, self._files_left | bound))
             self._checkpoint_when_due(0, {}, {}, {})
         # what arrived during the pass, judged now (a reset sends its table waiting for its full)
         await self._drained()
@@ -9486,7 +9627,7 @@ class CopyFollower:
         newly = sum(len(column) for _, column in columns) + sum(
             batch.num_rows for batches in rowed.values() for batch in batches
         )
-        if newly + always <= PASS_STAGE_KEYS:
+        if newly + always <= PASS_STAGE_KEYS and not left:
             return _NO_DEFERRAL
         keyed = await asyncio.to_thread(heard_scope_counts, columns)
         row_scopes = await self._heard_row_scopes(rowed)
@@ -9520,9 +9661,13 @@ class CopyFollower:
                 took = True
             else:
                 deferred.add(scope)
-        if not deferred and sliced is None:
+        # the states the take left in their files keep their keys heard here too, split off untaken as a scope held
+        # back is. Why (local run 18, 2026-12-08, diagnosis-copy-spins-past-bound-run18): skipped above but not split
+        # off, their keys of a table whose state is only in its rows were taken, their rows read and put back, every
+        # pass the backlog lasted (337,116 keys a pass)
+        scopes = frozenset(deferred) | (left & frozenset(merged))
+        if not scopes and sliced is None:
             return _NO_DEFERRAL
-        scopes = frozenset(deferred)
         splits: dict[str, _HeardSplit] = {}  # function-local: one a table, frozen when returned
         for name, batches in heard.items():
             table = self._tables[name]

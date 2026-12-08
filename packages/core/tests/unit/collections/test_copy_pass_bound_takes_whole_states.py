@@ -20,11 +20,13 @@ its epoch is reached) read one load in one table and not the other. The contract
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 
 pytest.importorskip("pyarrow")
 pytest.importorskip("duckdb")
@@ -293,4 +295,146 @@ async def test_a_change_left_in_its_file_is_held_as_its_states_and_a_count_never
     assert isinstance(stamp, PartialStamp) and {"state:TX", "state:VA"} <= set(stamp.held), stamp
     assert await _key_bytes() <= since, "a key of a change left in its file was held in memory"
     assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10))
+    assert sum(world.l3.statements.values()) == 0, world.l3.statements
+
+
+async def test_a_state_held_back_as_keys_with_a_newer_change_in_its_file_is_taken_never_spun_on(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a pass past its bound stages nothing, publishes an empty change and pokes the next pass, which does the
+    same, for ever: the shape of local run 18 (2026-12-08, ``diagnosis-copy-spins-past-bound-run18``), where 337,116
+    keys were taken and put back and 51 states held back every pass, about twice a second, with nothing applied.
+
+    One snapshots change writes IL's 4 keys and TX's 4 (one file, both states), bound 5. The first pass takes the file
+    whole and applies IL; TX's 4 keys stay heard, held back for the bound. Then TX's next load (4 keys) is held in its
+    file. The keys heard used the room, so the pass took no file and held TX back as a state left in a file, and the
+    same pass's split skipped TX's keys heard as a state left in a file: no state could be taken, ever. A pass must take
+    TX whole (its keys heard and its file), and every version the copy publishes must hold rows."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    world = World(_volume, workers=HereWorkers())
+    await world.started([])
+    world.counted(monkeypatch)
+    world.write(SNAPS, [*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 10)])
+
+    await world.follower.catch_up()
+
+    assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10)), "the first pass applies IL alone"
+    assert dict(world.follower.status().pending) == {SNAPS: 4}, world.follower.status()
+    world.write(SNAPS, geos("TX", 200, 4, 50))
+
+    # each pass's rows staged and the copy's applies, after it: a pass that staged nothing applies nothing
+    seen: list[tuple[int, int]] = []
+
+    def staged_and_applied() -> None:
+        seen.append((world.staged_now, world.follower.status().applied))
+
+    applied = world.follower.status().applied
+    await world.passes(most=6, between=staged_and_applied)
+
+    assert world.copy(SNAPS) == sorted([*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 50)])
+    for staged, now in seen:
+        assert staged or now == applied, f"a pass staged nothing and still applied a change: {seen}"
+        applied = now
+    assert sum(world.l3.statements.values()) == 0, world.l3.statements
+
+
+async def test_a_pass_past_the_bound_that_stages_nothing_publishes_nothing_and_asks_again_only_for_a_change(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a pass that holds states back for the bound and stages nothing publishes a change, raises the mark, says
+    those states are held by a write, goes unwarned, or asks for passes that change nothing: any way of reaching it then
+    spins, an empty change twice a second, as local run 18 did (2026-12-08, ``diagnosis-copy-spins-past-bound-run18``).
+    Also flips if it waits when it changed what the next pass plans from: the state behind it is then stranded.
+
+    TX is held back as keys heard in the snapshots with a newer change in its file, as in the run. The one state the
+    first pass takes is AK, whose tallies file left the volume: the tallies wait for it (decision 29) and nothing is
+    staged. That pass publishes nothing, warns and counts once, and says TX is left for the bound. It began a wait, so
+    the next pass comes by itself and plans without the waiting tallies: TX is taken (a slice a pass, past the bound
+    alone) and applied. Then nothing asks again."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    world = World(_volume, workers=HereWorkers())
+    await world.started([])
+    world.write(SNAPS, [*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 10)])
+    await world.follower.catch_up()
+    assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10)), "the first pass applies IL alone"
+    world.write(VOTES, geos("AK", 300, 4, 10))
+    gone = _volume / str(world.log.records[(VOTES, f"inc:{world.log.count[VOTES]}")].delta_file)
+    world.write(SNAPS, geos("TX", 200, 4, 50))
+    gone.unlink()
+    applies: list[int | None] = []
+    apply_staged = world.published.apply_staged
+
+    async def counted_apply(changes: Any, *, mark: int | None = None) -> int:
+        applies.append(mark)
+        return await apply_staged(changes, mark=mark)
+
+    monkeypatch.setattr(world.published, "apply_staged", counted_apply)
+    applied = world.follower.status().applied
+    stamp = world.follower.stamp
+    counted = REGISTRY.get_sample_value("copy_follower_bound_passes_staged_nothing_total") or 0.0
+    caplog.set_level(logging.WARNING, logger=copy_follower.log.name)
+
+    await world.follower.catch_up()
+
+    assert applies == [], f"a pass that staged nothing applied a change: marks {applies}"
+    assert world.follower.status().applied == applied, world.follower.status()
+    assert world.follower.stamp.epochs == stamp.epochs, (stamp, world.follower.stamp)
+    detail = world.follower.status().detail
+    assert "1 left for the next pass (backlog bound)" in detail, detail
+    assert "held by a write" not in detail, detail
+    warned = [r for r in caplog.records if r.levelno == logging.WARNING and "staged nothing" in r.getMessage()]
+    assert len(warned) == 1, [r.getMessage() for r in caplog.records]
+    assert REGISTRY.get_sample_value("copy_follower_bound_passes_staged_nothing_total") == counted + 1
+
+    passes = {"n": 0}
+    catch_up = world.follower.catch_up
+
+    async def counted_pass() -> bool:
+        passes["n"] += 1
+        return await catch_up()
+
+    monkeypatch.setattr(world.follower, "catch_up", counted_pass)
+    running = asyncio.create_task(world.follower.run())
+    try:
+        async with asyncio.timeout(10):
+            while world.copy(SNAPS) != world.l3.held(SNAPS):
+                await asyncio.sleep(0.01)
+        done = passes["n"]
+        # a pass asking for itself again runs within milliseconds; none may come
+        await asyncio.sleep(0.5)
+        assert passes["n"] == done, f"{passes['n'] - done} passes after the one that applied TX's load"
+        assert world.follower.status().failures == 0, world.follower.status()
+        assert REGISTRY.get_sample_value("copy_follower_bound_passes_staged_nothing_total") == counted + 1
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+
+
+async def test_a_state_left_in_its_file_keeps_its_keys_heard_untaken_never_read_and_put_back(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the keys heard of a state the pass leaves in its file for the bound are taken, their rows read and put
+    back, pass after pass: local run 18 (2026-12-08, ``diagnosis-copy-spins-past-bound-run18``) read 337,116 such keys
+    a pass. TX's 4 keys are heard in the snapshots (a table whose state is only in its rows) and its newer change is in
+    a file; AK's change is the one the pass takes, bound 5. TX is left for the bound, so the pass takes AK's 4 keys
+    alone: TX's stay heard, untaken, as a state held back for the bound always has."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    world = World(_volume, workers=HereWorkers())
+    await world.started([])
+    world.write(SNAPS, [*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 10)])
+    await world.follower.catch_up()
+    assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10)), "the first pass applies IL alone"
+    world.write(VOTES, geos("AK", 300, 4, 10))
+    world.write(SNAPS, geos("TX", 200, 4, 50))
+    caplog.set_level(logging.INFO, logger=copy_follower.log.name)
+
+    await world.follower.catch_up()
+
+    assert world.copy(VOTES) == sorted(geos("AK", 300, 4, 10)), "the pass applies AK"
+    lines = [r for r in caplog.records if r.getMessage() == "copy follower pass applied"]
+    taken = [getattr(r, "extra_data", {}).get("taken", {}).get("keys") for r in lines]
+    assert taken == [4], f"keys taken by the pass, AK's 4 alone: {taken}"
+    passes = await world.passes()
+    assert passes <= 3, f"{passes} passes"
     assert sum(world.l3.statements.values()) == 0, world.l3.statements
