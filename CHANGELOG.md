@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: a marker the server placed reads as a removal everywhere, a key watch included
+
+A marker the SERVER writes when a key goes by age (`Nats-Marker-Reason: MaxAge`; `Purge`, `Remove` from a later
+server) has no body and no `KV-Operation`, and every read that looked only at `KV-Operation` took it for a live key
+holding an empty value. ADR-48 says to read `MaxAge`/`Purge` as a purge and `Remove` as a delete, as nats-py 2.16's
+own watcher does. Now `watch_key` and `watch_prefix` yield it as deleted (a prefix watch drops one for a key it never
+yielded, as before), and `list_keys`, `live_kv_keys`, `purge_removal_markers`, `purge_aged_removal_markers`,
+`get_latest_many(batched=True)` and the file-to-memory stream move all treat it as a marker. `get`, `get_entry` and
+`get_latest` already did: nats-py reads its empty body as no value. An unknown reason is a removal too (nats-py's
+watcher skips it; here a prefix watch's catch-up count needs it delivered). A value written empty stays a value.
+
+**Consumers:** nothing to change. A listing that meets a key with an empty body re-reads that one key with its
+headers (and, on a handle opened without `direct`, asks the stream once whether it allows direct reads).
+
 ### nats: a declared KV bucket can ask the server to mark a key that expired
 
 A key that went by age -- its per-entry `Nats-TTL` ran out, or the bucket's expiry -- left no message behind, so a

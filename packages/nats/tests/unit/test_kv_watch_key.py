@@ -737,3 +737,102 @@ class TestForgeriesAreNoProofOfLife:
 
         assert updates == [KvKeyUpdate(key=_KEY, value=b"3", revision=7)]
         assert len(js.creates) == 2, "the dead consumer was not replaced while forgeries arrived"
+
+
+def _server_marker(reason: str, *, sequence: int, subject: str = _SUBJECT) -> Msg:
+    """a marker the SERVER placed, as a push consumer delivers it (NATS ADR-43 "Limit Markers").
+
+    No body and no ``KV-Operation``: ``Nats-Marker-Reason`` names why, and ``Nats-TTL`` is the stream's
+    ``subject_delete_marker_ttl`` as a Go duration.
+
+    :param reason: ``MaxAge``, ``Purge`` or ``Remove``
+    :ptype reason: str
+    :param sequence: the marker's stream sequence
+    :ptype sequence: int
+    :param subject: the key's subject
+    :ptype subject: str
+    :return: the message
+    :rtype: Msg
+    """
+    reply = f"$JS.ACK.{_STREAM}.{_OWN}.1.{sequence}.{sequence}.1700000000000000000.0"
+    headers = {"Nats-Marker-Reason": reason, "Nats-TTL": "1m0s"}
+    return Msg(_client=None, subject=subject, reply=reply, data=b"", headers=headers)  # type: ignore[arg-type]
+
+
+def _prefixed(key: str, data: bytes, *, sequence: int) -> Msg:
+    reply = f"$JS.ACK.{_STREAM}.{_OWN}.1.{sequence}.{sequence}.1700000000000000000.0"
+    return Msg(_client=None, subject=f"$KV.{_BUCKET}.snap.{key}", reply=reply, data=data, headers=None)  # type: ignore[arg-type]
+
+
+class TestAServerMarkerIsARemoval:
+    """a key that went by age reaches a watcher as a marker the server placed (``Nats-Marker-Reason``), with no
+    ``KV-Operation``. ADR-48 "Retrieving Values": ``MaxAge`` and ``Purge`` read as a purge, ``Remove`` as a delete
+    -- never a live key holding an empty value, which is how a watch reading only ``KV-Operation`` took it."""
+
+    @pytest.mark.parametrize("reason", ["MaxAge", "Purge", "Remove", "SomeFutureReason"])
+    async def test_watch_key_yields_it_as_deleted(self, reason: str) -> None:
+        bucket, _raw, _js, _log = _bucket([[_delivered(b"held", sequence=7), _server_marker(reason, sequence=9)]])
+
+        updates = await asyncio.wait_for(_take(bucket.watch_key(key=_KEY, heartbeat=_FAST), 2), timeout=2)
+
+        assert updates[0] == KvKeyUpdate(key=_KEY, value=b"held", revision=7)
+        assert (updates[1].value, updates[1].revision, updates[1].deleted) == (None, 9, True)
+
+    @pytest.mark.parametrize("reason", ["MaxAge", "Purge", "Remove"])
+    async def test_watch_prefix_yields_an_expired_key_it_had_yielded_as_deleted(self, reason: str) -> None:
+        log: list[str] = []
+        raw = _Raw(
+            [
+                [
+                    _prefixed("a", b"held", sequence=1),
+                    _server_marker(reason, sequence=5, subject=f"$KV.{_BUCKET}.snap.a"),
+                ]
+            ],
+            log,
+        )
+        js = _JetStream(log, pending=1)
+        bucket = NatsKvBucket(client=_Client(raw, js), full_name=_BUCKET, kv=_ForbiddenKv(), ttl=None)  # type: ignore[arg-type]
+
+        async with aclosing(bucket.watch_prefix(prefix="snap.", heartbeat=_FAST, retry=_FAST)) as watch:
+            seen = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(3)]
+
+        assert seen[0] == KvKeyUpdate(key="snap.a", value=b"held", revision=1)
+        assert seen[1] is None
+        update = seen[2]
+        assert update is not None
+        assert (update.key, update.value, update.revision, update.deleted) == ("snap.a", None, 5, True)
+
+    async def test_watch_prefix_drops_a_marker_of_a_key_it_never_yielded_and_still_catches_up(self) -> None:
+        """the consumer's first delivery is each key's latest message, a marker among them: counted towards caught
+        up, never yielded, as a client's delete marker is."""
+        log: list[str] = []
+        raw = _Raw(
+            [
+                [
+                    _prefixed("a", b"held", sequence=1),
+                    _server_marker("MaxAge", sequence=2, subject=f"$KV.{_BUCKET}.snap.b"),
+                    _prefixed("c", b"new", sequence=3),
+                ]
+            ],
+            log,
+        )
+        js = _JetStream(log, pending=2)
+        bucket = NatsKvBucket(client=_Client(raw, js), full_name=_BUCKET, kv=_ForbiddenKv(), ttl=None)  # type: ignore[arg-type]
+
+        async with aclosing(bucket.watch_prefix(prefix="snap.", heartbeat=_FAST, retry=_FAST)) as watch:
+            seen = [await asyncio.wait_for(anext(watch), timeout=2) for _ in range(3)]
+
+        assert seen == [
+            KvKeyUpdate(key="snap.a", value=b"held", revision=1),
+            None,
+            KvKeyUpdate(key="snap.c", value=b"new", revision=3),
+        ]
+
+    async def test_a_value_written_empty_is_still_a_value(self) -> None:
+        """only the headers make a marker: a key written with no bytes and no marker header is live."""
+        bucket, _raw, _js, _log = _bucket([[_delivered(b"", sequence=7)]])
+
+        updates = await asyncio.wait_for(_take(bucket.watch_key(key=_KEY, heartbeat=_FAST), 1), timeout=2)
+
+        assert updates == [KvKeyUpdate(key=_KEY, value=b"", revision=7)]
+        assert not updates[0].deleted

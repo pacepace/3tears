@@ -43,6 +43,21 @@ async def test_a_bucket_lists_its_live_keys_with_no_consumer_and_no_marker() -> 
     assert sorted(stream.direct_reads) == sorted(subject for subject, _, _ in latest)
 
 
+@pytest.mark.parametrize("reason", ["MaxAge", "Purge", "Remove"])
+async def test_a_key_the_server_marked_removed_is_not_listed(reason: str) -> None:
+    """a key that expired is replaced by a marker the SERVER placed (NATS ADR-43): no body and no ``KV-Operation``,
+    only ``Nats-Marker-Reason``. It is a removal (ADR-48), never a live key holding an empty value."""
+    latest = [
+        (_key("a"), b"1", None),
+        (_key("expired"), b"", {"Nats-Marker-Reason": reason, "Nats-TTL": "1m0s"}),
+        (_key("empty"), b"", None),
+    ]
+
+    keys = await live_kv_keys(ListedClient(ListedStream(_STREAM, latest)), _BUCKET)  # type: ignore[arg-type]
+
+    assert keys == ["a", "empty"], "a server marker listed as a key, or a value written empty left out"
+
+
 async def test_keys_past_the_servers_subject_cap_are_read_from_the_next_page() -> None:
     names = [f"k{n}" for n in range(SERVER_SUBJECTS_CAP + 3)]
     stream = ListedStream(_STREAM, [(_key(name), b"v", None) for name in names])

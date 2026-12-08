@@ -175,7 +175,13 @@ class _Walked(_Js):
         self.asked.append(seq)
         for sequence, key, operation, stored in self.messages:
             if sequence >= seq:
-                headers = None if operation is None else {"KV-Operation": operation}
+                if operation is None:
+                    headers = None
+                elif operation.startswith("marker:"):
+                    # a marker the SERVER placed (NATS ADR-43): its reason, and no KV-Operation
+                    headers = {"Nats-Marker-Reason": operation.removeprefix("marker:"), "Nats-TTL": "1m0s"}
+                else:
+                    headers = {"KV-Operation": operation}
                 return MagicMock(seq=sequence, subject=f"$KV.{_BUCKET}.{key}", headers=headers, time=stored)
         raise NotFoundError()
 
@@ -202,6 +208,14 @@ class TestTheOwnersAgedPurge:
         assert js.purged == [(f"KV_{_BUCKET}", f"$KV.{_BUCKET}.t.b", 9), (f"KV_{_BUCKET}", f"$KV.{_BUCKET}.t.c", 10)]
         assert (page.read, page.purged, page.oldest_marker, page.next_sequence, page.done) == (4, 2, _OLD, 12, True)
         assert js.asked == [1, 4, 9, 10]
+
+    async def test_a_marker_the_server_placed_is_purged_as_any_marker(self) -> None:
+        js = _Walked([(3, "t.a", None, _OLD), (8, "t.expired", "marker:MaxAge", _OLD), (9, "t.b", None, _YOUNG)])
+
+        page = await _bucket(js).purge_aged_removal_markers(before=_CUT, max_messages=100)
+
+        assert js.purged == [(f"KV_{_BUCKET}", f"$KV.{_BUCKET}.t.expired", 9)]
+        assert (page.read, page.purged, page.oldest_marker) == (3, 1, _OLD)
 
     async def test_a_page_stops_at_its_budget_and_the_next_resumes_after_its_last_message(self) -> None:
         js = _Walked([(n, f"t.k{n}", "DEL", _OLD) for n in range(1, 6)])
@@ -232,3 +246,54 @@ class TestTheOwnersAgedPurge:
     async def test_a_cutoff_with_no_timezone_is_refused(self) -> None:
         with pytest.raises(ValueError, match="timezone"):
             await _bucket(_Walked([])).purge_aged_removal_markers(before=datetime(2026, 11, 15), max_messages=5)
+
+
+# parity-exempt: the nats-py connection a batched direct get runs on: an inbox, its subscription, and the one request
+class _BatchConnection:
+    """answers a batched direct get with each key's latest message, then the end-of-batch status."""
+
+    def __init__(self, bucket: str, latest: dict[str, tuple[int, bytes, dict[str, str] | None]]) -> None:
+        self._prefix = f"$KV.{bucket}."
+        self._latest = latest
+        self._deliver: Any = None
+        self.asked: list[str] = []
+
+    def new_inbox(self) -> str:
+        return "_INBOX.batch"
+
+    async def subscribe(self, inbox: str, *, cb: Any) -> Any:
+        self._deliver = cb
+        subscription = MagicMock()
+        subscription.unsubscribe = AsyncMock()
+        return subscription
+
+    async def publish(self, subject: str, payload: bytes, *, reply: str) -> None:
+        self.asked.append(subject)
+        for key, (sequence, data, headers) in self._latest.items():
+            answer = {"Nats-Subject": self._prefix + key, "Nats-Sequence": str(sequence), **(headers or {})}
+            await self._deliver(MagicMock(headers=answer, data=data))
+        await self._deliver(MagicMock(headers={"Status": "204"}, data=b""))
+
+
+class TestABatchedRead:
+    async def test_a_key_the_server_marked_removed_reads_as_removed_with_its_revision(self) -> None:
+        """the batched read sees each message's headers itself: a marker the SERVER placed (NATS ADR-43, no
+        ``KV-Operation``) is a removal (ADR-48), never a live empty value; a value written empty stays one."""
+        bucket_name = "ns-batched-markers"
+        connection = _BatchConnection(
+            bucket_name,
+            {
+                "a": (3, b"v", None),
+                "gone": (5, b"", {"KV-Operation": "DEL"}),
+                "expired": (8, b"", {"Nats-Marker-Reason": "MaxAge", "Nats-TTL": "1m0s"}),
+                "empty": (9, b"", None),
+            },
+        )
+        client = MagicMock()
+        client.raw = connection
+        bucket = NatsKvBucket(client=client, full_name=bucket_name, kv=MagicMock(), ttl=None, bound_to=connection)
+
+        read = await bucket.get_latest_many(keys=["a", "gone", "expired", "empty"], batched=True)
+
+        assert connection.asked == [f"$JS.API.DIRECT.GET.KV_{bucket_name}"]
+        assert read == {"a": (b"v", 3), "gone": (None, 5), "expired": (None, 8), "empty": (b"", 9)}

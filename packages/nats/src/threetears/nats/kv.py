@@ -77,6 +77,7 @@ from threetears.observe.resilience import retry_bounded
 
 from threetears.nats.diagnostics import kv_grant_remedy, kv_timeout_remedy
 from threetears.nats._stream_listing import stream_subjects
+from threetears.nats._kv_markers import KV_OPERATION_HEADER, is_kv_removal
 from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.errors import (
     KvBucketNotFoundError,
@@ -396,9 +397,10 @@ _STATUS_IDLE_HEARTBEAT: Final[str] = "100"
 #: client reconnect without losing the consumer; short enough that an abandoned one is gone soon.
 _KEY_WATCH_INACTIVE_THRESHOLD_SECONDS: Final[float] = 30.0
 
-#: The header nats KV stamps on a delete or purge marker, and the values that mean one.
-_KV_OPERATION_HEADER: Final[str] = "KV-Operation"
-_KV_REMOVAL_OPERATIONS: Final[frozenset[str]] = frozenset({"DEL", "PURGE"})
+# The header a delete or purge marker a CLIENT writes carries, a marker the SERVER writes, and every read's test
+# for either live in threetears.nats._kv_markers (is_kv_removal): one place, so no read knows one shape and not
+# the other.
+
 
 #: Consumer names a key watch mints carry this prefix, so an operator listing a stream's consumers
 #: can tell a watch from anything else.
@@ -2423,6 +2425,9 @@ class NatsKvBucket:
             marker = getattr(exc, "entry", None)
             marker_revision = getattr(marker, "revision", None)
             return (None, int(marker_revision) if marker_revision else 0)
+        # a marker the SERVER placed when the key expired (Nats-Marker-Reason, ADR-43) carries no KV-Operation, so
+        # nats-py's get returns it rather than raising -- with no body, which it reads as ``value=None``. so it
+        # already answers here, as in get and get_entry, as a removal at the marker's revision (ADR-48)
         revision = int(entry.revision) if entry.revision is not None else 0
         return (bytes(entry.value) if entry.value is not None else None, revision)
 
@@ -2514,7 +2519,8 @@ class NatsKvBucket:
                         return None
                     subject = str(headers.get("Nats-Subject", ""))
                     revision = int(headers.get("Nats-Sequence", 0))
-                    removed = headers.get("KV-Operation") in ("DEL", "PURGE")
+                    # a client's DEL/PURGE marker, or one the server placed when the key expired (ADR-43/48)
+                    removed = is_kv_removal(headers)
                     if subject.startswith(prefix):
                         answered[subject[len(prefix) :]] = (None if removed else bytes(message.data), revision)
             finally:
@@ -2808,7 +2814,7 @@ class NatsKvBucket:
         """
         js = self._client.jetstream_context()
         subject = f"$KV.{self._full_name}.{key}"
-        headers = {_KV_OPERATION_HEADER: "PURGE", Header.ROLLUP: "sub"}
+        headers = {KV_OPERATION_HEADER: "PURGE", Header.ROLLUP: "sub"}
         if revision is not None:
             # every given revision fences, 0 included (the key must hold nothing): a fence is never
             # dropped for a falsy value, as nats-py's own delete drops ``last=0``
@@ -3170,6 +3176,36 @@ class NatsKvBucket:
         timeout = self._timings.op_timeout_seconds
         prefix = f"$KV.{self._full_name}."
         limit = asyncio.Semaphore(_KEY_READS_IN_FLIGHT)
+        js = self._client.jetstream_context()
+        # whether the stream allows direct reads, asked of the stream at most once a listing, and only when an empty
+        # body has to be re-read: a handle opened with ``direct`` already knows (a declarer reconciles it, a binder
+        # refuses a bucket that differs)
+        allows_direct: list[bool] = [] if self._direct is None else [self._direct]
+        asking = asyncio.Lock()
+
+        async def _reads_direct() -> bool:
+            async with asking:
+                if not allows_direct:
+                    info = await run_bounded(
+                        lambda: js.stream_info(stream), timeout=timeout, what=f"stream info of {stream}"
+                    )
+                    allows_direct.append(bool(info.config.allow_direct))
+            return allows_direct[0]
+
+        async def _with_headers(subject: str) -> tuple[str, int, bool] | None:
+            # the key's latest message with its headers, by the read nats-py's handle makes on this stream (a
+            # subject-carried direct get where the stream allows it, a message get where it does not)
+            direct = await _reads_direct()
+            try:
+                message = await run_bounded(
+                    lambda: js.get_last_msg(stream, subject, direct=direct),
+                    timeout=timeout,
+                    what=f"kv read of {subject}",
+                )
+            except NatsNotFoundError:
+                # NOSILENT: the key's messages went since it was listed; the listing leaves it out
+                return None
+            return (subject, int(message.seq or 0), is_kv_removal(message.headers))
 
         async def _latest(subject: str) -> tuple[str, int, bool] | None:
             # the handle's own read: a direct get on a bucket that runs allow_direct, a message get on one that does
@@ -3185,6 +3221,11 @@ class NatsKvBucket:
                     # NOSILENT: a marker is reported with its sequence; a key gone since it was listed is left out
                     marker = getattr(exc, "entry", None)
                     return None if marker is None else (subject, int(marker.revision or 0), True)
+                if entry.value is None:
+                    # an empty body: a value written empty, or a marker the SERVER placed when the key expired
+                    # (Nats-Marker-Reason, ADR-43). nats-py's get reads only KV-Operation, so both reach here alike and
+                    # only the message's own headers tell them apart (ADR-48: the second is a removal)
+                    return await _with_headers(subject)
                 return (subject, int(entry.revision or 0), False)
 
         try:
@@ -3324,7 +3365,9 @@ class NatsKvBucket:
                 done = True
                 break
             sequence = int(message.seq) + 1
-            if (message.headers or {}).get(_KV_OPERATION_HEADER) not in _KV_REMOVAL_OPERATIONS:
+            if not is_kv_removal(message.headers):
+                # a value. a marker the SERVER placed (ADR-43) is purged with the rest: it would lapse on its own
+                # lifetime, and purging it below its sequence plus one is as safe as purging a client's
                 continue
             if oldest is None:
                 oldest = stored
@@ -3629,8 +3672,10 @@ class _KeyWatchConsumer:
         :return: the update
         :rtype: KvKeyUpdate
         """
-        headers = msg.headers or {}
-        removed = headers.get(_KV_OPERATION_HEADER) in _KV_REMOVAL_OPERATIONS
+        # a client's DEL/PURGE marker, or one the server placed when the key went by age (Nats-Marker-Reason,
+        # ADR-43): both are removals (ADR-48 "Retrieving Values"; nats-py 2.16 KeyValue.watch maps them alike).
+        # reading only KV-Operation took the server's marker -- no body -- for a live key holding b""
+        removed = is_kv_removal(msg.headers)
         return KvKeyUpdate(key=key, value=None if removed else bytes(msg.data), revision=revision)
 
     async def close(self) -> None:

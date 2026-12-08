@@ -196,6 +196,8 @@ async def test_a_kv_bucket_keeps_the_latest_value_of_each_key_and_drops_markers(
         _Stored(10, "$KV.tool_catalog.a", b"A", None, _NOW - timedelta(days=90)),
         _Stored(12, "$KV.tool_catalog.b", b"", {"KV-Operation": "DEL"}, _NOW),
         _Stored(15, "$KV.tool_catalog.c", b"C", None, _NOW),
+        # a marker the SERVER placed when the key expired (NATS ADR-43): no body, no KV-Operation
+        _Stored(17, "$KV.tool_catalog.d", b"", {"Nats-Marker-Reason": "MaxAge", "Nats-TTL": "1m0s"}, _NOW),
     ]
     watcher = _Consumer("kw_1", ConsumerConfig(filter_subject="$KV.tool_catalog.>"))
     server = _Server(config, messages, [watcher])
@@ -204,7 +206,7 @@ async def test_a_kv_bucket_keeps_the_latest_value_of_each_key_and_drops_markers(
 
     # a KV value is copied whatever its age and whoever watches it
     assert [(s, d) for s, d, _h in server.published] == [("$KV.tool_catalog.a", b"A"), ("$KV.tool_catalog.c", b"C")]
-    assert dict(moved.skipped) == {"kv marker": 1}
+    assert dict(moved.skipped) == {"kv marker": 2}, "a marker the server placed was copied as a live empty value"
     assert moved.ephemeral_consumers == ("kw_1",) and server.added_consumers == []
     assert server.config.num_replicas == 3, "a bucket on one server was not raised to three"
 
