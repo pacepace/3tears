@@ -601,6 +601,16 @@ class FakeKvBucket:
             else:
                 self._key_watchers = without_entry(self._key_watchers, key)
 
+    @property
+    def watched_prefixes(self) -> tuple[str, ...]:
+        """the prefix of every :meth:`watch_prefix` open now, one per watch, so a test can count the watches a
+        follower keeps.
+
+        :return: the prefixes, in the order the watches opened
+        :rtype: tuple[str, ...]
+        """
+        return tuple(prefix for prefix, _queue in self._prefix_watchers)
+
     async def watch_prefix(
         self,
         *,

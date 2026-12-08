@@ -48,6 +48,12 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   replay, and every restart or reconnect catch-up), each recorded skip whose claim it does not show held has its claim
   key read once and is settled (`landed` runs from the note, or `reclaim`). Before, a holder that let go before the
   replay left the skip waiting forever.
+- One `LandedFollow` covers many sets: `LandedFollow(claims, sets, ...)` takes one set's name or the leading segments
+  the followed sets' names share (`""`: every set), and keeps two watches in all, whatever the number of sets; the set
+  is read back from each key (a cut's keys carry its set's segments, the cut the last token; no stored key changed),
+  and the callbacks are given the full `CutKey`. A set nested under the name given (`<sets>/<more>`) is followed too.
+  `LandedFollow.follows(set_name)` and `.sets` say which; `FakeKvBucket.watched_prefixes` lists the open prefix
+  watches.
 - `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
   advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
   own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the

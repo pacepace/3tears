@@ -146,7 +146,10 @@ A replica that skipped a cut hears when it lands, and when its claim ends withou
   the claim go; a claim that finds the cut current repairs a note behind it.
 - Keep one `CutClaims` for the replica's passes and give each pass's advance per call
   (`advance_behind(behind, concurrency=, advance=)`), so the follow and the passes share it.
-- Run `LandedFollow(claims, set_name, held=, landed=, reclaim=).run()` as a task per set the replica holds. `held(cut)`
+- Run one `LandedFollow(claims, sets, held=, landed=, reclaim=).run()` as a task over the sets the replica holds:
+  `sets` is one set's name, or the leading segments their names share (`"<category>/<set>"` for sets named
+  `<category>/<set>/<report>`; `""` for every set). It keeps two watches however many sets, and each callback gets the
+  full `CutKey`, whose `set_name` says which set. `held(cut)`
   answers the version the replica's index names; `landed(cut, version)` is called when a note is above it (read that
   one cut's listing there). When a skipped cut's claim ends (released, or expired under a dead holder) without landing
   what the skip wanted, `reclaim(cut)` is called once: record the cut and wake the next pass, which claims it through

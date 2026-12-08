@@ -28,6 +28,8 @@ from threetears.nats.kv import KvBucketLike
 
 _WANTED = {"items": "i:2"}
 _TTL = timedelta(seconds=30)
+#: the leading segments ``SET`` shares with its sibling sets
+_SEASON = SET.rsplit("/", 1)[0]
 
 
 async def _dead_holder(at: World, of: CutKey) -> None:
@@ -178,6 +180,46 @@ async def test_a_skip_pushed_before_the_follow_runs_whose_holder_landed_before_t
             await asyncio.sleep(0.05)
     assert b.landed == [(cut("TX"), 1)]
     assert b.reclaimed == [], "a normal landing before the replay handed the cut back"
+
+
+async def test_one_follow_over_a_common_prefix_hears_every_set_under_it_on_two_watches(tmp_path: Path) -> None:
+    counts, totals = CutKey(f"{_SEASON}/counts", "TX"), CutKey(f"{_SEASON}/totals", "PA")
+    outside = CutKey("items/2027-spring/counts", "TX")
+    async with world(tmp_path) as at:
+        for of in (counts, totals, outside):
+            await at.list_at(of, {"items": "i:1"})
+        a, b = Replica("pod-a", at), Replica("pod-b", at)
+        b.versions = {counts: 0, totals: 0, outside: 0}
+        follow = b.follow(_SEASON)
+        async with following(b, follow):
+            assert len(at.bucket.watched_prefixes) == 2, "the follow of two sets did not keep two watches in all"
+            await a.notes.announce(counts, 2)
+            await a.notes.announce(outside, 5)
+            await a.notes.announce(totals, 3)
+            await until(lambda: (totals, 3) in b.landed, "the second set's note was heard")
+            # a skip in one set, whose holder lets go without landing: handed back with the set named
+            handle = await a.lease.acquire(cut_lease_key(totals), ttl_seconds=30, max_wait_seconds=0)
+            await b.pass_over({totals: _WANTED})
+            await handle.release()
+            await until(lambda: bool(b.reclaimed), "the skipped cut was handed back")
+            await asyncio.sleep(0.05)
+    assert b.landed == [(counts, 2), (totals, 3)], "a note outside the prefix was heard, or one under it missed"
+    assert b.reclaimed == [totals]
+    assert follow.follows(counts.set_name) and not follow.follows(outside.set_name)
+    assert not follow.follows(f"{_SEASON}-late/counts"), (
+        "a set whose name merely starts with the same text was followed"
+    )
+
+
+async def test_a_follow_of_every_set_hears_sets_of_any_depth(tmp_path: Path) -> None:
+    shallow, deep = CutKey("items", "TX"), CutKey(f"{SET}/more", "PA")
+    async with world(tmp_path) as at:
+        b = Replica("pod-b", at)
+        async with following(b, b.follow("")):
+            await b.notes.announce(shallow, 1)
+            await b.notes.announce(deep, 4)
+            await until(lambda: len(b.landed) == 2, "both notes were heard")
+    assert b.landed == [(shallow, 1), (deep, 4)]
 
 
 async def test_renewals_of_a_held_cut_call_nothing(tmp_path: Path) -> None:
@@ -362,3 +404,11 @@ async def test_a_follow_of_claims_that_announce_nothing_is_refused(tmp_path: Pat
         silent = CutClaims(b.lease, listing=b.writer)
         with pytest.raises(ValueError, match=r"landed=LandedCuts\(lease\)"):
             LandedFollow(silent, SET, held=b.held, landed=b.on_landed, reclaim=b.on_reclaim)
+
+
+async def test_a_follow_of_sets_with_an_empty_segment_is_refused(tmp_path: Path) -> None:
+    async with world(tmp_path) as at:
+        b = Replica("pod-b", at)
+        for sets in ("items//counts", "items/", "/items"):
+            with pytest.raises(ValueError, match="plain and '/'-joined"):
+                b.follow(sets)

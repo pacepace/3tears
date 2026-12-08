@@ -231,8 +231,8 @@ class Replica:
         handed, self.passed = self.reclaimed[self.passed :], len(self.reclaimed)
         await self.pass_over({of: self.wanted[of] for of in handed})
 
-    def follow(self) -> LandedFollow:
-        return LandedFollow(self.claims, SET, held=self.held, landed=self.on_landed, reclaim=self.on_reclaim)
+    def follow(self, sets: str = SET) -> LandedFollow:
+        return LandedFollow(self.claims, sets, held=self.held, landed=self.on_landed, reclaim=self.on_reclaim)
 
     def ended(self, of: CutKey) -> list[str]:
         """what each of this replica's claims of ``of`` came to, in order."""
