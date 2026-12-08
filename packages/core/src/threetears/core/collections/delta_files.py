@@ -129,6 +129,7 @@ __all__ = [
     "fold_delta_tables",
     "in_key_order",
     "joined_key_texts",
+    "keys_lacking",
     "key_text_table",
     "one_batch",
     "packed_entity_keys",
@@ -1535,6 +1536,38 @@ def joined_key_texts(rows: Any, key: Sequence[str]) -> Any:
     columns = [rows.column(column).combine_chunks() for column in key]
     joined = _key_texts(columns)
     return joined.combine_chunks() if isinstance(joined, pa.ChunkedArray) else joined
+
+
+def keys_lacking(
+    named: Any, held: Any, prefixes: Sequence[Mapping[str, str]], key: Sequence[str], instants: Collection[str] = ()
+) -> int:
+    """how many of the keys a change record names its delta file holds no change of, nor clears a prefix of: matched
+    in Arrow, never a key made Python. The one rule the writer answers a copy's request by and the copy judges a file
+    by, so the two never disagree on a file (a copy that judged a file short the writer called whole would ask for
+    ever).
+
+    :param named: the record's keys, each key column as text in its canonical spelling (:func:`key_text_table` with
+        ``instants``), named as the key's columns
+    :ptype named: pyarrow.Table
+    :param held: the file's keys, spelled the same way
+    :ptype held: pyarrow.Table
+    :param prefixes: the key prefixes the file clears
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param key: the key columns, in key order
+    :ptype key: Sequence[str]
+    :param instants: the key columns of a ``timestamptz`` column
+    :ptype instants: Collection[str]
+    :return: how many keys it lacks
+    :rtype: int
+    """
+    if not named.num_rows:
+        return 0
+    found = pc.is_in(joined_key_texts(named, key), value_set=joined_key_texts(held, key))
+    lacking = np.asarray(pc.invert(found).to_numpy(zero_copy_only=False), dtype=bool)
+    if not lacking.any():
+        return 0
+    under = _under_texts({column: named.column(column) for column in key}, len(lacking), prefixes, instants)
+    return int((lacking & ~under).sum())
 
 
 def text_key_batch(keys: Sequence[Sequence[str]]) -> Any:

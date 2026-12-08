@@ -134,12 +134,11 @@ from threetears.core.collections.delta_files import (
     DeltaKeys,
     TableDelta,
     _first_written,
-    _key_texts,
-    _text_column,
     _under_texts,
     delta_files_root,
     joined_key_texts,
     key_text_table,
+    keys_lacking,
     read_delta_file_keys,
     read_delta_table,
     write_delta_file,
@@ -152,7 +151,6 @@ from threetears.core.keyed import KeyBatch, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
 
-import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -1136,14 +1134,9 @@ def _keys_lacking(path: Path, table: FollowedTable, record: EpochChange) -> int:
     instants = table.instant_keys
     # every side in key_text's one canonical spelling (an instant's with ``instant``): a file's ``...Z`` and the
     # record's ``...+00:00`` of one instant are one key; matched as given, every such key read as lacking
-    held = _key_texts([_text_column(delta.rows.column(column), instant=column in instants) for column in table.key])
+    held = key_text_table(delta.rows, table.key, instants)
     named = key_text_table(_record_keys(record, table.key), table.key, instants)
-    lacking = np.asarray(
-        pc.invert(pc.is_in(joined_key_texts(named, table.key), value_set=held)).to_numpy(zero_copy_only=False),
-        dtype=bool,
-    )
-    under = _under_texts({column: named.column(column) for column in table.key}, len(lacking), delta.prefixes, instants)
-    return int((lacking & ~under).sum())
+    return keys_lacking(named, held, delta.prefixes, table.key, instants)
 
 
 @asynccontextmanager

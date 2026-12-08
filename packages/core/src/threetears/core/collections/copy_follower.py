@@ -6372,6 +6372,9 @@ class CopyFollower:
         # function-local: each file read, its epoch, the states left, and those taken alone (None: every one not left)
         files: list[tuple[str, str, tuple[str, ...], tuple[str, ...] | None]] = []
         unread: list[str] = []  # function-local: the epochs whose record says every state is left
+        # function-local: by position with ``files``, the keys each one's record names (IPC), None for one that lists
+        # none: the worker judges each file by them, as the writer does, since the keys heard are the file's now
+        listed: list[bytes | None] = []
         named: dict[str, _HeldFile] = {}  # function-local: an epoch's states, its record's
         # function-local: each epoch's write version, as its entry holds it or its record's file names it (the record
         # read here for the take, option A's one read: no other). One an epoch taken, never one a key
@@ -6417,6 +6420,13 @@ class CopyFollower:
             files.append(
                 (record.delta_file, epoch, tuple(sorted(leave)), None if alone is None else tuple(sorted(alone)))
             )
+            # the record's own keys, already decoded as the log answered it; bounded by a record's size cap (a commit
+            # too big to list names none, keys_unknown), one batch a record, never kept past this read
+            listed.append(
+                ipc_bytes(text_key_batch([row.ids for row in record.rows]))
+                if record.rows and not record.keys_unknown
+                else None
+            )
             # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
             stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
         taken: list[str] = []  # function-local: the epochs heard as keys, every state of them
@@ -6448,6 +6458,7 @@ class CopyFollower:
                     (scope[0], followed.key[at] if at is not None else None, scope[1])
                     if leaves and scope is not None
                     else None,
+                    tuple(listed),
                 )
                 heard = from_ipc(blob)
                 why = answer or why
