@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -106,7 +106,7 @@ def _one_piece(root: Path, runs: list[int]) -> FullPiece:
 
 async def _seed_and_back_fill(
     root: Path, held: list[int], piece_runs: list[int]
-) -> tuple[FullPiece, dict[str, Path], list[tuple[Any, ...]], SharedCopy]:
+) -> tuple[FullPiece, Mapping[str, Path], list[tuple[Any, ...]], SharedCopy]:
     """the copy holding TX's ``held`` runs (a change of rows: one part, its run list in its footer), then a back fill
     step adding the writer's piece of ``piece_runs`` as its part (a change that is not whole)."""
     piece = await asyncio.to_thread(_one_piece, root, piece_runs)
