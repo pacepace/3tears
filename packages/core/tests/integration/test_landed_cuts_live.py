@@ -1,0 +1,131 @@
+"""Integration: a cut's claim held by a holder that died is heard ended on a real server, and the replica that skipped
+the cut takes it over.
+
+What the in-memory bucket cannot prove: that a real server (2.11+) expires a claim key written with the lease's
+``Nats-TTL`` on a ``leases`` bucket declared with limit markers, places its ``MaxAge`` marker, and pushes it to the
+skipper's named prefix consumer; that the skipper's follow reads it as the claim's end; that its claim of the cut then
+lands over the marker; and that the landed note it announces is pushed back to it.
+
+Uses the session-scoped ``nats_container`` fixture; a checkout without docker skips cleanly.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pyarrow as pa
+import pytest
+
+from threetears.core.collections.cut_claims import CutClaims, CutKey, CutPosition, CutStanding, Recorded, cut_lease_key
+from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, FileSetWriter
+from threetears.core.collections.landed_cuts import LandedCuts, LandedFollow
+from threetears.core.coordination import KVLease
+from threetears.core.process_workers import ProcessWorkers
+from threetears.core.shared_arrow import SharedArrowStore
+from threetears.nats import NatsClient, set_default_namespace
+
+pytestmark = pytest.mark.integration
+
+_SET = "items/2026-autumn/counts"
+_SCOPE = "reports"
+#: the marker's own lifetime, as the hub would declare it
+_MARKER_TTL = timedelta(seconds=5)
+#: the dead holder's key's lifetime: the shortest the server takes
+_DEAD_TTL = 1
+#: the server expires a message on its own clock, not on the second: room for that, never a sleep the test relies on
+_WAIT = 20.0
+_SCHEMA = pa.schema([pa.field("item_id", pa.string(), nullable=False), pa.field("amount", pa.int64())])
+_TABLES = {"counts": FileSetTable(schema=_SCHEMA, key=("item_id",), kind="newest")}
+_T0 = datetime(2026, 11, 3, 23, 0, tzinfo=UTC)
+
+
+def _spec(cut: CutKey) -> FileSetSpec:
+    return FileSetSpec(set_name=cut.set_name, cut=cut.cut, tables=_TABLES, full_share=1e9)
+
+
+def _rows(version: int) -> pa.Table:
+    return pa.table({"item_id": [f"r{version}"], "amount": [version]}, schema=_SCHEMA)
+
+
+async def test_a_dead_holder_s_claim_expires_and_the_skipper_takes_the_cut_over(
+    nats_container: str, tmp_path: Path
+) -> None:
+    namespace = f"landed{uuid.uuid4().hex[:6]}"
+    set_default_namespace(namespace)
+    cut = CutKey(_SET, "TX")
+    wanted: CutPosition = {"items": "i:2"}
+    workers = ProcessWorkers(workers=1, name="test landed cuts live")
+    try:
+        writer = FileSetWriter(
+            tmp_path / "volume", workers=workers, handoff=SharedArrowStore(tmp_path / "shm", max_bytes=1 << 26)
+        )
+        await writer.write_full(_spec(cut), 0, {"counts": _rows(0)}, data_time=_T0, reached={"items": "i:1"})
+        async with (
+            await NatsClient.connect(
+                nats_url=nats_container, nats_subject_namespace=namespace, client_name="hub"
+            ) as hub,
+            await NatsClient.connect(nats_url=nats_container, nats_subject_namespace=namespace, client_name="a") as a,
+            await NatsClient.connect(nats_url=nats_container, nats_subject_namespace=namespace, client_name="b") as b,
+        ):
+            # declared as the hub declares the pods' leases bucket: limit markers on
+            await hub.ensure_kv_bucket(name="leases", owns_bucket=True, subject_delete_marker_ttl=_MARKER_TTL)
+            dead = KVLease(a, pod_id="pod-a", key_scope=_SCOPE, expire_entries=True)
+            await dead.acquire(cut_lease_key(cut), ttl_seconds=_DEAD_TTL, max_wait_seconds=0)
+
+            lease = KVLease(b, pod_id="pod-b", key_scope=_SCOPE, expire_entries=True)
+            advanced: list[CutKey] = []
+            landed: list[tuple[CutKey, int]] = []
+            versions: dict[CutKey, int] = {cut: 0}
+
+            async def advance(of: CutKey, standing: CutStanding) -> CutPosition:
+                assert isinstance(standing, Recorded)
+                advanced.append(of)
+                await writer.write_version(
+                    _spec(of), 1, {"counts": _rows(1)}, {}, data_time=_T0, start=standing.reached, reached=wanted
+                )
+                versions[of] = 1
+                return wanted
+
+            async def held(of: CutKey) -> int | None:
+                return versions.get(of)
+
+            async def on_landed(of: CutKey, version: int) -> None:
+                landed.append((of, version))
+                versions[of] = version
+
+            async def wanted_of(of: CutKey) -> CutPosition | None:
+                return wanted
+
+            claims = CutClaims(lease, listing=writer, advance=advance, landed=LandedCuts(lease))
+            ended: list[str] = []
+            claims.on_outcome(lambda outcome: ended.append(outcome.outcome.value))
+            follow = LandedFollow(claims, _SET, held=held, landed=on_landed, wanted=wanted_of)
+            task = asyncio.create_task(follow.run())
+            try:
+
+                async def caught_up() -> None:
+                    while not follow.caught_up:
+                        await asyncio.sleep(0.05)
+
+                await asyncio.wait_for(caught_up(), _WAIT)
+                (skipped,) = await claims.advance_behind([(cut, wanted)], concurrency=1)
+                assert skipped.outcome.value == "held_elsewhere"
+
+                async def taken_over() -> None:
+                    while len(ended) < 2:
+                        await asyncio.sleep(0.05)
+
+                # nothing renews the dead holder's key: the server expires it, its marker is pushed, the follow claims
+                await asyncio.wait_for(taken_over(), _WAIT)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            note = await (await lease.bucket()).get(key=LandedCuts(lease).stored_key(cut))
+    finally:
+        await workers.close()
+    assert ended == ["held_elsewhere", "advanced"] and advanced == [cut]
+    assert note == b"1"
+    assert landed == [], "the replica was told of a landing it made itself"

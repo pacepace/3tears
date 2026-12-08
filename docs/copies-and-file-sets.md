@@ -112,7 +112,7 @@ async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) ->
     with shop.store.lease(version):
         return await update_set(
             positions,
-            KVLease(None, bucket=leases, pod_id="pod-a"),
+            KVLease(None, bucket=leases, pod_id="pod-a", expire_entries=True),
             shop.writer,
             at,
             [cut_spec(region) for region in REGIONS],
@@ -135,6 +135,22 @@ rows; 10 rows read (5 key rows and 5 copy rows); 1 copy part mapped; 1 delta fil
 bytes under 1/500 of the cut's whole file (726 times smaller when measured). With two processes on one cut, one
 writes and the other reads nothing (`Outcome.HELD_ELSEWHERE`). `update_cuts` and `update_cut` run the same pass
 over named cuts, without the set's position.
+
+The claims' lease must write its keys with a per-key TTL (`expire_entries=True`; `CutClaims` refuses one without it),
+so a dead holder's key leaves NATS and a replica watching the set's claims hears it go.
+
+A replica that skipped a cut hears when it lands, and when its claim ends without landing:
+
+- Build the claims with the cut's landed notes: `CutClaims(lease, ..., landed=LandedCuts(lease))`
+  (`threetears.core.collections.landed_cuts`). The holder raises the cut's note to its listed version before it lets
+  the claim go; a claim that finds the cut current repairs a note behind it.
+- Run `LandedFollow(claims, set_name, held=, landed=, wanted=).run()` as a task per set the replica holds. `held(cut)`
+  answers the version the replica's index names; `landed(cut, version)` is called when a note is above it (read that
+  one cut's listing there); `wanted(cut)` answers the position the replica's copy holds for a cut it skipped. When a
+  skipped cut's claim ends (released, or expired under a dead holder), the follow claims the cut itself through the
+  same claims, for that position.
+- The leases bucket's declarer turns on limit markers (`ensure_kv_bucket(name="leases",
+  subject_delete_marker_ttl=...)`), so an expired claim is pushed to every watcher.
 
 ## Read a copy by key
 

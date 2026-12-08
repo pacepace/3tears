@@ -44,6 +44,19 @@ standing to make a full from.
 
 Nothing about a cut is held in this module's memory, so a restarted pod, or a second replica, reads the same position.
 
+**A claim's key expires at the server.** :class:`CutClaims` refuses a lease that does not write its keys with a NATS
+per-key TTL (``KVLease(expire_entries=True)``): a holder that dies stops renewing, and its key leaves NATS one TTL
+later, where every replica watching the set's claims hears it go (with the bucket's limit markers on: the hub declares
+``leases`` with ``subject_delete_marker_ttl``) and the take-over is 3tears' (:mod:`~threetears.core.collections.
+landed_cuts`). Without it the key of a dead holder stays in NATS, read as stale only by the next claim of the same cut,
+and nothing watching the key is ever told. Decided here, not by each consumer, so no consumer can get it wrong (the
+owner, 2026-12-08: all of this lives in 3tears on its key-watch, lease and claim parts).
+
+**A landed cut is announced** (``CutClaims(..., landed=)``, :mod:`~threetears.core.collections.landed_cuts`): once the
+listing read again confirms an advance, and still under the lease, the cut's landed note is raised to the version the
+listing names (:attr:`CutOutcome.version`, from the same one read of ``live.json``); a claim that finds the cut current
+repairs a note behind it. A failed announcement is logged and the advance stands.
+
 **Several at once** (:meth:`CutClaims.advance_behind`): the cuts that are behind are tried in the order given, at most
 ``concurrency`` held at once in this pod. A cut is claimed only when a slot is free, so this pod never sits on a lease it
 is not working under. A cut another pod holds is skipped, and tried again on the next pass; a holder that died loses its
@@ -62,7 +75,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
-from typing import ClassVar, Final
+from typing import TYPE_CHECKING, ClassVar, Final
 
 from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
 from threetears.core.collections.delta_list import RecordedPosition
@@ -70,6 +83,11 @@ from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
 from threetears.core.frozen_state import frozen
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
+
+if TYPE_CHECKING:
+    # annotation only: landed_cuts imports this module (its follow claims through CutClaims), so the note's class is
+    # named here for the signature and never imported at run time
+    from threetears.core.collections.landed_cuts import LandedCuts
 
 __all__ = [
     "CUT_LEASE_RENEW_EVERY",
@@ -223,12 +241,16 @@ class CutOutcome:
         work failed before an answer)
     :ivar reached: the position the callback answered: for :attr:`Outcome.ADVANCED`, and for a failed advance whose
         listing disagreed with it
+    :ivar version: the version the cut's listing names, read under the lease: after the work for
+        :attr:`Outcome.ADVANCED`, as found for :attr:`Outcome.CURRENT` (the version a landed note is raised to,
+        :mod:`~threetears.core.collections.landed_cuts`); None otherwise, or when the cut has no file
     """
 
     cut: CutKey
     outcome: Outcome
     standing: CutStanding | None = None
     reached: CutPosition | None = None
+    version: int | None = None
 
 
 def cut_lease_key(cut: CutKey, prefix: str = CUT_LEASE_PREFIX) -> str:
@@ -272,7 +294,8 @@ class CutClaims:
     """claims cuts for this pod and advances the ones it holds. It keeps nothing about any cut: every position is read
     from the listing, every claim is the lease's.
 
-    :param lease: the pod's lease over its leases bucket (the pod's ``HeadStartLease``, keyed under its own scope)
+    :param lease: the pod's lease over its leases bucket (keyed under its own scope), writing its keys with a NATS
+        per-key TTL (``KVLease(..., expire_entries=True)``; the module's "A claim's key expires at the server")
     :ptype lease: KVLease
     :param listing: the 3tears file-set writer over the volume the cuts' files are listed on; where a cut stands is
         read through it (:meth:`~threetears.core.collections.file_sets.FileSetWriter.live_positions`)
@@ -285,6 +308,11 @@ class CutClaims:
     :ptype renew_every: timedelta
     :param key_prefix: the lease keys' leading token (:data:`CUT_LEASE_PREFIX`)
     :ptype key_prefix: str
+    :param landed: the cuts' landed notes (:class:`~threetears.core.collections.landed_cuts.LandedCuts`): announced
+        under the lease once an advance is confirmed listed, before the lease goes, and repaired when a claim finds
+        the cut current; None announces nothing
+    :ptype landed: LandedCuts | None
+    :raises ValueError: when ``lease`` does not write its keys with a per-key TTL
     """
 
     def __init__(
@@ -296,13 +324,63 @@ class CutClaims:
         ttl: timedelta = CUT_LEASE_TTL,
         renew_every: timedelta = CUT_LEASE_RENEW_EVERY,
         key_prefix: str = CUT_LEASE_PREFIX,
+        landed: LandedCuts | None = None,
     ) -> None:
+        if not lease.expires_entries:
+            raise ValueError(
+                "a cut's claim needs a lease whose keys expire at the server, so a dead holder's key leaves NATS and "
+                "the replicas watching the set's claims hear it go: build the lease with KVLease(..., "
+                "expire_entries=True) over a bucket that allows per-key TTLs (every bucket 3tears declares does), "
+                "and have the bucket's declarer turn on its limit markers (ensure_kv_bucket(subject_delete_marker_ttl=))"
+            )
         self._lease = lease
         self._listing = listing
         self._advance = advance
         self._ttl = ttl
         self._renew_every = renew_every
         self._key_prefix = key_prefix
+        self._landed = landed
+        self._outcome_hooks: tuple[Callable[[CutOutcome], None], ...] = ()
+
+    @property
+    def lease(self) -> KVLease:
+        """the lease the cuts' claims are held under.
+
+        :return: the lease
+        :rtype: KVLease
+        """
+        return self._lease
+
+    @property
+    def key_prefix(self) -> str:
+        """the claims' lease keys' leading token (:func:`cut_lease_key`).
+
+        :return: the prefix
+        :rtype: str
+        """
+        return self._key_prefix
+
+    @property
+    def landed(self) -> LandedCuts | None:
+        """the cuts' landed notes these claims announce, or None.
+
+        :return: the notes
+        :rtype: LandedCuts | None
+        """
+        return self._landed
+
+    def on_outcome(self, hook: Callable[[CutOutcome], None]) -> None:
+        """call ``hook`` with every claim's outcome, as the claim ends, before :meth:`claim` returns. For a follower of
+        the set (``landed_cuts.LandedFollow``) that must know, at the moment, which cuts this process skipped: the
+        claim's end is pushed to it, and a skip it learned of late could miss the end. It runs on the loop, so it must
+        not block or raise.
+
+        :param hook: called with each outcome
+        :ptype hook: Callable[[CutOutcome], None]
+        :return: None
+        :rtype: None
+        """
+        self._outcome_hooks = (*self._outcome_hooks, hook)
 
     async def standing(self, cut: CutKey) -> CutStanding:
         """where ``cut`` stands, read from its listing on the volume (``live.json`` alone, no data file opened).
@@ -312,7 +390,12 @@ class CutClaims:
         :return: the standing
         :rtype: CutStanding
         """
-        return standing_of(await self._listing.live_positions(cut.set_name, cut.cut))
+        return (await self._listed(cut))[0]
+
+    async def _listed(self, cut: CutKey) -> tuple[CutStanding, int | None]:
+        """where ``cut`` stands and the version its listing names, from one read of ``live.json``."""
+        positions = await self._listing.live_positions(cut.set_name, cut.cut)
+        return standing_of(positions), None if positions is None else positions.version
 
     async def claim(self, cut: CutKey, wanted: CutPosition) -> CutOutcome:
         """claim ``cut`` and, held, bring its files to ``wanted``; skip it when another pod holds it.
@@ -342,6 +425,8 @@ class CutClaims:
             async with held:
                 outcome = await self._under_lease(held, cut, wanted, extra)
         _CLAIMS.labels(outcome=outcome.outcome.value).inc()
+        for hook in self._outcome_hooks:
+            hook(outcome)
         return outcome
 
     async def _under_lease(
@@ -380,11 +465,31 @@ class CutClaims:
 
         :raises ListingWithoutPositionsError: when the cut's listing records no position
         """
-        standing = await self.standing(cut)
-        outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing)
+        standing, version = await self._listed(cut)
+        outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing, version=version)
         if not reaches(standing, wanted):
             outcome = await self._advanced(cut, standing)
+        await self._announced(outcome)
         return outcome
+
+    async def _announced(self, outcome: CutOutcome) -> None:
+        """the cut's landed note raised to the version its listing names, still under the lease: on
+        :attr:`Outcome.ADVANCED` the announcement, on :attr:`Outcome.CURRENT` the repair (a holder that listed the
+        version and died before it announced, or a note NATS lost). A failure is logged and the outcome stands: the
+        files are listed, and the next claim of the cut that finds it current repairs the note."""
+        if self._landed is None or outcome.version is None:
+            return
+        if outcome.outcome not in (Outcome.ADVANCED, Outcome.CURRENT):
+            return
+        try:
+            await self._landed.announce(outcome.cut, outcome.version)
+        except Exception as exc:  # prawduct:allow prawduct/broad-except -- the files are listed whatever the note does; the next claim that finds the cut current repairs it
+            contain(
+                exc,
+                log=log,
+                what="file-set cut: announcing the landed version failed; the next claim of the cut repairs it",
+                extra={"set": outcome.cut.set_name, "cut": outcome.cut.cut, "version": outcome.version},
+            )
 
     async def _advanced(self, cut: CutKey, standing: CutStanding) -> CutOutcome:
         """the callback run from ``standing``, then the listing read once more to hold it to its answer; an answer of
@@ -407,8 +512,8 @@ class CutClaims:
         :raises ListingWithoutPositionsError: when the cut's listing then records no position
         """
         extra = {"set": cut.set_name, "cut": cut.cut}
-        listed = await self.standing(cut)
-        outcome = CutOutcome(cut, Outcome.ADVANCED, standing=standing, reached=reached)
+        listed, version = await self._listed(cut)
+        outcome = CutOutcome(cut, Outcome.ADVANCED, standing=standing, reached=reached, version=version)
         if not isinstance(listed, Recorded) or dict(listed.reached) != dict(reached):
             # the listing does not reach what the callback answered (it listed other positions, none, or a version
             # another writer listed first): the advance failed. The lease goes with the claim; no retry here, the

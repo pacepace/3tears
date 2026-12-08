@@ -190,7 +190,7 @@ class _Pod:
         self.in_flight = 0
         self.most_in_flight = 0
         self.wanted: Mapping[CutKey, CutPosition] = {}
-        lease = KVLease(None, bucket=cast(KvBucketLike, self.link), pod_id=name)
+        lease = KVLease(None, bucket=cast(KvBucketLike, self.link), pod_id=name, expire_entries=True)
         self.claims = CutClaims(lease, listing=self.writer, advance=self._advance)
 
     async def _advance(self, cut: CutKey, standing: CutStanding) -> CutPosition:
@@ -503,7 +503,9 @@ async def test_an_advance_that_lists_nothing_is_unchanged_and_the_listing_is_not
 
         writer = volume.writer()
         claims = CutClaims(
-            KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a"), listing=writer, advance=nothing
+            KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a", expire_entries=True),
+            listing=writer,
+            advance=nothing,
         )
         listed = 0
         real = writer.live_positions
@@ -519,3 +521,29 @@ async def test_an_advance_that_lists_nothing_is_unchanged_and_the_listing_is_not
     assert outcome.reached is None and reads == [Recorded(reached={"items": "i:1"})]
     assert listed == 1, "the listing was read again after an advance that listed nothing"
     assert volume.positions(_cut("OH")) == FileSetPositions(reached={"items": "i:1"})
+
+
+async def test_a_lease_whose_keys_do_not_expire_at_the_server_is_refused_saying_how_to_fix(tmp_path: Path) -> None:
+    async def nothing(cut: CutKey, standing: CutStanding) -> CutPosition | None:
+        return None
+
+    async with _volume(tmp_path) as volume:
+        lasting = KVLease(None, bucket=cast(KvBucketLike, await _bucket()), pod_id="pod-a")
+        with pytest.raises(ValueError, match=r"expire_entries=True"):
+            CutClaims(lasting, listing=volume.writer(), advance=nothing)
+
+
+@in_virtual_time
+async def test_a_claim_key_carries_the_lease_ttl_so_a_dead_holder_s_key_leaves_nats(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        bucket = await _bucket()
+        await volume.list_at(_cut("IA"), {"items": "i:1"})
+        dead = KVLease(None, bucket=cast(KvBucketLike, bucket), pod_id="pod-dead", expire_entries=True)
+        await dead.acquire(cut_lease_key(_cut("IA")), ttl_seconds=30, max_wait_seconds=0)
+        bucket.advance_clock(timedelta(seconds=29))
+        assert await bucket.get_entry(key=cut_lease_key(_cut("IA"))) is not None
+        bucket.advance_clock(timedelta(seconds=1))
+        assert await bucket.get_entry(key=cut_lease_key(_cut("IA"))) is None, "the dead holder's key stayed"
+        pod = _Pod("pod-b", bucket, volume)
+        (taken,) = await pod.pass_over({_cut("IA"): {"items": "i:2"}})
+    assert taken.outcome is Outcome.ADVANCED

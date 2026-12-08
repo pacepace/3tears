@@ -54,6 +54,16 @@ use:
   delete of that key, as :meth:`threetears.nats.NatsKvBucket.watch_key`
   does. It yields :class:`threetears.nats.kv_watch.KvKeyUpdate`, the same
   type, so a consumer's test runs the code path production runs.
+- :meth:`FakeKvBucket.watch_prefix` yields every key under a prefix as it stands, ``None`` once
+  caught up, then every later change, as :meth:`threetears.nats.NatsKvBucket.watch_prefix` does: a
+  removal only of a key it yielded, a key that went while its pushes were lost
+  (:meth:`FakeKvBucket.lose_watch_pushes`) reported as deleted at the catch-up a reconnect forces
+  (:meth:`FakeKvBucket.catch_up_watches`, run by :meth:`FakeNatsClient.reconnect`).
+- a bucket given ``subject_delete_marker_ttl`` (``FakeNatsClient.ensure_kv_bucket``) places the
+  server's ``MaxAge`` marker when a per-entry TTL runs out -- at the moment
+  :meth:`FakeKvBucket.advance_clock` passes it -- and every watch of the key is told it went, as
+  NATS ADR-43 limit markers tell them; the marker lapses after that lifetime. Without it a lapsed
+  entry leaves nothing and tells no watcher, as on a stream without the setting.
 - :meth:`FakeNatsClient.add_reconnect_callback` registers a hook and
   :meth:`FakeNatsClient.reconnect` runs every hook, as a real reconnect does.
 - :meth:`FakeNatsClient.ensure_kv_bucket` declares as the real client does, and remembers a
@@ -120,6 +130,12 @@ _STORED_MESSAGE_OVERHEAD = 16
 
 #: the header block a KV delete publishes its marker with, as nats-py encodes it
 _DELETE_MARKER_HEADERS = b"NATS/1.0\r\nKV-Operation: DEL\r\n\r\n"
+
+#: the header block of the marker the server places when a key goes by age, on a stream with limit markers (ADR-43)
+_MAX_AGE_MARKER_HEADERS = b"NATS/1.0\r\nNats-Marker-Reason: MaxAge\r\n\r\n"
+
+#: the characters a prefix watch refuses, as the real one does
+_PREFIX_WATCH_FORBIDDEN = frozenset({"*", ">", " ", "\t", "\r", "\n"})
 
 
 class _YieldOnce:
@@ -190,6 +206,7 @@ class FakeKvBucket:
         direct: bool | None = None,
         may_create: bool = True,
         max_bytes: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> None:
         """initialize empty fake bucket with zero revision counter.
 
@@ -220,9 +237,16 @@ class FakeKvBucket:
         :param max_bytes: the most bytes the bucket may hold, applied as a ``discard: new`` stream
             applies it (see the module docstring); ``None``, zero or negative for no bound
         :ptype max_bytes: int | None
+        :param subject_delete_marker_ttl: the server's limit markers: a key whose per-entry TTL runs out
+            leaves a ``MaxAge`` marker living this long, and its watchers are told (see the module
+            docstring); ``None`` for none
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: None
         :rtype: None
+        :raises ValueError: when ``subject_delete_marker_ttl`` is under one second, as the real declaration refuses
         """
+        _check_marker_ttl(bucket_name, subject_delete_marker_ttl)
+        self._marker_ttl = subject_delete_marker_ttl
         self._bucket_name = bucket_name
         self._may_create = may_create
         self._ttl = ttl
@@ -254,6 +278,10 @@ class FakeKvBucket:
         self._elapsed = timedelta(0)
         # one queue per open watch_key iterator, keyed by the key it watches.
         self._key_watchers: Mapping[str, tuple[asyncio.Queue[KvKeyUpdate], ...]] = frozen()
+        # one (prefix, queue) per open watch_prefix iterator; a None in a queue asks it to catch up
+        self._prefix_watchers: tuple[tuple[str, asyncio.Queue[KvKeyUpdate | None]], ...] = ()
+        # set by lose_watch_pushes(): changes are not pushed to prefix watches until they catch up
+        self._pushes_lost = False
 
     async def _arrive(self) -> None:
         """what every operation does first: yield to the loop, fail if unreachable, heal if vanished.
@@ -298,6 +326,11 @@ class FakeKvBucket:
         if delta < timedelta(0):
             raise ValueError("FakeKvBucket.advance_clock cannot move the clock backwards")
         self._elapsed += delta
+        if self._marker_ttl is not None:
+            # the server removes a lapsed entry when its TTL runs out, not when it is next read, and with limit
+            # markers on it tells the key's watchers then: every lapsed entry goes now
+            for key in tuple(self._entries):
+                self._live(key)
 
     def _live(self, key: str) -> _Entry | None:
         """the entry under ``key``, or ``None`` once its per-entry TTL has lapsed.
@@ -309,11 +342,35 @@ class FakeKvBucket:
         """
         entry = self._entries.get(key)
         if entry is not None and entry.expires_at is not None and self._elapsed >= entry.expires_at:
-            # the server removes a lapsed entry's message, leaving no marker behind.
+            # the server removes a lapsed entry's message, leaving no marker behind -- unless the stream has limit
+            # markers, when it places a MaxAge marker in its place (ADR-43)
             self._entries = without_entry(self._entries, key)
             self._forget_size(key)
+            self._mark_aged(key, entry.expires_at)
             entry = None
         return entry
+
+    def _mark_aged(self, key: str, lapsed_at: timedelta) -> None:
+        """the ``MaxAge`` marker the server places when ``key``'s entry went by age, on a stream with limit markers,
+        and its watchers told; nothing on one without. The server places it whatever the bound (it replaces the
+        entry), and it lives the stream's marker lifetime from the moment the entry lapsed.
+
+        :param key: the key whose entry lapsed
+        :ptype key: str
+        :param lapsed_at: the bucket-clock time it lapsed
+        :ptype lapsed_at: timedelta
+        :return: None
+        :rtype: None
+        """
+        if self._marker_ttl is None:
+            return
+        self._revision += 1
+        size = len(f"$KV.{self._bucket_name}.{key}") + len(_MAX_AGE_MARKER_HEADERS) + _STORED_MESSAGE_OVERHEAD
+        self._stored_bytes += size
+        self._sizes = with_entry(self._sizes, key, size)
+        self._markers = with_entry(self._markers, key, self._revision)
+        self._marker_expiry = with_entry(self._marker_expiry, key, lapsed_at + self._marker_ttl)
+        self._notify(KvKeyUpdate(key=key, value=None, revision=self._revision))
 
     def _latest_revision(self, key: str) -> int:
         """the revision of the key's latest message: its live value, its deletion marker, or 0.
@@ -465,6 +522,13 @@ class FakeKvBucket:
         """
         for queue in self._key_watchers.get(update.key, ()):
             queue.put_nowait(update)
+        if self._pushes_lost:
+            # a short disconnect: the server counts a push to an unacknowledging consumer delivered, and this one
+            # never arrives; the prefix watch learns of it at the catch-up a reconnect forces
+            return
+        for prefix, prefix_queue in self._prefix_watchers:
+            if update.key.startswith(prefix):
+                prefix_queue.put_nowait(update)
 
     def _latest_message(self, key: str) -> KvKeyUpdate | None:
         """the key's latest message as a watch first delivers it, or ``None`` when it has none.
@@ -526,6 +590,117 @@ class FakeKvBucket:
                 self._key_watchers = with_entry(self._key_watchers, key, watchers)
             else:
                 self._key_watchers = without_entry(self._key_watchers, key)
+
+    async def watch_prefix(
+        self,
+        *,
+        prefix: str,
+        heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
+        retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
+    ) -> AsyncGenerator[KvKeyUpdate | None]:
+        """every key under ``prefix`` as it stands, ``None`` once caught up, then every later change, until iteration
+        stops.
+
+        Mirrors :meth:`threetears.nats.NatsKvBucket.watch_prefix`: each live key's latest value first, then ``None``;
+        a value is yielded once per revision and value; a removal (a delete, a purge, a ``MaxAge`` marker) only of a
+        key it yielded. Pushes lost to a short disconnect (:meth:`lose_watch_pushes`) are made good at the catch-up a
+        reconnect forces (:meth:`catch_up_watches`): each changed key yielded, each vanished one yielded as deleted,
+        then ``None`` again. ``heartbeat`` and ``retry`` are accepted and unused: there is no consumer to lose.
+
+        :param prefix: ``""`` or a literal prefix ending in ``.``
+        :ptype prefix: str
+        :param heartbeat: accepted for signature parity; unused
+        :ptype heartbeat: timedelta
+        :param retry: accepted for signature parity; unused
+        :ptype retry: timedelta
+        :return: each key's updates, and ``None`` each time the watch has caught up with the prefix
+        :rtype: AsyncGenerator[KvKeyUpdate | None]
+        :raises ValueError: when ``prefix`` carries a wildcard or whitespace, or does not end on a token boundary, as
+            the real watch refuses it
+        """
+        del heartbeat, retry
+        if any(char in _PREFIX_WATCH_FORBIDDEN for char in prefix) or (prefix and not prefix.endswith(".")):
+            raise ValueError(f"watch_prefix needs '' or a literal prefix ending in '.', got {prefix!r}")
+        await self._arrive()
+        queue: asyncio.Queue[KvKeyUpdate | None] = asyncio.Queue()
+        watcher = (prefix, queue)
+        # registered and read with no await between, so no write can fall between the two
+        self._prefix_watchers = (*self._prefix_watchers, watcher)
+        known: dict[str, tuple[int, bytes]] = {}
+        try:
+            for update in self._caught_up(prefix, known):
+                yield update
+            while True:
+                pushed = await queue.get()
+                if pushed is None:
+                    for update in self._caught_up(prefix, known):
+                        yield update
+                elif pushed.deleted:
+                    if known.pop(pushed.key, None) is not None:
+                        yield pushed
+                elif pushed.value is not None and known.get(pushed.key) != (pushed.revision, pushed.value):
+                    known[pushed.key] = (pushed.revision, pushed.value)
+                    yield pushed
+        finally:
+            self._prefix_watchers = tuple(held for held in self._prefix_watchers if held is not watcher)
+
+    def _caught_up(self, prefix: str, known: dict[str, tuple[int, bytes]]) -> list[KvKeyUpdate | None]:
+        """what a prefix watch yields as its consumer delivers every key's latest: each live key not yielded at its
+        revision and value, each yielded key no longer live as deleted, then ``None``. ``known`` is brought up to
+        date. Taken whole, with no await, so it is one moment's state.
+
+        :param prefix: the watch's prefix
+        :ptype prefix: str
+        :param known: each yielded key's revision and value
+        :ptype known: dict[str, tuple[int, bytes]]
+        :return: the updates, ``None`` last
+        :rtype: list[KvKeyUpdate | None]
+        """
+        updates: list[KvKeyUpdate | None] = []
+        live: set[str] = set()
+        for key in tuple(self._entries):
+            entry = self._live(key)
+            if entry is None or not key.startswith(prefix):
+                continue
+            live.add(key)
+            if known.get(key) != (entry.revision, entry.value):
+                known[key] = (entry.revision, entry.value)
+                updates.append(KvKeyUpdate(key=key, value=entry.value, revision=entry.revision))
+        for key in sorted(set(known) - live):
+            del known[key]
+            updates.append(KvKeyUpdate(key=key, value=None, revision=0))
+        updates.append(None)
+        return updates
+
+    def lose_watch_pushes(self) -> None:
+        """from now on, changes are not pushed to this bucket's prefix watches, as a short disconnect loses the pushes
+        the server sent an unacknowledging consumer, until :meth:`catch_up_watches` (or
+        :meth:`FakeNatsClient.reconnect`) makes them catch up. Writes land as ever.
+
+        :return: None
+        :rtype: None
+        """
+        self._pushes_lost = True
+
+    def catch_up_watches(self) -> None:
+        """every prefix watch catches up, as one does when a reconnect replaces its consumer: each key changed or gone
+        since it last saw it is yielded, then ``None``; pushes are delivered again.
+
+        :return: None
+        :rtype: None
+        """
+        self._pushes_lost = False
+        for _prefix, queue in self._prefix_watchers:
+            queue.put_nowait(None)
+
+    @property
+    def subject_delete_marker_ttl(self) -> timedelta | None:
+        """the lifetime of the server's limit markers on this bucket; ``None`` when it places none.
+
+        :return: the marker lifetime
+        :rtype: timedelta | None
+        """
+        return self._marker_ttl
 
     def _expiry(self, ttl: timedelta | None) -> timedelta | None:
         """the bucket-clock removal time for an entry written now with ``ttl``.
@@ -656,7 +831,13 @@ class FakeKvBucket:
         return self._vanished
 
     def reconcile(
-        self, *, ttl: timedelta | None, direct: bool, storage: str | None = None, max_bytes: int | None = None
+        self,
+        *,
+        ttl: timedelta | None,
+        direct: bool,
+        storage: str | None = None,
+        max_bytes: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> None:
         """take a declaration's reconciled fields, as a real declaration does.
 
@@ -673,9 +854,16 @@ class FakeKvBucket:
             bound asks nothing of it. entries already held past a lowered bound are kept, as the
             server keeps them, and only later writes are refused
         :ptype max_bytes: int | None
+        :param subject_delete_marker_ttl: the declared limit markers' lifetime; ``None`` keeps the live one, as the
+            real declaration never turns them off (enable-only)
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: None
         :rtype: None
+        :raises ValueError: when ``subject_delete_marker_ttl`` is under one second
         """
+        _check_marker_ttl(self._bucket_name, subject_delete_marker_ttl)
+        if subject_delete_marker_ttl is not None:
+            self._marker_ttl = subject_delete_marker_ttl
         self._ttl = ttl
         self._direct = direct
         if max_bytes is not None:
@@ -908,6 +1096,24 @@ class FakeKvBucket:
         """
         await self._arrive()
         return self._write(key, value, ttl)
+
+
+def _check_marker_ttl(bucket: str, marker_ttl: timedelta | None) -> None:
+    """refuse a limit markers' lifetime under one second, as the real declaration does.
+
+    :param bucket: the bucket's name, for the message
+    :ptype bucket: str
+    :param marker_ttl: the lifetime, or ``None``
+    :ptype marker_ttl: timedelta | None
+    :return: None
+    :rtype: None
+    :raises ValueError: when it is under one second
+    """
+    if marker_ttl is not None and marker_ttl < timedelta(seconds=1):
+        raise ValueError(
+            f"KV bucket {bucket!r}: subject_delete_marker_ttl must be at least one second (the server's minimum), "
+            f"got {marker_ttl}; pass None to leave limit markers off"
+        )
 
 
 def _subject_matches(pattern: str, key: str) -> bool:
@@ -1579,7 +1785,8 @@ class FakeNatsClient:
         self._reconnect_callbacks.append(callback)
 
     async def reconnect(self) -> None:
-        """run every owed refill, then every reconnect hook in registration order, as the real client does.
+        """run every owed refill, make every prefix watch catch up (:meth:`FakeKvBucket.catch_up_watches`), then every
+        reconnect hook in registration order, as the real client does.
 
         The real client's restoration, registered ahead of every hook, takes up any refill still
         owed; the fake runs those first, in line. A hook that raises is logged and does not stop the
@@ -1589,6 +1796,9 @@ class FakeNatsClient:
         :rtype: None
         """
         await self._run_owed_refills()
+        for bucket in self._buckets.values():
+            # the real reconnect hook replaces every key watch's consumer, which redelivers each key's latest
+            bucket.catch_up_watches()
         for callback in list(self._reconnect_callbacks):
             try:
                 await callback()
@@ -1820,6 +2030,7 @@ class FakeNatsClient:
         max_bytes: int | None = None,
         still_wanted: Callable[[], Awaitable[bool]] | None = None,
         replicas: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> FakeKvBucket:
         """declare a bucket -- create it, or reconcile a live one in place -- or bind one somebody declared.
 
@@ -1869,9 +2080,14 @@ class FakeNatsClient:
         :param replicas: how many servers hold the bucket; checked as the real one checks it, and
             otherwise ignored, as the fake broker is one server
         :ptype replicas: int | None
+        :param subject_delete_marker_ttl: turn on the server's limit markers (see the module docstring): set on a
+            bucket this call creates or recreates, and on a live one when it has none or its owner declares another
+            lifetime -- enable-only, as the real declaration reconciles it; ``None`` asks nothing
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: the bucket, the same instance every later open receives
         :rtype: FakeKvBucket
         :raises ValueError: when ``replicas`` is given and not positive, as the real one,
+            or ``subject_delete_marker_ttl`` is under one second,
             or ``owns_bucket=True`` with ``create_if_missing=False`` or file storage,
             or ``drop_file_storage=True`` without ``owns_bucket``, or ``on_restored`` with
             ``create_if_missing=False``, as the real one
@@ -1912,7 +2128,14 @@ class FakeNatsClient:
                 f"KV bucket {name!r} does not exist, and this declaration only binds it", bucket=name
             )
         if bucket is None:
-            bucket = self._new_bucket(name=name, ttl=ttl, storage=storage, direct=direct, max_bytes=max_bytes)
+            bucket = self._new_bucket(
+                name=name,
+                ttl=ttl,
+                storage=storage,
+                direct=direct,
+                max_bytes=max_bytes,
+                subject_delete_marker_ttl=subject_delete_marker_ttl,
+            )
             self._buckets = with_entry(self._buckets, name, bucket)
         elif create_if_missing:
             # a declaration CREATES a lost bucket with its own shape; a live one keeps its TTL and
@@ -1933,11 +2156,15 @@ class FakeNatsClient:
             if bucket.is_vanished:
                 # the declaration creates the lost bucket now, empty, as the real one creates its stream
                 bucket.wipe()
+            # limit markers are enable-only: a live bucket without them gets them, and only its owner (or a
+            # recreation) changes the lifetime of the ones it has
+            markers = subject_delete_marker_ttl if takes_shape or bucket.subject_delete_marker_ttl is None else None
             bucket.reconcile(
                 ttl=ttl if takes_shape else bucket.ttl,
                 direct=direct,
                 storage=storage if takes_shape else None,
                 max_bytes=max_bytes if takes_shape else None,
+                subject_delete_marker_ttl=markers,
             )
         # the real declaration replaces the client's one cached handle with one opened as it asked
         bucket.set_may_create(create_if_missing)
@@ -1967,6 +2194,7 @@ class FakeNatsClient:
         direct: bool | None,
         may_create: bool = True,
         max_bytes: int | None = None,
+        subject_delete_marker_ttl: timedelta | None = None,
     ) -> FakeKvBucket:
         """create one fake bucket, aged by ``bucket_age`` when the client was given one.
 
@@ -1982,11 +2210,19 @@ class FakeNatsClient:
         :ptype may_create: bool
         :param max_bytes: the bucket's bound, or ``None``
         :ptype max_bytes: int | None
+        :param subject_delete_marker_ttl: the limit markers' lifetime, or ``None``
+        :ptype subject_delete_marker_ttl: timedelta | None
         :return: the bucket
         :rtype: FakeKvBucket
         """
         bucket = FakeKvBucket(
-            bucket_name=name, ttl=ttl, storage=storage, direct=direct, may_create=may_create, max_bytes=max_bytes
+            bucket_name=name,
+            ttl=ttl,
+            storage=storage,
+            direct=direct,
+            may_create=may_create,
+            max_bytes=max_bytes,
+            subject_delete_marker_ttl=subject_delete_marker_ttl,
         )
         if self._bucket_age is not None:
             # `wipe` is how a creation time is placed, and on a bucket with no entries it

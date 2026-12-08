@@ -6,6 +6,48 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's claim expires at the server, and a landed cut is announced
+
+A replica that skipped a claimed cut (`Outcome.HELD_ELSEWHERE`) learned of the holder's write, failure or death only
+at its own next move. Two parts of the fix, in `threetears.core.collections`:
+
+- `CutClaims` refuses a lease that does not write per-key TTLs (`KVLease(..., expire_entries=True)`; ValueError
+  saying how to fix), so a dead holder's key leaves NATS one TTL later and a watcher hears it go.
+  `KVLease.expires_entries` says whether a lease does.
+- `landed_cuts.LandedCuts(lease)`: one NATS key per cut beside its claim (same bucket, same owner scope), holding the
+  version the cut's listing names; `announce(cut, version)` raises it by compare-and-set and never lowers it.
+  `CutClaims(..., landed=)` announces once an advance is confirmed listed, under the lease and before the release, and
+  repairs a note behind on `Outcome.CURRENT`. `CutOutcome.version` is that listed version;
+  `FileSetPositions.version` carries it from `read_live_positions`' one read (not compared by equality).
+  `file_set_landed_announced_total{result}` counts the announcements.
+
+- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, wanted=)`: run per set a replica holds. Over two
+  prefix watches (the set's notes and its claims) it calls `landed(cut, version)` when a note is above what `held(cut)`
+  answers, and when the claim of a cut this replica skipped ends (released, purged, or expired by the server's
+  `MaxAge` marker) it claims the cut itself through the same `CutClaims`, for the position `wanted(cut)` answers.
+  Renewals are compared in memory (`LeaseHolding.of` reads a pushed entry) and cost nothing; a start replays and
+  compares; a failed watch is started again (doubling delay, as `TableFollower`); a fault in one cut's callback fails
+  that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it.
+  `file_set_landed_follow_total{event}` counts what it did.
+
+**Consumers:** a caller of `CutClaims`, `update_cuts`, `update_cut` or `update_set` builds its claims' lease with
+`expire_entries=True` (reports: the browser files' cut lease), over a bucket whose declarer turns on limit markers
+(the hub: `leases` with `subject_delete_marker_ttl`).
+
+### nats, core testing: a declarer passes limit markers through the KV slice, and the double hears an expired key
+
+`KvDeclaring.ensure_kv_bucket` takes `subject_delete_marker_ttl`, as `NatsClient.ensure_kv_bucket` already did, so a
+declarer typed by the slice (the hub, for its `leases` bucket) can turn the server's limit markers on. The shipped
+double follows: `FakeNatsClient.ensure_kv_bucket(subject_delete_marker_ttl=)` (enable-only, as the real one), and a
+`FakeKvBucket` with it places the `MaxAge` marker when `advance_clock` runs a per-entry TTL out, telling every watcher
+of the key. `FakeKvBucket.watch_prefix` mirrors the real prefix watch (live keys, `None` once caught up, then each
+change; a removal only of a key it yielded); `lose_watch_pushes` models a short disconnect's lost pushes and
+`FakeNatsClient.reconnect` (or `catch_up_watches`) the catch-up that makes them good. `threetears.nats.kv_watch` gains
+`KvPrefixWatching`, the slice of a bucket a prefix follower needs.
+
+**Consumers:** nothing to change. A double of `KvDeclaring` written outside this repo takes the new keyword to keep
+satisfying it.
+
 ### nats: a key watch catches up after every reconnect
 
 A key watch's consumer acknowledges nothing, so a message the server pushed while the connection was down is counted

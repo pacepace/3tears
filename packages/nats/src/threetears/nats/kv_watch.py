@@ -16,7 +16,7 @@ key and the server checks it against the body.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Final, Protocol, runtime_checkable
@@ -27,6 +27,7 @@ __all__ = [
     "KEY_WATCH_ABSENT_WARN_AFTER",
     "KvKeyUpdate",
     "KvKeyWatching",
+    "KvPrefixWatching",
 ]
 
 #: how often the server proves a key watch's consumer is alive when the key is quiet. Three missed
@@ -94,5 +95,35 @@ class KvKeyWatching(Protocol):
         :ptype retry: timedelta
         :return: the key's messages, in order
         :rtype: AsyncIterator[KvKeyUpdate]
+        """
+        ...
+
+
+@runtime_checkable
+class KvPrefixWatching(Protocol):
+    """a bucket that can watch every key under a prefix -- the slice of :class:`~threetears.nats.kv.NatsKvBucket` a
+    follower of a family of keys needs (``threetears.core.collections.landed_cuts.LandedFollow`` watches a set's
+    claims and landed notes through it). Separate from ``KvBucketLike`` for the reason :class:`KvKeyWatching` is.
+    """
+
+    def watch_prefix(
+        self,
+        *,
+        prefix: str,
+        heartbeat: timedelta = DEFAULT_KEY_WATCH_HEARTBEAT,
+        retry: timedelta = DEFAULT_KEY_WATCH_RETRY,
+    ) -> AsyncGenerator[KvKeyUpdate | None]:
+        """every key under ``prefix`` as it stands, ``None`` once caught up, then every later change, until the caller
+        stops iterating (:meth:`threetears.nats.kv.NatsKvBucket.watch_prefix` says the whole of it).
+
+        :param prefix: ``""`` or a literal prefix ending in ``.``
+        :ptype prefix: str
+        :param heartbeat: how often a quiet consumer proves it is alive
+        :ptype heartbeat: timedelta
+        :param retry: the pause after a consumer create failed
+        :ptype retry: timedelta
+        :return: each key's updates, and ``None`` each time the watch has caught up with the prefix; an async
+            generator, so a follower closes it (``contextlib.aclosing``) when it stops
+        :rtype: AsyncGenerator[KvKeyUpdate | None]
         """
         ...
