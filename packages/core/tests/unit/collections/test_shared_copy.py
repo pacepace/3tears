@@ -31,6 +31,7 @@ from threetears.core.collections.copy_key_work import epoch_plan_job, ipc_bytes,
 from threetears.core.collections.copy_parts import WHOLE_PART, Locator, PartRule, part_name, scope_of_part, tier_part
 from threetears.core.collections.delta_files import NO_FLOOR, ORDERED_METADATA, TableDelta, write_delta_file
 from threetears.core.collections.shared_copy import (
+    COPY_STAMP_COLUMN,
     KEYS,
     ByCount,
     MARK_TABLE,
@@ -2402,3 +2403,9 @@ def _landed(volume: Path, write: str, record: Any, entries: pa.Table, upserts: d
     )
     assert wait is None, wait
     return set(rows.column("office_key").to_pylist())
+
+
+def test_the_copy_stamp_column_is_the_row_epoch_column() -> None:
+    """Flips if the copy's public stamp name drifts from the column the copy holds the row epoch in: a consumer that
+    leaves ``COPY_STAMP_COLUMN`` out of what readers see would then ship the stamp to them."""
+    assert COPY_STAMP_COLUMN == EPOCH_COLUMN

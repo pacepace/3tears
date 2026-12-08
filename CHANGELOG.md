@@ -21,6 +21,11 @@ cut whose version is its data's epoch) instead of the listing's next; `data_time
 upserts it is lent, once the rows are read; `whole_on_reset` answers a range that clears the empty prefix (a reset)
 with the new `Wrote.RESET` and the positions the keys reached, the copy unread and nothing written, so a caller
 whose readers cannot apply the clear writes the cut's full once. Without a choice nothing changes.
+### core: the copy's stamp column is public outside DDL
+
+`threetears.core.collections.shared_copy.COPY_STAMP_COLUMN` names the column the copy holds each row's epoch in
+(the same name as `ddl.row_epoch.EPOCH_COLUMN`), so a consumer's file-making code can leave it out of what readers see
+without importing L3 code to name it. **Added:** `COPY_STAMP_COLUMN`.
 
 ### core: the copy's as-is route honours the record of recent deletes (still switched off)
 
