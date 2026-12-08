@@ -52,7 +52,6 @@ except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower
 __all__ = [
     "held_files_job",
     "held_file_states_job",
-    "held_file_states_of",
     "scopes_by_epoch",
     "as_is_answer",
     "as_is_job",
@@ -2402,7 +2401,7 @@ def held_files_job(
     return ipc_bytes(heard), read, why, left
 
 
-def held_file_states_of(
+def _held_file_states_of(
     table: str, root: str, files: Sequence[str], column: str, prefix: str
 ) -> tuple[tuple[str, ...] | None, ...]:
     """the states each of some delta files a copy holds by name holds rows of, for a table keyed without its state:
@@ -2444,7 +2443,7 @@ def held_file_states_of(
 def held_file_states_job(
     table: str, root: str, files: tuple[str, ...], column: str, prefix: str
 ) -> tuple[tuple[str, ...] | None, ...]:
-    """:func:`held_file_states_of`: the worker's job. The files are read here, off the volume.
+    """:func:`_held_file_states_of`: the worker's job. The files are read here, off the volume.
 
     :param table: the table
     :ptype table: str
@@ -2460,7 +2459,7 @@ def held_file_states_job(
     :rtype: tuple[tuple[str, ...] | None, ...]
     """
     _one_cpu()
-    return held_file_states_of(table, root, files, column, prefix)
+    return _held_file_states_of(table, root, files, column, prefix)
 
 
 def scopes_by_epoch(heard: Any, named: Sequence[tuple[str, str]]) -> Any:

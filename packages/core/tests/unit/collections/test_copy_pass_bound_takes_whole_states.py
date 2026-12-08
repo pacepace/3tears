@@ -29,20 +29,19 @@ import pytest
 pytest.importorskip("pyarrow")
 pytest.importorskip("duckdb")
 
-import packages.core.tests.unit.collections.test_copy_pass_bound_every_table as bound  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
-from packages.core.tests.unit.collections.test_copy_pass_bound_every_table import (  # noqa: E402
-    _KEYS,
-    _NAMES,
-    _NOTES,
-    _OPENED,
-    _SNAPS,
-    _TYPES,
-    _VOTES,
-    _HereWorkers,
-    _World,
-    _geos,
+from packages.core.tests.unit.collections.pass_bound_world import (  # noqa: E402
+    KEYS,
+    NAMES,
+    NOTES,
+    OPENED,
+    SNAPS,
+    TYPES,
+    VOTES,
+    HereWorkers,
+    World,
+    geos,
 )
 from threetears.core.collections.copy_follower import PartialStamp  # noqa: E402
 from threetears.core.collections.delta_files import (  # noqa: E402
@@ -69,8 +68,8 @@ _KEY_HOLDERS = (
 @pytest.fixture(autouse=True)
 def _close_what_the_test_opened() -> Iterator[None]:
     yield
-    while _OPENED:
-        _OPENED.pop()()
+    while OPENED:
+        OPENED.pop()()
 
 
 @pytest.fixture(autouse=True)
@@ -103,10 +102,10 @@ class _Reads:
 
 
 def _one_load(
-    world: _World,
+    world: World,
     state: str,
     rows_by_table: dict[str, list[tuple[str, int, int]]],
-    keys: dict[str, tuple[str, ...]] = _KEYS,
+    keys: dict[str, tuple[str, ...]] = KEYS,
 ) -> int:
     """one committed load of ``state`` over several tables (each keyed as ``keys`` says): each table's rows in L3,
     its delta file saved and its change record written, then ONE commit of the writer's stamp for the state (one
@@ -114,16 +113,16 @@ def _one_load(
     for table, rows in rows_by_table.items():
         world.l3.put(table, rows)
         world.writes += 1
-        delta = TableDelta(name=table, types=_TYPES, key=keys[table])
-        delta.rows([dict(zip(_NAMES, row, strict=True)) for row in rows], list(_NAMES))
+        delta = TableDelta(name=table, types=TYPES, key=keys[table])
+        delta.rows([dict(zip(NAMES, row, strict=True)) for row in rows], list(NAMES))
         delta_file = write_delta_file(world.volume, delta, f"w{world.writes}")
-        at = [_NAMES.index(column) for column in keys[table]]
+        at = [NAMES.index(column) for column in keys[table]]
         world.log.commit(table, [[row[i] for i in at] for row in rows], delta_file=delta_file)
     world.lock.commit(f"state:{state}")
     return world.lock.version
 
 
-def _said(world: _World, state: str) -> dict[str, Any]:
+def _said(world: World, state: str) -> dict[str, Any]:
     """what the copy says of ``state``: its label's epoch for it, the states the label holds back, and the status."""
     stamp = world.follower.stamp
     status = world.follower.status()
@@ -141,14 +140,14 @@ def _told_epochs(told: list[Any], state: str) -> list[Any]:
 
 
 async def _one_load_over_two_tables(
-    world: _World, tables: tuple[str, str], keys: dict[str, tuple[str, ...]] = _KEYS
+    world: World, tables: tuple[str, str], keys: dict[str, tuple[str, ...]] = KEYS
 ) -> None:
     """IL's one load writes 3 keys to each of ``tables``, against a bound of 5: after every pass both tables are at
     the same load of IL, and while either is not at it nothing says IL is current at it."""
     await world.started([])
     told: list[Any] = []
     world.follower.on_change(told.append)
-    new = {tables[0]: _geos("IL", 100, 3, 10), tables[1]: _geos("IL", 400, 3, 10)}
+    new = {tables[0]: geos("IL", 100, 3, 10), tables[1]: geos("IL", 400, 3, 10)}
     version = _one_load(world, "IL", new, keys)
 
     seen: list[dict[str, Any]] = []
@@ -179,7 +178,7 @@ async def test_one_load_of_a_state_is_in_every_table_or_in_none_after_each_pass(
     current to the load, its listeners told so. Each delta file is read for its states at most once, and L3 never."""
     monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
     reads = _Reads(monkeypatch)
-    await _one_load_over_two_tables(_World(_volume, workers=_HereWorkers()), (_VOTES, _SNAPS))
+    await _one_load_over_two_tables(World(_volume, workers=HereWorkers()), (VOTES, SNAPS))
     assert len(reads.every) == len(set(reads.every)), f"a file read again for its states: {reads.every}"
 
 
@@ -191,11 +190,15 @@ async def test_one_load_over_two_tables_that_name_the_state_is_in_both_or_in_nei
     back, but the copy's version held IL's new rows in the tallies under IL's old epoch. Settles the diagnosis's guess:
     the split happened for two tables naming the state too."""
     monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
-    monkeypatch.setattr(bound, "_TABLES", (_VOTES, _COUNTS, _SNAPS, _NOTES))
-    monkeypatch.setattr(bound, "_OPTED", (_VOTES, _COUNTS, _SNAPS))
-    keys = {**_KEYS, _COUNTS: ("state", "geo_id")}
-    monkeypatch.setattr(bound, "_KEYS", keys)
-    await _one_load_over_two_tables(_World(_volume, workers=_HereWorkers()), (_VOTES, _COUNTS), keys)
+    keys = {**KEYS, _COUNTS: ("state", "geo_id")}
+    world = World(
+        _volume,
+        workers=HereWorkers(),
+        tables=(VOTES, _COUNTS, SNAPS, NOTES),
+        opted=(VOTES, _COUNTS, SNAPS),
+        keys=keys,
+    )
+    await _one_load_over_two_tables(world, (VOTES, _COUNTS), keys)
 
 
 async def test_a_backlog_that_fits_the_bound_reads_no_file_for_its_states(
@@ -206,10 +209,10 @@ async def test_a_backlog_that_fits_the_bound_reads_no_file_for_its_states(
     file is read for its states (the take's own read of each file's keys is the only one, as before)."""
     monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 10)
     reads = _Reads(monkeypatch)
-    world = _World(_volume, workers=_HereWorkers())
+    world = World(_volume, workers=HereWorkers())
     await world.started([])
-    _one_load(world, "IL", {_VOTES: _geos("IL", 100, 2, 10), _SNAPS: _geos("IL", 400, 2, 10)})
-    world.write(_SNAPS, _geos("TX", 500, 2, 10))
+    _one_load(world, "IL", {VOTES: geos("IL", 100, 2, 10), SNAPS: geos("IL", 400, 2, 10)})
+    world.write(SNAPS, geos("TX", 500, 2, 10))
 
     passes = await world.passes()
 
@@ -228,13 +231,13 @@ async def test_a_backlog_past_the_bound_reads_each_file_for_its_states_once_and_
     status and what listeners are told; the later passes read no file again for them."""
     monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
     reads = _Reads(monkeypatch)
-    world = _World(_volume, workers=_HereWorkers())
+    world = World(_volume, workers=HereWorkers())
     await world.started([])
     told: list[Any] = []
     world.follower.on_change(told.append)
     versions = {}
     for at, state in enumerate(("IL", "TX", "VA")):
-        world.write(_SNAPS, _geos(state, 100 * (at + 1), 4, 10))
+        world.write(SNAPS, geos(state, 100 * (at + 1), 4, 10))
         versions[state] = world.lock.version
 
     await world.follower.catch_up()
@@ -275,19 +278,19 @@ async def test_a_change_left_in_its_file_is_held_as_its_states_and_a_count_never
     states held back in the label, and no key of it is held in memory."""
     monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
     since = await _key_bytes()
-    world = _World(_volume, workers=_HereWorkers())
+    world = World(_volume, workers=HereWorkers())
     await world.started([])
     for at, state in enumerate(("IL", "TX", "VA")):
-        world.write(_SNAPS, _geos(state, 100 * (at + 1), 4, 10))
+        world.write(SNAPS, geos(state, 100 * (at + 1), 4, 10))
 
     await world.follower.catch_up()
 
     status = world.follower.status()
-    assert dict(status.held_files) == {_SNAPS: 2}, status
-    assert dict(status.held_file_keys) == {_SNAPS: 8}, status
-    assert dict(status.pending) == {_SNAPS: 8}, status
+    assert dict(status.held_files) == {SNAPS: 2}, status
+    assert dict(status.held_file_keys) == {SNAPS: 8}, status
+    assert dict(status.pending) == {SNAPS: 8}, status
     stamp = world.follower.stamp
     assert isinstance(stamp, PartialStamp) and {"state:TX", "state:VA"} <= set(stamp.held), stamp
     assert await _key_bytes() <= since, "a key of a change left in its file was held in memory"
-    assert world.copy(_SNAPS) == sorted(_geos("IL", 100, 4, 10))
+    assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10))
     assert sum(world.l3.statements.values()) == 0, world.l3.statements
