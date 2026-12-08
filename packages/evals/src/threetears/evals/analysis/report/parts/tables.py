@@ -57,6 +57,7 @@ from threetears.evals.analysis.report.parts.words import (
     ARM_HEADERS,
     AT_LEAST_COUNT_TEMPLATE,
     ARM_ROLE_WORDS,
+    REFERENCE_ROLE_WORD,
     ARMS_EYEBROW,
     ASPECT_HEADER_TEMPLATE,
     ARMS_TABLE_ORDER,
@@ -72,7 +73,7 @@ from threetears.evals.analysis.report.parts.words import (
     TOOL_SPEND_TEMPLATE,
     UPLIFT_NOT_COMPARABLE,
 )
-from threetears.evals.analysis.report_input import Aspect, Pricing, ReportInput
+from threetears.evals.analysis.report_input import Arm, Aspect, Pricing, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.style import lever_reader_name
 from threetears.evals.kernel.numbers import UNPRICED
@@ -211,7 +212,7 @@ def arms_table(
     for arm in report_input.arms:
         row = {
             "option": _option_cell(arm.id, look),
-            "role": TableCell(value=ARM_ROLE_WORDS[arm.role], flag=RECOMMENDED_MARK if arm.id in recommends else None),
+            "role": TableCell(value=_role_word(arm), flag=RECOMMENDED_MARK if arm.id in recommends else None),
         }
         if described:
             row[_RUNS] = TableCell(value=_runs(report_input, arm.id) or None)
@@ -526,7 +527,7 @@ def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> 
         reasoning = held_figure(f"reasoning_ratio.{arm.id}", report_input) if arm.reasoning_ratio is not None else None
         cells: dict[str, TableCell] = {
             "arm": _chip(look.arm(arm.id)),
-            "role": TableCell(value=ARM_ROLE_WORDS[arm.role]),
+            "role": TableCell(value=_role_word(arm)),
             "settings": TableCell(value=_settings(report_input, arm.id) or None),
             "served_model": TableCell(value=arm.served_model),
             "reasoning": TableCell(value=_said(reasoning, forms)),
@@ -543,3 +544,8 @@ def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> 
         total_rows=len(rows),
     )
     return PageArmsKey(eyebrow=ARMS_EYEBROW, takeaway=ARMS_TAKEAWAY, table=table)
+
+
+def _role_word(arm: Arm) -> str:
+    """An arm's role cell: an exploratory campaign's reference by that word, every other arm by its role's."""
+    return REFERENCE_ROLE_WORD if arm.reference else ARM_ROLE_WORDS[arm.role]

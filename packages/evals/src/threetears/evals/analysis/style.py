@@ -627,6 +627,10 @@ GLOSSARY: dict[str, str] = {
     "control": (
         "The arm every other arm is compared against, usually what runs in production today; ▸ marks it in a table."
     ),
+    "reference": (
+        "The arm an exploratory campaign's other arms are read beside, which ▸ marks in a table and against which "
+        "nothing is tested."
+    ),
     "trial": "One case run once on one arm.",
     "aspect": (
         "One part of what a campaign asks, read on its own cases with its own margin; every aspect is read against "

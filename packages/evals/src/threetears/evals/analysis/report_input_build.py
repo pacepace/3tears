@@ -333,6 +333,7 @@ class _Builder:
         arms: list[Arm] = []
         seen: set[str] = set()
         roles = {key: arm.role for arm in bundle.arms for key in bundle.arm_keys(arm)}
+        references = {arm.variant_key for arm in bundle.arms if arm.reference}
         declared = declared_arm_names(bundle.arms)
         # The name each arm is printed by: a label a person gave as written, one code computed by the display rule.
         printed = printed_arm_labels(bundle)
@@ -376,6 +377,7 @@ class _Builder:
                     settings={"model": model, **settings},
                     reasoning_ratio=ratios.get(label),
                     identity=identity,
+                    reference=key in references,
                     **declared_name,
                 )
             )

@@ -517,7 +517,11 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when bars_propose came to take a schedule as its baseline: its summary (in the help index
 #: too), detail, parameters and result fields, and the input schema's ``schedule``. Diffed against the text served
 #: before: nothing else moved.
-_EVALS_BYTES = "44bff877d209985beaaf099b0ee2f74fbc3b9a00689d9aa7465c6ce911902f9b"
+#: The evals tool moved again when an exploratory campaign came to name its arms and a reference (#1438): the arms,
+#: exploratory and control-run descriptions, campaign_create's and campaign_update's details, campaign_update's new
+#: ``campaign_arms`` parameter, and blind_read_create's detail. Diffed against the text served before: nothing else
+#: moved.
+_EVALS_BYTES = "27fa42a45701aeb118c1bcc556f438eed99f18606fc148761e2ba00e626edc59"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

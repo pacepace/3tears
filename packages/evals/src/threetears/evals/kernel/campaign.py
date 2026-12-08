@@ -152,7 +152,9 @@ class EvalCampaign(DurableDocumentModel):
     **The arms are variants, not runs** (:class:`~threetears.evals.kernel.declaration.CampaignArm`): each is a
     variant key beside its pre-image, addressed from a run and named by a label, so curating a run out never takes
     an arm with it — the control was once ``control_run_id``, a run on the campaign that archiving it destroyed. At
-    most one arm is the control, and it comes first. A campaign that names no candidate arm reads
+    most one arm is the control, and it comes first. An exploratory campaign names no control, and may mark one
+    candidate as its reference instead, first too: the arm its pages read the others beside, against which nothing
+    is tested. A campaign that names no candidate arm reads
     each other variant among its runs as one (:func:`~threetears.evals.analysis.campaigns.campaign_arms`).
 
     **Floors warn and never block** (:class:`~threetears.evals.kernel.declaration.Floor`): each is a typed clause on
@@ -199,8 +201,9 @@ class EvalCampaign(DurableDocumentModel):
     arms: list[CampaignArm] = Field(
         default_factory=list,
         description=(
-            "The arms a person named, each a variant addressed from a run: the control, when one is named, first, "
-            "then the candidates. Empty = none named; every variant among the runs is then read as a candidate."
+            "The arms a person named, each a variant addressed from a run: the control (a declared campaign's) or the "
+            "reference (an exploratory one's), when one is named, first, then the candidates. Empty = none named; "
+            "every variant among the runs is then read as a candidate."
         ),
     )
     aspects: list[Aspect] = Field(
@@ -336,18 +339,32 @@ class EvalCampaign(DurableDocumentModel):
 
     @model_validator(mode="after")
     def _one_control_first(self) -> Self:
-        """At most one arm is the control and it comes first; labels, short names and variant keys name one arm each.
+        """At most one arm is the control, or on an exploratory campaign the reference, and it comes first; labels,
+        short names and variant keys name one arm each.
 
         :return: The validated campaign.
         :rtype: EvalCampaign
-        :raises ValueError: Two control arms, a control after a candidate, a label or key on two arms, or a short name
-            that is another arm's label or short name.
+        :raises ValueError: Two control arms, a control after a candidate, two references, a reference on a declared
+            campaign or after another arm, a label or key on two arms, or a short name that is another arm's label or
+            short name.
         """
         controls = [index for index, arm in enumerate(self.arms) if arm.role == "control"]
         if len(controls) > 1:
             raise ValueError(f"the campaign names {len(controls)} control arms; a campaign has one control at most")
         if controls and controls[0] != 0:
             raise ValueError(f"the control arm {self.arms[controls[0]].label!r} comes after a candidate; list it first")
+        references = [index for index, arm in enumerate(self.arms) if arm.reference]
+        if len(references) > 1:
+            raise ValueError(f"the campaign names {len(references)} reference arms; a campaign has one at most")
+        if references and not self.exploratory:
+            raise ValueError(
+                f"arm {self.arms[references[0]].label!r} is a reference, and the campaign declares a design: a "
+                "declared campaign reads its arms against a control, so name that arm the control instead"
+            )
+        if references and references[0] != 0:
+            raise ValueError(
+                f"the reference arm {self.arms[references[0]].label!r} comes after another arm; list it first"
+            )
         for what, values in (
             ("label", [arm.label for arm in self.arms]),
             ("variant key", [arm.variant_key for arm in self.arms]),
@@ -390,6 +407,11 @@ class EvalCampaign(DurableDocumentModel):
     def control(self) -> CampaignArm | None:
         """The control arm, or None when the campaign names none."""
         return self.arms[0] if self.arms and self.arms[0].role == "control" else None
+
+    @property
+    def reference(self) -> CampaignArm | None:
+        """The reference arm of an exploratory campaign, or None when it names none."""
+        return self.arms[0] if self.arms and self.arms[0].reference else None
 
     def aspect(self, label: str) -> Aspect | None:
         """The aspect labelled ``label``, or None when the campaign has none.

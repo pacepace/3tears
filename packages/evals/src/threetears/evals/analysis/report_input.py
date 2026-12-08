@@ -161,6 +161,15 @@ class Arm(_Part):
         exclude_if=lambda value: value is None,
         description="Whether the arm is one thing, a state per coordinate.",
     )
+    # Left out unless set, so an input with no reference digests as it did before the field.
+    reference: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether the arm is an exploratory campaign's reference: the baseline its page lists first and reads the "
+            "others beside. Its role stays `challenger`, since nothing is tested against it."
+        ),
+    )
 
 
 class Precision(_Part):

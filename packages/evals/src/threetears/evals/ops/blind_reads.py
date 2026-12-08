@@ -494,29 +494,35 @@ def _runs(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> list[EvalRun
 def _campaign_arms(
     host: EvalHost, campaign_id: str, scope_id: str, candidate: str | None
 ) -> tuple[list[BlindArm], list[EvalResult]]:
-    """The campaign's control (and the named candidate) as arms, each with the runs holding its results.
+    """The campaign's control (and the named candidate) as arms, each with the runs holding its results. An
+    exploratory campaign's reference stands where a control would: it is the arm the screen reads the others beside,
+    and a pair read of a candidate against it is how a person judges what the screen kept.
 
     :raises NotFoundError: No such campaign, or a run it names is gone.
-    :raises ValidationFailedError: It names no control; the candidate is none of its arms, or is the control; a run
-        holds results of both arms.
+    :raises ValidationFailedError: It names no control or reference; the candidate is none of its arms, or is that
+        arm; a run holds results of both arms.
     """
     campaign = host.storage.load_campaign(campaign_id, scope_id)
     if campaign is None:
         raise NotFoundError("campaign", campaign_id, remedy=FIND_CAMPAIGN)
     bundle = assemble_campaign_bundle(host, campaign_id, scope_id)
-    control = next((arm for arm in bundle.arms if arm.role == "control"), None)
+    control = next((arm for arm in bundle.arms if arm.role == "control" or arm.reference), None)
     if control is None:
         raise ValidationFailedError(
-            f"campaign {campaign_id} names no control, so a blind read has no arm to draw over",
-            remedy="name the control arm (campaign_update, control_from_run_id), or draw over runs (run_ids)",
+            f"campaign {campaign_id} names no control or reference, so a blind read has no arm to draw over",
+            remedy=(
+                "name the control arm (campaign_update, control_from_run_id), or on an exploratory campaign mark its "
+                "reference (campaign_update, campaign_arms with reference: true); or draw over runs (run_ids)"
+            ),
         )
+    baseline = "control" if control.role == "control" else "reference"
     chosen: list[tuple[CampaignArm, Literal["control", "candidate"]]] = [(control, "control")]
     if candidate is not None:
         arm = _named_arm(bundle.arms, candidate, campaign_id)
         if arm.variant_key == control.variant_key:
             raise ValidationFailedError(
-                f"{arm.label} is the campaign's control, and a pair read is a candidate against it",
-                remedy="name a candidate arm, or none for a read of the control's outputs alone",
+                f"{arm.label} is the campaign's {baseline}, and a pair read is a candidate against it",
+                remedy=f"name a candidate arm, or none for a read of the {baseline}'s outputs alone",
             )
         chosen.append((arm, "candidate"))
     results: list[EvalResult] = []
@@ -629,7 +635,8 @@ def blind_read_create(
     name: str | None = None,
     reviewer: str | None = None,
 ) -> BlindReadLine:
-    """Draw a blind read over a campaign's control (and a candidate), or over runs of one arm, and store it.
+    """Draw a blind read over a campaign's control or reference (and a candidate), or over runs of one arm, and store
+    it.
 
     No seed is taken: it is derived from the population, the arms and how many reads were drawn over them before,
     which the line states (``earlier_reads``). A reviewer model is declared here or never, and is refused when it is
@@ -638,7 +645,8 @@ def blind_read_create(
     :param host: The host whose store holds the runs.
     :param scope_id: The caller's scope.
     :param created_by: Who drew it.
-    :param campaign_id: The campaign whose control (and candidate) the read is over; or None with ``run_ids``.
+    :param campaign_id: The campaign whose control or reference (and candidate) the read is over; or None with
+        ``run_ids``.
     :param run_ids: Runs of one arm, for a read of their outputs alone; or None with ``campaign_id``.
     :param candidate: The candidate arm of the campaign, by label or variant key, for a pair read; None for singles.
     :param criteria: The criteria asked, by dimension; None for every criterion of the runs' rubric.

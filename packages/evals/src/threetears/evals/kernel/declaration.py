@@ -854,6 +854,19 @@ class CampaignArm(EvalDocumentModel, CoreShapeModel):
             "key or fingerprint, so naming an arm changes no reading."
         ),
     )
+    reference: bool = Field(
+        default=False,
+        # Written only when set, so an arm that is not a reference is stored as it was before the field, and an older
+        # build reads a reference as the plain candidate it otherwise is.
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether this candidate is the arm an EXPLORATORY campaign's pages read the others beside: listed first, "
+            "marked as the reference, and the arm a blind pair read draws a candidate against. Not a control: nothing "
+            "is tested, margined or floored against it, and the campaign reads as the same choice it would without "
+            "it. A candidate only, on a campaign no aspect of which declares a design; a declared campaign names a "
+            "control instead."
+        ),
+    )
     named_at: str | None = Field(
         default=None,
         description=(
@@ -901,6 +914,21 @@ class CampaignArm(EvalDocumentModel, CoreShapeModel):
         """
         if self.short_name is not None:
             declared_name(self.short_name, what=f"arm {self.label!r}")
+        return self
+
+    @model_validator(mode="after")
+    def _a_reference_is_a_candidate(self) -> CampaignArm:
+        """Refuse a control marked as the reference: a control is what a declared campaign reads its arms against, and
+        a reference is an exploratory campaign's arm that nothing is read against.
+
+        :return: The validated arm.
+        :raises ValueError: The arm is the control and marked as the reference.
+        """
+        if self.reference and self.role == "control":
+            raise ValueError(
+                f"arm {self.label!r} is both the control and the reference; a declared campaign names a control, an "
+                "exploratory one a reference, and no arm is both"
+            )
         return self
 
     @model_validator(mode="after")

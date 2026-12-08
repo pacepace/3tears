@@ -62,6 +62,7 @@ __all__ = [
     "ASPECT_HEADER_TEMPLATE",
     "ASPECTS_TABLE_ORDER",
     "ARM_ROLE_WORDS",
+    "REFERENCE_ROLE_WORD",
     "ARMS_EYEBROW",
     "ARMS_TABLE_ORDER",
     "ARMS_TAKEAWAY",
@@ -229,6 +230,10 @@ UPLIFT_NOT_COMPARABLE = "no uplift: the control has {share}"
 
 #: An arm's role, as the arms key and the options table's control row say it.
 ARM_ROLE_WORDS: dict[str, str] = {"control": "Control", "challenger": "Candidate"}
+
+#: The role cell of an exploratory campaign's reference arm: a candidate nothing is tested against, named as the
+#: baseline its page reads the others beside.
+REFERENCE_ROLE_WORD = "Reference"
 
 #: The arms key's column heads.
 ARM_HEADERS: dict[str, str] = {

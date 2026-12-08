@@ -565,6 +565,7 @@ class CampaignUpdateParams(EvalBaseModel):
     floors: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["floors"]] = None
     short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["short_names"]] = None
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
+    campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
     control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"]] = None
 
@@ -1346,7 +1347,11 @@ async def _campaign_create(host: OpsHost, caller: Caller, params: CampaignCreate
 async def _campaign_update(host: OpsHost, caller: Caller, params: CampaignUpdateParams) -> CampaignLine:
     eval_host = host.eval_host
     # Only what the caller sent: an omitted declared_design leaves the declaration alone, a null one withdraws it.
-    changes = CampaignChanges.model_validate(params.model_dump(include=params.model_fields_set - {"campaign_id"}))
+    # `campaign_arms` on the tool, as campaign_create's, since a sweep's `arms` are launch specs.
+    sent = params.model_dump(include=params.model_fields_set - {"campaign_id"})
+    if "campaign_arms" in sent:
+        sent["arms"] = sent.pop("campaign_arms")
+    changes = CampaignChanges.model_validate(sent)
     return await run_blocking(
         eval_host.blocking_executor,
         campaign_update,
@@ -2536,7 +2541,9 @@ def _engine_actions() -> tuple[Action, ...]:
                 "other campaigns' aspects whole, each keeping when its design was declared; what is added at "
                 "adoption is dated now. A campaign with no settled question says exploratory: true instead of "
                 "declaring any design — exactly one of the two, never neither, never both — and its report and "
-                "analysis say once that its readings confirm nothing."
+                "analysis say once that its readings confirm nothing. An exploratory campaign still names its arms "
+                "if it likes (labels, short names), and marks one as its reference (reference: true) rather than a "
+                "control: listed first and drawn against by a blind pair read, with nothing tested against it."
             ),
         ),
         Action(
@@ -2554,7 +2561,8 @@ def _engine_actions() -> tuple[Action, ...]:
                 "no runs), floors, short_names (what a page prints for each aspect) and arm_short_names (for each named arm). A declaration it writes is validated and gated as campaign_create's is, and "
                 "dated now. Aspects none of which declares a design withdraw the declaration, only beside "
                 "exploratory: true, which clears the question, floors and arms too; exploratory: true beside a "
-                "design is refused. control_from_run_id names one of the campaign's runs whose variant becomes the "
+                "design is refused. On an exploratory campaign, campaign_arms names its arms, replacing them whole, "
+                "at any time (labels, short names, one reference, no control); refused on a declared one. control_from_run_id names one of the campaign's runs whose variant becomes the "
                 "control arm, resolved for you; null clears it. Once any aspect holds a run the declaration is "
                 "frozen: question, aspects and floors are refused in any form, and so is re-pointing or clearing a "
                 "control, which may be named once while none is; name, description, short_names and arm_short_names stay editable, and an "

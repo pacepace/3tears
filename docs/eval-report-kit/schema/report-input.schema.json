@@ -252,6 +252,11 @@
       }
      ],
      "description": "Whether the arm is one thing, a state per coordinate."
+    },
+    "reference": {
+     "type": "boolean",
+     "default": false,
+     "description": "Whether the arm is an exploratory campaign's reference: the baseline its page lists first and reads the others beside. Its role stays `challenger`, since nothing is tested against it."
     }
    },
    "additionalProperties": false,

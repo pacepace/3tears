@@ -1111,7 +1111,13 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   build's edit keeps ``bars`` as stored; one that declares the schedule anew leaves it out, as any declaration not
 #:   stating it does. Declare ``bars`` once every process that ticks runs this build.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 14
+#: - **v17.15** — an exploratory campaign may name its arms, and mark one candidate as its reference:
+#:   ``CampaignArm.reference`` (default false, written only when true), at most one per campaign, first, and only on a
+#:   campaign no aspect of which declares a design. A reference orders the page and is what a blind pair read draws a
+#:   candidate against; nothing is tested against it, so an older build reading it as a plain candidate reads the
+#:   campaign as the same choice, its pages listing the arms by the labels this build names them by.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 15
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 
