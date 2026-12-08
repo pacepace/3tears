@@ -6,6 +6,12 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the copy's stamp column is public outside DDL
+
+`threetears.core.collections.shared_copy.COPY_STAMP_COLUMN` names the column the copy holds each row's epoch in
+(the same name as `ddl.row_epoch.EPOCH_COLUMN`), so a consumer's file-making code can leave it out of what readers see
+without importing L3 code to name it. **Added:** `COPY_STAMP_COLUMN`.
+
 ### core: the copy's as-is route honours the record of recent deletes (still switched off)
 
 With the range rule on (`as_is_job(..., keep_newer=True)`), a whole delta file was applied as it is even when one of

@@ -256,6 +256,7 @@ from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
 __all__ = [
+    "COPY_STAMP_COLUMN",
     "DROPS",
     "HIDDEN_PREFIXES",
     "INDEX_PREFIXES",
@@ -359,6 +360,11 @@ def _count_reordered(when: str, parts: int) -> None:
     if parts:
         _REORDERED.labels(when=when).inc(parts)
 
+
+#: the column the copy holds each row's epoch in (``ddl.row_epoch.EPOCH_COLUMN``), its own bookkeeping that no reader of
+#: the copy is given. Public here, beside :func:`keyed_version_rows`, so a consumer's code that makes files from the
+#: copy can leave it out of what readers see without importing L3 code (``threetears.core.ddl``) to name it
+COPY_STAMP_COLUMN: Final = EPOCH_COLUMN
 
 #: a page of rows to upsert (:class:`ChangePage`)
 ROWS: Final = "rows"
