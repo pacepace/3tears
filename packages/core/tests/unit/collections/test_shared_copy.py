@@ -345,7 +345,9 @@ class TestTheVersionEqualsDuckDB:
             after = _files(store, "runs")
             assert sorted(set(after) - set(before)) == [merged.into]
             assert all(after[part] == before[part] for part in after if part != merged.into)
-            # a change to a merged run rewrites the tier holding it
+            # a key of a merged run that no part holds (NC holds candidates 50-99) lands in the change's arrival
+            # part, marked with its publish (13: twelve changes and the merge before it); the merged tier is not
+            # opened (owner's ruling, 2026-12-07: new keys of a held run go to the arrival part)
             fix = pa.table(
                 {
                     "state": ["NC"],
@@ -354,11 +356,11 @@ class TestTheVersionEqualsDuckDB:
                     "votes": pa.array([-1], pa.int64()),
                 }
             )
-            nc_into = merged.into
             pages = [ChangePage(ROWS, "runs", fix)]
             applied = await backend.apply(pages)
             _duckdb_apply(db, "runs", _RUN_KEY, pages, False)
-            assert applied.parts == {"runs": {nc_into: True}}
+            assert applied.parts == {"runs": {tier_part("NC", 0, 3, 3, origin="c", seq=13, ordinal=0): True}}
+            assert _files(store, "runs")[merged.into] == after[merged.into]
             expected = _sorted(db.execute("SELECT * FROM runs").fetch_arrow_table().cast(RUN_SCHEMA), _RUN_KEY)
             assert _sorted(_version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(expected)
         finally:
