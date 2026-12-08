@@ -116,7 +116,12 @@ def _parsed(data: bytes, types: Mapping[str, Any]) -> Any:
         io.BytesIO(data),
         read_options=pa_csv.ReadOptions(column_names=list(types)),
         convert_options=pa_csv.ConvertOptions(
-            column_types=dict(types), strings_can_be_null=True, quoted_strings_can_be_null=False
+            column_types=dict(types),
+            strings_can_be_null=True,
+            quoted_strings_can_be_null=False,
+            # the database's text form of a boolean
+            true_values=["t"],
+            false_values=["f"],
         ),
     )
 
@@ -165,7 +170,7 @@ async def db(db_container: str) -> AsyncIterator[_Db]:
         await conn.execute(
             f'INSERT INTO "{_DECISIONS.name}" (state, tbl, grp, model, rule, instant, run_id, kept, rule_version, '
             "decided_by, epoch, gone) "
-            f"SELECT 's' || lpad(s::text, 2, '0'), '{_FEED}', 'pres', 'm1', 1, {_T0} + r * 60000000, r, "
+            f"SELECT 's' || lpad(s::text, 2, '0'), '{_FEED}', 'pres', 'm1', 1, {_T0} + r::bigint * 60000000, r, "
             f"r > {_RUNS - _KEPT_RUNS}, 1, 'load:1', 1, false "
             f"FROM generate_series(1, {_STATES}) s, generate_series(1, {_RUNS}) r"
         )

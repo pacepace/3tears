@@ -132,7 +132,7 @@ async def pool(db_container: str) -> AsyncIterator[asyncpg.Pool]:
         )
         await made.execute(
             f"INSERT INTO {_FEED} SELECT 's' || lpad(s::text, 2, '0'), 'g' || lpad(g::text, 2, '0'), "
-            f"g * 1000 + r, q, {_T0} + r * 900000000, q "
+            f"g * 1000 + r, q, {_T0} + r::bigint * 900000000, q "
             f"FROM generate_series(1, {_STATES}) AS s, generate_series(1, {_GROUPS}) AS g, "
             f"generate_series(1, {_RUNS}) AS r, generate_series(1, {_ROWS_A_RUN}) AS q"
         )

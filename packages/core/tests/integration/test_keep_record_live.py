@@ -66,7 +66,7 @@ async def pool(db_container: str) -> AsyncIterator[asyncpg.Pool]:
             f'INSERT INTO "{_DECISIONS.name}" (state, tbl, grp, model, rule, instant, run_id, kept, rule_version, '
             "decided_by, epoch, gone) "
             "SELECT 's' || lpad(s::text, 2, '0'), 't' || t, 'g' || lpad(g::text, 2, '0'), 'm1', 1, "
-            "1762300800000000 + r * 60000000, r, r % 4 = 0, 1, 'load:1', 1, false "
+            "1762300800000000 + r::bigint * 60000000, r, r % 4 = 0, 1, 'load:1', 1, false "
             f"FROM generate_series(1, {_STATES}) AS s, generate_series(1, {_TABLES}) AS t, "
             f"generate_series(1, {_GROUPS}) AS g, generate_series(1, {_RUNS}) AS r"
         )
