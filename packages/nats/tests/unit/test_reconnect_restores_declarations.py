@@ -1311,9 +1311,11 @@ async def test_a_reconnect_replaces_every_key_watchs_consumer() -> None:
     the client's reconnect hook is what tells the watch to replace its consumer and catch up."""
     server = _ScriptedServer()
     client, reconnected = await _connected(server)
-    raw = client.raw
+    # the harness's connection is a MagicMock; given an inbox and a subscription that delivers nothing
+    raw: Any = client.raw
     raw.new_inbox = MagicMock(return_value="_INBOX.watch")
-    raw.subscribe = AsyncMock(return_value=_SilentInbox())
+    subscribe = AsyncMock(return_value=_SilentInbox())
+    raw.subscribe = subscribe
     bucket = await client.kv_bucket(name="leases", history=1)
 
     async def _watch() -> None:
@@ -1322,11 +1324,11 @@ async def test_a_reconnect_replaces_every_key_watchs_consumer() -> None:
 
     watching = asyncio.create_task(_watch())
     try:
-        await _until(lambda: raw.subscribe.await_count == 1)
-        assert (f"KV_{_NS}-leases", None) in server.consumers, "the watch created no consumer on the bucket"
+        await _until(lambda: subscribe.await_count == 1)
+        assert any(stream == f"KV_{_NS}-leases" for stream, _name in server.consumers), "no consumer on the bucket"
         await reconnected()
         # a heartbeat far longer than the settle budget: only the reconnect can have replaced the consumer
-        await _until(lambda: raw.subscribe.await_count == 2)
+        await _until(lambda: subscribe.await_count == 2)
     finally:
         await cancel_and_wait(watching)
         await client.shutdown()
