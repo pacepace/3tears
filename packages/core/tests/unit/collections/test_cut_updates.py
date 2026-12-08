@@ -233,7 +233,7 @@ class _Volume:
         return _CountingWriter(self.root, workers=self.writing, handoff=self.store)
 
     def lease(self, pod: str) -> KVLease:
-        return KVLease(None, bucket=cast(KvBucketLike, self.bucket), pod_id=pod)
+        return KVLease(None, bucket=cast(KvBucketLike, self.bucket), pod_id=pod, expire_entries=True)
 
     def commit(self, table: str, delta: Any, *, gap: bool = False) -> str:
         """a pipeline commit: its delta file, its epoch record, and the writer's fold into the durable lists (the

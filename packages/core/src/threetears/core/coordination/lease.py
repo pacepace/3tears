@@ -995,6 +995,18 @@ class KVLease:
         """
         return self._pod_id
 
+    @property
+    def expires_entries(self) -> bool:
+        """whether every entry is written with a NATS per-key TTL equal to the lease's (``expire_entries``), so a
+        holder that stops renewing loses the KEY at the server, and a watcher of the key hears it go (with the
+        bucket's limit markers on). A primitive whose readers watch its keys refuses a lease without it
+        (:class:`threetears.core.collections.cut_claims.CutClaims`).
+
+        :return: True when entries expire at the server
+        :rtype: bool
+        """
+        return self._expire_entries
+
     @staticmethod
     def _default_bucket_name() -> str:
         """the bucket-name SUFFIX this lease opens by default.
@@ -1583,7 +1595,10 @@ class KVLease:
         if revision <= 0:
             # no revision proves the entry is this handle's own (one of its holder's other handles may
             # have taken the key since): an unfenced removal could take a successor's lease, so the
-            # entry is left to lapse by its TTL
+            # entry is left to lapse by its TTL. With ``expire_entries`` it lapses AT THE SERVER (its
+            # per-key TTL), and a watcher of the key hears it go by the bucket's MaxAge marker: a cut's
+            # claim released this way is heard ended by every replica that skipped it (cut_claims,
+            # landed_cuts). Without it the key stays until another holder reclaims it
             log.info(
                 "KVLease: the release of %s holds no revision to fence its delete on; it is left to lapse by its TTL",
                 handle.key,
@@ -1600,7 +1615,8 @@ class KVLease:
         deleted = await bucket.delete(key=handle.key, revision=revision, marker_ttl=self._released_marker_ttl)
         if not deleted:
             # a write landed after the read: another holder's, or a renewal of this one's that is not
-            # recognisably its own -- either way not provably this holder's to delete
+            # recognisably its own -- either way not provably this holder's to delete. Left to lapse,
+            # and with ``expire_entries`` it lapses at the server and is heard, as the release above
             log.info(
                 "KVLease: the entry %s moved on before its release could delete it; it is left to lapse by its TTL",
                 handle.key,

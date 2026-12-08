@@ -44,6 +44,14 @@ standing to make a full from.
 
 Nothing about a cut is held in this module's memory, so a restarted pod, or a second replica, reads the same position.
 
+**A claim's key expires at the server.** :class:`CutClaims` refuses a lease that does not write its keys with a NATS
+per-key TTL (``KVLease(expire_entries=True)``): a holder that dies stops renewing, and its key leaves NATS one TTL
+later, where every replica watching the set's claims hears it go (with the bucket's limit markers on: the hub declares
+``leases`` with ``subject_delete_marker_ttl``) and the take-over is 3tears' (:mod:`~threetears.core.collections.
+landed_cuts`). Without it the key of a dead holder stays in NATS, read as stale only by the next claim of the same cut,
+and nothing watching the key is ever told. Decided here, not by each consumer, so no consumer can get it wrong (the
+owner, 2026-12-08: all of this lives in 3tears on its key-watch, lease and claim parts).
+
 **Several at once** (:meth:`CutClaims.advance_behind`): the cuts that are behind are tried in the order given, at most
 ``concurrency`` held at once in this pod. A cut is claimed only when a slot is free, so this pod never sits on a lease it
 is not working under. A cut another pod holds is skipped, and tried again on the next pass; a holder that died loses its
@@ -272,7 +280,8 @@ class CutClaims:
     """claims cuts for this pod and advances the ones it holds. It keeps nothing about any cut: every position is read
     from the listing, every claim is the lease's.
 
-    :param lease: the pod's lease over its leases bucket (the pod's ``HeadStartLease``, keyed under its own scope)
+    :param lease: the pod's lease over its leases bucket (keyed under its own scope), writing its keys with a NATS
+        per-key TTL (``KVLease(..., expire_entries=True)``; the module's "A claim's key expires at the server")
     :ptype lease: KVLease
     :param listing: the 3tears file-set writer over the volume the cuts' files are listed on; where a cut stands is
         read through it (:meth:`~threetears.core.collections.file_sets.FileSetWriter.live_positions`)
@@ -285,6 +294,7 @@ class CutClaims:
     :ptype renew_every: timedelta
     :param key_prefix: the lease keys' leading token (:data:`CUT_LEASE_PREFIX`)
     :ptype key_prefix: str
+    :raises ValueError: when ``lease`` does not write its keys with a per-key TTL
     """
 
     def __init__(
@@ -297,6 +307,13 @@ class CutClaims:
         renew_every: timedelta = CUT_LEASE_RENEW_EVERY,
         key_prefix: str = CUT_LEASE_PREFIX,
     ) -> None:
+        if not lease.expires_entries:
+            raise ValueError(
+                "a cut's claim needs a lease whose keys expire at the server, so a dead holder's key leaves NATS and "
+                "the replicas watching the set's claims hear it go: build the lease with KVLease(..., "
+                "expire_entries=True) over a bucket that allows per-key TTLs (every bucket 3tears declares does), "
+                "and have the bucket's declarer turn on its limit markers (ensure_kv_bucket(subject_delete_marker_ttl=))"
+            )
         self._lease = lease
         self._listing = listing
         self._advance = advance

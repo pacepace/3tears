@@ -233,7 +233,7 @@ async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) ->
     with shop.store.lease(version):
         return await update_set(
             positions,
-            KVLease(None, bucket=leases, pod_id="pod-a"),
+            KVLease(None, bucket=leases, pod_id="pod-a", expire_entries=True),
             shop.writer,
             at,
             [cut_spec(region) for region in REGIONS],

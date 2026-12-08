@@ -112,7 +112,7 @@ async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) ->
     with shop.store.lease(version):
         return await update_set(
             positions,
-            KVLease(None, bucket=leases, pod_id="pod-a"),
+            KVLease(None, bucket=leases, pod_id="pod-a", expire_entries=True),
             shop.writer,
             at,
             [cut_spec(region) for region in REGIONS],
@@ -135,6 +135,9 @@ rows; 10 rows read (5 key rows and 5 copy rows); 1 copy part mapped; 1 delta fil
 bytes under 1/500 of the cut's whole file (726 times smaller when measured). With two processes on one cut, one
 writes and the other reads nothing (`Outcome.HELD_ELSEWHERE`). `update_cuts` and `update_cut` run the same pass
 over named cuts, without the set's position.
+
+The claims' lease must write its keys with a per-key TTL (`expire_entries=True`; `CutClaims` refuses one without it),
+so a dead holder's key leaves NATS and a replica watching the set's claims hears it go.
 
 ## Read a copy by key
 
