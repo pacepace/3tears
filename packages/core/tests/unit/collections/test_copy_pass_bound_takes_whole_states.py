@@ -20,11 +20,13 @@ its epoch is reached) read one load in one table and not the other. The contract
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 
 pytest.importorskip("pyarrow")
 pytest.importorskip("duckdb")
@@ -334,3 +336,75 @@ async def test_a_state_held_back_as_keys_with_a_newer_change_in_its_file_is_take
         assert staged or now == applied, f"a pass staged nothing and still applied a change: {seen}"
         applied = now
     assert sum(world.l3.statements.values()) == 0, world.l3.statements
+
+
+async def test_a_pass_past_the_bound_that_stages_nothing_publishes_nothing_and_waits(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a pass that holds states back for the bound and stages nothing publishes a change, raises the mark or
+    asks for the next pass itself: then any way of reaching that pass spins, an empty change twice a second, as local
+    run 18 did (2026-12-08, ``diagnosis-copy-spins-past-bound-run18``). The plan is made to choose no state, which no
+    input reaches since the plan takes the oldest state alone when it would take nothing; TX is held back as keys
+    heard with a newer change in its file, as in the run. The pass must say TX is left for the bound (never held by a
+    write), warn, count it, and wait: one pass for one poke, then the next only when something is heard."""
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", 5)
+    world = World(_volume, workers=HereWorkers())
+    await world.started([])
+    world.write(SNAPS, [*geos("IL", 100, 4, 10), *geos("TX", 200, 4, 10)])
+    await world.follower.catch_up()
+    assert world.copy(SNAPS) == sorted(geos("IL", 100, 4, 10)), "the first pass applies IL alone"
+    world.write(SNAPS, geos("TX", 200, 4, 50))
+
+    def chooses_nothing(self: Any, *args: Any, **kwargs: Any) -> tuple[set[str], dict[str, Any], set[str]]:
+        return set(), {}, set()
+
+    monkeypatch.setattr(copy_follower.CopyFollower, "_whole_states", chooses_nothing)
+    applies: list[int | None] = []
+    apply_staged = world.published.apply_staged
+
+    async def counted_apply(changes: Any, *, mark: int | None = None) -> int:
+        applies.append(mark)
+        return await apply_staged(changes, mark=mark)
+
+    monkeypatch.setattr(world.published, "apply_staged", counted_apply)
+    passes = {"n": 0}
+    catch_up = world.follower.catch_up
+
+    async def counted_pass() -> bool:
+        passes["n"] += 1
+        return await catch_up()
+
+    monkeypatch.setattr(world.follower, "catch_up", counted_pass)
+    applied = world.follower.status().applied
+    stamp = world.follower.stamp
+    counted = REGISTRY.get_sample_value("copy_follower_bound_passes_staged_nothing_total") or 0.0
+    caplog.set_level(logging.WARNING, logger=copy_follower.log.name)
+
+    running = asyncio.create_task(world.follower.run())
+    try:
+        world.follower.poke()
+        async with asyncio.timeout(10):
+            while not passes["n"]:
+                await asyncio.sleep(0.01)
+        # a self-poke runs the next pass within milliseconds; none may come
+        await asyncio.sleep(0.5)
+        assert passes["n"] == 1, f"the pass that staged nothing asked for {passes['n'] - 1} more"
+        assert applies == [], f"a pass that staged nothing applied a change: marks {applies}"
+        assert world.follower.status().applied == applied, world.follower.status()
+        assert world.follower.status().failures == 0, world.follower.status()
+        assert world.follower.stamp.epochs == stamp.epochs, (stamp, world.follower.stamp)
+        detail = world.follower.status().detail
+        assert "1 left for the next pass (backlog bound)" in detail, detail
+        assert "held by a write" not in detail, detail
+        warned = [r for r in caplog.records if r.levelno == logging.WARNING and "staged nothing" in r.getMessage()]
+        assert len(warned) == 1, [r.getMessage() for r in caplog.records]
+        assert REGISTRY.get_sample_value("copy_follower_bound_passes_staged_nothing_total") == counted + 1
+        # something heard wakes it again
+        world.follower.poke()
+        async with asyncio.timeout(10):
+            while passes["n"] < 2:
+                await asyncio.sleep(0.01)
+    finally:
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
