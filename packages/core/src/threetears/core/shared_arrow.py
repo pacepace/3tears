@@ -5075,15 +5075,124 @@ def private_bytes() -> int:
     :rtype: int
     """
     try:
-        with open("/proc/self/status") as status:
-            for line in status:
-                if line.startswith("RssAnon:"):
-                    return int(line.split()[1]) * 1024
+        reader = _StatusReader()
     except OSError:
         # NOSILENT: no /proc: the peak below
         pass
+    else:
+        try:
+            found = reader.private_bytes()
+        finally:
+            reader.close()
+        if found is not None:
+            return found
     peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     return peak if os.uname().sysname == "Darwin" else peak * 1024
+
+
+#: the status file a Linux process reads its own private memory from (:func:`private_bytes`)
+_STATUS_PATH: Final = "/proc/self/status"
+
+#: the field of :data:`_STATUS_PATH` that is the process's private memory, in KiB
+_RSS_ANON: Final = b"RssAnon:"
+
+#: how much of :data:`_STATUS_PATH` is read: only what comes before ``RssAnon`` matters, and that is the name (64
+#: escaped bytes at most), a dozen ids and sizes, and the supplementary groups: about 600 bytes with a few groups
+#: (the whole file is about 1.4 KiB; ``Cpus_allowed`` and ``Mems_allowed``, which grow with a big machine, come
+#: after it). 4 KiB leaves room for about 300 groups; past that the text read finds it (:meth:`_StatusReader.private_bytes`)
+_STATUS_BYTES: Final = 4096
+
+
+def _rss_anon_kib(status: bytes | bytearray, length: int) -> int | None:
+    """the ``RssAnon`` figure in the first ``length`` bytes of a status file's text, parsed where it lies: no line, no
+    slice, no string made (:class:`_StatusReader`'s why).
+
+    :param status: the status file's bytes, as read
+    :ptype status: bytes | bytearray
+    :param length: how many of them were read
+    :ptype length: int
+    :return: KiB; None when the field is not there, or its digits run to ``length`` (it may go on past what was read)
+    :rtype: int | None
+    """
+    at = status.find(_RSS_ANON, 0, length)
+    if at < 0:
+        return None
+    index = at + len(_RSS_ANON)
+    while index < length and status[index] in b" \t":
+        index += 1
+    kib = 0
+    digits = 0
+    while index < length and 0x30 <= status[index] <= 0x39:
+        kib = kib * 10 + status[index] - 0x30
+        digits += 1
+        index += 1
+    if digits == 0 or index >= length:
+        return None
+    return kib
+
+
+class _StatusReader:
+    """reads this process's ``RssAnon`` from :data:`_STATUS_PATH` again and again with nothing of size allocated on
+    the Python heap per read: the file opened once (``os.open``, no Python buffer) and read into one small buffer
+    made here, parsed where it lies (:func:`_rss_anon_kib`).
+
+    Why: :class:`_PrivatePeak` reads it every 20 ms on a thread while a job runs, and a worker made with
+    ``trace_allocations=True`` counts a job's allocations with ``tracemalloc``, which traces every thread. A text-mode
+    ``open`` makes a 131,072-byte read buffer on Python 3.14 (``io.DEFAULT_BUFFER_SIZE``) and its decoder 8 KiB more:
+    an idle 0.2 s job reported 142,385 bytes allocated on a Linux test host, and on a loaded one a 147,606-byte job
+    that took over 20 ms reported 213,548 against its test's 200,896 bound (``test_cut_updates``' night-size
+    five-key change, 2026-12-08). Read this way, the same idle job reports 1,528 bytes, all but about 80 of them the
+    job harness's own (``test_shared_arrow_private_peak``).
+
+    :raises OSError: there is no :data:`_STATUS_PATH` (no ``/proc``)
+    """
+
+    __slots__ = ("_buffer", "_fd", "_whole")
+
+    def __init__(self) -> None:
+        self._fd: int | None = os.open(_STATUS_PATH, os.O_RDONLY | os.O_CLOEXEC)
+        self._buffer = bytearray(_STATUS_BYTES)
+        #: the buffer as a read writes into it: made once, so a read makes no view of its own
+        self._whole = memoryview(self._buffer)
+
+    def private_bytes(self) -> int | None:
+        """the process's private memory now.
+
+        :return: bytes; None when the file has no ``RssAnon`` (a kernel before 4.5)
+        :rtype: int | None
+        """
+        if self._fd is None:
+            raise ValueError("the status reader is closed")
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        length = 0
+        # one read returns the whole file (the kernel makes it whole and copies out what fits); a short one is read on
+        while length < _STATUS_BYTES:
+            got = os.readinto(self._fd, self._whole[length:] if length else self._whole)
+            if got == 0:
+                break
+            length += got
+        kib = _rss_anon_kib(self._buffer, length)
+        if kib is not None:
+            return kib * 1024
+        if length < _STATUS_BYTES:
+            return None
+        # past the buffer (hundreds of supplementary groups): the text read, which allocates, finds it
+        with open(_STATUS_PATH) as status:
+            for line in status:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) * 1024
+        return None
+
+    def close(self) -> None:
+        """close the file; again, nothing.
+
+        :return: nothing
+        :rtype: None
+        """
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            self._whole.release()
+            os.close(fd)
 
 
 #: how often a worker samples its private memory while a job runs (:class:`_PrivatePeak`), seconds
@@ -5100,6 +5209,10 @@ class _PrivatePeak:
     of lsf_projections (7.9M rows) reached 9.1 GiB of private memory within 30 s (per-second ``/proc`` sampling),
     against its 2 GiB bound, and the pod hit its 24 GiB limit before any judgment ran.
 
+    Its samples allocate nothing of size on the Python heap (:class:`_StatusReader`: the file opened and its buffer
+    made here, before the job's meter starts), so a worker that traces what a job allocates does not count the
+    sampler's reads as the job's: a text-mode read made 142,385 bytes of an idle 0.2 s job's figure on Linux.
+
     :param limit: the private bytes past which the job is said at WARNING as it crosses (once a job); None says none
     :ptype limit: int | None
     """
@@ -5107,17 +5220,28 @@ class _PrivatePeak:
     def __init__(self, limit: int | None = None) -> None:
         self._limit = limit
         self._stop = threading.Event()
-        #: written only by the sampling thread until it is joined (:meth:`peak`), then read
-        self._seen = private_bytes()
+        self._reader: _StatusReader | None = None
         self._thread: threading.Thread | None = None
-        if os.path.exists("/proc/self/status"):
+        try:
+            self._reader = _StatusReader()
+        except OSError:
+            # NOSILENT: no /proc: no sampler; the process's peak, read at the end, already is a peak
+            pass
+        #: written only by the sampling thread until it is joined (:meth:`peak`), then read
+        self._seen = self._now()
+        if self._reader is not None:
             self._thread = threading.Thread(target=self._sample, name="private-peak", daemon=True)
             self._thread.start()
+
+    def _now(self) -> int:
+        """the private memory now: read with the open file where there is one, else as :func:`private_bytes` does."""
+        found = None if self._reader is None else self._reader.private_bytes()
+        return private_bytes() if found is None else found
 
     def _sample(self) -> None:
         said = False
         while not self._stop.wait(_PEAK_SAMPLE_SECONDS):
-            now = private_bytes()
+            now = self._now()
             if now > self._seen:
                 self._seen = now
             if not said and self._limit is not None and now > self._limit:
@@ -5128,15 +5252,33 @@ class _PrivatePeak:
                 )
 
     def peak(self) -> int:
-        """stop sampling: the most private memory seen, the end's own among it.
+        """stop sampling: the most private memory seen, the end's own among it; the status file closed.
 
         :return: bytes
         :rtype: int
         """
+        self._stop_sampling()
+        try:
+            return max(self._seen, self._now())
+        finally:
+            self.close()
+
+    def _stop_sampling(self) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
-        return max(self._seen, private_bytes())
+
+    def close(self) -> None:
+        """stop sampling and close the status file, if :meth:`peak` has not (the job's run ended some other way);
+        again, nothing.
+
+        :return: nothing
+        :rtype: None
+        """
+        self._stop_sampling()
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
 
 
 def _run_job(
@@ -5176,22 +5318,27 @@ def _run_job(
     error: BaseException | None = None
     hits, misses = _KEPT_VERSIONS.counts()
     watch = _PrivatePeak(private_limit)
-    # after the sampler starts, so its reading of the start is not the job's; its samples' CPU is (tens of
-    # microseconds every 20 ms)
-    meter = JobMeter()
     try:
-        with contextlib.ExitStack() as held:
-            tables = None if handed is None else held.enter_context(handed.mapped())
-            mapped = None if version is None else held.enter_context(read_version(root, version))
-            value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
-    except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
-        contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
-        # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
-        error = sendable_error(exc)
-    cost = meter.ended()
-    after_hits, after_misses = _KEPT_VERSIONS.counts()
-    # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
-    return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses), cost
+        # after the sampler starts, so its reading of the start (its file opened, its buffer made) is not the job's;
+        # its samples' CPU is (tens of microseconds every 20 ms)
+        meter = JobMeter()
+        try:
+            with contextlib.ExitStack() as held:
+                tables = None if handed is None else held.enter_context(handed.mapped())
+                mapped = None if version is None else held.enter_context(read_version(root, version))
+                value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
+        except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
+            contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
+            # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
+            error = sendable_error(exc)
+        cost = meter.ended()
+        after_hits, after_misses = _KEPT_VERSIONS.counts()
+        # the job's peak, sampled while it ran: what the pool judges the worker by (_PrivatePeak's why)
+        peak = watch.peak()
+    finally:
+        # whatever ended the run (past the job's own errors too), the sampler stops and its file is closed
+        watch.close()
+    return value, error, peak, os.getpid(), (after_hits - hits, after_misses - misses), cost
 
 
 def _process_exists(pid: int) -> bool:
