@@ -141,6 +141,7 @@ __all__ = [
     "SET_POSITION_PREFIX",
     "CannotAdvance",
     "CannotAdvanceKind",
+    "ComputedTables",
     "CutUpdate",
     "CutWrite",
     "SetUpdate",
@@ -371,9 +372,11 @@ async def _write(
     moved: MovedKeys,
     rows: MovedRows,
     choice: VersionChoice,
+    computed: ComputedTables | None = None,
 ) -> tuple[FileSetVersion, CutPosition]:
     """the cut's next version: its rows lent to the writer, its positions the listing's and the moved keys'; its number
-    and time the caller's when it gives them (:class:`VersionChoice`).
+    and time the caller's when it gives them (:class:`VersionChoice`); the caller's computed tables with them
+    (:attr:`VersionChoice.computed`).
 
     :raises LookupError: when the cut's listing went between the claim's read and this one
     """
@@ -387,8 +390,15 @@ async def _write(
     upserts, deletes, cleared = _changes(rows)
     number = int(live["version"]) + 1 if choice.version is None else choice.version
     data_time = at.data_time if choice.data_time is None else await choice.data_time(upserts)
+    written = spec
+    if computed is not None:
+        # the caller's computed tables ride in the same version as the source rows: each group it recomputed is its
+        # prefix cleared and its whole new rows written (a reader applies the clears before the rows)
+        upserts = {**upserts, **computed.rows}
+        cleared = {**cleared, **{name: tuple(prefixes) for name, prefixes in computed.cleared.items()}}
+        written = spec if computed.spec is None else computed.spec
     record = await writer.write_version(
-        spec,
+        written,
         number,
         upserts,
         deletes,
@@ -454,10 +464,17 @@ async def _pass(
                 own_read=start is not None,
             )
         elif not answer.cannot_advance:
-            rows = await moved_rows(made.pool, moved, spec, at.copy, every=at.every)
+            rows = await moved_rows(made.pool, moved, _source_spec(spec, moved, chosen), at.copy, every=at.every)
             answer = _decided(cut, rows)
+        computed: ComputedTables | None = None
+        if chosen.computed is not None and answer.wrote in (Wrote.WRITTEN, Wrote.NOTHING_MOVED):
+            # asked once the source rows are known and nothing stops the version: a caller's failure raises, and
+            # nothing is written for the cut
+            computed = await chosen.computed(moved)
+            if computed.rows or computed.cleared:
+                answer = replace(answer, wrote=Wrote.WRITTEN)
         if answer.wrote is Wrote.WRITTEN and rows is not None:
-            record, reached = await _write(at, writer, spec, standing, moved, rows, chosen)
+            record, reached = await _write(at, writer, spec, standing, moved, rows, chosen, computed)
             files, written = _sizes(record)
             costs = made.costs(
                 counted,
@@ -519,6 +536,43 @@ class VersionChoice:
     version: int | None = None
     data_time: Callable[[Mapping[str, SegmentRows]], Awaitable[datetime]] | None = None
     whole_on_reset: bool = False
+    computed: Callable[[MovedKeys], Awaitable[ComputedTables]] | None = None
+    """the caller's computed tables of the version (:class:`ComputedTables`), asked with the pass's moved keys once the
+    source rows are read, when nothing stops the version (no table that cannot advance, no reset written whole). Its
+    tables are the spec's tables that are not among the pass's sources: the copy is never read for them. A caller's
+    error raises out of the pass, nothing written. None for none (the default)"""
+
+
+@dataclass(frozen=True, slots=True)
+class ComputedTables:
+    """what a caller computed from a pass's moved keys, written in the same version as the source rows: each group it
+    recomputed replaced whole, its prefix cleared and its whole new rows written (a group left with no row is a clear
+    with no row).
+
+    WHY (reports, 2026-12-07, the owner's ruling 1 on the browser's fulls, "computed panels ship as group
+    replacements"): a table computed from the sources (a panel's rows per race) has no key the pipeline's changed-key
+    lists name, so the caller finds the groups the moved keys touch, recomputes those alone, and ships each whole. In
+    the source rows' version, so a reader never sees one without the other, and the cut's recorded position covers
+    both: a restarted caller recomputes only the groups changed since.
+
+    :ivar rows: table -> the recomputed groups' rows (``pyarrow.Table`` or :class:`SegmentRows`, lent by the caller and
+        released by it once the pass returns)
+    :ivar cleared: table -> the recomputed groups' prefixes (``write_version(cleared=)``'s form: the key's first
+        columns, one prefix a row)
+    :ivar spec: the cut's files as written, when the computed tables' columns are known only once computed; None for
+        the spec the pass was given
+    """
+
+    rows: Mapping[str, pa.Table | SegmentRows] = EMPTY
+    cleared: Mapping[str, Sequence[pa.Table | SegmentRows]] = EMPTY
+    spec: FileSetSpec | None = None
+
+
+def _source_spec(spec: FileSetSpec, moved: MovedKeys, choice: VersionChoice) -> FileSetSpec:
+    """the spec's tables the copy is read for: with a caller's computed tables, the pass's sources alone."""
+    if choice.computed is None:
+        return spec
+    return replace(spec, tables={name: table for name, table in spec.tables.items() if name in moved.tables})
 
 
 def _resets(moved: MovedKeys) -> bool:
