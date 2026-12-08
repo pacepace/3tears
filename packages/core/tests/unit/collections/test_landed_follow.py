@@ -14,12 +14,16 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 from packages.core.tests.unit.collections.landed_world import SET, Replica, World, cut, following, until, world
 from threetears.core.collections.cut_claims import CutClaims, CutKey, cut_lease_key
 from threetears.core.collections.landed_cuts import LandedFollow
+from threetears.core.testing.kv import FakeNatsClient
+from threetears.nats.errors import KvConfigMismatch
+from threetears.nats.kv import KvBucketLike
 
 _WANTED = {"items": "i:2"}
 _TTL = timedelta(seconds=30)
@@ -218,6 +222,17 @@ async def test_a_holder_that_lands_short_of_what_the_skipper_wanted_hands_the_cu
     assert b.landed == [(cut("TX"), 1)] and b.reclaimed == [cut("TX")]
     assert b.ended(cut("TX")) == ["held_elsewhere", "advanced"] and b.advanced == [cut("TX")]
     assert await at.note(cut("TX")) == 2
+
+
+async def test_a_follow_over_a_leases_bucket_without_limit_markers_is_refused_at_start_saying_how_to_fix(
+    tmp_path: Path,
+) -> None:
+    async with world(tmp_path) as at:
+        # bound as a pod binds it, declared without markers: an expired claim would never be heard
+        unmarked = await FakeNatsClient().kv_bucket(name="leases")
+        b = Replica("pod-b", at, bucket=cast(KvBucketLike, unmarked))
+        with pytest.raises(KvConfigMismatch, match=r"subject_delete_marker_ttl="):
+            await asyncio.wait_for(b.follow().run(), timeout=10)
 
 
 async def test_a_follow_of_claims_that_announce_nothing_is_refused(tmp_path: Path) -> None:

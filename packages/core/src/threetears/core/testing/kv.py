@@ -702,6 +702,16 @@ class FakeKvBucket:
         """
         return self._marker_ttl
 
+    async def limit_marker_ttl(self) -> timedelta | None:
+        """the lifetime of the server's limit markers on this bucket, as the server would report it now
+        (:meth:`threetears.nats.NatsKvBucket.limit_marker_ttl`); ``None`` when it places none.
+
+        :return: the marker lifetime, or ``None``
+        :rtype: timedelta | None
+        """
+        await self._arrive()
+        return self._marker_ttl
+
     def _expiry(self, ttl: timedelta | None) -> timedelta | None:
         """the bucket-clock removal time for an entry written now with ``ttl``.
 

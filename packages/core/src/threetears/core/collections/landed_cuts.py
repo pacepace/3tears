@@ -71,6 +71,7 @@ from threetears.core.collections.cut_claims import (
     reaches,
 )
 from threetears.core.coordination.lease import LeaseHolding
+from threetears.nats.errors import KvConfigMismatch
 from threetears.nats.kv_watch import KvKeyUpdate, KvPrefixWatching
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
@@ -337,10 +338,13 @@ class LandedFollow:
         :return: nothing; it ends only when cancelled, or raises
         :rtype: None
         :raises TypeError: when the leases bucket cannot watch a prefix (a bucket handle that is not 3tears' own)
+        :raises KvConfigMismatch: when the leases bucket places no limit markers, so a dead holder's expired claim
+            would never be heard
         :raises KvError: when a watch started again fails before it hears anything (a closed NATS connection)
         """
         claims = await self._watching(self._claims.lease)
         notes = await self._watching(self._notes.lease)
+        await self._markers_on(claims, self._claims.lease)
         self._running = True
         try:
             async with asyncio.TaskGroup() as group:
@@ -364,6 +368,21 @@ class LandedFollow:
                 "bucket handle watches one"
             )
         return bucket
+
+    @staticmethod
+    async def _markers_on(bucket: KvPrefixWatching, lease: KVLease) -> None:
+        """refuse a leases bucket without the server's limit markers, at the start: a dead holder's claim then lapses
+        under its per-key TTL with no message, the follow is never told, and the cut waits for the next data change.
+        Checked here, not only where the bucket is declared (the declarer already refuses a server that drops the
+        setting): a process that only binds the bucket reads its stream's configuration with the bind's own
+        ``STREAM.INFO``, which every KV grant carries, so the refusal is in 3tears, not left to each consumer."""
+        if await bucket.limit_marker_ttl() is None:
+            raise KvConfigMismatch(
+                f"the leases bucket {lease.bucket_name!r} places no limit markers, so a claim that expires under a "
+                "dead holder leaves no message and no replica following the set is told: its declarer (the hub) must "
+                "declare it with ensure_kv_bucket(..., subject_delete_marker_ttl=<at least 1 s>) on NATS server "
+                "2.11+; a declaration only turns them on, so redeclaring the live bucket is enough"
+            )
 
     async def _follow(
         self, bucket: KvPrefixWatching, prefix: str, heard: Callable[[str, KvKeyUpdate], Awaitable[None]]

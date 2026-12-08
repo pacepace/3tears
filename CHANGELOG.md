@@ -33,6 +33,10 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   callback fails that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it;
   `LandedCuts.read(cut)` reads a note by key. `file_set_landed_follow_total{event}` (`landed`, `handed_back`,
   `failed`) counts what it did.
+- `LandedFollow.run()` refuses, at its start, a leases bucket that places no limit markers (`KvConfigMismatch`
+  naming `ensure_kv_bucket(subject_delete_marker_ttl=)`): it reads the bucket's live setting with
+  `NatsKvBucket.limit_marker_ttl()`, one `STREAM.INFO`, which every pod's KV grant carries (the bind's own request),
+  so a pod that only binds `leases` is refused too. `KvPrefixWatching` gains `limit_marker_ttl`; the double answers it.
 - `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
   advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
   own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the

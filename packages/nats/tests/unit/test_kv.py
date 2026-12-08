@@ -636,6 +636,28 @@ class TestDateCreated:
         assert len(js.asked) == 1
 
 
+class TestLimitMarkerTtl:
+    """whether the server places limit markers is read from the stream's own config, fresh: one STREAM.INFO."""
+
+    @pytest.mark.asyncio
+    async def test_a_bucket_with_markers_answers_their_lifetime(self) -> None:
+        js = _StreamInfoJetStream(info=MagicMock(config=MagicMock(subject_delete_marker_ttl=5.0)))
+        assert await _bucket_over(js).limit_marker_ttl() == timedelta(seconds=5)
+        assert js.asked == ["KV_3tears-tests"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("unset", [None, 0, 0.0])
+    async def test_a_bucket_without_markers_answers_none(self, unset: float | None) -> None:
+        js = _StreamInfoJetStream(info=MagicMock(config=MagicMock(subject_delete_marker_ttl=unset)))
+        assert await _bucket_over(js).limit_marker_ttl() is None
+
+    @pytest.mark.asyncio
+    async def test_a_failing_stream_info_raises_kverror(self) -> None:
+        js = _StreamInfoJetStream(error=NatsTimeoutError())
+        with pytest.raises(KvError, match="stream info failed"):
+            await _bucket_over(js).limit_marker_ttl()
+
+
 @pytest.mark.asyncio
 async def test_bucket_name_property() -> None:
     bucket, _ = _make_bucket()

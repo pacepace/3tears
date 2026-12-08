@@ -104,7 +104,20 @@ class KvPrefixWatching(Protocol):
     """a bucket that can watch every key under a prefix -- the slice of :class:`~threetears.nats.kv.NatsKvBucket` a
     follower of a family of keys needs (``threetears.core.collections.landed_cuts.LandedFollow`` watches a set's
     claims and landed notes through it). Separate from ``KvBucketLike`` for the reason :class:`KvKeyWatching` is.
+
+    It also answers whether the bucket places the server's limit markers (:meth:`limit_marker_ttl`): a follower that
+    must hear a key expire refuses a bucket without them at its start, where a process that only binds the bucket can
+    still read its stream's configuration (the bind's own ``STREAM.INFO``).
     """
+
+    async def limit_marker_ttl(self) -> timedelta | None:
+        """the lifetime of the markers the server places when a key goes by age (``subject_delete_marker_ttl``), as
+        the server reports it now; ``None`` when it places none, so no watcher is told a key expired.
+
+        :return: the marker lifetime, or ``None``
+        :rtype: timedelta | None
+        """
+        ...
 
     def watch_prefix(
         self,
