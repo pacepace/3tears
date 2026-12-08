@@ -606,6 +606,7 @@ async def read_keyed_arrow(
     columns: Sequence[str | Selected] | None = None,
     where: Sequence[Fragment] = (),
     with_gone: bool = False,
+    index: str | None = None,
 ) -> list[Any]:
     """:func:`read_keyed`, each statement's answer one Arrow table: the same statements, the rows never Python
     objects (the rail's proxy parses its reply off the interpreter lock).
@@ -633,9 +634,14 @@ async def read_keyed_arrow(
         version and gone marker, a stamped one's gone rows too. Quiet-time cleanup alone, which reads the versions it
         removes (:mod:`~threetears.core.collections.quiet_cleanup`); every other read sees live rows alone
     :ptype with_gone: bool
+    :param index: the index the table is read by, named to YugabyteDB's planner beside the join hint
+        (:func:`~threetears.interfaces.keyed.keys.index_scan_hint`; PostgreSQL reads it as a comment); None leaves it
+        the planner's choice. With ``with_gone`` alone (a versioned table's newest versions carry no hint): quiet
+        cleanup's read of a page's versions by the primary key
+    :ptype index: str | None
     :return: one ``pyarrow.Table`` a statement, in the order read
     :rtype: list[pyarrow.Table]
-    :raises ValueError: as :func:`read_keyed`
+    :raises ValueError: as :func:`read_keyed`, or for an ``index`` named on a versioned table's newest versions
     :raises KeyTooWide: when one key alone reaches ``row_cap``
     """
     binder = binder_for(conn, keys)
@@ -651,6 +657,7 @@ async def read_keyed_arrow(
         tuple(where) if with_gone else live_only(conn, table, where),
         binder,
         newest,
+        index,
     )
     natively = binds_native_arrays(conn)
     # asked only where it changes the statement, as read_keyed asks it
