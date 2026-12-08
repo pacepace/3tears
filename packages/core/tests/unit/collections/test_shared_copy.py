@@ -336,7 +336,12 @@ class TestTheVersionEqualsDuckDB:
             assert merged is not None
             # the lowest level due, the first scope by name: NC's runs 1-10, its newest (12) and 11 left alone
             assert (merged.table, merged.into) == ("runs", tier_part("NC", 1, 1, 10))
-            assert merged.parts == tuple(tier_part("NC", 0, run, run) for run in range(1, 11))
+            # run 1 makes NC's first part (a new state, placed as before); each later run is one NC never held, so it
+            # lands in its change's arrival part, marked with that change's publish (owner's ruling, 2026-12-07)
+            assert merged.parts == (
+                tier_part("NC", 0, 1, 1),
+                *(tier_part("NC", 0, run, run, origin="c", seq=run - 1, ordinal=0) for run in range(2, 11)),
+            )
             after = _files(store, "runs")
             assert sorted(set(after) - set(before)) == [merged.into]
             assert all(after[part] == before[part] for part in after if part != merged.into)

@@ -202,11 +202,14 @@ async def test_a_state_with_a_part_carrying_no_run_list_is_routed_by_range_as_be
         await backend.close()
 
 
-async def test_a_key_its_state_does_not_hold_is_placed_as_before(store: SharedArrowStore, lines: _Lines) -> None:
-    """Until arrival parts (order C5), a row the run index finds in no part is placed as the copy placed it before: a
-    new key of held run 17 in the range covering it (part 9), a run no part holds in a part of its own. Only part 7 is
-    probed (its list names run 17; the key is not there), and part 9 rewritten. Flips if such a row is dropped, or
-    put in the part probed."""
+async def test_a_key_its_state_does_not_hold_and_a_run_it_never_held_land_in_one_arrival_part(
+    store: SharedArrowStore, lines: _Lines
+) -> None:
+    """A row the run index finds in no part (a new key of held run 17) and a run no part holds (run 60) land together
+    in the change's one arrival part for VA, marked with its publish (c1.0) (owner's ruling, 2026-12-07). Only part 7
+    is probed (its list names run 17; the key is not there); no held part is rewritten. Before C5, part 9 (the range
+    covering run 17) was rewritten too (2 parts read). Flips if such a row is dropped, put in the part probed, or
+    placed by range."""
     held = _seeded(store)
     backend = _backend(store)
     try:
