@@ -35,7 +35,7 @@ from threetears.interfaces.keyed.filters import quote_identifier, quoted_table
 from threetears.interfaces.keyed.keys import VersionedTable, index_scan_hint, newest_lateral, reset_cut
 from threetears.interfaces.keyed.rows import BindKind, _typed_array
 
-__all__ = ["prefix_heads_statement", "prefix_ranges_statement"]
+__all__ = ["among_condition", "prefix_heads_statement", "prefix_ranges_statement"]
 
 #: the alias the heads' first seek (the prefix's last key) reads the table by
 _HEAD: Final = "h"
@@ -182,6 +182,26 @@ def _leading(table: VersionedTable, prefix: Sequence[str], casts: Sequence[str],
     if len(casts) != width or len(kinds) != width:
         raise ValueError(f"each of the {width} prefix columns of {table.name!r} has its cast and its bind")
     return width
+
+
+def among_condition(column: str, place: int, cast: str, kind: BindKind) -> str:
+    """``<column> = ANY(<placeholder's array>)``: a later key column held to a bound set of its values.
+
+    The array is spelled by the keyed binder's own rule for ``kind`` (natively, a text array cast whole, or one text
+    split in SQL), so a prefix read's set condition and the batch relations here cannot drift apart.
+
+    :param column: the column, already quoted
+    :ptype column: str
+    :param place: the placeholder's number
+    :ptype place: int
+    :param cast: the column's SQL type
+    :ptype cast: str
+    :param kind: how its values are bound
+    :ptype kind: BindKind
+    :return: the condition's SQL
+    :rtype: str
+    """
+    return f"{column} = ANY({_typed_array(place, cast, kind)})"
 
 
 def _keys_relation(casts: Sequence[str], kinds: Sequence[BindKind], bounds: Sequence[tuple[str, BindKind, str]]) -> str:

@@ -31,7 +31,8 @@ from threetears.core.keyed._filters import binds_native_arrays
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.filters import Fragment
-from threetears.interfaces.keyed.rows import PLAIN_KEYS, KeyBatch, _typed_array
+from threetears.interfaces.keyed.prefix_bounds import among_condition
+from threetears.interfaces.keyed.rows import PLAIN_KEYS, KeyBatch
 
 __all__ = ["read_prefix_pages_arrow"]
 
@@ -153,7 +154,7 @@ def _set_condition(conn: Any, among: KeyBatch) -> Fragment:
     distinct = values.unique().to_pylist() if hasattr(values, "unique") else list(dict.fromkeys(values))
     cast = among.cast(0)
     bound, kind = PLAIN_KEYS.array(distinct, cast, binds_native_arrays(conn))
-    return Fragment(f"{quote_identifier(among.columns[0])} = ANY({_typed_array(1, cast, kind)})", (bound,))
+    return Fragment(among_condition(quote_identifier(among.columns[0]), 1, cast, kind), (bound,))
 
 
 async def _nothing() -> AsyncGenerator[Any, None]:
