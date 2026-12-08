@@ -143,9 +143,11 @@ async def world(tmp_path: Path) -> AsyncIterator[World]:
 
 
 class Replica:
-    """one replica: its lease, writer, notes and claims, the version it holds per cut, and a record of every
-    callback. Its advance writes the cut's next file through the real writer (a delta from a recorded listing, a full
-    otherwise) reaching what it was asked; ``gate`` holds the advance before it writes, ``fail`` makes it raise."""
+    """one replica: its lease, writer, notes and one long-lived claims (built without an advance: each pass gives
+    its own, as a consumer whose work runs only inside its pass does), the version it holds per cut, and a record of
+    every callback. Its advance writes the cut's next file through the real writer (a delta from a recorded listing, a
+    full otherwise) reaching what it was asked; ``gate`` holds the advance before it writes, ``fail`` makes it raise.
+    A cut handed back (``reclaim``) is recorded; the test runs the consumer's next pass (:meth:`next_pass`)."""
 
     def __init__(
         self, name: str, at: World, *, gate: asyncio.Event | None = None, bucket: KvBucketLike | None = None
@@ -163,11 +165,14 @@ class Replica:
         )
         self.writer = at.writer()
         self.notes = LandedCuts(self.lease)
-        self.claims = CutClaims(self.lease, listing=self.writer, advance=self._advance, landed=self.notes)
+        self.claims = CutClaims(self.lease, listing=self.writer, landed=self.notes)
         self.wanted: dict[CutKey, CutPosition] = {}
         self.versions: dict[CutKey, int] = {}
         self.advanced: list[CutKey] = []
         self.landed: list[tuple[CutKey, int]] = []
+        #: every cut the follow handed back, in order; the first ``passed`` of them a pass has claimed again
+        self.reclaimed: list[CutKey] = []
+        self.passed = 0
         self.started = asyncio.Event()
         self.heard = asyncio.Event()
         self.landed_fails = False
@@ -175,7 +180,7 @@ class Replica:
         self.outcomes: list[CutOutcome] = []
         self.claims.on_outcome(self.outcomes.append)
 
-    async def _advance(self, of: CutKey, standing: CutStanding) -> CutPosition:
+    async def advance(self, of: CutKey, standing: CutStanding) -> CutPosition:
         self.advanced.append(of)
         self.started.set()
         if self.gate is not None:
@@ -213,15 +218,21 @@ class Replica:
             raise ConnectionError("the landed chain could not be read")
         self.versions[of] = version
 
-    async def wanted_of(self, of: CutKey) -> CutPosition | None:
-        return self.wanted.get(of)
+    def on_reclaim(self, of: CutKey) -> None:
+        self.reclaimed.append(of)
 
     async def pass_over(self, behind: Mapping[CutKey, CutPosition]) -> None:
         self.wanted = {**self.wanted, **behind}
-        await self.claims.advance_behind(tuple(behind.items()), concurrency=3)
+        await self.claims.advance_behind(tuple(behind.items()), concurrency=3, advance=self.advance)
+
+    async def next_pass(self) -> None:
+        """the consumer's next pass over the cuts handed back, for the positions its copy holds, through the same
+        claims (and so pushed to its follow as each ends)."""
+        handed, self.passed = self.reclaimed[self.passed :], len(self.reclaimed)
+        await self.pass_over({of: self.wanted[of] for of in handed})
 
     def follow(self) -> LandedFollow:
-        return LandedFollow(self.claims, SET, held=self.held, landed=self.on_landed, wanted=self.wanted_of)
+        return LandedFollow(self.claims, SET, held=self.held, landed=self.on_landed, reclaim=self.on_reclaim)
 
     def ended(self, of: CutKey) -> list[str]:
         """what each of this replica's claims of ``of`` came to, in order."""

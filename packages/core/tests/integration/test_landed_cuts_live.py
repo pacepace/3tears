@@ -1,10 +1,11 @@
-"""Integration: a cut's claim held by a holder that died is heard ended on a real server, and the replica that skipped
-the cut takes it over.
+"""Integration: a cut's claim held by a holder that died is heard ended on a real server, the cut is handed back to
+the replica that skipped it, and that replica's next pass claims it.
 
 What the in-memory bucket cannot prove: that a real server (2.11+) expires a claim key written with the lease's
 ``Nats-TTL`` on a ``leases`` bucket declared with limit markers, places its ``MaxAge`` marker, and pushes it to the
-skipper's named prefix consumer; that the skipper's follow reads it as the claim's end; that its claim of the cut then
-lands over the marker; and that the landed note it announces is pushed back to it.
+skipper's named prefix consumer; that the skipper's follow reads it as the claim's end and hands the cut back
+(``reclaim``) once; that the pass's claim of the cut then lands over the marker (a lease ``create`` on a key whose
+latest message is a server ``MaxAge`` marker); and that the landed note it announces is pushed back to it.
 
 Uses the session-scoped ``nats_container`` fixture; a checkout without docker skips cleanly.
 """
@@ -50,7 +51,7 @@ def _rows(version: int) -> pa.Table:
     return pa.table({"item_id": [f"r{version}"], "amount": [version]}, schema=_SCHEMA)
 
 
-async def test_a_dead_holder_s_claim_expires_and_the_skipper_takes_the_cut_over(
+async def test_a_dead_holder_s_claim_expires_the_cut_is_handed_back_and_the_next_pass_claims_it(
     nats_container: str, tmp_path: Path
 ) -> None:
     namespace = f"landed{uuid.uuid4().hex[:6]}"
@@ -96,13 +97,17 @@ async def test_a_dead_holder_s_claim_expires_and_the_skipper_takes_the_cut_over(
                 landed.append((of, version))
                 versions[of] = version
 
-            async def wanted_of(of: CutKey) -> CutPosition | None:
-                return wanted
+            handed_back = asyncio.Event()
+            reclaimed: list[CutKey] = []
 
-            claims = CutClaims(lease, listing=writer, advance=advance, landed=LandedCuts(lease))
+            def reclaim(of: CutKey) -> None:
+                reclaimed.append(of)
+                handed_back.set()
+
+            claims = CutClaims(lease, listing=writer, landed=LandedCuts(lease))
             ended: list[str] = []
             claims.on_outcome(lambda outcome: ended.append(outcome.outcome.value))
-            follow = LandedFollow(claims, _SET, held=held, landed=on_landed, wanted=wanted_of)
+            follow = LandedFollow(claims, _SET, held=held, landed=on_landed, reclaim=reclaim)
             task = asyncio.create_task(follow.run())
             try:
 
@@ -111,21 +116,19 @@ async def test_a_dead_holder_s_claim_expires_and_the_skipper_takes_the_cut_over(
                         await asyncio.sleep(0.05)
 
                 await asyncio.wait_for(caught_up(), _WAIT)
-                (skipped,) = await claims.advance_behind([(cut, wanted)], concurrency=1)
+                (skipped,) = await claims.advance_behind([(cut, wanted)], concurrency=1, advance=advance)
                 assert skipped.outcome.value == "held_elsewhere"
-
-                async def taken_over() -> None:
-                    while len(ended) < 2:
-                        await asyncio.sleep(0.05)
-
-                # nothing renews the dead holder's key: the server expires it, its marker is pushed, the follow claims
-                await asyncio.wait_for(taken_over(), _WAIT)
+                # nothing renews the dead holder's key: the server expires it, its marker is pushed, the cut is handed
+                # back; the replica's next pass claims it
+                await asyncio.wait_for(handed_back.wait(), _WAIT)
+                (taken,) = await claims.advance_behind([(cut, wanted)], concurrency=1, advance=advance)
+                assert taken.outcome.value == "advanced"
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             note = await (await lease.bucket()).get(key=LandedCuts(lease).stored_key(cut))
     finally:
         await workers.close()
-    assert ended == ["held_elsewhere", "advanced"] and advanced == [cut]
+    assert ended == ["held_elsewhere", "advanced"] and advanced == [cut] and reclaimed == [cut]
     assert note == b"1"
     assert landed == [], "the replica was told of a landing it made itself"

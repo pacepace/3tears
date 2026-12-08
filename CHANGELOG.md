@@ -21,18 +21,28 @@ at its own next move. Two parts of the fix, in `threetears.core.collections`:
   `FileSetPositions.version` carries it from `read_live_positions`' one read (not compared by equality).
   `file_set_landed_announced_total{result}` counts the announcements.
 
-- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, wanted=)`: run per set a replica holds. Over two
+- `landed_cuts.LandedFollow(claims, set_name, held=, landed=, reclaim=)`: run per set a replica holds. Over two
   prefix watches (the set's notes and its claims) it calls `landed(cut, version)` when a note is above what `held(cut)`
   answers, and when the claim of a cut this replica skipped ends (released, purged, or expired by the server's
-  `MaxAge` marker) it claims the cut itself through the same `CutClaims`, for the position `wanted(cut)` answers.
-  Renewals are compared in memory (`LeaseHolding.of` reads a pushed entry) and cost nothing; a start replays and
-  compares; a failed watch is started again (doubling delay, as `TableFollower`); a fault in one cut's callback fails
-  that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it.
-  `file_set_landed_follow_total{event}` counts what it did.
+  `MaxAge` marker) short of what the skip wanted, it hands the cut back: `reclaim(cut)`, once per ended claim, and the
+  consumer claims it in its own next pass through the same `CutClaims`. The follow runs none of the consumer's work.
+  "Short" is read, not asked: the cut's listing does not reach the skip's position (`CutOutcome.wanted`), or the note
+  does not name the listed version (a holder that listed and died before announcing; the next pass's claim finds it
+  CURRENT and repairs the note). A normal landing hands nothing back. Renewals are compared in memory
+  (`LeaseHolding.of` reads a pushed entry) and cost nothing; a start replays and compares; a fault in one cut's
+  callback fails that cut loudly and the follow goes on. `CutClaims.on_outcome` pushes each claim's outcome to it;
+  `LandedCuts.read(cut)` reads a note by key. `file_set_landed_follow_total{event}` (`landed`, `handed_back`,
+  `failed`) counts what it did.
+- `CutClaims` takes the advance per call: `claim(cut, wanted, advance=)` and `advance_behind(behind, concurrency=,
+  advance=)`; the constructor no longer takes one. One long-lived `CutClaims` serves a consumer's passes (each with its
+  own advance, the work inside its own pass) and its follow. `CutClaims.listed(cut)` answers the standing and the
+  listed version from one `live.json` read.
 
 **Consumers:** a caller of `CutClaims`, `update_cuts`, `update_cut` or `update_set` builds its claims' lease with
 `expire_entries=True` (reports: the browser files' cut lease), over a bucket whose declarer turns on limit markers
-(the hub: `leases` with `subject_delete_marker_ttl`).
+(the hub: `leases` with `subject_delete_marker_ttl`). A caller of `CutClaims` passes its advance to `claim` /
+`advance_behind` instead of the constructor (reports: `BrowserFiles._claimed` keeps one `CutClaims` and passes each
+move's advance), and a follower gives `reclaim=` (record the cut, wake the next pass) instead of `wanted=`.
 
 ### nats, core testing: a declarer passes limit markers through the KV slice, and the double hears an expired key
 

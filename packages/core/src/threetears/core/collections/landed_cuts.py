@@ -21,17 +21,21 @@ leases bucket (``NatsKvBucket.watch_prefix``: the set's landed notes, and the se
 
 - ``landed(cut, version)`` when a note is above the version the consumer says it holds (``held(cut)``): the consumer
   reads that one cut's listing and hands it to its index. 3tears reads no file for it.
-- when a claim of a cut THIS replica skipped ends -- released (a purge marker), lapsed under a dead holder (the server's
-  ``MaxAge`` marker; ``CutClaims`` requires expiring keys), or gone across a reconnect -- 3tears takes the cut over
-  itself: it asks the consumer for the position its copy holds for the cut (``wanted(cut)``; None: no longer wanted)
-  and runs the same ``CutClaims.claim`` the consumer's own pass runs (claimed: the listing read again, CURRENT or the
-  consumer's ``advance``; held by another again: skipped again). The decision to take over is 3tears', not the
-  consumer's. A holder that died after listing and before announcing is found CURRENT, the note repaired, and the
-  ``landed`` path runs from that note.
+- ``reclaim(cut)`` when a claim of a cut THIS replica skipped ends -- released (a purge marker), lapsed under a dead
+  holder (the server's ``MaxAge`` marker; ``CutClaims`` requires expiring keys), or gone across a reconnect -- and the
+  holder did not land what this replica wanted: the cut is handed back, and the consumer claims it in its own next pass
+  through the same ``CutClaims`` (claimed: the listing read again, CURRENT or the pass's own ``advance``; held by
+  another again: skipped again, and followed again). The decision is 3tears'; the work stays in the consumer's pass,
+  the only place it can run (its pins, its sources, its per-pass state). "Landed what this replica wanted" is read,
+  not asked: the cut's listing (``live.json``, one read by name) reaches the position the skip carried
+  (``CutOutcome.wanted``) and the cut's note (one read by key, or the push already heard) names that listed version.
+  So a normal landing hands nothing back (the ``landed`` path runs from the note), and a holder that failed, died,
+  landed short of this replica's position, or died after listing and before announcing is handed back: its next pass
+  finds the cut CURRENT, repairs the note, and the ``landed`` path runs from that note.
 
 Which cuts this replica skipped is pushed to the follow by the claims themselves (``CutClaims.on_outcome``), at the
 claim's end, so a release that lands before the consumer's own pass ends is not missed; when the follow has not yet
-seen the holding it skipped, it reads that one claim key (a keyed read) and takes the cut over if it is already free.
+seen the holding it skipped, it reads that one claim key (a keyed read) and settles the cut if it is already free.
 
 *Renewals cost nothing.* A held cut's key is renewed every third of its TTL (about 6 messages a minute a held cut,
 both watches' pushes counted); a renewal keeps the entry's ``holder`` and ``acquired_at``
@@ -57,7 +61,15 @@ from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Final
 
-from threetears.core.collections.cut_claims import CutClaims, CutKey, CutOutcome, CutPosition, Outcome, cut_lease_key
+from threetears.core.collections.cut_claims import (
+    CutClaims,
+    CutKey,
+    CutOutcome,
+    CutPosition,
+    Outcome,
+    cut_lease_key,
+    reaches,
+)
 from threetears.core.coordination.lease import LeaseHolding
 from threetears.nats.kv_watch import KvKeyUpdate, KvPrefixWatching
 from threetears.observe import contain, get_logger
@@ -73,7 +85,7 @@ __all__ = [
     "LandedCuts",
     "LandedFollow",
     "LandedNoteContendedError",
-    "Wanted",
+    "Reclaim",
 ]
 
 log = get_logger(__name__)
@@ -204,26 +216,41 @@ class LandedCuts:
             "claim of the cut repairs it"
         )
 
+    async def read(self, cut: CutKey) -> int | None:
+        """the version the cut's note holds now: one read by key.
+
+        :param cut: the cut
+        :ptype cut: CutKey
+        :return: the version, or None when the cut has no note (or its value is no version)
+        :rtype: int | None
+        """
+        bucket = await self._lease.bucket()
+        entry = await bucket.get_entry(key=self.stored_key(cut))
+        return None if entry is None else _version_of(entry[0])
+
 
 #: the version this replica holds for a cut (the one its index names), or None when it holds none
 Held = Callable[[CutKey], Awaitable[int | None]]
 #: a note for a cut above what this replica holds: the consumer reads that cut's listing and hands it to its index
 Landed = Callable[[CutKey, int], Awaitable[None]]
-#: the position this replica's copy holds for a cut it skipped, which the cut's files should reach; None when it no
-#: longer wants the cut brought anywhere (nothing is claimed then)
-Wanted = Callable[[CutKey], Awaitable[CutPosition | None]]
+#: a cut this replica skipped is handed back: its holder let go without landing what this replica wanted, so the
+#: consumer claims it in its own next pass. Synchronous on purpose: it runs on the follow's task and only records the
+#: cut and wakes the pass (an event, a queue's ``put_nowait``); the work is never done in it
+Reclaim = Callable[[CutKey], None]
 
 #: how many times in a row a watch may fail with nothing heard between before the follow ends: the first failure is
 #: started again at once (a consumer the server ended); a second with nothing heard since is a closed connection or a
 #: server that keeps refusing, which no restart here mends and no timer of this module's should wait out
 _FAILURES_TO_END: Final = 2
 
-#: what a follow did, by event: ``landed`` (the consumer told of a note above what it held), ``claimed`` (a skipped
-#: cut's claim ended and the follow claimed it), ``failed`` (a cut's callback or claim raised; logged, the follow goes on)
+#: what a follow did, by event: ``landed`` (the consumer told of a note above what it held), ``handed_back`` (a skipped
+#: cut's claim ended short of what this replica wanted and the consumer was told to claim it), ``failed`` (a cut's
+#: callback or read raised; logged, the follow goes on)
 _FOLLOWED = counter(
     "file_set_landed_follow_total",
     description="what a replica's follow of a file set did: landed (told the consumer of a note above what it held), "
-    "claimed (a skipped cut's claim ended and it claimed the cut), failed (a cut's callback or claim raised)",
+    "handed_back (a skipped cut's claim ended short of what it wanted; the consumer's next pass claims it), failed (a "
+    "cut's callback or read raised)",
     label_names=("event",),
 )
 
@@ -236,8 +263,20 @@ class LandedFollow:
     """one replica's follow of one file set: its landed notes and its cuts' claims, heard by push (the module's "The
     follow"). Run :meth:`run` as a task for as long as the replica holds the set; cancel it to stop.
 
+    **The consumer's contract** (three callbacks; the follow runs no work of the consumer's):
+
+    - ``held(cut)``: answer the version this replica's index names for the cut (None: none). Read-only and quick; may
+      be called from the follow's task at any time, also while a pass runs.
+    - ``landed(cut, version)``: a note is above what ``held`` answered: read that one cut's listing and hand it to the
+      index (after which ``held`` answers at least ``version``). May raise: that cut fails loudly, the follow goes on.
+    - ``reclaim(cut)``: a cut this replica skipped came back: claim it in the next pass, through the same ``claims``,
+      with that pass's ``advance`` and wanted position. Called once per ended claim that did not land what the skip
+      wanted, from the follow's task; it must not block, await or do the work (record the cut, wake the pass).
+    - The claims must be the ones the passes run (``CutClaims(..., landed=LandedCuts(lease))``), so every skip is
+      pushed to the follow as it ends (``CutClaims.on_outcome``).
+
     :param claims: this replica's claims (the ones its own passes run), announcing to their notes
-        (``CutClaims(..., landed=LandedCuts(lease))``); a skipped cut is taken over through them
+        (``CutClaims(..., landed=LandedCuts(lease))``)
     :ptype claims: CutClaims
     :param set_name: the file set followed
     :ptype set_name: str
@@ -245,12 +284,12 @@ class LandedFollow:
     :ptype held: Held
     :param landed: told of a note above what this replica holds (:data:`Landed`)
     :ptype landed: Landed
-    :param wanted: the position this replica's copy holds for a cut it skipped (:data:`Wanted`)
-    :ptype wanted: Wanted
+    :param reclaim: told of a skipped cut whose claim ended short of what this replica wanted (:data:`Reclaim`)
+    :ptype reclaim: Reclaim
     :raises ValueError: when ``claims`` announce no notes
     """
 
-    def __init__(self, claims: CutClaims, set_name: str, *, held: Held, landed: Landed, wanted: Wanted) -> None:
+    def __init__(self, claims: CutClaims, set_name: str, *, held: Held, landed: Landed, reclaim: Reclaim) -> None:
         notes = claims.landed
         if notes is None:
             raise ValueError(
@@ -262,18 +301,20 @@ class LandedFollow:
         self._set = set_name
         self._held = held
         self._landed = landed
-        self._wanted = wanted
+        self._reclaim = reclaim
         segments = set_name.split("/")
         self._claim_prefix = claims.lease.stored_key(".".join((claims.key_prefix, *segments))) + "."
         self._note_prefix = notes.lease.stored_key(".".join((notes.prefix, *segments))) + "."
         self._own = claims.lease.pod_id
-        # keys and ints only: the highest note heard per cut, the last claim message seen per cut, the cuts skipped
+        # keys and small values only: the highest note heard per cut, the last claim message seen per cut, and per cut
+        # skipped the position the skip wanted (one per cut, so all three grow with the set's cuts, never with time)
         self._heard: dict[str, int] = {}
         self._seen: dict[str, _Seen] = {}
-        self._skipped: set[str] = set()
-        # the cuts with a take-over (or a check of their claim) running, and those whose claim may have ended meanwhile
+        self._skipped: dict[str, CutPosition] = {}
+        # the cuts being settled (their claim's end read against what was wanted), and those whose claim may have ended
+        # meanwhile
         self._busy: set[str] = set()
-        self._again: set[str] = set()
+        self._recheck: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._caught_up: set[str] = set()
         self._running = False
@@ -425,7 +466,7 @@ class LandedFollow:
 
     async def _on_claim(self, name: str, update: KvKeyUpdate) -> None:
         """a claim message: a renewal (the same holding) or a new holder is only recorded; a removal of another
-        replica's holding of a cut this replica skipped starts the take-over."""
+        replica's holding of a cut this replica skipped settles the cut."""
         before = self._seen.get(name)
         if update.value is not None:
             holding = LeaseHolding.of(update.value)
@@ -439,70 +480,91 @@ class LandedFollow:
         self._start(name, check=False)
 
     def _claimed(self, outcome: CutOutcome) -> None:
-        """every claim's outcome, as it ends (``CutClaims.on_outcome``): a skip is remembered, and when the follow has
-        not seen the holding that was skipped, its claim key is read once: it may already have ended. Any other outcome
-        means this replica held the cut, so it is not skipped."""
+        """every claim's outcome, as it ends (``CutClaims.on_outcome``): a skip is remembered with what it wanted, and
+        when the follow has not seen the holding that was skipped, its claim key is read once: it may already have
+        ended. Any other outcome means this replica held the cut, so it is not skipped."""
         if outcome.cut.set_name != self._set:
             return
         name = outcome.cut.cut
-        if outcome.outcome is not Outcome.HELD_ELSEWHERE:
-            self._skipped.discard(name)
+        if outcome.outcome is not Outcome.HELD_ELSEWHERE or outcome.wanted is None:
+            self._skipped.pop(name, None)
             return
-        self._skipped.add(name)
+        self._skipped[name] = outcome.wanted
         if self._seen.get(name) is None:
             # the follow has not seen the holding that was skipped (its message is still on the way, or it ended
             # before this claim's answer arrived): its key is read once
             self._start(name, check=True)
 
     def _start(self, name: str, *, check: bool) -> None:
-        """the cut's take-over (after reading its claim key, with ``check``), unless one is running: then a checked one
+        """settle the cut (after reading its claim key, with ``check``), unless that is running: then a checked one
         runs once that one ends, since the claim it found held may end meanwhile."""
         if not self._running:
             return
         if name in self._busy:
-            self._again.add(name)
+            self._recheck.add(name)
             return
         self._busy.add(name)
-        task = asyncio.create_task(self._take_over(name, check), name=f"landed-follow:{self._set}/{name}")
+        task = asyncio.create_task(self._settle(name, check), name=f"landed-follow:{self._set}/{name}")
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def _take_over(self, name: str, check: bool) -> None:
-        """a skipped cut whose claim ended (or may have): claimed through the same ``CutClaims`` path a pass runs, for
-        the position the consumer's copy holds now. With ``check`` (the end was not heard, only possible), its key is
-        read first (one keyed read): a cut still held waits for the end to be pushed. A fault fails this cut, loudly."""
+    async def _settle(self, name: str, check: bool) -> None:
+        """a skipped cut whose claim ended (or may have): handed back to the consumer (``reclaim``) unless the holder
+        landed what the skip wanted. With ``check`` (the end was not heard, only possible), its key is read first (one
+        keyed read): a cut still held waits for the end to be pushed. A fault fails this cut, loudly; the consumer's
+        next pass, a data change's, claims it again."""
         cut = self._cut(name)
         try:
             if check and not await self._free(cut):
                 return
-            wanted = await self._wanted(cut)
+            wanted = self._skipped.get(name)
             if wanted is None:
-                self._skipped.discard(name)
                 return
-            outcome = await self._claims.claim(cut, wanted)
-            _FOLLOWED.labels(event="claimed").inc()
+            landed = await self._landed_as_wanted(cut, wanted)
+            if self._skipped.get(name) is not wanted:
+                # the consumer's own pass claimed the cut meanwhile (held it, or skipped it again): its outcome rules
+                return
+            del self._skipped[name]
+            if landed:
+                # the holder landed it: the note's own push runs ``landed``, nothing is handed back
+                return
+            self._reclaim(cut)
+            _FOLLOWED.labels(event="handed_back").inc()
             log.info(
-                "landed follow: a skipped cut's claim ended; claimed it",
-                extra={"extra_data": {"set": self._set, "cut": name, "outcome": outcome.outcome.value}},
+                "landed follow: a skipped cut's claim ended short of what this replica wanted; handed back",
+                extra={"extra_data": {"set": self._set, "cut": name}},
             )
         except asyncio.CancelledError:
             raise
         except (
             Exception
-        ) as exc:  # prawduct:allow prawduct/broad-except -- one cut's take-over must not stop the follow of the others
+        ) as exc:  # prawduct:allow prawduct/broad-except -- one cut's fault must not stop the follow of the others
             _FOLLOWED.labels(event="failed").inc()
             contain(
                 exc,
                 log=log,
-                what="landed follow: taking over a skipped cut failed; a later pass or claim end tries it again",
+                what="landed follow: settling a skipped cut's ended claim failed; the next pass claims it again",
                 extra={"set": self._set, "cut": name},
             )
         finally:
             self._busy.discard(name)
-            if name in self._again:
-                self._again.discard(name)
+            if name in self._recheck:
+                self._recheck.discard(name)
                 if name in self._skipped:
                     self._start(name, check=True)
+
+    async def _landed_as_wanted(self, cut: CutKey, wanted: CutPosition) -> bool:
+        """whether the holder landed what the skip wanted: the cut's listing reaches ``wanted`` (one read of its
+        ``live.json``) and its note names that listed version (the note heard, else one read by key; a holder that
+        listed and died before it announced leaves the note behind, so the cut is handed back and the next claim
+        repairs it)."""
+        standing, version = await self._claims.listed(cut)
+        if version is None or not reaches(standing, wanted):
+            return False
+        if self._heard.get(cut.cut, -1) >= version:
+            return True
+        note = await self._notes.read(cut)
+        return note is not None and note >= version
 
     async def _free(self, cut: CutKey) -> bool:
         """whether the cut's claim key holds nothing now: one read by key."""

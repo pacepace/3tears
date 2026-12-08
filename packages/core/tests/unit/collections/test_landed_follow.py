@@ -1,5 +1,6 @@
 """``landed_cuts.LandedFollow``: a replica that skipped a claimed cut hears the holder land it, and when the holder
-releases without landing, or dies, the follow takes the cut over through the same ``CutClaims`` path; renewals cost
+releases without landing what it wanted, or dies, the follow hands the cut back (``reclaim``) exactly once and the
+replica's next pass claims it through the same ``CutClaims``; a normal landing hands nothing back, renewals cost
 nothing, a late start acts only on newer notes, and a reconnect loses nothing. The world (one leases bucket declared
 with limit markers, one volume, real writers): ``landed_world``.
 
@@ -17,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from packages.core.tests.unit.collections.landed_world import SET, Replica, World, cut, following, until, world
-from threetears.core.collections.cut_claims import CutClaims, CutKey, CutPosition, CutStanding, cut_lease_key
+from threetears.core.collections.cut_claims import CutClaims, CutKey, cut_lease_key
 from threetears.core.collections.landed_cuts import LandedFollow
 
 _WANTED = {"items": "i:2"}
@@ -43,16 +44,20 @@ async def test_a_replica_that_skipped_the_cut_hears_it_landed_and_its_callback_r
             assert b.ended(cut("TX")) == ["held_elsewhere"]
             gate.set()
             await work
-            await until(lambda: bool(b.landed) and len(b.ended(cut("TX"))) == 2, "the landing and the end heard")
+            await until(lambda: bool(b.landed), "the landing heard")
+            # the claim's end is heard too; a normal landing hands nothing back
+            await asyncio.sleep(0.05)
     assert a.ended(cut("TX")) == ["advanced"] and a.advanced == [cut("TX")]
     assert b.landed == [(cut("TX"), 1)], "the landed callback did not run exactly once"
-    # the claim's end was heard too: the follow claimed the cut and found it current, doing no work
-    assert b.ended(cut("TX")) == ["held_elsewhere", "current"] and b.advanced == []
-    assert a.landed == [], "the holder was told of its own landing"
+    assert b.reclaimed == [], "a normal landing handed the cut back"
+    assert b.ended(cut("TX")) == ["held_elsewhere"] and b.advanced == []
+    assert a.landed == [] and a.reclaimed == [], "the holder was told of its own landing or claim"
     assert await at.note(cut("TX")) == 1
 
 
-async def test_a_holder_whose_work_fails_releases_and_the_skipper_takes_the_cut_over(tmp_path: Path) -> None:
+async def test_a_holder_whose_work_fails_releases_and_the_cut_is_handed_back_once_and_claimed_in_the_next_pass(
+    tmp_path: Path,
+) -> None:
     async with world(tmp_path) as at:
         await at.list_at(cut("TX"), {"items": "i:1"})
         gate = asyncio.Event()
@@ -65,16 +70,21 @@ async def test_a_holder_whose_work_fails_releases_and_the_skipper_takes_the_cut_
             await b.pass_over({cut("TX"): _WANTED})
             gate.set()
             await work
-            await until(lambda: len(b.ended(cut("TX"))) == 2, "the skipper took the cut over")
-        # announced under the take-over's claim, before its end was said
-        assert await at.note(cut("TX")) == 1
+            await until(lambda: bool(b.reclaimed), "the cut was handed back")
+            # the follow ran no work of its own: nothing claimed until the replica's own pass
+            assert b.ended(cut("TX")) == ["held_elsewhere"] and b.advanced == []
+            await b.next_pass()
+            # announced under the pass's claim, before its end was said
+            assert await at.note(cut("TX")) == 1
+            await asyncio.sleep(0.05)
     assert a.ended(cut("TX")) == ["failed"]
+    assert b.reclaimed == [cut("TX")], "the cut was not handed back exactly once"
     assert b.ended(cut("TX")) == ["held_elsewhere", "advanced"] and b.advanced == [cut("TX")]
     assert b.landed == [], "the skipper was told of a landing it made itself"
-    assert a.ended(cut("TX")) == ["failed"], "the failed holder took its own released claim over"
+    assert a.reclaimed == [], "the failed holder was handed its own released claim"
 
 
-async def test_a_holder_that_dies_loses_its_key_by_the_ttl_and_the_skipper_takes_the_cut_over(tmp_path: Path) -> None:
+async def test_a_holder_that_dies_loses_its_key_by_the_ttl_and_the_cut_is_handed_back(tmp_path: Path) -> None:
     async with world(tmp_path) as at:
         await at.list_at(cut("TX"), {"items": "i:1"})
         b = Replica("pod-b", at)
@@ -84,13 +94,15 @@ async def test_a_holder_that_dies_loses_its_key_by_the_ttl_and_the_skipper_takes
             assert b.ended(cut("TX")) == ["held_elsewhere"]
             at.bucket.advance_clock(_TTL - timedelta(seconds=1))
             await asyncio.sleep(0.05)
-            assert b.ended(cut("TX")) == ["held_elsewhere"], "the skipper acted before the holder's key went"
+            assert b.reclaimed == [], "the cut was handed back before the holder's key went"
             at.bucket.advance_clock(timedelta(seconds=1))
-            await until(lambda: len(b.ended(cut("TX"))) == 2, "the skipper took the dead holder's cut over")
+            await until(lambda: bool(b.reclaimed), "the dead holder's cut was handed back")
+            await b.next_pass()
+    assert b.reclaimed == [cut("TX")]
     assert b.ended(cut("TX")) == ["held_elsewhere", "advanced"] and b.advanced == [cut("TX")]
 
 
-async def test_a_holder_that_dies_after_listing_before_announcing_is_repaired_and_the_skipper_told(
+async def test_a_holder_that_dies_after_listing_before_announcing_is_handed_back_repaired_and_the_skipper_told(
     tmp_path: Path,
 ) -> None:
     async with world(tmp_path) as at:
@@ -104,7 +116,12 @@ async def test_a_holder_that_dies_after_listing_before_announcing_is_repaired_an
             await at.list_more(cut("TX"), _WANTED)
             assert await at.note(cut("TX")) is None
             at.bucket.advance_clock(_TTL)
+            # the listing reaches what the skipper wanted but the note does not name it: handed back
+            await until(lambda: bool(b.reclaimed), "the cut was handed back")
+            assert b.landed == []
+            await b.next_pass()
             await until(lambda: bool(b.landed), "the skipper was told of the repaired note")
+    assert b.reclaimed == [cut("TX")]
     assert b.ended(cut("TX")) == ["held_elsewhere", "current"] and b.advanced == []
     assert b.landed == [(cut("TX"), 1)]
     assert await at.note(cut("TX")) == 1
@@ -120,10 +137,11 @@ async def test_renewals_of_a_held_cut_call_nothing(tmp_path: Path) -> None:
             for _ in range(6):
                 await handle.refresh()
             await asyncio.sleep(0.05)
-            assert b.ended(cut("TX")) == ["held_elsewhere"], "a renewal started a take-over"
+            assert b.reclaimed == [] and b.landed == [], "a renewal called the consumer"
             await handle.release()
-            await until(lambda: len(b.ended(cut("TX"))) == 2, "the release was heard")
-    assert b.ended(cut("TX")) == ["held_elsewhere", "advanced"] and b.landed == []
+            await until(lambda: bool(b.reclaimed), "the release without a landing was heard")
+    assert b.reclaimed == [cut("TX")] and b.landed == []
+    assert b.ended(cut("TX")) == ["held_elsewhere"], "the follow claimed the cut itself"
 
 
 async def test_a_follow_started_late_replays_and_acts_only_on_notes_above_what_it_holds(tmp_path: Path) -> None:
@@ -142,7 +160,7 @@ async def test_a_follow_started_late_replays_and_acts_only_on_notes_above_what_i
             at.bucket.advance_clock(_TTL)
             await asyncio.sleep(0.05)
     assert b.landed == [(cut("PA"), 1)]
-    assert b.ended(cut("OH")) == [], "a claim this replica never skipped was taken over"
+    assert b.reclaimed == [], "a claim this replica never skipped was handed back"
 
 
 async def test_a_reconnect_mid_hold_loses_neither_the_landing_nor_the_end(tmp_path: Path) -> None:
@@ -162,9 +180,10 @@ async def test_a_reconnect_mid_hold_loses_neither_the_landing_nor_the_end(tmp_pa
             await asyncio.sleep(0.05)
             assert b.landed == [] and b.ended(cut("TX")) == ["held_elsewhere"]
             await at.client.reconnect()
-            await until(lambda: bool(b.landed) and len(b.ended(cut("TX"))) == 2, "the catch-up was heard")
+            await until(lambda: bool(b.landed), "the catch-up was heard")
+            await asyncio.sleep(0.05)
     assert b.landed == [(cut("TX"), 1)]
-    assert b.ended(cut("TX")) == ["held_elsewhere", "current"] and b.advanced == []
+    assert b.reclaimed == [], "a landing heard at the catch-up handed the cut back"
 
 
 async def test_a_fault_in_one_cut_s_callback_fails_that_cut_and_the_follow_goes_on(tmp_path: Path) -> None:
@@ -181,12 +200,29 @@ async def test_a_fault_in_one_cut_s_callback_fails_that_cut_and_the_follow_goes_
     assert b.versions == {cut("PA"): 4}
 
 
-async def test_a_follow_of_claims_that_announce_nothing_is_refused(tmp_path: Path) -> None:
-    async def advance(of: CutKey, standing: CutStanding) -> CutPosition | None:
-        return None
+async def test_a_holder_that_lands_short_of_what_the_skipper_wanted_hands_the_cut_back(tmp_path: Path) -> None:
+    async with world(tmp_path) as at:
+        await at.list_at(cut("TX"), {"items": "i:1"})
+        gate = asyncio.Event()
+        a, b = Replica("pod-a", at, gate=gate), Replica("pod-b", at)
+        b.versions[cut("TX")] = 0
+        async with following(b):
+            work = asyncio.create_task(a.pass_over({cut("TX"): _WANTED}))
+            await asyncio.wait_for(a.started.wait(), timeout=10)
+            # the skipper's copy is further on than the holder's
+            await b.pass_over({cut("TX"): {"items": "i:3"}})
+            gate.set()
+            await work
+            await until(lambda: bool(b.landed) and bool(b.reclaimed), "the landing heard and the cut handed back")
+            await b.next_pass()
+    assert b.landed == [(cut("TX"), 1)] and b.reclaimed == [cut("TX")]
+    assert b.ended(cut("TX")) == ["held_elsewhere", "advanced"] and b.advanced == [cut("TX")]
+    assert await at.note(cut("TX")) == 2
 
+
+async def test_a_follow_of_claims_that_announce_nothing_is_refused(tmp_path: Path) -> None:
     async with world(tmp_path) as at:
         b = Replica("pod-b", at)
-        silent = CutClaims(b.lease, listing=b.writer, advance=advance)
+        silent = CutClaims(b.lease, listing=b.writer)
         with pytest.raises(ValueError, match=r"landed=LandedCuts\(lease\)"):
-            LandedFollow(silent, SET, held=b.held, landed=b.on_landed, wanted=b.wanted_of)
+            LandedFollow(silent, SET, held=b.held, landed=b.on_landed, reclaim=b.on_reclaim)

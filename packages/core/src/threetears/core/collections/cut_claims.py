@@ -48,7 +48,7 @@ Nothing about a cut is held in this module's memory, so a restarted pod, or a se
 **A claim's key expires at the server.** :class:`CutClaims` refuses a lease that does not write its keys with a NATS
 per-key TTL (``KVLease(expire_entries=True)``): a holder that dies stops renewing, and its key leaves NATS one TTL
 later, where every replica watching the set's claims hears it go (with the bucket's limit markers on: the hub declares
-``leases`` with ``subject_delete_marker_ttl``) and the take-over is 3tears' (:mod:`~threetears.core.collections.
+``leases`` with ``subject_delete_marker_ttl``) and the cut is handed back to them (:mod:`~threetears.core.collections.
 landed_cuts`). Without it the key of a dead holder stays in NATS, read as stale only by the next claim of the same cut,
 and nothing watching the key is ever told. Decided here, not by each consumer, so no consumer can get it wrong (the
 owner, 2026-12-08: all of this lives in 3tears on its key-watch, lease and claim parts).
@@ -58,9 +58,11 @@ listing read again confirms an advance, and still under the lease, the cut's lan
 listing names (:attr:`CutOutcome.version`, from the same one read of ``live.json``); a claim that finds the cut current
 repairs a note behind it. A failed announcement is logged and the advance stands.
 
-**The advance is given per call** (``claim(..., advance=)``, ``advance_behind(..., advance=)``; the one the claims
-were built with is the default): a consumer's work often only runs inside its own pass (its pins, its sources, its
-per-pass state), so one long-lived :class:`CutClaims` serves every pass, each with its own advance.
+**The advance is given per call** (``claim(..., advance=)``, ``advance_behind(..., advance=)``), never held by the
+claims: a consumer's work often only runs inside its own pass (its pins, its sources, its per-pass state), so one
+long-lived :class:`CutClaims` serves every pass, each with its own advance, and the follow of the set
+(:mod:`~threetears.core.collections.landed_cuts`) shares it without ever running work outside a pass: it hands a cut
+back to the consumer, whose next pass claims it.
 
 **Several at once** (:meth:`CutClaims.advance_behind`): the cuts that are behind are tried in the order given, at most
 ``concurrency`` held at once in this pod. A cut is claimed only when a slot is free, so this pod never sits on a lease it
@@ -249,6 +251,8 @@ class CutOutcome:
     :ivar version: the version the cut's listing names, read under the lease: after the work for
         :attr:`Outcome.ADVANCED`, as found for :attr:`Outcome.CURRENT` (the version a landed note is raised to,
         :mod:`~threetears.core.collections.landed_cuts`); None otherwise, or when the cut has no file
+    :ivar wanted: for :attr:`Outcome.HELD_ELSEWHERE`, the position this pod asked the cut's files to reach (what a
+        follower of the set compares the holder's landing with); None otherwise
     """
 
     cut: CutKey
@@ -256,6 +260,7 @@ class CutOutcome:
     standing: CutStanding | None = None
     reached: CutPosition | None = None
     version: int | None = None
+    wanted: CutPosition | None = None
 
 
 def cut_lease_key(cut: CutKey, prefix: str = CUT_LEASE_PREFIX) -> str:
@@ -305,8 +310,6 @@ class CutClaims:
     :param listing: the 3tears file-set writer over the volume the cuts' files are listed on; where a cut stands is
         read through it (:meth:`~threetears.core.collections.file_sets.FileSetWriter.live_positions`)
     :ptype listing: FileSetWriter
-    :param advance: the advance a claim runs when its call gives none (:data:`Advance`); None: every call gives its own
-    :ptype advance: Advance | None
     :param ttl: the lease's TTL (:data:`CUT_LEASE_TTL`)
     :ptype ttl: timedelta
     :param renew_every: the lease's renewal (:data:`CUT_LEASE_RENEW_EVERY`)
@@ -325,7 +328,6 @@ class CutClaims:
         lease: KVLease,
         *,
         listing: FileSetWriter,
-        advance: Advance | None = None,
         ttl: timedelta = CUT_LEASE_TTL,
         renew_every: timedelta = CUT_LEASE_RENEW_EVERY,
         key_prefix: str = CUT_LEASE_PREFIX,
@@ -340,7 +342,6 @@ class CutClaims:
             )
         self._lease = lease
         self._listing = listing
-        self._advance = advance
         self._ttl = ttl
         self._renew_every = renew_every
         self._key_prefix = key_prefix
@@ -410,7 +411,7 @@ class CutClaims:
         positions = await self._listing.live_positions(cut.set_name, cut.cut)
         return standing_of(positions), None if positions is None else positions.version
 
-    async def claim(self, cut: CutKey, wanted: CutPosition, *, advance: Advance | None = None) -> CutOutcome:
+    async def claim(self, cut: CutKey, wanted: CutPosition, *, advance: Advance) -> CutOutcome:
         """claim ``cut`` and, held, bring its files to ``wanted`` through ``advance``; skip it when another pod holds
         it.
 
@@ -419,16 +420,11 @@ class CutClaims:
         :param wanted: the position this pod's copy holds, which the cut's files should reach
         :ptype wanted: CutPosition
         :param advance: makes and lists the cut's next file, run only when this pod holds the cut and its listing is
-            behind ``wanted`` (:data:`Advance`); this call's alone, so the caller's pass owns the work. None: the
-            one the claims were built with
-        :ptype advance: Advance | None
-        :return: what it came to
+            behind ``wanted`` (:data:`Advance`); this call's alone, so the caller's pass owns the work
+        :ptype advance: Advance
+        :return: what it came to; a skip (:attr:`Outcome.HELD_ELSEWHERE`) carries ``wanted``
         :rtype: CutOutcome
-        :raises ValueError: when neither this call nor the claims give an advance
         """
-        work = advance if advance is not None else self._advance
-        if work is None:
-            raise ValueError(f"claiming {cut.set_name}/{cut.cut} needs an advance: pass claim(..., advance=)")
         extra = {"set": cut.set_name, "cut": cut.cut}
         held: HeldLease | None = None
         try:
@@ -442,10 +438,12 @@ class CutClaims:
         except LeaseUnavailable:
             # NOSILENT: another pod is making this cut's file; this pod reads and does nothing for it
             held = None
-        outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE)
+        # a skip carries what this pod wanted, so a follower of the set can tell, when the holder lets go, whether the
+        # cut reached it (landed_cuts.LandedFollow) without asking the consumer
+        outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE, wanted=frozen(wanted))
         if held is not None:
             async with held:
-                outcome = await self._under_lease(held, cut, wanted, work, extra)
+                outcome = await self._under_lease(held, cut, wanted, advance, extra)
         _CLAIMS.labels(outcome=outcome.outcome.value).inc()
         for hook in self._outcome_hooks:
             hook(outcome)
@@ -554,7 +552,7 @@ class CutClaims:
         return outcome
 
     async def advance_behind(
-        self, behind: Sequence[tuple[CutKey, CutPosition]], *, concurrency: int, advance: Advance | None = None
+        self, behind: Sequence[tuple[CutKey, CutPosition]], *, concurrency: int, advance: Advance
     ) -> tuple[CutOutcome, ...]:
         """one pass over the cuts that are behind: each claimed as a slot frees, at most ``concurrency`` held at once.
 
@@ -562,15 +560,12 @@ class CutClaims:
         :ptype behind: Sequence[tuple[CutKey, CutPosition]]
         :param concurrency: the most cuts this pod works on at once
         :ptype concurrency: int
-        :param advance: makes and lists a held cut's next file (:data:`Advance`), this pass's; None: the one the
-            claims were built with
-        :ptype advance: Advance | None
+        :param advance: makes and lists a held cut's next file (:data:`Advance`), this pass's
+        :ptype advance: Advance
         :return: each cut's outcome, in the order given
         :rtype: tuple[CutOutcome, ...]
-        :raises ValueError: when ``concurrency`` is below one, or neither this call nor the claims give an advance
+        :raises ValueError: when ``concurrency`` is below one
         """
-        if advance is None and self._advance is None:
-            raise ValueError("a pass over cuts needs an advance: pass advance_behind(..., advance=)")
         if concurrency < 1:
             raise ValueError(f"a pass works on at least one cut at once, not {concurrency}")
         slots = asyncio.Semaphore(concurrency)

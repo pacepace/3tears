@@ -64,7 +64,7 @@ async def test_an_advance_announces_the_version_it_listed_under_the_lease_before
         await at.list_at(cut("TX"), {"items": "i:1"})
         holder = Replica("pod-a", at)
         holder.wanted = {cut("TX"): {"items": "i:2"}}
-        made = await holder.claims.claim(cut("TX"), {"items": "i:2"})
+        made = await holder.claims.claim(cut("TX"), {"items": "i:2"}, advance=holder.advance)
         note = await at.bucket.get_latest(key=holder.notes.stored_key(cut("TX")))
         claim = await at.bucket.get_latest(key=holder.lease.stored_key(cut_lease_key(cut("TX"))))
     assert made.outcome is Outcome.ADVANCED and made.version == 1
@@ -81,10 +81,10 @@ async def test_a_claim_that_finds_the_cut_current_repairs_a_note_behind_and_neve
         replica = Replica("pod-b", at)
         # the holder that listed version 1 died before it announced: there is no note
         assert await at.note(cut("PA")) is None
-        found = await replica.claims.claim(cut("PA"), {"items": "i:2"})
+        found = await replica.claims.claim(cut("PA"), {"items": "i:2"}, advance=replica.advance)
         repaired = await at.note(cut("PA"))
         await replica.notes.announce(cut("PA"), 5)
-        again = await replica.claims.claim(cut("PA"), {"items": "i:2"})
+        again = await replica.claims.claim(cut("PA"), {"items": "i:2"}, advance=replica.advance)
         kept = await at.note(cut("PA"))
     assert found.outcome is Outcome.CURRENT and found.version == listed == 1
     assert repaired == 1
@@ -118,7 +118,7 @@ async def test_a_note_that_cannot_be_written_leaves_the_advance_standing(tmp_pat
         note = f"{SCOPE}.file-set-landed.items.2026-autumn.counts.OH"
         holder = Replica("pod-a", at, bucket=cast(KvBucketLike, _RefusingNotes(at.bucket, note)))
         holder.wanted = {cut("OH"): {"items": "i:2"}}
-        made = await holder.claims.claim(cut("OH"), {"items": "i:2"})
+        made = await holder.claims.claim(cut("OH"), {"items": "i:2"}, advance=holder.advance)
     assert made.outcome is Outcome.ADVANCED and made.version == 1
     assert holder.advanced == [cut("OH")]
     assert await at.note(cut("OH")) is None
