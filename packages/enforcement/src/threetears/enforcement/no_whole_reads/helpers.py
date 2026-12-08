@@ -83,6 +83,10 @@ KEYED_HELPER_CALLS: Final[frozenset[str]] = frozenset(
         "read_keyed_arrow",
         # read_keyed's statements, each sent as a COPY (its rows as CSV text): judged as read_keyed is
         "copy_keyed_batch",
+        # a versioned table's head or range within each of a batch of key prefixes (threetears.core.keyed.
+        # prefix_bounds): judged as read_keyed is, by its prefixes
+        "read_prefix_heads_arrow",
+        "read_prefix_ranges_arrow",
         "read_by",
         "read_row",
         # a point read and, beside it, a step its row decides, in one statement: judged as the point read; the step
@@ -602,6 +606,17 @@ def _read_keyed(call: ast.Call) -> list[str]:
     named = ", ".join(f"k{index}" for index in range(len(keys)))
     joined = " AND ".join(f"t.{column} = k.k{index}" for index, column in enumerate(keys))
     return [f"SELECT * FROM {table} AS t JOIN unnest({unnested}) AS k({named}) ON {joined}{_where(pinned)}", *own]
+
+
+def _read_prefixed(call: ast.Call) -> list[str]:
+    """a read within each of a batch of key prefixes (``read_prefix_heads_arrow``, ``read_prefix_ranges_arrow``):
+    judged as :func:`_read_keyed` judges a batch of those prefixes (its ``prefixes`` read as ``keys``). Each reads
+    less than that batch does (a prefix's last key, or a range of the key's next column), never more."""
+    keywords = [given for given in call.keywords if given.arg not in {"keys", "prefixes"}]
+    prefixes = _argument(call, "prefixes", None)
+    if prefixes is not None:
+        keywords.append(ast.keyword(arg="keys", value=prefixes))
+    return _read_keyed(ast.copy_location(ast.Call(func=call.func, args=list(call.args), keywords=keywords), call))
 
 
 def _read_by(call: ast.Call) -> list[str]:
@@ -1508,6 +1523,8 @@ _SYNTHESIZERS: Final = {
     "read_keyed": _read_keyed,
     "read_keyed_arrow": _read_keyed,
     "copy_keyed_batch": _read_keyed,
+    "read_prefix_heads_arrow": _read_prefixed,
+    "read_prefix_ranges_arrow": _read_prefixed,
     "read_by": _read_by,
     "read_row": _read_by,
     "read_row_beside": _read_by,
@@ -1565,6 +1582,8 @@ _READ_RELATION: Final[Mapping[str, tuple[str, int]]] = {
             "read_keyed",
             "read_keyed_arrow",
             "copy_keyed_batch",
+            "read_prefix_heads_arrow",
+            "read_prefix_ranges_arrow",
             "read_by",
             "read_by_joined",
             "read_link_chain",
