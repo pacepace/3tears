@@ -330,6 +330,118 @@ class TestScopeGateNode:
         assert declaration.scope_gate_node == "tools.app.gate"
 
 
+def _gated(**overrides: Any) -> RestAffordance:
+    """a gated pointer route, held 1 s, its gate's own answer held 60 s where purged.
+
+    :param overrides: fields to change
+    :ptype overrides: Any
+    :return: the declaration
+    :rtype: RestAffordance
+    """
+    declared: dict[str, Any] = {
+        "method": "GET",
+        "path_template": "/x/{customer}/{scope}/index",
+        "cache_max_age": 1,
+        "scope_node": "tools.app.state",
+        "scope_gate_node": "tools.app.gate",
+        "gate_scope_max_age": 60,
+    }
+    declared.update(overrides)
+    return RestAffordance(**declared)
+
+
+class TestGateScopeMaxAge:
+    """the hold of the answer at a gate's part alone, which the serving side purges: per answer, not per route."""
+
+    def test_none_by_default(self) -> None:
+        assert RestAffordance(method="GET", path_template="/x").gate_scope_max_age is None
+
+    def test_it_is_declared_beside_the_gate_and_the_route_hold(self) -> None:
+        declaration = _gated()
+        assert (declaration.cache_max_age, declaration.gate_scope_max_age) == (1, 60)
+
+    def test_it_needs_a_gate_node(self) -> None:
+        with pytest.raises(RestAffordanceError, match="needs a scope_gate_node"):
+            _gated(scope_gate_node=None)
+
+    def test_it_needs_the_route_hold(self) -> None:
+        with pytest.raises(RestAffordanceError, match="needs cache_max_age"):
+            _gated(cache_max_age=None)
+
+    @pytest.mark.parametrize("seconds", [0, -1, 61, 3600, True])
+    def test_it_is_seconds_not_minutes(self, seconds: int) -> None:
+        """from one second to a minute, the bound every pointer hold shares; a bool is not seconds.
+
+        :param seconds: the declared hold
+        :ptype seconds: int
+        :return: nothing
+        :rtype: None
+        """
+        with pytest.raises(RestAffordanceError, match="gate_scope_max_age"):
+            _gated(gate_scope_max_age=seconds)
+
+    def test_the_gates_own_answer_is_held_long_only_where_purged(self) -> None:
+        declaration = _gated()
+        assert declaration.resolve_cache_max_age(CacheClass.AUTHENTICATED, scope="~A", gate_scope_purged=True) == 60
+        assert declaration.resolve_cache_max_age(CacheClass.AUTHENTICATED, scope="~A", gate_scope_purged=False) == 1
+
+    @pytest.mark.parametrize("scope", ["~A-va", "~A-tn-va", "va", "tn-va", "~A-~~all", "~~all", "", "~", "-~A", None])
+    def test_every_other_answer_keeps_the_route_hold(self, scope: str | None) -> None:
+        """a scope with state parts, no gate, the every-scope part, a malformed scope or none: the route's hold.
+
+        :param scope: the URL's scope
+        :ptype scope: str | None
+        :return: nothing
+        :rtype: None
+        """
+        declaration = _gated()
+        assert declaration.resolve_cache_max_age(CacheClass.AUTHENTICATED, scope=scope, gate_scope_purged=True) == 1
+
+    def test_a_caller_from_before_the_field_reads_the_route_hold(self) -> None:
+        """called with the class alone, as every serving side before it: nothing changes."""
+        assert _gated().resolve_cache_max_age(CacheClass.AUTHENTICATED) == 1
+
+    def test_a_private_resource_is_held_nowhere(self) -> None:
+        declaration = _gated()
+        assert declaration.resolve_cache_max_age(CacheClass.PRIVATE, scope="~A", gate_scope_purged=True) is None
+
+    def test_a_route_without_it_holds_the_gates_answer_as_every_other(self) -> None:
+        declaration = _gated(gate_scope_max_age=None)
+        assert declaration.resolve_cache_max_age(CacheClass.AUTHENTICATED, scope="~A", gate_scope_purged=True) == 1
+
+    def test_a_declaration_from_before_the_field_reads_as_none(self) -> None:
+        """a manifest an older pod sent still validates: the field is additive."""
+        entry = {
+            "name": "test.old",
+            "version": "1.0",
+            "description": "",
+            "input_schema": {"type": "object", "properties": {"customer": {}, "scope": {}}},
+            "face_rest": {
+                "method": "GET",
+                "path_template": "/x/{customer}/{scope}/index",
+                "cache_max_age": 1,
+                "scope_node": "tools.app.state",
+                "scope_gate_node": "tools.app.gate",
+            },
+        }
+        declaration = ToolManifestEntry.model_validate(entry).face_rest
+        assert declaration is not None
+        assert declaration.gate_scope_max_age is None
+
+    def test_it_rides_in_the_manifest(self) -> None:
+        """the serving side reads it from what the pod publishes, so it survives the round trip."""
+        entry = ToolManifestEntry(
+            name="test.gated",
+            version="1.0",
+            description="",
+            input_schema={"type": "object", "properties": {"customer": {}, "scope": {}}},
+            face_rest=_gated(),
+        )
+        again = ToolManifestEntry.model_validate(entry.model_dump(mode="json")).face_rest
+        assert again is not None
+        assert again.gate_scope_max_age == 60
+
+
 class TestItem:
     """a route granted per item as well as per scope: its item placeholder, spelled reserved, and its item node."""
 
