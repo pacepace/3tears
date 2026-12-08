@@ -10,6 +10,8 @@ printed each arm under a name computed from its levers. Pinned here:
 - **One baseline word per kind**: a control on an exploratory campaign is refused, saying to mark a reference; a
   reference on a declared campaign is refused, saying to name a control; ``arms`` on a declared campaign's update is
   refused. A question, floor or margin beside ``exploratory`` stays refused (``test_campaign_exploratory.py``).
+- **Adopting a screen keeps one baseline**: a declared campaign adopting a screen drops the screen's reference and
+  names its own control; an exploratory create naming its own reference drops the screen's.
 """
 
 from __future__ import annotations
@@ -48,11 +50,19 @@ def _arms(fixture: OpsFixture, *, reference: str | None = "baseline") -> list[di
     ]
 
 
-def _create(fixture: OpsFixture, *, exploratory: bool = True, **fields: Any) -> EvalCampaign:
+def _create(
+    fixture: OpsFixture, *, exploratory: bool = True, aspects_from: tuple[str, ...] = (), **fields: Any
+) -> EvalCampaign:
+    """A campaign of the toy runs, or one adopting ``aspects_from``: then a declared one adds an aspect of no run."""
     eval_host = fixture.host.eval_host
-    aspect: dict[str, Any] = {"label": fixture.campaign.behavior, "run_ids": list(fixture.campaign.run_ids)}
+    own: dict[str, Any] = (
+        {"label": "declared"}
+        if aspects_from
+        else {"label": fixture.campaign.behavior, "run_ids": list(fixture.campaign.run_ids)}
+    )
     if not exploratory:
-        aspect["design"] = toyhost_aspect_design().model_dump(mode="json")
+        own["design"] = toyhost_aspect_design().model_dump(mode="json")
+    aspects = [own] if "design" in own or not aspects_from else []
     return off_loop(
         create_campaign,
         eval_host.storage,
@@ -60,13 +70,14 @@ def _create(fixture: OpsFixture, *, exploratory: bool = True, **fields: Any) -> 
             "name": "screen",
             "subject_id": TOYHOST_SUBJECT.subject_id,
             "behavior": fixture.campaign.behavior,
-            "aspects": [aspect],
+            "aspects": aspects,
             **fields,
         },
         scope_id=TOYHOST_SCOPE,
         created_by=CALLER.identity,
         profile=eval_host.profile,
         exploratory=exploratory,
+        aspects_from=aspects_from,
     )
 
 
@@ -168,6 +179,53 @@ def test_withdrawing_a_declaration_clears_its_control_and_an_exploratory_update_
     renamed = _update(fixture, screen.id, {"name": "screen, round 2"})
 
     assert [arm.label for arm in renamed.arms] == ["baseline", "tightened overlay"]
+
+
+def test_an_update_naming_the_arms_and_their_short_names_apart_is_refused() -> None:
+    fixture = off_loop(ops_fixture)
+    created = _create(fixture)
+
+    with pytest.raises(ValidationFailedError) as refused:
+        _update(fixture, created.id, {"arms": _arms(fixture), "arm_short_names": {"baseline": "B"}})
+
+    assert "names them short" in str(refused.value) and "leave arm_short_names out" in refused.value.remedy
+
+
+# --- adopting a screen keeps one baseline ---------------------------------------------------------------------------
+
+
+def test_a_declared_campaign_adopting_a_screen_names_its_control_and_drops_the_reference() -> None:
+    fixture = off_loop(ops_fixture)
+    screen = _create(fixture, arms=_arms(fixture))
+    _, second = _run_of_each_arm(fixture)
+
+    # The control is the screen's other arm, so the screen's reference arm is adopted as it stands, mark and all.
+    declared = _create(
+        fixture,
+        exploratory=False,
+        aspects_from=(screen.id,),
+        arms=[{"label": "tightened overlay", "role": "control", "from_run_ids": [second]}],
+    )
+
+    assert declared.control is not None and declared.control.label == "tightened overlay"
+    assert declared.reference is None and not any(arm.reference for arm in declared.arms)
+    assert sorted(arm.label for arm in declared.arms) == ["baseline", "tightened overlay"]
+
+
+def test_an_exploratory_create_naming_its_own_reference_drops_the_screen_s() -> None:
+    fixture = off_loop(ops_fixture)
+    screen = _create(fixture, arms=_arms(fixture))
+    _, second = _run_of_each_arm(fixture)
+
+    rescreen = _create(
+        fixture,
+        aspects_from=(screen.id,),
+        arms=[{"label": "tightened overlay", "from_run_ids": [second], "reference": True}],
+    )
+    kept = _create(fixture, aspects_from=(screen.id,))
+
+    assert [arm.label for arm in rescreen.arms if arm.reference] == ["tightened overlay"]
+    assert kept.reference is not None and kept.reference.label == "baseline", "naming none keeps the screen's"
 
 
 # --- one baseline word per kind -------------------------------------------------------------------------------------
