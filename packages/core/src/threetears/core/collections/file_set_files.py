@@ -84,9 +84,16 @@ the live chain are answered with the version's first view folded in (:func:`read
 version is live. ``live.json`` itself never holds a first view, so a newer version's chain, built from it, never carries
 one forward. A file or a record is
 written under a temporary name, flushed, then hard-linked to its name, which fails when the name is taken: a second
-writer of the same version finds every name taken and stops, leaving one copy. Nothing here deletes a file or a record:
+writer of the same version finds every name taken and stops, leaving one copy. No writer deletes a file or a record:
 a newer full is written beside the old one, and only ``live.json`` moves (renamed whole over the old, so a reader sees
 one or the other: stale is fine, missing is never). Older files are the history a browser scrolls back through.
+
+**A cut brought from elsewhere, read, or removed.** :func:`import_file_set_part` brings a cut's files built elsewhere
+onto the volume piece by piece under the writer's own names, each written once (staged by digest, checked, linked as
+a writer links), a record or ``live.json`` only once every file it names is there, and never over a name taken.
+:func:`read_file_set_full` reads one full by its name. :func:`remove_cut` is the one deletion: an operator's step that
+removes a cut whose listing records no source position, renamed aside whole and then deleted, and refuses one whose
+listing records positions.
 
 **Each version's time.** A full and a version are written with the time of their data (:func:`file_set_time`), which
 their record and the live chain carry as an ISO-8601 UTC string under :data:`DATA_TIME_KEY`
@@ -129,9 +136,11 @@ from __future__ import annotations
 
 import contextlib
 import gzip
+import hashlib
 import json
 import os
 import re
+import shutil
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -171,11 +180,14 @@ __all__ = [
     "file_set_dir",
     "file_set_gzip_path",
     "file_set_time",
+    "import_file_set_part",
+    "read_file_set_full",
     "read_live_positions",
     "read_live_record",
     "read_live_merged",
     "read_record_at",
     "read_version_record",
+    "remove_cut",
     "write_file_set_first_job",
     "write_file_set_full_job",
     "write_file_set_version_job",
@@ -1705,3 +1717,393 @@ def read_record_at(root: Path, set_name: str, cut: str, at: datetime) -> dict[st
         if held is not None and held <= wanted:
             return _with_first(directory, body)
     return None
+
+
+#: what became of one piece of an imported file (:class:`FileSetImport`): the file landed whole with this call; the
+#: name held these very bytes already; the name holds other bytes (left as they are); the file is not whole yet
+FileSetImportState = Literal["written", "same", "differs", "partial"]
+#: a version as a name the writer writes holds it: digits, no leading zero (``str(int)``)
+_IMPORT_VERSION: Final = r"(0|[1-9][0-9]*)"
+#: a data file and its stored gzip: ``<kind>/<from>-<to>.arrow`` and ``.arrow.gz`` (:func:`_file_name`)
+_IMPORT_DATA: Final = re.compile(
+    rf"({'|'.join(sorted(_KINDS))})/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_SUFFIX)}({re.escape(_GZIP_SUFFIX)})?"
+)
+#: a filled time block and its gzip: ``times/<first>-<last>.json`` and ``.json.gz`` (:func:`_times_name`)
+_IMPORT_TIMES: Final = re.compile(
+    rf"{_TIMES}/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_JSON_SUFFIX)}({re.escape(_GZIP_SUFFIX)})?"
+)
+#: a version's record and its gzip: ``versions/<v>.json`` and ``.json.gz`` (:func:`_finish`)
+_IMPORT_RECORD: Final = re.compile(
+    rf"{_VERSIONS}/{_IMPORT_VERSION}{re.escape(_JSON_SUFFIX)}({re.escape(_GZIP_SUFFIX)})?"
+)
+#: a first view's record: ``firsts/<v>.json``, which has no gzip (:func:`write_file_set_first_job`)
+_IMPORT_FIRST: Final = re.compile(rf"{_FIRSTS}/{_IMPORT_VERSION}{re.escape(_JSON_SUFFIX)}")
+#: a full as :func:`read_file_set_full` takes its name: ``full/<v>-<v>.arrow``
+_FULL_NAME: Final = re.compile(rf"full/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_SUFFIX)}")
+#: a whole file's sha256 as an import names it: 64 lower-case hex digits. Checked before it becomes part of a name
+_SHA256: Final = re.compile(r"[0-9a-f]{64}")
+#: the suffix of an imported file's staging name beside it, ``.<name>.<sha256>.staged``: a dot name, which no reader
+#: or writer of the set opens, and unlike the writer's own temporaries (:data:`_PARTIAL`) named by the digest, so an
+#: import cut short carries on from the bytes staged under it
+_STAGED: Final = ".staged"
+#: the lead of the name a removed cut's directory is set aside under, beside it, before it is deleted
+#: (:func:`remove_cut`): a dot name, which no cut or set segment can take (:func:`file_set_dir`), and not ``.sets``
+_REMOVING: Final = ".removing-"
+#: what :func:`remove_cut` did: renamed the cut's directory aside and deleted it; or found no directory there
+CutRemovalState = Literal["removed", "absent"]
+
+
+class FileSetImportDigestError(ValueError):
+    """an imported file's bytes, once whole, are not the ones its sha256 names: the staged bytes are discarded and
+    nothing lands under the name."""
+
+
+class FileSetImportMissingError(LookupError):
+    """an imported record (``versions/<v>.json``, ``firsts/<v>.json``) or ``live.json`` names a file the volume does
+    not hold yet: nothing lands under its name, so no reader sees a listing naming a file not there. Its staged bytes
+    are kept, so the same call with no bytes lands it once the files it names are there."""
+
+
+class CutRecordsPositionsError(ValueError):
+    """a cut whose live listing records source positions, refused by :func:`remove_cut`: a writer carries such a cut
+    on from its listing, so removing it is never this call's to do."""
+
+
+@dataclass(frozen=True, slots=True)
+class FileSetImport:
+    """what one call of :func:`import_file_set_part` did.
+
+    :ivar state: ``written`` (the file landed whole with this call), ``same`` (the name held these very bytes
+        already; nothing written), ``differs`` (the name holds other bytes, left as they are), ``partial`` (not whole
+        yet)
+    :ivar held: the bytes held: the file's size on the volume for ``written``, ``same`` and ``differs``; the bytes
+        staged so far for ``partial`` (where the next piece starts)
+    """
+
+    state: FileSetImportState
+    held: int
+
+
+@dataclass(frozen=True, slots=True)
+class CutRemoval:
+    """what one call of :func:`remove_cut` did.
+
+    :ivar state: ``removed`` (the cut's directory renamed aside and deleted) or ``absent`` (no directory there;
+        nothing done)
+    :ivar directory: the cut's directory (:func:`file_set_dir`)
+    """
+
+    state: CutRemovalState
+    directory: Path
+
+    @property
+    def removed(self) -> bool:
+        """whether this call removed the cut's directory."""
+        return self.state == "removed"
+
+
+def _import_check(name: Any) -> str | None:
+    """which listing an imported name is, so its files are checked before it lands: ``versions`` (a version's record),
+    ``firsts`` (a first view's record), ``live`` (``live.json``), or None for a file that names no other (a data
+    file, a time block, a gzip).
+
+    :raises ValueError: when the name is not one the writer writes, as the writer writes it (a full or first view's
+        ``from`` equal to its ``to``, a delta's or bundle's ``from`` before it, a time block's in order)
+    """
+    if not isinstance(name, str):
+        raise ValueError(f"an imported file's name is text, got {type(name).__name__}")
+    data = _IMPORT_DATA.fullmatch(name)
+    times = _IMPORT_TIMES.fullmatch(name)
+    check: str | None = None
+    if data is not None:
+        start, end = int(data[2]), int(data[3])
+        if (start != end) if data[1] in ("full", "first") else not start < end:
+            raise ValueError(f"{name!r} is no file the writer writes: a full's and a first view's span is one version")
+    elif times is not None:
+        if int(times[1]) > int(times[2]):
+            raise ValueError(f"{name!r} is no time block the writer writes: its first version is after its last")
+    elif (record := _IMPORT_RECORD.fullmatch(name)) is not None:
+        check = None if record[2] else _VERSIONS
+    elif _IMPORT_FIRST.fullmatch(name) is not None:
+        check = _FIRSTS
+    elif name == _LIVE:
+        check = "live"
+    else:
+        raise ValueError(
+            f"{name!r} is no name a file set's writer writes under a cut (<kind>/<from>-<to>.arrow[.gz], "
+            f"times/<from>-<to>.json[.gz], versions/<v>.json[.gz], firsts/<v>.json, {_LIVE})"
+        )
+    return check
+
+
+def _sha256_of(path: Path) -> str:
+    """a file's sha256, hex. Blocking: one read of it."""
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _taken(final: Path, sha256: str) -> FileSetImport:
+    """the answer for a name already taken: ``same`` when it holds the bytes ``sha256`` names, else ``differs``.
+    Reads the file; writes nothing. Blocking."""
+    state: FileSetImportState = "same" if _sha256_of(final) == sha256 else "differs"
+    return FileSetImport(state, final.stat().st_size)
+
+
+def _listed_there(directory: Path, entry: Mapping[str, Any]) -> None:
+    """refuse a listing's entry whose file (and its stored gzip, when the entry lists one) is not on the volume, or is
+    not the size listed. Each by its name: one ``stat`` each, no byte read. Blocking.
+
+    :raises FileSetImportMissingError: when a file is not there
+    :raises ValueError: when the entry names no file the writer writes (never a path out of the cut), or a file there
+        is not its listed size (:class:`~threetears.core.collections.delta_files.DeltaFileUnreadableError`)
+    """
+    name = entry.get("name")
+    if not isinstance(name, str) or (_IMPORT_DATA.fullmatch(name) is None and _IMPORT_TIMES.fullmatch(name) is None):
+        raise ValueError(f"a listing names {name!r}, which is no data file or time block the writer writes")
+    listed = [(directory / name, entry.get("bytes"))]
+    if "gzip_bytes" in entry:
+        listed.append((directory / f"{name}{_GZIP_SUFFIX}", entry["gzip_bytes"]))
+    for path, size in listed:
+        try:
+            held = path.stat().st_size
+        except FileNotFoundError as error:
+            raise FileSetImportMissingError(f"{path}: named by the listing, and not on the volume yet") from error
+        if size is not None and held != int(size):
+            raise DeltaFileUnreadableError(f"{path}: {held} bytes on the volume, {size} listed")
+
+
+def _check_listing(directory: Path, name: str, check: str, staged: Path) -> None:
+    """refuse a record or ``live.json`` before it lands: its body read from its staged bytes (a few KB), its version
+    the one its name says, and every file it names there (:func:`_listed_there`): a version's record, each file it
+    wrote and each of its live chain; a first view's record, its first view; ``live.json``, each file of its live
+    chain, each filled time block it names, and its version's record, which a writer always writes before
+    ``live.json`` moves to it (``write_file_set_first_job`` reads it). Blocking.
+
+    :raises FileSetImportMissingError: when a file it names is not there
+    :raises ValueError: when its body is not a record of a format this module reads, its version is not its name's,
+        or a file there is not its listed size
+    """
+    body = json.loads(staged.read_bytes())
+    if not isinstance(body, dict) or body.get("format") not in _READ_FORMATS:
+        raise ValueError(f"{name}: not a file set record of a format in {sorted(_READ_FORMATS)}")
+    try:
+        if check == _VERSIONS:
+            version = str(body["version"])
+            entries = [*body["written"], *body["live"]["files"]]
+        elif check == _FIRSTS:
+            version = str(body["version"])
+            entries = [body["first"]]
+        else:
+            version = str(body["live"]["version"])
+            entries = [*body["live"]["files"], *_times_of(body)["blocks"]]
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"{name}: a file set record without its {error} as the writer writes it") from error
+    if check != "live" and name != f"{check}/{version}{_JSON_SUFFIX}":
+        raise ValueError(f"{name}: the record of version {version}, imported under another version's name")
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"{name}: a listed file that is not an entry: {entry!r}")
+        _listed_there(directory, entry)
+    if check == "live":
+        record = directory / _VERSIONS / f"{version}{_JSON_SUFFIX}"
+        if not record.is_file():
+            raise FileSetImportMissingError(f"{name}: its version {version}'s record is not on the volume yet")
+
+
+def _land(directory: Path, name: str, staging: Path, sha256: str, size: int, check: str | None) -> FileSetImport:
+    """a whole staged file checked and linked to its name once: its digest (a mismatch discards the staging file),
+    then, for a record or ``live.json``, every file it names (:func:`_check_listing`), then hard-linked to the name,
+    which fails when the name is taken (:func:`_write_once`'s step, so nothing is ever overwritten), the staging name
+    removed and the directory flushed. Blocking.
+
+    :raises FileSetImportDigestError: when the bytes are not the ones ``sha256`` names
+    :raises FileSetImportMissingError: when a record names a file not there yet (the staging file is kept)
+    :raises ValueError: when a record's body is not one the writer writes (the staging file is discarded)
+    """
+    final = directory / name
+    final.parent.mkdir(parents=True, exist_ok=True)
+    if size == 0:
+        # an empty file has no piece to stage it: its staging file is made here, empty
+        with staging.open("ab") as sink:
+            os.fsync(sink.fileno())
+    if _sha256_of(staging) != sha256:
+        staging.unlink(missing_ok=True)
+        raise FileSetImportDigestError(f"{final}: the {size} bytes staged are not the ones sha256 {sha256} names")
+    if check is not None:
+        # a FileSetImportMissingError (a LookupError) passes with the staging file kept: the same call with no bytes
+        # lands it once the files it names are there. A body the writer never writes is discarded
+        try:
+            _check_listing(directory, name, check, staging)
+        except ValueError:
+            staging.unlink(missing_ok=True)
+            raise
+    try:
+        os.link(staging, final)
+    except FileExistsError:  # NOSILENT: another importer or a writer named it first; its copy stands, compared
+        return _taken(final, sha256)
+    finally:
+        staging.unlink(missing_ok=True)
+    _fsync_directory(final.parent)
+    return FileSetImport("written", size)
+
+
+def import_file_set_part(
+    root: Path, set_name: str, cut: str, name: str, *, sha256: str, size: int, offset: int, data: bytes
+) -> FileSetImport:
+    """bring one piece of one file of a set's cut onto the volume, written once: a set's files built elsewhere (a
+    replay away from the pods) brought file by file under the names their writer gave them. Blocking, IO and the
+    digest's CPU: run it in a worker thread or process, as the module's other calls.
+
+    **Never over another's.** When the name is taken, the file there is read and compared: ``same`` (these very
+    bytes) or ``differs``; nothing is written either way, so an import cut short is run again from the start and
+    every file lands once.
+
+    **In pieces, staged by digest.** Otherwise ``data`` is appended to a staging file beside the name,
+    ``.<name>.<sha256>.staged`` (a dot name no reader opens), only when ``offset`` is exactly the bytes staged: any
+    other offset answers ``partial`` with the bytes staged, and appends nothing. When the staged bytes reach ``size``
+    (on this call, or on a later one with no bytes, which asks where the file stands), they are checked against
+    ``sha256`` and linked to the name once, as :func:`_write_once` links a written file: a reader sees the whole file
+    or none. Two importers of one file at once may interleave their pieces; the digest refuses what they make.
+
+    **A listing never names a file not there.** A version's record, a first view's record and ``live.json`` land only
+    when every file they name is on the volume at its listed size (``live.json``: its time blocks and its version's
+    record too); otherwise :class:`FileSetImportMissingError`, its staged bytes kept. ``live.json`` lands only where
+    the cut has none: an import never moves a live chain (one there is answered ``same`` or ``differs``).
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param name: the file's name under the cut, as the writer writes it: ``<kind>/<from>-<to>.arrow`` and its
+        ``.gz``, ``times/<from>-<to>.json`` and its ``.gz``, ``versions/<v>.json`` and its ``.gz``,
+        ``firsts/<v>.json``, or ``live.json``
+    :ptype name: str
+    :param sha256: the whole file's sha256, 64 lower-case hex digits
+    :ptype sha256: str
+    :param size: the whole file's bytes
+    :ptype size: int
+    :param offset: where ``data`` starts in the file
+    :ptype offset: int
+    :param data: the piece's bytes; empty to ask where the file stands (and land it, when its bytes are all staged)
+    :ptype data: bytes
+    :return: what became of the piece, and the bytes held
+    :rtype: FileSetImport
+    :raises ValueError: when the set's name, the cut or the file's name is not one the writer writes, the digest is
+        not 64 lower-case hex digits, the size or offset is not a whole number, or the piece runs past ``size``
+    :raises FileSetImportDigestError: (a ``ValueError``) when the whole file's bytes are not the ones ``sha256`` names
+        (the staged bytes are discarded)
+    :raises FileSetImportMissingError: (a ``LookupError``) when a record or ``live.json`` names a file not on the
+        volume yet
+    """
+    directory = file_set_dir(root, set_name, cut)
+    check = _import_check(name)
+    if not isinstance(sha256, str) or _SHA256.fullmatch(sha256) is None:
+        raise ValueError(f"{name}: sha256 is the whole file's digest, 64 lower-case hex digits, got {sha256!r}")
+    for what, number in (("size", size), ("offset", offset)):
+        if not isinstance(number, int) or isinstance(number, bool) or number < 0:
+            raise ValueError(f"{name}: {what} is a non-negative whole number, got {number!r}")
+    final = directory / name
+    if final.exists():
+        return _taken(final, sha256)
+    staging = final.parent / f".{final.name}.{sha256}{_STAGED}"
+    try:
+        staged = staging.stat().st_size
+    except FileNotFoundError:  # NOSILENT: nothing staged yet; the file starts at byte 0
+        staged = 0
+    piece = memoryview(data)
+    if piece.nbytes:
+        if offset != staged:
+            return FileSetImport("partial", staged)
+        if staged + piece.nbytes > size:
+            raise ValueError(f"{name}: a piece of {piece.nbytes} bytes at {offset} runs past the file's {size}")
+        final.parent.mkdir(parents=True, exist_ok=True)
+        with staging.open("ab") as sink:
+            sink.write(piece)
+            sink.flush()
+            os.fsync(sink.fileno())
+        staged += piece.nbytes
+    if staged != size:
+        if staged > size:
+            raise ValueError(f"{name}: {staged} bytes staged under its digest, more than the {size} it is said to be")
+        return FileSetImport("partial", staged)
+    return _land(directory, name, staging, sha256, size, check)
+
+
+def read_file_set_full(root: Path, set_name: str, cut: str, name: str) -> dict[str, Any]:
+    """a full's tables, read by its set, cut and name (as a listing names it, ``full/<v>-<v>.arrow``), each as
+    written: the rows a writer made of the cut at that version. Blocking: one read of the one file, decoded; for a
+    worker thread or process, never per change.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param name: the full's name under the cut, ``full/<v>-<v>.arrow`` (an entry's ``name``)
+    :ptype name: str
+    :return: table -> its rows, as written (the declared schema, metadata naming the table, in the order the file
+        holds them)
+    :rtype: dict[str, pyarrow.Table]
+    :raises ValueError: when the name is not a full's, or the set's name or the cut is not well formed
+    :raises FileNotFoundError: when the full is not there
+    :raises ~threetears.core.collections.delta_files.DeltaFileUnreadableError: (a ``ValueError``) when its bytes are
+        not this format, or it holds cleared prefixes (which no full holds)
+    """
+    _require_arrow()
+    directory = file_set_dir(root, set_name, cut)
+    found = _FULL_NAME.fullmatch(name) if isinstance(name, str) else None
+    if found is None or found[1] != found[2]:
+        raise ValueError(f"{name!r} is no full's name: a full is full/<v>-<v>{_SUFFIX}")
+    return _read_file(directory / name)
+
+
+def remove_cut(root: Path, set_name: str, cut: str) -> CutRemoval:
+    """remove one cut of one set whose live listing records no source position: its directory renamed aside under a
+    dot name beside it (``.removing-<cut>.<random>``) in one atomic rename, then deleted. A reader or writer finds the
+    cut whole or not there, never half removed; a reader that opened a file before the rename reads it to the end; a
+    writer that starts the cut afresh after the rename writes a new directory under the cut's name, which the deletion
+    never touches. A cut that is not there is answered ``absent``, nothing done. The one call in this module that
+    deletes: an operator's step, for a cut a writer cannot carry on (no position recorded).
+
+    **What it reads.** The cut's ``live.json`` by name (:func:`read_live_positions`' read), then the one cut
+    directory it deletes, whole; nothing else.
+
+    **The caller's part.** The check and the rename are two steps: a writer that writes a positioned listing into
+    the cut between them would lose it. A cut whose listing records no position is not one a writer carries on (the
+    keyed writer refuses it), so the caller runs this where no writer is writing the cut afresh.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :return: what it did, and the cut's directory
+    :rtype: CutRemoval
+    :raises CutRecordsPositionsError: (a ``ValueError``) when the cut's live listing records positions; nothing changed
+    :raises ValueError: when the set's name or the cut is not well formed, or the cut's ``live.json`` is of a format
+        this module does not read (nothing changed)
+    """
+    directory = file_set_dir(root, set_name, cut)
+    body = _read_json(directory / _LIVE)
+    if body is not None and FileSetPositions.of(body["live"]).recorded:
+        raise CutRecordsPositionsError(
+            f"file set {set_name}/{cut}: its live listing records source positions, so it is never removed"
+        )
+    aside = directory.with_name(f"{_REMOVING}{cut}.{uuid.uuid4().hex}")
+    try:
+        os.rename(directory, aside)
+    except FileNotFoundError:  # NOSILENT: no cut there; the answer says so
+        return CutRemoval("absent", directory)
+    _fsync_directory(directory.parent)
+    # Why after the rename: the cut's name is free from here, and a deletion cut short leaves only a dot name that no
+    # reader or writer opens
+    shutil.rmtree(aside)
+    log.info(
+        "file set cut removed",
+        extra={"extra_data": {"set": set_name, "cut": cut, "listing": body is not None}},
+    )
+    return CutRemoval("removed", directory)

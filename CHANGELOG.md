@@ -26,6 +26,22 @@ whose readers cannot apply the clear writes the cut's full once. Without a choic
 `threetears.core.collections.shared_copy.COPY_STAMP_COLUMN` names the column the copy holds each row's epoch in
 (the same name as `ddl.row_epoch.EPOCH_COLUMN`), so a consumer's file-making code can leave it out of what readers see
 without importing L3 code to name it. **Added:** `COPY_STAMP_COLUMN`.
+### core: a file set's files brought in from elsewhere, a full read by name, and a cut removed
+
+A set's history built away from the pods (a replay) can now be brought onto a volume file by file under the names its
+writer gave them, each written once: `import_file_set_part` stages a file's pieces beside its name by digest, checks
+the sha256 when whole and links it once as the writer links its own; a name already taken is answered `same` or
+`differs` and never written over; a version's record, a first view's record or `live.json` lands only once every file
+it names is on the volume at its listed size (`live.json`: its time blocks and its version's record too), and
+`live.json` only where the cut has none, so an import never moves a live chain. `read_file_set_full` reads one full's
+tables by the set, cut and its name. `remove_cut` removes a cut whose live listing records no source position (its
+directory renamed aside whole, then deleted; a cut not there is answered `absent`) and refuses one whose listing
+records positions. All three are blocking IO, for a worker thread or process.
+
+**Added:** `import_file_set_part`, `read_file_set_full` and `remove_cut` in
+`threetears.core.collections.file_set_files`; their answers (`FileSetImport`, `CutRemoval`) and errors
+(`FileSetImportDigestError`, a `ValueError`; `FileSetImportMissingError`, a `LookupError`; `CutRecordsPositionsError`,
+a `ValueError`) are defined there too.
 
 ### core: the copy's as-is route honours the record of recent deletes (still switched off)
 
