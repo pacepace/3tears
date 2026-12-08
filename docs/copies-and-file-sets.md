@@ -136,10 +136,12 @@ bytes under 1/500 of the cut's whole file (726 times smaller when measured). Wit
 writes and the other reads nothing (`Outcome.HELD_ELSEWHERE`). `update_cuts` and `update_cut` run the same pass
 over named cuts, without the set's position.
 
-To choose each cut's version yourself, pass `choices=` to `update_set`: an async function from the cut (`CutKey`) to
-its `VersionChoice`, the same one `write_cut_update(choice=)` takes (its number, its time, `whole_on_reset`,
-`computed`). It is asked once for each cut the pass writes, under the cut's claim; a cut the changes do not name is
-never asked. A cut whose choice sets `whole_on_reset=True` and whose range resets a table is answered `Wrote.RESET`
+To choose each cut's version yourself, pass `choices=` to `update_set`: an async function from the cut (`CutKey`) and
+its live record to its `VersionChoice`, the same one `write_cut_update(choice=)` takes (its number, its time,
+`whole_on_reset`, `computed`). The record is the cut's `live.json` as the pass read it under the cut's claim
+(`FileSetWriter.live(with_times=True)`: `version`, `data_time`, `files`, `times`), so work out the version's time or
+anything else from the cut's listing there, without reading it again; the pass numbers the version from the same
+read. It is asked once for each cut the pass writes; a cut the changes do not name is never asked. A cut whose choice sets `whole_on_reset=True` and whose range resets a table is answered `Wrote.RESET`
 with nothing written: write its full at `CutWrite.reached` after the pass. The set's position stays where the pass
 read it until that full is listed.
 

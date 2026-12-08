@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a set's pass asks each cut's choice with its live record
+
+`update_set(choices=)` now takes `VersionChoices = Callable[[CutKey, Mapping[str, Any]], Awaitable[VersionChoice]]`
+(exported from `cut_updates`): each cut is asked with its live record, read once under its claim
+(`FileSetWriter.live(with_times=True)`: `version`, `data_time`, `files`, `times`), and the version written is numbered
+from that same read rather than a second one at the write. A caller works out its data time and a first view's carry
+from it with no `live.json` read of its own per named cut. Given no `choices`, nothing changes: the record is read at
+the write, as before. Breaking for any caller of the one-argument form (added in this release, not yet released).
+
+**Consumers (the reports product):** `browser_files`' choice (what `_keyed_pass` gives `write_cut_update` today) takes
+`(cut, live)` and drops its own per-cut read (`_lives` for the cuts the pass writes).
+
 ### core: a pass runs under the caller's long-lived claims
 
 `cut_updates.update_set`, `update_cuts` and `update_cut` take `claims: CutClaims | None = None`. Given the replica's

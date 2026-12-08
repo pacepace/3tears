@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,6 +77,7 @@ from threetears.core.collections.cut_updates import (
     SetUpdate,
     UpdatePass,
     VersionChoice,
+    VersionChoices,
     Wrote,
     set_position_key,
     update_cut,
@@ -203,6 +204,8 @@ class _CountingWriter(FileSetWriter):
     def __init__(self, root: Path, *, workers: ProcessWorkers, handoff: SharedArrowStore) -> None:
         super().__init__(root, workers=workers, handoff=handoff)
         self.calls = 0
+        #: the cut's live records read (``live``) alone: what a set's pass asking choices must read once a cut
+        self.lives = 0
 
     async def live_positions(self, set_name: str, cut: str) -> FileSetPositions | None:
         self.calls += 1
@@ -210,6 +213,7 @@ class _CountingWriter(FileSetWriter):
 
     async def live(self, set_name: str, cut: str, *, with_times: bool = False) -> Mapping[str, Any] | None:
         self.calls += 1
+        self.lives += 1
         return await super().live(set_name, cut, with_times=with_times)
 
     async def write_version(self, *args: Any, **kwargs: Any) -> FileSetVersion:
@@ -1491,19 +1495,20 @@ async def _set_pass(
     pod: str,
     cuts: Sequence[str] = _SET_CUTS,
     *,
-    choices: Callable[[CutKey], Awaitable[VersionChoice]] | None = None,
+    choices: VersionChoices | None = None,
     specs: Mapping[str, FileSetSpec] = _NO_SPECS,
     claims: CutClaims | None = None,
+    writer: FileSetWriter | None = None,
 ) -> SetUpdate:
     """a set's pass over ``cuts`` (each ``_spec(cut)`` unless ``specs`` gives its own), each cut's choice ``choices``';
     under the caller's ``claims`` when given (``pod`` then names nothing), else under claims the pass builds over
-    ``pod``'s lease."""
+    ``pod``'s lease; through ``writer`` when given, else a new one."""
     at = _at(pool, lists, volume, copy)
     with copy.store.lease(at.copy.version):
         return await update_set(
             cast(KvBucketLike, positions),
             volume.lease(pod) if claims is None else None,
-            volume.writer(),
+            volume.writer() if writer is None else writer,
             at,
             [specs.get(cut) or _spec(cut) for cut in cuts],
             concurrency=2,
@@ -1693,27 +1698,39 @@ async def test_each_named_cuts_own_version_choice_reaches_its_own_file_and_an_un
     night_parts: dict[str, pa.Table],
 ) -> None:
     """Flips if a set's pass gives a cut another cut's version choice, or the defaults, or asks a cut the changes did
-    not name: VA and S07, both named by one change, are written at their own numbers (41, 57) and their own times, each
-    asked once under its claim; S01, unnamed, is never asked. A caller moving from one read a cut
-    (``write_cut_update(choice=)``) to one read a set loses nothing a cut chose."""
+    not name, or asks without the cut's own live record, or reads that record twice: VA and S07, both named by one
+    change, are written at their own numbers (41, 57) and their own times, each asked once under its claim with its own
+    record as its listing stood (its full, version 0, its time index with it); S01, unnamed, is never asked. One
+    ``live.json`` read a cut written serves the choice and the version's number. A caller moving from one read a cut
+    (``write_cut_update(choice=)``) to one read a set loses nothing a cut chose, and reads nothing more."""
     await _set_up(volume, night_parts, ("VA", "S07", "S01"))
     await _hold_at(positions, volume.start)
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
     numbers = {"VA": 41, "S07": 57}
     times = {"VA": _T0 + timedelta(hours=5), "S07": _T0 + timedelta(hours=7)}
     asked: list[CutKey] = []
+    records: dict[str, Mapping[str, Any]] = {}
 
-    async def choices(cut: CutKey) -> VersionChoice:
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
         asked.append(cut)
+        records[cut.cut] = live
 
         async def data_time(upserts: Mapping[str, Any]) -> datetime:
             return times[cut.cut]
 
         return VersionChoice(version=numbers[cut.cut], data_time=data_time)
 
-    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07", "S01"), choices=choices)
+    writer = volume.writer()
+    done = await _set_pass(
+        pool, lists, volume, copy, positions, "pod-a", ("VA", "S07", "S01"), choices=choices, writer=writer
+    )
     assert done.named == ("VA", "S07")
     assert sorted(asked, key=lambda cut: cut.cut) == [CutKey(_SET, "S07"), CutKey(_SET, "VA")], asked
+    for cut in ("VA", "S07"):
+        assert int(records[cut]["version"]) == 0, "the choice was asked without the cut's record as it stood"
+        assert "times" in records[cut], "the record was read without its time index"
+        assert str(records[cut]["data_time"]).startswith(_T0.strftime("%Y-%m-%dT%H:%M:%S")), cut
+    assert writer.lives == 2, "a cut's live record was read again after the choice was asked with it"
     by_cut = _by_cut(done)
     for cut in ("VA", "S07"):
         assert by_cut[cut].outcome.outcome is Outcome.ADVANCED, cut
@@ -1770,7 +1787,7 @@ async def test_a_cut_choosing_resets_whole_is_answered_reset_unread_and_holds_th
     reset.prefixes = ({},)
     volume.commit(RESULTS_TABLE, reset)
 
-    async def choices(cut: CutKey) -> VersionChoice:
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
         return VersionChoice(whole_on_reset=cut.cut == "VA")
 
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
@@ -1826,8 +1843,10 @@ async def test_a_cuts_computed_tables_reach_that_cut_alone_on_a_set_pass(
             rows={_PANEL: _panel([("r1", 0, 9)])}, cleared={_PANEL: (pa.table({"race": ["r1", "r2"]}),)}
         )
 
-    async def choices(cut: CutKey) -> VersionChoice:
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
         chosen.append(cut)
+        # the record the pass read under VA's claim: its full, the panel's groups and all
+        assert int(live["version"]) == 0, live
         return VersionChoice(computed=computed)
 
     done = await _set_pass(
