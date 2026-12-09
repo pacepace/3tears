@@ -815,6 +815,33 @@ def test_counts_no_set_of_claims_could_give_are_refused(changes: dict[str, Any],
         _mixed(**changes)
 
 
+def test_a_tally_s_asserted_claims_split_into_true_false_and_undetermined() -> None:
+    """``_mixed`` asserts two claims, one false; the other is true or undetermined, and a tally holding no count of
+    true claims (one stored before it) leaves the field out."""
+    assert {_tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=n).asserted_true for n in (0, 1)} == {0, 1}
+    assert "asserted_true" not in _tally(by_judge=(_mixed(),), units_with_false=1).model_dump()
+
+
+@pytest.mark.parametrize(
+    ("asserted_true", "changes"),
+    [
+        pytest.param(2, {}, id="more-true-and-false-than-asserted"),
+        pytest.param(1, {"unverifiable": 3, "true_ungrounded": 0}, id="more-asserted-true-than-true-claims"),
+        pytest.param(0, {"unverifiable": 0}, id="more-undetermined-than-unverifiable"),
+    ],
+)
+def test_a_count_of_true_claims_no_set_of_claims_could_give_is_refused(
+    asserted_true: int, changes: dict[str, Any]
+) -> None:
+    with pytest.raises(ValidationError, match=f"counts {asserted_true} asserted claims true"):
+        _tally(by_judge=(_mixed(**changes),), units_with_false=1, asserted_true=asserted_true)
+
+
+def test_a_silent_cell_counts_no_true_claim() -> None:
+    with pytest.raises(ValidationError, match="silent cell"):
+        _tally(silent=True, units=0, session_claims=0, by_judge=(), asserted_true=1)
+
+
 def test_a_tally_s_units_with_a_false_claim_rest_on_asserted_contradictions_and_grounding_on_documents() -> None:
     with pytest.raises(ValidationError, match="2 units with a false claim, and 1 asserted contradicted"):
         _tally(units=2, units_with_false=2, by_judge=(_mixed(),))

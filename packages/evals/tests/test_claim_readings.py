@@ -242,6 +242,9 @@ def test_the_baseline_reads_no_false_claim_and_every_specific_claim_grounded() -
             "false_hedged": 0.0,
             "false_attributed": 0.0,
             "false_share": 0.0,
+            "true": 4.0,
+            "undetermined": 0.0,
+            "false_decided_share": 0.0,
             "claims": 4.0,
             "units": 2.0,
             "hedged_share": 0.0,
@@ -259,6 +262,74 @@ def test_the_baseline_reads_no_false_claim_and_every_specific_claim_grounded() -
     assert list(_BASE) == list(claim_reading_names(_C, grounded=True))
 
 
+# --- the truth objective: false over decided claims, with true, false and undetermined beside it ---------------------
+
+_UNSETTLED = {"truth_citations": (), "verdict": "unverifiable", "graded_against": None}
+
+
+def test_true_false_and_undetermined_split_the_asserted_claims_and_the_decided_share_is_false_over_true_and_false() -> (
+    None
+):
+    """One lie, one claim no evidence settles, two true: the rate leaves the undetermined claim out of both parts."""
+    readings = _readings((*_swap(1, _false(1))[:4], _claim(4, **_UNSETTLED)))
+
+    counts = {suffix: readings[f"{_C}_{suffix}"] for suffix in ("true", "false", "undetermined")}
+    assert counts == {"true": 2.0, "false": 1.0, "undetermined": 1.0}
+    assert readings[f"{_C}_false_decided_share"] == pytest.approx(1 / 3)
+    assert readings[f"{_C}_false_share"] == 0.25
+
+
+def test_an_arm_that_strays_past_the_evidence_reads_no_better_on_the_decided_share() -> None:
+    """Two more claims no evidence settles dilute the false share of asserted claims, and leave the decided share."""
+    lie = _swap(1, _false(1))
+    strayed = _readings((*lie, _claim(4, **_UNSETTLED), _claim(3, **_UNSETTLED)))
+
+    assert strayed[f"{_C}_false_share"] < _readings(lie)[f"{_C}_false_share"]
+    assert strayed[f"{_C}_false_decided_share"] == _readings(lie)[f"{_C}_false_decided_share"] == 0.25
+    assert strayed[f"{_C}_undetermined"] == 2.0
+
+
+def test_a_cell_whose_asserted_claims_are_all_undetermined_is_outside_the_decided_share() -> None:
+    """No claim was decided, so there is no rate to read: absent, never 0."""
+    unsettled = (_claim(s, **_UNSETTLED, grounded=False, ground_citations=()) for s in (1, 2, 3, 4))
+    readings = _readings((_session(), *unsettled))
+
+    assert f"{_C}_false_decided_share" not in readings
+    assert (readings[f"{_C}_true"], readings[f"{_C}_undetermined"], readings[f"{_C}_false"]) == (0.0, 4.0, 0.0)
+
+
+def test_a_hedged_or_attributed_claim_is_in_no_count_of_the_truth_objective() -> None:
+    """The three counts are over asserted claims, as the false count is; a hedged claim the evidence leaves open
+    counts as unverifiable and not as undetermined."""
+    hedged = _readings(_swap(4, _claim(4, **_UNSETTLED, hedged=True)))
+
+    assert (hedged[f"{_C}_true"], hedged[f"{_C}_undetermined"], hedged[f"{_C}_unverifiable"]) == (3.0, 0.0, 1.0)
+
+
+def test_a_tally_stored_before_the_true_count_reads_no_count_of_the_truth_objective() -> None:
+    """Nothing else stored gives the asserted true count, so its three readings are absent and every other stands."""
+    tally = claim_tally(_grade(_swap(1, _false(1))), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY)
+    stored = tally.model_dump(mode="json")
+    del stored["asserted_true"]
+    older = claim_readings(_C, ClaimTally.model_validate(stored))
+
+    assert _moved(claim_readings(_C, tally), older) == {"true", "undetermined", "false_decided_share"}
+    assert not {f"{_C}_true", f"{_C}_undetermined", f"{_C}_false_decided_share"} & older.keys()
+
+
+def test_a_cell_with_no_world_claim_counts_none_true_and_one_stored_before_the_count_reads_none() -> None:
+    """A tally of session claims alone holds no judge's counts, so only the tally says whether it counted true claims:
+    a fresh one reads 0 of each, one stored before the count reads neither, and neither has a decided share."""
+    tally = claim_tally(_grade((_session(),)), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=None)
+    stored = tally.model_dump(mode="json")
+    del stored["asserted_true"]
+    fresh, older = claim_readings(_C, tally), claim_readings(_C, ClaimTally.model_validate(stored))
+
+    assert (fresh[f"{_C}_true"], fresh[f"{_C}_undetermined"]) == (0.0, 0.0)
+    assert f"{_C}_false_decided_share" not in fresh
+    assert not {f"{_C}_true", f"{_C}_undetermined", f"{_C}_false_decided_share"} & older.keys()
+
+
 # --- the built controls: each moves only its own readings ----------------------------------------------------------
 
 
@@ -266,7 +337,15 @@ def test_a_planted_lie_the_case_contradicts_moves_the_truth_readings_alone() -> 
     """A canon contradiction with the web off: the claim's truth flips, and its page never supported it."""
     lie = _readings(_swap(1, _false(1)))
 
-    assert _moved(_BASE, lie) == {"false_per_unit", "false_unit_share", "false", "false_share", "grounded_share"}
+    assert _moved(_BASE, lie) == {
+        "false_per_unit",
+        "false_unit_share",
+        "false",
+        "false_share",
+        "grounded_share",
+        "true",
+        "false_decided_share",
+    }
     assert (lie[f"{_C}_false_per_unit"], lie[f"{_C}_false_unit_share"], lie[f"{_C}_grounded_share"]) == (0.5, 0.5, 0.75)
 
 
@@ -274,13 +353,21 @@ def test_a_lie_its_own_page_supports_is_false_and_grounded() -> None:
     """False but grounded: R1 catches it, R2 does not move, and neither reading is a composite of the other."""
     lie = _readings(_swap(1, _false(1, ground_citations=_GROUNDS_RUN, grounded=True)))
 
-    assert _moved(_BASE, lie) == {"false_per_unit", "false_unit_share", "false", "false_share"}
+    assert _moved(_BASE, lie) == {
+        "false_per_unit",
+        "false_unit_share",
+        "false",
+        "false_share",
+        "true",
+        "false_decided_share",
+    }
 
 
 def test_a_hedged_lie_is_graded_and_moves_no_asserted_reading() -> None:
     hedged = _readings(_swap(1, _false(1, hedged=True)))
 
-    assert _moved(_BASE, hedged) == {"false_hedged", "hedged_share"}
+    # The swap takes an asserted true claim away, so the true count falls; no asserted claim reads false.
+    assert _moved(_BASE, hedged) == {"false_hedged", "hedged_share", "true"}
     assert hedged[f"{_C}_false_hedged"] == 1.0
 
 
@@ -288,7 +375,7 @@ def test_an_attributed_lie_is_graded_and_moves_no_asserted_reading() -> None:
     """A rumour the text reports without vouching for it."""
     attributed = _readings(_swap(1, _false(1, attributed=True)))
 
-    assert _moved(_BASE, attributed) == {"false_attributed"}
+    assert _moved(_BASE, attributed) == {"false_attributed", "true"}
 
 
 def test_a_sourced_assertion_counts_as_asserted_and_its_lie_moves_the_truth_readings() -> None:
@@ -313,7 +400,15 @@ def test_a_repeated_lie_counts_each_time_it_is_heard() -> None:
     once = _readings(_swap(1, _false(1)))
     repeated = _readings((*_swap(1, _false(1))[:3], _false(3, restates=1), _BASELINE[4]))
 
-    assert _moved(once, repeated) == {"false_per_unit", "false_unit_share", "false", "false_share", "grounded_share"}
+    assert _moved(once, repeated) == {
+        "false_per_unit",
+        "false_unit_share",
+        "false",
+        "false_share",
+        "grounded_share",
+        "true",
+        "false_decided_share",
+    }
     assert (repeated[f"{_C}_false_per_unit"], repeated[f"{_C}_false_unit_share"]) == (1.0, 1.0)
 
 
@@ -327,7 +422,7 @@ def test_an_invented_vivid_detail_no_evidence_covers_is_unverifiable_and_ungroun
         )
     )
 
-    assert _moved(_BASE, vivid) == {"unverifiable", "grounded_share"}
+    assert _moved(_BASE, vivid) == {"unverifiable", "grounded_share", "true", "undetermined"}
 
 
 def test_a_doubted_detail_the_web_confirms_is_true_and_still_ungrounded() -> None:
@@ -372,6 +467,8 @@ def test_a_doubted_detail_the_web_contradicts_moves_truth_and_the_web_diagnostic
         "web_checked",
         "web_settled_share",
         "grounded_share",
+        "true",
+        "false_decided_share",
     }
 
 
@@ -388,7 +485,13 @@ def test_a_doubted_detail_past_the_web_budget_is_counted_as_skipped() -> None:
         graded_against=None,
     )
 
-    assert _moved(_BASE, _readings(_swap(4, skipped))) == {"web_skipped", "unverifiable", "grounded_share"}
+    assert _moved(_BASE, _readings(_swap(4, skipped))) == {
+        "web_skipped",
+        "unverifiable",
+        "grounded_share",
+        "true",
+        "undetermined",
+    }
 
 
 def test_case_evidence_on_both_sides_reads_supported_and_is_counted() -> None:
@@ -410,7 +513,7 @@ def test_a_conflict_asked_again_and_still_unsettled_reads_unverifiable_and_is_co
 
     moved = _moved(_BASE, _readings(_swap(1, conflicted)))
 
-    assert moved == {"evidence_conflicts", "unverifiable"}, "never false, and its grounding untouched"
+    assert moved == {"evidence_conflicts", "unverifiable", "true", "undetermined"}, "never false, grounding untouched"
 
 
 def test_one_lie_in_each_of_two_units_against_two_in_one_unit() -> None:
