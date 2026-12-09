@@ -279,502 +279,6 @@ platform code, or `UNKNOWN` for a failure that names none. A tool's own code, ou
 its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
 Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
 
-### core: a rebuild reads only the rows the fulls keep
-
-**New:** a rebuild of a feed table read every row the table holds in L3 and let the keep rule drop most of them: run
-19 read 48,247,186 rows in 1,344.9 s at a cold start, of which about 16.0M are kept (run 18 data). Now a product can
-keep a record of its keep rule's decisions in L3, and the rebuild reads that record by key and then only the kept
-runs' rows by key: about 16.0M rows plus at most about 1.1M decision rows.
-
-- **The record** (`threetears.core.collections.keep_record`): two versioned tables the product declares in its table
-  list, `keep_decisions_schema(name, *, epochs, scope_prefix)` (one row a state, table, group, model, rule, instant
-  and run; insert-only, newest wins) and `keep_cover_schema(name, *, epochs)` (one row a table and state the fill has
-  decided). `KeepRecord(decisions, cover, fill_command)` names them. Arrow schemas: `RUN_SCHEMA`, `DECISION_SCHEMA`,
-  `GROUP_SCHEMA`, `SPAN_SCHEMA`. Reads, each by key: `read_cover`, `read_decisions`, `read_heads` (each group's
-  newest decision), `read_spans` (each group's decisions inside given instant spans). Rows to write:
-  `decision_rows(runs, *, rule_version, decided_by)`, `cover_rows(...)`. `instant` is whole microseconds (BIGINT);
-  `instant_micros` converts the keep index's float seconds once. A NULL group or instant is stored as `""` and `0`:
-  build and read keys only through `encode_run_keys` and `decode_run_keys` (a real `""` group or `0` instant is
-  refused).
-- **The rule's contract** (`DeltaKeepRule`): `version` (0, the default, means no record and today's read),
-  `run_columns`, `runs_of(table, rows)`, `decide(runs)`, `kept_prefixes(kept)`; `has_records(rule)`.
-- **The rebuild's kept read:** `DeltaFolds(..., kept_record=KeepRecord(...))`. A table whose rule has `version > 0`
-  is rebuilt from its kept runs only. A state with rows whose record cannot be trusted (no cover, covered at another
-  rule version, or no kept run) makes the rebuild refuse with `KeptRecordMissingError` (attributes `table`, `state`,
-  `why`, `command`; the message names the fill command), never a whole read. It is logged at ERROR, counted
-  `delta_fold_rebuilds_total{outcome="refused"}` and tried again after the recheck wait; loads and the fill keep
-  writing. New log fields: `kept_read`, `decisions_read`, `states_read`, `prefixes_read`.
-- **The fill** (`threetears.core.collections.keep_fill`): `fill_decisions(l3, writer, record, table, *, states,
-  fill_id, page_size, workers) -> FillReport` writes the decisions for runs already in L3, state by state, by key,
-  in worker processes, then the cover rows last (the record is built beside and swapped whole). Hand-run only.
-- **Shared keyed reads:** `threetears.core.keyed.prefix_bounds.read_prefix_heads_arrow` (each prefix's last key,
-  newest version) and `read_prefix_ranges_arrow` (each prefix's rows inside its own range of the next key column),
-  at most 1,000 prefixes a statement; their statements are `threetears.interfaces.keyed.prefix_bounds`'
-  `prefix_heads_statement` and `prefix_ranges_statement`. Also
-  `threetears.core.keyed.prefix_pages.read_prefix_pages_arrow` (one key prefix's rows, narrowed to a set of a later
-  key column's values, as Arrow pages).
-
-**Consumers:** a product that gives `kept_record=` and a rule with `version > 0` declares both record tables, has
-every load write its decisions, and runs the fill once for runs already in L3. A pod that starts on an empty volume
-refuses to rebuild a record table until the fill has run. A product that gives no `kept_record` (or keeps `version`
-0) reads as before and has nothing to do.
-
-### core: the test database image is pinned; the nearest-read test names its own plan and settings
-
-**Fixed:** 3tears CI's integration job failed every run from 2026-12-08: the floating `pgvector/pgvector:pg16` tag
-moved from pgvector 0.8.7 (Debian 12) to 1.0.0 (Debian 13), and 1.0.0 turns HNSW's iterative scan on by default
-(`hnsw.iterative_scan = strict_order`), so the test's bare pool got 10 of 10 rows where it asserts fewer. The plan was
-the same `Index Scan using m_hnsw` on both. Now the test sets `hnsw.ef_search = 40` and, on its bare pool,
-`hnsw.iterative_scan = off` itself, its table has no index but the HNSW one, and each read asserts its plan walks it.
-New test support: `threetears.core.testing.fixtures.PGVECTOR_IMAGE`, `db_image`'s default, pinned by tag and digest
-(`pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e3…`); CI's `postgres` service runs the same image, held equal by an
-enforcement test. Process mode reads the Postgres major from a pinned reference. Platform pools already send
-`hnsw.iterative_scan = relaxed_order`, so production reads are unchanged on pgvector 1.0.0. Consumers: a suite that
-names `pgvector/pgvector:pg16` itself still floats; use `PGVECTOR_IMAGE`.
-
-### interfaces: a keyset page past a row binds a timestamp sort's place as a timestamp, not as text
-
-**Fixed:** quiet-time cleanup failed every pass on page 2 of a table keyed by a timestamp (reports run 20, 2026-12-08:
-`result_snapshots_by_id`, scope AK, 1,105 versions in the window), and no table after it was cleaned. The place was
-bound as text, `$n::text::timestamptz`. The rail's broker turns any ISO datetime string into a datetime, and asyncpg
-refused that for the text placeholder (an empty `DataError`, SQLSTATE 22000). Now `next_past` gives a timestamp sort's
-place as a datetime (its text parsed, as an Arrow page of the rail holds it), and `page_statement` binds a datetime
-place of a timestamp sort as `$n::<cast>`. Other places, and every place read from a cursor token
-(`keyset_page_statement`, `keyset_page`), bind as before. Consumers: nothing to do.
-
-### core: a job given after its shared Arrow worker died, unheard, runs on the replacement
-
-**Fixed:** a `SharedArrowPool` job given while its worker was dead, before the executor's thread or the pool's watch
-had heard the death, was taken by the dead pool and then failed with `BrokenProcessPool` though it never ran (3tears
-CI, 2026-12-08, one run of 14 on a loaded host). `run()` says such a job goes to the replacement; now the pool checks
-its workers' processes (their sentinels, no wait) before giving a job, retires a pool with a dead one as a heard death
-does, and the job waits for the replacement. A worker that dies after that check still fails the job given to it. New
-test support: `threetears.core.testing.unheard_deaths.UnheardDeaths` holds a generation's executor thread and watch
-from hearing a death, so a test can give a job in that gap every time. Consumers: nothing to do.
-
-### core: a copy holding several records that name no file takes them all with no outside wake
-
-**Fixed:** a copy follower's pass takes at most one change record that names no file (an older writer's, mid-roll) a
-table, and that stop asked for no next pass. A copy with two or more queued on a table stayed a change short until
-something outside woke it (reports pod tests, 2026-12-08: the writer's copy held 2 of 3 runs while its test called it
-settled). Now a take that removed a change and stopped at such a record with more of the table after it asks for the
-next pass, as a pass past its bound does. A take that removed nothing (a file waited for) still asks for none, so it
-cannot loop. No API change. Consumers: nothing to do.
-
-### core: asked states fold and publish in a round of their own, first
-
-**Fixed:** a copy's ask for some states joined the writer's next ordinary fold round and was published only at its
-end, after every due state of every other table. Run 15 (2026-12-07): lsf_feed_why_sources asked at 03:11:34, its 45
-states were folded by 03:19:58, and its full came at 03:28:22, behind lsf_projections' rewrite. Now, when copies have
-asked, the fold runs a round of only the asked states (with their shares) and publishes it, then the ordinary round of
-the due states, and the parts asked to be cut by run, right after it, before any other asked round, so a stream of asks
-never starves the due states. Asks posted during an asked round join that ordinary round. A running round is still never
-cut short; the split is by what was asked, never by time. The "delta files folded into a new full" line now says
-`asked_round`. No API change. Consumers: nothing to do.
-
-### core: an ask a published full already answers is not folded again
-
-**Fixed:** a copy past its held cap asks the writer's fold for some states at every look until it has reloaded, and its
-bar (`at`, the generation it needs them current to) stopped at the writer's `DeltaRecreator.full_of_states`, only
-logged. So an ask posted while a round folded those very states joined the next round, which rewrote them again for
-no one. Run 15 (2026-12-07): lsf_projections' 51 asked states took a 521 s round; the copy's last ask, posted 0.1 s
-before the next round began, had that round rewrite all 51 again, 473 s of its 686 s, while every other table's states
-waited. Now the bar reaches the fold (`DeltaFolds.fold_states(table, states, at=...)`), each asked state keeps the
-newest bar asked, and a round leaves out a state whose published part is past the bar, or at it with nothing of its
-table newer (a fold would not move it). Nothing is lost: a left-out ask is one a published full answers, and a copy
-whose wait it does not end asks again. An ask with no bar (the quiet fold's, the quiet pass's, a copy older than
-0.96.6's) folds as before. No timer, no L3 read. Consumers: nothing to do.
-
-### core: a load's intent told after its file's confirm begins no wait
-
-**Fixed:** when the registry applied a load's confirming record before the load's intent record (the writer's own
-apply first, the walk's intent after), the copy follower dropped the confirm's "file read" (no wait stood yet) and then
-waited for a file already confirmed: 15 times in a local replay (run 15, 2026-12-07), once 51.7 s, once into a cap trip.
-Now the copy keeps each such confirmed file, one entry a load, until the intent is heard (no wait begins, nobody asked)
-or the registry's mark passes the confirm's epoch. Consumers: nothing to do.
-
-### core: the held cap counts only what a wait adds, never the backlog before it
-
-**Fixed:** a copy follower's table waiting for a load's file counted toward `HELD_WHILE_WAITING_CAP` every key a pass
-put back for the load's states. An LSF load names every state of its table, so that was the table's whole pending
-backlog, heard before the wait began: in a local replay (run 15, 2026-12-07) all 9 cap trips came 0-22 s into a wait
-with 518k-1.58M counted, while at most 122k keys were heard during any wait, and each sent the table waiting for a full
-it never needed (its files were on the volume). Now the count is only the keys heard since the wait began and still
-held (the keys put back, when fewer); the backlog never counts. The cap (500,000) is unchanged and still trips for a
-wait that adds past it. `copy_follower_held_while_waiting_changes` says the same count. Design: decision 29's
-amendment of 2026-12-07 in `docs/design-pod-delta-files.md`. Consumers: nothing to do.
-
-### core: a table waiting for its full holds the files it hears, never their keys
-
-**Fixed:** once a copy follower's table waited for the writer's full (past its held cap, a reset, a lost or covered
-file), every key batch heard for it was kept in the serving process with no bound and no count, and every state swap
-from the full sent the whole held set to the worker and back. In a local replay (run 15, 2026-12-07) two LSF tables
-waited 9-12 minutes for fulls with 0.85-3.8M keys heard; the serving process's live mmapped blocks went from 4 MiB to
-2,998 MiB and the pod was killed for memory. Now, from the moment a table waits for its full, a change heard is held by
-what names it: its epoch (whose record names its delta file) and the states its keys name, one entry an epoch; the keys
-are let go (states named in the copy's worker past 2,000 keys). When the full lands, each state swaps in as before and
-an epoch the full holds is let go unread; nothing is read then. The rest stay held as files and are taken a pass at a
-time: each pass takes the oldest whole files whose keys sum within `PASS_STAGE_KEYS` (one file at least; a larger file
-alone is staged a slice a pass as any scope past the bound), reads their keys off the volume and judges them against
-the reloaded states in the copy's worker, and applies them by key, oldest first, each once. So the copy holds the file
-entries plus one pass's keys, however long the wait (run 15's table waited 17 minutes while some 3.8M of its rows were
-written). A file that cannot be had is waited for by the existing path (the writer asked to recreate it), it and every
-later file still held; nothing is read from L3 and nothing is read whole. The label still holds every state the held
-changes name. A key heard with no epoch is kept aside and heard once no older change is held by file. The held pile is countable again: `copy_follower_held_while_waiting_changes`
-counts the keys the held files name, and `FollowerStatus` gains `held_files` (files a table holds by name) and
-`held_keys` (keys a table waiting for its full still holds as keys). Design: decision 58 of
-`docs/design-pod-delta-files.md`. Consumers: nothing to do.
-
-### core: what a job holds over a mapped version goes with the mapping
-
-**Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,
-which let the version's lock go, but a DuckDB connection a job had made from it (`MappedTables.connect`) and kept past
-the job still held the version's tables. The store, which sees only the lock, retired the version and unlinked its
-files, which stayed mapped outside its count: reports' compute workers held 2.1 GiB of deleted files that way
-(2026-12-06). Now `MappedTables.close` closes every connection its `connect` made that is still open, before any file
-is unmapped (closing one the job closed already is harmless). New: `MappedTables.kept(key, make)` keeps a job's own
-state over a mapping (a connection, views, functions over them): built once per mapping by `make`, handed to every
-later job that reads the same mapping, and closed with it (`make`'s object has a `close`), before its files are
-unmapped; a new mapping starts with none. A job's mapping is never closed while the job runs, as before. Consumers:
-keep per-version state with `kept`, never in module state beside the mapping; reports' compute workers move onto it.
-
-### core: keys a write in progress holds are parked, not taken again every pass
-
-**Fixed:** while a write held a scope, every pass of a copy follower took that scope's keys heard, found the scope
-held, and put them back, pass after pass until the write ended. On a load from empty (2026-12-06) one table held
-1,703,327 such keys, passes took 136.7M keys in all, and the follower spent 2,813 s on it. Now the keys a pass puts back
-for a write's scopes are parked as one batch: no pass takes them again while the write holds every scope they were
-parked under, and the pass bound does not count them meanwhile. The write's commit or abandon moves the stamp, which
-starts a pass that takes them, so each is read and applied once. They stay heard keys at their epochs (the status's
-`pending` counts them): nothing is timed, capped or forgotten. A pass that also held scopes back for the bound, or put
-back a key heard past its stamp, parks nothing, as before. No API change. Consumers: nothing to do.
-
-### core: a copy pass's held rows are read in the merge's worker, never in the serving process
-
-**Fixed:** over the copy's worker backend (`SharedCopyStages`), a pass's merge of a table that opts in to delta files
-still had the serving process read the copy's rows of the pass's keys (`_held_arrow`, typed as the rail answers them,
-and for a table whose scope is in its rows `_copy_rows_of_keys`), copy them to IPC on a thread and hand them to the
-merge job. Empty on a cold copy; on a warm one a load is mostly updates, so they were as many as the merged rows: a
-whole load (2026-12-06) held 3.1-3.9 GiB private in the serving process, 2-2.7 GiB of it in blocks of 64 MiB or more.
-Now the serving process leases the copy's current version for the pass and hands the worker only the keys, the store's
-directory and the version's name, the rows' rail schema and the slot; the worker maps that version
-(`shared_arrow.read_version`) and reads both by key with the query workers' lookup kernel (`arrow_keys.rows_found`,
-each key column compared as a lookup compares it), one version for both. The lease is released once the job is over:
-answered, failed, its worker dead, or the pass cancelled (a lease taken as the pass is cancelled is let go once
-taken, with its slot). The in-process copy (`DuckDBBackend`) keeps the old path. New:
-`SharedCopyStages.merged_rows_version`; `copy_reads.lookup_casts`; `copy_key_work.merged_job(held_at=)`. No wire change
-for consumers.
-
-### core: every pool worker reports its own memory, by bucket, once a minute
-
-**Added:** `threetears.core.process_memory`. A daemon thread in each process samples its resident memory every 5 s
-and, every 60 s, sets one gauge per bucket (`threetears_process_<bucket>_bytes`, `threetears_process_python_blocks`,
-`threetears_process_high_water_resident_bytes`, each labelled `role`) and logs one INFO line, `process memory report`,
-with every bucket in MiB, the role, the pid, the job running, the largest job since the last report and its growth,
-and the high-water resident. Buckets: `resident`, `anonymous`, `file_mapped`, `shared_memory` (`/proc/self/status`),
-`proportional`, `proportional_shared_memory` (`smaps_rollup`), `heap_in_use`, `heap_free_held`, `heap_mmapped` (glibc
-`mallinfo2`), `arrow_allocated`, `arrow_peak`, `python_blocks`, and `duckdb` for connections registered with
-`register_duckdb` / `unregister_duckdb`; a bucket the process cannot read is absent. `ProcessWorkers` and
-`SharedArrowPool` start it in every worker (role: the pool's `process_name`, else its `name`; new keyword
-`memory_report_seconds`) and name each job; a serving process calls `start_memory_report("serving")` and closes the
-reporter at its stop. Consumers: start it in the serving process; register long-lived DuckDB connections.
-
-### core: a copy pass's merged rows stay in the store, never in the serving process
-
-**Fixed:** a copy follower's pass over a table that opts in to delta files got its merge back from the copy's worker as
-one pickled `bytes` holding every merged row, then cut it a page of 999 keys at a time on the serving process's event
-loop (held scopes, a filter copy, the stage) and held the pages until the apply joined them (590 ms on the loop). A
-whole load (2026-12-06) staged 1.44M rows in one pass: the serving process rose 2.9 to 4.96 GiB for three minutes,
-with 19 loop stalls. Now, over the copy's worker backend (`SharedCopyStages`), the worker merges the pass, cuts its
-pages and writes the stage (rows a file of about 64 MiB, keys, flags, scopes) into a slot of the copy's store; the
-serving process claims the slot and stages its tables by reference, mapped, so none of their rows is in its own memory
-and the store counts them. The merge's answer holds no row. A slot whose job failed, whose worker died or whose pass
-was cancelled is let go; a stage dropped lets its files go at the store's next sweep. The apply lane now lets an
-applied change go at once, not when the next arrives (it held the last change's pages while idle). Keys an older
-writer's epoch names no file for are still read from L3 and staged here, as before. The in-process copy
-(`DuckDBBackend`) keeps the old path. New: `SharedCopyStages.merged_rows_slot`, `merged_rows`,
-`discard_merged_rows`; `copy_key_work.merged_job(staging=)`, `merged_slot_plain`, `merged_slot_of`,
-`merged_rows_files`, `merged_flags`, `MERGED_PIECE_BYTES`, `MERGED_KEYS`, `MERGED_SCOPES`. No wire change for
-consumers.
-
-### core: a copy pass whose every key a write holds applies nothing
-
-**Fixed:** while a write held some scopes, every message poked a copy follower pass that took every pending key, put
-them all back (each names a held scope), and still sent the backend an empty change: a version published that wrote no
-row, and every `on_change` listener told. A reports load (2026-12-06) made 855 of them (342 s of apply) and ~770
-default-view passes (830 s) that recomputed nothing; the label moved in 16 of 750. Now such a pass asks the backend for
-nothing: with the label and each table's current mark unchanged it publishes nothing and tells no listener (a DEBUG
-line, `copy follower pass applied nothing`); with another scope's epoch moved it relabels the copy in place
-(`copy_follower_relabels_total`), listeners told once. A relabel now judges each table's current mark as an apply does:
-a table with held keys pending keeps the mark it was last current at. Real changes apply as before. `status().applied`
-no longer counts these passes. No API or wire change for consumers.
-
-### core: an Arrow write or delete to L3 makes no Python object a row past the key it enrols
-
-**Fixed:** `SchemaBackedCollection.save_arrow` made a dict of the invalidation columns for every row and checked for a
-key twice in a Python set of every key; `delete_arrow` made a tuple a key for its delta file's markers. A load writes
-tens of millions of rows through them, held until the commit. Now a key twice is found on the key's codes in Arrow,
-the invalidation columns are made one dict a distinct combination (a write's states) shared by every row holding it,
-and a delete records its keys for the delta file as Arrow (as Python tuples only for a key column no Arrow cast spells
-as Python does: an instant, a `NUMERIC`). Measured at 50,000 rows: a write 4.86 Python objects a row to 2.00, a delete
-3.00 to 2.00; the two left are each row's key and its enrollment, which the transaction's settle and L1 eviction take a
-key at a time. **Added:** `threetears.core.arrow_keys.repeats_a_key` and `distinct_rows`. The enforcement rule
-`tests/enforcement/test_arrow_writes_make_no_row_objects.py` keeps the paths Arrow. Same rows to L3, same settle
-messages, same refusals. No API or wire change for consumers.
-
-### core: the copy's apply logs its writes per table, its let-go's too
-
-**Added:** the shared copy's `copy applied a change` line carries `written_by_table` (each table written: `bytes`,
-`rows_written`, `parts`, `rows_carried`, the rows copied only because their part was rewritten) and `held_bytes` (the
-let-go keys held for the job after); the derived-pages line carries the derived tables' `written_by_table`; a new line,
-`a change's let-go written`, gives the let-go version's `written_bytes`, `parts`, `rows_lost` and `written_by_table`.
-**Why:** a reports load (2026-12-06) wrote ~27 GiB into a 3.9 GiB copy and the line said one total, so no log could say
-which tables or which cause wrote the bytes. Counts only, from Arrow row counts in the apply worker; nothing written
-changes. No API or wire change.
-
-### core: the copy's apply worker holds a rewritten part once, mapped, not twice
-
-**Fixed:** a change to the shared copy kept every part it rewrote as the apply worker's privately built rows until the
-settle hooks finished, beside the same bytes written into the store, so a change cost its written bytes twice. In a
-reports load (2026-12-06) the worker's private peak was ~430 MiB at its base, 1,096 MiB at the median and 1,698 MiB at
-most with rows; late changes a median 1,289 MiB against 480 MiB written. The apply now keeps each part as the write maps
-it back (the store's pages) and lets its private rows go as it is written, so the worker's private memory above its
-base is bounded by its largest part, not the change's bytes. What the copy holds and what the hooks read are the same
-rows. No API or wire change.
-
-### core: closing a shared Arrow pool right after a worker's death no longer raises
-
-**Fixed:** `SharedArrowPool.close()` could raise `RuntimeError: cannot join thread before it is started` when a
-worker had just died: the pool recorded its reaping thread (and a new generation's watching thread) where `close()`
-joins them before starting it, so `close()` could join one not yet started. Each is now started before it is recorded,
-under the same lock `close()` reads them under. No API or wire change.
-
-### core: a shared Arrow worker hands its freed C heap back after a job, not only past its bound
-
-**Fixed:** a `SharedArrowPool` worker ran its in-place release (a full collection, Arrow's pool released,
-`malloc_trim(0)`) only after a job whose peak passed the pool's private-memory bound (2 GiB for report computes), so
-the C heap its jobs freed stayed resident: in a live load each compute worker grew from 383 MiB to 1.0-1.3 GiB, 566-730
-MiB of it glibc's main heap. The release now also runs after any job that leaves the worker holding more than 16 MiB
-over what it held after its last release (its first job's end before one); a job that frees little (a point query)
-pays nothing. Every pool gets it: report computes, and the copy's query, apply and reload workers. The bound, its
-judgment and a worker being replaced (released no more) are unchanged. Where there is no `/proc` (a laptop) the worker's
-peak is what is read, so the release runs only as that peak grows. Python's own small-object arenas, freed but pinned
-by a live block, are not handed back by this. No API or wire change.
-
-### core: a change's own rows its hooks would let go at once are never written to the shared copy
-
-**Added:** `threetears.core.collections.shared_copy.LeaveOutHooks`, an `ApplyHooks` with `leave_out(change)`: run in
-the apply worker before a change is written (never on a reload's publish), it names, by key, the change's own rows its
-`derive` would let go in that same change; they are dropped from the write, their keys still named (a held row of such
-a key goes, as the write and its let-go would leave it). `derive` still sees every row the change brought in
-`AppliedTables.rows`; the version it reads holds none of the rows left out. **Why:** in reports' whole LSF load newest
-first, a backfill's older feed rows were written and let go in the very next step, a version of its own: 8.54M rows,
-1.58 GiB of their own bytes, the let-go version ~3 GiB and 105 s. The copy's content after each change is unchanged;
-L3 keeps every row. Consumer change: reports' `ReportSettle` implements `leave_out`. No wire change.
-
-### core: a lost write's runs deleted are split across records within the record bound
-
-**Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's
-every deleted run of a table in ONE whole-table record of key prefixes; past about 2,500 runs (3,734 after a whole load)
-it was past the 262,144-byte record bound, so the advance raised on every try and the window was never repaired. The
-prefixes are now split, in order, with their delete epochs, by `changed_prefix_runs` (the restore's helper), one
-advance a record, each within the bound; a window that fits one record is recorded exactly as before. A window cut
-short part way is not repaired: its table is announced again whole, every run, at the next try, and the dead writer's
-key is deleted only once every record landed (a prefix may be named twice, never not at all). The change is counted
-once in `collection_whole_reloads_total{why="lost_writes"}`. No API or wire change.
-
-### core, epoch: a restore's runs deleted are split across records within the record bound
-
-**Fixed:** after NATS lost the change log over a whole load, the log keeper's restore named a table's every deleted run
-in ONE whole-table record of key prefixes; for `lsf_county_projections` after a 3,734-run load it was 392,639 bytes,
-past the 262,144-byte record bound, so the restore raised on every pass, was never labelled, and every follower stayed
-behind until it restarted. The prefixes are now split, in order, across as many consecutive whole-table records as fit
-the bound, each naming its own prefixes and their delete epochs (`run_deleted_at`, which the restored record now
-carries as a dead writer's record does); one prefix alone past the bound is still refused. The keeper sizes the restore
-by the same runs, so its budget counts every record. **Added:** `threetears.core.collections.epoch_change
-.changed_prefix_runs` and `PrefixRun`, the prefixes' counterpart of `changed_row_runs`. No wire change: a follower
-applies each record's prefixes as it applies a writer's.
-
-### core: a failed load's readable file is confirmed with the prefixes it cleared
-
-**Fixed:** when a load that replaced a prefix (cleared it, then wrote rows) failed part way and its loading writer was
-gone, the writer confirmed the unconfirmed file with only the file's keys, read from L3 by key, and no clear. The
-load's clear had committed in L3, and a copy applies a file's own clears only, so every copy kept the prefix's old rows
-L3 had deleted. The confirmed file now carries each prefix the file clears and the rows L3 holds under it, read by the
-prefix, and the file's other keys read by key as before. A load that cleared nothing is confirmed by its keys alone, as
-before. No wire change.
-
-### core: a pod's write whose hub holds its epoch says so, and the pod's ledger takes none of its advances
-
-**Fixed:** on a pod (`BrokerGenerationSource`), a write the broker reported committed with its epoch advance failed
-(`generations_failed` on a success reply) now raises `CommittedEpochHeldError` with `entry=None`, not a plain
-`GenerationUnavailableError`: the hub's own ledger holds that advance and lands it, so a caller no longer reads a write
-that landed as one that failed (a load's delete failed every minute on exactly this). `advance_recording` no longer
-hands any broker-source failure to the pod's own writer ledger: a pod makes no advance, its retry ran outside the
-writer's context and could never land, and a pod runs no backstop, so each such write left an entry held, logged and
-counted for the life of the pod. A token already taken, or one the broker never named, raises as before.
-`CommittedEpochHeldError.entry` is `LostAdvance | None`. No wire change.
-
-### core: a committed write whose epoch is held says so; `announce_unheard_writes` takes a tenancy
-
-**Added:** `threetears.core.exceptions.CommittedEpochHeldError`, a `GenerationUnavailableError`, with `table` and
-`entry` (the write's own `WriteLedger` entry, `threetears.core.utils.write_ledger.LostAdvance`; `__cause__` is the
-advance's failure). `advance_recording` raises it when an advance failed with a `GenerationUnavailableError` after its
-write committed and was handed to the process's writer ledger, so `save_entity`, `delete`, `invalidate_cache(_many)`,
-`l2_cas_mutate`, `announce_flushed`, `bypassing_write` and a settling transaction raise it for that write alone. A
-failure the ledger did not take (a commit that did not land, `repair=False`, a change refused before advancing), any
-other failure type (a cancel, a transport error), a pod's broker-source failure, and an L2-first write's refused append
-(its append is its commit) raise what they always did. `_LostAdvance` is now `LostAdvance`.
-`announce_unheard_writes(..., tenancy=)` takes a `Tenancy`, or a mapping of table name to `Tenancy`, for a table no
-class defined in the process declares: a provider table rewritten in an agent schema announced with `TENANT_BY_SCHEMA`
-goes on `s-<schema>.<table>.e`, not `_all`. A class's declaration always wins; `None` keeps today's behaviour.
-
-**Consumers:** the hub can tell a committed write with its epoch held by `except CommittedEpochHeldError` and its `entry`,
-instead of looking for any held ledger entry of the table, and its data upgrade can call `announce_unheard_writes(...,
-schema=..., tenancy=TENANT_BY_SCHEMA)` in place of its own `announce_rewritten_tables`; its test support can empty
-the process's ledger in place of `_lost` by setting each entry of `WriteLedger.lost` it left to a no-op `retry` and
-calling `repair_pending()`. Every existing `except GenerationUnavailableError` still catches it; no
-change is required.
-
-### core: a restore's record of a table says it is restored
-
-**Fixed:** the restore's one keys-unknown record a table did not name itself restored, so every pod still paged its
-bracket from L3 and copies read each key again. `ChangedTableRecords` now writes it with `restored=True`; the anchor, a
-reset and a run marker the restore writes stay their plain form. `epoch_change.keyed_record_form` is removed: the
-restore's worker that assembled records from it is gone and nothing else called it.
-
-### core: the per-version restore and its Arrow fold are retired
-
-**Changed:** `table_restore.TableChanges` is replaced by `table_restore.ChangedTableRecords`, which yields one
-keys-unknown record a changed table instead of one record a version. **Removed:** `_scope_versions`, `_bucket_rows`,
-`_bucket_moves`, their fold columns, and `threetears.core.change_note_fold` / `change_note_fold_job` (`RestoreFolder`,
-its worker): nothing called them. The `(scope, epoch)` and `(bucket, epoch)`
-indexes stay: their purposes now name the reads that use them, `epoch_reads._range_page` (a follower resolving a
-keys-unknown record) and `ChangedTableRecords._probe`. `core.testing.stamped_tables.assert_restore_reads_every_bucket`
-keeps its surface and now holds the restore's bucket probes to one keyed statement a bucket. Tests that proved a shipped
-behaviour through the old stream (invalidation columns, resets, gone rows, tenant moves, the indexes' plans) now prove
-it through the restore's record and the epoch-range read.
-
-### core: a refused restore labels the log as over and vouching for nothing
-
-**Fixed:** a restore refused because not even the tables' changes after the lost log's newest mark fit the log left the
-new log saying `restoring` for its whole life, a restore still under way to every reader of its state. The keeper now
-labels it as the unvouched restore is (continuing the lost log, `covered_from` None) before marking it, so every
-follower of the lost log is behind (`record_lost`, ends at a restart) and none is carried over to it.
-
-### nats, epoch, core: the change log's anchor is its first record, before any writer can append
-
-**Fixed:** a writer waiting for a lost log's restore could append before the restored log's anchor; a later reset of
-that writer's table then rolled the record up and moved the log's first sequence past a follower carried to the log's
-start (``aged_out``, a false recovery). `NatsChangeLog.declare(..., anchor=(key, record))` now creates the stream open
-only to the anchor's subject, appends the anchor, then opens it to every key; meanwhile any other append is refused as
-absent (the writer's epoch is held, never published missing) and a reader sees no record of its table. If the opening
-fails after the anchor is in, the log stays open only to it, and the next declaration with an anchor opens it: the
-keeper's next pass. `EpochGenerationSource.start_log(anchor_s_min=...)` and `begin_restore(..., anchor_s_min=...)`
-declare it so, the anchor's shape made in one place; the keeper passes them. A writer waiting for a restored log
-waits until it is open (`ChangeLogState.open_to_writers`), not only declared. A keeper's first mark of a log it
-declared is now at sequence 1.
-
-**Consumers:** the change log's owner (the process running its keeper: the hub) needs
-`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
-grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
-`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in.
-
-### core: a restored change log holds one record a table changed, never its keys
-
-**Fixed:** a restore after NATS lost the change log named every version's key since its restore point: at real size
-37.09 MiB of a 64 MiB log, which later filled and froze a load. The log keeper now writes, per table, its newest reset
-since that point, its runs deleted since then, and ONE keys-unknown record whose `noted_between` brackets what was
-written since then (no `scopes`, no file, no row key). Whether a table changed is read from its scope epochs (a stamped
-table: one row a bucket), never from its versions, so the restore's L3 work and log share follow the table count. The
-restore's worker process is no longer spawned. `RESTORE_BUDGET_RATIO` is 0.25 (was 0.75), judged on the restore's
-own bytes: writes that landed in the restoring log meanwhile no longer refuse it (a truly full log refuses the append).
-
-### core: a writer moves its full past a restored change log's record
-
-**Fixed:** a copy that hears a restored record (`EpochChange.restored`) waits for the writer's full at or past it, but a
-running writer never read the log's records, so its full stayed below the record until the table's next write. The
-quiet pass a copy's ask runs (and every other pass) now walks a table's records past its full, that table only, one
-keyed read of the log. A restored record owes the table a recovery by key from its unfolded delta files (no L3 row when
-nothing is unfolded), which stamps every part at the table's newest epoch, so the copy's wait ends. A record naming no
-file that no restore wrote (a lost write's) still never moves the full; beside a restored record it holds the recovery
-back, said at WARNING and counted in the new `delta_fold_restored_held_total{table}`. The recovery a restored record owes walks
-the table's records again after its generation read (one keyed log read), so a fileless record landing after the
-pass's walk holds it back too.
-
-**Consumers:** nothing to change.
-
-### core: a running writer recovers a quiet table's full after its change log was replaced
-
-**Fixed:** after NATS lost the epoch change log, a running writer recovered a table's full only at its own start or
-at a commit of that table. A quiet table kept its lost log's full, and a copy that could not walk the new log waited
-for it without bound: its ask's quiet pass left the table alone. The quiet pass now owes such a table a recovery by
-key (`delta_fold_recoveries_total{why="new_incarnation"}`), run right after the pass: the keys of its unfolded delta
-files read from L3, none when nothing is unfolded. Never a whole read.
-
-**Consumers:** nothing to change.
-
-### core: no pod pages a restored change log's record
-
-**Fixed:** after NATS lost the change log, every pod paged each restored keys-unknown record's bracket from L3 (every
-version since the restore's floor) and a copy read each key again with no epoch: bracket-sized L3 work on every pod for
-one fault. A restored record now says so (`EpochChange.restored`, stored only when set; a reader built before it
-ignores it and pages as before). A plain cache drops the table once (`collection_whole_table_drops_total{why="restored"}`)
-and reads its rows by key when next asked; a copy of a table in delta files keeps serving, falls behind as `restored`,
-asks the writer once and reloads from its full at or past the record (`FullWait(token=<record>, inclusive=True)`), never
-meeting the record again. A lost write's unmarked bracket is paged as before; so is a restored one for a copy of a table
-not in delta files (dropping it would read it whole), and a delta-file copy not started from the volume reads the notes
-from its own point.
-
-### core: a copy behind on a table pages its change notes from the restore's margin before its point
-
-**Fixed:** `CollectionRegistry.resolve_behind_from_notes` bracketed from 60 s before the follower's point. A row is
-stamped when written, not committed: a transaction may run 5 minutes and its record land up to 4m55s after its commit,
-so its notes could fall before that bracket and the row was missed. The bracket now starts the restore's own margin M
-(10 minutes, `row_epoch.restore_floor`) before the point.
-
-### epoch: a reset frees its table's older records, and a full change log always takes one
-
-**Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads
-stayed full until age freed it. `EpochGenerationSource.advance_with_change(..., reason="reset")` now appends with
-`supersedes=True`: the record replaces every older record of that table and tenant on the log. Nothing else rolls up:
-keyed rows, a load's prefix record, keys-unknown and restored records append as before. A log whose owner has not
-permitted rollups yet takes the reset plainly, as before (logged at INFO). The server refuses a rollup at the bound
-like any append, so an ordinary append is now refused once the log holds more than its bound less a reserve kept for
-resets: 4 MiB, or a sixteenth of a smaller log. It is today's full-log refusal, earlier: same error, same count, same
-held epoch. A reset may use the reserve, lands, and frees its table's room.
-
-**Added:** `EpochGenerationSource.raise_bound(*, rollups)`, for the log's owner (the keeper): raises a live log's bound
-to the one the source declares (never lowering it) and with `rollups` permits superseding appends, through
-`NatsChangeLog.raise_bound`.
-
-**Consumers:** the change log's owner (the process running its keeper: the hub) needs
-`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
-(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
-`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. Rollups take effect once the keeper
-calls `raise_bound(rollups=True)`.
-
-### nats: the change log can roll a key up, and its owner can raise its bound in place
-
-**Added:** `NatsChangeLog.append(..., supersedes=True)` publishes with `Nats-Rollup: sub`: the server stores the
-record, then drops every older record under its key, and no other key's; when the log's oldest record goes, its
-`first_seq` moves to the next one held. The server stores first and purges after (nats-server v2.12.6
-`stream.go:6158-6199`), so a log at its bound refuses it like any append. A log that does not permit rollups refuses
-it with the new `KvRollupRefusedError` (a `KvError`; the server's code 10111, "rollup not permitted") and stores
-nothing. `NatsChangeLog.raise_bound(max_bytes, *, rollups)` is the owner's in-place update of a live log: it raises
-`max_bytes` when the live bound is lower (never lowering it) and with `rollups` turns `allow_rollup_hdrs` on, every
-other setting kept; it returns `{field: (before, after)}` for what changed. A declared log still starts with rollups
-off. The default `supersedes=False` changes nothing.
-
-**Added for tests:** `FakeChangeLog` takes `supersedes` and `raise_bound` the same way, refusing where the server
-refuses.
-
-**Consumers:** the change log's owner (the process running its keeper: the hub) needs
-`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
-(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
-`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. A caller that neither passes
-`supersedes` nor calls `raise_bound` has nothing to change.
-
 ## v0.97.0 -- 2026-12-01
 
 ### models, langgraph: a tool call the model wrote as text runs
@@ -1379,6 +883,528 @@ moment"), which `trusted()` does not catch. Seen in a port of this helper on ano
 now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
 `test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
 runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+## v0.96.7 -- 2026-12-08
+
+This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
+API-growth version check is red on it.
+
+### nats: a request this process never answers no longer keeps its reply route for the life of the process
+
+**Fix:** every request a client that can hand over receives with a reply subject got an entry in its reply-route map
+(the connection a reply must leave on). The entry left only when the reply went out through a reply path or when a
+handover retired the connection. A process that never hands over kept the entries of requests it never answered. On
+the prod hub (2026-12-09, 0.96.5, up for days) the map grew so large that about 20 s of every minute went to
+rebuilding it (`with_reply_route`, up to 0.3 s a call); the registry had the same growth.
+
+- A route now also leaves when the request is handed on with its return address (`publish`/`publish_raw` with
+  `reply_to`), when a pinned publish answers it, and when the request is still waiting in a subscription's backlog as
+  the subscription is dropped.
+- A route nobody uses leaves once the request's time is up. No request carries its time limit, so the limit is the
+  client's longest request (`longest_request_seconds`, 30 s by default), the same time a handover already keeps a
+  replaced connection for replies owed across it. The map is two frozen generations turned over once a limit; a
+  route lives at least one limit and at most about two. The map now holds at most the unanswered requests of the last
+  two limits, whatever the uptime.
+- A reply sent within the limit still leaves on the connection that received the request, across a renewal or a
+  lame-duck move, as before. A reply sent after the limit, after a handover, leaves on the current connection, which
+  NATS refuses for a request received on the old one; the requester has stopped waiting by then.
+- Consumers: nothing to do.
+
+### core: a rebuild reads only the rows the fulls keep
+
+**New:** a rebuild of a feed table read every row the table holds in L3 and let the keep rule drop most of them: run
+19 read 48,247,186 rows in 1,344.9 s at a cold start, of which about 16.0M are kept (run 18 data). Now a product can
+keep a record of its keep rule's decisions in L3, and the rebuild reads that record by key and then only the kept
+runs' rows by key: about 16.0M rows plus at most about 1.1M decision rows.
+
+- **The record** (`threetears.core.collections.keep_record`): two versioned tables the product declares in its table
+  list, `keep_decisions_schema(name, *, epochs, scope_prefix)` (one row a state, table, group, model, rule, instant
+  and run; insert-only, newest wins) and `keep_cover_schema(name, *, epochs)` (one row a table and state the fill has
+  decided). `KeepRecord(decisions, cover, fill_command)` names them. Arrow schemas: `RUN_SCHEMA`, `DECISION_SCHEMA`,
+  `GROUP_SCHEMA`, `SPAN_SCHEMA`. Reads, each by key: `read_cover`, `read_decisions`, `read_heads` (each group's
+  newest decision), `read_spans` (each group's decisions inside given instant spans). Rows to write:
+  `decision_rows(runs, *, rule_version, decided_by)`, `cover_rows(...)`. `instant` is whole microseconds (BIGINT);
+  `instant_micros` converts the keep index's float seconds once. A NULL group or instant is stored as `""` and `0`:
+  build and read keys only through `encode_run_keys` and `decode_run_keys` (a real `""` group or `0` instant is
+  refused).
+- **The rule's contract** (`DeltaKeepRule`): `version` (0, the default, means no record and today's read),
+  `run_columns`, `runs_of(table, rows)`, `decide(runs)`, `kept_prefixes(kept)`; `has_records(rule)`.
+- **The rebuild's kept read:** `DeltaFolds(..., kept_record=KeepRecord(...))`. A table whose rule has `version > 0`
+  is rebuilt from its kept runs only. A state with rows whose record cannot be trusted (no cover, covered at another
+  rule version, or no kept run) makes the rebuild refuse with `KeptRecordMissingError` (attributes `table`, `state`,
+  `why`, `command`; the message names the fill command), never a whole read. It is logged at ERROR, counted
+  `delta_fold_rebuilds_total{outcome="refused"}` and tried again after the recheck wait; loads and the fill keep
+  writing. New log fields: `kept_read`, `decisions_read`, `states_read`, `prefixes_read`.
+- **The fill** (`threetears.core.collections.keep_fill`): `fill_decisions(l3, writer, record, table, *, states,
+  fill_id, page_size, workers) -> FillReport` writes the decisions for runs already in L3, state by state, by key,
+  in worker processes, then the cover rows last (the record is built beside and swapped whole). Hand-run only.
+- **Shared keyed reads:** `threetears.core.keyed.prefix_bounds.read_prefix_heads_arrow` (each prefix's last key,
+  newest version) and `read_prefix_ranges_arrow` (each prefix's rows inside its own range of the next key column),
+  at most 1,000 prefixes a statement; their statements are `threetears.interfaces.keyed.prefix_bounds`'
+  `prefix_heads_statement` and `prefix_ranges_statement`. Also
+  `threetears.core.keyed.prefix_pages.read_prefix_pages_arrow` (one key prefix's rows, narrowed to a set of a later
+  key column's values, as Arrow pages).
+
+**Consumers:** a product that gives `kept_record=` and a rule with `version > 0` declares both record tables, has
+every load write its decisions, and runs the fill once for runs already in L3. A pod that starts on an empty volume
+refuses to rebuild a record table until the fill has run. A product that gives no `kept_record` (or keeps `version`
+0) reads as before and has nothing to do.
+
+### core: the test database image is pinned; the nearest-read test names its own plan and settings
+
+**Fixed:** 3tears CI's integration job failed every run from 2026-12-08: the floating `pgvector/pgvector:pg16` tag
+moved from pgvector 0.8.7 (Debian 12) to 1.0.0 (Debian 13), and 1.0.0 turns HNSW's iterative scan on by default
+(`hnsw.iterative_scan = strict_order`), so the test's bare pool got 10 of 10 rows where it asserts fewer. The plan was
+the same `Index Scan using m_hnsw` on both. Now the test sets `hnsw.ef_search = 40` and, on its bare pool,
+`hnsw.iterative_scan = off` itself, its table has no index but the HNSW one, and each read asserts its plan walks it.
+New test support: `threetears.core.testing.fixtures.PGVECTOR_IMAGE`, `db_image`'s default, pinned by tag and digest
+(`pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e3…`); CI's `postgres` service runs the same image, held equal by an
+enforcement test. Process mode reads the Postgres major from a pinned reference. Platform pools already send
+`hnsw.iterative_scan = relaxed_order`, so production reads are unchanged on pgvector 1.0.0. Consumers: a suite that
+names `pgvector/pgvector:pg16` itself still floats; use `PGVECTOR_IMAGE`.
+
+### interfaces: a keyset page past a row binds a timestamp sort's place as a timestamp, not as text
+
+**Fixed:** quiet-time cleanup failed every pass on page 2 of a table keyed by a timestamp (reports run 20, 2026-12-08:
+`result_snapshots_by_id`, scope AK, 1,105 versions in the window), and no table after it was cleaned. The place was
+bound as text, `$n::text::timestamptz`. The rail's broker turns any ISO datetime string into a datetime, and asyncpg
+refused that for the text placeholder (an empty `DataError`, SQLSTATE 22000). Now `next_past` gives a timestamp sort's
+place as a datetime (its text parsed, as an Arrow page of the rail holds it), and `page_statement` binds a datetime
+place of a timestamp sort as `$n::<cast>`. Other places, and every place read from a cursor token
+(`keyset_page_statement`, `keyset_page`), bind as before. Consumers: nothing to do.
+
+### core: a job given after its shared Arrow worker died, unheard, runs on the replacement
+
+**Fixed:** a `SharedArrowPool` job given while its worker was dead, before the executor's thread or the pool's watch
+had heard the death, was taken by the dead pool and then failed with `BrokenProcessPool` though it never ran (3tears
+CI, 2026-12-08, one run of 14 on a loaded host). `run()` says such a job goes to the replacement; now the pool checks
+its workers' processes (their sentinels, no wait) before giving a job, retires a pool with a dead one as a heard death
+does, and the job waits for the replacement. A worker that dies after that check still fails the job given to it. New
+test support: `threetears.core.testing.unheard_deaths.UnheardDeaths` holds a generation's executor thread and watch
+from hearing a death, so a test can give a job in that gap every time. Consumers: nothing to do.
+
+### core: a copy holding several records that name no file takes them all with no outside wake
+
+**Fixed:** a copy follower's pass takes at most one change record that names no file (an older writer's, mid-roll) a
+table, and that stop asked for no next pass. A copy with two or more queued on a table stayed a change short until
+something outside woke it (reports pod tests, 2026-12-08: the writer's copy held 2 of 3 runs while its test called it
+settled). Now a take that removed a change and stopped at such a record with more of the table after it asks for the
+next pass, as a pass past its bound does. A take that removed nothing (a file waited for) still asks for none, so it
+cannot loop. No API change. Consumers: nothing to do.
+
+### core: asked states fold and publish in a round of their own, first
+
+**Fixed:** a copy's ask for some states joined the writer's next ordinary fold round and was published only at its
+end, after every due state of every other table. Run 15 (2026-12-07): lsf_feed_why_sources asked at 03:11:34, its 45
+states were folded by 03:19:58, and its full came at 03:28:22, behind lsf_projections' rewrite. Now, when copies have
+asked, the fold runs a round of only the asked states (with their shares) and publishes it, then the ordinary round of
+the due states, and the parts asked to be cut by run, right after it, before any other asked round, so a stream of asks
+never starves the due states. Asks posted during an asked round join that ordinary round. A running round is still never
+cut short; the split is by what was asked, never by time. The "delta files folded into a new full" line now says
+`asked_round`. No API change. Consumers: nothing to do.
+
+### core: an ask a published full already answers is not folded again
+
+**Fixed:** a copy past its held cap asks the writer's fold for some states at every look until it has reloaded, and its
+bar (`at`, the generation it needs them current to) stopped at the writer's `DeltaRecreator.full_of_states`, only
+logged. So an ask posted while a round folded those very states joined the next round, which rewrote them again for
+no one. Run 15 (2026-12-07): lsf_projections' 51 asked states took a 521 s round; the copy's last ask, posted 0.1 s
+before the next round began, had that round rewrite all 51 again, 473 s of its 686 s, while every other table's states
+waited. Now the bar reaches the fold (`DeltaFolds.fold_states(table, states, at=...)`), each asked state keeps the
+newest bar asked, and a round leaves out a state whose published part is past the bar, or at it with nothing of its
+table newer (a fold would not move it). Nothing is lost: a left-out ask is one a published full answers, and a copy
+whose wait it does not end asks again. An ask with no bar (the quiet fold's, the quiet pass's, a copy older than
+0.96.6's) folds as before. No timer, no L3 read. Consumers: nothing to do.
+
+### core: a load's intent told after its file's confirm begins no wait
+
+**Fixed:** when the registry applied a load's confirming record before the load's intent record (the writer's own
+apply first, the walk's intent after), the copy follower dropped the confirm's "file read" (no wait stood yet) and then
+waited for a file already confirmed: 15 times in a local replay (run 15, 2026-12-07), once 51.7 s, once into a cap trip.
+Now the copy keeps each such confirmed file, one entry a load, until the intent is heard (no wait begins, nobody asked)
+or the registry's mark passes the confirm's epoch. Consumers: nothing to do.
+
+### core: the held cap counts only what a wait adds, never the backlog before it
+
+**Fixed:** a copy follower's table waiting for a load's file counted toward `HELD_WHILE_WAITING_CAP` every key a pass
+put back for the load's states. An LSF load names every state of its table, so that was the table's whole pending
+backlog, heard before the wait began: in a local replay (run 15, 2026-12-07) all 9 cap trips came 0-22 s into a wait
+with 518k-1.58M counted, while at most 122k keys were heard during any wait, and each sent the table waiting for a full
+it never needed (its files were on the volume). Now the count is only the keys heard since the wait began and still
+held (the keys put back, when fewer); the backlog never counts. The cap (500,000) is unchanged and still trips for a
+wait that adds past it. `copy_follower_held_while_waiting_changes` says the same count. Design: decision 29's
+amendment of 2026-12-07 in `docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
+### core: a table waiting for its full holds the files it hears, never their keys
+
+**Fixed:** once a copy follower's table waited for the writer's full (past its held cap, a reset, a lost or covered
+file), every key batch heard for it was kept in the serving process with no bound and no count, and every state swap
+from the full sent the whole held set to the worker and back. In a local replay (run 15, 2026-12-07) two LSF tables
+waited 9-12 minutes for fulls with 0.85-3.8M keys heard; the serving process's live mmapped blocks went from 4 MiB to
+2,998 MiB and the pod was killed for memory. Now, from the moment a table waits for its full, a change heard is held by
+what names it: its epoch (whose record names its delta file) and the states its keys name, one entry an epoch; the keys
+are let go (states named in the copy's worker past 2,000 keys). When the full lands, each state swaps in as before and
+an epoch the full holds is let go unread; nothing is read then. The rest stay held as files and are taken a pass at a
+time: each pass takes the oldest whole files whose keys sum within `PASS_STAGE_KEYS` (one file at least; a larger file
+alone is staged a slice a pass as any scope past the bound), reads their keys off the volume and judges them against
+the reloaded states in the copy's worker, and applies them by key, oldest first, each once. So the copy holds the file
+entries plus one pass's keys, however long the wait (run 15's table waited 17 minutes while some 3.8M of its rows were
+written). A file that cannot be had is waited for by the existing path (the writer asked to recreate it), it and every
+later file still held; nothing is read from L3 and nothing is read whole. The label still holds every state the held
+changes name. A key heard with no epoch is kept aside and heard once no older change is held by file. The held pile is countable again: `copy_follower_held_while_waiting_changes`
+counts the keys the held files name, and `FollowerStatus` gains `held_files` (files a table holds by name) and
+`held_keys` (keys a table waiting for its full still holds as keys). Design: decision 58 of
+`docs/design-pod-delta-files.md`. Consumers: nothing to do.
+
+### core: what a job holds over a mapped version goes with the mapping
+
+**Fixed:** a worker moved off a superseded version while idle (the kept-version move, 0.96.x) closed its old mapping,
+which let the version's lock go, but a DuckDB connection a job had made from it (`MappedTables.connect`) and kept past
+the job still held the version's tables. The store, which sees only the lock, retired the version and unlinked its
+files, which stayed mapped outside its count: reports' compute workers held 2.1 GiB of deleted files that way
+(2026-12-06). Now `MappedTables.close` closes every connection its `connect` made that is still open, before any file
+is unmapped (closing one the job closed already is harmless). New: `MappedTables.kept(key, make)` keeps a job's own
+state over a mapping (a connection, views, functions over them): built once per mapping by `make`, handed to every
+later job that reads the same mapping, and closed with it (`make`'s object has a `close`), before its files are
+unmapped; a new mapping starts with none. A job's mapping is never closed while the job runs, as before. Consumers:
+keep per-version state with `kept`, never in module state beside the mapping; reports' compute workers move onto it.
+
+### core: keys a write in progress holds are parked, not taken again every pass
+
+**Fixed:** while a write held a scope, every pass of a copy follower took that scope's keys heard, found the scope
+held, and put them back, pass after pass until the write ended. On a load from empty (2026-12-06) one table held
+1,703,327 such keys, passes took 136.7M keys in all, and the follower spent 2,813 s on it. Now the keys a pass puts back
+for a write's scopes are parked as one batch: no pass takes them again while the write holds every scope they were
+parked under, and the pass bound does not count them meanwhile. The write's commit or abandon moves the stamp, which
+starts a pass that takes them, so each is read and applied once. They stay heard keys at their epochs (the status's
+`pending` counts them): nothing is timed, capped or forgotten. A pass that also held scopes back for the bound, or put
+back a key heard past its stamp, parks nothing, as before. No API change. Consumers: nothing to do.
+
+### core: a copy pass's held rows are read in the merge's worker, never in the serving process
+
+**Fixed:** over the copy's worker backend (`SharedCopyStages`), a pass's merge of a table that opts in to delta files
+still had the serving process read the copy's rows of the pass's keys (`_held_arrow`, typed as the rail answers them,
+and for a table whose scope is in its rows `_copy_rows_of_keys`), copy them to IPC on a thread and hand them to the
+merge job. Empty on a cold copy; on a warm one a load is mostly updates, so they were as many as the merged rows: a
+whole load (2026-12-06) held 3.1-3.9 GiB private in the serving process, 2-2.7 GiB of it in blocks of 64 MiB or more.
+Now the serving process leases the copy's current version for the pass and hands the worker only the keys, the store's
+directory and the version's name, the rows' rail schema and the slot; the worker maps that version
+(`shared_arrow.read_version`) and reads both by key with the query workers' lookup kernel (`arrow_keys.rows_found`,
+each key column compared as a lookup compares it), one version for both. The lease is released once the job is over:
+answered, failed, its worker dead, or the pass cancelled (a lease taken as the pass is cancelled is let go once
+taken, with its slot). The in-process copy (`DuckDBBackend`) keeps the old path. New:
+`SharedCopyStages.merged_rows_version`; `copy_reads.lookup_casts`; `copy_key_work.merged_job(held_at=)`. No wire change
+for consumers.
+
+### core: every pool worker reports its own memory, by bucket, once a minute
+
+**Added:** `threetears.core.process_memory`. A daemon thread in each process samples its resident memory every 5 s
+and, every 60 s, sets one gauge per bucket (`threetears_process_<bucket>_bytes`, `threetears_process_python_blocks`,
+`threetears_process_high_water_resident_bytes`, each labelled `role`) and logs one INFO line, `process memory report`,
+with every bucket in MiB, the role, the pid, the job running, the largest job since the last report and its growth,
+and the high-water resident. Buckets: `resident`, `anonymous`, `file_mapped`, `shared_memory` (`/proc/self/status`),
+`proportional`, `proportional_shared_memory` (`smaps_rollup`), `heap_in_use`, `heap_free_held`, `heap_mmapped` (glibc
+`mallinfo2`), `arrow_allocated`, `arrow_peak`, `python_blocks`, and `duckdb` for connections registered with
+`register_duckdb` / `unregister_duckdb`; a bucket the process cannot read is absent. `ProcessWorkers` and
+`SharedArrowPool` start it in every worker (role: the pool's `process_name`, else its `name`; new keyword
+`memory_report_seconds`) and name each job; a serving process calls `start_memory_report("serving")` and closes the
+reporter at its stop. Consumers: start it in the serving process; register long-lived DuckDB connections.
+
+### core: a copy pass's merged rows stay in the store, never in the serving process
+
+**Fixed:** a copy follower's pass over a table that opts in to delta files got its merge back from the copy's worker as
+one pickled `bytes` holding every merged row, then cut it a page of 999 keys at a time on the serving process's event
+loop (held scopes, a filter copy, the stage) and held the pages until the apply joined them (590 ms on the loop). A
+whole load (2026-12-06) staged 1.44M rows in one pass: the serving process rose 2.9 to 4.96 GiB for three minutes,
+with 19 loop stalls. Now, over the copy's worker backend (`SharedCopyStages`), the worker merges the pass, cuts its
+pages and writes the stage (rows a file of about 64 MiB, keys, flags, scopes) into a slot of the copy's store; the
+serving process claims the slot and stages its tables by reference, mapped, so none of their rows is in its own memory
+and the store counts them. The merge's answer holds no row. A slot whose job failed, whose worker died or whose pass
+was cancelled is let go; a stage dropped lets its files go at the store's next sweep. The apply lane now lets an
+applied change go at once, not when the next arrives (it held the last change's pages while idle). Keys an older
+writer's epoch names no file for are still read from L3 and staged here, as before. The in-process copy
+(`DuckDBBackend`) keeps the old path. New: `SharedCopyStages.merged_rows_slot`, `merged_rows`,
+`discard_merged_rows`; `copy_key_work.merged_job(staging=)`, `merged_slot_plain`, `merged_slot_of`,
+`merged_rows_files`, `merged_flags`, `MERGED_PIECE_BYTES`, `MERGED_KEYS`, `MERGED_SCOPES`. No wire change for
+consumers.
+
+### core: a copy pass whose every key a write holds applies nothing
+
+**Fixed:** while a write held some scopes, every message poked a copy follower pass that took every pending key, put
+them all back (each names a held scope), and still sent the backend an empty change: a version published that wrote no
+row, and every `on_change` listener told. A reports load (2026-12-06) made 855 of them (342 s of apply) and ~770
+default-view passes (830 s) that recomputed nothing; the label moved in 16 of 750. Now such a pass asks the backend for
+nothing: with the label and each table's current mark unchanged it publishes nothing and tells no listener (a DEBUG
+line, `copy follower pass applied nothing`); with another scope's epoch moved it relabels the copy in place
+(`copy_follower_relabels_total`), listeners told once. A relabel now judges each table's current mark as an apply does:
+a table with held keys pending keeps the mark it was last current at. Real changes apply as before. `status().applied`
+no longer counts these passes. No API or wire change for consumers.
+
+### core: an Arrow write or delete to L3 makes no Python object a row past the key it enrols
+
+**Fixed:** `SchemaBackedCollection.save_arrow` made a dict of the invalidation columns for every row and checked for a
+key twice in a Python set of every key; `delete_arrow` made a tuple a key for its delta file's markers. A load writes
+tens of millions of rows through them, held until the commit. Now a key twice is found on the key's codes in Arrow,
+the invalidation columns are made one dict a distinct combination (a write's states) shared by every row holding it,
+and a delete records its keys for the delta file as Arrow (as Python tuples only for a key column no Arrow cast spells
+as Python does: an instant, a `NUMERIC`). Measured at 50,000 rows: a write 4.86 Python objects a row to 2.00, a delete
+3.00 to 2.00; the two left are each row's key and its enrollment, which the transaction's settle and L1 eviction take a
+key at a time. **Added:** `threetears.core.arrow_keys.repeats_a_key` and `distinct_rows`. The enforcement rule
+`tests/enforcement/test_arrow_writes_make_no_row_objects.py` keeps the paths Arrow. Same rows to L3, same settle
+messages, same refusals. No API or wire change for consumers.
+
+### core: the copy's apply logs its writes per table, its let-go's too
+
+**Added:** the shared copy's `copy applied a change` line carries `written_by_table` (each table written: `bytes`,
+`rows_written`, `parts`, `rows_carried`, the rows copied only because their part was rewritten) and `held_bytes` (the
+let-go keys held for the job after); the derived-pages line carries the derived tables' `written_by_table`; a new line,
+`a change's let-go written`, gives the let-go version's `written_bytes`, `parts`, `rows_lost` and `written_by_table`.
+**Why:** a reports load (2026-12-06) wrote ~27 GiB into a 3.9 GiB copy and the line said one total, so no log could say
+which tables or which cause wrote the bytes. Counts only, from Arrow row counts in the apply worker; nothing written
+changes. No API or wire change.
+
+### core: the copy's apply worker holds a rewritten part once, mapped, not twice
+
+**Fixed:** a change to the shared copy kept every part it rewrote as the apply worker's privately built rows until the
+settle hooks finished, beside the same bytes written into the store, so a change cost its written bytes twice. In a
+reports load (2026-12-06) the worker's private peak was ~430 MiB at its base, 1,096 MiB at the median and 1,698 MiB at
+most with rows; late changes a median 1,289 MiB against 480 MiB written. The apply now keeps each part as the write maps
+it back (the store's pages) and lets its private rows go as it is written, so the worker's private memory above its
+base is bounded by its largest part, not the change's bytes. What the copy holds and what the hooks read are the same
+rows. No API or wire change.
+
+### core: closing a shared Arrow pool right after a worker's death no longer raises
+
+**Fixed:** `SharedArrowPool.close()` could raise `RuntimeError: cannot join thread before it is started` when a
+worker had just died: the pool recorded its reaping thread (and a new generation's watching thread) where `close()`
+joins them before starting it, so `close()` could join one not yet started. Each is now started before it is recorded,
+under the same lock `close()` reads them under. No API or wire change.
+
+### core: a shared Arrow worker hands its freed C heap back after a job, not only past its bound
+
+**Fixed:** a `SharedArrowPool` worker ran its in-place release (a full collection, Arrow's pool released,
+`malloc_trim(0)`) only after a job whose peak passed the pool's private-memory bound (2 GiB for report computes), so
+the C heap its jobs freed stayed resident: in a live load each compute worker grew from 383 MiB to 1.0-1.3 GiB, 566-730
+MiB of it glibc's main heap. The release now also runs after any job that leaves the worker holding more than 16 MiB
+over what it held after its last release (its first job's end before one); a job that frees little (a point query)
+pays nothing. Every pool gets it: report computes, and the copy's query, apply and reload workers. The bound, its
+judgment and a worker being replaced (released no more) are unchanged. Where there is no `/proc` (a laptop) the worker's
+peak is what is read, so the release runs only as that peak grows. Python's own small-object arenas, freed but pinned
+by a live block, are not handed back by this. No API or wire change.
+
+### core: a change's own rows its hooks would let go at once are never written to the shared copy
+
+**Added:** `threetears.core.collections.shared_copy.LeaveOutHooks`, an `ApplyHooks` with `leave_out(change)`: run in
+the apply worker before a change is written (never on a reload's publish), it names, by key, the change's own rows its
+`derive` would let go in that same change; they are dropped from the write, their keys still named (a held row of such
+a key goes, as the write and its let-go would leave it). `derive` still sees every row the change brought in
+`AppliedTables.rows`; the version it reads holds none of the rows left out. **Why:** in reports' whole LSF load newest
+first, a backfill's older feed rows were written and let go in the very next step, a version of its own: 8.54M rows,
+1.58 GiB of their own bytes, the let-go version ~3 GiB and 105 s. The copy's content after each change is unchanged;
+L3 keeps every row. Consumer change: reports' `ReportSettle` implements `leave_out`. No wire change.
+
+### core: a lost write's runs deleted are split across records within the record bound
+
+**Fixed:** the lost-writes repair (`WriteBackstop`: a dead writer's window, a migration run's) recorded a window's
+every deleted run of a table in ONE whole-table record of key prefixes; past about 2,500 runs (3,734 after a whole load)
+it was past the 262,144-byte record bound, so the advance raised on every try and the window was never repaired. The
+prefixes are now split, in order, with their delete epochs, by `changed_prefix_runs` (the restore's helper), one
+advance a record, each within the bound; a window that fits one record is recorded exactly as before. A window cut
+short part way is not repaired: its table is announced again whole, every run, at the next try, and the dead writer's
+key is deleted only once every record landed (a prefix may be named twice, never not at all). The change is counted
+once in `collection_whole_reloads_total{why="lost_writes"}`. No API or wire change.
+
+### core, epoch: a restore's runs deleted are split across records within the record bound
+
+**Fixed:** after NATS lost the change log over a whole load, the log keeper's restore named a table's every deleted run
+in ONE whole-table record of key prefixes; for `lsf_county_projections` after a 3,734-run load it was 392,639 bytes,
+past the 262,144-byte record bound, so the restore raised on every pass, was never labelled, and every follower stayed
+behind until it restarted. The prefixes are now split, in order, across as many consecutive whole-table records as fit
+the bound, each naming its own prefixes and their delete epochs (`run_deleted_at`, which the restored record now
+carries as a dead writer's record does); one prefix alone past the bound is still refused. The keeper sizes the restore
+by the same runs, so its budget counts every record. **Added:** `threetears.core.collections.epoch_change
+.changed_prefix_runs` and `PrefixRun`, the prefixes' counterpart of `changed_row_runs`. No wire change: a follower
+applies each record's prefixes as it applies a writer's.
+
+### core: a failed load's readable file is confirmed with the prefixes it cleared
+
+**Fixed:** when a load that replaced a prefix (cleared it, then wrote rows) failed part way and its loading writer was
+gone, the writer confirmed the unconfirmed file with only the file's keys, read from L3 by key, and no clear. The
+load's clear had committed in L3, and a copy applies a file's own clears only, so every copy kept the prefix's old rows
+L3 had deleted. The confirmed file now carries each prefix the file clears and the rows L3 holds under it, read by the
+prefix, and the file's other keys read by key as before. A load that cleared nothing is confirmed by its keys alone, as
+before. No wire change.
+
+### core: a pod's write whose hub holds its epoch says so, and the pod's ledger takes none of its advances
+
+**Fixed:** on a pod (`BrokerGenerationSource`), a write the broker reported committed with its epoch advance failed
+(`generations_failed` on a success reply) now raises `CommittedEpochHeldError` with `entry=None`, not a plain
+`GenerationUnavailableError`: the hub's own ledger holds that advance and lands it, so a caller no longer reads a write
+that landed as one that failed (a load's delete failed every minute on exactly this). `advance_recording` no longer
+hands any broker-source failure to the pod's own writer ledger: a pod makes no advance, its retry ran outside the
+writer's context and could never land, and a pod runs no backstop, so each such write left an entry held, logged and
+counted for the life of the pod. A token already taken, or one the broker never named, raises as before.
+`CommittedEpochHeldError.entry` is `LostAdvance | None`. No wire change.
+
+### core: a committed write whose epoch is held says so; `announce_unheard_writes` takes a tenancy
+
+**Added:** `threetears.core.exceptions.CommittedEpochHeldError`, a `GenerationUnavailableError`, with `table` and
+`entry` (the write's own `WriteLedger` entry, `threetears.core.utils.write_ledger.LostAdvance`; `__cause__` is the
+advance's failure). `advance_recording` raises it when an advance failed with a `GenerationUnavailableError` after its
+write committed and was handed to the process's writer ledger, so `save_entity`, `delete`, `invalidate_cache(_many)`,
+`l2_cas_mutate`, `announce_flushed`, `bypassing_write` and a settling transaction raise it for that write alone. A
+failure the ledger did not take (a commit that did not land, `repair=False`, a change refused before advancing), any
+other failure type (a cancel, a transport error), a pod's broker-source failure, and an L2-first write's refused append
+(its append is its commit) raise what they always did. `_LostAdvance` is now `LostAdvance`.
+`announce_unheard_writes(..., tenancy=)` takes a `Tenancy`, or a mapping of table name to `Tenancy`, for a table no
+class defined in the process declares: a provider table rewritten in an agent schema announced with `TENANT_BY_SCHEMA`
+goes on `s-<schema>.<table>.e`, not `_all`. A class's declaration always wins; `None` keeps today's behaviour.
+
+**Consumers:** the hub can tell a committed write with its epoch held by `except CommittedEpochHeldError` and its `entry`,
+instead of looking for any held ledger entry of the table, and its data upgrade can call `announce_unheard_writes(...,
+schema=..., tenancy=TENANT_BY_SCHEMA)` in place of its own `announce_rewritten_tables`; its test support can empty
+the process's ledger in place of `_lost` by setting each entry of `WriteLedger.lost` it left to a no-op `retry` and
+calling `repair_pending()`. Every existing `except GenerationUnavailableError` still catches it; no
+change is required.
+
+### core: a restore's record of a table says it is restored
+
+**Fixed:** the restore's one keys-unknown record a table did not name itself restored, so every pod still paged its
+bracket from L3 and copies read each key again. `ChangedTableRecords` now writes it with `restored=True`; the anchor, a
+reset and a run marker the restore writes stay their plain form. `epoch_change.keyed_record_form` is removed: the
+restore's worker that assembled records from it is gone and nothing else called it.
+
+### core: the per-version restore and its Arrow fold are retired
+
+**Changed:** `table_restore.TableChanges` is replaced by `table_restore.ChangedTableRecords`, which yields one
+keys-unknown record a changed table instead of one record a version. **Removed:** `_scope_versions`, `_bucket_rows`,
+`_bucket_moves`, their fold columns, and `threetears.core.change_note_fold` / `change_note_fold_job` (`RestoreFolder`,
+its worker): nothing called them. The `(scope, epoch)` and `(bucket, epoch)`
+indexes stay: their purposes now name the reads that use them, `epoch_reads._range_page` (a follower resolving a
+keys-unknown record) and `ChangedTableRecords._probe`. `core.testing.stamped_tables.assert_restore_reads_every_bucket`
+keeps its surface and now holds the restore's bucket probes to one keyed statement a bucket. Tests that proved a shipped
+behaviour through the old stream (invalidation columns, resets, gone rows, tenant moves, the indexes' plans) now prove
+it through the restore's record and the epoch-range read.
+
+### core: a refused restore labels the log as over and vouching for nothing
+
+**Fixed:** a restore refused because not even the tables' changes after the lost log's newest mark fit the log left the
+new log saying `restoring` for its whole life, a restore still under way to every reader of its state. The keeper now
+labels it as the unvouched restore is (continuing the lost log, `covered_from` None) before marking it, so every
+follower of the lost log is behind (`record_lost`, ends at a restart) and none is carried over to it.
+
+### nats, epoch, core: the change log's anchor is its first record, before any writer can append
+
+**Fixed:** a writer waiting for a lost log's restore could append before the restored log's anchor; a later reset of
+that writer's table then rolled the record up and moved the log's first sequence past a follower carried to the log's
+start (``aged_out``, a false recovery). `NatsChangeLog.declare(..., anchor=(key, record))` now creates the stream open
+only to the anchor's subject, appends the anchor, then opens it to every key; meanwhile any other append is refused as
+absent (the writer's epoch is held, never published missing) and a reader sees no record of its table. If the opening
+fails after the anchor is in, the log stays open only to it, and the next declaration with an anchor opens it: the
+keeper's next pass. `EpochGenerationSource.start_log(anchor_s_min=...)` and `begin_restore(..., anchor_s_min=...)`
+declare it so, the anchor's shape made in one place; the keeper passes them. A writer waiting for a restored log
+waits until it is open (`ChangeLogState.open_to_writers`), not only declared. A keeper's first mark of a log it
+declared is now at sequence 1.
+
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub
+grant (`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in.
+
+### core: a restored change log holds one record a table changed, never its keys
+
+**Fixed:** a restore after NATS lost the change log named every version's key since its restore point: at real size
+37.09 MiB of a 64 MiB log, which later filled and froze a load. The log keeper now writes, per table, its newest reset
+since that point, its runs deleted since then, and ONE keys-unknown record whose `noted_between` brackets what was
+written since then (no `scopes`, no file, no row key). Whether a table changed is read from its scope epochs (a stamped
+table: one row a bucket), never from its versions, so the restore's L3 work and log share follow the table count. The
+restore's worker process is no longer spawned. `RESTORE_BUDGET_RATIO` is 0.25 (was 0.75), judged on the restore's
+own bytes: writes that landed in the restoring log meanwhile no longer refuse it (a truly full log refuses the append).
+
+### core: a writer moves its full past a restored change log's record
+
+**Fixed:** a copy that hears a restored record (`EpochChange.restored`) waits for the writer's full at or past it, but a
+running writer never read the log's records, so its full stayed below the record until the table's next write. The
+quiet pass a copy's ask runs (and every other pass) now walks a table's records past its full, that table only, one
+keyed read of the log. A restored record owes the table a recovery by key from its unfolded delta files (no L3 row when
+nothing is unfolded), which stamps every part at the table's newest epoch, so the copy's wait ends. A record naming no
+file that no restore wrote (a lost write's) still never moves the full; beside a restored record it holds the recovery
+back, said at WARNING and counted in the new `delta_fold_restored_held_total{table}`. The recovery a restored record owes walks
+the table's records again after its generation read (one keyed log read), so a fileless record landing after the
+pass's walk holds it back too.
+
+**Consumers:** nothing to change.
+
+### core: a running writer recovers a quiet table's full after its change log was replaced
+
+**Fixed:** after NATS lost the epoch change log, a running writer recovered a table's full only at its own start or
+at a commit of that table. A quiet table kept its lost log's full, and a copy that could not walk the new log waited
+for it without bound: its ask's quiet pass left the table alone. The quiet pass now owes such a table a recovery by
+key (`delta_fold_recoveries_total{why="new_incarnation"}`), run right after the pass: the keys of its unfolded delta
+files read from L3, none when nothing is unfolded. Never a whole read.
+
+**Consumers:** nothing to change.
+
+### core: no pod pages a restored change log's record
+
+**Fixed:** after NATS lost the change log, every pod paged each restored keys-unknown record's bracket from L3 (every
+version since the restore's floor) and a copy read each key again with no epoch: bracket-sized L3 work on every pod for
+one fault. A restored record now says so (`EpochChange.restored`, stored only when set; a reader built before it
+ignores it and pages as before). A plain cache drops the table once (`collection_whole_table_drops_total{why="restored"}`)
+and reads its rows by key when next asked; a copy of a table in delta files keeps serving, falls behind as `restored`,
+asks the writer once and reloads from its full at or past the record (`FullWait(token=<record>, inclusive=True)`), never
+meeting the record again. A lost write's unmarked bracket is paged as before; so is a restored one for a copy of a table
+not in delta files (dropping it would read it whole), and a delta-file copy not started from the volume reads the notes
+from its own point.
+
+### core: a copy behind on a table pages its change notes from the restore's margin before its point
+
+**Fixed:** `CollectionRegistry.resolve_behind_from_notes` bracketed from 60 s before the follower's point. A row is
+stamped when written, not committed: a transaction may run 5 minutes and its record land up to 4m55s after its commit,
+so its notes could fall before that bracket and the row was missed. The bracket now starts the restore's own margin M
+(10 minutes, `row_epoch.restore_floor`) before the point.
+
+### epoch: a reset frees its table's older records, and a full change log always takes one
+
+**Fixed:** a reset (a clear, a truncate, an upgrade's reset) stacked on its table's records, so a log filled by loads
+stayed full until age freed it. `EpochGenerationSource.advance_with_change(..., reason="reset")` now appends with
+`supersedes=True`: the record replaces every older record of that table and tenant on the log. Nothing else rolls up:
+keyed rows, a load's prefix record, keys-unknown and restored records append as before. A log whose owner has not
+permitted rollups yet takes the reset plainly, as before (logged at INFO). The server refuses a rollup at the bound
+like any append, so an ordinary append is now refused once the log holds more than its bound less a reserve kept for
+resets: 4 MiB, or a sixteenth of a smaller log. It is today's full-log refusal, earlier: same error, same count, same
+held epoch. A reset may use the reserve, lands, and frees its table's room.
+
+**Added:** `EpochGenerationSource.raise_bound(*, rollups)`, for the log's owner (the keeper): raises a live log's bound
+to the one the source declares (never lowering it) and with `rollups` permits superseding appends, through
+`NatsChangeLog.raise_bound`.
+
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
+(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. Rollups take effect once the keeper
+calls `raise_bound(rollups=True)`.
+
+### nats: the change log can roll a key up, and its owner can raise its bound in place
+
+**Added:** `NatsChangeLog.append(..., supersedes=True)` publishes with `Nats-Rollup: sub`: the server stores the
+record, then drops every older record under its key, and no other key's; when the log's oldest record goes, its
+`first_seq` moves to the next one held. The server stores first and purges after (nats-server v2.12.6
+`stream.go:6158-6199`), so a log at its bound refuses it like any append. A log that does not permit rollups refuses
+it with the new `KvRollupRefusedError` (a `KvError`; the server's code 10111, "rollup not permitted") and stores
+nothing. `NatsChangeLog.raise_bound(max_bytes, *, rollups)` is the owner's in-place update of a live log: it raises
+`max_bytes` when the live bound is lower (never lowering it) and with `rollups` turns `allow_rollup_hdrs` on, every
+other setting kept; it returns `{field: (before, after)}` for what changed. A declared log still starts with rollups
+off. The default `supersedes=False` changes nothing.
+
+**Added for tests:** `FakeChangeLog` takes `supersedes` and `raise_bound` the same way, refusing where the server
+refuses.
+
+**Consumers:** the change log's owner (the process running its keeper: the hub) needs
+`$JS.API.STREAM.UPDATE.KV_<ns>-epoch-changes` on the change-log stream, beside `STREAM.CREATE`; 3tears' own hub grant
+(`JsResource.kv(f"{ns}-epoch-changes", scope=None, writable=True)`) carries it. A refused update raises
+`ChangeLogUpdateRefusedError`, naming that subject and the state the log is left in. A caller that neither passes
+`supersedes` nor calls `raise_bound` has nothing to change.
 
 ## v0.96.6 -- 2026-12-03
 
