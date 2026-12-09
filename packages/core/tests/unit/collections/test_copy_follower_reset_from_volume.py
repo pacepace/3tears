@@ -49,7 +49,7 @@ from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysP
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
-from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
+from threetears.core.collections.copy_key_work import HEARD_INLINE_TEXT_KEYS, INLINE_KEYS, heard_scopes_job  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
     CopyFollower,
     FollowedTable,
@@ -3302,27 +3302,38 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
 #: the states a load over a standing backlog names: every state the table's backlog holds, as an LSF load does
 _LOAD_STATES = tuple(f"S{n}" for n in range(10))
 
-#: the held-cap tests' scale: the copy's own HELD_WHILE_WAITING_CAP (500,000) and PASS_STAGE_KEYS (250,000) and the
-#: tests' 100,000-key commits, each a twentieth (:func:`_held_cap_scaled`). Why (#1463, 2026-12-09): at the copy's
-#: own sizes the counting test built a 1,000,000-key backlog and heard 100,000 keys more, 150-460 s a run before
-#: chunk 02 and still ~25 s after, the default suite's longest test by far (its p99 is 3.5 s). What it proves is a
-#: ratio, never a size: the backlog twice the cap and four passes' bound, the keys heard a fifth of the cap (six
-#: fifths for the trip). A twentieth keeps every ratio, and each commit (5,000 keys) is still past the inline bounds
-#: (``copy_key_work.INLINE_KEYS``, 2,000; ``_TAKEN_INLINE_KEYS``, 500), so its keys go the worker's way as before
+#: the held-cap tests' scale: every bound their backlog and their commits reach, and the commits themselves, a twentieth
+#: of the copy's own (:func:`_held_cap_scaled`): HELD_WHILE_WAITING_CAP (500,000), PASS_STAGE_KEYS (250,000),
+#: ``copy_key_work.HEARD_INLINE_TEXT_KEYS`` (100,000) and the 100,000-key commits. Why (#1463, 2026-12-09): at the
+#: copy's own sizes the counting test built a 1,000,000-key backlog and heard 100,000 keys more, 150-460 s a run while
+#: it paged at 50 keys and made its keys on the loop, and still ~25 s once it paged as the copy does (64717a504) and
+#: made them off the loop (e34afcbe0), the default suite's longest test by far (its p99 is 3.5 s). What it proves is a ratio, never a size: the backlog twice the cap and four passes' bound, heard in
+#: the worker as one batch (past HEARD_INLINE_TEXT_KEYS) while each commit is heard on the loop (at it); the keys heard
+#: in the wait a fifth of the cap, six fifths for the trip. Measured on the pool with a probe (2026-12-09): at full size
+#: the tests sent the same worker jobs as at this scale, a job for job (``taken_job``, ``merged_job``,
+#: ``heard_scopes_job`` and the rest), once HEARD_INLINE_TEXT_KEYS was scaled too. The unscaled bounds stay unscaled
+#: because neither size reaches them: a commit (5,000 keys) is past ``copy_key_work.INLINE_KEYS`` (2,000) and
+#: ``_TAKEN_INLINE_KEYS`` (500) as 100,000 was; KEPT_STAGE_ROWS is never compared (no scope is left out of a change, so
+#: no stage carries kept keys), and a drain held at most 11 messages against ``_MESSAGES_PER_TURN`` (2,000)
 _HELD_SCALE = 20
 _HELD_CAP = copy_follower.HELD_WHILE_WAITING_CAP // _HELD_SCALE
 _HELD_BOUND = copy_follower.PASS_STAGE_KEYS // _HELD_SCALE
+_HELD_INLINE = HEARD_INLINE_TEXT_KEYS // _HELD_SCALE
 _HELD_COMMIT = 100_000 // _HELD_SCALE
 _HELD_BACKLOG = len(_LOAD_STATES) * _HELD_COMMIT
 
 
 @pytest.fixture
 def _held_cap_scaled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """HELD_WHILE_WAITING_CAP and PASS_STAGE_KEYS at the held-cap tests' scale (:data:`_HELD_SCALE`), as this file's
-    other cap tests patch the cap."""
+    """HELD_WHILE_WAITING_CAP, PASS_STAGE_KEYS and HEARD_INLINE_TEXT_KEYS at the held-cap tests' scale
+    (:data:`_HELD_SCALE`), as this file's other cap tests patch the cap; fails if a ratio the tests prove drifts."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", _HELD_CAP)
     monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", _HELD_BOUND)
-    assert _HELD_BACKLOG > _HELD_CAP and _HELD_BACKLOG > 2 * _HELD_BOUND > _HELD_COMMIT > INLINE_KEYS
+    monkeypatch.setattr(copy_follower, "HEARD_INLINE_TEXT_KEYS", _HELD_INLINE)
+    # the backlog: past the cap, more than one pass's bound, heard in the worker as one batch
+    assert _HELD_BACKLOG > _HELD_CAP and _HELD_BACKLOG > 2 * _HELD_BOUND and _HELD_BACKLOG > _HELD_INLINE
+    # a commit: under the cap alone and over it six times, heard on the loop, its keys taken in the worker
+    assert _HELD_COMMIT < _HELD_CAP < 6 * _HELD_COMMIT and INLINE_KEYS < _HELD_COMMIT <= _HELD_INLINE
 
 
 @pytest.fixture
@@ -3334,9 +3345,13 @@ def _kept_past_the_loop() -> Iterator[list[_World]]:
     the test's coroutine, they were all freed in the turn of the loop that ended it, 0.6-1.4 s of loop-thread CPU in C
     with no Python frame, and the loop-stall guard failed the test there ("held by: the callback <Handle
     Task.task_wakeup()> (no sample)", 2026-12-09). Scaled (:data:`_HELD_SCALE`) they hold a twentieth of that; kept
-    here still, they are freed in the fixture's teardown, a synchronous one, outside any turn of the loop."""
+    here still, they are freed in the fixture's teardown, a synchronous one, outside any turn of the loop. Each kept
+    follower is stopped first, so a test that failed before its own stop leaves no follower hearing the registry (the
+    loop's runner, torn down before this fixture, has already cancelled and finished its tasks)."""
     kept: list[_World] = []
     yield kept
+    for world in kept:
+        world.follower.stop()
     kept.clear()
 
 
