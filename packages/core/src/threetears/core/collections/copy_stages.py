@@ -932,6 +932,10 @@ def _joined(pages: Sequence[ChangePage], first: int) -> tuple[ChangePage, ...]:
             lead.table,
             pa.concat_tables([page.rows for _place, page in held]),
             places=tuple((place, page.rows.num_rows) for place, page in held),
+            # its pages' sizes summed, never measured here: a joined page is a chunk for each page it joined
+            # (ChangePage's why). Arrow's nbytes counts each chunk's buffers, so the sum is the joined page's own
+            nbytes=sum(page.nbytes for _place, page in held),
+            file_bytes=sum(page.file_bytes for _place, page in held),
         )
         for lead, held in groups
     )

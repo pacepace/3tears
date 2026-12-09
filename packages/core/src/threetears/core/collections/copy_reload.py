@@ -161,7 +161,7 @@ class Reload:
         self._on_cancel = on_cancel
         #: the reload's pages until they are handed to the worker; empty after
         self._pages = pages
-        self.nbytes = sum(page.rows.nbytes for page in pages)
+        self.nbytes = sum(page.nbytes for page in pages)  # as each page was made: never measured on the loop
         self.tables = tables
         self.scopes = scopes
         self.mark = mark
