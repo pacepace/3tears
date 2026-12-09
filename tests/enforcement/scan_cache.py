@@ -263,18 +263,18 @@ def referenced_and_defined(tree: ast.Module, *, re_exports: bool) -> tuple[froze
     for function in ast.walk(tree):
         if isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
             bound = {node.arg for node in ast.walk(function.args) if isinstance(node, ast.arg)}
-            bound |= {
-                node.id
-                for node in ast.walk(function)
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del)
-            }
-            bound -= {
-                name
-                for node in ast.walk(function)
-                if isinstance(node, ast.Global | ast.Nonlocal)
-                for name in node.names
-            }
-            local.update(id(node) for node in ast.walk(function) if isinstance(node, ast.Name) and node.id in bound)
+            # one walk of the function for its names, the ones it stores and the ones it declares global or nonlocal
+            names: list[ast.Name] = []
+            declared: set[str] = set()
+            for node in ast.walk(function):
+                if isinstance(node, ast.Name):
+                    names.append(node)
+                    if isinstance(node.ctx, ast.Store | ast.Del):
+                        bound.add(node.id)
+                elif isinstance(node, ast.Global | ast.Nonlocal):
+                    declared.update(node.names)
+            bound -= declared
+            local.update(id(node) for node in names if node.id in bound)
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
             if id(node) not in local:
