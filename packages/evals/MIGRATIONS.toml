@@ -59,10 +59,20 @@
 
 [[release]]
 version = "0.97.0"
-since = "v0.96.6"
+since = "v0.96.7"
 summary = """
 The conversation request system, the turn line, written tool calls and the 0.97.0 contract step only. No public name
 of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.7"
+since = "v0.96.6"
+summary = """
+A nats fix only: a request this process never answers no longer keeps its reply route for the life of the process.
+In 3tears-evals only the version moved. No public name of 3tears-evals moved or was removed, and no judge wording
+changed.
 """
 notes = []
 
