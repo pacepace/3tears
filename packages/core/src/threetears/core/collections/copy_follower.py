@@ -1107,10 +1107,12 @@ def _listed_keys(records: Sequence[EpochChange | None]) -> tuple[bytes | None, .
 
 
 def _record_key_batch(record: EpochChange) -> Any:
-    """the keys an older writer's record names in its rows (it names no file), as one Arrow batch. Blocking: on a thread.
+    """the keys an older writer's record names in its rows (it names no file), as one Arrow batch. Blocking: on a
+    thread at :data:`~threetears.core.collections.copy_key_work.INLINE_KEYS` rows or more, here under it.
 
     Why off the loop: a record's rows reach its size cap, and making their keys a batch in the loop's turn is the long
-    turn :func:`_listed_keys` keeps off it for the records that name a file.
+    turn :func:`_listed_keys` keeps off it for the records that name a file. Why a small one here: the thread's round
+    trip costs more than its work, as every other key path of this module judges by the same bound.
 
     :param record: the record, naming no file, whose rows are its keys
     :ptype record: EpochChange
@@ -6474,7 +6476,11 @@ class CopyFollower:
         partly: dict[str, _HeldFile] = {}  # function-local: those read less states left
         heard: Any = None
         if legacy is not None:
-            batch = await asyncio.to_thread(_record_key_batch, legacy[1])
+            # a small record's keys made here, the hop costing more than the work (copy_key_work.INLINE_KEYS)
+            if len(legacy[1].rows) < INLINE_KEYS:
+                batch = _record_key_batch(legacy[1])
+            else:
+                batch = await asyncio.to_thread(_record_key_batch, legacy[1])
             [heard] = await self._heard_batches(followed, [(batch, legacy[0])])
             taken.append(legacy[0])
             stop = None
