@@ -3302,29 +3302,53 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
 #: the states a load over a standing backlog names: every state the table's backlog holds, as an LSF load does
 _LOAD_STATES = tuple(f"S{n}" for n in range(10))
 
+#: the held-cap tests' scale: the copy's own HELD_WHILE_WAITING_CAP (500,000) and PASS_STAGE_KEYS (250,000) and the
+#: tests' 100,000-key commits, each a twentieth (:func:`_held_cap_scaled`). Why (#1463, 2026-12-09): at the copy's
+#: own sizes the counting test built a 1,000,000-key backlog and heard 100,000 keys more, 150-460 s a run before
+#: chunk 02 and still ~25 s after, the default suite's longest test by far (its p99 is 3.5 s). What it proves is a
+#: ratio, never a size: the backlog twice the cap and four passes' bound, the keys heard a fifth of the cap (six
+#: fifths for the trip). A twentieth keeps every ratio, and each commit (5,000 keys) is still past the inline bounds
+#: (``copy_key_work.INLINE_KEYS``, 2,000; ``_TAKEN_INLINE_KEYS``, 500), so its keys go the worker's way as before
+_HELD_SCALE = 20
+_HELD_CAP = copy_follower.HELD_WHILE_WAITING_CAP // _HELD_SCALE
+_HELD_BOUND = copy_follower.PASS_STAGE_KEYS // _HELD_SCALE
+_HELD_COMMIT = 100_000 // _HELD_SCALE
+_HELD_BACKLOG = len(_LOAD_STATES) * _HELD_COMMIT
+
+
+@pytest.fixture
+def _held_cap_scaled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HELD_WHILE_WAITING_CAP and PASS_STAGE_KEYS at the held-cap tests' scale (:data:`_HELD_SCALE`), as this file's
+    other cap tests patch the cap."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", _HELD_CAP)
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", _HELD_BOUND)
+    assert _HELD_BACKLOG > _HELD_CAP and _HELD_BACKLOG > 2 * _HELD_BOUND > _HELD_COMMIT > INLINE_KEYS
+
 
 @pytest.fixture
 def _kept_past_the_loop() -> Iterator[list[_World]]:
-    """the worlds a test of 1,000,000-key backlogs keeps alive until its teardown, off the event loop.
+    """the worlds a test of a large backlog keeps alive until its teardown, off the event loop.
 
-    Why: the fake log keeps each commit's record decoded, a ``ChangedRow`` a key (four Python objects), 1.1-1.6M of
-    them in these tests, which no log holds (a real record is bounded at 256 KiB). Held only by the test's coroutine,
-    they were all freed in the turn of the loop that ended it, 0.6-1.4 s of loop-thread CPU in C with no Python frame,
-    and the loop-stall guard failed the test there ("held by: the callback <Handle Task.task_wakeup()> (no sample)",
-    2026-12-09). Kept here, they are freed in the fixture's teardown, a synchronous one, outside any turn of the loop."""
+    Why: the fake log keeps each commit's record decoded, a ``ChangedRow`` a key (four Python objects), which no log
+    holds (a real record is bounded at 256 KiB). At the copy's own cap these tests held 1.1-1.6M of them; held only by
+    the test's coroutine, they were all freed in the turn of the loop that ended it, 0.6-1.4 s of loop-thread CPU in C
+    with no Python frame, and the loop-stall guard failed the test there ("held by: the callback <Handle
+    Task.task_wakeup()> (no sample)", 2026-12-09). Scaled (:data:`_HELD_SCALE`) they hold a twentieth of that; kept
+    here still, they are freed in the fixture's teardown, a synchronous one, outside any turn of the loop."""
     kept: list[_World] = []
     yield kept
     kept.clear()
 
 
 async def _backlog_then_a_load(world: _World) -> str:
-    """the copy started; 1,000,000 keys pending over ten states (ten commits of 100,000, heard and not yet applied),
-    then a load's intent naming every one of those states: one pass hears them all, begins the load's wait and puts
-    the whole backlog back for the load's states. The load's file."""
+    """the copy started; :data:`_HELD_BACKLOG` keys pending over ten states (ten commits of :data:`_HELD_COMMIT`, heard
+    and not yet applied), past the cap and more than two passes' bound, then a load's intent naming every one of those
+    states: one pass hears them all, begins the load's wait and puts the whole backlog back for the load's states. The
+    load's file."""
     await world.started()
     for n, state in enumerate(_LOAD_STATES):
-        # the writer's side, off the loop: a commit of 100,000 rows built and recorded is the test's, not the copy's
-        rows = [(state, geo, n) for geo in range(100_000)]
+        # the writer's side, off the loop: a commit built and recorded is the test's, not the copy's
+        rows = [(state, geo, n) for geo in range(_HELD_COMMIT)]
         await asyncio.to_thread(world.write, _RESET, rows)
     world.writes += 1
     delta = TableDelta(name=_RESET, types=_TYPES, key=_KEY)
@@ -3335,32 +3359,37 @@ async def _backlog_then_a_load(world: _World) -> str:
     world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
     await world.follower.catch_up()
     assert "file_unconfirmed" in world.follower.status().waiting_for_file[_RESET]
-    assert world.follower.status().pending.get(_RESET, 0) >= 1_000_000, "the backlog is pending behind the wait"
+    assert world.follower.status().pending.get(_RESET, 0) >= _HELD_BACKLOG, "the backlog is pending behind the wait"
+    assert _HELD_BACKLOG > copy_follower.HELD_WHILE_WAITING_CAP, "the backlog is past the cap"
     return file
 
 
 async def _heard_while_waiting(world: _World, keys: int) -> None:
-    for start in range(0, keys, 100_000):
-        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
+    for start in range(0, keys, _HELD_COMMIT):
+        rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(_HELD_COMMIT)]
         await asyncio.to_thread(world.write, _RESET, rows)
         await world.follower.catch_up()
 
 
 async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it(
-    _volume: Path, _kept_past_the_loop: list[_World]
+    _volume: Path, _kept_past_the_loop: list[_World], _held_cap_scaled: None
 ) -> None:
     """Flips if a load's wait counts the backlog pending before it toward HELD_WHILE_WAITING_CAP (decision 29's
-    2026-12-07 amendment): 1,000,000 keys pending, a load naming every state they hold begins its wait, a pass puts the
-    backlog back, 100,000 keys are heard during the wait, and the load's record confirms its file. No cap trip, no
-    wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Today's state, local run 15
-    (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M counted, at most 122k heard during any wait."""
+    2026-12-07 amendment): a backlog of twice the cap pending, a load naming every state it holds begins its wait, a
+    pass puts the backlog back, a fifth of the cap is heard during the wait, and the load's record confirms its file.
+    No cap trip, no wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Scaled a twentieth
+    (:data:`_HELD_SCALE`): a 50,000-key backlog, 5,000 heard, a cap of 25,000; at the copy's own cap it was 1,000,000,
+    100,000 and 500,000. Today's state, local run 15 (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M
+    counted, at most 122k heard during any wait."""
     asks = _JoinAsks()
     world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
     _kept_past_the_loop.append(world)
     file = await _backlog_then_a_load(world)
-    await _heard_while_waiting(world, 100_000)
+    heard = _HELD_COMMIT
+    assert heard < copy_follower.HELD_WHILE_WAITING_CAP
+    await _heard_while_waiting(world, heard)
     assert _RESET not in world.follower.status().waiting_for_full, world.follower.status().waiting_for_full
-    assert _held_gauge() <= 100_000
+    assert _held_gauge() <= heard
 
     # the hub's record confirming the load's file: L3 holds the load (its states cleared, its rows written)
     def landed() -> None:
@@ -3384,16 +3413,19 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
 
 
 async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(
-    _volume: Path, _kept_past_the_loop: list[_World]
+    _volume: Path, _kept_past_the_loop: list[_World], _held_cap_scaled: None
 ) -> None:
-    """Flips if the cap's memory bound gives way for what a wait adds: over the same 1,000,000-key backlog, 600,000
-    keys heard after the load's wait began pass HELD_WHILE_WAITING_CAP (500,000), and the table stops holding and waits
-    for the writer's full of the states it forgot, as before."""
+    """Flips if the cap's memory bound gives way for what a wait adds: over the same backlog, six fifths of
+    HELD_WHILE_WAITING_CAP heard after the load's wait began pass it, and the table stops holding and waits for the
+    writer's full of the states it forgot, as before. Scaled a twentieth (:data:`_HELD_SCALE`): 30,000 keys heard past
+    a cap of 25,000; at the copy's own cap, 600,000 past 500,000."""
     asks = _JoinAsks()
     world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
     _kept_past_the_loop.append(world)
     await _backlog_then_a_load(world)
-    await _heard_while_waiting(world, 600_000)
+    heard = 6 * _HELD_COMMIT
+    assert heard > copy_follower.HELD_WHILE_WAITING_CAP
+    await _heard_while_waiting(world, heard)
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
