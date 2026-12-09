@@ -4,8 +4,8 @@ in passes bounded by size, never publishing a state partly applied.
 Why (reports pod restart, a prod P1, 2026-12-01): a start loaded the full, recorded no stamp, took the table's mark as
 its OLDEST part's version, and readers got nothing current until the first catch-up had replayed every delta since that
 oldest part, for every state: 1.21M keys replayed for an 862k-row full, one pass of 740k keys. The owner's design (Pace):
-"we can't do a full load"; back fill, "loaded in segments based on size not on states"; a state is never served partial
-("yes as long as the state data isn't partial"); stale is OK, missing is not.
+never a full load; back fill, in segments by size rather than by state; a state is never served partial; stale is OK,
+missing is not.
 
 The world: one scoped table, a part a state on the volume. ``S0``'s part is old (``inc:1``); ``S1``-``S3``'s parts are
 newer, each holding every run the night committed to its state. The log holds those runs' commits (their delta files

@@ -53,6 +53,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     current_full_manifest,
     deletable_full_files,
     publish_full_manifest,
+    state_groups,
     write_full_part,
 )
 
@@ -224,7 +225,7 @@ async def test_a_start_loads_every_part_and_reports_each_parts_version(tmp_path:
     assert staged.marks == {_TABLE: "inc:4"}
     assert staged.rows == 5
     # a part is Arrow IPC, closed by its checksum
-    part = read_volume_file(tmp_path / va.file)
+    part = read_volume_file(tmp_path / va.whole_file)
     assert part.schema.metadata[b"threetears.full.version"] == b"inc:7"
     assert part.num_rows == 3
 
@@ -325,7 +326,7 @@ async def test_each_part_a_copy_loads_is_checked_and_counted_by_outcome_with_its
     with pytest.raises(ValueError, match="its manifest says 4"):
         await VolumeFulls(tmp_path, [_FOLLOWED]).stage(_backend())
     assert _part_checks("rows_differ") == (differ[0] + 1, differ[1] + 1)
-    damaged = tmp_path / va.file
+    damaged = tmp_path / va.whole_file
     body = bytearray(damaged.read_bytes())
     body[len(body) // 2] ^= 0xFF
     damaged.write_bytes(bytes(body))
@@ -771,3 +772,30 @@ async def test_a_column_added_in_place_makes_the_writer_start_fresh_once_and_the
         held = sorted(cursor.execute(f"SELECT state, geo_id, votes, source FROM {_TABLE}").fetchall())
     assert held == [("VA", g, 1, f"s{g}") for g in range(3)]
     assert copy_l3.statements == 0
+
+
+def test_states_are_cut_into_groups_by_their_parts_rows_each_state_whole_and_a_larger_one_alone() -> None:
+    """Flips if a reload's states are cut into groups whose parts hold more rows than the bound (a state larger alone
+    excepted, a group of its own), a state is split or left out, or the cut is not the same for the same ask: the rows
+    are the manifest's, nothing read (2026-12-05: 51 states, 5,706,290 rows reloaded as one change killed the apply
+    worker)."""
+    rows = {"state:AK": 4, "state:AL": 4, "state:AR": 3, "state:AZ": 25, "state:CA": 6, "state:CO": 0}
+    parts = tuple(
+        FullPart(scope=scope, file=f"{scope}.arrow", version="inc:2", rows=count)
+        for scope, count in rows.items()
+        if count
+    )
+    # a state cut in two pieces of one part each counts both
+    parts = (*parts, FullPart(scope="state:CA", file="ca-2.arrow", version="inc:2", rows=3))
+    entry = FullTable(version="inc:2", parts=parts)
+
+    groups = state_groups(entry, frozenset(rows) | {"state:CT"}, 10)
+
+    assert groups == (
+        frozenset({"state:AK", "state:AL"}),
+        frozenset({"state:AR"}),
+        frozenset({"state:AZ"}),
+        frozenset({"state:CA", "state:CO", "state:CT"}),
+    )
+    assert groups == state_groups(entry, frozenset(rows) | {"state:CT"}, 10)
+    assert state_groups(entry, frozenset(), 10) == ()

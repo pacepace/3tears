@@ -547,6 +547,10 @@ class EpochSnapshot:
     :ivar lanes: the lanes the table records (their records read), whether writing or not
     :ivar holders: every pending row by its key, its ``pending``: a scope's own (the default lane's touch or withhold) and
         each lane's mark (``*lane:<name>|<scope>``); :attr:`pending` and :attr:`withheld` are read from them
+    :ivar lane_epochs: each lane row's epoch, by its key: a mark's is its lane's last commit epoch of the scope it names
+        (``_move_lane`` sets it), a lane's record its lane's last commit epoch; 0 before the lane first commits it. Kept
+        for the copy that applies finished loads under a write (:func:`~threetears.core.collections.complete_copy.committed_bounds`):
+        each lane's own commit epoch says which of its writes finished a scope another lane's commit moved since
     """
 
     version: int
@@ -560,6 +564,7 @@ class EpochSnapshot:
     writes_since: Mapping[str | None, datetime] = field(default_factory=frozen)
     lanes: frozenset[str] = frozenset()
     holders: Mapping[str, int] = field(default_factory=frozen)
+    lane_epochs: Mapping[str, int] = field(default_factory=frozen)
 
     def epoch(self, scope: str) -> int:
         """one scope's epoch; 0 for a scope no write has changed.
@@ -955,6 +960,10 @@ class ScopeEpochs:
                 epochs=snapshot.epochs,
                 pending=snapshot.pending,
                 version=snapshot.version,
+                holders=snapshot.holders,
+                lane_epochs=snapshot.lane_epochs,
+                writes=snapshot.writes,
+                laned=self._laned(),
             )
             stalled = seconds is not None and seconds > STALLED_WRITE_SECONDS
             # a write that began long ago and never committed is one that died: say so, with its age
@@ -1668,7 +1677,8 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
     what a whole read would. The maps it builds are this call's own; the snapshot holds read-only copies.
 
     A lane's record names its write in progress, and a lane's mark holds the scope it names pending (the module's
-    "Lanes"); neither is a scope of its own.
+    "Lanes"); neither is a scope of its own. Each keeps its epoch, its lane's last commit
+    (:attr:`EpochSnapshot.lane_epochs`).
 
     :param rows: the rows, in order
     :ptype rows: Iterable[Mapping[str, Any]]
@@ -1684,6 +1694,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
     writes: dict[str | None, int] = {} if held is None else dict(held.writes)
     since: dict[str | None, datetime] = {} if held is None else dict(held.writes_since)
     lanes: set[str] = set() if held is None else set(held.lanes)
+    lane_epochs: dict[str, int] = {} if held is None else dict(held.lane_epochs)
     for row in rows:
         scope = str(row["scope"])
         before = None if row["previous_epoch"] is None else int(row["previous_epoch"])
@@ -1694,6 +1705,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
                 previous[scope] = before
             else:
                 lanes.add(lane)  # type: ignore[arg-type]
+                lane_epochs[scope] = int(row["epoch"])
             if row["writing"] is None:
                 writes.pop(lane, None)
                 since.pop(lane, None)
@@ -1707,6 +1719,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
             holders.pop(scope, None)
         if scope.startswith(_LANE_PREFIX):
             lanes.add(_lane_row(scope)[0])
+            lane_epochs[scope] = int(row["epoch"])
             continue
         if int(row["epoch"]) > 0:
             epochs[scope] = int(row["epoch"])
@@ -1732,6 +1745,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
         writes_since=frozen(since),
         lanes=frozenset(lanes),
         holders=frozen(holders),
+        lane_epochs=frozen(lane_epochs),
     )
 
 

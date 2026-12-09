@@ -98,6 +98,7 @@ from threetears.nats.errors import (
     KvError,
     KvFullError,
     KvReadRefusedError,
+    KvRollupRefusedError,
     PublishError,
 )
 from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WATCH_RETRY, KvKeyUpdate
@@ -961,6 +962,12 @@ class FakeChangeLog:
         self._next_seq = 1
         self._max_bytes: int | None = None
         self._max_age: timedelta | None = None
+        #: whether the log permits a superseding append (``allow_rollup_hdrs``); a declared log does not
+        self._rollups = False
+        #: the one key a log declared with an anchor takes until it is opened to every key; None once open
+        self._open_to: str | None = None
+        #: a test sets it to fail the opening of a log declared with an anchor, after the anchor is in
+        self.refuse_open: Exception | None = None
         self._bytes = 0
         #: both read-only snapshots, replaced whole
         self._seen_ids: Mapping[str, int] = frozen()
@@ -1003,8 +1010,12 @@ class FakeChangeLog:
         first_seq: int | None = None,
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
+        anchor: tuple[str, bytes] | None = None,
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        With ``anchor`` the log is created open only to the anchor's key, the anchor appended, then the log opened to
+        every key, as the real log does; a live log still open only to that key is finished the same way.
 
         :param max_age: how long a record is kept; recorded
         :ptype max_age: timedelta
@@ -1020,11 +1031,14 @@ class FakeChangeLog:
         :ptype continues: tuple[str, int | None] | None
         :param restoring: for a restore not yet finished, the lost log's incarnation
         :ptype restoring: str | None
+        :param anchor: the log's first record, ``(key, value)``; ``None`` opens it to every key at once
+        :ptype anchor: tuple[str, bytes] | None
         :return: what it holds
         :rtype: ChangeLogState
         """
         self._reachable()
         if not self._present:
+            self._open_to = None if anchor is None else anchor[0]
             self._present = True
             self._continues = continues
             self._restoring = restoring
@@ -1032,10 +1046,18 @@ class FakeChangeLog:
             self._incarnation = incarnation or f"fake-{uuid7()}"
             self._max_bytes = max_bytes
             self._max_age = max_age
+            self._rollups = False
             self._entries = []
             self._bytes = 0
             self._seen_ids = frozen()
             self._next_seq = first_seq or 1
+        if anchor is not None and self._open_to is not None:
+            key, value = anchor
+            if await self.last(key) is None:
+                await self.append(key, value, msg_id=f"anchor-{self._incarnation}")
+            if self.refuse_open is not None:
+                raise self.refuse_open
+            self._open_to = None
         state = await self.state()
         assert state is not None
         return state
@@ -1061,6 +1083,7 @@ class FakeChangeLog:
             max_age=self._max_age,
             restoring=self._restoring,
             cleanup_floor=self._floor[1] if self._floor is not None and self._floor[0] == self._incarnation else None,
+            open_to_writers=self._open_to is None,
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
@@ -1092,9 +1115,31 @@ class FakeChangeLog:
         assert state is not None
         return state
 
+    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]:
+        """raise the bound to ``max_bytes`` when lower (never lowering it), and with ``rollups`` permit them.
+
+        :param max_bytes: the bound the log should hold at least
+        :ptype max_bytes: int
+        :param rollups: whether to permit superseding appends
+        :ptype rollups: bool
+        :return: each setting changed, as ``{field: (before, after)}``; empty when nothing changed
+        :rtype: dict[str, tuple[Any, Any]]
+        :raises KvBucketNotFoundError: when the log is absent
+        """
+        self._present_or_raise()
+        await _YieldOnce()
+        changes: dict[str, tuple[Any, Any]] = {}
+        if self._max_bytes is not None and 0 < self._max_bytes < max_bytes:
+            changes["max_bytes"] = (self._max_bytes, max_bytes)
+            self._max_bytes = max_bytes
+        if rollups and not self._rollups:
+            changes["allow_rollup_hdrs"] = (False, True)
+            self._rollups = True
+        return changes
+
     @property
     def max_bytes(self) -> int | None:
-        """the byte bound it was declared with.
+        """the byte bound it holds: as declared, or as :meth:`raise_bound` raised it.
 
         :return: the bound
         :rtype: int | None
@@ -1110,8 +1155,14 @@ class FakeChangeLog:
         """
         return self._max_age
 
-    async def append(self, key: str, value: bytes, *, msg_id: str) -> int:
+    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int:
         """append one record, deduplicated by ``msg_id``, and say its sequence.
+
+        With ``supersedes`` the record replaces every older record under ``key``, as the server's
+        ``Nats-Rollup: sub`` does: stored first, so refused at the bound like any append, then every older record
+        of that key dropped, the log's first sequence moving past them when the oldest was among them. Refused
+        with :class:`~threetears.nats.errors.KvRollupRefusedError` while rollups are not permitted
+        (:meth:`raise_bound`).
 
         :param key: the key
         :ptype key: str
@@ -1119,16 +1170,26 @@ class FakeChangeLog:
         :ptype value: bytes
         :param msg_id: the append's identity
         :ptype msg_id: str
+        :param supersedes: whether this record replaces every older record under ``key``
+        :ptype supersedes: bool
         :return: the sequence
         :rtype: int
+        :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups
         """
         self._reachable()
         if not self._present:
             raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
         if self.refuse_append is not None and (refusal := self.refuse_append(msg_id)) is not None:
             raise refusal
+        if self._open_to is not None and key != self._open_to:
+            # a log open only to its anchor's subject: the publish finds no stream, as the server answers it
+            raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
         if msg_id in self._seen_ids:
             return self._seen_ids[msg_id]
+        if supersedes and not self._rollups:
+            raise KvRollupRefusedError(
+                f"change log {self._bucket} refused a superseding append: rollup not permitted", bucket=self._bucket
+            )
         size = len(key) + len(value) + _STORED_MESSAGE_OVERHEAD
         if self._max_bytes is not None and self._bytes + size > self._max_bytes:
             raise KvFullError(
@@ -1138,6 +1199,10 @@ class FakeChangeLog:
         self._next_seq += 1
         self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value))
         self._bytes += size
+        if supersedes:
+            superseded = [entry for entry in self._entries if entry.key == key and entry.seq < seq]
+            self._entries = [entry for entry in self._entries if entry.key != key or entry.seq >= seq]
+            self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in superseded)
         self._seen_ids = with_entry(self._seen_ids, msg_id, seq)
         for watched, queues in self._watchers.items():
             if _subject_matches(watched, key):

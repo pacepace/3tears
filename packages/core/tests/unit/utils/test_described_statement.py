@@ -13,7 +13,7 @@ types from a table the test gives it, as the server's ParameterDescription would
   tracker as ``execute`` leaves it, and one naming none keeps what it holds;
 - a run that fails, or is cancelled, leaves both trackers as ``execute`` leaves them, and the handover never reaches a
   later statement;
-- ``parameter_types`` is the Describe's answer;
+- ``parameter_types`` is the Describe's answer, built only when read (describing and running build none);
 - described-then-run costs ``execute``'s round trips, cache off and on, and makes no named statement with the cache
   off;
 - a connection of a class that cannot take the handover is refused before anything is sent.
@@ -64,6 +64,8 @@ class _State:
         self.closed = False
         self.prepared = True
         self.refs = 0
+        #: how many times ``_get_parameters`` built the types (asyncpg builds one ``Type`` per parameter each time)
+        self.types_built = 0
 
     def _init_types(self) -> set[int]:
         return set()
@@ -84,6 +86,7 @@ class _State:
         self.refs -= 1
 
     def _get_parameters(self) -> tuple[Type, ...]:
+        self.types_built += 1
         return tuple(Type(oid, *_TYPE_NAMES[oid], "pg_catalog") for oid in self.oids)
 
 
@@ -109,6 +112,7 @@ class _Protocol:
     hold: asyncio.Event | None = None
     round_trips: int = 0
     prepared_names: list[str] = field(default_factory=list)
+    states: list[_State] = field(default_factory=list)
     parses_at_run: int = 0
     runs: list[tuple[str, tuple[Any, ...]]] = field(default_factory=list)
     in_transaction: bool = False
@@ -148,7 +152,9 @@ class _Protocol:
         oids = self.types.get(query)
         if oids is None:
             oids = [25] * query.count("$")
-        return _State(stmt_name, query, oids, record_class)
+        state = _State(stmt_name, query, oids, record_class)
+        self.states.append(state)
+        return state
 
     async def bind_execute(
         self, state: _State, args: Sequence[Any], portal_name: str, limit: int, return_extra: bool, timeout: Any
@@ -412,6 +418,14 @@ class TestParameterTypes:
         assert described.query == query
         assert [kind.oid for kind in described.parameter_types] == [114, 3802, 25, 1184]
         assert [kind.name for kind in described.parameter_types] == ["json", "jsonb", "text", "timestamptz"]
+
+    async def test_describing_builds_no_type_per_parameter(self, hubs: Callable[..., _Hub]) -> None:
+        """the types are built only when ``parameter_types`` is read: describing a wide statement builds none."""
+        query = "INSERT INTO t SELECT * FROM unnest(" + ", ".join(f"${at}" for at in range(1, 32768)) + ")"
+        hub = hubs(_Protocol(types={query: [25] * 32767}))
+        described = await describe_statement(hub.conn, query)
+        await described.execute(*(["x"] * 32767))
+        assert [state.types_built for state in hub.protocol.states] == [0]
 
 
 class TestRoundTrips:

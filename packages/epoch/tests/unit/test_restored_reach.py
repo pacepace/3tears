@@ -10,12 +10,22 @@ from __future__ import annotations
 import pytest
 
 from threetears.core.collections.change_notes import NotedChange
-from threetears.core.collections.epoch_change import RESET_REASON, EpochChange
+from threetears.core.collections.epoch_change import (
+    RESET_REASON,
+    EpochChange,
+    changed_prefix_runs,
+    epoch_change_body,
+)
+from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationSource
 from threetears.nats import set_default_namespace
 
 _TABLE = "lsf_rows"
+
+#: the record bound (``epoch_change._EPOCH_CHANGE_MAX_RECORD_BYTES``), spelled here so a bound that moves fails on
+#: behaviour, not on an import
+_RECORD_BOUND = 256 * 1024
 
 
 @pytest.fixture(autouse=True)
@@ -23,9 +33,9 @@ def _namespace() -> None:
     set_default_namespace("restoredreach")
 
 
-async def _restored(change: NotedChange) -> list[EpochChange]:
+async def _restored(change: NotedChange, *, bus: FakeNatsClient | None = None) -> list[EpochChange]:
     """what a restore of ``change`` appends to the new log, record by record."""
-    bus = FakeNatsClient()
+    bus = bus if bus is not None else FakeNatsClient()
     source = EpochGenerationSource(bus)
     await source.start_log()
     lost = (await source.log_state()).incarnation  # type: ignore[union-attr]
@@ -37,6 +47,15 @@ async def _restored(change: NotedChange) -> list[EpochChange]:
     assert state is not None
     records = [await source.epoch_at(seq) for seq in range(1, state.last_seq + 1)]
     return [record for record in records if record is not None and record.table == _TABLE]
+
+
+async def _stored(bus: FakeNatsClient) -> list[bytes]:
+    """the stored bodies of the table's records in the restored log, as NATS holds them."""
+    log = bus.change_log(EPOCH_CHANGES_BUCKET)
+    state = await log.state()
+    assert state is not None
+    found = [await log.at(seq) for seq in range(state.first_seq, state.last_seq + 1)]
+    return [entry.value for entry in found if entry is not None and f".{_TABLE}." in entry.key]
 
 
 class TestARestoredWholeRecordKeepsItsReach:
@@ -61,6 +80,65 @@ class TestARestoredWholeRecordKeepsItsReach:
     async def test_a_whole_note_naming_no_reach_comes_back_plain_whole(self) -> None:
         [record] = await _restored(NotedChange(table=_TABLE, whole_table=True))
         assert record.whole_table and not record.prefixes and record.reason is None
+
+
+def _deleted_runs(runs: int) -> tuple[tuple[dict[str, str], ...], tuple[int, ...]]:
+    """``runs`` run-deleted prefixes shaped like a whole load's (a state, a race, a model run's id), each with its
+    delete epoch, as ``table_restore.run_marker_changes`` names them."""
+    states = ("PA", "GA", "AZ", "MI", "WI", "NV", "NC")
+    prefixes = tuple(
+        {
+            "state_code": states[run % len(states)],
+            "race_id": f"2026-11-03-G-{states[run % len(states)]}-{run % 40:02d}",
+            "model_run_id": f"{run:08x}-5d1c-7a4e-9b2f-{run * 7919:012x}",
+        }
+        for run in range(runs)
+    )
+    return prefixes, tuple(7_400_000_000_000_000_000 + run for run in range(runs))
+
+
+class TestARestoreOfManyRunsDeletedFitsTheRecordBound:
+    async def test_3734_runs_deleted_come_back_as_several_records_each_within_the_bound_naming_every_prefix_once(
+        self,
+    ) -> None:
+        """Flips if a restore names a table's runs deleted in one record past the bound (2026-12-05: 392,639 bytes for
+        ``lsf_county_projections`` after a 3,734-run load, and the restore raised on every pass), drops any prefix or
+        names one twice, reorders them, loses their delete epochs, or turns them into a plain whole-table drop."""
+        prefixes, epochs = _deleted_runs(3734)
+        with pytest.raises(GenerationUnavailableError, match="past the"):
+            # the one record the restore used to write: past the bound, so the test is at the size that failed
+            epoch_change_body(_TABLE, None, prefixes=prefixes, run_deleted_at=epochs)
+
+        bus = FakeNatsClient()
+        records = await _restored(
+            NotedChange(table=_TABLE, whole_table=True, prefixes=prefixes, prefix_epochs=epochs, s_min=17), bus=bus
+        )
+
+        assert len(records) > 1, "the prefixes are split across records"
+        for record in records:
+            assert record.whole_table and record.reason is None and record.prefixes, "each a whole record of prefixes"
+            assert record.partition is None or len(record.prefixes) == 1
+            assert record.s_min == 17
+            assert record.run_deleted_at is not None and len(record.run_deleted_at) == len(record.prefixes)
+        assert [prefix for record in records for prefix in record.prefixes or []] == list(prefixes), (
+            "every prefix exactly once, in order"
+        )
+        assert [epoch for record in records for epoch in record.run_deleted_at or []] == list(epochs), (
+            "each prefix's own delete epoch, in order"
+        )
+        stored = await _stored(bus)
+        assert len(stored) == len(records)
+        assert all(len(body) <= _RECORD_BOUND for body in stored), [len(body) for body in stored]
+        # the keeper sizes a restore by the same runs (log_keeper._bytes): one a record appended, each run's size
+        # covering its record but the record's own few fields, so the part it chose to fit is the one appended
+        runs = changed_prefix_runs(_TABLE, prefixes, epochs)
+        assert len(runs) == len(stored)
+        assert all(len(body) - 1024 <= run.size for run, body in zip(runs, stored, strict=True))
+
+    async def test_one_prefix_alone_past_the_bound_is_refused_as_one_row_is(self) -> None:
+        huge = ({"race_id": "r" * _RECORD_BOUND},)
+        with pytest.raises(GenerationUnavailableError, match="key prefix"):
+            await _restored(NotedChange(table=_TABLE, whole_table=True, prefixes=huge))
 
 
 class TestANotedChangeNamesReachOnlyAsAWholeTable:

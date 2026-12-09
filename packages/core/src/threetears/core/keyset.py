@@ -74,14 +74,17 @@ from threetears.core.backends.protocol import L3Page
 from threetears.core.backends.read_bounds import bounded_read
 from threetears.core.keyed._filters import Fragment, live_only, narrowing, newest_of, newest_sent
 from threetears.core.sql_fragments import equality_conditions, quote_identifier
+from threetears.interfaces.keyed.filters import quoted_table
 from threetears.interfaces.keyed.keys import (
     NEWEST_KEPT,
     NEWEST_LIVE,
     NEWEST_VERSIONS,
     VersionedTable,
+    marker_seek,
     newest_relation,
     newest_settings,
     next_newest_keys,
+    reset_cut,
 )
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.observe import get_logger
@@ -521,7 +524,8 @@ async def keyset_scope_values(
     :ptype l3: Any
     :param table: the table, a TRUSTED identifier
     :ptype table: str
-    :param scope_column: the table's declared state column, a TRUSTED identifier, the first of its key
+    :param scope_column: the table's declared state column, a TRUSTED identifier: in its key, or, for a versioned
+        table, declared fixed (:func:`_state_probe`)
     :ptype scope_column: str
     :param scope_type: the column's Arrow type
     :ptype scope_type: pyarrow.DataType
@@ -563,11 +567,22 @@ async def _live_scopes(
 ) -> list[Any]:
     """the states of ``values`` a versioned table holds a live newest version of, in their order: a state holding only
     older versions, "gone" markers or rows under a newer run marker holds no row a read sees, so it is no state of the
-    table. One statement a page of states, each state's probe its newest relation pinned to it (the pin pushed into
-    the relation's ``DISTINCT ON``, which walks the state's keys in order) stopping at its first live key.
+    table. One statement a page of states, a UNION ALL of one probe a state (:func:`_state_probe`): each key's newest
+    version chosen with the state pinned inside the ``DISTINCT ON`` (which walks the state's keys in order), each key
+    walked judged against the run markers by one seek of their key (a ``LATERAL ... LIMIT 1``), so the probe stops at
+    the state's first live key in work as well as in rows. The state column is in the key or declared fixed; what that
+    makes exact, and what is not enforced, is :func:`_state_probe`'s.
 
     WHY apart from the walk: the walk's ``SELECT DISTINCT`` reads every version's state (YugabyteDB answers it from the
     bucket heads, a row a state); read through the newest relation, it would read the table whole.
+
+    WHY the markers sought and not joined (measured 2026-12-05, a real-size local L3 on YugabyteDB,
+    ``lsf_county_projections``, 50 states, 164 run markers a state, bound parameters): joined, each probe planned as a
+    batched nested loop anti join that takes 1,024 keys before it answers one and filters each against every marker of
+    the state, 167,936 pairs a probe, ~200 ms; the 50-state statement took 6.5-9.3 s, past the hub's 5,000 ms read
+    limit, so a writer starting on a full L3 could never rebuild its fulls. Sought, the same 50 states in 69-121 ms
+    (custom and generic plans; EXPLAIN ANALYZE 68 ms, 150 storage requests). The root stays one ``SELECT``, which the hub's broker admits (its
+    parse refuses no ``LATERAL``; the empty-table probe, ``counts._newest_exists``, reads through it the same way).
 
     :param l3: the reader
     :ptype l3: Any
@@ -585,23 +600,62 @@ async def _live_scopes(
     :rtype: list[Any]
     """
     quoted = quote_identifier(scope_column)
-    relation = newest_relation(newest, table)
     reads = _ArrowReads(l3, len(values), {scope_column: scope_type})
     live: set[Any] = set()
     for start in range(0, len(values), _MOST_LEADS_A_STATEMENT):
         page = list(values[start : start + _MOST_LEADS_A_STATEMENT])
         # each state's probe one keyed read beside the others: a UNION ALL of them, each bound as its column is (a
         # hashed lead seeks no set)
-        branches = [
-            f"(SELECT s.{quoted} FROM ({relation}) AS s WHERE s.{quoted} = ${index + 1} LIMIT 1)"
-            for index in range(len(page))
-        ]
+        branches = [_state_probe(newest, table, scope_column, index + 1) for index in range(len(page))]
         # one SELECT over the branches: a page of one state is a bare parenthesised SELECT otherwise, a Subquery root
         # the hub's broker admits no statement as (replay of 2026-11-03, run 2026-11-27: every rebuild of a full split
         # by states failed, "unsupported statement kind: Subquery")
         statement = f"SELECT u.{quoted} FROM ({' UNION ALL '.join(branches)}) AS u"
         live.update(await reads.values(statement, page, scope_column))
     return [value for value in values if value in live]
+
+
+def _state_probe(table: VersionedTable, read_as: str, scope_column: str, placeholder: int) -> str:
+    """one state's live probe: the first key of the state ``$placeholder`` binds whose newest version a read sees, its
+    state column alone (none when the state holds no such key). Each key's newest version is chosen as
+    :func:`~threetears.interfaces.keyed.keys.newest_relation` chooses it (``DISTINCT ON (key...) ... ORDER BY key...,
+    epoch DESC``, the state pinned and the reset floor judged inside, before the newest is chosen), then judged not
+    gone and under no newer run marker, the markers by one seek of their key a kept row
+    (:func:`~threetears.interfaces.keyed.keys.marker_seek`, ``LEFT JOIN LATERAL ... LIMIT 1``) in place of the join,
+    as the empty-table probe composes them (``threetears.core.keyed.counts._newest_exists``).
+
+    WHY the pin inside the ``DISTINCT ON`` is exact: the state column is in the table's key (two states, two keys), or
+    the table declares it fixed (every version of a key holds the key's state: decision 27 of
+    docs/design-pod-delta-files.md, declared by ``schema_backed._versioned_table``), the same reliance
+    ``newest_relation(within=...)`` has for fixed columns. NOT enforced: nothing refuses a key whose state changed
+    between versions; for such a key the probe could name an extra state, never miss one.
+
+    WHY written here from the public pieces and not a switch on ``newest_relation``: 0.96.6 is a patch release, and
+    core's bound on interfaces (``>=0.96.0,<0.97.0``) admits 0.96.5, which has no such switch; ``marker_seek``,
+    ``reset_cut`` and ``quoted_table`` are all in its public surface.
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param read_as: the table as the read names it (``schema.table`` or bare)
+    :ptype read_as: str
+    :param scope_column: its state column: in its key, or declared fixed (every version of a key holds its state)
+    :ptype scope_column: str
+    :param placeholder: the number of the parameter binding the state
+    :ptype placeholder: int
+    :return: the ``SELECT``, parenthesised, ``LIMIT 1``
+    :rtype: str
+    """
+    quoted = quote_identifier(scope_column)
+    key = ", ".join(f"t.{quote_identifier(column)}" for column in table.key)
+    epoch = f"t.{quote_identifier(table.epoch)}"
+    floor = reset_cut(table, "t", read_as) or "true"
+    sought = "" if table.markers is None else f" {marker_seek(table, 'n', read_as)}"
+    unmarked = "true" if table.markers is None else "gone_hit.hit IS NULL"
+    return (
+        f"(SELECT n.{quoted} FROM (SELECT DISTINCT ON ({key}) t.* FROM {quoted_table(read_as)} AS t "
+        f"WHERE t.{quoted} = ${placeholder} AND ({floor}) ORDER BY {key}, {epoch} DESC) AS n{sought} "
+        f"WHERE NOT n.{quote_identifier(table.gone)} AND ({unmarked}) LIMIT 1)"
+    )
 
 
 @dataclass(frozen=True)

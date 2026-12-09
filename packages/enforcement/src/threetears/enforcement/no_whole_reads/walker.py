@@ -305,6 +305,10 @@ _RELATION_BUILDERS: Final[Mapping[str, str]] = {
     "newest_relation": "read_as",
     "newest_lateral": "read_as",
     "live_relation": "table",
+    # the prefix-bounded statements (threetears.interfaces.keyed.prefix_bounds): each prefix's seeks of the table
+    # it is handed, judged where their runners (read_prefix_heads_arrow, read_prefix_ranges_arrow) are called
+    "prefix_heads_statement": "read_as",
+    "prefix_ranges_statement": "read_as",
 }
 
 #: the module whose records name a row-epoch table as its restore declaration does (``VersionedTable``,
@@ -736,7 +740,7 @@ DECLARED_KINDS: Final[dict[str, frozenset[str]]] = {
     # cold_start, schema_change and rolling_upgrade): one bare DELETE of a relation no declared L3 table is
     # (DECLARED_L1_DELETE_KINDS guards it)
     "recovery": frozenset({"whole-call", "calls-whole-read", "marks-whole", "whole-delete"}),
-    # (Pace 2026-12-02, "declare it": the empty-table probe is declared a probe, its proof the live plan test on
+    # (Pace 2026-12-02: the empty-table probe is declared a probe, its proof the live plan test on
     # PostgreSQL and YugabyteDB) a statement asking at most one row that steps past gone or superseded rows to the first
     # live one: its predicate is no key the walk can tie (unknown-predicate), and a call into it. Never a whole select
     # or anything else. Valid only for a statement ending ``LIMIT 1`` whose proof is a live plan test under

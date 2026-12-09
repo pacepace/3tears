@@ -224,6 +224,7 @@ default_selection = [
     "packages/nats/tests/integration/test_agent_bucket_grant_live.py",
     "packages/nats/tests/integration/test_agent_table_grant_live.py",
     "packages/nats/tests/integration/test_an_existing_durable_follows_its_code_live.py",
+    "packages/nats/tests/integration/test_change_log_rollup_live.py",
     "packages/nats/tests/integration/test_connection_kick_live.py",
     "packages/nats/tests/integration/test_credential_refusal_live.py",
     "packages/nats/tests/integration/test_credential_renewal_live.py",

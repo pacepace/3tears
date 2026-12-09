@@ -30,8 +30,9 @@ class NotedChange:
         (:attr:`~threetears.core.collections.epoch_change.EpochChange.run_deleted_at`); empty when not known
     :ivar reason: for a whole-table change, the reason its notes named: only an operator's reset
         (:data:`~threetears.core.collections.epoch_change.RESET_REASON`), restored as a reset
-    :ivar bodies: for a keyed change folded in a worker process (:mod:`threetears.core.change_note_fold`), its rows'
-        records as the log stores them, each within the record bound; :attr:`rows` is then empty
+    :ivar bodies: for a change whose records are built before the append (a restore's one keys-unknown record a table,
+        :mod:`~threetears.core.collections.table_restore`), its records as the log stores them, each within the record
+        bound; :attr:`rows` is then empty
     :ivar s_min: the lowest row epoch its records name (:attr:`~threetears.core.collections.epoch_change.EpochChange.
         s_min`): a change rebuilt from the tables' versions names the restore's floor
         (:mod:`~threetears.core.collections.table_restore`); ``None`` for one from the change notes

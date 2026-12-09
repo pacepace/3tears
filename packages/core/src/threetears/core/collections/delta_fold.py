@@ -162,7 +162,7 @@ import os
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from functools import partial
@@ -207,15 +207,23 @@ from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.retry_waits import RETRY_WAITS
 from threetears.core.collections.volume_lookup import directory_on_volume, file_on_volume, files_on_volume
 from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks
+from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks, computed_reach
 from threetears.core.ddl.row_epoch import GONE_COLUMN
-from threetears.core.collections.delta_keep import DeltaKeepRule
+from threetears.core.collections.delta_keep import DeltaKeepRule, Removed, has_per_change_form, has_records
+from threetears.core.collections.keep_record import (
+    EVERY_STATE_COVER,
+    KeepRecord,
+    KeptRecordMissingError,
+    read_cover,
+    read_decisions,
+)
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RESET_REASON,
     EpochChange,
     EpochChangeReader,
     EpochLogNewest,
+    EpochWalk,
     complete_scopes,
     quiet_pass_interval,
 )
@@ -226,23 +234,30 @@ from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSche
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
+from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import ArrowL3Reader
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.core.collections.volume_fulls import (
+    PIECES_2_LAYOUT,
     FullManifest,
     FullPart,
+    FullPiece,
     FullTable,
     StaleTermError,
     current_full_manifest,
     deletable_full_files,
     other_columns_parts,
+    pieces_of,
     publish_full_manifest,
     rows_fingerprint,
     write_full_part,
+    write_state_pieces,
 )
+from threetears.core.collections import full_pieces
+from threetears.core.collections.full_newest import PIECES_SCHEMA, renew_newest
 from threetears.core.process_workers import ProcessWorkers
 
 import numpy as np
@@ -250,7 +265,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 
-from threetears.core.arrow_keys import key_codes
+from threetears.core.arrow_keys import distinct_rows, instant_seconds, key_codes
 
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
@@ -291,7 +306,9 @@ _RANGE_ASKS = counter(
 #: rebuilds of a table's full from L3, by table, why (``cold_start``: no full holds it; ``reset``; ``schema_change``)
 #: and outcome: ``rebuilt`` (published), ``stale`` (a later writer's term is current: nothing read or published),
 #: ``no_generation`` (the table has none yet: rebuilt before its first commit's round), ``failed`` (retried after
-#: the recheck's own doubling wait)
+#: the recheck's own doubling wait), ``refused`` (a table read by its kept-rows record found a state with rows whose
+#: record cannot be trusted, :class:`~threetears.core.collections.keep_record.KeptRecordMissingError`: never read
+#: whole instead; retried after the same wait, so it goes on by itself once the fill has run)
 _REBUILDS = counter(
     "delta_fold_rebuilds_total",
     description="writer rebuilds of a table's full from L3 (its one whole read), by table, why and outcome",
@@ -417,6 +434,16 @@ _QUIET_MOVED = counter(
     label_names=("table",),
 )
 
+#: quiet passes that found a restored record past a table's full beside a record naming no delta file that no restore
+#: wrote (:meth:`DeltaFolds._restored_past`): the full is not recovered past them, by table. Any count is a write of a
+#: delta-file table that reached no delta file, which the restore's vouching relies on never happening
+_RESTORED_HELD = counter(
+    "delta_fold_restored_held_total",
+    description="quiet passes that did not recover a table's full past a restored record because a record naming no "
+    "delta file that no restore wrote is beside it, by table: a write of a delta-file table no delta file holds",
+    label_names=("table",),
+)
+
 #: the commits queued for the next round, every table: grows only while rounds fail (one entry a commit, a name and a
 #: token, never a row), and falls once a round retried folds them
 _QUEUED = gauge(
@@ -470,6 +497,23 @@ _FreshWhy = Literal["reset", "schema_change"]
 #: its rows lost its delta file (decision 29: its keys were only in the file)
 _RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost"]
 
+
+@dataclass(frozen=True, slots=True)
+class _OwedRecovery:
+    """one table's owed recovery by key: why, and for one a restored record owed, where that pass's walk began.
+
+    One value, so every site that clears the recovery clears its walk start with it: a start left behind would make a
+    later, unrelated recovery of the table walk the log from it and be dropped over records it never owed.
+
+    :ivar why: why it is recovered
+    :ivar restored_from: where the walk that found the restored record began; the recovery walks again from there to
+        the generation it reads (``DeltaFolds._held_past``). None for any other recovery
+    """
+
+    why: _RecoveryWhy
+    restored_from: str | None = None
+
+
 #: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
 #: each failure in a row from the first, up to the second (seconds). The copy follower's own pass retry
 #: (:data:`~threetears.core.collections.retry_waits.RETRY_WAITS`, 1 s to 60 s): a fault that clears is folded within
@@ -485,6 +529,12 @@ _ROUND_RETRY_WAITS: Final = RETRY_WAITS
 #: the write id a recovery delta's file is named by, after its term and before its unique part:
 #: ``<table>/v<term>-recovery-<hex>.arrow`` (decision 53)
 _RECOVERY_WRITE: Final = "recovery"
+
+#: how many groups a rebuilt table's states are gathered in for its parts (:func:`_by_state`): the rows a group's
+#: gather holds, about this share of the table's, against the passes over its chunks a table whose states are spread
+#: over every page costs, about one a group. Measured 2026-12-08 on the table :func:`_by_state` names: read by state,
+#: 4 groups 1.24 s and 506 MB, 8 groups 1.30 s and 305 MB, 16 groups 1.35 s and 262 MB; spread, 3.3 s, 3.3 s, 6.0 s
+_STATE_GROUPS: Final = 8
 
 #: where a rebuild's rows are written as they are read, under the fulls' directory: one file a stream of a table's read,
 #: removed once its parts are published (or the rebuild fails)
@@ -622,17 +672,26 @@ class _Recheck:
 
 @dataclass(frozen=True, slots=True)
 class _Quiet:
-    """the quiet pass's interval passed (:meth:`DeltaFolds._quiet_passes`): the round moves each quiet table's full to
-    the log's head (:meth:`DeltaFolds._advance_quiet`) though no commit was told."""
+    """the quiet pass's interval passed (:meth:`DeltaFolds._quiet_passes`), or a copy asked for a table's full
+    (:meth:`DeltaFolds.full_owed`): the round moves each quiet table's full to the log's head
+    (:meth:`DeltaFolds._advance_quiet`) though no commit was told. ``table`` is the asked table, None for the interval."""
+
+    table: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class _FoldNow:
     """a copy past its held cap asked for some states of a table (:meth:`DeltaFolds.fold_states`): the next round folds
-    them whatever their share of their parts, and marks their parts current."""
+    them whatever their share of their parts, and marks their parts current; unless the full a round reads already
+    holds them at or past ``at`` (:func:`_unmet_asks`).
+
+    :ivar at: the generation the copy needs their parts current to; empty for an ask that folds whatever the full
+        holds (the quiet fold's, the quiet pass's, a copy older than 0.96.6's)
+    """
 
     table: str
     states: frozenset[str]
+    at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -662,6 +721,49 @@ _SKIPPED: Final = frozenset({_SKIPPED_REBUILD_OWED, _SKIPPED_NOT_FOLDED, _SKIPPE
 _ASK_ANSWERS: Final = frozenset({_UNRANGED, _CUT_ALREADY, *_SKIPPED})
 
 _Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow | _RangeNow
+
+
+def _with_asks(
+    forced: Mapping[str, Mapping[str, str]], table: str, asks: Mapping[str, str]
+) -> Mapping[str, Mapping[str, str]]:
+    """``forced`` (the owner's :attr:`DeltaFolds._forced`) with ``asks``, each asked state of ``table`` and its bar,
+    joined: a new read-only snapshot, the table's own map replaced whole. Each state keeps the stricter bar of the two
+    (:func:`_stricter_ask`).
+
+    :param forced: each table's asked states and their bars
+    :ptype forced: Mapping[str, Mapping[str, str]]
+    :param table: the table
+    :ptype table: str
+    :param asks: each state asked and its bar (empty: folded whatever the full holds)
+    :ptype asks: Mapping[str, str]
+    :return: the new snapshot
+    :rtype: Mapping[str, Mapping[str, str]]
+    """
+    held = forced.get(table, MappingProxyType({}))
+    joined = dict(held)  # function-local: built, then frozen below
+    for scope, at in asks.items():
+        joined[scope] = _stricter_ask(held[scope], at) if scope in held else at
+    return with_entry(forced, table, MappingProxyType(joined))
+
+
+def _stricter_ask(held: str, new: str) -> str:
+    """the stricter of two bars asked of one state: the newer generation; empty (fold whatever the full holds) over
+    any bar, and over two bars no count orders (unparsed, or of two incarnations), so a join never lets a round leave
+    out a state either ask needed folded.
+
+    :param held: the bar held
+    :ptype held: str
+    :param new: the bar asked now
+    :ptype new: str
+    :return: the bar kept
+    :rtype: str
+    """
+    if not held or not new:
+        return ""
+    first, second = split_generation_token(held), split_generation_token(new)
+    if first is None or second is None or first[0] != second[0]:
+        return ""
+    return new if second[1] > first[1] else held
 
 
 class _Unconfirmed(NamedTuple):
@@ -774,6 +876,29 @@ class FoldedTable:
             raise ValueError(
                 f"{self.name}: runs is a scoped table's run column (a key column), its time column, then any newest by"
                 f" (its columns all); not {self.runs!r}"
+            )
+        if self.computed is not None and self.runs is not None:
+            # decision 59: a per-run state is folded by its pieces, and each written piece's store rows are computed
+            # from that piece's rows alone (``_fold_pieces``). A computed value over a partition that spans pieces
+            # (one without the run column) would see part of its rows and come out wrong, so such a table is refused
+            # here, at its declaration. A table not cut by run (reports' AP snapshots: no run column, computed across
+            # uploads) is never folded by pieces and keeps its whole part (the build plan's corrections, order 9a)
+            reach = computed_reach(column_hooks(self.computed), self.name, self.runs[0])
+            if not reach.per_piece:
+                raise ValueError(
+                    f"{self.name}: its computed columns are computed over {list(reach.partition)}, which does not hold"
+                    f" its run column {self.runs[0]!r}: a per-run state is folded a piece at a time, so they must be"
+                    " row-local or computed within a run"
+                )
+        if self.runs is not None and self.store is not None and not has_per_change_form(self.keep):
+            # decision 59: a per-run state of a store schema is folded a change at a time, by the pieces its change
+            # reaches, and its keep rule decides from the change and the state's keep index (``_fold_pieces``). A rule
+            # with only its whole-state form would need every row of the state each fold (33-45 s per million rows on
+            # run 15), so such a table is refused here, at its declaration, never folded whole
+            raise ValueError(
+                f"{self.name}: its keep rule {getattr(self.keep, '__qualname__', self.keep)} has no per-change form:"
+                " a per-run table is folded a change at a time, so its rule must override index() and settle() as"
+                " well as keep() (DeltaKeepRule)"
             )
         missing = [column for column in self.key if column not in self.columns]
         if missing:
@@ -964,7 +1089,13 @@ class DeltaFolds:
     :param retry_sleep: how a failed round's, rebuild's or recovery's wait is slept (``asyncio.sleep``); a test hands
         in a clock it ends
     :ptype retry_sleep: Callable[[float], Awaitable[None]]
-    :raises ValueError: when ``retention`` is neither, or ``"delete"`` comes with no ``copies``
+    :param kept_record: where the product keeps its keep decisions (:class:`~threetears.core.collections.keep_record.
+        KeepRecord`): a table whose keep rule keeps a record (:func:`~threetears.core.collections.delta_keep.
+        has_records`) is then rebuilt from only its kept runs' rows, read by key, and a state with rows whose record
+        cannot be trusted refuses the rebuild, naming the fill. None: every table is read as before
+    :ptype kept_record: KeepRecord | None
+    :raises ValueError: when ``retention`` is neither, ``"delete"`` comes with no ``copies``, or a table read by its
+        record has no state scope to read it by
     """
 
     def __init__(
@@ -978,6 +1109,7 @@ class DeltaFolds:
         rebuild: RebuildConcurrency = _REBUILD_CONCURRENCY,
         retry_waits: tuple[float, float] = _ROUND_RETRY_WAITS,
         retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        kept_record: KeepRecord | None = None,
     ) -> None:
         if retention not in DELTA_RETENTIONS:
             raise ValueError(f"a fold's retention is one of {DELTA_RETENTIONS}, not {retention!r}")
@@ -988,8 +1120,17 @@ class DeltaFolds:
                 "copies=CopyBeats(lease) (threetears.core.collections.delta_copy_beats) over the pod's lease factory, "
                 "and have each copy register and beat (CopyBeats.register/beat); or run retention='keep'"
             )
+        if kept_record is not None:
+            unscoped = [table.name for table in tables if has_records(table.keep) and table.scope is None]
+            if unscoped:
+                # the kept read is by state (its decisions, then its kept runs' rows): a table with no state has no key
+                # to read its record by
+                raise ValueError(f"{unscoped}: a table read by its kept-rows record is scoped by its state (scope=...)")
         #: where every copy of the tables is (decision 54): read immediately before each delete; None when keeping
         self._copies = copies
+        #: where the keep decisions are, for a rebuild of a table whose rule keeps them (:meth:`_kept_states`); None:
+        #: every table read as before
+        self._kept_record: Final = kept_record
         self.root = root
         #: how much of L3 a rebuild reads at once
         self.rebuild: Final = rebuild
@@ -1058,7 +1199,7 @@ class DeltaFolds:
         #: full of 14 reset tables in 20 minutes, pages of 4.5 s on YugabyteDB) to answer the empty table it is
         self._empty_at: Mapping[str, str] = MappingProxyType({})
         #: tables whose epoch log was lost, by why: recovered by key (decision 28) before any round folds them
-        self._recover: Mapping[str, _RecoveryWhy] = MappingProxyType({})
+        self._recover: Mapping[str, _OwedRecovery] = MappingProxyType({})
         #: each table's delta files lost (missing or unreadable) that decision 29 handed to a recovery, onto the epoch
         #: whose record named each: never read for the recovery's keys, deleted once it is published; the record's
         #: notes bracket or states name the keys instead (decision 31)
@@ -1095,11 +1236,19 @@ class DeltaFolds:
         #: whether the round moves each quiet table's full to the log's head before it ends (:meth:`_advance_quiet`):
         #: after a writer's start, after each fold round, and each quiet pass interval (:meth:`_quiet_passes`)
         self._quiet_due = False
+        #: the tables copies asked for since the last quiet pass (:meth:`full_owed`): that pass walks each one's records
+        #: past its full's floor for a restored record (:meth:`_restored_past`). Read-only, replaced whole, the owner's
+        self._quiet_asked: frozenset[str] = frozenset()
         #: the quiet pass's interval, from the writer's start over a log that reads its newest epochs; None until then
         self._quiet_task: asyncio.Task[None] | None = None
-        #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round: a read-only
-        #: snapshot replaced whole by the owner
-        self._forced: Mapping[str, frozenset[str]] = MappingProxyType({})
+        #: each table's states copies asked to be folded now (:meth:`fold_states`), for the next round, each with the
+        #: newest generation asked of it (empty: folded whatever the full holds, :func:`_with_asks`): a read-only
+        #: snapshot replaced whole by the owner, each table's own map too
+        self._forced: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+        #: whether the round that just ended folded only asked states (:meth:`_owned_rounds`, 0.96.6) and left shares
+        #: unfolded: the ordinary round of the due states runs next, before any other asked round. Replaced whole by
+        #: the owner
+        self._due_left = False
         #: the tables the quiet pass asked a fold of their stale states for (:meth:`_advance_quiet`) since the last
         #: commit told or quiet pass interval: never asked again before then, so a fold that could not move a part (a
         #: file outside the round) never loops the round. A frozenset replaced whole by the owner
@@ -1456,6 +1605,11 @@ class DeltaFolds:
                 self._owe_fresh(name, "reset", detail=f"reset records {resets[:5]} since {held[0]}:{low}")
                 continue
             unnamed = [change.token for change in walk.changes if change.delta_file is None]
+            # THE RULE THIS RELIES ON (as _recover_table's): the recovery owed here vouches past every record naming no
+            # file, from the delta files the full does not cover alone, ONLY because every committed row of a
+            # delta-file table has its delta file saved before its commit (decision 11), or arrived by a reset (owed a
+            # fresh start above). Pinned by test_delta_fold.py::
+            # test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key
             if not walk.complete or unnamed:
                 self._owe_recovery(
                     name, "log_lost", detail=f"first missing {walk.first_missing}, records naming no file {unnamed[:5]}"
@@ -1593,7 +1747,7 @@ class DeltaFolds:
         self._recheck = True
         self._marked = True
 
-    def _owe_recovery(self, table: str, why: _RecoveryWhy, *, detail: str) -> None:
+    def _owe_recovery(self, table: str, why: _RecoveryWhy, *, detail: str, restored_from: str | None = None) -> None:
         """mark ``table`` owed a recovery by key (decision 28) before any round folds it again: its epoch log was lost,
         so the order of its delta files left on the volume, and whether each one's commit landed, is unknown.
 
@@ -1611,7 +1765,11 @@ class DeltaFolds:
             "files name, read from L3 by key",
             extra={"extra_data": {"table": table, "why": why, "detail": detail}},
         )
-        self._recover = with_entry(self._recover, table, why)
+        held = self._recover.get(table)
+        # a recovery already owed for a restored record keeps its walk start: the recovery still vouches past that
+        # record
+        start = restored_from if restored_from is not None or held is None else held.restored_from
+        self._recover = with_entry(self._recover, table, _OwedRecovery(why, start))
         self._recheck = True
         self._marked = True
 
@@ -1725,7 +1883,7 @@ class DeltaFolds:
                 # at its interval, and owes a recovery of a table whose floor the log's retention passed. Why (dev
                 # 2026-12-02): that copy waited for the interval's pass (a quarter of the retention), ~19 min. Cost:
                 # one pass a copy's ask, never per change: the log's state and newest epochs (NATS, by key), no L3
-                self._post(_Quiet())
+                self._post(_Quiet(table))
             return False
         if self.started:
             self._post(_Recheck())
@@ -1736,11 +1894,20 @@ class DeltaFolds:
             )
         return True
 
-    def fold_states(self, table: str, states: frozenset[str]) -> bool:
+    def fold_states(self, table: str, states: frozenset[str], *, at: str = "") -> bool:
         """a copy's ask for some states of ``table`` (0.96.1): its next round folds their changes whatever their share
         of their parts (decision 10's half is waived for them) and marks their parts current to the table's version
         once nothing of them is left unfolded and no file of the table is outside the round (:func:`_current_parts`).
         Never waits, never reads L3: the copy looks for the full and asks again until it holds them.
+
+        An ask the full already answers is not folded again (0.96.6, :func:`_unmet_asks`): each asked state keeps the
+        newest ``at`` asked of it, and a round leaves out a state whose published part is past ``at``, or at it with no
+        newer change of its table told. Why: the copy asks at every look until it has reloaded, so an ask posted
+        while a round folded the same states joined the next round and rewrote them again for no one. Run 15
+        (2026-12-07): lsf_projections' 51 asked states took round 1 (521 s); the copy's wait ended with its full, but
+        its last ask, posted 0.1 s before round 2 began, had round 2 rewrite all 51 again (473 s of its 686 s), and
+        every other table's states waited for them. Nothing is lost: a dropped ask is one a published full answers,
+        and a copy whose wait it does not end asks again.
 
         Why: a copy past its held cap forgets what it held and waits for these states' parts at or past the newest
         change it heard (``CopyFollower._held_past_cap``). The fold folds a state only once its changes reach half its
@@ -1751,6 +1918,9 @@ class DeltaFolds:
         :ptype table: str
         :param states: the states, as scopes
         :ptype states: frozenset[str]
+        :param at: the generation the copy needs their parts current to (its wait's bar); empty folds them whatever
+            the full holds
+        :ptype at: str
         :return: whether a round folds them (False: the fold has no commit told yet; the writer's start rebuilds)
         :rtype: bool
         :raises KeyError: when the writer does not fold the table
@@ -1759,7 +1929,7 @@ class DeltaFolds:
             raise KeyError(table)
         if not states:
             return False
-        self._post(_FoldNow(table=table, states=frozenset(states)))
+        self._post(_FoldNow(table=table, states=frozenset(states), at=at))
         return self._term is not None or any(isinstance(command, _Told) for command in self._inbox)
 
     async def range_part(self, table: str, scope: str) -> str:
@@ -1982,10 +2152,10 @@ class DeltaFolds:
             elif isinstance(command, _Quiet):
                 self._quiet_due = True
                 self._refolded = frozenset()
+                if command.table is not None:
+                    self._quiet_asked = self._quiet_asked | {command.table}
             elif isinstance(command, _FoldNow):
-                self._forced = with_entry(
-                    self._forced, command.table, self._forced.get(command.table, frozenset()) | command.states
-                )
+                self._forced = _with_asks(self._forced, command.table, dict.fromkeys(command.states, command.at))
             elif isinstance(command, _RangeNow):
                 self._ranging = self._ranging | {(command.table, command.scope)}
             else:
@@ -2236,7 +2406,11 @@ class DeltaFolds:
                 self._drain()
                 if self._relearning:
                     continue
-            if not self._queued and not ((self._forced or self._ranging) and self._term is not None):
+            if (
+                not self._queued
+                and not self._due_left
+                and not ((self._forced or self._ranging) and self._term is not None)
+            ):
                 if self._marked and self._reader is not None and not self._recheck_waiting:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
                 if self._quiet_due and self._reader is not None:
@@ -2249,9 +2423,19 @@ class DeltaFolds:
                 # a failed round's wait runs: what was told meanwhile joins the round tried once it ends
                 # (:data:`_ROUND_RETRY_WAITS` says why a poke never ends it)
                 return
+            # asked states first, in a round of their own (0.96.6): when copies asked, the round folds only the
+            # asked states, with their shares, and publishes; the ordinary round of the due states (and the parts asked
+            # to be cut by run) runs right after it, before any other asked round, so asks never starve it. Split by
+            # what was asked, never by time, and a running round is never cut short. Why: an ask joined the next
+            # ordinary round and was published only at its end, whatever else it folded. Run 15 (2026-12-07):
+            # lsf_feed_why_sources asked at 03:11:34; its 45 states were folded by 03:19:58, but the round also
+            # rewrote lsf_projections' 51 states, 473 s (an ask the full already answered, now left out:
+            # _unmet_asks), and published at 03:28:22. Asks posted during an asked round join the ordinary round after
+            # it (it starts first, and its publish is the sooner of the two)
+            asked_round = bool(self._forced) and not self._due_left
             taken, self._queued = self._queued, ()
             forced, self._forced = self._forced, MappingProxyType({})
-            ranging, self._ranging = self._ranging, frozenset()
+            ranging, self._ranging = (frozenset(), self._ranging) if asked_round else (self._ranging, frozenset())
             self._ranging_taken = ranging
             self._taken = tuple(taken)
             pending = self._pending
@@ -2274,11 +2458,18 @@ class DeltaFolds:
                     self.retention,
                     self._folded_below(),
                     tuple((name, tuple(sorted(self._outside_round(name)))) for name in sorted(self.tables)),
-                    tuple((name, tuple(sorted(states))) for name, states in sorted(forced.items())),
+                    tuple((name, tuple(sorted(asks))) for name, asks in sorted(forced.items())),
                     # read before the round publishes: a copy that pins after this read judges its manifest itself
                     # (CopyFollower._taken_full), so no round sweeps a part a pinned read still needs
                     await self._pinned_fulls(),
                     _by_table(ranging),
+                    # each asked state's bar: a round leaves out an ask the full it reads already answers (_unmet_asks)
+                    tuple(
+                        (name, tuple(sorted((scope, at) for scope, at in asks.items() if at)))
+                        for name, asks in sorted(forced.items())
+                    ),
+                    # positional: a worker job takes its arguments by position
+                    asked_round,
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried after its wait
                 self._queued = (*taken, *self._queued)
@@ -2287,8 +2478,8 @@ class DeltaFolds:
                 # its own wait, and its ask joins this one (range_part)
                 self._ranging, self._ranging_taken = self._ranging | ranging, frozenset()
                 # a copy's ask is kept with the files: the copy asks again too, and the asks join
-                for name, states in forced.items():
-                    self._forced = with_entry(self._forced, name, self._forced.get(name, frozenset()) | states)
+                for name, asks in forced.items():
+                    self._forced = _with_asks(self._forced, name, asks)
                 if isinstance(error, asyncio.CancelledError):
                     raise
                 _ROUNDS.labels(outcome="failed").inc()
@@ -2332,7 +2523,13 @@ class DeltaFolds:
             self._retry(None)
             _ROUND_SECONDS.labels(outcome=answer[3]).observe(time.monotonic() - began)
             self._answered_ranging(ranging, answer[3], answer[4])
-            self._took(answer)
+            self._took(answer, asked_round=asked_round)
+            # after an asked round, the ordinary round of what it left; after an ordinary round, asks come first again.
+            # A round that published nothing (stale, no full) leaves nothing to fold after it
+            if asked_round:
+                self._due_left = answer[3] in {"folded", "nothing_due"} and bool(self._pending)
+            else:
+                self._due_left = False
             self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
             self._doom((), {file: token for _, file, token in taken} | {share[2]: share[3] for share in pending})
@@ -2383,7 +2580,7 @@ class DeltaFolds:
 
     async def _advance_quiet(self) -> None:
         """move each quiet table's full to the epoch log's head, and owe a recovery for each whose full the log's
-        retention passed (decision 28's, by key). Never raises but on cancellation: a failure is logged and counted,
+        retention passed or is of another incarnation than the log's (decision 28's, by key). Never raises but on cancellation: a failure is logged and counted,
         and the next round or quiet pass tries again.
 
         WHY (Pace, 2026-11-28, option A): a full's version is where a copy loading it walks the log from. A table
@@ -2425,8 +2622,9 @@ class DeltaFolds:
         self._drain()
         judged = tuple(name for name in judged if name not in self._fresh and name not in self._recover)
         busy = tuple(name for name in judged if self._unfolded_or_in_flight(name))
+        asked, self._quiet_asked = self._quiet_asked, frozenset()
         try:
-            outcome, manifest, moved, aged, stale = await self._workers.run(
+            answer: QuietRound = await self._workers.run(
                 quiet_round,
                 str(self.root),
                 term,
@@ -2440,6 +2638,7 @@ class DeltaFolds:
                     for name in judged
                     if name not in self._refolded and (files := self._outside_round(name))
                 ),
+                tuple(sorted(asked.intersection(judged))),
             )
         except asyncio.CancelledError:
             raise
@@ -2451,31 +2650,123 @@ class DeltaFolds:
                 what="the writer's quiet pass over its fulls failed; tried again at the next round or pass",
             )
             return
-        _QUIET_ROUNDS.labels(outcome=outcome).inc()
-        for name in moved:
+        _QUIET_ROUNDS.labels(outcome=answer.outcome).inc()
+        for name in answer.moved:
             _QUIET_MOVED.labels(table=name).inc()
-        for name in aged:
+        for name in answer.aged:
             self._owe_recovery(
                 name, "log_lost", detail="the log's retention passed the full's floor: aged out, so recovered by key"
             )
-        self._refold_stale(stale)
-        if moved:
+        for name in answer.renewed:
+            # owed here, run by the same rounds loop right after this pass (_owe_recovery sets the recheck): by key
+            # from the table's unfolded delta files, as the writer's start recovers it (_relearn), never read whole
+            self._owe_recovery(
+                name,
+                "new_incarnation",
+                detail=f"a quiet table's full is of another incarnation than the log's ({state.incarnation})",
+            )
+        self._refold_stale(answer.stale)
+        await self._restored_past(changes, state.incarnation, newest, answer.past)
+        if answer.moved:
             log.info(
                 "quiet tables' fulls moved to the epoch log's head: the manifest alone, no row read or written",
                 extra={
                     "extra_data": {
-                        "manifest": manifest,
-                        "tables": list(moved),
+                        "manifest": answer.manifest,
+                        "tables": list(answer.moved),
                         "head": f"{state.incarnation}:{state.last_seq}",
                         "open": list(busy),
                     }
                 },
             )
-        elif outcome == "stale":
+        elif answer.outcome == "stale":
             log.warning(
                 "a later writer's full is current: this writer's quiet pass publishes nothing",
-                extra={"extra_data": {"term": term, "manifest": manifest}},
+                extra={"extra_data": {"term": term, "manifest": answer.manifest}},
             )
+
+    async def _restored_past(
+        self, changes: EpochChangeReader, incarnation: str, newest: Mapping[str, int], past: Sequence[tuple[str, str]]
+    ) -> None:
+        """walk each table's records past its full (:func:`_walk_from`), that table only, one keyed read of the log: a
+        restored record (:attr:`~threetears.core.collections.epoch_change.EpochChange.restored`) owes the table a
+        recovery by key from its unfolded delta files, which publishes every part at the table's newest epoch, so at or
+        past that record; a reset owes it a fresh start, as the writer's start does (:meth:`_relearn`). A record naming
+        no file that is neither (a lost write's, a broker's) keeps today's reading: the full is never moved past it,
+        and no recovery is owed for a restored record beside it (the guard below).
+
+        WHY: a copy hearing a restored record reads nothing from L3, so no pod pays bracket-sized L3 reads for one
+        fault; it waits for the writer's full at or past it, and asks for it once (:meth:`full_owed`, which runs this
+        pass). The writer never hears the log's records while it runs: this walk is how the record reaches it. It may
+        vouch for the restored window from its delta files alone ONLY because every committed row of a delta-file table
+        has its delta file saved before its commit (decision 11), or arrived by a reset; :meth:`_recover_table` says so
+        too.
+
+        :param changes: the epoch log
+        :ptype changes: EpochChangeReader
+        :param incarnation: the log's incarnation, as the pass read it
+        :ptype incarnation: str
+        :param newest: each judged table's newest epoch's sequence, as the pass read it
+        :ptype newest: Mapping[str, int]
+        :param past: each table to walk and the token to walk it from (:func:`quiet_round`'s)
+        :ptype past: Sequence[tuple[str, str]]
+        :return: nothing
+        :rtype: None
+        """
+        for name, start in past:
+            if name in self._fresh or name in self._recover:
+                continue
+            try:
+                walk = await changes.changes_after(name, start, f"{incarnation}:{newest.get(name, 0)}")
+            except GenerationUnavailableError as error:
+                # NOSILENT: logged; the next pass (a round's end, a copy's ask, the interval) walks again
+                log.warning(
+                    "the writer's quiet pass could not walk a table's records past its full; it walks at the next pass",
+                    extra={"extra_data": {"table": name, "from": start, "error": str(error)}},
+                )
+                return
+            resets = [change.token for change in walk.changes if change.whole_table and change.reason == RESET_REASON]
+            if resets:
+                self._owe_fresh(name, "reset", detail=f"reset records {resets[:5]} past the full's {start}")
+                continue
+            restored = [change.token for change in walk.changes if change.restored]
+            if not restored:
+                continue
+            # the guard: a record naming no file that no restore wrote is a write the delta files may not hold, so the
+            # full is never vouched past it; copies waiting on the restored record stay stale, never missing
+            if _held_back(name, walk, {"from": start, "restored": restored[:5]}):
+                continue
+            self._owe_recovery(
+                name,
+                "log_lost",
+                detail=f"restored records {restored[:5]} past the full's {start}: recovered by key, its parts past them",
+                restored_from=start,
+            )
+
+    async def _held_past(self, *, changes: EpochChangeReader | None, name: str, start: str, token: str) -> bool:
+        """walk ``name``'s records from ``start`` to ``token`` once more, after a restored record's recovery read its
+        generation: whether a record naming no file that no restore wrote is now inside the span it would vouch for
+        (:meth:`_restored_past`'s guard, for a record appended after that pass's walk). Said and counted as there.
+
+        Cost: one keyed read of the log for each recovery a restored record owed, its records from the pass's start to
+        the generation read; none for any other recovery.
+
+        :param changes: the epoch log
+        :ptype changes: EpochChangeReader | None
+        :param name: the table
+        :ptype name: str
+        :param start: where the pass's walk began
+        :ptype start: str
+        :param token: the generation the recovery read
+        :ptype token: str
+        :return: whether the recovery is held back
+        :rtype: bool
+        :raises GenerationUnavailableError: when the log cannot be read; the caller logs, counts and retries it
+        """
+        if changes is None:
+            return False
+        walk = await changes.changes_after(name, start, token)
+        return _held_back(name, walk, {"from": start, "generation": token})
 
     def _refold_stale(self, stale: Sequence[tuple[str, tuple[str, ...]]]) -> None:
         """ask the next round to fold each stale state (:func:`_stale_scopes`) whatever its share of its part, as a
@@ -2507,7 +2798,7 @@ class DeltaFolds:
         if not asked:
             return
         for name, scopes in asked:
-            self._forced = with_entry(self._forced, name, self._forced.get(name, frozenset()) | scopes)
+            self._forced = _with_asks(self._forced, name, dict.fromkeys(scopes, ""))
             _QUIET_REFOLDS.labels(table=name).inc()
         self._refolded = self._refolded | {name for name, _ in asked}
         log.info(
@@ -2710,11 +3001,13 @@ class DeltaFolds:
         self._backing_off = False
         self._run_rounds()
 
-    def _took(self, answer: tuple[Any, ...]) -> None:
+    def _took(self, answer: tuple[Any, ...], *, asked_round: bool = False) -> None:
         """keep what a round answered, and count and log it.
 
         :param answer: :func:`fold_round`'s answer
         :ptype answer: tuple
+        :param asked_round: whether the round folded only asked states (:meth:`_owned_rounds`), for the log
+        :ptype asked_round: bool
         :return: nothing
         :rtype: None
         """
@@ -2757,6 +3050,7 @@ class DeltaFolds:
                         "deleted": deleted,
                         "swept": len(swept),
                         "pending": len(pending),
+                        "asked_round": asked_round,
                         "worker": pid,
                     }
                 },
@@ -2960,8 +3254,23 @@ class DeltaFolds:
             )
             if isinstance(error, asyncio.CancelledError):
                 raise
+            refusals = _refusals(error)
+            refused = frozenset(refusal.table for refusal in refusals)
+            for refusal in refusals:
+                # never a whole read instead: the operator runs the fill, and the next try after the wait reads on
+                log.error(
+                    "a rebuild refused: a state holds rows in L3 but its kept-rows record cannot be trusted; run the fill",
+                    extra={
+                        "extra_data": {
+                            "table": refusal.table,
+                            "state": refusal.state,
+                            "why": refusal.why,
+                            "command": refusal.command,
+                        }
+                    },
+                )
             for name, why in owed.items():
-                _REBUILDS.labels(table=name, why=why, outcome="failed").inc()
+                _REBUILDS.labels(table=name, why=why, outcome="refused" if name in refused else "failed").inc()
             log.error(
                 "a rebuild of the full from L3 failed; it is tried again after a wait",
                 extra={"extra_data": {"tables": sorted(owed), "error": repr(error)}},
@@ -3025,6 +3334,32 @@ class DeltaFolds:
         reads at once (:class:`RebuildConcurrency`), saying each table's read as it ends, and keeping it
         (:class:`_KeptRead`) so a failure of another table's read never costs it a second read.
 
+        The reads are dealt by this one coroutine (:func:`_next_read` says the order): a free stream takes a table's
+        first read while a table may start, else a further part, spread over the tables. A table holds one of the
+        ``tables`` only while a read of it is in flight, never while its parts wait for a stream. Each read's task
+        hands its result back whole; only this coroutine keeps the tallies.
+
+        Why (run 18, 2026-12-08, 19 tables, 48.6M rows, 1,560 s): tables started in name order, each held its table
+        slot while it waited for a stream, and a big table was cut into just ``streams`` parts. So
+        result_snapshots_geography (6,853 rows, ~3 s of reading) logged 370 s, ~367 of them queued behind the LSF
+        tables' parts, and lsf_projections (12.57M rows) read alone for the last 254 s as its six parts ended one by
+        one, the other streams idle. Now the small tables are read whole in their first read, in the first seconds; a
+        table that cannot be split starts first (no other stream can share it later); the big tables share the streams
+        by rows read; and a big table's parts are many (:data:`_PARTS_PER_STREAM`) and pulled one at a time, so streams
+        stay busy until the last part. No row count is known before the read (no full is on the volume; L3's planner
+        estimate is zero on YugabyteDB until an ANALYZE, and costs a catalog statement a table), so what the order knows
+        of size is whether a table can be split, whether its first page ended it, and the rows read so far. Rows in
+        memory are as before: at most one page a stream, never a table; tables at once are at most ``tables``, as
+        before. Proof: ``tests/unit/collections/test_delta_fold_rebuild_schedule.py``.
+
+        **A table read by its kept-rows record** (a rule that keeps one, and :class:`DeltaFolds` handed the record):
+        its first read names its states and reads its cover (``kept_states``), refusing before any row is read when a
+        state is not covered at the rule's version; its states are then dealt in parts as a split table's are
+        (``kept``), each part reading its states' decisions by key, then only the kept runs' rows by key. Why (run 18,
+        2026-12-08): a cold start read 48.6M rows to keep about 16.0M; the six feed tables' record is at most about
+        1.1M decision rows. Never read whole instead (:class:`~threetears.core.collections.keep_record.
+        KeptRecordMissingError`). Proof: ``tests/unit/collections/test_delta_fold_kept_read.py``.
+
         :param reader: how L3 is read
         :ptype reader: _Reader
         :param reads: each table's ``(table, why, its FoldedTable, generation)``, the generation read before its rows
@@ -3042,52 +3377,126 @@ class DeltaFolds:
         # read one statement at a time, as before: read at once its reads only contend for the lock (Postgres 16, 1M
         # rows: 1.8 s one at a time, 4.8 s six at once, 2026-11-25); the rail's proxy parses its replies off it
         concurrency = self.rebuild if isinstance(reader.l3, ArrowL3Reader) else _ONE_AT_A_TIME
-        streams = asyncio.Semaphore(concurrency.streams)
-        tables = asyncio.Semaphore(concurrency.tables)
         began = time.monotonic()
+        tokens = {name: token for name, _, _, token in reads}
+        whys = {name: why for name, why, _, _ in reads}
+        folded = {name: table for name, _, table, _ in reads}
+        #: the tables read by their kept-rows record: split by their states, never read whole
+        kept = frozenset(name for name in folded if self._kept_record is not None and has_records(folded[name].keep))
+        # a table its state leads is split past its first page; one it does not lead is read whole by one stream, so it
+        # starts first: no other stream can take a share of it later. Python's sort is stable: name order within each
+        order = sorted(
+            (name for name, _, _, _ in reads),
+            key=lambda name: name in kept or _splits(folded[name], concurrency.streams),
+        )
+        # the dealer's own state, this coroutine's alone: each read's task hands its result back whole
+        waiting: list[_TableRead] = [
+            _TableRead(name, _first_read(folded[name], concurrency.streams, kept=name in kept)) for name in order
+        ]
+        rank = {name: index for index, name in enumerate(order)}
+        tallies = {name: _Tally() for name in order}
+        running: dict[asyncio.Task[_ReadDone], tuple[_TableRead, float]] = {}
         read: list[tuple[str, tuple[str, ...], str, int]] = []
         self._rebuilding = f"rebuilding from L3: 0 of {len(reads)} tables read"
         async with asyncio.TaskGroup() as group:
-            tasks = [
-                group.create_task(self._read_table(reader, table, why, concurrency.streams, streams, tables))
-                for _, why, table, _ in reads
-            ]
-            tokens = {name: token for name, _, _, token in reads}
-            for index, done in enumerate(asyncio.as_completed(tasks), start=1):
-                name, why, files, rows, seconds = await done
-                # the round's own status, its one writer: each table said as its read ends, so a stall is told from
-                # slow (2026-11-24: 532 s, silent between its start and its publish)
-                self._rebuilding = f"rebuilding from L3: {index} of {len(reads)} tables read"
-                log.info(
-                    "a table read from L3 for its full's rebuild",
-                    extra={
-                        "extra_data": {
-                            "table": name,
-                            "why": why,
-                            "rows": rows,
-                            "seconds": round(seconds, 3),
-                            "rows_per_second": round(rows / seconds) if seconds > 0 else None,
-                            "streams": len(files),
-                            "of": f"{index} of {len(reads)}",
-                        }
-                    },
-                )
-                read.append((name, files, tokens[name], rows))
-                self._kept_reads = with_entry(
-                    self._kept_reads,
-                    name,
-                    _KeptRead(
-                        term=term,
-                        why=why,
-                        files=files,
-                        token=tokens[name],
-                        rows=rows,
-                        known=known[name],
-                        asked=asked[name],
-                    ),
-                )
+            while True:
+                while len(running) < concurrency.streams:
+                    chosen = _next_read(
+                        waiting,
+                        Counter(each.table for each, _ in running.values()),
+                        concurrency.tables,
+                        rank,
+                        {name: tally.rows for name, tally in tallies.items()},
+                    )
+                    if chosen is None:
+                        break
+                    waiting.remove(chosen)
+                    tally = tallies[chosen.table]
+                    now = time.monotonic()
+                    if tally.first is None:
+                        tally.first = now
+                    task = group.create_task(self._one_read(reader, folded[chosen.table], whys[chosen.table], chosen))
+                    running[task] = (chosen, now)
+                if not running:
+                    break
+                done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                failed = False
+                for task in sorted(done, key=lambda each: rank[running[each][0].table]):
+                    chosen, started = running.pop(task)
+                    if task.cancelled() or task.exception() is not None:
+                        failed = True
+                        continue
+                    answer = task.result()
+                    tally = tallies[chosen.table]
+                    ended = time.monotonic()
+                    tally.stream_seconds += ended - started
+                    tally.ended = ended
+                    if answer.file is not None:
+                        tally.files = (*tally.files, answer.file)
+                        tally.rows += answer.rows
+                    tally.decisions += answer.decisions
+                    tally.states += answer.states
+                    tally.prefixes += answer.prefixes
+                    waiting.extend(_TableRead(chosen.table, step) for step in answer.follows)
+                    if any(each.table == chosen.table for each in waiting) or any(
+                        each.table == chosen.table for each, _ in running.values()
+                    ):
+                        continue
+                    name = chosen.table
+                    index = len(read) + 1
+                    files = tally.files
+                    seconds = tally.ended - (tally.first or tally.ended)
+                    # the round's own status, its one writer: each table said as its read ends, so a stall is told
+                    # from slow (2026-11-24: 532 s, silent between its start and its publish)
+                    self._rebuilding = f"rebuilding from L3: {index} of {len(reads)} tables read"
+                    log.info(
+                        "a table read from L3 for its full's rebuild",
+                        extra={
+                            "extra_data": {
+                                "table": name,
+                                "why": whys[name],
+                                "rows": tally.rows,
+                                # from its first read's start to its last read's end: its parts may wait for a
+                                # stream between, which stream_seconds leaves out
+                                "seconds": round(seconds, 3),
+                                # from the rebuild's read's start to its first read: waiting for a stream or a table
+                                "queued_seconds": round((tally.first or began) - began, 3),
+                                # its reads' own seconds added up, stream by stream
+                                "stream_seconds": round(tally.stream_seconds, 3),
+                                "rows_per_second": round(tally.rows / seconds) if seconds > 0 else None,
+                                # the reads (one file each) its rows came in
+                                "streams": len(files),
+                                "of": f"{index} of {len(reads)}",
+                                # read by its kept-rows record: its decisions, its states, and the key prefixes of
+                                # its kept runs whose rows were read (none of the three for a table read as before)
+                                "kept_read": name in kept,
+                                "decisions_read": tally.decisions,
+                                "states_read": tally.states,
+                                "prefixes_read": tally.prefixes,
+                            }
+                        },
+                    )
+                    read.append((name, files, tokens[name], tally.rows))
+                    self._kept_reads = with_entry(
+                        self._kept_reads,
+                        name,
+                        _KeptRead(
+                            term=term,
+                            why=whys[name],
+                            files=files,
+                            token=tokens[name],
+                            rows=tally.rows,
+                            known=known[name],
+                            asked=asked[name],
+                        ),
+                    )
+                if failed:
+                    # no read starts after one failed: the task group cancels the rest and raises it as the read's
+                    # failure, the tables read whole before it kept (_KeptRead)
+                    break
         seconds = time.monotonic() - began
         rows = sum(count for _, _, _, count in read)
+        decisions = sum(tally.decisions for tally in tallies.values())
         log.info(
             "every table of the rebuild read from L3",
             extra={
@@ -3096,6 +3505,7 @@ class DeltaFolds:
                     "tables_at_once": concurrency.tables,
                     "streams": concurrency.streams,
                     "rows": rows,
+                    "decisions_read": decisions,
                     "seconds": round(seconds, 3),
                     "rows_per_second": round(rows / seconds) if seconds > 0 else None,
                 }
@@ -3103,22 +3513,11 @@ class DeltaFolds:
         )
         return tuple(sorted(read))
 
-    async def _read_table(
-        self,
-        reader: _Reader,
-        table: FoldedTable,
-        why: str,
-        split: int,
-        streams: asyncio.Semaphore,
-        tables: asyncio.Semaphore,
-    ) -> tuple[str, str, tuple[str, ...], int, float]:
-        """one table's rows from L3, beside the full: its first page by its plain keyset read, and when more follow,
-        the rest split by its states (the lead of its key) into up to ``streams`` reads of a part of them each, all at
-        once. A table its state does not lead is read whole by one stream.
-
-        Why split by the lead: the rebuild's rows are ~86% three LSF tables (a cold rebuild of 2026-11-24), so reading
-        tables at once alone leaves the biggest table's one stream the whole rebuild's time; its states (the lead) split
-        it into reads that each seek their own states.
+    async def _one_read(self, reader: _Reader, table: FoldedTable, why: str, chosen: _TableRead) -> _ReadDone:
+        """one read of a table's rebuild, on one stream, its result handed back whole: the table's first page by its
+        plain keyset read (``probe``), its whole read by one stream (``whole``), the states past its first page
+        (``states``), or the rows of a part of them (``part``); for a table read by its kept-rows record, its states and
+        cover (``kept_states``), or a part of its states' kept rows (``kept``).
 
         :param reader: how L3 is read
         :ptype reader: _Reader
@@ -3126,76 +3525,130 @@ class DeltaFolds:
         :ptype table: FoldedTable
         :param why: why it is rebuilt (``cold_start``, ``reset``, ``schema_change``)
         :ptype why: str
-        :param split: the most parts its states are read in (one: read whole by its plain read)
-        :ptype split: int
-        :param streams: the reads at once, across every table
-        :ptype streams: asyncio.Semaphore
-        :param tables: the tables at once
-        :ptype tables: asyncio.Semaphore
-        :return: ``(table, why, files of its rows, rows, seconds)``
-        :rtype: tuple
+        :param chosen: the read
+        :ptype chosen: _TableRead
+        :return: its file and rows, if it read rows, and the reads it leaves to follow
+        :rtype: _ReadDone
         """
-        async with tables:
-            began = time.monotonic()
-            async with streams:
-                if split > 1 and table.scope is not None and table.key[0] == table.scope[0]:
-                    first, rows, after = await self._probed_beside(
-                        table, _declared_pages(reader, table, why), reader.page_size
-                    )
-                else:
-                    # one stream, or a table its state does not lead (or with no state): read whole by its one stream
-                    first, rows = await self._written_beside(table, _declared_pages(reader, table, why))
-                    after = None
-            files = [first]
-            if after is not None:
-                async with streams:
-                    assert table.scope is not None  # noqa: S101 -- probed only when its state leads its key
-                    states = await keyset_scope_values(
-                        reader.l3,
-                        table.name,
-                        scope_column=table.scope[0],
-                        scope_type=_table_types(table)[table.scope[0]],
-                        page_size=reader.page_size,
-                        after=after[0],
-                    )
-                # an ordered lead (Postgres) is split into runs of its states, each one index range read in key order;
-                # a hashed one (YugabyteDB) into sets of them dealt in turn, each walked state by state (keyset's "A
-                # hashed lead a set filter pins"). Measured on Postgres 16, a 766k-row table in six: runs 0.16 s, sets
-                # 0.32 s (2026-11-25)
-                ranged = not await known_on_yugabyte(reader.l3)
-                # a failed or cut stream's file goes with it; the others' with the rebuild's directory (_fresh_fulls)
-                async with asyncio.TaskGroup() as group:
-                    # the first part holds the state the first page ended in: read past its last key
-                    parts = [
-                        group.create_task(
-                            self._stream_beside(
-                                table,
-                                _state_part_pages(reader, table, part, after if index == 0 else None, ranged=ranged),
-                                streams,
-                            )
-                        )
-                        for index, part in enumerate(_spread(states, split, contiguous=ranged))
-                    ]
-                files.extend(task.result()[0] for task in parts)
-                rows += sum(task.result()[1] for task in parts)
-            return table.name, why, tuple(files), rows, time.monotonic() - began
+        step = chosen.step
+        if step.kind == "kept_states":
+            return await self._kept_states(reader, table, step)
+        if step.kind == "kept":
+            return await self._kept_part(reader, table, step)
+        if step.kind == "whole":
+            file, rows = await self._written_beside(table, _declared_pages(reader, table, why))
+            return _ReadDone(file, rows, ())
+        if step.kind == "probe":
+            file, rows, after = await self._probed_beside(table, _declared_pages(reader, table, why), reader.page_size)
+            return _ReadDone(file, rows, () if after is None else (replace(step, kind="states", after=after),))
+        if step.kind == "states":
+            assert table.scope is not None and step.after is not None  # noqa: S101 -- probed only when its state leads
+            states = await keyset_scope_values(
+                reader.l3,
+                table.name,
+                scope_column=table.scope[0],
+                scope_type=_table_types(table)[table.scope[0]],
+                page_size=reader.page_size,
+                after=step.after[0],
+            )
+            # an ordered lead (Postgres) is split into runs of its states, each one index range read in key order;
+            # a hashed one (YugabyteDB) into sets of them dealt in turn, each walked state by state (keyset's "A
+            # hashed lead a set filter pins"). Measured on Postgres 16, a 766k-row table in six: runs 0.16 s, sets
+            # 0.32 s (2026-11-25)
+            ranged = not await known_on_yugabyte(reader.l3)
+            # the first part holds the state the first page ended in: read past its last key
+            return _ReadDone(
+                None,
+                0,
+                tuple(
+                    _ReadStep("part", step.after if index == 0 else None, part, ranged)
+                    for index, part in enumerate(_spread(states, step.parts, contiguous=ranged))
+                ),
+            )
+        # a failed or cut stream's file goes with it; the others' with the rebuild's directory (_fresh_fulls)
+        file, rows = await self._written_beside(
+            table, _state_part_pages(reader, table, step.states, step.after, ranged=step.ranged)
+        )
+        return _ReadDone(file, rows, ())
 
-    async def _stream_beside(
-        self, table: FoldedTable, pages: AsyncIterator[Any], streams: asyncio.Semaphore
-    ) -> tuple[str, int]:
-        """:meth:`_written_beside` holding one of the rebuild's ``streams`` while it reads.
+    async def _kept_states(self, reader: _Reader, table: FoldedTable, step: _ReadStep) -> _ReadDone:
+        """a table read by its kept-rows record, its first read: its states, then its cover, each state judged
+        covered before any row is read; the states dealt to the streams in parts (``kept``).
 
-        :param table: the table
+        :param reader: how L3 is read
+        :ptype reader: _Reader
+        :param table: the table, scoped, its rule keeping a record
         :ptype table: FoldedTable
-        :param pages: its pages
-        :ptype pages: AsyncIterator[pyarrow.Table]
-        :param streams: the reads at once
-        :ptype streams: asyncio.Semaphore
-        :return: the file and its rows
-        :rtype: tuple[str, int]
+        :param step: the read (``kept_states``), its most parts
+        :ptype step: _ReadStep
+        :return: no rows, and its parts to follow; a table of no rows its empty file
+        :rtype: _ReadDone
+        :raises KeptRecordMissingError: when a state with rows is not covered at the rule's version
         """
-        async with streams:
-            return await self._written_beside(table, pages)
+        record, rule = self._kept_record, table.keep
+        assert record is not None and rule is not None and table.scope is not None  # noqa: S101 -- _first_read's kept
+        column = table.scope[0]
+        # by the table's declared state: the distinct states it holds, a row a state (YugabyteDB answers it from the
+        # bucket heads), never its rows; the same read as a split table's states (one statement a page of states)
+        states = await keyset_scope_values(
+            reader.l3,
+            table.name,
+            scope_column=column,
+            scope_type=_table_types(table)[column],
+            page_size=reader.page_size,
+        )
+        if not states:
+            file, rows = await self._written_beside(table, _no_pages())
+            return _ReadDone(file, rows, ())
+        # by the cover's key prefix (tbl): the table's cover rows, at most 52 (51 states and ``*``), every version
+        cover = await read_cover(reader.l3, record, table.name)
+        _refuse_uncovered(table.name, states, cover, rule.version, record)
+        return _ReadDone(
+            None, 0, tuple(_ReadStep("kept", states=part) for part in _spread(states, step.parts, contiguous=False))
+        )
+
+    async def _kept_part(self, reader: _Reader, table: FoldedTable, step: _ReadStep) -> _ReadDone:
+        """a part of a table read by its kept-rows record: each state's decisions, refused when a state keeps no run
+        at the rule's version (before any row of the part is read), then the kept runs' rows of each state by key,
+        written beside the full as any part's.
+
+        :param reader: how L3 is read
+        :ptype reader: _Reader
+        :param table: the table, scoped, its rule keeping a record
+        :ptype table: FoldedTable
+        :param step: the read (``kept``), its states
+        :ptype step: _ReadStep
+        :return: its file and rows, and the decisions, states and key prefixes it read
+        :rtype: _ReadDone
+        :raises KeptRecordMissingError: when a state holds no kept decision at the rule's version: every state with
+            rows keeps at least its newest run, so the record was lost
+        """
+        record, rule = self._kept_record, table.keep
+        assert record is not None and rule is not None  # noqa: S101 -- dealt only by _kept_states
+        decisions = 0
+        #: each state of the part with its kept runs' key prefixes, function-local: a few hundred rows a state
+        prefixed: list[tuple[Any, Any]] = []
+        for state in step.states:
+            # by the decisions' key prefix (state, tbl): that state's decisions of the table, every version once; at
+            # most about 1.1M rows for the six feeds' states together (run 18: 538,566 at rest), read only at a rebuild
+            read = await read_decisions(reader.l3, record, table.name, str(state))
+            decisions += read.num_rows
+            current = read.filter(
+                pc.and_(pc.equal(read.column("kept"), True), pc.equal(read.column("rule_version"), rule.version))
+            )
+            if current.num_rows == 0:
+                raise KeptRecordMissingError(
+                    table.name,
+                    str(state),
+                    "no kept run",
+                    record.fill_command.format(table=table.name, state=str(state)),
+                )
+            # pure Arrow over one state's kept decisions (about 150 rows a state and table at run 18's 45,231 kept): a
+            # worker's round trip would cost more than the call
+            prefixed.append((state, rule.kept_prefixes(current)))
+        prefixes = sum(held.num_rows for _, held in prefixed)
+        file, rows = await self._written_beside(table, _kept_pages(reader, table, prefixed))
+        return _ReadDone(file, rows, (), decisions=decisions, states=len(step.states), prefixes=prefixes)
 
     async def _probed_beside(
         self, table: FoldedTable, pages: AsyncGenerator[Any, None], page_size: int
@@ -3278,7 +3731,8 @@ class DeltaFolds:
             return failed
         term = self._term
         assert term is not None  # noqa: S101 -- set by start() before any round looks
-        for name, why in sorted(self._recover.items()):
+        for name, owed in sorted(self._recover.items()):
+            why = owed.why
             if name in self._fresh:
                 continue  # owed a rebuild from L3 (a reset): it holds every change, and drops the recovery
             current = await asyncio.to_thread(current_full_manifest, self.root)
@@ -3295,7 +3749,7 @@ class DeltaFolds:
                 )
                 return failed
             try:
-                await self._recover_table(reader, name, why, term)
+                await self._recover_table(reader, name, owed, term)
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a recovery never fails a write: logged, counted, retried after the recheck's wait
                 self._recheck = True
                 if isinstance(error, asyncio.CancelledError):
@@ -3309,7 +3763,7 @@ class DeltaFolds:
                 )
         return failed
 
-    async def _recover_table(self, reader: _Reader, name: str, why: _RecoveryWhy, term: int) -> None:
+    async def _recover_table(self, reader: _Reader, name: str, owed: _OwedRecovery, term: int) -> None:
         """one table's recovery (decision 28): its generation read first, then the keys and prefixes its leftover delta
         files name (its own delta folder listed, the one listing of the volume), their rows read from L3 by key, written
         as one recovery delta, folded into the kept full and published in a worker process; the leftover files saved
@@ -3318,12 +3772,23 @@ class DeltaFolds:
         A commit landing during the reads is in the rows and its delta is folded again over them later, which ends
         where L3 does (decision 19's merge), as for the rebuild.
 
+        THE RULE IT RELIES ON: it vouches for every change up to the generation it reads, a restored log's window
+        included (:meth:`_restored_past`), from the delta files the full does not cover alone, needing no record. That
+        holds ONLY because every committed row of a delta-file table has its delta file saved before its commit
+        (decision 11), or arrived by a reset (the table then starts fresh). A write of such a table that reaches no delta
+        file breaks it: :meth:`_restored_past` refuses to owe a recovery past a record naming no file that no restore
+        wrote, and counts it (``delta_fold_restored_held_total``); a recovery it owed walks again after its generation
+        read (:meth:`_held_past`), so a record appended after the pass's walk holds it back too. A recovery with a lost
+        file also owed proceeds, as before. The file-before-commit half is pinned by
+        ``test_delta_fold.py::test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3_by_key`` (files
+        of commits the fold was never told, read back by key).
+
         :param reader: how L3 is read
         :ptype reader: _Reader
         :param name: the table
         :ptype name: str
-        :param why: why it is recovered
-        :ptype why: str
+        :param owed: why it is recovered, and a restored record's walk start
+        :ptype owed: _OwedRecovery
         :param term: the writer's term
         :ptype term: int
         :return: nothing
@@ -3331,6 +3796,7 @@ class DeltaFolds:
         :raises Exception: any failure of a read or a write; the caller logs, counts and retries it
         """
         table = self.tables[name]
+        why = owed.why
         # what was posted before the generation is read is judged covered by it; what comes after, not
         self._drain()
         asked = self._asked.get(name, 0)
@@ -3351,6 +3817,18 @@ class DeltaFolds:
                 "a table to recover has no generation yet: recovered before the round its first commit starts",
                 extra={"extra_data": {"table": name, "why": why, "error": str(error)}},
             )
+            return
+        start = owed.restored_from
+        # the owed recovery, its walk start with it, stays until the walk below has answered and the recovery acted on
+        # it: a walk that raises leaves both, so the retry after the recheck's wait walks again
+        if (
+            start is not None
+            and why == "log_lost"
+            and not lost
+            and await self._held_past(changes=self._changes, name=name, start=start, token=token)
+        ):
+            # never vouched past a write the delta files may not hold: the recovery is dropped, the full kept
+            self._recover = without_entry(self._recover, name)
             return
         leftovers, skipped = await asyncio.to_thread(_leftover_delta_files, self.root, name, known)
         # the recovery's own files beside the fulls: the keys reached, the notes' keys, the rows read; never held whole
@@ -3428,7 +3906,10 @@ class DeltaFolds:
         if self._asked.get(name, 0) == asked:
             self._recover = without_entry(self._recover, name)
         else:
-            # asked again while it ran (decision 29): that file's epoch may be past the generation read; owed again
+            # asked again while it ran (decision 29): that file's epoch may be past the generation read; owed again,
+            # its restored record already vouched past by this recovery
+            if (held := self._recover.get(name)) is not None:
+                self._recover = with_entry(self._recover, name, replace(held, restored_from=None))
             self._recheck = True
             self._marked = True
         if lost:
@@ -4061,7 +4542,7 @@ def _declared_pages(
 ) -> AsyncGenerator[Any, None]:
     """a table's whole read for its rebuild, declared as its situation (each read function holds its own declaration,
     and its call says it again): its first page, the rest read by its states when it has more
-    (:meth:`DeltaFolds._read_table`).
+    (:meth:`DeltaFolds._one_read`).
 
     :param reader: how L3 is read
     :ptype reader: _Reader
@@ -4095,6 +4576,173 @@ def _declared_pages(
     )
 
 
+#: how many parts per stream a table its state leads is cut into past its first page (at most; one state at least a
+#: part). Why: cut into just ``streams`` parts, a big table's parts ended one by one and the last ran alone: in run 18
+#: (2026-12-08) lsf_projections, 12.57M rows in 6 parts of ~8 states each, read alone for the last 254 s with streams
+#: idle. Pulled one at a time from one list (:func:`_next_read`), many smaller parts keep every stream busy until the
+#: last one; 8 a stream (48 at 6 streams) cuts 51 states about one a part, while a table's files beside the full stay
+#: bounded (one a part, and its first page's)
+_PARTS_PER_STREAM: Final = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadStep:
+    """one read of a table's rebuild (:meth:`DeltaFolds._one_read`).
+
+    :ivar kind: ``whole`` (read whole by one stream), ``probe`` (its first page), ``states`` (the states past its
+        first page, cut into parts), ``part`` (the rows of a part of them); for a table read by its kept-rows record
+        (:meth:`DeltaFolds._kept_states`), ``kept_states`` (its states and cover, cut into parts) and ``kept`` (the
+        kept runs' rows of a part of them)
+    :ivar after: the key the read starts past (``states``, the first ``part``)
+    :ivar states: the part's states (``part``, ``kept``)
+    :ivar ranged: the part's states read as one range (an ordered lead), not a set (``part``)
+    :ivar parts: the most parts its states are cut into (``probe``, ``states``, ``kept_states``)
+    """
+
+    kind: Literal["whole", "probe", "states", "part", "kept_states", "kept"]
+    after: tuple[Any, ...] | None = None
+    states: tuple[Any, ...] = ()
+    ranged: bool = False
+    parts: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _TableRead:
+    """a read of a table waiting for a stream, or in flight.
+
+    :ivar table: the table
+    :ivar step: the read
+    """
+
+    table: str
+    step: _ReadStep
+
+
+class _ReadDone(NamedTuple):
+    """what a read hands back, whole: the file it wrote and its rows (None, 0 when it read none), the reads it
+    leaves to follow, and, for a kept read, the decisions, states and key prefixes it read."""
+
+    file: str | None
+    rows: int
+    follows: tuple[_ReadStep, ...]
+    decisions: int = 0
+    states: int = 0
+    prefixes: int = 0
+
+
+@dataclass(slots=True)
+class _Tally:
+    """a table's read so far, kept by :meth:`DeltaFolds._read_tables` alone (never reached by a read's task).
+
+    :ivar first: when its first read began
+    :ivar ended: when its last read so far ended
+    :ivar stream_seconds: its reads' seconds added up
+    :ivar rows: its rows read so far
+    :ivar files: its reads' files so far
+    :ivar decisions: its keep decisions read so far (a kept read)
+    :ivar states: its states read by their kept rows so far (a kept read)
+    :ivar prefixes: its kept runs' key prefixes read so far (a kept read)
+    """
+
+    first: float | None = None
+    ended: float = 0.0
+    stream_seconds: float = 0.0
+    rows: int = 0
+    files: tuple[str, ...] = ()
+    decisions: int = 0
+    states: int = 0
+    prefixes: int = 0
+
+
+def _splits(table: FoldedTable, streams: int) -> bool:
+    """whether a table's read is split by its states past its first page: more than one stream, and its state leads
+    its key.
+
+    :param table: the table
+    :ptype table: FoldedTable
+    :param streams: the reads at once
+    :ptype streams: int
+    :return: whether it is split
+    :rtype: bool
+    """
+    return streams > 1 and table.scope is not None and table.key[0] == table.scope[0]
+
+
+def _first_read(table: FoldedTable, streams: int, *, kept: bool = False) -> _ReadStep:
+    """a table's first read: its states and cover when it is read by its kept-rows record (never whole, never a probe
+    page: every row it reads is a kept run's), its first page when it is split past it, else the whole of it by one
+    stream.
+
+    :param table: the table
+    :ptype table: FoldedTable
+    :param streams: the reads at once
+    :ptype streams: int
+    :param kept: the table is read by its kept-rows record
+    :ptype kept: bool
+    :return: the read
+    :rtype: _ReadStep
+    """
+    if kept:
+        return _ReadStep("kept_states", parts=max(streams, 1) * _PARTS_PER_STREAM)
+    if _splits(table, streams):
+        return _ReadStep("probe", parts=streams * _PARTS_PER_STREAM)
+    return _ReadStep("whole")
+
+
+def _next_read(
+    waiting: Sequence[_TableRead],
+    running: Mapping[str, int],
+    tables: int,
+    rank: Mapping[str, int],
+    served: Mapping[str, int],
+) -> _TableRead | None:
+    """the read a free stream takes next, or None when none may start now. A table holds one of ``tables`` only while
+    a read of it is in flight.
+
+    1. A table's first read, while a table may start: the small tables are read whole in it, so none waits behind a
+       big table's parts (run 18: 6,853 rows queued ~367 s). One table is left for a further part when parts wait and
+       no table in flight has one, so a stream is not left idle for want of a table.
+    2. A further read of a table, the one with the fewest reads in flight first, then the fewest rows read so far: of a
+       table not in flight only while a table may start. So the streams are spread over up to ``tables`` tables.
+
+    While a read waits for a table and two or more tables in flight have parts waiting, the one of those with the most
+    rows read so far takes no more: it ends the reads it has in flight and gives its table to the read waiting, and
+    the streams it frees go to the others' parts. So big tables in flight never keep a small one out, and every big
+    table is read beside the others, sharing the streams by rows, instead of the last in order (run 18:
+    lsf_projections, the biggest) waiting for a table and then reading alone at the end.
+
+    :param waiting: the reads waiting, first reads in the tables' order first (read-only here)
+    :ptype waiting: Sequence[_TableRead]
+    :param running: each table in flight's reads in flight (read-only here)
+    :ptype running: Mapping[str, int]
+    :param tables: the most tables at once
+    :ptype tables: int
+    :param rank: each table's place in the order its reads start in (read-only here)
+    :ptype rank: Mapping[str, int]
+    :param served: each table's rows read so far (read-only here)
+    :ptype served: Mapping[str, int]
+    :return: the read, or None
+    :rtype: _TableRead | None
+    """
+    held = sum(1 for count in running.values() if count > 0)
+    first = next((each for each in waiting if each.step.kind in ("whole", "probe", "kept_states")), None)
+    further = [each for each in waiting if each.step.kind in ("states", "part", "kept")]
+    in_flight = [each for each in further if running.get(each.table, 0) > 0]
+    outside = [each for each in further if running.get(each.table, 0) == 0]
+    starts = tables - 1 if further and not in_flight and tables > 1 else tables
+    if first is not None and held < starts:
+        return first
+    going = {each.table for each in in_flight}
+    if (first is not None or outside) and held >= tables and len(going) > 1:
+        # the table that gives way: the most rows read so far, the last in order of those
+        giving = max(going, key=lambda name: (served[name], rank[name]))
+        in_flight = [each for each in in_flight if each.table != giving]
+    open_to = [*in_flight, *outside] if held < tables else in_flight
+    if not open_to:
+        return None
+    return min(open_to, key=lambda each: (running.get(each.table, 0), served[each.table], rank[each.table]))
+
+
 def _spread(values: Sequence[Any], streams: int, *, contiguous: bool) -> tuple[tuple[Any, ...], ...]:
     """``values`` split into at most ``streams`` parts, the first holding the first value: runs of them in order
     (``contiguous``, each read as a range), or dealt one to each part in turn, so the big states (their sizes unknown
@@ -4115,6 +4763,125 @@ def _spread(values: Sequence[Any], streams: int, *, contiguous: bool) -> tuple[t
             tuple(values[index * len(values) // count : (index + 1) * len(values) // count]) for index in range(count)
         )
     return tuple(tuple(values[index::count]) for index in range(count))
+
+
+def _refuse_uncovered(table: str, states: Sequence[Any], cover: Any, version: int, record: KeepRecord) -> None:
+    """refuse a table's kept read when a state it holds rows of is not covered at the rule's version: a cover row for
+    it, or for ``*``, carrying ``version``. Judged before any row is read; never a whole read instead.
+
+    :param table: the table
+    :ptype table: str
+    :param states: the states it holds rows of (:func:`~threetears.core.keyset.keyset_scope_values`: a value a state)
+    :ptype states: Sequence[Any]
+    :param cover: its cover rows (:func:`~threetears.core.collections.keep_record.read_cover`)
+    :ptype cover: pyarrow.Table
+    :param version: its keep rule's version
+    :ptype version: int
+    :param record: the record, for its fill command
+    :ptype record: KeepRecord
+    :raises KeptRecordMissingError: for the first state not covered: ``no cover``, or ``rule version N, rule is M``
+    """
+    current = cover.filter(pc.equal(cover.column("rule_version"), version)).column("state").combine_chunks()
+    if pc.any(pc.equal(current, EVERY_STATE_COVER)).as_py():
+        return
+    held = pa.array(states).cast(pa.string())
+    missing = held.filter(pc.invert(pc.is_in(held, value_set=current)))
+    if len(missing) == 0:
+        return
+    state = str(missing[0].as_py())
+    named = cover.filter(pc.is_in(cover.column("state"), value_set=pa.array([state, EVERY_STATE_COVER], pa.string())))
+    if named.num_rows == 0:
+        why = "no cover"
+    else:
+        # the state's own row first, else the fill's every-state row: the version the record was filled at
+        own = named.filter(pc.equal(named.column("state"), state))
+        why = f"rule version {(own if own.num_rows else named).column('rule_version')[0].as_py()}, rule is {version}"
+    raise KeptRecordMissingError(table, state, why, record.fill_command.format(table=table, state=state))
+
+
+def _refusals(error: BaseException) -> tuple[KeptRecordMissingError, ...]:
+    """the kept-read refusals a rebuild's failure holds: itself, or those of the task group it came in.
+
+    :param error: the failure
+    :ptype error: BaseException
+    :return: the refusals, none when it holds none
+    :rtype: tuple[KeptRecordMissingError, ...]
+    """
+    if isinstance(error, KeptRecordMissingError):
+        return (error,)
+    if isinstance(error, BaseExceptionGroup):
+        return tuple(refusal for each in error.exceptions for refusal in _refusals(each))
+    return ()
+
+
+def _prefix_reads(prefixes: Any) -> list[tuple[dict[str, Any], Any]]:
+    """a state's kept runs' key prefixes (a rule's :meth:`~threetears.core.collections.delta_keep.DeltaKeepRule.
+    kept_prefixes`: ``run_id`` first, then key columns that follow it, null for every value) as keyed reads: one a
+    distinct set of the columns past the run, each pinning those of them not null, and the set of runs it holds.
+
+    The runs stay an Arrow array, handed to the shared prefix read
+    (:func:`~threetears.core.keyed.prefix_pages.read_prefix_pages_arrow`), which binds them as one parameter: about 150 a state at run 18's 45,231 kept
+    decisions over six tables and 51 states, never a Python object a run. The pins are Python values, one a column a
+    set past the run, and those sets are few (reports: a whole run, or the needle's 15-minute window).
+
+    :param prefixes: the prefixes, ``run_id`` (int64) first
+    :ptype prefixes: pyarrow.Table
+    :return: each read's pinned columns and its runs
+    :rtype: list[tuple[dict[str, Any], pyarrow.Array]]
+    """
+    run, past = prefixes.column_names[0], prefixes.column_names[1:]
+    if not past:
+        return [({}, pc.unique(prefixes.column(run).combine_chunks()))]
+    # the sets by Arrow's hash kernels and NumPy over the codes, never Acero's group_by
+    # (:mod:`threetears.core.arrow_keys`)
+    grouped, places = distinct_rows(prefixes, past)
+    runs = prefixes.column(run).combine_chunks()
+    reads: list[tuple[dict[str, Any], Any]] = []
+    for index in range(grouped.num_rows):
+        pins = {column: grouped.column(column)[index] for column in past}
+        held = pc.unique(runs.take(pa.array(np.flatnonzero(places == index))))
+        reads.append(({column: value.as_py() for column, value in pins.items() if value.is_valid}, held))
+    return reads
+
+
+async def _kept_pages(reader: _Reader, table: FoldedTable, prefixed: Sequence[tuple[Any, Any]]) -> AsyncIterator[Any]:
+    """the kept runs' rows of each state, a keyset page at a time.
+
+    By key: the state the key's lead (the prefix), the kept runs a set of the key's ``run_id`` handed on as Arrow,
+    and any key column a prefix pins past the run, each key's newest live version
+    (:func:`~threetears.core.keyed.prefix_pages.read_prefix_pages_arrow`). Rows touched: the kept runs' rows of the
+    state, about a third of what the state holds at run 18 (16.0M of 48.6M), never the state whole.
+
+    :param reader: how L3 is read
+    :ptype reader: _Reader
+    :param table: the table, scoped
+    :ptype table: FoldedTable
+    :param prefixed: each state with its kept runs' key prefixes (``run_id`` first)
+    :ptype prefixed: Sequence[tuple[Any, pyarrow.Table]]
+    :return: the pages, as read
+    :rtype: AsyncIterator[pyarrow.Table]
+    :raises ValueError: when the table's state is not its key's lead (the kept read pins the state as the key's prefix)
+    """
+    assert table.scope is not None  # noqa: S101 -- a kept read is of a scoped table (DeltaFolds' check)
+    if table.key[0] != table.scope[0]:
+        raise ValueError(f"{table.name}: a kept read pins the state as its key's lead; the key is {table.key}")
+    types = _table_types(table)
+    kinds = dict(table.kinds)
+    lead_cast = (sql_cast(kinds[table.key[0]]),)
+    for state, prefixes in prefixed:
+        run = prefixes.column_names[0]
+        for pins, runs in _prefix_reads(prefixes):
+            async for page in read_prefix_pages_arrow(
+                reader.l3,
+                table.name,
+                key=table.key,
+                prefix=KeyBatch(table.key[:1], [pa.array([state], types[table.key[0]])], lead_cast),
+                types=types,
+                page_size=reader.page_size,
+                among=KeyBatch((run,), [runs], (sql_cast(kinds[run]),)),
+                pins=pins,
+            ):
+                yield page
 
 
 def _last_key(page: Any, key: Sequence[str]) -> tuple[Any, ...]:
@@ -4927,8 +5694,10 @@ def recovery_delta_job(
         segments.append(("typed", rows, list(types)))
     segments.append(("deleted", marked))
     write_id = versioned_write_id(term, f"{_RECOVERY_WRITE}-{uuid.uuid7().hex}")
+    # these rows are read from L3, not saved by a write, so the file says so: under a running load they can hold that
+    # load's half-written rows, and the copy must not take the file for a finished load's own
     built = build_file_table(
-        table.name, types, table.key, {}, [dict(prefix) for prefix in prefixes], segments, write_id
+        table.name, types, table.key, {}, [dict(prefix) for prefix in prefixes], segments, write_id, from_l3=True
     )
     file = write_table_file(base, table.name, write_id, built)
     return file, int(rows.num_rows), int(count)
@@ -4994,6 +5763,8 @@ def recovery_round(
     below: int | None,
     open_files: tuple[str, ...],
     pinned: tuple[str, ...] | None = (),
+    *,
+    share_step: Callable[[Path, Folding, str, str, Mapping[str | None, int] | None], list[_Share]] | None = None,
 ) -> tuple[Any, ...]:
     """a recovery's fold, in a worker process (decision 28): the recovery delta folded into every state it reaches
     (its rows' and markers' states, and those its cleared prefixes reach), every other part kept as it is; every part
@@ -5034,6 +5805,10 @@ def recovery_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
+    :param share_step: shares the recovery delta among the states from each part's size (``root, table, file, token,
+        sizes``); None, as every caller in this package passes, is the recovery's own sharing. It exists so a test can
+        see the sizes the sharing receives without reaching a private: the recovery neither returns nor logs them
+    :ptype share_step: Callable | None
     :return: ``(outcome, manifest, states, deleted, full_bytes, covered)``: ``"recovered"``, ``"stale"`` or
         ``"no_full"``; the manifest published (or the current one); the states folded; the fulls' files deleted; the
         table's ``(table, bytes of its parts)`` once recovered; and, deleting, the delta files it covers, for the owner
@@ -5048,9 +5823,11 @@ def recovery_round(
     if current.term > term:
         return ("stale", current.name, 0, 0, (), ())
     entry = current.tables[table.name]
-    sizes = {part.scope: (base / part.file).stat().st_size for part in entry.parts}
+    # each part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's from its manifest (no stat)
+    sizes = {part.scope: part.fold_bytes(base) for part in entry.parts}
     by_scope: dict[str | None, list[_Share]] = {}
-    for share in _shares(base, table, file, token, sizes):
+    sharing = _shares if share_step is None else share_step
+    for share in sharing(base, table, file, token, sizes):
         by_scope.setdefault(share[1], []).append(share)
     parts: list[FullPart] = []
     written: list[str] = []
@@ -5058,7 +5835,10 @@ def recovery_round(
         held = None if scope in replaced else next((part for part in entry.parts if part.scope == scope), None)
         new_part, how = _fold_state(base, table, scope, held, shares, across=True)
         if how == "written":
-            written.extend(new_part.own_files())
+            # only the files this fold wrote: a pieces-2 part names its untouched pieces' files as the held part did,
+            # and a stale publish must never unlink what the current full still names
+            kept = frozenset(held.own_files()) if held is not None else frozenset()
+            written.extend(file for file in new_part.own_files() if file not in kept)
         parts.append(new_part)
     # the parts the recovery does not reach hold no change since their version: current to the recovery's, their
     # rows and so their fingerprint as they were (decision 32: a copy still compares them)
@@ -5097,10 +5877,11 @@ def recovery_round(
 
 def _quiet_entry(
     entry: FullTable, incarnation: str, first_seq: int, last_seq: int, newest: int
-) -> FullTable | Literal["aged_out"] | None:
+) -> FullTable | Literal["aged_out", "renewed"] | None:
     """a table's entry moved to the log's head when the log vouches nothing of it changed since its oldest version;
-    ``"aged_out"`` when the log's retention passed that version (nobody can say); None when it stays as it is (an
-    epoch of it after its floor, folded as usual; the head no further; another incarnation, the start's recovery).
+    ``"aged_out"`` when the log's retention passed that version (nobody can say); ``"renewed"`` when the full is of
+    another incarnation than the log (the log was replaced: recovered by key, as the writer's start does); None when it
+    stays as it is (an epoch of it after its floor, folded as usual; the head no further).
 
     :param entry: the table's entry in the current full
     :ptype entry: FullTable
@@ -5112,9 +5893,16 @@ def _quiet_entry(
     :ptype last_seq: int
     :param newest: the sequence of the table's newest epoch, ``0`` for none
     :ptype newest: int
-    :return: the moved entry, ``"aged_out"``, or None
+    :return: the moved entry, ``"aged_out"``, ``"renewed"``, or None
     :rtype: FullTable | str | None
     """
+    held = split_generation_token(entry.version)
+    if held is not None and held[0] != incarnation:
+        # WHY: a running writer recovered a full of another incarnation only at its start (_relearn) or at a commit
+        # of the table (a round's renewed). A quiet table, no commit since the log was replaced, kept its old
+        # incarnation's full while the writer ran, and a copy that could not walk the new log waited for it without
+        # bound: its ask runs this pass (DeltaFolds.full_owed), which left the table as it was
+        return "renewed"
     seqs: list[int] = []
     for version in (entry.version, *(part.version for part in entry.parts)):
         parsed = split_generation_token(version)
@@ -5131,6 +5919,39 @@ def _quiet_entry(
         return None
     head = f"{incarnation}:{last_seq}"
     return replace(entry, version=head, parts=tuple(replace(part, version=head) for part in entry.parts))
+
+
+def _walk_from(entry: FullTable, incarnation: str, newest: int, *, asked: bool) -> str | None:
+    """where a table's records past its full are walked from (:meth:`DeltaFolds._restored_past`), or None when none
+    are: the full's version for a table nothing asked for, as only a record the fold never folded is past it there
+    (the version is the newest part's); its floor (oldest part) for a table a copy asked for, as a copy waits for the
+    floor (``FullWait.short_of``) and a commit folded after a restored record moves the version past it, not the floor.
+
+    Cost: nothing here; the owner's walk is one keyed read of the log for each table returned, its records past the
+    start. A table nothing asked for is returned only once a record no commit of this writer folded is past its full.
+
+    :param entry: the table's entry in the current full
+    :ptype entry: FullTable
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param newest: the sequence of the table's newest epoch, ``0`` for none
+    :ptype newest: int
+    :param asked: whether a copy asked for the table since the last pass
+    :ptype asked: bool
+    :return: the token to walk from, or None
+    :rtype: str | None
+    """
+    held = split_generation_token(entry.version)
+    if held is None or held[0] != incarnation:
+        return None
+    start = held[1]
+    if asked:
+        for part in entry.parts:
+            parsed = split_generation_token(part.version)
+            if parsed is None or parsed[0] != incarnation:
+                return None
+            start = min(start, parsed[1])
+    return f"{incarnation}:{start}" if newest > start else None
 
 
 def _stale_scopes(entry: FullTable, incarnation: str, first_seq: int, last_seq: int) -> tuple[str, ...]:
@@ -5165,6 +5986,54 @@ def _stale_scopes(entry: FullTable, incarnation: str, first_seq: int, last_seq: 
     return tuple(sorted(scopes))
 
 
+def _held_back(table: str, walk: EpochWalk, where: Mapping[str, Any]) -> bool:
+    """whether a restored record's recovery of ``table`` is held back: ``walk`` holds a record naming no delta file that
+    no restore wrote, a write the delta files may not hold, so the full is never vouched past it. Said at WARNING and
+    counted (``delta_fold_restored_held_total``) when it is; the one place both guards judge and say it.
+
+    :param table: the table
+    :ptype table: str
+    :param walk: the table's records the recovery would vouch for
+    :ptype walk: EpochWalk
+    :param where: what the log line adds: the walk's span, the restored records
+    :ptype where: Mapping[str, Any]
+    :return: whether it is held back
+    :rtype: bool
+    """
+    unmarked = [change.token for change in walk.changes if change.delta_file is None and not change.restored]
+    if not unmarked:
+        return False
+    _RESTORED_HELD.labels(table=table).inc()
+    log.warning(
+        "a restored record's table also has records naming no delta file that no restore wrote: its full is not "
+        "recovered past them, so copies waiting on the restored record keep serving stale rows",
+        extra={"extra_data": {"table": table, **where, "unmarked": unmarked[:5]}},
+    )
+    return True
+
+
+class QuietRound(NamedTuple):
+    """what :func:`quiet_round` answers: plain data, so it crosses the worker boundary as a tuple does.
+
+    :ivar outcome: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or ``"no_full"``
+    :ivar manifest: the manifest published, or the current one
+    :ivar moved: the tables moved to the log's head
+    :ivar aged: the tables whose full the log aged past
+    :ivar stale: each table not moved whose parts are in the older half of the log's window, with those parts' states
+        (:func:`_stale_scopes`)
+    :ivar renewed: the tables whose full is of another incarnation than the log's (owed a recovery by key)
+    :ivar past: each table not open with records past its full, and the token its walk starts at (:func:`_walk_from`)
+    """
+
+    outcome: str
+    manifest: str
+    moved: tuple[str, ...] = ()
+    aged: tuple[str, ...] = ()
+    stale: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    renewed: tuple[str, ...] = ()
+    past: tuple[tuple[str, str], ...] = ()
+
+
 def quiet_round(
     root: str,
     term: int,
@@ -5174,7 +6043,8 @@ def quiet_round(
     askable: tuple[str, ...] = (),
     pinned: tuple[str, ...] | None = (),
     outside: tuple[tuple[tuple[Any, ...], tuple[str, ...]], ...] = (),
-) -> tuple[Any, ...]:
+    asked: tuple[str, ...] = (),
+) -> QuietRound:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
     manifest published at the writer's term when any moved, every part file as it was; the manifests older than the
@@ -5205,23 +6075,24 @@ def quiet_round(
         state those files reach is never asked (its part cannot be marked past them, :func:`_current_parts`), the
         others are; none asked when their states cannot be read
     :ptype outside: tuple
-    :return: ``(outcome, manifest, moved, aged, stale)``: ``"advanced"``, ``"quiet"``, ``"refold"``, ``"stale"`` or
-        ``"no_full"``;
-        the manifest published (or the current one); the tables moved; the tables whose full the log aged past; each
-        table not moved whose parts are in the older half of the log's window, with those parts' states
-        (:func:`_stale_scopes`)
-    :rtype: tuple
+    :param asked: the judged tables a copy asked for since the last pass (:meth:`DeltaFolds.full_owed`): walked from
+        their full's floor, not its version (:func:`_walk_from`)
+    :ptype asked: tuple[str, ...]
+    :return: the pass's outcome and what it found
+    :rtype: QuietRound
     """
     base = Path(root)
     current = current_full_manifest(base)
     if current is None:
-        return ("no_full", "", (), (), ())
+        return QuietRound("no_full", "")
     if current.term > term:
-        return ("stale", current.name, (), (), ())
+        return QuietRound("stale", current.name)
     incarnation, first_seq, last_seq = log_state
     tables_now = dict(current.tables)
     moved: list[str] = []
     aged: list[str] = []
+    renewed: list[str] = []
+    past: list[tuple[str, str]] = []
     stale: list[tuple[str, tuple[str, ...]]] = []
     open_of = {plain[0]: (Folding.of(plain), files) for plain, files in outside}
     for name, seq in newest:
@@ -5231,6 +6102,8 @@ def quiet_round(
         judged = _quiet_entry(entry, incarnation, first_seq, last_seq, seq)
         if judged == "aged_out":
             aged.append(name)
+        elif judged == "renewed":
+            renewed.append(name)
         elif judged is not None and name not in busy:
             tables_now[name] = judged
             moved.append(name)
@@ -5241,16 +6114,22 @@ def quiet_round(
                 scopes = () if reached is None else tuple(scope for scope in scopes if scope not in reached)
             if scopes:
                 stale.append((name, scopes))
+        if judged is None and name not in busy:
+            start = _walk_from(entry, incarnation, seq, asked=name in asked)
+            if start is not None:
+                past.append((name, start))
     if stale:
         # one manifest for the burst: the pass after the fold's round moves every table, these included
-        return ("refold", current.name, (), tuple(aged), tuple(stale))
+        return QuietRound("refold", current.name, (), tuple(aged), tuple(stale), tuple(renewed), tuple(past))
     if not moved:
-        return ("quiet", current.name, (), tuple(aged), ())
+        return QuietRound("quiet", current.name, (), tuple(aged), (), tuple(renewed), tuple(past))
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now)
     except StaleTermError:
         later = current_full_manifest(base)
-        return ("stale", later.name if later is not None else "", (), tuple(aged), ())
+        return QuietRound(
+            "stale", later.name if later is not None else "", (), tuple(aged), (), tuple(renewed), tuple(past)
+        )
     for doomed in deletable_full_files(base, pinned=pinned):
         if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
             continue  # a part stays until a fold, rebuild or recovery publishes past it
@@ -5261,7 +6140,7 @@ def quiet_round(
                 "an old full manifest could not be deleted",
                 extra={"extra_data": {"file": doomed, "error": repr(error)}},
             )
-    return ("advanced", published.name, tuple(moved), tuple(aged), ())
+    return QuietRound("advanced", published.name, tuple(moved), tuple(aged), (), tuple(renewed), tuple(past))
 
 
 def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[FullPart, ...]:
@@ -5280,19 +6159,8 @@ def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[F
     :rtype: tuple[FullPart, ...]
     """
     rows = rows.select(list(table.columns)).replace_schema_metadata(None)
-    states: list[tuple[str | None, Any]] = []
-    if table.scope_column is None:
-        states.append((None, rows))
-    else:
-        values = rows.column(table.scope_column)
-        # the values grouped by the state they name (each value's text, under the scope's prefix): one part a state
-        by_state: dict[str, list[Any]] = {}
-        for value in pc.unique(values).to_pylist():
-            by_state.setdefault(table.scope_of(value), []).append(value)
-        for state, named in by_state.items():
-            states.append((state, rows.filter(pc.is_in(values, value_set=pa.array(named, values.type)))))
     parts: list[FullPart] = []
-    for scope, held in sorted(states, key=lambda state: str(state[0])):
+    for scope, held in _by_state(table, rows):
         kept = table.keep.keep(held) if table.keep is not None else held
         if kept.num_rows:
             # in key order, each key once, uncompressed: a copy loads it as it is (volume_fulls, 0.96.2)
@@ -5309,7 +6177,124 @@ def _parts_of_rows(root: Path, table: Folding, rows: Any, token: str) -> tuple[F
                     stored=table.stored,
                 )
             )
+        # a state's rows are a slice of its group's (``_by_state``): let them go before the next group is gathered
+        del held, kept
     return tuple(parts)
+
+
+def _by_state(table: Folding, rows: Any) -> Iterator[tuple[str | None, Any]]:
+    """a table's rows split by state in one pass over the table, each state's rows in the order ``rows`` holds them,
+    the states in their names' order, a few states' rows gathered at a time (the whole table for a table with no
+    scope).
+
+    Why one pass (run 18, 2026-12-08, a pod started with an empty folder: the whole rebuild's publish took 249 s in
+    its worker, lsf_projections' ~126 s of it, the worker at 7.9 GiB): the split was one ``is_in`` and one whole-table
+    ``filter`` a state, 51 passes over lsf_projections' 12.57M rows, and every state's rows were held at once before
+    the first part was written, a copy of the whole table. Now each row's state is found once (``index_in`` of its
+    value among the distinct values, each distinct value's state judged once), one stable sort of those state numbers
+    gives every state's rows as a run of row numbers, and each state's rows are taken from that run when its part is
+    written: the passes no longer grow with the states, and one state's rows are held, not the table's. Measured
+    2026-12-08 on a 12.6M-row, 51-state table of lsf_projections' kinds of columns, mapped as the rebuild maps it:
+    the split 3.3 s to 2.5 s, its Arrow memory over the table 798 MB (a copy of every row) to 315 MB (the row
+    numbers, a state's rows). The parts are the same rows in the same order as the per-state filter gave
+    (``test_full_rebuild_splits_by_state_once``).
+
+    Why the states are gathered a group at a time, from only the chunks their rows lie in (run 19, 2026-12-08, the same
+    start with the split above): the publish got slower, lsf_projections 125.6 s to 157.3 s, each of its 50
+    part-to-part gaps about 0.85 s longer whatever the state's size (4.5k rows +0.43 s, 756k rows +0.50 s). Each
+    state's rows were one ``rows.take`` over the whole table, and ``rows`` is the staged files mapped and joined: a
+    chunk a page of the read, 999 rows a page, about 12,600 chunks for 12.57M rows. Arrow's ``take`` over a column of
+    many chunks costs about 1.3 us a chunk whatever it takes (15 ms a column at 12,613 chunks), so each state paid a
+    pass over every chunk of every column again. Now a group of states, about :data:`_STATE_GROUPS` th of the rows
+    (or one state, when larger), is one ``take`` over a table of only the chunks its rows lie in, and each state is a
+    slice of that, never copied. A table read state by state (a state's rows a run of its stream's pages) costs work
+    in step with its rows; one whose states are spread over every page (a state column outside the key) costs a pass
+    over the chunks a group, :data:`_STATE_GROUPS` or so, never one a state.
+
+    Measured 2026-12-08 (an M4 under macOS, load ~5) on 12.57M rows of lsf_projections' kinds of columns, 51 states,
+    12,613 chunks of 999 rows in 50 files mapped as the rebuild maps them (1,441 MB in memory), laid out as the
+    rebuild reads them (each state a run of its stream's pages) and spread (every state in every page): the split's
+    seconds read by state / spread, and the Arrow pool's peak over the mapped table.
+
+    - the per-state filter (run 18): 3.6 s / 20.5 s, all before the first part; 1,461 / 2,034 MB.
+    - a take a state (run 19): 9.5 s / 14.1 s, 0.17-0.20 s a state whatever its rows; 444 MB.
+    - a take of only the chunks a state's rows lie in: 0.8 s / 12.0 s; 262 MB.
+    - each chunk taken, or sliced when its rows are a run, a state: 0.5 s / 18.9 s; 242 MB.
+    - one take of the whole table into state order, then slices: 0.9 s / 1.5 s; 1,752 MB.
+    - a group of states an eighth of the rows, one take of its chunks, then slices (this): 1.2 s / 3.7 s, under 1 ms
+      a state of under 50k rows; 305 / 482 MB.
+
+    :param table: the table
+    :ptype table: Folding
+    :param rows: its rows
+    :ptype rows: pyarrow.Table
+    :return: each state and its rows
+    :rtype: Iterator[tuple[str | None, pyarrow.Table]]
+    """
+    if table.scope_column is None:
+        yield None, rows
+        return
+    values = rows.column(table.scope_column)
+    distinct = pc.unique(values)
+    # a distinct value each (a table's few states), never a row each: the state each value names, as a number in the
+    # states' order
+    named = [table.scope_of(value) for value in distinct.to_pylist()]
+    states = sorted(set(named))
+    number = {state: index for index, state in enumerate(states)}
+    numbers = pa.array([number[state] for state in named], pa.int32())
+    # each row's state number, then the row numbers in state order: a stable sort, so each state's rows stay in the
+    # order the table holds them (as a filter keeps them); a null value is one of the distinct values, found as one
+    of_row = pc.take(numbers, pc.index_in(values, value_set=distinct))
+    order = pc.sort_indices(of_row)
+    counts = pc.value_counts(of_row)
+    del of_row
+    held = dict(zip(counts.field("values").to_pylist(), counts.field("counts").to_pylist(), strict=True))
+    sizes = [held.get(index, 0) for index in range(len(states))]
+    # the row numbers as numpy over the same buffer (never copied: a row number is far below 2**63), and the row each
+    # chunk of the table starts at, then its rows
+    numbers_in_order = order.to_numpy(zero_copy_only=True).view(np.int64)
+    batches = rows.to_batches()
+    starts = np.cumsum([0, *(batch.num_rows for batch in batches)], dtype=np.int64)
+    bound = -(-rows.num_rows // _STATE_GROUPS)
+    first = start = 0
+    while first < len(states):
+        last, total = first, 0
+        while last < len(states) and (last == first or total + sizes[last] <= bound):
+            total += sizes[last]
+            last += 1
+        gathered = _gathered(rows.schema, batches, starts, numbers_in_order[start : start + total])
+        at = 0
+        for index in range(first, last):
+            yield states[index], gathered.slice(at, sizes[index])
+            at += sizes[index]
+        # let the group go before the next is gathered: two held at once was 481 MB against 305 MB at 12.57M rows
+        del gathered
+        start += total
+        first = last
+
+
+def _gathered(schema: Any, batches: Sequence[Any], starts: Any, numbers: Any) -> Any:
+    """a table's rows at ``numbers``, in that order, taken from only the chunks they lie in (:func:`_by_state` says
+    why): the work grows with the rows and with the chunks they lie in, never with the rest of the table.
+
+    :param schema: the table's schema
+    :ptype schema: pyarrow.Schema
+    :param batches: the table's chunks, in order
+    :ptype batches: Sequence[pyarrow.RecordBatch]
+    :param starts: the row each chunk starts at, then the table's rows
+    :ptype starts: numpy.ndarray
+    :param numbers: the rows taken, each once
+    :ptype numbers: numpy.ndarray
+    :return: the rows, one chunk a column
+    :rtype: pyarrow.Table
+    """
+    chunk_of = np.searchsorted(starts, numbers, side="right") - 1
+    touched = np.unique(chunk_of)
+    lengths = starts[touched + 1] - starts[touched]
+    # where each touched chunk starts once they are joined, and so each row's number in the joined chunks
+    joined_at = np.cumsum(lengths) - lengths
+    local = numbers - starts[chunk_of] + joined_at[np.searchsorted(touched, chunk_of)]
+    return pa.Table.from_batches([batches[chunk] for chunk in touched], schema=schema).take(pa.array(local))
 
 
 def column_hooks(name: str) -> ColumnHooks:
@@ -5410,13 +6395,21 @@ def fold_round(
     forced: tuple[tuple[str, tuple[str, ...]], ...] = (),
     pinned: tuple[str, ...] | None = (),
     ranging: tuple[tuple[str, tuple[str, ...]], ...] = (),
+    asked_at: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (),
+    only_asked: bool = False,
+    *,
+    fold_step: Callable[[Path, Folding, str | None, FullPart | None, Sequence[_Share]], tuple[FullPart, str]]
+    | None = None,
 ) -> tuple[Any, ...]:
     """one round of folds, in a worker process: note the commits' files, fold each state due, publish, delete the
     fulls' old files, and the covered delta files when ``retention`` is ``"delete"``.
 
     A state a copy asked for (``forced``, :meth:`DeltaFolds.fold_states`) is folded whatever its share of its part, and
     its part is marked current to the table's version once nothing of it is left unfolded and no file of the table is
-    outside the round (:func:`_current_parts`).
+    outside the round (:func:`_current_parts`); unless the full the round reads already answers the ask at its bar
+    (``asked_at``, :func:`_unmet_asks`): then it is left to decision 10 like any state. With ``only_asked`` (the
+    owner's asked round, 0.96.6) only the asked states fold: a state due but not asked keeps its shares, unfolded and
+    listed open, for the ordinary round right after.
 
     Plain data in and out (:mod:`~threetears.core.process_workers`): names, versions and counts, never rows.
 
@@ -5458,6 +6451,16 @@ def fold_round(
         version as they are (:func:`_ranged_part`); one that cannot be cut is answered back as folded ``unranged``,
         never published
     :ptype ranging: tuple
+    :param asked_at: each table's asked states that carry a bar (a copy's wait's generation), and the bar; an asked
+        state not named here is folded whatever the full holds
+    :ptype asked_at: tuple
+    :param only_asked: fold the asked states alone, whatever else is due
+    :ptype only_asked: bool
+    :param fold_step: folds one due state into its new part (``root, table, scope, part, shares``) and says how
+        (``"written"`` or ``"reused"``); None, as every caller in this package passes, is the round's own fold. It
+        exists so a test can fold a state of a hand-built full whose files are not on the volume, and see what the
+        round does with the part it gets back, without reaching a private
+    :ptype fold_step: Callable | None
     :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
         state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
         rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
@@ -5475,9 +6478,10 @@ def fold_round(
     for table, file, token in committed:
         # a cleared prefix reaches the states the full holds of the table, each counted at its part's size
         held = current.tables.get(table) if current is not None else None
-        sizes = {part.scope: (base / part.file).stat().st_size for part in held.parts} if held is not None else {}
+        # a part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's side bytes from its manifest
+        sizes = {part.scope: part.fold_bytes(base) for part in held.parts} if held is not None else {}
         if held is not None:
-            full_bytes[table] = sum(sizes.values())
+            full_bytes[table] = sum(sizes.values()) + sum(_stored_beside(base, part) for part in held.parts)
         shares.extend(_shares(base, config[table], file, token, sizes))
     renewed: tuple[str, ...] = ()
 
@@ -5533,21 +6537,28 @@ def fold_round(
             by_state.setdefault((share[0], share[1]), []).append(share)
     tables_now = dict(current.tables)
     outside_of = dict(outside)
-    forced_of = {table: frozenset(scopes) for table, scopes in forced}
+    # an ask the full read above already answers is left out (0.96.6): asked again while a round folded the same
+    # states, it would rewrite them a second time for no one (run 15: 473 s of a 686 s round, _unmet_asks)
+    forced_of = _unmet_asks(current, forced, asked_at, shares)
     folded: list[tuple[str, str | None, str, int]] = []
     folded_shares: set[_Share] = set()
     named_parts: list[str] = []
     for (table, scope), state_shares in by_state.items():
         entry = tables_now[table]
         part = next((p for p in entry.parts if p.scope == scope), None)
-        held_bytes = (base / part.file).stat().st_size if part is not None else 0
+        # decision 10 against the part's fold bytes: an old-form part's whole file (a stat), a pieces-2 part's side
+        # bytes from its manifest, the same number its whole file would have, nothing on the volume read (order 8d)
+        held_bytes = part.fold_bytes(base) if part is not None else 0
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
         asked = forced_of.get(table, frozenset())
-        if not due and scope not in asked and _EVERY_STATE not in asked:
+        was_asked = scope in asked or _EVERY_STATE in asked
+        if not was_asked and (only_asked or not due):
             continue
-        new_part, how = _fold_state(base, config[table], scope, part, state_shares)
+        new_part, how = (_fold_state if fold_step is None else fold_step)(
+            base, config[table], scope, part, state_shares
+        )
         if how == "reused":
-            named_parts.append(new_part.file)
+            named_parts.append(new_part.whole_file)
         tables_now[table] = FullTable(
             version=_newest(table, [entry.version, new_part.version]),
             parts=tuple(p for p in entry.parts if p.scope != scope) + (new_part,),
@@ -5684,6 +6695,97 @@ def _outside_reach(base: Path, table: Folding, files: Sequence[str], entry: Full
     return frozenset(reached)
 
 
+def _unmet_asks(
+    current: FullManifest,
+    forced: Sequence[tuple[str, Sequence[str]]],
+    asked_at: Sequence[tuple[str, Sequence[tuple[str, str]]]],
+    shares: Sequence[_Share],
+) -> dict[str, frozenset[str]]:
+    """each table's asked states the current full does not already answer (0.96.6, :meth:`DeltaFolds.fold_states`):
+    a state asked with no bar always; one asked with a bar unless :func:`_ask_met`. Function-local to the round.
+
+    :param current: the full the round read
+    :ptype current: FullManifest
+    :param forced: each table's asked states, as scopes
+    :ptype forced: Sequence
+    :param asked_at: each table's asked states with a bar, and the bar
+    :ptype asked_at: Sequence
+    :param shares: the shares the round carries, the full's own already left out: the changes told it does not hold
+    :ptype shares: Sequence
+    :return: each table's states the round folds whatever their share
+    :rtype: dict[str, frozenset[str]]
+    """
+    bar_of = {(table, scope): at for table, held in asked_at for scope, at in held}
+    unmet: dict[str, frozenset[str]] = {}
+    for table, scopes in forced:
+        entry = current.tables.get(table)
+        # what a fold of the ask would mark its part current to (_current_parts): the table's version, or a newer
+        # change of it told
+        told = (entry.version, *(share[3] for share in shares if share[0] == table)) if entry is not None else ()
+        kept = frozenset(
+            scope
+            for scope in scopes
+            if entry is None or not _ask_met(entry, scope, bar_of.get((table, scope), ""), told)
+        )
+        if kept:
+            unmet[table] = kept
+    return unmet
+
+
+def _ask_met(entry: FullTable, scope: str, at: str, told: Sequence[str]) -> bool:
+    """whether the full's ``entry`` already answers an ask for ``scope`` at ``at``: its part (the table's version for
+    a state with no part; every part and the table's for :data:`_EVERY_STATE`, the floor a copy judges the table's
+    full by) is past ``at``, or at ``at`` with neither the table's version nor a change of it told past it.
+
+    Why not "at or past" alone: a copy whose wait is not inclusive (a slice stage past its bound,
+    ``CopyFollower._wait_for_reload`` with no token) needs a full past its bar, and the fold marks an asked part current
+    to the table's version or its newest change told, whichever is newer (:func:`_current_parts`): with either past
+    the bar, folding the ask moves the part past it, and leaving it out would leave that copy waiting. With neither, a
+    fold would leave the part where it is, so leaving the ask out loses nothing. An empty bar, or one no count orders
+    against the full's, is never met.
+
+    :param entry: the table's entry in the current full
+    :ptype entry: FullTable
+    :param scope: the state asked, as a scope, or :data:`_EVERY_STATE`
+    :ptype scope: str
+    :param at: the ask's bar
+    :ptype at: str
+    :param told: the table's version in the full and the generations of its changes told and not yet in the full
+    :ptype told: Sequence[str]
+    :return: whether it is met
+    :rtype: bool
+    """
+    asked = split_generation_token(at) if at else None
+    if asked is None:
+        return False
+    if scope == _EVERY_STATE:
+        versions = [entry.version, *(part.version for part in entry.parts)]
+    else:
+        part = next((p for p in entry.parts if p.scope == scope), None)
+        versions = [part.version if part is not None else entry.version]
+    for version in versions:
+        held = split_generation_token(version)
+        if held is None or held[0] != asked[0] or held[1] < asked[1]:
+            return False
+        if held[1] == asked[1] and any(not _counted_by(token, held) for token in told):
+            return False
+    return True
+
+
+def _counted_by(token: str, held: tuple[str, int]) -> bool:
+    """whether ``token`` is of ``held``'s incarnation and at or before its count (one that is not orders past it).
+
+    :param token: a generation token
+    :ptype token: str
+    :param held: an (incarnation, count)
+    :ptype held: tuple[str, int]
+    :return: whether it is
+    :rtype: bool
+    """
+    parsed = split_generation_token(token)
+    return parsed is not None and parsed[0] == held[0] and parsed[1] <= held[1]
+
+
 def _current_parts(
     tables: dict[str, FullTable],
     forced: Mapping[str, frozenset[str]],
@@ -5750,8 +6852,9 @@ def _current_parts(
 
 
 def _full_bytes(base: Path, manifest: FullManifest, tables: Collection[str]) -> tuple[tuple[str, int], ...]:
-    """each of ``tables``' bytes in ``manifest``: the sizes of the parts it names, in a worker process (never the loop).
-    A part already gone (a later round's delete) counts as nothing.
+    """each of ``tables``' bytes in ``manifest``: the sizes of the parts it names, in a worker process (never the loop):
+    an old-form part's whole file (a stat), a pieces-2 part's side and store pieces from its manifest (no stat). A part
+    already gone (a later round's delete) counts as nothing.
 
     :param base: the delta files' root
     :ptype base: Path
@@ -5770,11 +6873,31 @@ def _full_bytes(base: Path, manifest: FullManifest, tables: Collection[str]) -> 
         total = 0
         for part in entry.parts:
             try:
-                total += (base / part.file).stat().st_size
+                total += part.fold_bytes(base) + _stored_beside(base, part)
             except FileNotFoundError:  # NOSILENT: a part a later round deleted holds no bytes on the volume
                 continue
         sized.append((table, total))
     return tuple(sized)
+
+
+def _stored_beside(base: Path, part: FullPart) -> int:
+    """the bytes a part holds on the volume beside its fold files, for the volume gauge: a pieces-2 part's store
+    pieces, from its manifest (no stat); nothing for an old-form part, whose whole file alone the gauge has counted.
+
+    A pieces-2 part's keep and newest index files are not counted: the manifest holds no bytes for them, and a stat
+    of each would put back a stat per part (order 8d). They are small beside the pieces (GUESS, build plan section G:
+    at most ~3 MB a state).
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param part: the part
+    :ptype part: FullPart
+    :return: the bytes
+    :rtype: int
+    """
+    if part.file is not None:
+        return 0
+    return part.store_bytes(base)
 
 
 def _one_incarnation(token: str, other: str) -> bool:
@@ -6029,11 +7152,15 @@ def _fold_state(
                 prefixes=tuple(_cleared_prefixes(delta)),
             )
         )
-    held = schema.empty_table() if part is None else _held_rows(root / part.file, table.columns).cast(schema)
     version = shares[-1][3]
     if part is not None and not across:
         # refused across a reset: the part and the delta must be of one incarnation
         _newest(table.name, [part.version, version])
+    if part is not None and part.layout == PIECES_2_LAYOUT:
+        # decision 59: a state written as pieces is folded by the pieces its change reaches, never whole (it has no
+        # whole file). An old-form state keeps the whole-state fold below until its conversion (order 9d)
+        return _fold_pieces(root, table, scope, part, deltas, schema, version), "written"
+    held = schema.empty_table() if part is None else _held_rows(root / part.whole_file, table.columns).cast(schema)
     folded = fold_delta_tables(
         table.key, held, deltas, {field.name: field.type for field in schema}, instants=table.instants
     )
@@ -6064,6 +7191,573 @@ def _fold_state(
     return part, "written"
 
 
+def _fold_pieces(
+    root: Path,
+    table: Folding,
+    scope: str | None,
+    part: FullPart,
+    deltas: Sequence[DeltaTable],
+    schema: Any,
+    version: str,
+) -> FullPart:
+    """one state written as pieces (``volume_fulls.PIECES_2_LAYOUT``) folded by the pieces its change reaches
+    (decision 59, a full is the previous full plus what was added; the stable cut, ``full_pieces``). In the round's
+    worker process.
+
+    **Why.** Run 15 (2026-12-07): an asked fold rewrote every whole state of ``lsf_projections``, 33-45 s per million
+    rows, 8-11 minutes at 10-12 million rows, and nothing else was published meanwhile: the cost followed the state,
+    not the change. Here it follows the change:
+
+    1. the change's runs (its rows' and delete markers', and each run a cleared prefix names; a prefix naming no run
+       reaches every piece, its own reach) are mapped to the state's pieces by each piece's run list, read from its
+       side file's footer (``full_pieces.reach``, ``volume_fulls.pieces_of``): a run no list names is new, a piece
+       of its own whatever its number;
+    2. only the reached pieces' side files are read, and the deltas folded onto their rows (``fold_delta_tables``);
+    3. the keep rule settles the change against the state's keep index (``DeltaKeepRule.settle``: the index renewed,
+       and the rows the change lets go named). Its ``held`` reader answers from the folded rows and, for a run in a
+       piece the change did not reach, from that piece's side file alone. The pieces holding let-go runs join the
+       reached ones (read, the let-go rows taken out by ``DeltaKeepRule.kept``, rewritten); a piece only read for
+       ``held`` is named as it was;
+    4. each run's rows, store bytes and newest time after the change are planned (``full_pieces.plan``, its young
+       horizon the rule's ``young_seconds``); a piece the plan's merge takes is read too (its side file only);
+    5. the state's newest index is renewed from the change (``full_newest.renew_newest``: rows put in and taken out,
+       the let-go ones among them, and a look only for a group whose newest was taken out);
+    6. the written pieces' side and store files are written, with the renewed newest and keep indexes
+       (``volume_fulls.write_state_pieces``, each piece's store rows computed from its own rows: computed columns are
+       row-local or within a run, held at configuration), and every other piece is named as it was, its files
+       untouched.
+
+    Because the rule is monotone, settling from the previous full plus the change keeps exactly the rows its
+    whole-state ``keep`` keeps over every row (``delta_keep``'s contract), without reading the state.
+
+    One log line a state says what it cost: pieces and bytes read and written, the pieces read for ``held`` and for
+    the let-go rows, and the seconds.
+
+    A rule with no per-change form is refused at configuration (:class:`FoldedTable`) and again here, never folded
+    whole; a part of a rule that lets rows go that names no keep index is refused too (its index is built at its
+    conversion, order 9d, never by reading the state here). A state the change leaves no row of becomes an empty part,
+    as an emptied state was before.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str | None
+    :param part: the state's part, of layout ``pieces-2``
+    :ptype part: FullPart
+    :param deltas: the state's changes since its part, in commit order
+    :ptype deltas: Sequence[DeltaTable]
+    :param schema: the fold's columns and types
+    :ptype schema: pyarrow.Schema
+    :param version: the generation the state is current to after the change
+    :ptype version: str
+    :return: the new part
+    :rtype: FullPart
+    :raises ValueError: for a table not cut by run or of no store schema, a part naming no newest index, a keep rule
+        with no per-change form, a part of a rule that lets rows go naming no keep index, a let-go naming no run, or a
+        version that is not a generation token
+    """
+    started = time.monotonic()
+    if table.runs is None or table.store is None or scope is None or part.part is None or part.newest_index is None:
+        raise ValueError(
+            f"{table.name} {scope}: a {PIECES_2_LAYOUT} part is folded only for a per-run table of a store schema, its "
+            "part and newest index named"
+        )
+    rule = DeltaKeepRule if table.keep is None else table.keep
+    if not has_per_change_form(rule):
+        raise ValueError(
+            f"{table.name} {scope}: a {PIECES_2_LAYOUT} part of a table whose keep rule has no per-change form is "
+            "never folded whole"
+        )
+    if part.keep is None and not _keeps_every_row(table.keep):
+        raise ValueError(
+            f"{table.name} {scope}: a {PIECES_2_LAYOUT} part of a table whose keep rule lets rows go names no keep "
+            "index; it is built when the state is converted, never by reading the state in a fold"
+        )
+    run, time_column = table.runs[0], table.runs[1]
+    columns = list(table.columns)
+    # lowest range first: one small object a piece, each with its run list read from its side file's footer
+    pieces = pieces_of(part, root)
+    # by run list (``design-copy-writes-only-what-changed.md`` section 4, order C11): a run no piece's list names is a
+    # piece of its own whatever its number, so in a newest-first backfill a fold writes the older run's own piece and
+    # never rewrites the held piece whose range it falls in (run 16, 2026-12-07: the covering piece, up to its cap, at
+    # every fold). A state holding a piece written before the list routes by range, as before: such a piece holds
+    # every run in its range, and the plan then keeps ranges apart
+    by_runs = all(piece.runs is not None for piece in pieces)
+    seq = _fold_seq(table, scope, version)
+    sides = {piece.file: piece for piece in part.pieces}  # function-local, read-only: a store file onto its piece
+    place = {piece.file: at for at, piece in enumerate(pieces)}  # function-local, read-only
+    read: dict[int, Any] = {}  # function-local: each piece read (its place in ``pieces``), read once
+
+    def side_rows(at: int) -> Any:
+        if at not in read:
+            read[at] = _side_rows(root, sides[str(pieces[at].file)], columns, schema)
+        return read[at]
+
+    changed = _change_runs(table, scope, deltas, pieces)
+    reached = full_pieces.reach(pieces, changed, by_runs=by_runs)
+    held_pieces = [side_rows(at) for at in reached.touched]
+    held = pa.concat_tables(held_pieces) if held_pieces else schema.empty_table()
+    folded = fold_delta_tables(
+        table.key, held, deltas, {field.name: field.type for field in schema}, instants=table.instants
+    )
+    # the keep rule, per change: settled against the state's keep index, the state's rows read only through ``held``
+    index = None if part.keep is None else _read_ipc(root / part.keep).replace_schema_metadata(None)
+    asked: list[int] = []  # function-local: the pieces read for ``held`` alone, counted for the step's log line
+    settled = rule.settle(
+        index,
+        _written_rows(table, folded, deltas),
+        _removed(table, scope, schema, folded, deltas),
+        partial(_held_of, folded, run, pieces, frozenset(reached.touched), side_rows, asked),
+    )
+    let_go = settled.let_go if settled.let_go is not None and settled.let_go.num_rows else None
+    before, after = held, folded
+    extra: tuple[int, ...] = ()  # the places of the pieces read and rewritten for let-go rows alone
+    if let_go is not None:
+        if run not in let_go.column_names:
+            raise ValueError(f"{table.name} {scope}: its keep rule let rows go naming no {run!r}: no piece holds them")
+        # the pieces holding a let-go run join the reached ones: every let-go row lies in its run's piece (the run is
+        # one of the columns it is matched on), and no other piece is read for it. A piece the change did not reach
+        # is unchanged by it, so its side rows are its rows before and after the change
+        first = frozenset(reached.touched)
+        reached = full_pieces.reach(
+            pieces, np.concatenate([changed, _run_numbers(let_go.column(run))]), by_runs=by_runs
+        )
+        extra = tuple(at for at in reached.touched if at not in first)
+        if extra:
+            others = [side_rows(at).cast(folded.schema) for at in extra]
+            before = pa.concat_tables([held.cast(folded.schema), *others])
+            after = pa.concat_tables([folded, *others])
+    kept_rows = rule.kept(after, let_go)
+    # a run's store bytes judged from the part's own store bytes a row (its manifest, nothing read): the scale the
+    # kept pieces' bytes are on (``pieces_of``: their store files' bytes), so the planner compares like with like
+    per_row = part.store_bytes(root) / max(part.rows, 1)
+    planned = full_pieces.plan(
+        part.part, reached, _held_runs(kept_rows, run, time_column, per_row), rule.young_seconds, seq=seq
+    )
+    merged = [side_rows(place[piece.file]) for piece in planned.merged_in]
+    added, removed = _added_removed(table, before, kept_rows, deltas, gone=let_go is not None)
+    renewal = renew_newest(
+        _read_ipc(root / part.newest_index).replace_schema_metadata(None),
+        added,
+        removed,
+        _pieces_table(pieces),
+        lambda at, _groups: side_rows(at),
+        table.key,
+        table.runs,
+    )
+    new_part = write_state_pieces(
+        root,
+        table.name,
+        scope,
+        version,
+        pa.concat_tables([kept_rows, *merged]) if merged else kept_rows,
+        planned,
+        part=part.part,
+        previous=part,
+        key=table.key,
+        runs=table.runs,
+        stored=table.stored,
+        newest=renewal.index,
+        keep=settled.index,
+    )
+    if new_part is None:
+        # the change left the state no row: an empty part, as an emptied state's was before
+        new_part = write_full_part(
+            root,
+            table.name,
+            scope,
+            kept_rows.select(columns),
+            version,
+            key=table.key,
+            scope_column=table.scope_column,
+            runs=table.runs,
+            stored=table.stored,
+        )
+    before_files = frozenset(piece.file for piece in part.pieces)
+    fresh = [piece for piece in new_part.pieces if piece.file not in before_files]
+    log.info(
+        "a state was folded by the pieces its change reaches",
+        extra={
+            "extra_data": {
+                "table": table.name,
+                "scope": scope,
+                "pieces": len(new_part.pieces),
+                "pieces_read": len(read),
+                "bytes_read": sum(int(sides[str(pieces[at].file)].side_bytes or 0) for at in read),
+                "pieces_held": len(asked),
+                "pieces_let_go": len(extra),
+                "rows_let_go": after.num_rows - kept_rows.num_rows,
+                "looks": renewal.reads,
+                "pieces_written": len(fresh),
+                "bytes_written": sum(int(piece.bytes or 0) + int(piece.side_bytes or 0) for piece in fresh),
+                "rows_written": sum(piece.rows for piece in fresh),
+                "pieces_kept": len(planned.kept),
+                "pieces_dropped": len(planned.dropped),
+                "pieces_merged": len(planned.merged_in),
+                "seconds": round(time.monotonic() - started, 3),
+            }
+        },
+    )
+    return new_part
+
+
+def _keeps_every_row(rule: type[DeltaKeepRule] | None) -> bool:
+    """whether a table's keep rule keeps every row: none, or one that overrides none of ``keep``, ``index`` and
+    ``settle`` (the base's answers: no index, nothing let go).
+
+    :param rule: the rule
+    :ptype rule: type[DeltaKeepRule] | None
+    :return: whether it does
+    :rtype: bool
+    """
+    if rule is None:
+        return True
+    return not any(
+        name in vars(base)
+        for base in rule.__mro__
+        if base is not DeltaKeepRule and base is not object
+        for name in ("keep", "index", "settle")
+    )
+
+
+def _side_rows(root: Path, piece: FullPiece, columns: Sequence[str], schema: Any) -> Any:
+    """one piece's rows in the fold's columns: its side file, read whole (one piece, at most its cap), its checksum
+    verified first.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param piece: the piece, of a ``pieces-2`` part
+    :ptype piece: FullPiece
+    :param columns: the table's columns
+    :ptype columns: Sequence[str]
+    :param schema: the fold's columns and types
+    :ptype schema: pyarrow.Schema
+    :return: its rows
+    :rtype: pyarrow.Table
+    """
+    return _read_ipc(root / str(piece.side)).select(list(columns)).replace_schema_metadata(None).cast(schema)
+
+
+def _change_runs(table: Folding, scope: str, deltas: Sequence[DeltaTable], pieces: Sequence[Any]) -> Any:
+    """the runs one state's change reaches: its rows' and delete markers' runs (the run column is in the key), each
+    run a prefix it clears names, and, for a prefix of this state naming no run, a run of every piece (such a prefix
+    reaches the whole state): the first its run list names, or, for a piece with no list, its range's first. A piece's
+    range is no longer its runs (ranges may overlap, a rewritten piece keeps its range as its runs thin), so its
+    range's first may be a run it does not hold, or one another piece holds. NumPy, never a Python object a row.
+
+    :param table: the table, cut by run
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str
+    :param deltas: the state's changes
+    :ptype deltas: Sequence[DeltaTable]
+    :param pieces: the state's pieces (``full_pieces.Piece``)
+    :ptype pieces: Sequence[Piece]
+    :return: the runs, repeats and all
+    :rtype: numpy.ndarray
+    """
+    assert table.runs is not None  # noqa: S101 -- asked only of a table cut by run
+    run = table.runs[0]
+    found: list[Any] = []  # function-local: one array a delta or prefix
+    for delta in deltas:
+        column = delta.rows.column(run)
+        values = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+        found.append(np.asarray(values.to_numpy(zero_copy_only=False), dtype=np.int64))
+        for prefix in delta.prefixes:
+            if table.scope_column in prefix and table.scope_of(prefix[str(table.scope_column)]) != scope:
+                continue  # another state's
+            if run in prefix:
+                found.append(np.asarray([int(prefix[run])], dtype=np.int64))
+            else:
+                found.append(np.fromiter((_a_run_of(piece) for piece in pieces), np.int64, len(pieces)))
+    return np.concatenate(found) if found else np.empty(0, dtype=np.int64)
+
+
+def _a_run_of(piece: Any) -> int:
+    """one run a piece holds (``full_pieces.Piece``): the first its run list names, or its range's first for a piece
+    with no list (it holds every run in its range).
+
+    :param piece: the piece
+    :ptype piece: Piece
+    :return: the run
+    :rtype: int
+    """
+    if piece.runs is None or not piece.runs.num_rows:
+        return int(piece.first)
+    return int(piece.runs.column("run")[0].as_py())
+
+
+def _fold_seq(table: Folding, scope: str, version: str) -> int:
+    """the fold's number, which marks the pieces it writes (``full_pieces.plan``'s ``seq``: ``-w<seq>.<ordinal>``):
+    the count of the generation the state is current to after the change. A state's folds move its generation on, so
+    no two of its folds share a count within an incarnation, and two pieces of one range keep two names.
+
+    :param table: the table
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str
+    :param version: the generation token after the change
+    :ptype version: str
+    :return: the count
+    :rtype: int
+    :raises ValueError: when the token is not a generation token
+    """
+    parsed = split_generation_token(version)
+    if parsed is None:
+        raise ValueError(f"{table.name} {scope}: a fold's version {version!r} is not a generation token")
+    return parsed[1]
+
+
+def _held_runs(folded: Any, run: str, time_column: str, per_row: float) -> Any:
+    """the runs a fold holds after its change, as the planner takes them (``full_pieces.HELD_COLUMNS``): one row a
+    run, its rows, its store bytes (its rows times ``per_row``) and its newest time in seconds (a null time as -inf,
+    as the piece writer reads it). NumPy over the run column, never a Python object a row.
+
+    :param folded: the reached pieces' rows after the change, and the new runs'
+    :ptype folded: pyarrow.Table
+    :param run: the run column
+    :ptype run: str
+    :param time_column: the run's time column
+    :ptype time_column: str
+    :param per_row: the store bytes a row
+    :ptype per_row: float
+    :return: the runs
+    :rtype: pyarrow.Table
+    """
+    column = folded.column(run)
+    values = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
+    numbers = np.asarray(values.to_numpy(zero_copy_only=False), dtype=np.int64)
+    distinct, inverse = np.unique(numbers, return_inverse=True)
+    inverse = np.asarray(inverse, dtype=np.int64).reshape(-1)
+    counts = np.bincount(inverse, minlength=len(distinct)).astype(np.int64)
+    seconds = np.array(
+        pc.fill_null(instant_seconds(folded.column(time_column)), -np.inf).to_numpy(zero_copy_only=False),
+        dtype=np.float64,
+    )
+    seconds[np.isnan(seconds)] = -np.inf
+    at = np.full(len(distinct), -np.inf)
+    np.maximum.at(at, inverse, seconds)
+    return pa.table(
+        {
+            "run": pa.array(distinct, pa.int64()),
+            "rows": pa.array(counts, pa.int64()),
+            "bytes": pa.array(np.ceil(counts * per_row).astype(np.int64), pa.int64()),
+            "at": pa.array(at, pa.float64()),
+        }
+    )
+
+
+def _written_texts(table: Folding, deltas: Sequence[DeltaTable]) -> Any:
+    """every key a change writes or deletes, each once, as its joined key text (``joined_key_texts``): what the fold
+    matches a state's rows against the change by, as ``fold_delta_tables`` matches keys.
+
+    :param table: the table
+    :ptype table: Folding
+    :param deltas: the change
+    :ptype deltas: Sequence[DeltaTable]
+    :return: the texts; None when the change writes and deletes no key (it only clears prefixes)
+    :rtype: pyarrow.Array | None
+    """
+    key = table.key
+    changed = [key_text_table(delta.rows, key, table.instants) for delta in deltas if delta.rows.num_rows]
+    return pc.unique(joined_key_texts(pa.concat_tables(changed), key)) if changed else None
+
+
+def _written_rows(table: Folding, folded: Any, deltas: Sequence[DeltaTable]) -> Any:
+    """the change's live rows as the state holds them after it (``DeltaKeepRule.settle``'s ``written``): the folded
+    rows of every key the change writes or deletes, so a key deleted and not written again is not among them.
+
+    :param table: the table
+    :ptype table: Folding
+    :param folded: the reached pieces' rows after the change, with the new runs'
+    :ptype folded: pyarrow.Table
+    :param deltas: the change
+    :ptype deltas: Sequence[DeltaTable]
+    :return: the rows, the table's columns, one a key
+    :rtype: pyarrow.Table
+    """
+    written = _written_texts(table, deltas)
+    if written is None:
+        return folded.slice(0, 0)
+    return folded.filter(
+        pc.is_in(joined_key_texts(key_text_table(folded, table.key, table.instants), table.key), value_set=written)
+    )
+
+
+def _removed(table: Folding, scope: str, schema: Any, folded: Any, deltas: Sequence[DeltaTable]) -> Removed:
+    """what one state's change removed (``DeltaKeepRule.settle``'s ``removed``): the keys its delete markers name that
+    it did not write again (one row a key, those the folded rows no longer hold), and each prefix of this state it
+    clears, as the delta files name them. Arrow, never a Python object a key.
+
+    :param table: the table
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str
+    :param schema: the fold's columns and types
+    :ptype schema: pyarrow.Schema
+    :param folded: the reached pieces' rows after the change, with the new runs'
+    :ptype folded: pyarrow.Table
+    :param deltas: the change
+    :ptype deltas: Sequence[DeltaTable]
+    :return: the removed keys and prefixes
+    :rtype: Removed
+    """
+    key = list(table.key)
+    key_schema = pa.schema([schema.field(column) for column in key])
+    marked = [
+        delta.rows.filter(pc.fill_null(delta.deleted, False)).select(key).cast(key_schema)
+        for delta in deltas
+        if delta.rows.num_rows
+    ]
+    keys = pa.concat_tables(marked) if marked else key_schema.empty_table()
+    if keys.num_rows:
+        texts = joined_key_texts(key_text_table(keys, key, table.instants), key)
+        # each key once: the first of each run of equal texts in sorted order, in Arrow
+        order = pc.sort_indices(texts)
+        ordered = texts.take(order)
+        first = pa.concat_arrays([pa.array([True]), pc.not_equal(ordered.slice(1), ordered.slice(0, len(ordered) - 1))])
+        keys, texts = keys.take(order.filter(first)), ordered.filter(first)
+        live = joined_key_texts(key_text_table(folded, key, table.instants), key)
+        keys = keys.filter(pc.invert(pc.is_in(texts, value_set=live)))
+    prefixes = tuple(
+        prefix
+        for delta in deltas
+        for prefix in delta.prefixes
+        if table.scope_column not in prefix or table.scope_of(prefix[str(table.scope_column)]) == scope
+    )
+    return Removed(keys=keys, prefixes=prefixes)
+
+
+def _held_of(
+    folded: Any,
+    run: str,
+    pieces: Sequence[Any],
+    touched: frozenset[int],
+    side_rows: Callable[[int], Any],
+    asked: list[int],
+    runs: Any,
+) -> Any:
+    """the keep rule's ``held`` reader (``DeltaKeepRule.settle``): the state's rows of the runs named, as the change
+    leaves them, before its let-go. A run the change reached (or a new run) is answered from the folded rows; a run of
+    a piece the change did not reach from that piece's side file alone, which the change left as it was. Only the
+    pieces holding a run asked are read: those whose run list names one, or, for a piece with no list, whose range
+    holds one (ranges may overlap: a wide piece's range may hold a run another piece holds). Each is noted in
+    ``asked`` (the fold's own, function-local).
+
+    :param folded: the reached pieces' rows after the change, with the new runs'
+    :ptype folded: pyarrow.Table
+    :param run: the run column
+    :ptype run: str
+    :param pieces: the state's pieces, lowest range first (``full_pieces.Piece``)
+    :ptype pieces: Sequence[Piece]
+    :param touched: the places of the pieces the change reached
+    :ptype touched: frozenset[int]
+    :param side_rows: a piece's side rows by its place, read once a fold
+    :ptype side_rows: Callable[[int], pyarrow.Table]
+    :param asked: the places read for ``held`` alone, added to
+    :ptype asked: list[int]
+    :param runs: the runs the rule asks for
+    :ptype runs: pyarrow.Array
+    :return: their rows, the folded rows' columns
+    :rtype: pyarrow.Table
+    """
+    numbers = _run_numbers(runs)
+    named = pa.array(numbers, pa.int64()).cast(folded.schema.field(run).type)
+    found = [folded.filter(pc.is_in(folded.column(run), value_set=named))]
+    for at, piece in enumerate(pieces):
+        if piece.runs is None:
+            holds = (numbers >= piece.first) & (numbers <= piece.last)
+        else:
+            holds = np.isin(numbers, np.asarray(piece.runs.column("run").to_numpy(zero_copy_only=False), np.int64))
+        if at in touched or not bool(holds.any()):
+            continue
+        if at not in asked:
+            asked.append(at)
+        rows = side_rows(at)
+        found.append(rows.filter(pc.is_in(rows.column(run), value_set=named)).cast(folded.schema))
+    return pa.concat_tables(found)
+
+
+def _run_numbers(values: Any) -> Any:
+    """run numbers (an Arrow column or array) as distinct NumPy int64s, ascending; never a Python object a run.
+
+    :param values: the runs
+    :ptype values: pyarrow.Array | pyarrow.ChunkedArray
+    :return: the runs
+    :rtype: numpy.ndarray
+    :raises ValueError: when a run is null
+    """
+    numbers = values.combine_chunks() if isinstance(values, pa.ChunkedArray) else values
+    if numbers.null_count:
+        raise ValueError("a run asked or let go is null")
+    return np.unique(np.asarray(numbers.to_numpy(zero_copy_only=False), dtype=np.int64))
+
+
+def _added_removed(
+    table: Folding, held: Any, folded: Any, deltas: Sequence[DeltaTable], *, gone: bool = False
+) -> tuple[Any, Any]:
+    """the rows a change puts in and takes out of a state, as its newest index is renewed from them
+    (``full_newest.renew_newest``): put in, the folded rows of every key the change writes; taken out, the held rows
+    of every key it writes or deletes and every held row under a prefix it clears, and with ``gone`` every held row
+    the folded rows no longer hold (the rows the keep rule let go). A key in both is a rewrite. Keys matched by their
+    texts, as the fold matches them (``fold_delta_tables``).
+
+    :param table: the table
+    :ptype table: Folding
+    :param held: the rows the fold read before the change
+    :ptype held: pyarrow.Table
+    :param folded: the same rows after it and its let-go, with the new runs'
+    :ptype folded: pyarrow.Table
+    :param deltas: the change
+    :ptype deltas: Sequence[DeltaTable]
+    :param gone: the keep rule let rows go: a held row not in ``folded`` was taken out too
+    :ptype gone: bool
+    :return: ``(added, removed)``
+    :rtype: tuple[pyarrow.Table, pyarrow.Table]
+    """
+    key = table.key
+    prefixes = [prefix for delta in deltas for prefix in delta.prefixes]
+    hit = np.zeros(held.num_rows, dtype=bool)
+    added = folded.slice(0, 0)
+    held_keys = key_text_table(held, key, table.instants)
+    written = _written_texts(table, deltas)
+    if written is not None:
+        named = pc.is_in(joined_key_texts(held_keys, key), value_set=written)
+        hit |= np.asarray(named.to_numpy(zero_copy_only=False), dtype=bool)
+        put = pc.is_in(joined_key_texts(key_text_table(folded, key, table.instants), key), value_set=written)
+        added = folded.filter(put)
+    if prefixes and held.num_rows:
+        hit |= _under_texts(
+            {column: held_keys.column(column) for column in key}, held.num_rows, prefixes, table.instants
+        )
+    if gone and held.num_rows:
+        kept = joined_key_texts(key_text_table(folded, key, table.instants), key)
+        left = pc.is_in(joined_key_texts(held_keys, key), value_set=kept)
+        hit |= ~np.asarray(left.to_numpy(zero_copy_only=False), dtype=bool)
+    return added, held.filter(pa.array(hit))
+
+
+def _pieces_table(pieces: Sequence[Any]) -> Any:
+    """a state's pieces as the newest index's renewal reads them (``full_newest.PIECES_SCHEMA``), one row a piece in
+    the order given: a row's number is the piece's place.
+
+    :param pieces: the pieces (``full_pieces.Piece``)
+    :ptype pieces: Sequence[Piece]
+    :return: the table
+    :rtype: pyarrow.Table
+    """
+    return pa.table(
+        {
+            "first": pa.array([piece.first for piece in pieces], pa.int64()),
+            "last": pa.array([piece.last for piece in pieces], pa.int64()),
+            "at": pa.array([piece.at for piece in pieces], pa.float64()),
+        },
+        schema=PIECES_SCHEMA,
+    )
+
+
 def _ranged_part(root: Path, table: Folding, part: FullPart) -> FullPart | None:
     """one state's part rewritten cut by run (decision 57): its rows read once from its file, written again through
     :func:`~threetears.core.collections.volume_fulls.write_full_part` with the table's key, scope column, runs and store
@@ -6088,7 +7782,7 @@ def _ranged_part(root: Path, table: Folding, part: FullPart) -> FullPart | None:
     if table.runs is None or table.scope_column is None or part.scope is None:
         return None
     try:
-        rows = _held_rows(root / part.file, table.columns)
+        rows = _held_rows(root / part.whole_file, table.columns)
         new_part = write_full_part(
             root,
             table.name,

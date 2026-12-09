@@ -174,6 +174,19 @@ the browser.
     errno (EIO, ESTALE, a mount gone) is not the file's damage: the round keeps every file and takes decision 28's
     doubling wait. Copies are unchanged: one that finds the file unreadable waits for it and asks, as above, and
     reloads from the full the recovery publishes.
+    **Amended 2026-12-07: the held cap counts only what a wait adds.** While a table waits for a file, the changes
+    heard of it are held in Arrow, and past `HELD_WHILE_WAITING_CAP` (500,000) it stops holding and waits for the
+    writer's next full. The count is the changes heard since the wait began and still held (the keys a pass put back
+    for a load's states, when fewer), never the backlog pending before the wait: that was in memory with or without the
+    wait, and the cap bounds what a wait adds, which grows with no end only if its file never comes. Before (0.96.1),
+    a pass set the count to every key it put back for a load's states, which for an LSF load naming every state was
+    the table's whole backlog: in local run 15 all 9 cap trips came 0-22 s into a wait with 518k-1.58M counted, while
+    at most 122k keys were heard during any wait, and each asked for a full it never needed.
+    **Amended 2026-12-07: a load's intent told after its confirm begins no wait.** The registry may apply a load's
+    confirming record before its intent (the writer's own apply, then the walk). The copy keeps each file a later record
+    applied while no wait stood, one entry a load, until the intent is heard (it then begins no wait) or the registry's
+    mark passes the confirm's epoch (no record before it is told after). In run 15, 15 intents came after their confirm;
+    one wait was 51.7 s, one ran into a cap trip.
 30. **Which pods may send and serve recreate requests is a per-pod registry setting, like `object_store`.** A tool pod
     row gains a `delta_files` opt-in (a migration, and an `aibots tool-pod` command to turn it on, run by reports'
     provisioning); the hub carries it into the pod's NATS login, and 3tears' `build_permissions` grants the
@@ -275,6 +288,17 @@ the browser.
     (decision 51's exception, 2026-12-03). The confirm path is otherwise unchanged. Each of the process's capped holds of its own saves (orphans,
     files awaiting their record, records saying a load landed nothing, files of such loads held for the fold) logs at
     WARNING and counts (`delta_files_own_saves_let_go_total{held}`) every name it lets go past its bound.
+    **Amended 2026-12-05 (0.96.6): a prefix delete whose commit did not land tells no copy.** A caller's transaction
+    that deleted key prefixes of a table that opts in to delta files is settled by what came of its commit
+    (`CommitOutcome`). Did not land (its body raised, or the database refused the COMMIT with its own error): L3 holds
+    nothing it wrote and no record is written, so no copy is told, nothing advances, and only this process's own cached
+    rows under the prefixes are dropped. In doubt (a lost reply, a timeout): on a pod, or with no generation source, the
+    same; a pod's broker records the commit, naming its file, if it landed, and every copy applies it from that record;
+    with no source, even a commit that landed tells no copy. On a direct pool, which writes its own records, a commit in
+    doubt is settled as before: copies are told the prefixes and reload their states from the next full, so a change
+    that landed is never missed. **Why** (run 2 of 2026-12-05): a run-marker transaction timed out after 7 s and rolled
+    back; its settle sent the prefixes to every copy as a record naming no file, and the writer's own copy refused all
+    52 and reloaded 52 states, 5,185,587 rows, for 0 rows changed; its apply worker died twice.
 44. **A bulk load writes its intent before its first commit** (Pace, 2026-11-23). The hub writes the unconfirmed
     record, naming the file and the hub instance, before it commits any rows, and the confirmed record once the load
     finishes. A hub that crashes mid-load leaves the intent behind. The writer confirms it (decision 43) only once the
@@ -288,8 +312,8 @@ the browser.
     handed to the ledger thread; the L1 fence and write buffer hold packed key runs; the LangGraph saver's bypassed L2
     keys and the git change set's index are append-only immutable chunks. Existing 3tears pieces are reused before
     anything new (`ObjectResolutionCache`, `KeyedTaskRegistry`).
-46. **The rule's scope is state that is shared or outlives its call** (Pace, 2026-11-24): "I never wanted to restrict
-    function local use of them, those are safe, but everything else that isn't is where we need to fix." A dict, set,
+46. **The rule's scope is state that is shared or outlives its call** (Pace, 2026-11-24): function-local use is
+    safe and was never meant to be restricted; everything else is what needs fixing. A dict, set,
     list or deque built and changed inside one function, or inside an object that never outlives the call that made
     it (a per-call builder, a CLI report filled by its helpers), is allowed. Everything else, attributes of long-lived
     objects, module state, class-body fields, anything another coroutine or thread can reach, is changed only by
@@ -313,8 +337,8 @@ the browser.
     `core/testing` and `evals` (nothing serving imports them); the hub's five operator CLIs; reports' 44 operator,
     preview and CLI modules (36 ops modules `pod.serve` imports stay in); the SDK's CLI-only, devx-only and testing
     modules.
-50. **The recovery that recreates bad files also detects no files** (Pace, 2026-11-24: "something needs to check for
-    the files and create them if they are not there"). A local burst replay started a pod on an empty volume while L3
+50. **The recovery that recreates bad files also detects no files** (Pace, 2026-11-24: something must check for the
+    files and create any that are missing). A local burst replay started a pod on an empty volume while L3
     held the data; its first load had nothing new to write, never began a write, so the fold (started at a write's
     first begin, decision 24 and the 11-23 audit) never rebuilt the full, and every copy waited for ever. Now a copy
     whose volume's full lacks a table asks the writer through decision 29's request (`{"table", "want": "full"}`,
@@ -328,8 +352,8 @@ the browser.
     `no_writer` of its wait starts the pod's load as the self-check asks it (`writer_holding.PodRecreate`,
     `RefreshService.load_for_full`), once per wait and never when a load runs or is queued, beside the copy's look;
     that load's holding check rebuilds the full.
-51. **Delta files are kept by default for reports; deleting them is an option** (Pace, 2026-11-24: "sometimes we might
-    want to delete deltas; it should be an option and we will happen to run in don't-delete mode"). The fold had
+51. **Delta files are kept by default for reports; deleting them is an option** (Pace, 2026-11-24: deleting deltas is
+    sometimes wanted, so it is an option, and reports run in don't-delete mode). The fold had
     deleted each delta the moment a new full covered it, with no input about copies, against decision 21 ("nothing a
     copy needs to catch up then expires"): on the 2026-11-24 replay copies lagging their writer by a median 7.7 s found
     536 files gone, each a lost file, and 91 whole-table reloads of 339k rows followed. Now 3tears' fold takes a
@@ -352,7 +376,7 @@ the browser.
     delete the volume fails (any error but "not there") keeps the file for the next round
     (`delta_fold_deltas_kept_total{why="volume_error"}`); each such delete is counted
     (`delta_fold_landed_nothing_deleted_total{table,retention}`). **How a keeping fold knows where the copies are**
-    (Pace, 2026-12-03: "yes"): a keeping pod's copies beat for their pins (`CopyBeats(marks=False)`, a put each 5 s
+    (approved by Pace, 2026-12-03): a keeping pod's copies beat for their pins (`CopyBeats(marks=False)`, a put each 5 s
     interval and at each pin, never after a change, so no L2 put a change), and each of those puts now says the marks
     the copy held at its last interval. No put is added; a mark said up to an interval late only keeps a file longer.
     A copy older than 0.96.6 says none, so the fold judges `missing_table` and keeps every such file while it runs.
@@ -424,10 +448,11 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     (decision 51's exception, 2026-12-03). **The fallback loads only the touched states** (Pace, 2026-11-25; 3tears
     `work/0950-covered-load`). On `covered`, or a lost file of a commit too big to list, the copy waits for a full
     holding the file's epoch and loads from it only the parts of the states the commit wrote, never the whole table and
-    never L3: the copy's rows of those states leave and the parts' rows go in, in one change staged beside the passes
-    on the reload lane, and every other state stays as the copy holds it. What it heard of those states while it waited
-    at an epoch the part holds is dropped; the rest applies from its files. The table's mark is not moved; the file
-    wait ends, so the held changes apply. **Only on states known complete.** A record named the scopes its writer
+    never L3: the copy's rows of those states leave and the parts' rows go in, staged beside the passes on the reload
+    lane, a group of states at a time (amended 2026-12-05, below), and every other state stays as the copy holds it.
+    What it heard of those states while it waited at an epoch the part holds is dropped; the rest applies from its
+    files. The table's mark is not moved; the file wait ends once every state its commit wrote is reloaded, so the held
+    changes apply. **Only on states known complete.** A record named the scopes its writer
     touched, which nothing tied to the rows written: a record naming a strict subset would leave a copy with the old
     rows of a state it missed. So a commit marks its record's states complete (`EVERY_STATE_NAMED`) only when it reads
     them off its own delta files' rows, every row and delete marker carrying its state (`TableSchema.
@@ -446,9 +471,20 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     change wrote, so a covered or lost file of it, and a refused prefix record (decision 43), reloads from the full only
     the states its prefixes name. It reloads the whole table when a prefix does not name the table's state column or
     the table's key does not hold it. A wait whose states are known and are none ends with nothing reloaded.
+    **Amended 2026-12-05 (0.96.6): the states reload in groups, not in one change.** Each group's parts hold at most
+    `START_SEGMENT_ROWS` rows (250,000) by the manifest, or one state, whichever is larger: a state is never split
+    across groups. Between groups the wait stands, narrowed to the states left, so no pass takes the table, and a state
+    not yet reloaded keeps the rows the copy holds: stale, never missing. A file wait ends only once every state its
+    commit wrote is among those reloaded. A group that fails leaves the wait as it stands, and the next look reloads only
+    the states left. The next group goes on only while the wait standing is the one the last group's swap left: a
+    message heard during that swap (a reset) can replace it, and the groups left were staged from a full judged against
+    the old wait, so a replaced wait is left for the next look to judge with its own full. **Why:** a reports pod back
+    filling `lsf_projections` reloaded 51 states, 5.2-5.7 M rows, as one change; its apply worker passed its 5 GiB and
+    died twice (`ApplyWorkerDied`), and the pod ran out of memory. **Measured after the fix** (2026-12-05, the same
+    back fill): 173 groups, the largest a single state of 648,720 rows; no worker died. Do not merge the groups back.
 55. **AP marks are kept per state; a load is a bounded slice; one failed page never throws a load away** (Pace,
-    2026-11-25: "a load's time tracks the rows it writes, never the point in the night; one slow or failed page never
-    throws away a whole load"). **Before:** one mark per table; one `_PagesFailed` cancelled every state's task and the
+    2026-11-25: a load's time follows the rows it writes, not the point in the night; one slow or failed page never
+    drops a whole load). **Before:** one mark per table; one `_PagesFailed` cancelled every state's task and the
     load committed nothing, so the next load named the whole backlog again, and a backlog grew each load's time with the
     night. **Now:** (a) **Marks per state.** Each report table keeps rows `(<table>#mark, <state>)` (and `#changed` for
     the stamped candidates) beside its `WHOLE_TABLE` row, which is the low-water mark (the oldest state's), read by the
@@ -490,6 +526,10 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     to those whose epoch is below the prefix's delete epoch, and staged as deletes. **The log keeper's restores do not
     pass it:** a restored change carries the prefix epochs (`NotedChange.prefix_epochs`) but the record body the epoch
     source builds from it names none, so a restored run deleted reads as before.
+    **Amended 2026-12-05 (0.96.6): a refused prefix record is never made from a transaction that did not land.** A
+    caller's prefix delete whose commit did not land, or is in doubt on a pod, tells no copy anything (decision 43's
+    amendment of the same date), so no copy refuses a record for it or reloads its states. Only a direct pool's commit
+    in doubt still reaches copies as prefixes naming no file, and they reload those states as above.
 57. **A back fill that meets a swept state's unranged part asks the writer to cut that one part by run** (Pace,
     2026-12-03, 0.96.6). **Before:** a copy's start back fills a per-run table's older runs from the full's parts
     (`CopyFollower._back_fill`). When a newer full swept a part meanwhile, the replan (`_replan`) took the missing runs
@@ -554,6 +594,129 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     need wait. Narrowing it would hold that table's changes heard meanwhile as a table waiting for a delta file does
     (its held changes in Arrow, `HELD_WHILE_WAITING_CAP`, past which the table waits for the writer's next full) while
     the other tables catch up; not built: the bound is the fix.
+58. **A table waiting for its full holds the files it hears, never their keys** (Pace, 2026-12-07, option A of the
+    run-15 diagnosis). **Before:** once a table waited for the writer's full (past `HELD_WHILE_WAITING_CAP`, a reset, a
+    lost or covered file, ...), every key batch heard for it was kept (`_TableState.heard`) with no bound and no count:
+    the cap counts only while a table waits for a file. In local run 15 (2026-12-07) two LSF tables waited 9-12 min for
+    fulls with 0.85-3.8M keys heard; the serving process's live mmapped blocks went from 4 MiB to 2,998 MiB and the pod
+    was killed for memory; each of 51 state swaps also sent every held key to the worker and back.
+    **What is recorded while it waits:** for each change heard with an epoch, only what names it: its epoch (whose
+    record names its delta file) and the states its keys name, one entry an epoch (`_TableState.files_heard`, an
+    immutable mapping replaced whole), with how many keys it named, for the gauge. The batch is let go. A batch's states
+    are read off its keys in the copy's worker past `INLINE_KEYS` (`heard_scopes_job`, as labels already do), inline
+    under it, and inline past it only where the worker could not name it ahead: a batch heard in the drain the wait
+    began in, a run of row messages (at most `_MESSAGES_PER_TURN` a turn), a waited file's keys. That is one drain's
+    batches, at most one load's commits (`LSF_BACKFILL_ROWS`, 720,000 rows), named once, never kept. A batch heard
+    with no epoch names no file: it is kept aside (`_TableState.after_files`) and heard only once every change held by
+    file name is, never ahead of an older one. Memory while waiting is bounded by the files and states heard; the gauge
+    `copy_follower_held_while_waiting_changes` counts the keys they name again and the status's `held_files` the
+    files. The label holds every state the record names, as it held the states of the keys before, so a reader is
+    never told a held state is current.
+    **When the full lands:** each state swaps in as before, a group at a time, with nothing big crossing to the worker.
+    Once the wait ends (its last group, a whole full, or a wait whose states are none), the record is judged by epoch:
+    an epoch whose every state's part in the full holds it (`held_by_full`, by each state's version, or the whole
+    full's floor) is dropped unread. Nothing is read at the landing: one pass over the epochs, metadata only.
+    **A pass at a time after it:** the rest stay held as files. Each pass, before it takes keys, takes the oldest
+    whole files of each table whose key count sums within `PASS_STAGE_KEYS` (250,000), one file at least: a file past
+    the bound alone is taken alone, and the pass stages its scope a slice at a time and applies it once whole, as any
+    scope past the bound. Their records are read (one read of the log), and their delta files' keys read off the volume
+    and judged against the reloaded states (`_past_states`, for a reload of some states) in the copy's worker
+    (`held_files_job`), handed back as Arrow IPC, and heard. A table is taken only once nothing older of it is left to
+    apply (no key heard but those parked behind a write, nothing staged or kept, no wait) and never past its oldest
+    prefix cleared (a clear past a held file waits until that file is heard). So the copy holds at any moment the file
+    entries plus one pass's keys. Why: run 15's table waited 17 min while some 3.8M of its rows were written, fulls 9-11
+    min apart; turned into keys at once at the landing, they were the same pile, only later. No L3 read, no whole read.
+    **A change whose file cannot be had then:** the take stops at it: it and every later epoch stay held by name (their
+    states still held in the label), and the table waits for that file by the existing path (decision 29: the writer is
+    asked to recreate it, the copy looks again; a writer answering `covered` or `recovering` sends the table waiting
+    for the full of those states again, the record kept). The next pass after the file reads takes it. A record the log
+    no longer holds waits as a pass's missing record does (`record_missing`). A record naming no file (an older
+    writer's) gives its keys from its own rows, taken alone.
+    **Ordering:** the record holds only epochs heard after the wait began, and every epoch heard while any is held;
+    what was heard before stays keys and applies first. A full at E holds each epoch at or below E for every state whose
+    part it reloaded at E or later, so those are never read; every other epoch is read from its file once, oldest first,
+    and applied by key ordered by epoch with every other key of its pass (`epoch_plan_of`), so nothing goes backwards.
+    A reset heard while a pass reads its files sends the table waiting again; what was read is heard (older than
+    anything heard since) and judged by the next full. A wait that forgets (a reset, past the held cap) forgets the
+    record with the keys; past the cap, the record's states join the states reloaded (an unnamed state reloads the
+    whole table), as the forgotten keys' do.
+    **Amended 2026-12-07 (Pace, option A of the run-16 diagnosis): every change heard is held by file name, waiting
+    or not.** **Why:** in local run 16 no table waited for a full, yet the serving process grew until the pod was
+    killed. From 07:00 the copy fell behind back-to-back LSF loads (640-720k rows every 1.5-2.4 min, about 330k a
+    minute, against about 280k a minute applied; each load holding all 560 scopes for 80-100 s of each 100-140 s
+    cycle). Every key heard and not applied stayed in `_TableState.heard` as Arrow batches, put back after each take
+    (`_put_back(take.left)`, a select over the worker's reply bytes) and parked behind each write as one joined batch.
+    The backlog reached some 7.8M keys at 08:40 and 11.9M at 08:55; the large-block floor rose 48, 126, 269, 386, 448
+    MiB per 10 minutes from 07:50, then sat at 861 MiB while nothing applied for the last 14 minutes; the time a pass
+    spent before staging grew from 0.1-0.6 s to 2.8-5.4 s with the pile.
+    **What changes:** `_hear` of a table on delta files whose epochs' records name their files keeps one entry an
+    epoch (states, key count) for every change heard, never the keys. The pass reads files after the stamp (so it
+    knows which states a write holds), oldest epoch first across the tables, whole files while their keys and the keys
+    heard already sum within `PASS_STAGE_KEYS` (a file past it alone when nothing else is taken). A state a write in
+    progress holds, or a load's wait holds (`_light_holds`), is left in its file: an epoch every state of which is left
+    is not read at all; one read in part keeps an entry for the states left and their key count (the worker reports
+    them, `held_files_job`'s per-file answer). So no key of a held state is read to be put back or parked. When such a
+    state may apply is unchanged: once the write commits or the wait reads. A change past the generation read before
+    the stamp waits for the next pass (poked), as `later` keys did. Files are read beside a stage kept or topped up, as
+    heard keys always were: one take merges them, each key at its newest epoch.
+    **Clears** order by state: a clear waits only while an older entry may write its states (or an older clear of them
+    waits), and an entry waits only behind a clear that itself waits; a clear named this pass is merged by epoch with
+    what is read beside it, as before. **Keys of no epoch** heard while entries are held wait for the entries at or
+    before the newest held when they were heard (`after_files` keeps that epoch with each batch), not for a moment none
+    is held, which back-to-back loads never give.
+    **The cap** (`HELD_WHILE_WAITING_CAP`, 500,000) still counts keys heard since a wait for a file began
+    (`held_count`, raised in `_hear` whether held by file name or not), never the backlog before it; for a load's
+    wait, a pass lowers it to the keys left of the wait's states (put back, plus the entries that may name them). Its
+    gauge adds the entries' keys only while the table waits for its full. The status's `pending` counts the entries'
+    keys; the pass line names each table's entries and their keys.
+    **What still holds keys:** one pass's keys between the take and the apply; the keys of a file larger than the bound,
+    held back a slice at a time by the deferral (one file); keys a pass put back for a reason the take could not see
+    ahead (a write that began between the pass's two stamp reads, a key whose state is only in its row and not named
+    there, keys of no epoch, a clear's keys of a held state, a failed pass), at most a pass's keys and parked as before;
+    and a waiting table's keys read up to its missing file. None grows with the epochs behind.
+60. **A rebuild reads only kept rows** (2026-12-08; build plan `build-plan-rebuild-reads-only-kept-rows` in
+    reports). **Bottom line:** a rebuild of a feed table now reads a small record of which runs the keep rule keeps,
+    then only those runs' rows, by key. Rows read at a cold start drop from 48.6M to about 16.0M, plus at most about
+    1.1M record rows (run 18 data). If a state's record cannot be trusted, the rebuild refuses and names the command
+    that fills it; it never reads the state whole.
+    **Before:** a rebuild (a lost or empty volume, a newly folded table, a reset) read every row the table holds in
+    L3 and let the keep rule drop most of them in the fold. Run 18: 48.6M rows read at a cold start, about 16.0M of
+    them kept. Run 19: 48,247,186 rows in 1,344.9 s.
+    **What changes:** the product declares two small versioned tables (`keep_record.keep_decisions_schema`,
+    `keep_cover_schema`) and names them in a `KeepRecord`. The decisions hold one row per (state, table, group,
+    model, rule, instant, run), each saying whether the rule keeps that run. They are insert-only: a decision that
+    turns a kept run to let go is a newer version of the same key, and the newest wins. Every LSF load writes its
+    decisions under its own write version, beside its rows. A rule opts in by `version > 0` and four parts:
+    `run_columns`, `runs_of`, `decide` and `kept_prefixes`. Given `DeltaFolds(..., kept_record=...)`, the rebuild of
+    such a table reads, per state: its decisions by the key prefix (state, table); the kept ones at the rule's
+    current version; then the rows of those runs by key (`keyed.prefix_pages.read_prefix_pages_arrow`). The publish
+    step still applies the keep rule to what it read, so the full is exact. Run 18 sizes: 538,566 decisions at rest
+    for the six feeds, 45,231 kept; a load writes 518 to 4,681 new decisions plus 74 to 292 that turn kept to let go,
+    under 1% of its rows. A load finds the decisions it needs by two keyed reads (`read_heads`: each group's newest;
+    `read_spans`: each group's decisions inside its young window), built on two shared keyed reads
+    (`keyed.prefix_bounds`), at most 1,000 groups a statement, so they do not grow with the night.
+    **Why a decision is safe even when wrong in one direction:** the rule never keeps a run it once let go, and a
+    decision made from part of a group's runs can only keep too much, never drop too much. Too much costs rows read
+    at a rebuild, and the publish fixes the full. Dropping too much would be missing data, and no path here does it.
+    **The refusal:** a state that holds rows refuses its rebuild (`KeptRecordMissingError`) when the fill has not
+    covered it, covered it at another rule version, or it holds no kept run (every state keeps at least its newest,
+    so none means the record was lost). The message names the table, the state, why, and the fill command. The
+    rebuild fails as any failed read does: logged at ERROR, counted `delta_fold_rebuilds_total{outcome="refused"}`,
+    tried again after the recheck wait. Loads and the fill keep writing. So a pod that starts on an empty volume
+    refuses to rebuild a record table until the fill has run.
+    **The fill** (`keep_fill.fill_decisions`): hand-run, never on a start or load path. It reads each state's rows
+    once, by key, only the columns the rule names, decides in worker processes, writes every state's decisions, then
+    the cover rows last. Until the cover lands, the rebuild trusts only the old cover or refuses: the record is built
+    beside and swapped whole. Run twice, it writes the same decisions.
+    **A missing group or time:** the record's key holds no NULL, but some feed rows have no group (office) or no time.
+    They are stored as group `""` and instant `0`, and only through the one pair `keep_record.encode_run_keys` and
+    `decode_run_keys`; a real `""` group or `0` instant is refused. Instants are whole microseconds (BIGINT), converted
+    once from the keep index's float seconds (`instant_micros`).
+    **Open item:** the shared keyed binder sends a set of values as one text split back in SQL. A versioned read judges
+    that split outside its newest-version step today (`keys._key_only` does not know the spelling), so it would read
+    every version of the state before narrowing. Until `_key_only` knows it, the kept read binds its run set as a list,
+    in one place inside `prefix_pages` (`_set_condition`). The set is a state's kept runs of one table, about 150 at
+    run 18, never one a row.
 
 ## How it works
 
