@@ -4442,7 +4442,9 @@ async def test_a_listed_file_gone_between_its_check_and_its_read_applies_nothing
     """Flips if a listed file present when the list's files are checked on the volume, then deleted (a fold that
     deletes, after the check and before its keys are read), leaves anything of the catch-up applied, is told to the copy as a lost
     file of unknown keys (a ``lost_file`` whole reload), or ends anywhere but where a file missing at the check ends:
-    the typed ``file_missing``, nothing applied, the wait for the writer's recovered full."""
+    the typed ``file_missing``, nothing applied, the wait for the writer's recovered full, its ``lost_log`` reload
+    counted once when that full lands (2026-12-09, the owner's ruling: v0.96.6 counts at landing), never while it
+    waits."""
     world = _World(_volume)
     await world.started()
     answers = _from_list_answers(monkeypatch, world)
@@ -4465,6 +4467,17 @@ async def test_a_listed_file_gone_between_its_check_and_its_read_applies_nothing
     assert world.copy(_RESET) == held, "a file was applied by a catch-up that could not finish"
     assert [(a.reason, a.recover, a.files) for a in answers] == [("file_missing", True, ())]
     assert _RESET in world.follower.status().waiting_for_full
+    assert _counted(before) == {}, "counted while it waits"
+    # the writer's recovered full lands: only now is the lost_log reload counted
+    publish_full_manifest(
+        _volume,
+        term=2,
+        tables={
+            _RESET: _entry(_volume, _RESET, world.l3.held(_RESET), tokens[-1]),
+            _OTHER: _entry(_volume, _OTHER, world.l3.held(_OTHER), f"inc:{world.log.count[_OTHER]}"),
+        },
+    )
+    await world.reloaded(_RESET)
     assert _counted(before) == {"lost_log": 1.0}, "not the recovery a file missing at the check makes"
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
