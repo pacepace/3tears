@@ -26,6 +26,7 @@ def test_the_type_is_the_person_tier_actions_own_names() -> None:
             analysis.CAMPAIGN_DISPOSITION_ACTION,
             analysis.CAMPAIGN_RECORD_ACTION,
             blind_reads.BLIND_READ_ANSWER_ACTION,
+            blind_reads.BLIND_READ_SITTING_ANSWER_ACTION,
             claim_reads.CLAIM_READ_ANSWER_ACTION,
             judge_cases.JUDGE_CASE_AUTHOR_ACTION,
             label_queue.LABEL_QUEUE_RATE_ACTION,
@@ -87,7 +88,7 @@ def test_the_guide_s_sample_relays_what_it_lists_and_labels_only_from_an_owner_s
     guide_check: Callable[..., str | None],
 ) -> None:
     relayed = {o for o in _OPERATIONS if guide_check(scope_id="s", caller="agent:trusted", person="Dana", operation=o)}
-    assert relayed == {"result_rate_person", "blind_read_answer", "campaign_record"}
+    assert relayed == {"result_rate_person", "blind_read_answer", "blind_read_sitting_answer", "campaign_record"}
     label = {"scope_id": "s", "operation": "label_queue_rate"}
     assert guide_check(caller="web-session:owner", person="owner", **label) == "owner"
     assert guide_check(caller="web-session:owner", person="dana", **label) is None

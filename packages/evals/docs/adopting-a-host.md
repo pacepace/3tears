@@ -2154,17 +2154,27 @@ reads it as adopted.
 ### Blind reads through your host
 
 A blind read is a seeded random order of a campaign's judged outputs that a person (or a declared model) answers
-without knowing which arm wrote what. Your host runs one through seven actions, each the door onto the same core the
+without knowing which arm wrote what. Your host runs one through nine actions, each the door onto the same core the
 quick path's `blind_read.html` uses:
 
 | Action | Who | What |
 |---|---|---|
-| `blind_read_create` | a writer | Draw a read over a campaign's control and one `candidate` (pairs), or `run_ids` of one arm (singles); optional `criteria`, `planned_items`, `reviewer`. No seed: it is derived from the outputs, the arms and `earlier_reads`, the reads drawn over them before |
+| `blind_read_create` | a writer | Draw a read over a campaign's control and one `candidate` (pairs), or `run_ids` of one arm (singles); optional `read_aspect` (one aspect of the campaign, so one template), `criteria`, `planned_items`, `reviewer`. No seed: it is derived from the outputs, the arms and `earlier_reads`, the reads drawn over them before |
 | `blind_read_sheet` | a reader | What a rater sees: content, criteria and slots, from `next`. No arm, run, result or case id, no judge score, no label key, no count of answers |
 | `blind_read_answer` | a writer you attest | One person's answer to one item: `verdicts` keyed `<slot>/<criterion>`, `prefer`, or `skip`. Refused (403) unless your `attests_person` vouches for the caller relaying that person |
+| `blind_read_sitting` | a reader | One sheet over two or more open reads (`read_ids`) asking the same criteria: their items interleaved, so a person answering from the top answers the first items of every read's own order. It names no read per item |
+| `blind_read_sitting_answer` | a writer you attest | One person's answer to one item of a sitting, recorded on the read that holds it, under this action's own name for your `attests_person`. It returns the person's progress through the sitting, not a read's line |
 | `blind_read_review` | a writer | The declared reviewer model answers what it has not, priced against your out-of-run cap first, as a job; its answers enter the read only from inside that job |
 | `blind_read_close` | a writer | Every answer becomes a rating (a person's as theirs, naming the read and the caller who relayed it; a model's as an agent's), and later answers are refused. A close whose ratings were not all written (the store refused one, a 503 naming this remedy) is completed by closing again, which writes the ones missing |
 | `blind_read_get`, `blind_reads_list` | a reader | A read's line: who answered how far (each with their `sample`: random or not); once closed, the judge's checks (counts, below) and the preferences |
+
+**Several candidates in one sitting.** A pair read is the control against one candidate. For a campaign with several,
+draw one pair read per candidate (on one aspect, `read_aspect`, where its aspects ran different templates) and serve
+them together with `blind_read_sitting`: one person reads every candidate in one sitting, and each read keeps its own
+planned length, preference and close, so each candidate is still read against the control. The sitting is stateless,
+named by its reads. Each round of its order holds the next item of every read, in a seeded order per round, so no
+read sits at a fixed place a rater could learn. A case can come back beside another candidate's output, and the
+sheet says so.
 
 **A check is counts.** Each of a closed read's `checks` is one criterion against one reader (the people together, or
 the reviewer as one served model): `agreed` of `pairs`, the `table` of every pair by the reader's score (rows) and the
@@ -2277,7 +2287,9 @@ the operation refused, and nothing is written for it:
 ```python
 from threetears.evals.kernel.host import PersonOperation
 
-RELAYED: frozenset[PersonOperation] = frozenset({"result_rate_person", "blind_read_answer", "campaign_record"})
+RELAYED: frozenset[PersonOperation] = frozenset(
+    {"result_rate_person", "blind_read_answer", "blind_read_sitting_answer", "campaign_record"}
+)
 
 
 def attests_person(*, scope_id: str, caller: str, person: str, operation: PersonOperation) -> str | None:

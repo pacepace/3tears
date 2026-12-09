@@ -20,21 +20,25 @@ from threetears.evals.actions.params import CampaignId, ReadAspect
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.blind_reads import (
     BLIND_READ_ANSWER_ACTION,
+    BLIND_READ_SITTING_ANSWER_ACTION,
     BlindReadLine,
     BlindReadListing,
+    BlindSittingProgress,
     blind_read_answer,
     blind_read_close,
     blind_read_create,
     blind_read_get,
     blind_read_review,
     blind_read_sheet,
+    blind_read_sitting,
+    blind_read_sitting_answer,
     blind_reads_list,
 )
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted
 from threetears.evals.ops.runs import PERSON_DESCRIPTION
 from threetears.evals.schema.base import EvalBaseModel
-from threetears.evals.schema.blind_read import BlindSheet
+from threetears.evals.schema.blind_read import BlindSheet, BlindSittingSheet
 
 #: How an action names a read.
 ReadId = Annotated[str, Field(min_length=1, description="The blind read, by the id blind_read_create returned.")]
@@ -84,29 +88,74 @@ class BlindReadSheetParams(EvalBaseModel):
     ] = None
 
 
+#: How an action names the reads sat together.
+SittingReadIds = Annotated[
+    list[str],
+    Field(
+        min_length=2,
+        description=(
+            "The blind reads sat together, by the ids blind_read_create returned: two or more open reads asking the "
+            "same criteria, typically the control against each candidate of one campaign."
+        ),
+    ),
+]
+
+
+class BlindReadSittingParams(EvalBaseModel):
+    """``blind_read_sitting``."""
+
+    read_ids: SittingReadIds
+    rater: Annotated[
+        str | None,
+        Field(min_length=1, description="Whose progress to show (answered, next), as the host names them."),
+    ] = None
+
+
+#: What a person's answer to one item carries, on a read's sheet or a sitting's: one meaning per field, which both
+#: answering actions declare after what names the read or the sitting.
+AnsweredItem = Annotated[str, Field(min_length=1, description="The item answered, as the sheet names it.")]
+AnsweringPerson = Annotated[str, Field(min_length=1, description=PERSON_DESCRIPTION)]
+AnswerVerdicts = Annotated[
+    dict[str, str],
+    Field(
+        description=(
+            "A verdict per output and criterion the item shows, keyed '<slot>/<criterion>' (e.g. "
+            "'A/answer.grounded'), each answered as the sheet's levels word it: pass or fail, or 1 to 5."
+        )
+    ),
+]
+AnswerPrefer = Annotated[
+    Literal["A", "B", "tie"] | None,
+    Field(description="Of an item showing two outputs: the better slot, or tie."),
+]
+AnswerSkip = Annotated[
+    bool, Field(description="The person passes on the item: no verdict or preference. A skip is an answer.")
+]
+AnswerReason = Annotated[str, Field(description="The person's own words for the answer, where given.")]
+
+
 class BlindReadAnswerParams(EvalBaseModel):
     """``blind_read_answer``."""
 
     read_id: ReadId
-    item: Annotated[str, Field(min_length=1, description="The item answered, as the sheet names it.")]
-    person: Annotated[str, Field(min_length=1, description=PERSON_DESCRIPTION)]
-    verdicts: Annotated[
-        dict[str, str],
-        Field(
-            description=(
-                "A verdict per output and criterion the item shows, keyed '<slot>/<criterion>' (e.g. "
-                "'A/answer.grounded'), each answered as the sheet's levels word it: pass or fail, or 1 to 5."
-            )
-        ),
-    ] = Field(default_factory=dict)
-    prefer: Annotated[
-        Literal["A", "B", "tie"] | None,
-        Field(description="Of an item showing two outputs: the better slot, or tie."),
-    ] = None
-    skip: Annotated[
-        bool, Field(description="The person passes on the item: no verdict or preference. A skip is an answer.")
-    ] = False
-    answer_reason: Annotated[str, Field(description="The person's own words for the answer, where given.")] = ""
+    item: AnsweredItem
+    person: AnsweringPerson
+    verdicts: AnswerVerdicts = Field(default_factory=dict)
+    prefer: AnswerPrefer = None
+    skip: AnswerSkip = False
+    answer_reason: AnswerReason = ""
+
+
+class BlindReadSittingAnswerParams(EvalBaseModel):
+    """``blind_read_sitting_answer``."""
+
+    read_ids: SittingReadIds
+    item: AnsweredItem
+    person: AnsweringPerson
+    verdicts: AnswerVerdicts = Field(default_factory=dict)
+    prefer: AnswerPrefer = None
+    skip: AnswerSkip = False
+    answer_reason: AnswerReason = ""
 
 
 class BlindReadParams(EvalBaseModel):
@@ -173,6 +222,37 @@ async def _answer(host: OpsHost, caller: Caller, params: BlindReadAnswerParams) 
     )
 
 
+async def _sitting(host: OpsHost, caller: Caller, params: BlindReadSittingParams) -> BlindSittingSheet:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(blind_read_sitting, rater=params.rater),
+        eval_host,
+        params.read_ids,
+        caller.scope_id,
+    )
+
+
+async def _sitting_answer(host: OpsHost, caller: Caller, params: BlindReadSittingAnswerParams) -> BlindSittingProgress:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(
+            blind_read_sitting_answer,
+            collected_by=caller.identity,
+            person=params.person,
+            item=params.item,
+            verdicts=params.verdicts,
+            prefer=params.prefer,
+            skipped=params.skip,
+            reason=params.answer_reason,
+        ),
+        eval_host,
+        params.read_ids,
+        caller.scope_id,
+    )
+
+
 async def _review(host: OpsHost, caller: Caller, params: BlindReadParams) -> JobsStarted:
     return await blind_read_review(host, params.read_id, caller.scope_id)
 
@@ -222,7 +302,7 @@ async def _review_path(stage: ConformanceStage) -> Mapping[str, Any]:
 
 
 def blind_read_actions(workflow: str) -> tuple[Action, ...]:
-    """The blind read's seven actions, in the order help lists them.
+    """The blind read's nine actions, in the order help lists them.
 
     :param workflow: The help index's group they are listed under.
     :return: The actions.
@@ -282,6 +362,46 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
                 "The host decides whether this caller relays this person's answers; without its word the call is "
                 "refused (refused, 403) and nothing is written. The person's earlier answer to the item is replaced. "
                 "A model's answers come only from the read's own review (blind_read_review)."
+            ),
+        ),
+        Action(
+            name="blind_read_sitting",
+            summary="Read one sheet over several blind reads, interleaved, for one person to answer in one sitting.",
+            workflow=workflow,
+            permission="read",
+            params=BlindReadSittingParams,
+            result=BlindSittingSheet,
+            handler=_sitting,
+            render=render.render_model,
+            example={"read_ids": [read_id, "blind-0193a1b2c3e5"], "rater": "ana@example.com"},
+            detail=(
+                "Typically a campaign's control against each of its candidates, one pair read per candidate: one "
+                "person reads them all on one sheet. Answering from the top answers the first items of every read's "
+                "own order, so each read's sample stays random, and each read keeps its own preference and close. It "
+                "shows what each read's sheet shows and names no read per item. A case can come back beside another "
+                "output. The reads must be open and ask the same criteria in the same words."
+            ),
+        ),
+        Action(
+            name=BLIND_READ_SITTING_ANSWER_ACTION,
+            summary="Record a person's answer to one item of a sitting, on the read that holds it.",
+            workflow=workflow,
+            permission="write",
+            params=BlindReadSittingAnswerParams,
+            result=BlindSittingProgress,
+            handler=_sitting_answer,
+            render=render.render_model,
+            example={
+                "read_ids": [read_id, "blind-0193a1b2c3e5"],
+                "item": "3f9a0c1d2e4b",
+                "person": "ana@example.com",
+                "verdicts": {"A/chat.tone": "pass", "B/chat.tone": "fail"},
+                "prefer": "B",
+            },
+            detail=(
+                "As blind_read_answer, under this action's own name, which the host's check is asked about. It returns "
+                "the person's progress through the sitting, never a read's line, which would tell which candidate the "
+                "item paired with."
             ),
         ),
         Action(

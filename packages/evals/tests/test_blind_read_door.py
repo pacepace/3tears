@@ -475,6 +475,88 @@ async def test_no_response_field_carries_a_word_kept_internal() -> None:
     assert not [field for field in declared if any(word in field for word in INTERNAL_WORDS)], sorted(declared)
 
 
+# --- a sitting: several reads on one sheet --------------------------------------------------------------------
+
+
+def _sitting_attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """A host vouching for :data:`CALLER` relaying a read's answers and a sitting's."""
+    relayed = ("blind_read_answer", "blind_read_sitting_answer")
+    return person.lower() if caller == CALLER.identity and operation in relayed else None
+
+
+async def _sat(host: OpsHost, fixture: OpsFixture) -> list[BlindRead]:
+    """Two pair reads over the campaign, as two candidates' reads would be, to sit together."""
+    drawn = [await _pair_read(host, fixture), await _pair_read(host, fixture)]
+    return [_stored(host, line["read_id"])[0] for line in drawn]
+
+
+async def test_a_sitting_unblinds_nothing_and_an_answer_through_it_lands_on_the_read_that_holds_its_item() -> None:
+    host, fixture, _ = _world()
+    reads = await _sat(host, fixture)
+    ids = [read.id for read in reads]
+    relaying = _with(host, attests_person=_sitting_attests)
+
+    sheet = await _call(relaying, "blind_read_sitting", read_ids=ids, rater=PERSON)
+    assert not sheet.is_error, sheet.text
+    items = [item["item"] for item in sheet.structured["items"]]
+    holder, other = sorted(reads, key=lambda read: read.items[0].item != items[0])
+    answered = await _call(
+        relaying,
+        "blind_read_sitting_answer",
+        read_ids=ids,
+        item=items[0],
+        person="Ana@Example.com",
+        verdicts={f"A/{DIM.name}": "4", f"B/{DIM.name}": "2"},
+        prefer="A",
+    )
+    again = await _call(relaying, "blind_read_sitting", read_ids=list(reversed(ids)), rater=PERSON)
+
+    assert all(_unblinding(read, sheet.structured) == [] for read in reads)
+    assert len(items) == sum(len(read.items) for read in reads)
+    assert not answered.is_error, answered.text
+    assert answered.structured == {
+        "read_ids": sorted(ids),
+        "person": PERSON,
+        "answered": 1,
+        "items": len(items),
+        "next": items[1],
+    }, "the person's progress, and nothing that names the read holding the item"
+    stored, _ = _stored(host, holder.id)
+    assert [(answer.item, answer.rater, answer.collected_by) for answer in stored.answers] == [
+        (items[0], PERSON, CALLER.identity)
+    ]
+    assert _stored(host, other.id)[0].answers == []
+    assert again.structured["answered"] == [items[0]] and again.structured["next"] == items[1]
+
+
+async def test_a_sitting_answer_is_refused_as_a_read_s_own_would_be_and_under_its_own_operation() -> None:
+    host, fixture, _ = _world()
+    reads = await _sat(host, fixture)
+    ids = [read.id for read in reads]
+    item = reads[0].items[0].item
+    relaying = _with(host, attests_person=_sitting_attests)
+    answer: dict[str, Any] = {"item": item, "person": PERSON, "verdicts": {f"A/{DIM.name}": "4", f"B/{DIM.name}": "2"}}
+
+    # The world's host vouches for a read's own answer and not for a sitting's: a host opts in per operation.
+    unvouched = await _call(host, "blind_read_sitting_answer", read_ids=ids, **answer)
+    off_scale = await _call(
+        relaying, "blind_read_sitting_answer", read_ids=ids, **{**answer, "verdicts": {f"A/{DIM.name}": "9"}}
+    )
+    unheld = await _call(relaying, "blind_read_sitting_answer", read_ids=ids, **{**answer, "item": "0123456789ab"})
+    alone = await _call(relaying, "blind_read_sitting", read_ids=ids[:1])
+    twice = await _call(relaying, "blind_read_sitting", read_ids=[ids[0], ids[0]])
+    closed = await _call(relaying, "blind_read_close", read_id=ids[1])
+    after_close = await _call(relaying, "blind_read_sitting_answer", read_ids=ids, **answer)
+
+    assert unvouched.refusal is not None and unvouched.refusal.status == 403, unvouched.text
+    assert off_scale.is_error and "does not hold" in off_scale.text, off_scale.text
+    assert unheld.is_error and "no read of the sitting holds" in unheld.text, unheld.text
+    assert alone.is_error and twice.is_error and "named twice" in twice.text, (alone.text, twice.text)
+    assert not closed.is_error, closed.text
+    assert after_close.is_error and "was closed" in after_close.text, after_close.text
+    assert all(_stored(host, read.id)[0].answers == [] for read in reads), "no refused answer was written"
+
+
 # --- who may answer --------------------------------------------------------------------------------------------
 
 

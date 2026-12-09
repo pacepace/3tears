@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: several pair reads answered in one sitting (#1397)
+
+**Added:** `blind_read_sitting` serves one sheet (`BlindSittingSheet`) over two or more open blind reads that ask the
+same criteria in the same words, typically a campaign's control against each of its candidates. One person then reads
+every candidate in one sitting. The items are interleaved in rounds, each round holding the next item of every read
+in a seeded order, so answering from the top answers the first items of every read's own order: each read's sample
+stays random, and each read keeps its own planned length, preference and close. The sheet names no read per item, and
+says that a case can come back beside another output. `blind_read_sitting_answer` records a person's answer on the
+read that holds the item, under its own `PersonOperation` (`blind_read_sitting_answer`), which a host's
+`attests_person` vouches for apart from a single read's answer. It returns the person's progress through the sitting
+(`BlindSittingProgress`), never a read's line, which names that read's arms. The core is `sitting_order` and
+`blind_sitting` in `threetears.evals.analysis.blind_read`.
+
 ### evals: a campaign read narrowed to one aspect (#1397)
 
 **Added:** `blind_read_create` and `claim_read_create` take `read_aspect` (ops: `aspect`): one aspect of the campaign,

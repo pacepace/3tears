@@ -43,12 +43,14 @@ from threetears.evals.analysis.blind_read import (
     BLIND_READ_SEED,
     agreed_pairs,
     blind_sheet,
+    blind_sitting,
     check_answer,
     close_blind_read,
     draw_blind_read,
     read_preference,
     read_sample,
     shares_family,
+    sitting_order,
 )
 from threetears.evals.analysis.report.blind_rates import StatedRate, blind_rates
 from threetears.evals.analysis.service import assemble_campaign_bundle
@@ -83,6 +85,7 @@ from threetears.evals.schema.blind_read import (
     BlindReview,
     BlindReviewerCheck,
     BlindSheet,
+    BlindSittingSheet,
     BlindVerdict,
     BlindVerdictTable,
 )
@@ -102,6 +105,10 @@ log = get_logger(__name__)
 #: The catalogue action that records a person's blind-read answer: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
 BLIND_READ_ANSWER_ACTION: Final[PersonOperation] = "blind_read_answer"
+
+#: The catalogue action that records a person's answer to an item of a sitting (several reads on one sheet), and the
+#: ``operation`` the host's check is asked about: a host vouches for it apart from a single read's answer.
+BLIND_READ_SITTING_ANSWER_ACTION: Final[PersonOperation] = "blind_read_sitting_answer"
 
 #: Where a caller finds a read's id.
 FIND_BLIND_READ: Final = "blind_reads_list names this scope's blind reads"
@@ -816,6 +823,40 @@ def blind_read_answer(
         unchecked_remedy=_UNCHECKED_REMEDY,
         refused_remedy=_REFUSED_REMEDY,
     )
+    answered = _record_answer(
+        host,
+        read_id,
+        scope_id,
+        canonical=canonical,
+        collected_by=collected_by,
+        item=item,
+        verdicts=verdicts,
+        prefer=prefer,
+        skipped=skipped,
+        reason=reason,
+    )
+    return _line_of(host, answered)
+
+
+def _record_answer(
+    host: EvalHost,
+    read_id: str,
+    scope_id: str,
+    *,
+    canonical: str,
+    collected_by: str,
+    item: str,
+    verdicts: Mapping[str, str] | None,
+    prefer: BlindPreferenceAnswer | None,
+    skipped: bool,
+    reason: str,
+) -> BlindRead:
+    """Write an attested person's answer to one item, replacing their earlier one, and return the read as stored.
+
+    :raises NotFoundError: No such read.
+    :raises ConflictError: The read is closed; or other answers kept landing as this one was written.
+    :raises ValidationFailedError: The answer is not one the item asks.
+    """
 
     def apply(read: BlindRead) -> BlindRead:
         _refuse_closed(read, "answer")
@@ -842,7 +883,137 @@ def blind_read_answer(
         ]
         return read.model_copy(update={"answers": [*kept, answer]})
 
-    return _line_of(host, _rewrite(host, read_id, scope_id, apply))
+    return _rewrite(host, read_id, scope_id, apply)
+
+
+# --- a sitting: one sheet over several reads -------------------------------------------------------------------
+
+
+class BlindSittingProgress(EvalBaseModel):
+    """Where a person stands in a sitting after an answer: how far, and the next item. It names no read per item."""
+
+    read_ids: list[str] = Field(description="The reads sat together, sorted.")
+    person: str = Field(description="Whose progress it is, as the host names them.")
+    answered: int = Field(ge=0, description="The sitting's items this person has answered, skips included.")
+    items: int = Field(ge=0, description="The sitting's items.")
+    next: str | None = Field(description="The first item in the sitting's order this person has not answered.")
+
+
+def _sat(host: EvalHost, read_ids: Sequence[str], scope_id: str) -> list[BlindRead]:
+    """The reads of a sitting, each open, read together into one sheet.
+
+    :raises NotFoundError: A read named is not stored.
+    :raises ConflictError: A read is closed, and takes no answer.
+    :raises ValidationFailedError: The reads cannot be sat together (:func:`sitting_order`).
+    """
+    reads = [_loaded(host, read_id, scope_id)[0] for read_id in read_ids]
+    for read in reads:
+        _refuse_closed(read, "sitting")
+    try:
+        sitting_order(reads)
+    except ValueError as refused:
+        raise ValidationFailedError(
+            str(refused),
+            remedy="sit together two or more open reads that ask the same criteria in the same words, each named once",
+        ) from refused
+    return reads
+
+
+def blind_read_sitting(
+    host: EvalHost, read_ids: Sequence[str], scope_id: str, *, rater: str | None = None
+) -> BlindSittingSheet:
+    """One sheet over several open reads, for one person to answer in one sitting: their items interleaved so that
+    answering from the top answers the first items of every read's own order, under the criteria they share.
+
+    What it shows is what each read's own sheet shows, and no read per item. Typically the reads are a campaign's
+    control against each of its candidates, so one person reads every candidate in one sitting; each read keeps its
+    own planned length, preference and close.
+
+    :param host: The host whose store holds the reads.
+    :param read_ids: The reads sat together.
+    :param scope_id: The caller's scope.
+    :param rater: Whose progress to give (``answered``, ``next``), as their answers name them; None for none.
+    :return: The sitting's sheet.
+    :raises NotFoundError: A read is not stored.
+    :raises ConflictError: A read is closed.
+    :raises ValidationFailedError: Fewer than two reads; a read named twice; criteria asked or worded differently.
+    """
+    return blind_sitting(_sat(host, read_ids, scope_id), rater=rater, label_keys=False)
+
+
+def blind_read_sitting_answer(
+    host: EvalHost,
+    read_ids: Sequence[str],
+    scope_id: str,
+    *,
+    collected_by: str,
+    person: str,
+    item: str,
+    verdicts: Mapping[str, str] | None = None,
+    prefer: BlindPreferenceAnswer | None = None,
+    skipped: bool = False,
+    reason: str = "",
+) -> BlindSittingProgress:
+    """Record a person's answer to one item of a sitting, on the read that holds it, relayed by a caller the host
+    attests for them: as :func:`blind_read_answer` records it, under this action's own name.
+
+    It returns the person's progress through the sitting, never the read's line: the line names the read's arms, so
+    after each answer it would tell which candidate that item paired with the control.
+
+    :param host: The host whose check attests the person.
+    :param read_ids: The reads sat together, as the sitting's sheet names them.
+    :param scope_id: The caller's scope.
+    :param collected_by: The calling identity relaying the answer, as the host resolved it.
+    :param person: Whose answer it is, in the caller's spelling.
+    :param item: The item answered, as the sitting's sheet names it.
+    :param verdicts: As :func:`blind_read_answer`.
+    :param prefer: Of a pair: the better slot, or tie.
+    :param skipped: The person passed on the item; then no verdict or preference.
+    :param reason: The person's own words for the answer, where given.
+    :return: The person's progress through the sitting.
+    :raises EvalServiceError: Status 403: the host does not attest this caller for this person; nothing is written.
+    :raises NotFoundError: A read is not stored.
+    :raises ConflictError: A read is closed; or other answers kept landing as this one was written.
+    :raises ValidationFailedError: The reads cannot be sat together; no read of the sitting holds the item; or the
+        answer is not one the item asks.
+    """
+    canonical = attested_person(
+        host,
+        scope_id=scope_id,
+        collected_by=collected_by,
+        person=person,
+        operation=BLIND_READ_SITTING_ANSWER_ACTION,
+        what="blind-read answer",
+        unchecked_remedy=_UNCHECKED_REMEDY,
+        refused_remedy=_REFUSED_REMEDY,
+    )
+    reads = _sat(host, read_ids, scope_id)
+    holder = next((read for read in reads if any(each.item == item for each in read.items)), None)
+    if holder is None:
+        raise ValidationFailedError(
+            f"no read of the sitting holds item {item!r}",
+            remedy="answer an item as the sitting's sheet names it (blind_read_sitting)",
+        )
+    answered = _record_answer(
+        host,
+        holder.id,
+        scope_id,
+        canonical=canonical,
+        collected_by=collected_by,
+        item=item,
+        verdicts=verdicts,
+        prefer=prefer,
+        skipped=skipped,
+        reason=reason,
+    )
+    sheet = blind_sitting([answered if read.id == holder.id else read for read in reads], rater=canonical)
+    return BlindSittingProgress(
+        read_ids=sheet.read_ids,
+        person=canonical,
+        answered=len(sheet.answered),
+        items=len(sheet.items),
+        next=sheet.next,
+    )
 
 
 def _verdicts(read: BlindRead, labels: Mapping[str, str], reason: str) -> list[BlindVerdict]:
@@ -1247,13 +1418,17 @@ def blind_reads_list(host: EvalHost, scope_id: str, *, campaign_id: str | None =
 
 __all__ = [
     "BLIND_READ_ANSWER_ACTION",
+    "BLIND_READ_SITTING_ANSWER_ACTION",
     "BlindReadLine",
     "BlindReadListing",
+    "BlindSittingProgress",
     "blind_read_answer",
     "blind_read_close",
     "blind_read_create",
     "blind_read_get",
     "blind_read_review",
     "blind_read_sheet",
+    "blind_read_sitting",
+    "blind_read_sitting_answer",
     "blind_reads_list",
 ]

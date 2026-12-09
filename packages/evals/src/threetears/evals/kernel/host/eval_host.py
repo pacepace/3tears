@@ -189,6 +189,7 @@ PersonOperation = Literal[
     "result_rate_person",
     "label_queue_rate",
     "blind_read_answer",
+    "blind_read_sitting_answer",
     "claim_read_answer",
     "campaign_record",
     "campaign_disposition",

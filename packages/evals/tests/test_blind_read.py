@@ -38,12 +38,15 @@ from threetears.evals.analysis import blind_read as core
 from threetears.evals.analysis.report.blind_rates import blind_rates
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.analysis.blind_read import (
+    SITTING_INSTRUCTIONS,
     blind_sheet,
+    blind_sitting,
     close_blind_read,
     draw_blind_read,
     exact_sign_test_p,
     read_preference,
     read_sample,
+    sitting_order,
 )
 from threetears.evals.quick import blind as files
 from threetears.evals.quick.blind import (
@@ -331,6 +334,71 @@ def test_the_sheet_reports_one_rater_s_progress_and_the_first_unanswered_item() 
     assert sheet.answered == [read.items[0].item, read.items[1].item] and sheet.next == read.items[2].item
     assert blind_sheet(read).answered == [] and blind_sheet(read).next == read.items[0].item
     assert [level.value for level in sheet.criteria[0].levels] == ["pass", "fail"]
+
+
+def _pair_reads(*sizes: int) -> list[BlindRead]:
+    """One pair read per size, each over its own population: a campaign's control against each of its candidates."""
+    reads = []
+    for at, size in enumerate(sizes):
+        results, evidence = _campaign(size)
+        reads.append(_draw(results, evidence, seed=at + 1, name=f"control against candidate {at + 1}"))
+    return reads
+
+
+def test_a_sitting_interleaves_every_read_one_item_each_per_round_in_a_drawn_order() -> None:
+    reads = _pair_reads(8, 8, 5)
+    ordered = sitting_order(reads)
+
+    assert sorted(item.item for _, item in ordered) == sorted(item.item for read in reads for item in read.items)
+    rounds = [ordered[at : at + 3] for at in range(0, 15, 3)] + [ordered[at : at + 2] for at in range(15, 21, 2)]
+    for position, held in enumerate(rounds):
+        assert sorted(read.id for read, _ in held) == sorted(read.id for read in reads if position < len(read.items))
+        assert all(item is read.items[position] for read, item in held)
+    assert len({tuple(read.id for read, _ in held) for held in rounds[:5]}) > 1, "the order within a round is drawn"
+    assert sitting_order(list(reversed(reads))) == ordered, "the same reads in any order sit alike"
+
+
+def test_a_sitting_s_sheet_names_no_read_per_item_and_reports_a_rater_s_progress_through_it() -> None:
+    reads = _pair_reads(4, 4)
+    ordered = sitting_order(reads)
+    first, second = ordered[0], ordered[1]
+    answered = {
+        read.id: _with(read, [_answer(read, 0)]) if read.id in (first[0].id, second[0].id) else read for read in reads
+    }
+    sheet = blind_sitting(list(answered.values()), rater="owner", label_keys=False)
+
+    assert sheet.read_ids == sorted(read.id for read in reads)
+    assert [item.item for item in sheet.items] == [item.item for _, item in ordered]
+    assert sheet.answered == [first[1].item, second[1].item] and sheet.next == ordered[2][1].item
+    assert sheet.instructions == SITTING_INSTRUCTIONS and "come back" in sheet.instructions
+    assert sheet.name == "control against candidate 1; control against candidate 2"
+    rest = sheet.model_dump(exclude={"read_ids"})
+    assert not any(read.id in json.dumps(rest) for read in reads), "only the sitting names its reads"
+    assert all(item.ask.preference for item in sheet.items)
+
+
+def test_a_sitting_is_refused_over_one_read_a_read_twice_other_criteria_or_an_item_two_reads_hold() -> None:
+    one, other = _pair_reads(4, 4)
+    results, evidence = _campaign(4)
+    reworded = draw_blind_read(
+        results,
+        evidence,
+        [GROUNDED.model_copy(update={"description": "Every fact is in the current policy."})],
+        _arms(),
+        scope_id="scope",
+        created_by="test",
+        created_at="t0",
+    )
+    copied = one.model_copy(update={"id": "blind-copied"})
+
+    for reads, refusal in (
+        ([one], "two reads or more"),
+        ([one, other, one], "named twice"),
+        ([one, reworded], "word them differently"),
+        ([one, copied], "is held by reads"),
+    ):
+        with pytest.raises(ValueError, match=refusal):
+            sitting_order(reads)
 
 
 def test_the_page_is_one_static_file_that_loads_nothing_and_guards_every_use_of_storage() -> None:

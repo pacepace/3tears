@@ -171,6 +171,8 @@ def test_every_engine_action_is_noun_verb_and_classed() -> None:
         "blind_read_create": "write",
         "blind_read_sheet": "read",
         "blind_read_answer": "write",
+        "blind_read_sitting": "read",
+        "blind_read_sitting_answer": "write",
         "blind_read_review": "spend",
         "blind_read_close": "write",
         "blind_read_get": "read",
