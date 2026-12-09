@@ -19,6 +19,7 @@ import pytest
 from threetears.core import frozen_state
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
+from threetears.core.testing._asyncio_internals import timed_handles
 from threetears.core.testing.calibrate import best_seconds_interleaved, budget_problem
 from threetears.core.testing.keyed_statements import bound_values
 from threetears.core.testing.kv import FakeNatsClient
@@ -1246,30 +1247,43 @@ async def test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_with
     assert problem is None, problem
 
 
-#: the most objects Python's cycle collector may walk in one turn of the cold build: the young generations it walks
-#: there hold at most its first threshold of new objects (2,000) and ten of those batches' survivors (20,000), and a
-#: step's 4,096 rows set off at most a few young collections of them. A full (oldest-generation) collection walks every
-#: tracked object outside the frozen heap: every held row, every earlier build's, every row the cold read answered
+#: the most tracked objects Python's cycle collector may walk in one turn of the cold build. A turn's own work is a
+#: step (frozen_state.SORTED_MAP_STEP, 4,096 rows: about 3 tracked objects a row allocated, 12,345 at most measured),
+#: and the young collections that allocation sets off walk only young objects: a first-generation collection at most
+#: its threshold (2,000) and a second-generation one at most that and ten batches' survivors (~22,000). Measured on
+#: this test (Python 3.14.9, testament pool and an Apple M4): a turn with no full collection walked at most 36,063 and
+#: spent at most 7 ms. A full (oldest-generation) collection walks every tracked object outside the frozen heap, here
+#: 263,000-351,000, so it grows with what the process holds, never with the step
 _WALKED_A_TURN = 50_000
 
 
-@pytest.mark.loop_timing
 async def test_no_turn_of_the_cold_build_makes_the_collector_walk_more_than_a_step() -> None:
-    """Flips if one turn of the event loop in the cold build makes Python's cycle collector walk more than a step's
-    worth of objects (counted, not timed), at the size and in the shape of
-    test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_without: 17,143 rows of two UUIDs, built
-    without a lookup and found by id, turn about, seven times each.
+    """Flips if one turn of the event loop in the cold build has Python's cycle collector walk more tracked objects
+    than a step's worth (counted, not timed), at the size and in the shape of
+    test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_without: 17,143 rows of two UUIDs, built without
+    a lookup and found by id, turn about, seven times each.
 
-    Why: that test failed the loop-stall guard (0.267 s in one turn, limit 0.25 s, the exclusive loop_timing suite on
-    brooks-nas, CI at 2309c3b84), its one sample in ``_load``'s row pass at ``values.append(dict(row))`` under the
-    report plugin's collector hook: the turn's rows are a step (4,096) and cost about 3 ms, but the row pass allocates
-    about five tracked objects a row (the row's copy, its key, a found-by entry, and the held map's own) and set off a
-    full collection there, which walked every tracked object the process held outside its frozen heap
-    (docs/diagnosis/standing-rows-stall.md). The work of that one turn grows with what is held, not with the step.
+    Why: that test failed the loop-stall guard on CI at 2309c3b84 (exclusive loop_timing runner, brooks-nas): 0.267 s
+    of CPU in one turn against 0.25 s, held in ``StandingRows._load`` at ``values.append(dict(row))`` (line 717 there;
+    the code is the same at this test's commit). That is the row pass, not the cold read (the test's answers a list
+    already made) nor a step of ``sorted_map_steps``. Its turn judges one step of rows, 4,096, about 5-7 ms of CPU on an
+    M4; the rest is a full collection set off by the step's allocations (each a dict copy, a key tuple and a found-by
+    entry a row), which walks every tracked object the process holds outside its frozen heap. Measured here with a
+    collector callback (Python 3.14.9, Apple M4): 867 turns, 310 collections, 2 of them full, each in a row-pass turn
+    of 4,096 rows; those two turns took 95-150 ms of CPU, the full collection alone 90-134 ms over 263,000-318,000
+    objects (the earlier builds' maps, which only it frees: 211,138 and 263,985 freed, so a dropped StandingRows sits
+    in a reference cycle; and the cold rows); every other turn took at most 7 ms. On a runner 2x slower that turn is
+    the 0.267 s. On the testament pool this test counts 869 turns, the busiest walking 351,014 objects.
 
-    Counted, each turn: the rows judged, the tracked objects allocated (net, as the collector counts them), and the
-    objects each collection in it walked (its generations' sizes as it starts). From a frozen heap with the
-    collector's counts at zero, so the same objects are allocated and collected in the same turns every run."""
+    The bound is on the walk, not the time: the held rows are Python objects made on the loop, so a full collection
+    lands in some turn of the build and walks everything held, whatever the step. The fix moves the build and the
+    held rows off Python objects on the loop (the rule: no CPU work in the serving process; rows as Arrow), and this
+    test then sees young collections only.
+
+    Counted each turn: the rows judged, the tracked objects allocated (net, as the collector counts them), and the
+    objects each collection in it walked (its generations' sizes as it starts). From a frozen heap with the collector's
+    counts at zero, so the same objects are allocated and collected in the same turns run to run; the busiest turn's
+    walk is a full collection's or not, whichever turn it lands in."""
     pick = random.Random(_SPEED_ROWS)
     judged = 0
 
@@ -1291,7 +1305,8 @@ async def test_no_turn_of_the_cold_build_makes_the_collector_walk_more_than_a_st
         found_by_types=("uuid",),
     )
     # what came before the test is frozen out of the collector, and its counts start at zero (a collection of
-    # nothing): the turns that collect, and what each walks, are this test's alone
+    # nothing): the turns that collect, and what each walks, are this test's alone. The cold rows are made after, as
+    # the speed test makes them, so a full collection walks them too
     gc.freeze()
     gc.collect()
     cold_rows = [
@@ -1323,26 +1338,34 @@ async def test_no_turn_of_the_cold_build_makes_the_collector_walk_more_than_a_st
         seen_rows, walked, allocated, young = judged, 0, 0, count
         collections.clear()
 
-    async def tick() -> None:
-        while True:
+    # a turn is one callback the loop runs (a task's step), as the loop-stall guard counts it: each closed as it ends;
+    # what the loop does between callbacks counts to the next
+    gc.callbacks.append(collecting)
+    try:
+        with timed_handles(lambda _seconds, _handle: close_turn()):
+            # the callback running now began before the wrap, so its end is never seen: the count starts at the next
             await asyncio.sleep(0)
             close_turn()
-
-    gc.callbacks.append(collecting)
-    ticker = asyncio.create_task(tick())
-    try:
-        for _ in range(7):
-            for standing in (plain, found):
-                assert await _held_from(standing, cold_rows).count() == _SPEED_ROWS
+            per_turn.clear()
+            for _ in range(7):
+                for standing in (plain, found):
+                    assert await _held_from(standing, cold_rows).count() == _SPEED_ROWS
     finally:
-        ticker.cancel()
         gc.callbacks.remove(collecting)
     close_turn()
+    most_rows = max(turn[0] for turn in per_turn)
+    most_allocated = max(turn[1] for turn in per_turn)
     rows, allocs, most, generations = max(per_turn, key=lambda turn: turn[2])
+    full = sum(1 for turn in per_turn if 2 in turn[3])
+    young_most = max((turn[2] for turn in per_turn if 2 not in turn[3]), default=0)
+    print(
+        f"{len(per_turn)} turns: most rows judged {most_rows:,}, most allocated {most_allocated:,}, most walked "
+        f"{most:,} (without a full collection {young_most:,}); full collections in {full} turns"
+    )
+    assert most_rows <= frozen_state.SORTED_MAP_STEP, f"a turn judged {most_rows:,} rows, past a step"
     assert most <= _WALKED_A_TURN, (
         f"the busiest turn of {len(per_turn)} had the collector walk {most:,} objects (bound {_WALKED_A_TURN:,}): "
         f"collections of generations {generations} in a turn that judged {rows:,} rows and allocated {allocs:,} "
-        f"tracked objects; the most rows any turn judged was {max(turn[0] for turn in per_turn):,}, the most "
-        f"allocated {max(turn[1] for turn in per_turn):,}; full collections in "
-        f"{sum(1 for turn in per_turn if 2 in turn[3])} turns"
+        f"tracked objects; the most rows any turn judged was {most_rows:,}, the most allocated {most_allocated:,}, "
+        f"the most walked by a turn with no full collection {young_most:,}; full collections in {full} turns"
     )
