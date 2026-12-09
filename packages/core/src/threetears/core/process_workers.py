@@ -683,19 +683,21 @@ def _worker_call(job: Callable[..., Any], args: tuple[Any, ...], judged: bool) -
     :return: what the worker sends back (:data:`_Sent`)
     :rtype: _Sent
     """
-    meter = JobMeter()
-    try:
-        with job_running(job_name(job)):
+    # the report's job mark outside the meter: its two resident reads are text reads of /proc (a 131,072-byte buffer
+    # each on Python 3.14), the worker's report, not the job's cost (as SharedArrowPool's _run_job keeps it)
+    with job_running(job_name(job)):
+        meter = JobMeter()
+        try:
             answer = _plain_call(job, args)
-    except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process: itself, or its text when it cannot cross
+        except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process: itself, or its text when it cannot cross
+            cost = meter.ended()
+            # any job's error, whatever its type: the worker stops it here only to send it, with its cost, to the
+            # serving process, which raises it to the caller; contained (logged and counted in the worker) as
+            # SharedArrowPool's jobs are. After the meter ends, so the log line is not counted in the job's cost
+            contain(exc, log=log, what="a worker job failed; raised in the serving process", level="warning")
+            trace = "".join(traceback.format_exception(exc))
+            return None, sendable_error(exc), trace, cost, _private_bytes() if judged else None
         cost = meter.ended()
-        # any job's error, whatever its type: the worker stops it here only to send it, with its cost, to the serving
-        # process, which raises it to the caller; contained (logged and counted in the worker) as SharedArrowPool's
-        # jobs are. After the meter ends, so the log line is not counted in the job's cost
-        contain(exc, log=log, what="a worker job failed; raised in the serving process", level="warning")
-        trace = "".join(traceback.format_exception(exc))
-        return None, sendable_error(exc), trace, cost, _private_bytes() if judged else None
-    cost = meter.ended()
     return answer, None, None, cost, _private_bytes() if judged else None
 
 

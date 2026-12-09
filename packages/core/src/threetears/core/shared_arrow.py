@@ -5359,21 +5359,23 @@ def private_bytes() -> int:
     worker over a store is judged by (:class:`SharedArrowPool`'s ``private_bytes``): its resident memory counts every
     shared page it maps, the store's files among them, which are not its own and which replacing it frees nothing of.
 
+    Read through this process's one status reader (:class:`_ProcessStatus`), so a read allocates nothing of size: a
+    job's sampler (:class:`_PrivatePeak`) reads through here, the one name a pool's tests replace in a worker.
+
     :return: bytes
     :rtype: int
     """
+    found: int | None = None
     try:
-        reader = _StatusReader()
+        status = _PROCESS_STATUS.get(None, _ProcessStatus)
     except OSError:
         # NOSILENT: no /proc: the peak below
         pass
     else:
-        try:
-            found = reader.private_bytes()
-        finally:
-            reader.close()
-        if found is not None:
-            return found
+        with status.lock:
+            found = status.reader.private_bytes()
+    if found is not None:
+        return found
     peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     return peak if os.uname().sysname == "Darwin" else peak * 1024
 
@@ -5483,6 +5485,32 @@ class _StatusReader:
             os.close(fd)
 
 
+class _ProcessStatus:
+    """this process's one :class:`_StatusReader`, made at its first read of its private memory (:func:`private_bytes`),
+    and the lock every read takes: the reader's one buffer is read into by whichever thread asks (a job's sampler, the
+    job, the worker after it).
+
+    Why one a process rather than one a job's sampler (the v0.96.6 fold, 2026-12-08): the sampler's reads go through
+    :func:`private_bytes`, the one name a pool's tests replace in a worker to make it read past its bound, and a read
+    there allocates nothing of size (:class:`_StatusReader`'s why). Made by the first job's sampler before its meter
+    starts, so no job counts the making. A forked child, whose ``/proc/self`` file is its parent's, makes its own
+    (checked by pid on use, as :data:`_stopper` is).
+
+    :raises OSError: there is no :data:`_STATUS_PATH` (no ``/proc``)
+    """
+
+    __slots__ = ("lock", "pid", "reader")
+
+    def __init__(self) -> None:
+        self.pid = os.getpid()
+        self.reader = _StatusReader()
+        self.lock = threading.Lock()
+
+
+#: this process's status reader (:class:`_ProcessStatus`), made once a process
+_PROCESS_STATUS: BuildOnce[None, _ProcessStatus] = BuildOnce(is_current=lambda status: status.pid == os.getpid())
+
+
 #: how often a worker samples its private memory while a job runs (:class:`_PrivatePeak`), seconds
 _PEAK_SAMPLE_SECONDS: Final = 0.02
 
@@ -5497,9 +5525,10 @@ class _PrivatePeak:
     of lsf_projections (7.9M rows) reached 9.1 GiB of private memory within 30 s (per-second ``/proc`` sampling),
     against its 2 GiB bound, and the pod hit its 24 GiB limit before any judgment ran.
 
-    Its samples allocate nothing of size on the Python heap (:class:`_StatusReader`: the file opened and its buffer
-    made here, before the job's meter starts), so a worker that traces what a job allocates does not count the
-    sampler's reads as the job's: a text-mode read made 142,385 bytes of an idle 0.2 s job's figure on Linux.
+    Its samples allocate nothing of size on the Python heap (:func:`private_bytes` reads through the process's one
+    :class:`_StatusReader`, made at the first job's start, before its meter), so a worker that traces what a job
+    allocates does not count the sampler's reads as the job's: a text-mode read made 142,385 bytes of an idle 0.2 s
+    job's figure on Linux.
 
     :param limit: the private bytes past which the job is said at WARNING as it crosses (once a job); None says none
     :ptype limit: int | None
@@ -5508,28 +5537,18 @@ class _PrivatePeak:
     def __init__(self, limit: int | None = None) -> None:
         self._limit = limit
         self._stop = threading.Event()
-        self._reader: _StatusReader | None = None
         self._thread: threading.Thread | None = None
-        try:
-            self._reader = _StatusReader()
-        except OSError:
-            # NOSILENT: no /proc: no sampler; the process's peak, read at the end, already is a peak
-            pass
-        #: written only by the sampling thread until it is joined (:meth:`peak`), then read
-        self._seen = self._now()
-        if self._reader is not None:
+        #: written only by the sampling thread until it is joined (:meth:`peak`), then read; read first here, so the
+        #: process's status reader is made before the job's meter starts
+        self._seen = private_bytes()
+        if os.path.exists(_STATUS_PATH):
             self._thread = threading.Thread(target=self._sample, name="private-peak", daemon=True)
             self._thread.start()
-
-    def _now(self) -> int:
-        """the private memory now: read with the open file where there is one, else as :func:`private_bytes` does."""
-        found = None if self._reader is None else self._reader.private_bytes()
-        return private_bytes() if found is None else found
 
     def _sample(self) -> None:
         said = False
         while not self._stop.wait(_PEAK_SAMPLE_SECONDS):
-            now = self._now()
+            now = private_bytes()
             if now > self._seen:
                 self._seen = now
             if not said and self._limit is not None and now > self._limit:
@@ -5540,33 +5559,23 @@ class _PrivatePeak:
                 )
 
     def peak(self) -> int:
-        """stop sampling: the most private memory seen, the end's own among it; the status file closed.
+        """stop sampling: the most private memory seen, the end's own among it.
 
         :return: bytes
         :rtype: int
         """
-        self._stop_sampling()
-        try:
-            return max(self._seen, self._now())
-        finally:
-            self.close()
-
-    def _stop_sampling(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join()
+        self.close()
+        return max(self._seen, private_bytes())
 
     def close(self) -> None:
-        """stop sampling and close the status file, if :meth:`peak` has not (the job's run ended some other way);
-        again, nothing.
+        """stop sampling, if :meth:`peak` has not (the job's run ended some other way); again, nothing.
 
         :return: nothing
         :rtype: None
         """
-        self._stop_sampling()
-        if self._reader is not None:
-            self._reader.close()
-            self._reader = None
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
 
 
 #: how much more private memory a worker may hold after a job than after its last release in place (its first job's
@@ -5672,26 +5681,29 @@ def _run_job(
     hits, misses = _KEPT_VERSIONS.counts()
     watch = _PrivatePeak(private_limit)
     try:
-        # after the sampler starts, so its reading of the start (its file opened, its buffer made) is not the job's;
-        # its samples' CPU is (tens of microseconds every 20 ms)
-        meter = JobMeter()
-        try:
-            with contextlib.ExitStack() as held:
-                tables = None if handed is None else held.enter_context(handed.mapped())
-                mapped = None if version is None else held.enter_context(read_version(root, version))
-                with job_running(job_name(job)):
+        # the report's job mark outside the meter: its two resident reads are text reads of /proc (a 131,072-byte
+        # buffer each on Python 3.14), the worker's report, not the job's cost (the v0.96.6 fold put it inside, and an
+        # instant traced job reported 142,892 bytes allocated)
+        with job_running(job_name(job)):
+            # after the sampler starts, so its reading of the start (the process's status reader made) is not the
+            # job's; its samples' CPU is (tens of microseconds every 20 ms)
+            meter = JobMeter()
+            try:
+                with contextlib.ExitStack() as held:
+                    tables = None if handed is None else held.enter_context(handed.mapped())
+                    mapped = None if version is None else held.enter_context(read_version(root, version))
                     value = job(JobContext(version=mapped, result=slot, tables=tables), *args)
-        except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
-            contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
-            # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
-            error = sendable_error(exc)
-        # before the release in place below: that is the worker's upkeep, not the job's cost
-        cost = meter.ended()
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process, which handles it as the job's own failure
+                contain(exc, log=log, what="a shared Arrow job failed; raised in the serving process", level="warning")
+                # proven to round trip, never only to pickle: one that cannot be rebuilt here breaks the whole pool
+                error = sendable_error(exc)
+            # before the release in place below: that is the worker's upkeep, not the job's cost
+            cost = meter.ended()
         after_hits, after_misses = _KEPT_VERSIONS.counts()
         # the job's peak, sampled while it ran (_PrivatePeak's why)
         peak = watch.peak()
     finally:
-        # whatever ended the run (past the job's own errors too), the sampler stops and its file is closed
+        # whatever ended the run (past the job's own errors too), the sampler stops
         watch.close()
     # One past the bound has what it freed handed back in place first, and the pool judges the worker by what it holds
     # after that (_release_private's why); one under the bound is judged by its peak, which is under it, and has what it
