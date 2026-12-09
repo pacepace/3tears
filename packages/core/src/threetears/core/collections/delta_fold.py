@@ -186,6 +186,7 @@ from threetears.core.collections.delta_files import (
     _decoding,
     _key_texts,
     _text_column,
+    _under_prefix_table,
     _under_texts,
     read_volume_file,
     DeltaFileUnreadableError,
@@ -8519,14 +8520,39 @@ def _change_runs(table: Folding, scope: str, deltas: Sequence[DeltaTable], piece
         column = delta.rows.column(run)
         values = column.combine_chunks() if isinstance(column, pa.ChunkedArray) else column
         found.append(np.asarray(values.to_numpy(zero_copy_only=False), dtype=np.int64))
-        for prefix in delta.prefixes:
-            if table.scope_column in prefix and table.scope_of(prefix[str(table.scope_column)]) != scope:
-                continue  # another state's
-            if run in prefix:
-                found.append(np.asarray([int(prefix[run])], dtype=np.int64))
+        for named in _state_prefix_widths(table, scope, delta.prefixes):
+            if run in named.column_names:
+                found.append(_run_numbers(named.column(run)))
             else:
                 found.append(np.fromiter((_a_run_of(piece) for piece in pieces), np.int64, len(pieces)))
     return np.concatenate(found) if found else np.empty(0, dtype=np.int64)
+
+
+def _state_prefix_widths(table: Folding, scope: str, prefixes: Any) -> list[Any]:
+    """one delta's cleared prefixes (typed, ``delta_files.file_prefixes``; None for none) that reach state ``scope``,
+    one table a width (``arrow_keys.prefix_widths``, widths ascending): a width naming the table's scope column keeps
+    only this state's prefixes; a width short of it (the empty prefix's included) reaches every state and is kept
+    whole. Arrow over the prefixes (a few a change); each scope value named as ``scope_of`` names a state.
+
+    :param table: the table
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str
+    :param prefixes: the prefixes
+    :ptype prefixes: pyarrow.Table | None
+    :return: each width's prefixes of this state, none empty
+    :rtype: list[pyarrow.Table]
+    """
+    if prefixes is None or not prefixes.num_rows:
+        return []
+    found: list[Any] = []  # function-local: one table a width
+    for named in prefix_widths(prefixes):
+        if table.scope_column is not None and table.scope_column in named.column_names:
+            values = named.column(table.scope_column).to_pylist()
+            named = named.filter(pa.array([table.scope_of(value) == scope for value in values], pa.bool_()))
+        if named.num_rows:
+            found.append(named)
+    return found
 
 
 def _a_run_of(piece: Any) -> int:
@@ -8675,13 +8701,17 @@ def _removed(table: Folding, scope: str, schema: Any, folded: Any, deltas: Seque
         keys, texts = keys.take(order.filter(first)), ordered.filter(first)
         live = joined_key_texts(key_text_table(folded, key, table.instants), key)
         keys = keys.filter(pc.invert(pc.is_in(texts, value_set=live)))
-    prefixes = tuple(
-        prefix
-        for delta in deltas
-        for prefix in delta.prefixes
-        if table.scope_column not in prefix or table.scope_of(prefix[str(table.scope_column)]) == scope
-    )
-    return Removed(keys=keys, prefixes=prefixes)
+    # the keep rule takes prefixes as text dicts (``Removed.prefixes``, ``delta_files.under_prefix``'s form): each of
+    # this state's typed prefixes spelled as a change record names a key (``_text_column``), a few a change
+    prefixes: list[dict[str, str]] = []
+    for delta in deltas:
+        for named in _state_prefix_widths(table, scope, delta.prefixes):
+            texts = {
+                column: _text_column(named.column(column), instant=column in table.instants).to_pylist()
+                for column in named.column_names
+            }
+            prefixes.extend({column: texts[column][at] for column in texts} for at in range(named.num_rows))
+    return Removed(keys=keys, prefixes=tuple(prefixes))
 
 
 def _held_of(
@@ -8772,7 +8802,7 @@ def _added_removed(
     :rtype: tuple[pyarrow.Table, pyarrow.Table]
     """
     key = table.key
-    prefixes = [prefix for delta in deltas for prefix in delta.prefixes]
+    prefixes = [delta.prefixes for delta in deltas if delta.prefixes is not None and delta.prefixes.num_rows]
     hit = np.zeros(held.num_rows, dtype=bool)
     added = folded.slice(0, 0)
     held_keys = key_text_table(held, key, table.instants)
@@ -8783,9 +8813,9 @@ def _added_removed(
         put = pc.is_in(joined_key_texts(key_text_table(folded, key, table.instants), key), value_set=written)
         added = folded.filter(put)
     if prefixes and held.num_rows:
-        hit |= _under_texts(
-            {column: held_keys.column(column) for column in key}, held.num_rows, prefixes, table.instants
-        )
+        columns = {column: held_keys.column(column) for column in key}
+        for cleared in prefixes:
+            hit |= _under_prefix_table(columns, held.num_rows, cleared, table.instants)
     if gone and held.num_rows:
         kept = joined_key_texts(key_text_table(folded, key, table.instants), key)
         left = pc.is_in(joined_key_texts(held_keys, key), value_set=kept)
