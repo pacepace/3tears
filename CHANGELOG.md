@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the set position's two rules close the shared bookmark's data-loss hole
+
+A set's position (`update_set`'s one read per set) could be made while a slow replica was still writing one cut's
+full. That full then landed older than the position, and the cut's next pass, served from the set's read, skipped the
+changes between. Two rules in `threetears.core.collections.cut_updates` close it (Pace's ruling, 2026-12-08):
+
+- `settle_set(positions, writer, at, cuts)` creates the position only once every cut of the set has a file, never past
+  the settling replica's own copy position, each table placed in its delta list once. A cut with no file creates
+  nothing (`SetSettled.unfiled`, counted `file_set_position_unsettled_total`).
+- `check_full(positions, spec, standing, reached)` refuses a full older than the set's position or than the cut's own
+  listing, before any row is read: `FullBelowSetError` (a `RuntimeError`, not a `ValueError`), counted
+  `file_set_full_below_set_total`. The replica tries again with a newer pin.
+
+`update_set` now settles a lost key the same way. While a cut has no file the pass runs provisionally and stores
+nothing (`SetUpdate.unfiled`). Under each named cut's claim it reads the key once more; absent or lower, the cut reads
+its own range from its listing. A pass never creates the key, nor merges over a position made again lower.
+
+**Consumers (the reports product):** nothing breaks; nothing in reports calls `update_set` yet. Before reports switches
+to the one read per set, it calls `check_full` under each full's claim before reading the full's rows, and
+`settle_set` once a report set after each move that wrote a full.
+
 ### core: the request timing counter and `distinct_scopes` move out of `threetears.core.backends`
 
 Neither touches a backend, and a consumer's "no L3 in this code" gate treats all of `threetears.core.backends` as L3
