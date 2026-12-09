@@ -305,6 +305,10 @@ _RELATION_BUILDERS: Final[Mapping[str, str]] = {
     "newest_relation": "read_as",
     "newest_lateral": "read_as",
     "live_relation": "table",
+    # the prefix-bounded statements (threetears.interfaces.keyed.prefix_bounds): each prefix's seeks of the table
+    # it is handed, judged where their runners (read_prefix_heads_arrow, read_prefix_ranges_arrow) are called
+    "prefix_heads_statement": "read_as",
+    "prefix_ranges_statement": "read_as",
 }
 
 #: the module whose records name a row-epoch table as its restore declaration does (``VersionedTable``,

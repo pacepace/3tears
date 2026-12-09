@@ -209,7 +209,14 @@ from threetears.core.collections.volume_lookup import directory_on_volume, file_
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks, computed_reach
 from threetears.core.ddl.row_epoch import GONE_COLUMN
-from threetears.core.collections.delta_keep import DeltaKeepRule, Removed, has_per_change_form
+from threetears.core.collections.delta_keep import DeltaKeepRule, Removed, has_per_change_form, has_records
+from threetears.core.collections.keep_record import (
+    EVERY_STATE_COVER,
+    KeepRecord,
+    KeptRecordMissingError,
+    read_cover,
+    read_decisions,
+)
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RESET_REASON,
@@ -227,6 +234,7 @@ from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSche
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.keyed import KeyBatch, read_keyed_arrow
+from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import ArrowL3Reader
@@ -257,7 +265,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.ipc as pa_ipc
 
-from threetears.core.arrow_keys import instant_seconds, key_codes
+from threetears.core.arrow_keys import distinct_rows, instant_seconds, key_codes
 
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
@@ -298,7 +306,9 @@ _RANGE_ASKS = counter(
 #: rebuilds of a table's full from L3, by table, why (``cold_start``: no full holds it; ``reset``; ``schema_change``)
 #: and outcome: ``rebuilt`` (published), ``stale`` (a later writer's term is current: nothing read or published),
 #: ``no_generation`` (the table has none yet: rebuilt before its first commit's round), ``failed`` (retried after
-#: the recheck's own doubling wait)
+#: the recheck's own doubling wait), ``refused`` (a table read by its kept-rows record found a state with rows whose
+#: record cannot be trusted, :class:`~threetears.core.collections.keep_record.KeptRecordMissingError`: never read
+#: whole instead; retried after the same wait, so it goes on by itself once the fill has run)
 _REBUILDS = counter(
     "delta_fold_rebuilds_total",
     description="writer rebuilds of a table's full from L3 (its one whole read), by table, why and outcome",
@@ -1079,7 +1089,13 @@ class DeltaFolds:
     :param retry_sleep: how a failed round's, rebuild's or recovery's wait is slept (``asyncio.sleep``); a test hands
         in a clock it ends
     :ptype retry_sleep: Callable[[float], Awaitable[None]]
-    :raises ValueError: when ``retention`` is neither, or ``"delete"`` comes with no ``copies``
+    :param kept_record: where the product keeps its keep decisions (:class:`~threetears.core.collections.keep_record.
+        KeepRecord`): a table whose keep rule keeps a record (:func:`~threetears.core.collections.delta_keep.
+        has_records`) is then rebuilt from only its kept runs' rows, read by key, and a state with rows whose record
+        cannot be trusted refuses the rebuild, naming the fill. None: every table is read as before
+    :ptype kept_record: KeepRecord | None
+    :raises ValueError: when ``retention`` is neither, ``"delete"`` comes with no ``copies``, or a table read by its
+        record has no state scope to read it by
     """
 
     def __init__(
@@ -1093,6 +1109,7 @@ class DeltaFolds:
         rebuild: RebuildConcurrency = _REBUILD_CONCURRENCY,
         retry_waits: tuple[float, float] = _ROUND_RETRY_WAITS,
         retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        kept_record: KeepRecord | None = None,
     ) -> None:
         if retention not in DELTA_RETENTIONS:
             raise ValueError(f"a fold's retention is one of {DELTA_RETENTIONS}, not {retention!r}")
@@ -1103,8 +1120,17 @@ class DeltaFolds:
                 "copies=CopyBeats(lease) (threetears.core.collections.delta_copy_beats) over the pod's lease factory, "
                 "and have each copy register and beat (CopyBeats.register/beat); or run retention='keep'"
             )
+        if kept_record is not None:
+            unscoped = [table.name for table in tables if has_records(table.keep) and table.scope is None]
+            if unscoped:
+                # the kept read is by state (its decisions, then its kept runs' rows): a table with no state has no key
+                # to read its record by
+                raise ValueError(f"{unscoped}: a table read by its kept-rows record is scoped by its state (scope=...)")
         #: where every copy of the tables is (decision 54): read immediately before each delete; None when keeping
         self._copies = copies
+        #: where the keep decisions are, for a rebuild of a table whose rule keeps them (:meth:`_kept_states`); None:
+        #: every table read as before
+        self._kept_record: Final = kept_record
         self.root = root
         #: how much of L3 a rebuild reads at once
         self.rebuild: Final = rebuild
@@ -3228,8 +3254,23 @@ class DeltaFolds:
             )
             if isinstance(error, asyncio.CancelledError):
                 raise
+            refusals = _refusals(error)
+            refused = frozenset(refusal.table for refusal in refusals)
+            for refusal in refusals:
+                # never a whole read instead: the operator runs the fill, and the next try after the wait reads on
+                log.error(
+                    "a rebuild refused: a state holds rows in L3 but its kept-rows record cannot be trusted; run the fill",
+                    extra={
+                        "extra_data": {
+                            "table": refusal.table,
+                            "state": refusal.state,
+                            "why": refusal.why,
+                            "command": refusal.command,
+                        }
+                    },
+                )
             for name, why in owed.items():
-                _REBUILDS.labels(table=name, why=why, outcome="failed").inc()
+                _REBUILDS.labels(table=name, why=why, outcome="refused" if name in refused else "failed").inc()
             log.error(
                 "a rebuild of the full from L3 failed; it is tried again after a wait",
                 extra={"extra_data": {"tables": sorted(owed), "error": repr(error)}},
@@ -3311,6 +3352,14 @@ class DeltaFolds:
         memory are as before: at most one page a stream, never a table; tables at once are at most ``tables``, as
         before. Proof: ``tests/unit/collections/test_delta_fold_rebuild_schedule.py``.
 
+        **A table read by its kept-rows record** (a rule that keeps one, and :class:`DeltaFolds` handed the record):
+        its first read names its states and reads its cover (``kept_states``), refusing before any row is read when a
+        state is not covered at the rule's version; its states are then dealt in parts as a split table's are
+        (``kept``), each part reading its states' decisions by key, then only the kept runs' rows by key. Why (run 18,
+        2026-12-08): a cold start read 48.6M rows to keep about 16.0M; the six feed tables' record is at most about
+        1.1M decision rows. Never read whole instead (:class:`~threetears.core.collections.keep_record.
+        KeptRecordMissingError`). Proof: ``tests/unit/collections/test_delta_fold_kept_read.py``.
+
         :param reader: how L3 is read
         :ptype reader: _Reader
         :param reads: each table's ``(table, why, its FoldedTable, generation)``, the generation read before its rows
@@ -3332,14 +3381,18 @@ class DeltaFolds:
         tokens = {name: token for name, _, _, token in reads}
         whys = {name: why for name, why, _, _ in reads}
         folded = {name: table for name, _, table, _ in reads}
+        #: the tables read by their kept-rows record: split by their states, never read whole
+        kept = frozenset(name for name in folded if self._kept_record is not None and has_records(folded[name].keep))
         # a table its state leads is split past its first page; one it does not lead is read whole by one stream, so it
         # starts first: no other stream can take a share of it later. Python's sort is stable: name order within each
         order = sorted(
             (name for name, _, _, _ in reads),
-            key=lambda name: _splits(folded[name], concurrency.streams),
+            key=lambda name: name in kept or _splits(folded[name], concurrency.streams),
         )
         # the dealer's own state, this coroutine's alone: each read's task hands its result back whole
-        waiting: list[_TableRead] = [_TableRead(name, _first_read(folded[name], concurrency.streams)) for name in order]
+        waiting: list[_TableRead] = [
+            _TableRead(name, _first_read(folded[name], concurrency.streams, kept=name in kept)) for name in order
+        ]
         rank = {name: index for index, name in enumerate(order)}
         tallies = {name: _Tally() for name in order}
         running: dict[asyncio.Task[_ReadDone], tuple[_TableRead, float]] = {}
@@ -3381,6 +3434,9 @@ class DeltaFolds:
                     if answer.file is not None:
                         tally.files = (*tally.files, answer.file)
                         tally.rows += answer.rows
+                    tally.decisions += answer.decisions
+                    tally.states += answer.states
+                    tally.prefixes += answer.prefixes
                     waiting.extend(_TableRead(chosen.table, step) for step in answer.follows)
                     if any(each.table == chosen.table for each in waiting) or any(
                         each.table == chosen.table for each, _ in running.values()
@@ -3411,6 +3467,12 @@ class DeltaFolds:
                                 # the reads (one file each) its rows came in
                                 "streams": len(files),
                                 "of": f"{index} of {len(reads)}",
+                                # read by its kept-rows record: its decisions, its states, and the key prefixes of
+                                # its kept runs whose rows were read (none of the three for a table read as before)
+                                "kept_read": name in kept,
+                                "decisions_read": tally.decisions,
+                                "states_read": tally.states,
+                                "prefixes_read": tally.prefixes,
                             }
                         },
                     )
@@ -3434,6 +3496,7 @@ class DeltaFolds:
                     break
         seconds = time.monotonic() - began
         rows = sum(count for _, _, _, count in read)
+        decisions = sum(tally.decisions for tally in tallies.values())
         log.info(
             "every table of the rebuild read from L3",
             extra={
@@ -3442,6 +3505,7 @@ class DeltaFolds:
                     "tables_at_once": concurrency.tables,
                     "streams": concurrency.streams,
                     "rows": rows,
+                    "decisions_read": decisions,
                     "seconds": round(seconds, 3),
                     "rows_per_second": round(rows / seconds) if seconds > 0 else None,
                 }
@@ -3452,7 +3516,8 @@ class DeltaFolds:
     async def _one_read(self, reader: _Reader, table: FoldedTable, why: str, chosen: _TableRead) -> _ReadDone:
         """one read of a table's rebuild, on one stream, its result handed back whole: the table's first page by its
         plain keyset read (``probe``), its whole read by one stream (``whole``), the states past its first page
-        (``states``), or the rows of a part of them (``part``).
+        (``states``), or the rows of a part of them (``part``); for a table read by its kept-rows record, its states and
+        cover (``kept_states``), or a part of its states' kept rows (``kept``).
 
         :param reader: how L3 is read
         :ptype reader: _Reader
@@ -3466,6 +3531,10 @@ class DeltaFolds:
         :rtype: _ReadDone
         """
         step = chosen.step
+        if step.kind == "kept_states":
+            return await self._kept_states(reader, table, step)
+        if step.kind == "kept":
+            return await self._kept_part(reader, table, step)
         if step.kind == "whole":
             file, rows = await self._written_beside(table, _declared_pages(reader, table, why))
             return _ReadDone(file, rows, ())
@@ -3501,6 +3570,85 @@ class DeltaFolds:
             table, _state_part_pages(reader, table, step.states, step.after, ranged=step.ranged)
         )
         return _ReadDone(file, rows, ())
+
+    async def _kept_states(self, reader: _Reader, table: FoldedTable, step: _ReadStep) -> _ReadDone:
+        """a table read by its kept-rows record, its first read: its states, then its cover, each state judged
+        covered before any row is read; the states dealt to the streams in parts (``kept``).
+
+        :param reader: how L3 is read
+        :ptype reader: _Reader
+        :param table: the table, scoped, its rule keeping a record
+        :ptype table: FoldedTable
+        :param step: the read (``kept_states``), its most parts
+        :ptype step: _ReadStep
+        :return: no rows, and its parts to follow; a table of no rows its empty file
+        :rtype: _ReadDone
+        :raises KeptRecordMissingError: when a state with rows is not covered at the rule's version
+        """
+        record, rule = self._kept_record, table.keep
+        assert record is not None and rule is not None and table.scope is not None  # noqa: S101 -- _first_read's kept
+        column = table.scope[0]
+        # by the table's declared state: the distinct states it holds, a row a state (YugabyteDB answers it from the
+        # bucket heads), never its rows; the same read as a split table's states (one statement a page of states)
+        states = await keyset_scope_values(
+            reader.l3,
+            table.name,
+            scope_column=column,
+            scope_type=_table_types(table)[column],
+            page_size=reader.page_size,
+        )
+        if not states:
+            file, rows = await self._written_beside(table, _no_pages())
+            return _ReadDone(file, rows, ())
+        # by the cover's key prefix (tbl): the table's cover rows, at most 52 (51 states and ``*``), every version
+        cover = await read_cover(reader.l3, record, table.name)
+        _refuse_uncovered(table.name, states, cover, rule.version, record)
+        return _ReadDone(
+            None, 0, tuple(_ReadStep("kept", states=part) for part in _spread(states, step.parts, contiguous=False))
+        )
+
+    async def _kept_part(self, reader: _Reader, table: FoldedTable, step: _ReadStep) -> _ReadDone:
+        """a part of a table read by its kept-rows record: each state's decisions, refused when a state keeps no run
+        at the rule's version (before any row of the part is read), then the kept runs' rows of each state by key,
+        written beside the full as any part's.
+
+        :param reader: how L3 is read
+        :ptype reader: _Reader
+        :param table: the table, scoped, its rule keeping a record
+        :ptype table: FoldedTable
+        :param step: the read (``kept``), its states
+        :ptype step: _ReadStep
+        :return: its file and rows, and the decisions, states and key prefixes it read
+        :rtype: _ReadDone
+        :raises KeptRecordMissingError: when a state holds no kept decision at the rule's version: every state with
+            rows keeps at least its newest run, so the record was lost
+        """
+        record, rule = self._kept_record, table.keep
+        assert record is not None and rule is not None  # noqa: S101 -- dealt only by _kept_states
+        decisions = 0
+        #: each state of the part with its kept runs' key prefixes, function-local: a few hundred rows a state
+        prefixed: list[tuple[Any, Any]] = []
+        for state in step.states:
+            # by the decisions' key prefix (state, tbl): that state's decisions of the table, every version once; at
+            # most about 1.1M rows for the six feeds' states together (run 18: 538,566 at rest), read only at a rebuild
+            read = await read_decisions(reader.l3, record, table.name, str(state))
+            decisions += read.num_rows
+            current = read.filter(
+                pc.and_(pc.equal(read.column("kept"), True), pc.equal(read.column("rule_version"), rule.version))
+            )
+            if current.num_rows == 0:
+                raise KeptRecordMissingError(
+                    table.name,
+                    str(state),
+                    "no kept run",
+                    record.fill_command.format(table=table.name, state=str(state)),
+                )
+            # pure Arrow over one state's kept decisions (about 150 rows a state and table at run 18's 45,231 kept): a
+            # worker's round trip would cost more than the call
+            prefixed.append((state, rule.kept_prefixes(current)))
+        prefixes = sum(held.num_rows for _, held in prefixed)
+        file, rows = await self._written_beside(table, _kept_pages(reader, table, prefixed))
+        return _ReadDone(file, rows, (), decisions=decisions, states=len(step.states), prefixes=prefixes)
 
     async def _probed_beside(
         self, table: FoldedTable, pages: AsyncGenerator[Any, None], page_size: int
@@ -4442,14 +4590,16 @@ class _ReadStep:
     """one read of a table's rebuild (:meth:`DeltaFolds._one_read`).
 
     :ivar kind: ``whole`` (read whole by one stream), ``probe`` (its first page), ``states`` (the states past its
-        first page, cut into parts), ``part`` (the rows of a part of them)
+        first page, cut into parts), ``part`` (the rows of a part of them); for a table read by its kept-rows record
+        (:meth:`DeltaFolds._kept_states`), ``kept_states`` (its states and cover, cut into parts) and ``kept`` (the
+        kept runs' rows of a part of them)
     :ivar after: the key the read starts past (``states``, the first ``part``)
-    :ivar states: the part's states (``part``)
+    :ivar states: the part's states (``part``, ``kept``)
     :ivar ranged: the part's states read as one range (an ordered lead), not a set (``part``)
-    :ivar parts: the most parts its states are cut into (``probe``, ``states``)
+    :ivar parts: the most parts its states are cut into (``probe``, ``states``, ``kept_states``)
     """
 
-    kind: Literal["whole", "probe", "states", "part"]
+    kind: Literal["whole", "probe", "states", "part", "kept_states", "kept"]
     after: tuple[Any, ...] | None = None
     states: tuple[Any, ...] = ()
     ranged: bool = False
@@ -4469,12 +4619,15 @@ class _TableRead:
 
 
 class _ReadDone(NamedTuple):
-    """what a read hands back, whole: the file it wrote and its rows (None, 0 when it read none), and the reads it
-    leaves to follow."""
+    """what a read hands back, whole: the file it wrote and its rows (None, 0 when it read none), the reads it
+    leaves to follow, and, for a kept read, the decisions, states and key prefixes it read."""
 
     file: str | None
     rows: int
     follows: tuple[_ReadStep, ...]
+    decisions: int = 0
+    states: int = 0
+    prefixes: int = 0
 
 
 @dataclass(slots=True)
@@ -4486,6 +4639,9 @@ class _Tally:
     :ivar stream_seconds: its reads' seconds added up
     :ivar rows: its rows read so far
     :ivar files: its reads' files so far
+    :ivar decisions: its keep decisions read so far (a kept read)
+    :ivar states: its states read by their kept rows so far (a kept read)
+    :ivar prefixes: its kept runs' key prefixes read so far (a kept read)
     """
 
     first: float | None = None
@@ -4493,6 +4649,9 @@ class _Tally:
     stream_seconds: float = 0.0
     rows: int = 0
     files: tuple[str, ...] = ()
+    decisions: int = 0
+    states: int = 0
+    prefixes: int = 0
 
 
 def _splits(table: FoldedTable, streams: int) -> bool:
@@ -4509,16 +4668,22 @@ def _splits(table: FoldedTable, streams: int) -> bool:
     return streams > 1 and table.scope is not None and table.key[0] == table.scope[0]
 
 
-def _first_read(table: FoldedTable, streams: int) -> _ReadStep:
-    """a table's first read: its first page when it is split past it, else the whole of it by one stream.
+def _first_read(table: FoldedTable, streams: int, *, kept: bool = False) -> _ReadStep:
+    """a table's first read: its states and cover when it is read by its kept-rows record (never whole, never a probe
+    page: every row it reads is a kept run's), its first page when it is split past it, else the whole of it by one
+    stream.
 
     :param table: the table
     :ptype table: FoldedTable
     :param streams: the reads at once
     :ptype streams: int
+    :param kept: the table is read by its kept-rows record
+    :ptype kept: bool
     :return: the read
     :rtype: _ReadStep
     """
+    if kept:
+        return _ReadStep("kept_states", parts=max(streams, 1) * _PARTS_PER_STREAM)
     if _splits(table, streams):
         return _ReadStep("probe", parts=streams * _PARTS_PER_STREAM)
     return _ReadStep("whole")
@@ -4560,8 +4725,8 @@ def _next_read(
     :rtype: _TableRead | None
     """
     held = sum(1 for count in running.values() if count > 0)
-    first = next((each for each in waiting if each.step.kind in ("whole", "probe")), None)
-    further = [each for each in waiting if each.step.kind in ("states", "part")]
+    first = next((each for each in waiting if each.step.kind in ("whole", "probe", "kept_states")), None)
+    further = [each for each in waiting if each.step.kind in ("states", "part", "kept")]
     in_flight = [each for each in further if running.get(each.table, 0) > 0]
     outside = [each for each in further if running.get(each.table, 0) == 0]
     starts = tables - 1 if further and not in_flight and tables > 1 else tables
@@ -4598,6 +4763,125 @@ def _spread(values: Sequence[Any], streams: int, *, contiguous: bool) -> tuple[t
             tuple(values[index * len(values) // count : (index + 1) * len(values) // count]) for index in range(count)
         )
     return tuple(tuple(values[index::count]) for index in range(count))
+
+
+def _refuse_uncovered(table: str, states: Sequence[Any], cover: Any, version: int, record: KeepRecord) -> None:
+    """refuse a table's kept read when a state it holds rows of is not covered at the rule's version: a cover row for
+    it, or for ``*``, carrying ``version``. Judged before any row is read; never a whole read instead.
+
+    :param table: the table
+    :ptype table: str
+    :param states: the states it holds rows of (:func:`~threetears.core.keyset.keyset_scope_values`: a value a state)
+    :ptype states: Sequence[Any]
+    :param cover: its cover rows (:func:`~threetears.core.collections.keep_record.read_cover`)
+    :ptype cover: pyarrow.Table
+    :param version: its keep rule's version
+    :ptype version: int
+    :param record: the record, for its fill command
+    :ptype record: KeepRecord
+    :raises KeptRecordMissingError: for the first state not covered: ``no cover``, or ``rule version N, rule is M``
+    """
+    current = cover.filter(pc.equal(cover.column("rule_version"), version)).column("state").combine_chunks()
+    if pc.any(pc.equal(current, EVERY_STATE_COVER)).as_py():
+        return
+    held = pa.array(states).cast(pa.string())
+    missing = held.filter(pc.invert(pc.is_in(held, value_set=current)))
+    if len(missing) == 0:
+        return
+    state = str(missing[0].as_py())
+    named = cover.filter(pc.is_in(cover.column("state"), value_set=pa.array([state, EVERY_STATE_COVER], pa.string())))
+    if named.num_rows == 0:
+        why = "no cover"
+    else:
+        # the state's own row first, else the fill's every-state row: the version the record was filled at
+        own = named.filter(pc.equal(named.column("state"), state))
+        why = f"rule version {(own if own.num_rows else named).column('rule_version')[0].as_py()}, rule is {version}"
+    raise KeptRecordMissingError(table, state, why, record.fill_command.format(table=table, state=state))
+
+
+def _refusals(error: BaseException) -> tuple[KeptRecordMissingError, ...]:
+    """the kept-read refusals a rebuild's failure holds: itself, or those of the task group it came in.
+
+    :param error: the failure
+    :ptype error: BaseException
+    :return: the refusals, none when it holds none
+    :rtype: tuple[KeptRecordMissingError, ...]
+    """
+    if isinstance(error, KeptRecordMissingError):
+        return (error,)
+    if isinstance(error, BaseExceptionGroup):
+        return tuple(refusal for each in error.exceptions for refusal in _refusals(each))
+    return ()
+
+
+def _prefix_reads(prefixes: Any) -> list[tuple[dict[str, Any], Any]]:
+    """a state's kept runs' key prefixes (a rule's :meth:`~threetears.core.collections.delta_keep.DeltaKeepRule.
+    kept_prefixes`: ``run_id`` first, then key columns that follow it, null for every value) as keyed reads: one a
+    distinct set of the columns past the run, each pinning those of them not null, and the set of runs it holds.
+
+    The runs stay an Arrow array, handed to the shared prefix read
+    (:func:`~threetears.core.keyed.prefix_pages.read_prefix_pages_arrow`), which binds them as one parameter: about 150 a state at run 18's 45,231 kept
+    decisions over six tables and 51 states, never a Python object a run. The pins are Python values, one a column a
+    set past the run, and those sets are few (reports: a whole run, or the needle's 15-minute window).
+
+    :param prefixes: the prefixes, ``run_id`` (int64) first
+    :ptype prefixes: pyarrow.Table
+    :return: each read's pinned columns and its runs
+    :rtype: list[tuple[dict[str, Any], pyarrow.Array]]
+    """
+    run, past = prefixes.column_names[0], prefixes.column_names[1:]
+    if not past:
+        return [({}, pc.unique(prefixes.column(run).combine_chunks()))]
+    # the sets by Arrow's hash kernels and NumPy over the codes, never Acero's group_by
+    # (:mod:`threetears.core.arrow_keys`)
+    grouped, places = distinct_rows(prefixes, past)
+    runs = prefixes.column(run).combine_chunks()
+    reads: list[tuple[dict[str, Any], Any]] = []
+    for index in range(grouped.num_rows):
+        pins = {column: grouped.column(column)[index] for column in past}
+        held = pc.unique(runs.take(pa.array(np.flatnonzero(places == index))))
+        reads.append(({column: value.as_py() for column, value in pins.items() if value.is_valid}, held))
+    return reads
+
+
+async def _kept_pages(reader: _Reader, table: FoldedTable, prefixed: Sequence[tuple[Any, Any]]) -> AsyncIterator[Any]:
+    """the kept runs' rows of each state, a keyset page at a time.
+
+    By key: the state the key's lead (the prefix), the kept runs a set of the key's ``run_id`` handed on as Arrow,
+    and any key column a prefix pins past the run, each key's newest live version
+    (:func:`~threetears.core.keyed.prefix_pages.read_prefix_pages_arrow`). Rows touched: the kept runs' rows of the
+    state, about a third of what the state holds at run 18 (16.0M of 48.6M), never the state whole.
+
+    :param reader: how L3 is read
+    :ptype reader: _Reader
+    :param table: the table, scoped
+    :ptype table: FoldedTable
+    :param prefixed: each state with its kept runs' key prefixes (``run_id`` first)
+    :ptype prefixed: Sequence[tuple[Any, pyarrow.Table]]
+    :return: the pages, as read
+    :rtype: AsyncIterator[pyarrow.Table]
+    :raises ValueError: when the table's state is not its key's lead (the kept read pins the state as the key's prefix)
+    """
+    assert table.scope is not None  # noqa: S101 -- a kept read is of a scoped table (DeltaFolds' check)
+    if table.key[0] != table.scope[0]:
+        raise ValueError(f"{table.name}: a kept read pins the state as its key's lead; the key is {table.key}")
+    types = _table_types(table)
+    kinds = dict(table.kinds)
+    lead_cast = (sql_cast(kinds[table.key[0]]),)
+    for state, prefixes in prefixed:
+        run = prefixes.column_names[0]
+        for pins, runs in _prefix_reads(prefixes):
+            async for page in read_prefix_pages_arrow(
+                reader.l3,
+                table.name,
+                key=table.key,
+                prefix=KeyBatch(table.key[:1], [pa.array([state], types[table.key[0]])], lead_cast),
+                types=types,
+                page_size=reader.page_size,
+                among=KeyBatch((run,), [runs], (sql_cast(kinds[run]),)),
+                pins=pins,
+            ):
+                yield page
 
 
 def _last_key(page: Any, key: Sequence[str]) -> tuple[Any, ...]:

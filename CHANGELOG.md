@@ -9,6 +9,46 @@ packages (bumped in lock-step).
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+### core: a rebuild reads only the rows the fulls keep
+
+**New:** a rebuild of a feed table read every row the table holds in L3 and let the keep rule drop most of them: run
+19 read 48,247,186 rows in 1,344.9 s at a cold start, of which about 16.0M are kept (run 18 data). Now a product can
+keep a record of its keep rule's decisions in L3, and the rebuild reads that record by key and then only the kept
+runs' rows by key: about 16.0M rows plus at most about 1.1M decision rows.
+
+- **The record** (`threetears.core.collections.keep_record`): two versioned tables the product declares in its table
+  list, `keep_decisions_schema(name, *, epochs, scope_prefix)` (one row a state, table, group, model, rule, instant
+  and run; insert-only, newest wins) and `keep_cover_schema(name, *, epochs)` (one row a table and state the fill has
+  decided). `KeepRecord(decisions, cover, fill_command)` names them. Arrow schemas: `RUN_SCHEMA`, `DECISION_SCHEMA`,
+  `GROUP_SCHEMA`, `SPAN_SCHEMA`. Reads, each by key: `read_cover`, `read_decisions`, `read_heads` (each group's
+  newest decision), `read_spans` (each group's decisions inside given instant spans). Rows to write:
+  `decision_rows(runs, *, rule_version, decided_by)`, `cover_rows(...)`. `instant` is whole microseconds (BIGINT);
+  `instant_micros` converts the keep index's float seconds once. A NULL group or instant is stored as `""` and `0`:
+  build and read keys only through `encode_run_keys` and `decode_run_keys` (a real `""` group or `0` instant is
+  refused).
+- **The rule's contract** (`DeltaKeepRule`): `version` (0, the default, means no record and today's read),
+  `run_columns`, `runs_of(table, rows)`, `decide(runs)`, `kept_prefixes(kept)`; `has_records(rule)`.
+- **The rebuild's kept read:** `DeltaFolds(..., kept_record=KeepRecord(...))`. A table whose rule has `version > 0`
+  is rebuilt from its kept runs only. A state with rows whose record cannot be trusted (no cover, covered at another
+  rule version, or no kept run) makes the rebuild refuse with `KeptRecordMissingError` (attributes `table`, `state`,
+  `why`, `command`; the message names the fill command), never a whole read. It is logged at ERROR, counted
+  `delta_fold_rebuilds_total{outcome="refused"}` and tried again after the recheck wait; loads and the fill keep
+  writing. New log fields: `kept_read`, `decisions_read`, `states_read`, `prefixes_read`.
+- **The fill** (`threetears.core.collections.keep_fill`): `fill_decisions(l3, writer, record, table, *, states,
+  fill_id, page_size, workers) -> FillReport` writes the decisions for runs already in L3, state by state, by key,
+  in worker processes, then the cover rows last (the record is built beside and swapped whole). Hand-run only.
+- **Shared keyed reads:** `threetears.core.keyed.prefix_bounds.read_prefix_heads_arrow` (each prefix's last key,
+  newest version) and `read_prefix_ranges_arrow` (each prefix's rows inside its own range of the next key column),
+  at most 1,000 prefixes a statement; their statements are `threetears.interfaces.keyed.prefix_bounds`'
+  `prefix_heads_statement` and `prefix_ranges_statement`. Also
+  `threetears.core.keyed.prefix_pages.read_prefix_pages_arrow` (one key prefix's rows, narrowed to a set of a later
+  key column's values, as Arrow pages).
+
+**Consumers:** a product that gives `kept_record=` and a rule with `version > 0` declares both record tables, has
+every load write its decisions, and runs the fill once for runs already in L3. A pod that starts on an empty volume
+refuses to rebuild a record table until the fill has run. A product that gives no `kept_record` (or keeps `version`
+0) reads as before and has nothing to do.
+
 ### core: the test database image is pinned; the nearest-read test names its own plan and settings
 
 **Fixed:** 3tears CI's integration job failed every run from 2026-12-08: the floating `pgvector/pgvector:pg16` tag

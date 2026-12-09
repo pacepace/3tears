@@ -702,6 +702,12 @@ module = [
     "threetears.core.keyed.changed",
     # and a key batch's columns bound in Arrow (each column one literal text, written in Arrow's kernels)
     "threetears.core.keyed.binding",
+    # and the prefix-bounded reads' answers joined into one Arrow table, their bounds typed by its Arrow types
+    "threetears.core.keyed.prefix_bounds",
+    # and the kept-rows record: its runs, decisions, cover rows, groups and spans as Arrow tables
+    "threetears.core.collections.keep_record",
+    # and the kept-rows fill: a state's pages reduced to runs and decided as Arrow in worker processes
+    "threetears.core.collections.keep_fill",
     "threetears.datasources.export_read",
     "threetears.datasources.partitioned_export",
     # and a datasource read's rows as Arrow (its catalogue types, its pages joined)
@@ -810,6 +816,9 @@ module = [
     "packages.core.tests.unit.test_keyed_copy_batch",
     "packages.core.tests.integration.test_keyed_binding_live",
     "packages.core.tests.integration.test_keyed_helpers_live",
+    "packages.core.tests.unit.test_keyed_prefix_bounds",
+    "packages.core.tests.unit.test_keyed_prefix_pages",
+    "packages.core.tests.integration.test_keyed_prefix_bounds_live",
     "packages.core.tests.unit.test_keyed_null_safe",
     "packages.core.tests.integration.test_keyed_null_safe_live",
     "packages.datasources.tests.integration.test_warehouse_arrow_types_live",
