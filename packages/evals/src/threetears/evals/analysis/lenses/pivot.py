@@ -953,13 +953,16 @@ def compute_pivot(
     # rather than from the cells above, because the row weighting is the entire
     # mechanism the Simpson's guard exists to catch.
     # A cost column whose observations the cells' own rule would withhold has no pooled figure either.
+    # Each column's valued observations, in the order the table selected them: read in one pass, since a pass per
+    # column is a pass per column over every observation, which a column per case makes quadratic in the cases.
+    valued_by_column: dict[str, list[ScoreRecord]] = {}
+    for record in selected:
+        if record.value is not None:
+            column_of = _axis_value(record, column_factor, lever=reads_lever[column_factor])
+            valued_by_column.setdefault(column_of, []).append(record)
     pooled: dict[str, float] = {}
     for column in columns:
-        in_column = [
-            r
-            for r in selected
-            if _axis_value(r, column_factor, lever=reads_lever[column_factor]) == column and r.value is not None
-        ]
+        in_column = valued_by_column.get(column, [])
         if metric == METRIC_COST_USD and _cost_withheld(in_column) is not None:
             continue
         # Nor one whose arms are apart on a coordinate the cells would withhold them on.

@@ -1678,7 +1678,13 @@ def _judge_temperatures(_run: EvalRun, results: Sequence[ResultView]) -> list[st
 def _distinct_settings_levels(settings: Sequence[Any]) -> list[dict[str, Any]]:
     """Request settings values as levels (:func:`_request_settings`), each distinct value once, in canonical order."""
     levels: dict[str, dict[str, Any]] = {}
+    # A value met again (a read's readings hold each equal settings value once, and every score names it) is the level
+    # already taken, so it is read once: every value is alive in ``settings``, so no id is reused among them.
+    read: set[int] = set()
     for value in settings:
+        if id(value) in read:
+            continue
+        read.add(id(value))
         level = _request_settings(value)
         assert level is not None  # the callers pass recorded values only
         levels.setdefault(canonical_json(level), level)

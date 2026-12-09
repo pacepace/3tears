@@ -55,6 +55,7 @@ from packages.evals.tests.hot_path_support import (
 )
 from packages.evals.tests.read_path_support import EngineOnlyStore
 from packages.evals.tests.test_result_reading_fields import (
+    AGGREGATE_PIECES,
     ENRICHED_CASES,
     ENRICHED_SCOPE,
     REGRESSED_SCOPE,
@@ -69,6 +70,13 @@ from packages.evals.tests.test_result_reading_fields import (
 
 #: The logger the read-tier lines are written to.
 LOGGER = "threetears.evals.analysis.reads"
+
+#: Each campaign the aggregates are read over, by piece (:data:`AGGREGATE_PIECES`): the regressed campaign's family is
+#: read without its lenses, so it is the first piece alone.
+AGGREGATE_READS = [
+    *((name, piece) for name in ("scaled", "enriched") for piece in AGGREGATE_PIECES),
+    ("regressed", AGGREGATE_PIECES[0]),
+]
 
 #: A read-tier line's lens and its path.
 PATH = re.compile(r"eval\.read_tier lens=(?P<lens>\S+) .* path=(?P<path>\S+) store_calls=(?P<calls>\d+)")
@@ -118,22 +126,24 @@ def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestEveryFamilyAnswersAlikeOnEitherPath:
-    @pytest.mark.parametrize("name", ("scaled", "enriched", "regressed"))
-    def test_the_aggregates(self, name: str, caplog: pytest.LogCaptureFixture) -> None:
+    # A piece of the family at a time (AGGREGATE_PIECES), so the pool spreads them: the family read without its lenses
+    # (the regressed campaign's) is its first piece alone.
+    @pytest.mark.parametrize(("name", "piece"), AGGREGATE_READS)
+    def test_the_aggregates(self, name: str, piece: str, caplog: pytest.LogCaptureFixture) -> None:
         as_is, hidden = both_paths(name)
-        steps = regressed_steps(as_is)
+        steps = regressed_steps(as_is) if piece == AGGREGATE_PIECES[0] else []
         lenses = name != "regressed"
 
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            engine = read_aggregates(hidden, steps, lenses=lenses)
+            engine = read_aggregates(hidden, steps, lenses=lenses, piece=piece)
         engine_paths = paths_logged(caplog)
         caplog.clear()
         with caplog.at_level(logging.INFO, logger=LOGGER):
-            stored = read_aggregates(as_is, steps, lenses=lenses)
+            stored = read_aggregates(as_is, steps, lenses=lenses, piece=piece)
 
         assert engine == stored
         assert engine_paths == {"engine"}, "with the store's narrowed reads hidden, every read is the engine's"
-        assert len(paths_logged(caplog)) == 1, "one store, one path"
+        assert paths_logged(caplog) == {"store"}, "one store, one path: the store's own, in every piece alike"
         if name == "regressed":
             assert steps, "a step regressed, so the watch read its judged tiers on it"
 
