@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### nats: a request this process never answers no longer keeps its reply route for the life of the process
+
+**Fix:** every request a client that can hand over receives with a reply subject got an entry in its reply-route map
+(the connection a reply must leave on). The entry left only when the reply went out through a reply path or when a
+handover retired the connection. A process that never hands over kept the entries of requests it never answered. On
+the prod hub (2026-12-09, 0.96.5, up for days) the map grew so large that about 20 s of every minute went to
+rebuilding it (`with_reply_route`, up to 0.3 s a call); the registry had the same growth.
+
+- A route now also leaves when the request is handed on with its return address (`publish`/`publish_raw` with
+  `reply_to`), when a pinned publish answers it, and when the request is still waiting in a subscription's backlog as
+  the subscription is dropped.
+- A route nobody uses leaves once the request's time is up. No request carries its time limit, so the limit is the
+  client's longest request (`longest_request_seconds`, 30 s by default), the same time a handover already keeps a
+  replaced connection for replies owed across it. The map is two frozen generations turned over once a limit; a
+  route lives at least one limit and at most about two. The map now holds at most the unanswered requests of the last
+  two limits, whatever the uptime.
+- A reply sent within the limit still leaves on the connection that received the request, across a renewal or a
+  lame-duck move, as before. A reply sent after the limit, after a handover, leaves on the current connection, which
+  NATS refuses for a request received on the old one; the requester has stopped waiting by then.
+- Consumers: nothing to do.
+
 ### core: a rebuild reads only the rows the fulls keep
 
 **New:** a rebuild of a feed table read every row the table holds in L3 and let the keep rule drop most of them: run
