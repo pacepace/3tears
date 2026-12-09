@@ -21,6 +21,14 @@ where it had made up to a million keys in one loop turn. The copy follower's 100
 default, not at the small tests' 50 keys a page (274-338 s to about 18-35 s). The held-cap test's loop stall, its own
 fake log freed inside the last loop turn, is fixed by holding each test's world until teardown.
 
+### Chunk 03: the held-cap tests to scale (#1463)
+The three held-cap tests run at a twentieth of the copy's cap and pass bound (`HELD_WHILE_WAITING_CAP` and
+`PASS_STAGE_KEYS` patched down, commits of 5,000 keys, still past `INLINE_KEYS` so the worker path is the same): every
+ratio they prove is kept, and counting the backlog toward the cap still fails them (pool medians 22.7 s to 2.0 s,
+10.1 s to 0.7 s, 3.1 s to 2.6 s; 12 runs each, all passed). The copy's worker processes are declined as uncacheable in
+`.testament.toml` (owner ruling 2026-12-09): a forkserver child is never cacheable. What still keeps these tests from
+the cache is `cpu_quota`'s read of `/sys/fs/cgroup/cpu.max`, a cause of its own.
+
 ## Consumer note
 `threetears.enforcement.dict_state_detection`'s `find_dict_state_violations`, `find_mutated_state_violations` and
 `without_call_scoped` take optional keyword-only `modules=` and `scoped=` arguments, so a caller running several walks
