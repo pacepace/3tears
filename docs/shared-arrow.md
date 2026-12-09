@@ -307,6 +307,10 @@ async def caller(pool) -> None:
 - `result_bytes` reserves a slot counted at that size against `max_bytes` until it is claimed or discarded; a store
   without room raises `SharedArrowFullError` before the job runs.
 - A worker writing more than its slot holds gets `SharedArrowFullError` in the worker, raised by `run`; nothing is kept.
+- A result written in pieces (`result_pieces=`, growing to `result_grow_to=`) with one file past that bound gets
+  `ResultFileTooBigError`, a `SharedArrowFullError` carrying `needs` (the file's bytes) and `bound`: no room in the
+  store would fit it, so tell it from a store without room by its type (`except ResultFileTooBigError`), never by the
+  message.
 - The serving process owns the slot from reservation to release. A job that raises, a caller that stops waiting (at
   any point: while the job is submitted, run, or its result claimed) and a worker that dies mid-write all end with
   the slot discarded, or the claimed result closed, once the worker is done; a dead writer's staging directory is

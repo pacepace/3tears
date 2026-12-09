@@ -3,18 +3,26 @@
 The contract (reports' County Types diagnosis, 2026-12-08, option B): a job handing back one Arrow file larger than
 its starting piece is not refused at the piece's fixed size -- California's 16,778,303-byte file was thrown away
 against a 16,777,216-byte piece with no leave to grow -- when it runs with the helper's bound; a file past that bound
-is still refused loudly (``SharedArrowFullError``), the refusal naming the bound.
+is still refused loudly, as :class:`ResultFileTooBigError` (a ``SharedArrowFullError``) carrying the bytes the file
+needed and the bound, so a caller tells it from a store without room by its type, never its text.
 """
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
 from packages.core.tests.unit.shared_arrow import jobs
-from threetears.core.shared_arrow import SharedArrowFullError, SharedArrowPool, SharedArrowStore, result_grow_to
+from threetears.core.shared_arrow import (
+    ResultFileTooBigError,
+    SharedArrowFullError,
+    SharedArrowPool,
+    SharedArrowStore,
+    result_grow_to,
+)
 
 TABLE = "t0"
 
@@ -38,6 +46,21 @@ class TestTheBound:
     def test_bytes_must_be_positive(self, max_bytes: int, piece_bytes: int) -> None:
         with pytest.raises(ValueError, match="positive"):
             result_grow_to(max_bytes, piece_bytes)
+
+
+class TestTheRefusal:
+    def test_it_is_a_full_store_refusal_naming_the_bound(self) -> None:
+        refused = ResultFileTooBigError("part 'p0'", 20 << 20, 16 << 20)
+        assert isinstance(refused, SharedArrowFullError)
+        assert (refused.needs, refused.bound) == (20 << 20, 16 << 20)
+        assert str(refused) == f"part 'p0' needs {20 << 20} bytes, more than one piece of {16 << 20} bytes"
+
+    def test_it_pickles_whole(self) -> None:
+        refused = ResultFileTooBigError("part 'p0'", 20 << 20, 16 << 20)
+        back = pickle.loads(pickle.dumps(refused))
+        assert type(back) is ResultFileTooBigError
+        assert (back.needs, back.bound) == (20 << 20, 16 << 20)
+        assert str(back) == str(refused)
 
 
 @pytest.fixture
@@ -87,7 +110,7 @@ class TestThroughAPool:
         rows = 2_500_000  # 20 MB of int64: past the 16 MiB bound, with the store's room for it
         assert rows * 8 > bound
         assert rows * 8 < store.max_bytes
-        with pytest.raises(SharedArrowFullError, match=f"more than one piece of {bound} bytes"):
+        with pytest.raises(ResultFileTooBigError, match=f"more than one piece of {bound} bytes") as refused:
             await workers.run(
                 jobs.write_one_file,
                 TABLE,
@@ -96,5 +119,7 @@ class TestThroughAPool:
                 result_pieces=PIECE_BYTES,
                 result_grow_to=bound,
             )
+        assert refused.value.bound == bound
+        assert refused.value.needs > bound
         assert store.segments() == ()
         assert store.status()["slots_open"] == 0
