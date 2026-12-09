@@ -57,8 +57,50 @@ what it proves today.
   carries before/after pool timings per test with run ids; the release advice (minor if any public API grows, per
   `test_api_growth_requires_a_minor_bump.py`, else a fix release) goes in the PR and to the owner. The evals branch is
   not part of this ask.
+- **Descoped from chunk 01: `test_no_whole_reads` and `test_use_the_helper` (about 80 s each), unchanged.** Profiling
+  (py-spy, whole run) found no hot spot: the cost is spread over about ten whole-workspace passes of the 10k-line
+  no-whole-reads walker (parse ~14%, schema collection ~12%, module visitor ~22%, parameter flow ~10%). Three candidate
+  changes (lazy CTE lookup, skipping context markers in the visitor, an iterative scope walk) gave identical output and
+  identical CPU (76.2 s against 76.3 s), so they were reverted. Memoising the analysis through the scan cache would not
+  shorten a pool run: the two tests run in separate batches at the same time, each from a cold cache. Halving them
+  means restructuring the walker, which is its own piece of work; filed as a backlog follow-up. They are now the
+  enforcement area's long poles.
+- Chunk 02's tests are not on develop: they came from main's v0.96.6/7 line, which PR #1447
+  (`merge/main-0966-into-develop`) brings back. This branch merges #1447's head under itself, so its PR is stacked on
+  #1447 and lands after it.
+- Three exported dict-state functions (`find_dict_state_violations`, `find_mutated_state_violations`,
+  `without_call_scoped`) gain optional keyword-only parameters (`modules=`, `scoped=`) so the runner can share one parse
+  and one call-scope decision across its walks. Kept public rather than routed through private helpers: the runner is
+  another module, and the underscore contract forbids it binding another module's private names. Backward compatible,
+  but it is exported-signature growth, so the release advice is a minor.
+- **Chunk 01 shortfall, accepted:** the public-API and private-binding scan tests fell about 25-45%, not by half
+  (48 to 25.8-36.1 s; 43 to 24.4-37.4 s). What remains is mostly parsing every file, which a cold pool workspace cannot
+  skip; neither is the area's long pole now (the no-whole-reads pair at ~80 s is). Recorded as missed, not met; the
+  next speed-up of these scans rides #1460's walker work.
 
-**Level:** Medium: test and enforcement-walker changes across two packages, no API change intended.
+**Level:** Medium: test and enforcement-walker changes across two packages, plus one copy-follower change (keys made off the event loop); the exported dict-state signatures grow (see above).
+
+## Results (pool)
+
+Times are seconds on the testament pool; runners differ about 3x in speed, so each "after" names its run.
+
+| Test | Before | After |
+|---|---|---|
+| enforcement `test_dict_state_detection.py::…::test_no_unexplained_raw_dict_state` | median ~199 (248 alone, request 08c2bb77) | 25.5 (run 013916d6), 30.8 (run 0dcb10ba) |
+| enforcement `test_public_api_has_a_caller.py::…::test_the_scan_covers_the_workspace` | median ~48 | 36.1 (run 013916d6), 25.8 (run 08901d63) |
+| enforcement `test_private_binding.py::…::test_the_scan_covers_the_workspace` | median ~43 | 37.4 (run 013916d6), 24.4 (run 365c41b4) |
+| enforcement `test_no_whole_reads` / `test_use_the_helper` | ~77 / ~77 | unchanged (descoped above) |
+| core `test_copy_follower_reset_from_volume.py::test_files_held_past_the_full_…` | 274.5 (run 4bbb638f) | 29.8 / 27.6 / 31.1 (runs ce1661da, f0e8b805) |
+| core `test_copy_follower_reset_from_volume.py::test_the_held_cap_counts_only_…` | 338.1 (run 4bbb638f) | 26.8 / 24.7 / 27.1 |
+| core `test_copy_follower_delta_files.py::test_a_write_holding_every_state_…` | 281.9 (run 4bbb638f) | 35.0 / 17.8 |
+| core `test_copy_follower_delta_files.py::test_the_held_cap_trips_…` | 48.5 (run 4bbb638f) | 11.4 / 14.9 |
+
+Flakes seen. Fixed here: `test_the_held_cap_counts_only_…` failed 12 of 21 runs on 2026-12-09 on the loop-stall
+guard. Its stall was the test's own end freeing its fake change log's 1.1-1.6M decoded records inside the last loop turn
+(neither `gc.freeze()` nor a disabled collector removed it); a synchronous fixture now holds each world until teardown,
+so they are freed off the loop (pool runs fe7ad5bd, 6d3cc134, 6b293440, c3cb743b: 115 of 115). Left for #1460:
+`test_another_tables_change_applies_while_a_reset_table_stages_its_full` missed its 2.0 s wall-clock bound once (a
+worker process starts inside the timed call).
 
 ## Build Chunks
 
