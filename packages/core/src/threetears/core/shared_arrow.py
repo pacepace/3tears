@@ -207,6 +207,7 @@ __all__ = [
     "private_bytes",
     "query_batches",
     "read_version",
+    "result_grow_to",
     "run_list_of",
     "stamped",
     "stamping",
@@ -326,6 +327,18 @@ _PIECE_MINIMUM_BYTES: Final = 64 << 20
 #: bytes the file then needs and this share more, so a file written in many batches asks again only as it passes that
 #: too. A copy's part is one batch (``shared_copy._Result.write``): it asks once
 _PIECE_GROWTH_DIVISOR: Final = 8
+
+#: one pool job's result file may grow its piece to at most this share of the store's ``max_bytes``
+#: (:func:`result_grow_to`).
+#:
+#: **Why** (reports' County Types diagnosis, 2026-12-08 replay). A job writing its result in fixed pieces with no
+#: leave to grow lost a whole result to 1,087 bytes: California's County Types table, one file of 16,778,303 bytes,
+#: against a 16,777,216-byte piece. Growth reserves only what the file needs (and :data:`_PIECE_GROWTH_DIVISOR`'s
+#: share more), so a small result holds nothing extra; the bound is the store's own room, the share the copy gives
+#: each of its own result pieces (``copy_pieces._APPLY_STORE_SHARE`` and ``_RELOAD_STORE_SHARE``, measured
+#: 2026-11-25), so one large file never takes the room versions and hand-offs live in. Reports' store (``values.yaml``
+#: ``maxBytes`` 8 GiB) lets one file grow to 2 GiB, over a hundred times the largest result measured
+_RESULT_STORE_SHARE: Final = 4
 
 #: what a version's and a table's name may hold: one path segment, never hidden
 _NAME_CHARS: Final = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
@@ -2837,6 +2850,26 @@ def _ask_store(address: str, authkey: bytes, request: Mapping[str, Any]) -> dict
     return answer
 
 
+def result_grow_to(max_bytes: int, piece_bytes: int) -> int:
+    """the most a pool job's one result file may grow its piece to (``SharedArrowPool.run``'s ``result_grow_to``,
+    ``reserve_pieces``' ``grow_to``): a quarter of the store's ``max_bytes`` (:data:`_RESULT_STORE_SHARE`'s why), never
+    under ``piece_bytes``. The piece is still reserved at ``piece_bytes``; it grows only for a file that needs it, to
+    what that file needs and an eighth more, the store's room checked again then. A file past this is refused
+    (``SharedArrowFullError``).
+
+    :param max_bytes: the store's bound (``SharedArrowStore.max_bytes``)
+    :ptype max_bytes: int
+    :param piece_bytes: the bytes the job's pieces are reserved at (its ``result_pieces``)
+    :ptype piece_bytes: int
+    :return: bytes
+    :rtype: int
+    :raises ValueError: when either is not positive
+    """
+    if max_bytes <= 0 or piece_bytes <= 0:
+        raise ValueError(f"max_bytes and piece_bytes must be positive, not {max_bytes} and {piece_bytes}")
+    return max(piece_bytes, max_bytes // _RESULT_STORE_SHARE)
+
+
 @dataclass(frozen=True)
 class PiecedSlot:
     """a place reserved for one job's result that grows a piece at a time (:meth:`SharedArrowStore.reserve_pieces`):
@@ -2953,7 +2986,9 @@ class _Pieces(_Place):
             most = max(self._slot.piece_bytes, self._slot.grow_to)
             if needs <= most and self._slot.grow_to > self._slot.piece_bytes:
                 return self._grown(path, needs, what)
-            if self._bytes >= most:
+            # past the bound itself, whatever room the piece was given: the refusal names the bound, never the room
+            # (a file past ``grow_to`` in a piece reserved small once read as a store short of room)
+            if self._bytes >= most or needs > most:
                 raise SharedArrowFullError(f"{what} needs {needs} bytes, more than one piece of {most} bytes")
             raise SharedArrowFullError(
                 f"{what} needs {needs} bytes, more than the {self._bytes} bytes the store had room for"

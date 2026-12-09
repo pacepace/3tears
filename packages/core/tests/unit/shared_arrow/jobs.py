@@ -339,6 +339,17 @@ def make_rows(context: JobContext, rows: int, value: int) -> str:
     return "written"
 
 
+def write_one_file(context: JobContext, table: str, rows: int) -> int:
+    """write a result of one table given whole, so one file: ``rows`` int64 rows (8 bytes each), built by numpy.
+
+    :return: the rows written
+    :rtype: int
+    """
+    assert context.result is not None
+    context.result.write({table: pa.table({"a": pa.array(np.arange(rows, dtype=np.int64))})})
+    return rows
+
+
 def filter_version(context: JobContext, table: str, column: str, below: int) -> int:
     """write the version's rows whose ``column`` is below ``below`` as the result, through DuckDB.
 
