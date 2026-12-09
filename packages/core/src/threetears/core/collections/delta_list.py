@@ -127,9 +127,12 @@ retention: a record may have gone unheard), and its reader is answered as before
 entries, so the entries it counts are on the volume before it.
 
 How a reader trusts it: only when its list position is at or before the newest entry the same read saw (or the reader's
-own position): a point naming entries this reader cannot see yet (a block not visible to it yet) is not trusted, and the
-range is read as if there were none. A range past the point that the log no longer holds is a real loss, answered
-``list_behind_log`` as before, never stretched.
+own position). The reader reads the blocks, then the point, and the writer writes them the other way round, so a point
+past what the reader's blocks held most often means a round landed between its two reads (replay 1209b, Cause B): the
+reader then reads the list's tail again, once, by block number from the block it ended in (the head, for a token-only
+position), and trusts the point if that read reaches it. A point still naming entries this reader cannot see (a block
+not visible to it yet) is not trusted, and the range is read as if there were none. A range past the point that the log
+no longer holds is a real loss, answered ``list_behind_log`` as before, never stretched.
 
 **A record the log dropped** (owner's ruling 2026-12-04). A walk of the log's tail that stops short of the reader's
 position under the reader's own log, the log's front not past it (``RECORD_DROPPED``), lost a record for good: a record
@@ -526,11 +529,20 @@ def _reach_job(root: str, table: str, incarnation: str) -> tuple[str, int] | Non
 
 def _head_and_reach_job(
     root: str, table: str, incarnation: str
-) -> tuple[tuple[int, str, str | None, int] | None, tuple[str, int] | None]:
-    """the list's newest entry (:func:`delta_list_head_job`) and its recorded reach (:func:`_read_reach`), in one job.
-    By name: the head's existence checks and one block, then one small file. Blocking."""
+) -> tuple[tuple[int, str, str | None, int] | None, tuple[str, int] | None, int]:
+    """the list's newest entry (:func:`delta_list_head_job`), its recorded reach (:func:`_read_reach`) and the head
+    blocks opened (1, or 2), in one job. By name: the head's existence checks and one block, then one small file; the
+    head once more when the reach names an entry past it. Blocking.
+
+    WHY the second head (replay 1209b, Cause B): the writer writes a round's entries, then its point, so a head read
+    before the round and a point read after it name a point past the head; distrusted, the token was placed by a walk
+    from the old head, which retention had let go (``list_behind_log``, final). Read once more, the head holds the
+    round's entries; a point still past it is not trusted, as before."""
     head = delta_list_head_job(root, table, incarnation)
-    return head, _read_reach(_list_dir(Path(root), table, incarnation), incarnation)
+    reach = _read_reach(_list_dir(Path(root), table, incarnation), incarnation)
+    if head is not None and reach is not None and reach[1] > head[0]:
+        return delta_list_head_job(root, table, incarnation), reach, 2
+    return head, reach, 1
 
 
 def append_delta_list_job(
@@ -670,58 +682,74 @@ def _read_list_job(
     base = Path(root)
     directory = _list_dir(base, table, incarnation)
     high, mine = _seq(upto), _seq(after_token)
-    block = (after_position + 1) // _BLOCK
     found: list[_Entry] = []
     opened = 0
-    first = True
     # the newest list position this read saw (an entry, or the reader's own): a recorded point past it is not trusted
     seen = after_position
 
-    def ended() -> tuple[str, tuple[_Entry, ...], int, bool, str | None, str | None]:
-        # key: (table, incarnation); one small file, read only where the list ends before the reader's copy position
-        return "ok", tuple(found), opened, True, None, _trusted_reach(_read_reach(directory, incarnation), seen)
-
-    while True:
-        held = _read_block(_block_path(base, table, incarnation, block), block)
-        opened += 1
-        if held is None:
-            if not first:
-                return ended()
-            if block < _floor(directory):
-                return "thinned", (), opened + 1, False, None, None
-            if block == 0:
-                return _no_list(base, table), (), opened + 1, False, None, None
-            # the reader's position is past the list's newest block: the list has not reached it yet
+    def scan(block: int, first: bool) -> tuple[str, tuple[_Entry, ...], int, bool, str | None, str | None] | int:
+        """read the blocks from ``block`` on, adding each entry past the last found: the answer, or the block the list
+        ended in before ``upto`` (absent, or not full)."""
+        nonlocal opened, seen
+        while True:
+            held = _read_block(_block_path(base, table, incarnation, block), block)
             opened += 1
-            return ended()
-        entries, start = held
-        if first and block == 0 and after_position == 0:
-            if start is None or mine < _seq(start):
-                return "before_list", (), opened, False, None, None
-        for entry in entries:
-            seen = max(seen, int(entry[0]))
-            if entry[0] == after_position and _seq(entry[1]) > mine:
-                raise DeltaListMismatchError(
-                    f"{table}: position {after_position} is the record at {entry[1]}, past the reader's {after_token}"
-                )
-            if entry[0] <= after_position:
-                continue
-            if entry[0] == after_position + 1 and _seq(entry[1]) <= mine:
-                raise DeltaListMismatchError(
-                    f"{table}: position {entry[0]} is the record at {entry[1]}, at or before the reader's "
-                    f"{after_token} at position {after_position}"
-                )
-            if entry[11] is not None:
-                if _seq(entry[11]) >= high:
+            if held is None:
+                if not first:
+                    return block
+                if block < _floor(directory):
+                    return "thinned", (), opened + 1, False, None, None
+                if block == 0:
+                    return _no_list(base, table), (), opened + 1, False, None, None
+                # the reader's position is past the list's newest block: the list has not reached it yet
+                opened += 1
+                return block
+            entries, start = held
+            if first and block == 0 and after_position == 0:
+                if start is None or mine < _seq(start):
+                    return "before_list", (), opened, False, None, None
+            done = int(found[-1][0]) if found else after_position
+            for entry in entries:
+                seen = max(seen, int(entry[0]))
+                if entry[0] == after_position and _seq(entry[1]) > mine:
+                    raise DeltaListMismatchError(
+                        f"{table}: position {after_position} is the record at {entry[1]}, past the reader's "
+                        f"{after_token}"
+                    )
+                if entry[0] <= done:
+                    continue
+                if entry[0] == after_position + 1 and _seq(entry[1]) <= mine:
+                    raise DeltaListMismatchError(
+                        f"{table}: position {entry[0]} is the record at {entry[1]}, at or before the reader's "
+                        f"{after_token} at position {after_position}"
+                    )
+                if entry[11] is not None:
+                    if _seq(entry[11]) >= high:
+                        return "ok", tuple(found), opened, False, None, None
+                    return "list_gap", tuple(found), opened, False, entry[11], None
+                if _seq(entry[1]) > high:
                     return "ok", tuple(found), opened, False, None, None
-                return "list_gap", tuple(found), opened, False, entry[11], None
-            if _seq(entry[1]) > high:
-                return "ok", tuple(found), opened, False, None, None
-            found.append(entry)
-        first = False
-        if not entries or entries[-1][0] < _block_last(block):
-            return ended()
-        block += 1
+                found.append(entry)
+            first = False
+            if not entries or entries[-1][0] < _block_last(block):
+                return block
+            block += 1
+
+    ended = scan((after_position + 1) // _BLOCK, True)
+    if not isinstance(ended, int):
+        return ended
+    # key: (table, incarnation); one small file, read only where the list ends before the reader's copy position
+    reach = _read_reach(directory, incarnation)
+    if reach is not None and reach[1] > seen:
+        # WHY (replay 1209b, Cause B; owner's ruling): the writer writes a round's entries, then its point. A reader
+        # whose blocks came before the round and whose point came after saw a point past its entries, distrusted it,
+        # and walked the log from the list's old end, which retention had let go: list_behind_log, final, though the
+        # round's entries were on the volume. The point says they are, so the list's tail is read again, once, by
+        # block number from the block it ended in; a point still ahead after that is not trusted, as before
+        ended = scan(ended, False)
+        if not isinstance(ended, int):
+            return ended
+    return "ok", tuple(found), opened, True, None, _trusted_reach(reach, seen)
 
 
 def _no_list(base: Path, table: str) -> str:
@@ -874,9 +902,8 @@ async def _position_at(
         raise ValueError(f"not a generation token: {token!r}")
     incarnation, seq = parsed
     # key: (table, incarnation); the newest block by name, then the recorded reach, one small file by name
-    head, reach = await _costed(workers, costs, _head_and_reach_job, str(root), table, incarnation)
-    # the head job opens one block: the newest, or the floor's, tried and found absent
-    opened = 1
+    head, reach, opened = await _costed(workers, costs, _head_and_reach_job, str(root), table, incarnation)
+    # the head job opens one block (the newest, or the floor's, tried and found absent), two when it read the head again
     if head is None:
         reason = await _costed(workers, costs, _no_list_job, str(root), table)
         return DeltaListAt(None, reason, opened, tuple(costs))
