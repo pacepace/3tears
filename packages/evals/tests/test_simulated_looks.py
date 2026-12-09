@@ -73,6 +73,7 @@ family at α/L, and its floors under the plan, is held in ``test_looks.py``.
 
 from __future__ import annotations
 
+import functools
 import random
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from statistics import fmean, stdev
@@ -98,7 +99,7 @@ from threetears.evals.analysis.stats import (
     separation_p,
 )
 from threetears.evals.kernel.declaration import CostLower, Floor, RateDrop
-from packages.evals.tests.simulation_support import at_most, family_verdicts, within
+from packages.evals.tests.simulation_support import Draws, SeededDraws, at_most, family_verdicts, within
 
 REPLICATES = 4000
 #: Replicates of a planner-sized row, and of a pass rate's fixed-batch row: the rate the caveat quotes is read off these.
@@ -122,7 +123,7 @@ EXTEND_CAP = 100
 #: A batch: each arm's per-case values at one look, keyed by case.
 Look = tuple[dict[str, float], dict[str, float]]
 #: Draws the looks of one replicate.
-Draw = Callable[[random.Random], list[Look]]
+Draw = Callable[[Draws], list[Look]]
 #: Sizes the cases an unclear look adds: from the paired per-case differences read so far and the two-sided level the
 #: next look reads at, the cases to add; None where it can size none (the campaign then stops).
 Planner = Callable[[Sequence[float], float], int | None]
@@ -157,16 +158,23 @@ def _sizes(looks: int, first: int = 20, last: int = 60) -> list[int]:
     return [first + round((last - first) * index / (looks - 1)) for index in range(looks)]
 
 
+@functools.cache
+def _case_keys(n: int) -> tuple[str, ...]:
+    """The keys of ``n`` cases, ``c0`` to ``c{n - 1}``: spelled once per count rather than once per case per look."""
+    return tuple(f"c{i}" for i in range(n))
+
+
 def _growing_cases(sizes: Sequence[int]) -> Draw:
     """Paired normal per-case values, no true difference, read on the first ``size`` cases at each look."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         n = sizes[-1]
+        keys = _case_keys(n)
         shared = [rng.gauss(0.0, 1.0) for _ in range(n)]
-        control = {f"c{i}": shared[i] + rng.gauss(0.0, 1.0) for i in range(n)}
-        candidate = {f"c{i}": shared[i] + rng.gauss(0.0, 1.0) for i in range(n)}
+        control = [shared[i] + rng.gauss(0.0, 1.0) for i in range(n)]
+        candidate = [shared[i] + rng.gauss(0.0, 1.0) for i in range(n)]
         return [
-            ({f"c{i}": control[f"c{i}"] for i in range(size)}, {f"c{i}": candidate[f"c{i}"] for i in range(size)})
+            (dict(zip(keys[:size], control[:size], strict=True)), dict(zip(keys[:size], candidate[:size], strict=True)))
             for size in sizes
         ]
 
@@ -176,7 +184,7 @@ def _growing_cases(sizes: Sequence[int]) -> Draw:
 def _growing_repeats(cases: int = 20, looks: int = 3) -> Draw:
     """Fixed cases, one more repeat per arm at each look; each case's value is the mean of its repeats so far."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         levels = [rng.gauss(0.0, 1.0) for _ in range(cases)]
         sides = [[[level + rng.gauss(0.0, 1.0) for _ in range(looks)] for level in levels] for _ in range(2)]
         return [
@@ -189,9 +197,10 @@ def _growing_repeats(cases: int = 20, looks: int = 3) -> Draw:
     return draw
 
 
-def _rate_shares(rng: random.Random, n: int, *, broken: float = 0.0, trials: int = 3, p: float = 0.8) -> list[float]:
+def _rate_shares(rng: Draws, n: int, *, broken: float = 0.0, trials: int = 3, p: float = 0.8) -> list[float]:
     """Per-case shares of ``trials`` trials passed at ``p``, a case broken outright with chance ``broken``."""
-    return [0.0 if rng.random() < broken else sum(rng.random() < p for _ in range(trials)) / trials for _ in range(n)]
+    draw = rng.random
+    return [0.0 if draw() < broken else sum([draw() < p for _ in range(trials)]) / trials for _ in range(n)]
 
 
 def _mean_separates(look: Look, alpha: float) -> bool:
@@ -213,7 +222,7 @@ def _rate_separates(look: Look, alpha: float) -> bool:
 
 def _first_separation_rate(draw: Draw, separates: Callable[[Look, float], bool], alpha: float, seed: str) -> float:
     """How often a replicate separates at some look, read at ``alpha`` at every one and stopped at the first."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     hits = sum(any(separates(look, alpha) for look in draw(rng)) for _ in range(REPLICATES))
     return hits / REPLICATES
 
@@ -275,7 +284,7 @@ def test_a_pass_rate_on_its_bounded_interval_under_a_plan_holds_alpha_and_is_mov
     """The bounded interval is conservative at 20 to 60 cases, so even read at α at every look this row stays under
     5%: it is held by its pins, each side within four standard errors of what was measured."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         control, candidate = _rate_shares(rng, 60), _rate_shares(rng, 60)
         return [({f"c{i}": control[i] for i in range(n)}, {f"c{i}": candidate[i] for i in range(n)}) for n in _sizes(3)]
 
@@ -304,7 +313,7 @@ def _cumulative(
     replicates: int = REPLICATES,
 ) -> list[float]:
     """How often a replicate has separated by each look, read at ``alpha`` at every one."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     hits = [0] * looks
     for _ in range(replicates):
         for index, look in enumerate(draw(rng)):
@@ -345,41 +354,45 @@ _FLOOR = Floor(aspect="b", clause=RateDrop(max_points=9.5))
 _FLOOR_ROW = (0.018, 0.0045)
 
 
-def _held_rate(looks: int | None, seed: str) -> float:
-    """How often the floor reads held at some look, cases growing 20 to 60 over three looks, the rate carrying
-    ``looks`` as the plan the floor is read under."""
-    rng = random.Random(seed)
-    held = 0
+def _held_rates(plans: Sequence[int | None], seed: str) -> list[float]:
+    """How often the floor reads held at some look, cases growing 20 to 60 over three looks, the rate carrying each of
+    ``plans`` as the plan the floor is read under. The draws do not depend on what is read, so one seeded draw serves
+    every plan: each replicate's cases are read under each plan still open, and its interval, which no plan changes,
+    is computed once a look."""
+    rng = SeededDraws(seed)
+    held = [0] * len(plans)
     for _ in range(REPLICATES):
         control = _rate_shares(rng, 60, p=0.95)
         candidate = _rate_shares(rng, 60, p=0.95, broken=0.1)
+        reading = list(range(len(plans)))
         for n in _sizes(3):
             a, b = tuple(control[:n]), tuple(candidate[:n])
-            rate = RateReading(
-                "the pass rate",
-                round(sum(a) * 3),
-                n * 3,
-                round(sum(b) * 3),
-                n * 3,
-                interval=bounded_difference_interval(
-                    a, b, paired=True, value_range=(0.0, 1.0), confidence=INTERVAL_LEVEL
-                ),
-                samples=(a, b),
-                confidence=INTERVAL_LEVEL,
-                looks=looks,
-            )
-            readings = FloorReadings(rates=(rate,), control_cases=n, candidate_cases=n)
-            if read_floor(_FLOOR, readings, control="control", candidate="candidate").outcome == "held":
-                held += 1
+            interval = bounded_difference_interval(a, b, paired=True, value_range=(0.0, 1.0), confidence=INTERVAL_LEVEL)
+            for index in list(reading):
+                rate = RateReading(
+                    "the pass rate",
+                    round(sum(a) * 3),
+                    n * 3,
+                    round(sum(b) * 3),
+                    n * 3,
+                    interval=interval,
+                    samples=(a, b),
+                    confidence=INTERVAL_LEVEL,
+                    looks=plans[index],
+                )
+                readings = FloorReadings(rates=(rate,), control_cases=n, candidate_cases=n)
+                if read_floor(_FLOOR, readings, control="control", candidate="candidate").outcome == "held":
+                    held[index] += 1
+                    reading.remove(index)
+            if not reading:
                 break
-    return held / REPLICATES
+    return [count / REPLICATES for count in held]
 
 
 def test_a_rate_floor_at_its_margin_under_a_plan_is_read_held_no_more_often_than_its_tail_and_is_moved_by_it() -> None:
     """The bounded interval keeps even the uncorrected reading under the 2.5% tail here, so the row is held by its
     pins: uncorrected and corrected each within four standard errors of what was measured."""
-    declared = _held_rate(3, seed="floor")
-    undeclared = _held_rate(None, seed="floor")
+    declared, undeclared = _held_rates((3, None), seed="floor")
     assert _shown_at_or_under(declared, REPLICATES, ONE_TAIL), declared
     assert within(undeclared, _FLOOR_ROW[0], REPLICATES), undeclared
     assert within(declared, _FLOOR_ROW[1], REPLICATES), declared
@@ -391,7 +404,7 @@ def test_a_rate_floor_at_its_margin_under_a_plan_is_read_held_no_more_often_than
 _COST_FLOOR = Floor(aspect="b", clause=CostLower())
 
 
-def _costs(rng: random.Random, levels: Sequence[float]) -> list[float]:
+def _costs(rng: Draws, levels: Sequence[float]) -> list[float]:
     return [level + rng.gauss(0.0, 0.002) for level in levels]
 
 
@@ -421,22 +434,24 @@ def _cost_held(control: Sequence[float], candidate: Sequence[float], planned: in
 _COST_FIXED = (0.0531, 0.019625)
 
 
-def _cost_fixed_rate(planned: int | None, seed: str, replicates: int = COST_FIXED_REPLICATES) -> float:
-    rng = random.Random(seed)
-    held = 0
+def _cost_fixed_rates(plans: Sequence[int | None], seed: str, replicates: int = COST_FIXED_REPLICATES) -> list[float]:
+    """How often the cost floor reads held at some look under each of ``plans``: the draws do not depend on what is
+    read, so one seeded draw serves every plan."""
+    rng = SeededDraws(seed)
+    held = [0] * len(plans)
     for _ in range(replicates):
         levels = [0.01 + rng.gauss(0.0, 0.003) for _ in range(60)]
         control, candidate = _costs(rng, levels), _costs(rng, levels)
-        if any(_cost_held(control[:n], candidate[:n], planned) for n in _sizes(3)):
-            held += 1
-    return held / replicates
+        for index, planned in enumerate(plans):
+            if any(_cost_held(control[:n], candidate[:n], planned) for n in _sizes(3)):
+                held[index] += 1
+    return [count / replicates for count in held]
 
 
 def test_a_cost_floor_read_held_at_every_look_with_no_plan_fails_its_tail_and_a_plan_holds_it() -> None:
     """The row whose bar the missing correction fails: on the exact t interval, three looks at the nominal level read
     a cost no lower as cheaper past the 2.5% tail; the plan holds it there."""
-    undeclared = _cost_fixed_rate(None, seed="cost-fixed")
-    declared = _cost_fixed_rate(3, seed="cost-fixed")
+    undeclared, declared = _cost_fixed_rates((None, 3), seed="cost-fixed")
     assert undeclared > at_most(ONE_TAIL, COST_FIXED_REPLICATES), undeclared
     assert _shown_at_or_under(declared, COST_FIXED_REPLICATES, ONE_TAIL), declared
     assert (round(undeclared, 4), round(declared, 4)) == pytest.approx(_COST_FIXED, abs=4e-3), (undeclared, declared)
@@ -502,7 +517,7 @@ def planner_extend_rates(
     """How often a pass rate with no true difference has separated after zero, one, two and three planner-sized
     extends: read at :func:`~threetears.evals.analysis.significance.looks_alpha` of ``planned`` at every look, and
     stopped at the first separation."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     level = looks_alpha(planned)
     hits = [0] * (len(EXTENDS) + 1)
     for _ in range(EXTEND_REPLICATES):
@@ -523,14 +538,17 @@ def planner_extend_rates(
     return [count / EXTEND_REPLICATES for count in hits]
 
 
-def _paired_normal(rng: random.Random, n: int) -> tuple[list[float], list[float]]:
+def _paired_normal(rng: Draws, n: int) -> tuple[list[float], list[float]]:
     """``n`` cases' paired per-case values, no true difference: a shared case level, each arm's value around it."""
     levels = [rng.gauss(0.0, 1.0) for _ in range(n)]
     return [level + rng.gauss(0.0, 1.0) for level in levels], [level + rng.gauss(0.0, 1.0) for level in levels]
 
 
 def _keyed(control: Sequence[float], candidate: Sequence[float]) -> Look:
-    return {f"c{i}": value for i, value in enumerate(control)}, {f"c{i}": value for i, value in enumerate(candidate)}
+    return (
+        dict(zip(_case_keys(len(control)), control, strict=True)),
+        dict(zip(_case_keys(len(candidate)), candidate, strict=True)),
+    )
 
 
 def mean_planner_rates(
@@ -545,7 +563,7 @@ def mean_planner_rates(
     read two-sided), has separated after zero, one, two and three planner-sized extends: read at
     :func:`~threetears.evals.analysis.significance.looks_alpha` of ``planned`` at every look, stopped at the first
     separation."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     level = looks_alpha(planned)
     hits = [0] * (len(EXTENDS) + 1)
     for _ in range(replicates):
@@ -604,7 +622,7 @@ def rate_fixed_rates(p: float, planned: int | None, *, seed: str, replicates: in
     """How often a pass rate with no true difference has separated by each of four looks at batches fixed in advance
     (:data:`_RATE_BATCHES`), read by the campaign row's rule at the level the plan gives, stopped at the first."""
 
-    def draw(rng: random.Random) -> list[Look]:
+    def draw(rng: Draws) -> list[Look]:
         control, candidate = _rate_shares(rng, _RATE_BATCHES[-1], p=p), _rate_shares(rng, _RATE_BATCHES[-1], p=p)
         return [_keyed(control[:n], candidate[:n]) for n in _RATE_BATCHES]
 
@@ -680,7 +698,7 @@ def cost_planner_rates(
 ) -> list[float]:
     """How often a cost floor with equal true cost reads held after zero, one, two and three planner-sized extends,
     each sized to show the candidate cheaper at the level ``held`` is read at."""
-    rng = random.Random(seed)
+    rng = SeededDraws(seed)
     confidence = looks_confidence(INTERVAL_LEVEL, planned)
     hits = [0] * (len(EXTENDS) + 1)
     for _ in range(EXTEND_REPLICATES):
