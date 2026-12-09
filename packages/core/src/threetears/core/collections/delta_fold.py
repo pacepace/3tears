@@ -4835,6 +4835,7 @@ class DeltaFolds:
                 noted_files.append(noted_file)
                 noted_from.append(lost_file)
         reach_file = f"{work}.reach.arrow"
+        keys_file = f"{work}.keys.arrow"
         prefixes, count = await self._workers.run(
             recovery_reach_job,
             str(self.root),
@@ -4844,6 +4845,7 @@ class DeltaFolds:
             tuple(files),
             tuple(noted_files),
             reach_file,
+            keys_file,
             reader.page_size,
             tuple(noted_from),
         )
@@ -4852,13 +4854,15 @@ class DeltaFolds:
         pages = await asyncio.to_thread(_RowsFile, self.root / pages_file, pa.schema(list(types.items())))
         try:
             casts = tuple(sql_cast(kinds[column]) for column in table.key)
-            # one page of keys at a time, its Arrow key columns bound as they are (KeyBatch's Arrow mode)
-            async for chunk in _reach_pages(self.root / reach_file, table.key):
-                columns = [chunk.column(column) for column in table.key]
-                for page in await read_keyed_arrow(
-                    reader.l3, table.name, keys=KeyBatch(table.key, columns, casts), types=types
-                ):
-                    await asyncio.to_thread(pages.write, page)
+            # one page of keys at a time, picked in the worker (recovery_reach_job), its Arrow key columns bound as they
+            # are (KeyBatch's Arrow mode)
+            async with aclosing(_reach_pages(self.root / keys_file)) as chunks:
+                async for chunk in chunks:
+                    columns = [chunk.column(column) for column in table.key]
+                    for page in await read_keyed_arrow(
+                        reader.l3, table.name, keys=KeyBatch(table.key, columns, casts), types=types
+                    ):
+                        await asyncio.to_thread(pages.write, page)
             for width, values in _prefixes_by_width(table.key, held).items():
                 # every row under a prefix a leftover file cleared, by a key-led read of the prefix: the load's own size
                 for page in await read_keyed_arrow(
@@ -6457,6 +6461,7 @@ def recovery_reach_job(
     files: tuple[str, ...],
     noted_files: tuple[str, ...],
     reach_file: str,
+    keys_file: str,
     page: int,
     noted_from: tuple[str, ...] = (),
 ) -> tuple[tuple[tuple[tuple[str, str], ...], ...], int]:
@@ -6465,7 +6470,9 @@ def recovery_reach_job(
     file's checksum verified first) and the keys the lost files' notes name, each key once by its text, written to
     ``reach_file`` (``page`` keys a batch): its key columns as typed, :data:`_TEXT`, :data:`_STATE`, :data:`_UNDER`
     (a cleared prefix that is read holds it: its rows come with the prefix's read), :data:`_NOTED`, :data:`_RANK` and
-    :data:`_DROPPED`.
+    :data:`_DROPPED`. The keys read from L3 by key (neither under a prefix read nor dropped) go to ``keys_file`` too,
+    their key columns alone, ``page`` keys a batch: the loop reads them a batch at a time (:func:`_reach_pages`) and
+    picks nothing out of them itself.
 
     **A prefix a file drops from the copy only** (its ``threetears.delta.copy_only_prefixes``, applied after the file's
     rows) is never read from L3: L3 keeps every row under it, so a read would put back into the fold's part the rows the
@@ -6492,7 +6499,9 @@ def recovery_reach_job(
     :ptype noted_files: tuple[str, ...]
     :param reach_file: where the reach is written, under the root
     :ptype reach_file: str
-    :param page: keys a batch of the reach file: one keyed read's worth
+    :param keys_file: where the keys read by key are written, under the root: the key columns alone
+    :ptype keys_file: str
+    :param page: keys a batch of the reach and keys files: one keyed read's worth
     :ptype page: int
     :param noted_from: beside ``noted_files``, the lost file each one's keys are of, placed among ``files`` by its
         name; empty: every noted key written after every leftover file
@@ -6605,9 +6614,19 @@ def recovery_reach_job(
         # one batch a page of keys: a keyed read's worth each (the reach's pieces joined first)
         for batch in reach.combine_chunks().to_batches(max_chunksize=max(page, 1)):
             writer.write_batch(batch)
-    by_key = pc.invert(pc.or_(reach.column(_UNDER), reach.column(_DROPPED)))
-    keyed = int(pc.sum(by_key).as_py() or 0) if reach.num_rows else 0
-    return tuple(tuple(prefix.items()) for prefix, _ in reads), keyed
+    # Why here, not on the loop: the loop picked these keys out of each reach batch itself (a filter of _UNDER and
+    # _DROPPED over the memory-mapped batch, three kernels a page, so three a 999 keys). 0.04 ms of CPU a page on
+    # average, 0.56 ms the worst, on a laptop (200,000 keys, 201 pages), yet prod's watchdog saw the loop held 55, 56,
+    # 62 and 212 ms inside those kernels (3tears 0.96.7, 2026-12-09, cause "not the collector"): wall time, not CPU.
+    # Each kernel lets the interpreter lock go and must win it back on the loop, and reads the mapped file's pages
+    # there; which of the two held prod's loop is not measured. Picked once here, where the reach is made, the loop
+    # only reads whole batches of keys, in a thread, into memory
+    by_key = reach.filter(pc.invert(pc.or_(reach.column(_UNDER), reach.column(_DROPPED)))).select(list(table.key))
+    keys_path = base / keys_file
+    with pa.OSFile(str(keys_path), "wb") as sink, pa_ipc.new_file(sink, by_key.schema) as writer:
+        for batch in by_key.combine_chunks().to_batches(max_chunksize=max(page, 1)):
+            writer.write_batch(batch)
+    return tuple(tuple(prefix.items()) for prefix, _ in reads), int(by_key.num_rows)
 
 
 def _reach_columns(path: Path, read: Sequence[str], delta_scope: str | None, types: Mapping[str, Any]) -> Any:
@@ -6821,35 +6840,42 @@ def recovery_delta_job(
     return file, int(rows.num_rows), int(count)
 
 
-async def _reach_pages(path: Path, key: Sequence[str]) -> AsyncIterator[Any]:
+async def _reach_pages(path: Path) -> AsyncGenerator[Any, None]:
     """the reach's keys no cleared prefix that is read holds and no copy-only clear drops (:data:`_DROPPED`: never read
-    from L3, :func:`recovery_reach_job`), a batch of the reach file at a time, as Arrow key columns: one page of keys
-    at a time, let go once read.
+    from L3), as :func:`recovery_reach_job` picked them into its keys file: a batch at a time, as Arrow key columns,
+    each read into memory in a thread; one page of keys at a time, let go once read. The loop runs no Arrow kernel
+    here and reads no byte of the file (the why at :func:`recovery_reach_job`'s keys file).
 
-    :param path: the reach file
+    :param path: the keys file
     :ptype path: Path
-    :param key: the key columns
-    :ptype key: Sequence[str]
     :return: each page's keys, a column each
-    :rtype: AsyncIterator[pyarrow.RecordBatch]
+    :rtype: AsyncGenerator[pyarrow.RecordBatch, None]
     """
-    reader = await asyncio.to_thread(_opened_ipc, path)
-    for index in range(reader.num_record_batches):
-        batch = await asyncio.to_thread(reader.get_batch, index)
-        keyed = batch.filter(pc.invert(pc.or_(batch.column(_UNDER), batch.column(_DROPPED))))
-        if keyed.num_rows:
-            yield keyed.select(list(key))
+    source, reader = await asyncio.to_thread(_opened_ipc, path)
+    try:
+        for index in range(reader.num_record_batches):
+            batch = await asyncio.to_thread(reader.get_batch, index)
+            if batch.num_rows:
+                yield batch
+    finally:
+        await asyncio.to_thread(source.close)
 
 
-def _opened_ipc(path: Path) -> Any:
-    """an Arrow IPC file opened over its memory map, its batches read one at a time. Blocking.
+def _opened_ipc(path: Path) -> tuple[Any, Any]:
+    """an Arrow IPC file opened as a plain file, not a memory map: each batch :meth:`get_batch` reads is read into
+    memory by the thread that reads it, so no later use of its columns reads the file. Blocking.
 
     :param path: the file
     :ptype path: Path
-    :return: its reader
-    :rtype: pyarrow.ipc.RecordBatchFileReader
+    :return: the open file, to close, and its reader
+    :rtype: tuple[pyarrow.OSFile, pyarrow.ipc.RecordBatchFileReader]
     """
-    return pa_ipc.open_file(pa.memory_map(str(path)))
+    source = pa.OSFile(str(path), "rb")
+    try:
+        return source, pa_ipc.open_file(source)
+    except BaseException:
+        source.close()
+        raise
 
 
 def _unlink_work(root: Path, work: str) -> None:

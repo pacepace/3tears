@@ -194,6 +194,7 @@ def test_a_recovery_of_a_timestamp_keyed_table_reaches_and_recovers_its_leftover
         files,
         ("work.noted0.arrow",),
         "work.reach.arrow",
+        "work.keys.arrow",
         100,
     )
     with pa.memory_map(str(tmp_path / "work.reach.arrow")) as source:
