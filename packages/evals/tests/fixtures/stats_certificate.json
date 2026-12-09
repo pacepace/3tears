@@ -1,6 +1,6 @@
 {
  "command": "uv run python packages/evals/scripts/certify_stats.py",
- "digest": "f9245a60bbdb29d683137f8ecc2c173f4a65396f2e80d3d427c86d204f7d1275",
+ "digest": "0cb7721680170d07128cf8a204267ff30f1419065d9593a5a11a6ff30c4e091b",
  "entry_points": [
   "packages/evals/tests/advice_nulls.py",
   "packages/evals/tests/claim_loss_nulls.py",
@@ -118,7 +118,7 @@
   "packages/evals/src/threetears/evals/analysis/lenses/frontier.py": "6837b0b8f06c2ad0f7cbb4b46770c6be7f700ef705de49a993b7817a6ea603f7",
   "packages/evals/src/threetears/evals/analysis/lenses/history.py": "8fee21975f953e47c977aadc8b07d3cd190b5a82962c693cb4d9b5ebe1035d00",
   "packages/evals/src/threetears/evals/analysis/lenses/orphaned_runs.py": "f3a708bbc4c4be8292ac1c8342633dd7b3dda1e8e68fbaf29134882ac813650e",
-  "packages/evals/src/threetears/evals/analysis/lenses/pivot.py": "2ecf3b84737515bdc3aac776829fea9f4d89ad3412b51deb3a96a594906a1156",
+  "packages/evals/src/threetears/evals/analysis/lenses/pivot.py": "e26f529cd22249af961e3242d09c9d0651c8fa46c1e2d068cec6e4afa88153d3",
   "packages/evals/src/threetears/evals/analysis/lenses/program_budget.py": "a104a30e2d3f5e9067af45045fb081c0c4077fd12817f92210ae18c6b6aa0af3",
   "packages/evals/src/threetears/evals/analysis/measurement_windows.py": "d86b9aeaf08299afcb69a4fbfa1a964f6de605c59010b3344549f3af0a11357a",
   "packages/evals/src/threetears/evals/analysis/out_of_run_spend.py": "e13cdd67bca2ddbd90a0ad1abc2e47827d685f605e5c10fa69510c02b9341694",
@@ -167,7 +167,7 @@
   "packages/evals/src/threetears/evals/analysis/report/doc_page/html.py": "57f4b87633b440d1cc6cbb232a6fad37a524e0b4e8beabc3ce9744dcf980ae62",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/markdown.py": "d9528a9220a4624e2f2c9f360a1c57b8322888af8fa6c94e2d1e5bffeb26c96e",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/model.py": "97a038ee37d31ce77fdc7924f3ef3a590e4dc392399ad6c57db94a0ee1544096",
-  "packages/evals/src/threetears/evals/analysis/report/doc_page/prose.py": "f18de4eb4e1c522ac7d5c1c9d2a98ba318438ff7a309988c141ff6e04bf38ae7",
+  "packages/evals/src/threetears/evals/analysis/report/doc_page/prose.py": "8e594ecccefaa64dba7813411765dde905919f84fd10f03f06055ffb8f7f3a43",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/store.py": "64fdfd20fb904d79be86220548f1790fecd0d8c0eff9854b14a389cfd9cbc645",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/text.py": "e908332606c23e3533d7bc91145fa6225dd20553aba9d145d79207152d4f35f9",
   "packages/evals/src/threetears/evals/analysis/report/doc_page/words.py": "7d05f4bd081985ca04305c84ba292b6cdd16f544c449ceafebc948da3e14f3b9",
@@ -186,7 +186,7 @@
   "packages/evals/src/threetears/evals/analysis/report/keys/names.py": "87e0f8891743b2b272fe3e62369072d31ad874023f361af9f83d7b578f9a9b3b",
   "packages/evals/src/threetears/evals/analysis/report/keys/prices.py": "fda5d8d63e9443308ec8911ba2a1877d45a65ef6d66e877dcd7486029049340a",
   "packages/evals/src/threetears/evals/analysis/report/keys/reads.py": "a4a8b94067eeacf0d23fa5af76c907bb9865ec3025126d63f717a689f68e0391",
-  "packages/evals/src/threetears/evals/analysis/report/keys/resolve.py": "74a844a105ab0ce6ab53e07c2735c22c6f5815d9f11c3043cd445cb53347a81a",
+  "packages/evals/src/threetears/evals/analysis/report/keys/resolve.py": "315e2460ac43152a69644164de3d3e71ebea8739b9b4d085715f13fee1ccba5d",
   "packages/evals/src/threetears/evals/analysis/report/keys/separation.py": "b2010b1fdb70d4a25828cd6a74c917c5a777b33c4a0f023a6bb6c5598ddc388c",
   "packages/evals/src/threetears/evals/analysis/report/keys/settle.py": "5c9014bd36d4ed9163b0edc353d7929d14b51505ecbf8d645e289cd28b8adf28",
   "packages/evals/src/threetears/evals/analysis/report/keys/vocabulary.py": "fba64e17292d8e90eee588394de6ccc4c6e39edb4d710cb156548b97c5b94752",
@@ -236,7 +236,7 @@
   "packages/evals/src/threetears/evals/analysis/separation.py": "b3c955a9baaa7bd3c1862e61c6f535330ce426d552b05b24f550b7071c32fd1b",
   "packages/evals/src/threetears/evals/analysis/service.py": "2c9c87d09311c5c92f7f033fd82947971726a7de1ad928648373b720f57f17eb",
   "packages/evals/src/threetears/evals/analysis/significance.py": "b2364503f42beb847517dadb0353cd9febb2a8eb13cd81f59bd15c9e46cabb5d",
-  "packages/evals/src/threetears/evals/analysis/stats.py": "9cf683dc9adc8a5b61ae261e26982aad0a4fdf49b027de7bb3949186dc7be78e",
+  "packages/evals/src/threetears/evals/analysis/stats.py": "260d363a3438f04738256bc97941d56d2651c8fc9e25e83b580461b300271f3f",
   "packages/evals/src/threetears/evals/analysis/style.py": "d08794839c65cb7d0612a6eb0db5dd591b65054f500a4168340a392b965904a1",
   "packages/evals/src/threetears/evals/analysis/summary.py": "859b4ab024d482c8efd90f1d6aebaf534ba9a3b46be7c6df91284e77153dfc7e",
   "packages/evals/src/threetears/evals/gen/__init__.py": "bd700c5dc64da6f155f1c6942f7c6e282441dbeca316add4e13a58e6ce901b03",
@@ -295,7 +295,7 @@
   "packages/evals/src/threetears/evals/kernel/host/kinds.py": "9b9b6cb83c26d68b094fff0f6dc888b9978ec278f90aa8c42717605017da0704",
   "packages/evals/src/threetears/evals/kernel/host/measures.py": "2312a2787e5d4a4d5a769a7e10daaec45ce1181ef065f767aa56ec829f95d846",
   "packages/evals/src/threetears/evals/kernel/host/profile.py": "0f9a69fa6b67878796988cdfd62c1d11de0c684662a22e07f8128cfdd212db71",
-  "packages/evals/src/threetears/evals/kernel/host/sweepables.py": "21dc085fa07756b7b60213d22ac0c0448fc0dff4a01c49b577b1bc2786172578",
+  "packages/evals/src/threetears/evals/kernel/host/sweepables.py": "9bc412839c80491b821bd164e22ea5c1b56523597c2027672878c7dee654f142",
   "packages/evals/src/threetears/evals/kernel/host/timeouts.py": "f356c13781bf272e217ea8e4e1d8ca099ffdb0ebbd172912fe09328ae19a403a",
   "packages/evals/src/threetears/evals/kernel/host/world.py": "607580b15826a6d477e6bec8988a41641d07e3df101b08b21996501f2f915614",
   "packages/evals/src/threetears/evals/kernel/host/world_conformance.py": "08139b8c678c7faf29ae2d144010df42acbccc1ea148a68f78506b9eeaa9be1c",
@@ -484,7 +484,7 @@
   "packages/evals/src/threetears/evals/schema/schedule.py": "b12f785140d0a0fd797634be07d121d9815471749df66e67e47bbe7b958ff473",
   "packages/evals/src/threetears/evals/schema/schema_nesting.py": "eb3e9c31f844e4dca6fc0f701a3a44c0dbde7affd8bb5a5b2d61eb4dc646d7b3",
   "packages/evals/src/threetears/evals/schema/stamps.py": "e1f66e797c2dc1be43e03ea23ac4c4adb3c89b397d44d1defb25a00532f7e382",
-  "packages/evals/src/threetears/evals/schema/store_port.py": "f8f92304585e6c978e8b04a0c05377a1156d6e1dc5a74a68c9f3b18f2df4417c",
+  "packages/evals/src/threetears/evals/schema/store_port.py": "167f4a7d28e614e2ae37fb648a25f756412d4d4a7e9a1555095913b8ff6faeba",
   "packages/evals/src/threetears/evals/schema/subject.py": "2a977970eef83028d9d26304ad6cce3a4bf2d68d15c09ffcf6b8b696c11fefeb",
   "packages/evals/src/threetears/evals/schema/traces.py": "eb82b6a03e7b979217443da55203261607d161d310219fa641d6657ef69a4698",
   "packages/evals/src/threetears/evals/schema/turns.py": "5215ac91a4ffc4775c3e12d4f5dd8251ea090f39b1238fea75ee140f90bd2bb5",
@@ -528,7 +528,7 @@
   "packages/evals/tests/fixtures/toyhost/world.py": "0ff1103f5fc11c276e4d19489fb5017b3f4264deb07db18a92dcbe5a8e4be8e6",
   "packages/evals/tests/null_newcomers.py": "1b82e0ce4323830950257f304d749a203258e02f3c0d38c6b2ae87af3c98a554",
   "packages/evals/tests/off_loop.py": "4eda432324e7125974c82cae3153662b8dcd06d4bd89a75a6159f2ec2e48b943",
-  "packages/evals/tests/simulation_support.py": "5c0fd59556836300f75e044b2d33f54b7e81536f61cc0d2a6309e00c87449af4",
+  "packages/evals/tests/simulation_support.py": "5f3bd32355090a26b569947ee0b32a45a9b5a653b6eeb19ea0b46ec19a23b101",
   "packages/evals/tests/stats_certificate.py": "1605a5eb8bddc91b642ca163d777088e4b0b35f2c79766456bcc7f14edfce8f9",
   "packages/evals/tests/test_certified_simulations.py": "7a76b6b312d21a98abf4b1852bac8830bdfe69399dd51d4ce4a85f38a92e3cb4",
   "packages/evals/tests/v15_shapes.py": "571f6ed22383d3bc087aebe8bc9497fe8e386e04cb9cb29c945568bb0e947ee6",
@@ -547,8 +547,8 @@
   "packages/interfaces/src/threetears/interfaces/keyed/sweeps.py": "26ca6f5b7a218d5e3da1c670a65c568767d554855e80c4834f4bccae7ef7043f",
   "packages/interfaces/src/threetears/interfaces/keyed/writes.py": "e4b3ce18cf1ee3447547d847f3dbc76f5f2430f8c034639c437cf5e19f611e50"
  },
- "pool_request": "73f216bdc040b69772fd37a2eb6b5f7f",
- "wall_s": 1095,
+ "pool_request": "c96c7223f2ba91d6d7a9ecb1e9a7d682",
+ "wall_s": 1235,
  "claims": [
   {
    "id": "small-n.once.binary",
@@ -2685,13 +2685,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, check) read at a fixed count of 40 at \u03b1 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 77,
+   "count": 58,
    "replicates": 2400,
    "bounds": [
-    0.025400864806041513,
-    0.03993713037942309
+    0.018400706703808528,
+    0.031130129540823115
    ],
-   "figure": 0.03993713037942309,
+   "figure": 0.031130129540823115,
    "holds": true,
    "seeds": "engine-fixed-alike-20x-check-drain-<index>, through the engine"
   },
@@ -2715,13 +2715,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 81,
+   "count": 72,
    "replicates": 2400,
    "bounds": [
-    0.026890861922582936,
-    0.04177527009847043
+    0.023545576458215055,
+    0.03763237677678405
    ],
-   "figure": 0.04177527009847043,
+   "figure": 0.03763237677678405,
    "holds": true,
    "seeds": "engine-fixed-alike-20x-grade-drain-<index>, through the engine"
   },
@@ -2730,13 +2730,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 64,
+   "count": 72,
    "replicates": 2400,
    "bounds": [
-    0.020595772362233887,
-    0.0339264752285901
+    0.023545576458215055,
+    0.03763237677678405
    ],
-   "figure": 0.0339264752285901,
+   "figure": 0.03763237677678405,
    "holds": true,
    "seeds": "engine-fixed-alike-20x-grade-second-<index>, through the engine"
   },
@@ -2760,13 +2760,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, check) read at a fixed count of 40 at \u03b1 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 64,
+   "count": 83,
    "replicates": 2400,
    "bounds": [
-    0.020595772362233887,
-    0.0339264752285901
+    0.02763765547231923,
+    0.04269257562114065
    ],
-   "figure": 0.0339264752285901,
+   "figure": 0.04269257562114065,
    "holds": true,
    "seeds": "engine-fixed-b-slower-20x-check-drain-<index>, through the engine"
   },
@@ -2790,13 +2790,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 77,
+   "count": 57,
    "replicates": 2400,
    "bounds": [
-    0.025400864806041513,
-    0.03993713037942309
+    0.01803647926104146,
+    0.030662492225328297
    ],
-   "figure": 0.03993713037942309,
+   "figure": 0.030662492225328297,
    "holds": true,
    "seeds": "engine-fixed-b-slower-20x-grade-drain-<index>, through the engine"
   },
@@ -2805,13 +2805,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 66,
+   "count": 85,
    "replicates": 2400,
    "bounds": [
-    0.021330900946960017,
-    0.034855225720796745
+    0.028385590049037707,
+    0.04360875896839905
    ],
-   "figure": 0.034855225720796745,
+   "figure": 0.04360875896839905,
    "holds": true,
    "seeds": "engine-fixed-b-slower-20x-grade-second-<index>, through the engine"
   },
@@ -2835,13 +2835,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-4x, check) read at a fixed count of 40 at \u03b1 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 53,
+   "count": 66,
    "replicates": 2400,
    "bounds": [
-    0.016584636618712324,
-    0.028786999602520902
+    0.021330900946960017,
+    0.034855225720796745
    ],
-   "figure": 0.028786999602520902,
+   "figure": 0.034855225720796745,
    "holds": true,
    "seeds": "engine-fixed-b-slower-4x-check-drain-<index>, through the engine"
   },
@@ -2865,13 +2865,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-4x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 68,
+   "count": 73,
    "replicates": 2400,
    "bounds": [
-    0.022067622326943842,
-    0.035782416492628866
+    0.023915960012635976,
+    0.03809398911625944
    ],
-   "figure": 0.035782416492628866,
+   "figure": 0.03809398911625944,
    "holds": true,
    "seeds": "engine-fixed-b-slower-4x-grade-drain-<index>, through the engine"
   },
@@ -2880,13 +2880,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-4x, grade) read at a fixed count of 40 at \u03b1 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 65,
+   "count": 75,
    "replicates": 2400,
    "bounds": [
-    0.020963133106270057,
-    0.03439104973311519
+    0.024657751441259854,
+    0.03901620862903671
    ],
-   "figure": 0.03439104973311519,
+   "figure": 0.03901620862903671,
    "holds": true,
    "seeds": "engine-fixed-b-slower-4x-grade-second-<index>, through the engine"
   },
@@ -2910,13 +2910,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, check) read over a plan of three looks, each at \u03b1/3 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 50,
+   "count": 41,
    "replicates": 1500,
    "bounds": [
-    0.02483981393398313,
-    0.04371159884020365
+    0.01968469398469551,
+    0.036899430541827705
    ],
-   "figure": 0.04371159884020365,
+   "figure": 0.036899430541827705,
    "holds": true,
    "seeds": "engine-looks-alike-20x-check-drain-<index>, through the engine"
   },
@@ -2940,13 +2940,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 41,
+   "count": 32,
    "replicates": 1500,
    "bounds": [
-    0.01968469398469551,
-    0.036899430541827705
+    0.014636644287193499,
+    0.02998375942601822
    ],
-   "figure": 0.036899430541827705,
+   "figure": 0.02998375942601822,
    "holds": true,
    "seeds": "engine-looks-alike-20x-grade-drain-<index>, through the engine"
   },
@@ -2955,13 +2955,13 @@
    "says": "Under the null, an engine comparison of coin pairs (alike-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 34,
+   "count": 36,
    "replicates": 1500,
    "bounds": [
-    0.01574719303712821,
-    0.03153139214328765
+    0.016864603823180127,
+    0.03307243190970549
    ],
-   "figure": 0.03153139214328765,
+   "figure": 0.03307243190970549,
    "holds": true,
    "seeds": "engine-looks-alike-20x-grade-second-<index>, through the engine"
   },
@@ -2970,13 +2970,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, check) read over a plan of three looks, each at \u03b1/3 by the bounded test, every interrupt cutting, separates more often than the uninterrupted watcher can (3%, engine.null.3.60.0.25.baseline): the cells the cuts draw afresh lean it.",
    "test": "above",
    "target": 0.03,
-   "count": 101,
+   "count": 111,
    "replicates": 1500,
    "bounds": [
-    0.05517543485383672,
-    0.08121658017222128
+    0.06126385924816158,
+    0.088432540139109
    ],
-   "figure": 0.05517543485383672,
+   "figure": 0.06126385924816158,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-check-cut-<index>, through the engine"
   },
@@ -3000,13 +3000,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, check) read over a plan of three looks, each at \u03b1/3 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 37,
+   "count": 40,
    "replicates": 1500,
    "bounds": [
-    0.017425706563001242,
-    0.033840644173436074
+    0.019117869613302516,
+    0.03613674069767653
    ],
-   "figure": 0.033840644173436074,
+   "figure": 0.03613674069767653,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-check-drain-<index>, through the engine"
   },
@@ -3015,13 +3015,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, every interrupt cutting, separates more often than the uninterrupted watcher can (3%, engine.null.3.60.0.25.baseline): the cells the cuts draw afresh lean it.",
    "test": "above",
    "target": 0.03,
-   "count": 99,
+   "count": 114,
    "replicates": 1500,
    "bounds": [
-    0.053961893659616414,
-    0.07976929759143409
+    0.06309669423376943,
+    0.09059109736096244
    ],
-   "figure": 0.053961893659616414,
+   "figure": 0.06309669423376943,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-grade-cut-<index>, through the engine"
   },
@@ -3045,13 +3045,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 47,
+   "count": 39,
    "replicates": 1500,
    "bounds": [
-    0.023111501734855544,
-    0.04145052352390416
+    0.01855239568494764,
+    0.03537274562808007
    ],
-   "figure": 0.04145052352390416,
+   "figure": 0.03537274562808007,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-grade-drain-<index>, through the engine"
   },
@@ -3060,13 +3060,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-20x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 45,
+   "count": 32,
    "replicates": 1500,
    "bounds": [
-    0.021964578541778565,
-    0.03993800527966501
+    0.014636644287193499,
+    0.02998375942601822
    ],
-   "figure": 0.03993800527966501,
+   "figure": 0.02998375942601822,
    "holds": true,
    "seeds": "engine-looks-b-slower-20x-grade-second-<index>, through the engine"
   },
@@ -3090,13 +3090,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-4x, check) read over a plan of three looks, each at \u03b1/3 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 43,
+   "count": 50,
    "replicates": 1500,
    "bounds": [
-    0.020822205195246697,
-    0.03842107306836523
+    0.02483981393398313,
+    0.04371159884020365
    ],
-   "figure": 0.03842107306836523,
+   "figure": 0.04371159884020365,
    "holds": true,
    "seeds": "engine-looks-b-slower-4x-check-drain-<index>, through the engine"
   },
@@ -3120,13 +3120,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-4x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, its interrupts draining, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 43,
+   "count": 41,
    "replicates": 1500,
    "bounds": [
-    0.020822205195246697,
-    0.03842107306836523
+    0.01968469398469551,
+    0.036899430541827705
    ],
-   "figure": 0.03842107306836523,
+   "figure": 0.036899430541827705,
    "holds": true,
    "seeds": "engine-looks-b-slower-4x-grade-drain-<index>, through the engine"
   },
@@ -3135,13 +3135,13 @@
    "says": "Under the null, an engine comparison of coin pairs (b-slower-4x, grade) read over a plan of three looks, each at \u03b1/3 by the bounded test, three of ten interrupts cut by a second, separates at most \u03b1.",
    "test": "at_most",
    "target": 0.05,
-   "count": 27,
+   "count": 36,
    "replicates": 1500,
    "bounds": [
-    0.011894776753631448,
-    0.02608165720048078
+    0.016864603823180127,
+    0.03307243190970549
    ],
-   "figure": 0.02608165720048078,
+   "figure": 0.03307243190970549,
    "holds": true,
    "seeds": "engine-looks-b-slower-4x-grade-second-<index>, through the engine"
   },
