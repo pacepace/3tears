@@ -1106,6 +1106,20 @@ def _listed_keys(records: Sequence[EpochChange | None]) -> tuple[bytes | None, .
     )
 
 
+def _record_key_batch(record: EpochChange) -> Any:
+    """the keys an older writer's record names in its rows (it names no file), as one Arrow batch. Blocking: on a thread.
+
+    Why off the loop: a record's rows reach its size cap, and making their keys a batch in the loop's turn is the long
+    turn :func:`_listed_keys` keeps off it for the records that name a file.
+
+    :param record: the record, naming no file, whose rows are its keys
+    :ptype record: EpochChange
+    :return: its keys, one batch
+    :rtype: Any
+    """
+    return text_key_batch([row.ids for row in record.rows])
+
+
 def _clears_split(table: FollowedTable, state: _TableState) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
     """a table's prefixes cleared, queued in order, split into those a pass names now and those that wait: a clear
     waits while a change held by file name at an older epoch may write its states (decision 58), or while an older
@@ -6426,7 +6440,7 @@ class CopyFollower:
                 # an older writer's record naming no file: its keys are its rows, as the registry tells them; taken
                 # alone, so its keys are heard in order with the files'
                 if not files:
-                    legacy = (epoch, text_key_batch([row.ids for row in record.rows]))
+                    legacy = (epoch, record)
                 behind = place + (legacy is not None) < len(due)
                 break
             if record is None or record.delta_file is None:
@@ -6451,7 +6465,8 @@ class CopyFollower:
                 (record.delta_file, epoch, tuple(sorted(leave)), None if alone is None else tuple(sorted(alone)))
             )
             # the record's own keys, already decoded as the log answered it; bounded by a record's size cap (a commit
-            # too big to list names none, keys_unknown), one batch a record, never kept past this read
+            # too big to list names none, keys_unknown). The record is kept until _listed_keys makes its keys IPC, one
+            # batch a record, off the loop
             listing.append(record if record.rows and not record.keys_unknown else None)
             # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
             stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
@@ -6459,7 +6474,8 @@ class CopyFollower:
         partly: dict[str, _HeldFile] = {}  # function-local: those read less states left
         heard: Any = None
         if legacy is not None:
-            [heard] = await self._heard_batches(followed, [(legacy[1], legacy[0])])
+            batch = await asyncio.to_thread(_record_key_batch, legacy[1])
+            [heard] = await self._heard_batches(followed, [(batch, legacy[0])])
             taken.append(legacy[0])
             stop = None
         elif files:

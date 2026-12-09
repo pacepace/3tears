@@ -2778,7 +2778,7 @@ def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower],
 
 
 async def _held_world(volume: Path) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
-    """a copy current at L3's ``_LOOP_ROWS`` rows of VA and none of IL, paging as the copy does by default: each page
+    """a copy current at L3's five rows of VA and none of IL, paging as the copy does by default: each page
     is some ten DuckDB statements, and at the 50 keys a page of the small tests these tests' millions of keys made tens
     of thousands of pages, which were their time, not what they prove. A 100,000-key commit is still a hundred pages."""
     world = _world(page_size=DEFAULT_PAGE_SIZE)
