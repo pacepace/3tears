@@ -13,6 +13,7 @@ The connection class is proven against a real database: ``tests/integration/test
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 
@@ -228,3 +229,12 @@ async def test_a_pod_s_broker_failure_never_says_its_epoch_is_held(ledger: Write
     with pytest.raises(GenerationUnavailableError, match="nothing committed here") as raised:
         await advance_recording(BrokerGenerationSource(), "lost_rows", [ChangedRow(ids=["a"])])
     assert not isinstance(raised.value, CommittedEpochHeldError)
+
+
+def test_a_held_epoch_crosses_a_process_whole() -> None:
+    """a pod's held advance (no entry of its own) comes back pickled as itself: its type, text, table and entry."""
+    held = CommittedEpochHeldError("the advance is held", table="races", entry=None)
+    back = pickle.loads(pickle.dumps(held))
+    assert type(back) is CommittedEpochHeldError
+    assert str(back) == "the advance is held"
+    assert (back.table, back.entry) == ("races", None)

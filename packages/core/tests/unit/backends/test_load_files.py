@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import pickle
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -862,3 +863,13 @@ def test_a_plan_with_a_bound_under_one_is_refused(per_transaction: int, timeout_
         load_requests(
             [LoadFile(url="https://x/0", rows=1)], rows_per_transaction=per_transaction, timeout_ms=timeout_ms
         )
+
+
+def test_a_count_mismatch_crosses_a_process_whole() -> None:
+    """the refused load comes back pickled as itself: its type, text and each file's counts."""
+    refused = LoadCountMismatchError("rows differ", declared=(2, 3), committed=(2, 1), rows=3)
+    back = pickle.loads(pickle.dumps(refused))
+    assert type(back) is LoadCountMismatchError
+    assert str(back) == "rows differ"
+    assert (back.declared, back.committed, back.rows) == ((2, 3), (2, 1), 3)
+    assert back.files_in_question == (1,)

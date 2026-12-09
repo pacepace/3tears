@@ -88,6 +88,7 @@ from threetears.core.collections.file_sets import FileSetPositions, FileSetWrite
 from threetears.core.collections.delta_list import RecordedPosition
 from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
 from threetears.core.frozen_state import frozen
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
 
@@ -239,7 +240,7 @@ class Outcome(StrEnum):
     FAILED = "failed"
 
 
-class AdvanceNotListedError(RuntimeError):
+class AdvanceNotListedError(PicklesWhole, RuntimeError):
     """an advance answered a position its cut's listing, read again under the lease, does not reach (it listed other
     positions, none, or a version another writer listed first): the :attr:`CutOutcome.error` of that
     :attr:`Outcome.FAILED`, made here and never raised, so every failed claim says why.

@@ -11,6 +11,7 @@ module's tests.
 
 from __future__ import annotations
 
+import pickle
 from collections.abc import Iterator
 from typing import Any
 
@@ -426,3 +427,12 @@ async def test_read_spans_of_no_span_reads_nothing(monkeypatch: pytest.MonkeyPat
     read = await read_spans(object(), _RECORD, SPAN_SCHEMA.empty_table())
     assert read.num_rows == 0 and read.schema == DECISION_SCHEMA
     assert not asked.calls
+
+
+def test_a_missing_kept_record_crosses_a_process_whole() -> None:
+    """the refused rebuild comes back pickled as itself: its type, text, table, state, why and command."""
+    refused = KeptRecordMissingError("races", "VT", "no cover", "fill races VT")
+    back = pickle.loads(pickle.dumps(refused))
+    assert type(back) is KeptRecordMissingError
+    assert str(back) == str(refused)
+    assert (back.table, back.state, back.why, back.command) == ("races", "VT", "no cover", "fill races VT")

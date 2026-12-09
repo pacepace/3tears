@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -579,3 +580,12 @@ async def test_a_claim_key_carries_the_lease_ttl_so_a_dead_holder_s_key_leaves_n
         pod = _Pod("pod-b", bucket, volume)
         (taken,) = await pod.pass_over({_cut("IA"): {"items": "i:2"}})
     assert taken.outcome is Outcome.ADVANCED
+
+
+def test_an_advance_not_listed_crosses_a_process_whole() -> None:
+    """the failed claim's error comes back pickled as itself: its type, text, cut and both positions."""
+    error = AdvanceNotListedError(CutKey("races", "VT"), {"t": "7"}, None)
+    back = pickle.loads(pickle.dumps(error))
+    assert type(back) is AdvanceNotListedError
+    assert str(back) == str(error)
+    assert (back.cut, dict(back.answered), back.listed) == (CutKey("races", "VT"), {"t": "7"}, None)

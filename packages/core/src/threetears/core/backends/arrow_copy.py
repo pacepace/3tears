@@ -37,6 +37,7 @@ from typing import Any, Final
 
 from threetears.core.backends.schema_sql import encode_jsonb, encode_vector, json_default, transport_param
 from threetears.core.loop_turns import LoopTurns as _Turns
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import slow_path
 
 try:
@@ -159,7 +160,7 @@ _LENGTH: Final = struct.Struct(">I")
 _NONE: Final = type(None)
 
 
-class ArrowWriteDoorClosedError(ValueError):
+class ArrowWriteDoorClosedError(PicklesWhole, ValueError):
     """the rows were not sent through the hub's Arrow write door, and nothing was sent: the hub holding the transaction
     announced no door (:data:`WRITE_ARROW_FIELD`), this process has no pyarrow, or the rows' Arrow does not fit one
     request. The caller writes them another way (an upsert's ``INSERT``); a ``ValueError``, as the refusal it replaces.

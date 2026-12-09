@@ -113,6 +113,27 @@ def _purge_incomplete(kind: Any) -> BaseException:
     return built
 
 
+def _partly_staged(kind: Any) -> BaseException:
+    built: BaseException = kind(ValueError("the cause"), None)
+    return built
+
+
+def _advance_not_listed(kind: Any) -> BaseException:
+    cut_claims = importlib.import_module("threetears.core.collections.cut_claims")
+    built: BaseException = kind(cut_claims.CutKey("a set", "a cut"), {"t": "7"}, None)
+    return built
+
+
+def _epoch_held(kind: Any) -> BaseException:
+    built: BaseException = kind("a message", table="t", entry=None)
+    return built
+
+
+def _count_mismatch(kind: Any) -> BaseException:
+    built: BaseException = kind("a message", declared=(2, 3), committed=(2, 1), rows=3)
+    return built
+
+
 #: the classes whose required parameters are not plain, each with how it is built
 _BUILDS: Final[dict[str, _Build]] = {
     "threetears.core.collections.keyed_parts.MisshapenTableError": _misshapen,
@@ -122,6 +143,10 @@ _BUILDS: Final[dict[str, _Build]] = {
     "threetears.core.ddl.index_health.IndexDuplicateKeysError": _index_duplicates,
     "threetears.search.standalone._Exhausted": _exhausted,
     "threetears.langgraph.checkpoint.CheckpointPurgeIncompleteError": _purge_incomplete,
+    "threetears.core.collections.copy_follower._PartlyStaged": _partly_staged,
+    "threetears.core.collections.cut_claims.AdvanceNotListedError": _advance_not_listed,
+    "threetears.core.exceptions.CommittedEpochHeldError": _epoch_held,
+    "threetears.core.exceptions.LoadCountMismatchError": _count_mismatch,
     **{
         f"threetears.search.contracts.errors.{name}": _search_failure
         for name in (
