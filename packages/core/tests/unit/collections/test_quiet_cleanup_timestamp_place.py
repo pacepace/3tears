@@ -25,6 +25,7 @@ import pytest
 from threetears.core.backends.arrow_reply import l3_fetch_arrow
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
+from threetears.core.collections.owed_holds import OWED_FILES_TABLE
 from threetears.core.collections.quiet_cleanup import LoadGate, QuietCleanup
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
@@ -243,6 +244,8 @@ CREATE TABLE ts_after (office_key TEXT, candidate TEXT, join_state_code TEXT, vo
 CREATE TABLE {RUN_MARKERS_TABLE} (table_name TEXT, scope TEXT, prefix TEXT, epoch BIGINT,
     PRIMARY KEY (table_name, scope, prefix, epoch));
 CREATE TABLE {CLEANUP_PROGRESS_TABLE} (table_name TEXT, scope TEXT, cleaned_to BIGINT, PRIMARY KEY (table_name, scope));
+CREATE TABLE {OWED_FILES_TABLE} (table_name TEXT, s_min BIGINT, file TEXT, s_max BIGINT,
+    PRIMARY KEY (table_name, s_min, file));
 """
 
 _BASE = 1_000_000 << 15

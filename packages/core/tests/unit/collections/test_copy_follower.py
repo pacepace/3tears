@@ -3681,7 +3681,8 @@ async def test_a_key_whose_row_is_of_a_held_scope_is_parked_and_taken_once_more_
     backend.initialize(_metadata())
     registry = CollectionRegistry()
     registry.follow_generation(_TABLE)
-    published = PublishedCopy(backend)
+    # the copy holds the table by the follower's key, as a pod's copy does (the DuckDB's primary key is wider)
+    published = PublishedCopy(backend, rules={_TABLE: PartRule(_TABLE, ("geo_id",))})
     follower = CopyFollower(
         registry,
         [FollowedTable(name=_TABLE, key=("geo_id",), columns=_COLUMNS, scope=("state", "state:"))],
