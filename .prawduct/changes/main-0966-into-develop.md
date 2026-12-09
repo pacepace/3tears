@@ -13,7 +13,7 @@ with the judge pins' baseline, follows v0.96.6. Without it, a tree that follows 
 evals release-labelling tests and the changelog-ledger gate: v0.96.6 is tagged and has no section.
 
 The CHANGELOG gate reads only Unreleased and untagged sections, so the public names v0.96.6
-released (46 of them, on the consumer ledger) read as unnamed against develop; a commit's
+released (45 of them, on the consumer ledger) read as unnamed against develop; a commit's
 `Changelog-None:` lines say why each asks nothing new of a consumer at 0.97.0.
 
 ## Consumer note
