@@ -1195,6 +1195,11 @@ its own, and none enters a case's pass:
 | Share of answers with a false claim (`answer.claims_false_unit_share`) | Answers holding at least one | Lower |
 | Grounded share of specific claims (`answer.claims_grounded_share`), with `grounded_in` | Specific claims the candidate's own documents support | Higher |
 
+Beside them, and ranking nothing, each answer's asserted claims are counted true (`_true`), false (`_false`) and
+undetermined (`_undetermined`: no shared evidence settled them), which add up to its asserted claims, and the false
+share of the decided ones (`_false_decided_share`, false over true and false). An undetermined claim is in neither part
+of that share, so an arm that says more than the evidence can check reads neither better nor worse on it.
+
 - **Truth** is decided by the case's own evidence, the same for every arm: `case_documents` names the field holding it
   (a text, a list of texts, or mappings with `text`, `title` and `url`), or is a callable rendering a case's documents.
 - **What the candidate read** rides beside its answer, on `Answer.documents`, and never in it. `grounded_in="run"`

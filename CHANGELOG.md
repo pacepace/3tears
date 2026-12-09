@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
+
+**Added:** three diagnostic readings of a claim criterion, none of which ranks (owner, 2026-12-09: displayed only, for
+now). `<c>_true` counts the asserted world claims read true (supported, or confirmed by the web), `<c>_undetermined`
+those no shared evidence settled, and with `<c>_false` they add up to the asserted claims. `<c>_false_decided_share` is
+false over true and false: an undetermined claim is in neither part, so an arm that says more than the evidence can
+check reads neither better nor worse on it, as it reads better on `<c>_false_share`. A cell with no decided asserted
+claim has no decided share. The counts need one new stored count, `ClaimJudgeCounts.asserted_true` (core minor 15.26,
+optional), so a tally stored before it carries none of the three until its cell's claims are counted again.
+
 ### evals: several candidates read against the control in one sitting (#1397)
 
 **Added:** `blind_read_sitting_create` draws a sitting over a campaign's control (or reference) and two or more

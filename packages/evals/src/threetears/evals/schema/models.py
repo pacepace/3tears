@@ -6890,6 +6890,13 @@ class ClaimJudgeCounts(CoreShapeModel):
         description="Claims nominated and not checked on the web: past the cell's budget, refused by the cost cap, or "
         "cut by the cell's deadline.",
     )
+    asserted_true: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Asserted claims read true: supported, or confirmed by the web (true_ungrounded). None (left out) "
+        "for counts stored before the field, which no other count can give, so a reading that needs it is absent.",
+    )
 
     @model_validator(mode="after")
     def _counts_nest(self) -> Self:
@@ -6904,7 +6911,7 @@ class ClaimJudgeCounts(CoreShapeModel):
         unasserted = self.claims - self.asserted
         unasserted_contradicted = self.contradicted - self.asserted_contradicted
         supported = self.claims - self.contradicted - self.unverifiable - self.true_ungrounded
-        parts = (
+        parts: tuple[tuple[str, int, int], ...] = (
             ("asserted", self.asserted, self.claims),
             ("hedged", self.hedged, unasserted),
             ("attributed", self.attributed, unasserted),
@@ -6927,6 +6934,18 @@ class ClaimJudgeCounts(CoreShapeModel):
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
         )
+        if self.asserted_true is not None:
+            # An asserted claim is true, false or undetermined, and each part is one of the claims of that verdict.
+            undetermined = self.asserted - self.asserted_true - self.asserted_contradicted
+            parts += (
+                (
+                    "asserted_true + asserted_contradicted",
+                    self.asserted_true + self.asserted_contradicted,
+                    self.asserted,
+                ),
+                ("asserted_true", self.asserted_true, supported + self.true_ungrounded),
+                ("asserted - asserted_true - asserted_contradicted", undetermined, self.unverifiable),
+            )
         if over := sorted({name for name, part, whole in parts if part > whole}):
             raise ValueError(f"a claim tally's counts do not nest: {', '.join(over)}")
         return self

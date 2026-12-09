@@ -244,3 +244,15 @@ of them), so no control output is shown twice, the owner said "Yes to both". See
 push it and move #1163's branch (`evals/trust-numbers`) to that head, and (2) to tell Discodon about the new
 `blind_read_sitting_answer` PersonOperation, `read_aspect` and the sitting actions, the owner said "Yes to all recs".
 Not granted: merging any PR, a tag.
+
+**2026-12-09** (relayed by the Discodon session; recorded in Discodon's owner-rulings.md as "truth is the system's
+best understanding"). "truth should be our best understanding as a system, above and outside evals and the run". This
+replaces the 2026-12-02 ruling behind #1399 ("if in research, true/false, but if not in research, undetermined"). So a
+claim's truth is decided only on evidence every arm shares: the case key, case documents, the web check, and later a
+Heresay snapshot pinned per campaign and given as `case` documents. A run's own research only grounds a claim. That is
+the split already built (design-claims-boundary Decision 5: `run` never decides truth), so no engine change follows.
+#1399 is rewritten: its truth-from-research ask is dropped. Its source-independent asks stay (a true count, and a
+false rate over decided claims, from the 2026-12-03 truth-objective ruling). The 2026-12-03 grounding ruling (plain and
+flagged ungrounded as two counts) moves to #1466.
+
+**2026-12-09 (night, #1399).** Relayed by the Discodon session (recorded in Discodon's owner-rulings.md too). Asked whether the 2026-12-03 truth objective still stands under the 2026-12-09 truth source (truth decided only on shared evidence): the aggregate is false ÷ (true + false), with the true, false and undetermined counts shown beside it. Owner: "yes, thanks for the explanation". So #1399 is built as rewritten, not closed: a `<c>_true` count and `<c>_false_decided_share`. Earlier the same day, the owner also ruled that the decided false rate is displayed only, never ranked, for now. That settles #1399's one open question: `false_decided_share` stays a diagnostic beside R1, and neither ranks beside R1 nor replaces it. Not granted: a release.

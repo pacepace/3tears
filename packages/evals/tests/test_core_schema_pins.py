@@ -96,7 +96,7 @@ CORE_SHAPE_DIGESTS: dict[str, str] = {
     "eval_judge_temperature_check": "b402208a31007bf7921327f8ea83a176bfe9a95ab9203067af82abd637fd5695",
     "eval_launch": "2dd435f01ddbb1bfa9d6092b6e2f5d870730fbe1b4fee87364ab5602a6327bcd",
     "eval_out_of_run_spend": "aaf36431d06295c9ab2e6f09f0ee69f82cf8f0a9048a6516b9e60830481f126b",
-    "eval_result": "aa93e9b7a43ba0fbccc6441cc5a8a26945c5ec5e0b3ebead62279c11d675ac89",
+    "eval_result": "65badb8816ccf1662a8c1792860f989e772530fff06381cb2953e9783091482b",
     "eval_run": "b114fe2761789c95240be867c6779762476d42ed580eb6abbcdaa8d69ada7ee6",
     "eval_schedule_fire": "70af0c5cb3dbd41db3e75c1d5539b4a29a117e0fa31af3fed7122f597df753b7",
     "eval_second_judge_pass": "7f4889b2aa81f23c28ee7a0505535c34cd4a4d6588ed01586103ed066b1018e5",
