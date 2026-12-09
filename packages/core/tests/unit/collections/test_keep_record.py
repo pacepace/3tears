@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 pa = pytest.importorskip("pyarrow")
+pc = pytest.importorskip("pyarrow.compute")
 duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.collections import keep_record  # noqa: E402
@@ -393,24 +394,24 @@ async def test_read_heads_of_no_group_reads_nothing(monkeypatch: pytest.MonkeyPa
 
 async def test_read_spans_reads_only_inside_the_span(monkeypatch: pytest.MonkeyPatch) -> None:
     """Flips if the spans read is asked anything but each span's group prefix and its own ``[lo, hi]`` on the key's
-    ``instant`` (the read then touches only runs inside the spans), or answers a run twice when two spans of its group
-    overlap."""
+    ``instant`` (the read then touches only runs inside the spans), as given, or if it answers other than the rows the
+    read answered, each run once. A group's two spans are disjoint (they touch: one's ``hi`` just below the next's
+    ``lo``), so the read answers each run once and nothing is deduplicated."""
     spans = pa.table(
         {
             **{name: _groups("pres", "pres", "sen").column(name) for name in GROUP_SCHEMA.names},
             "lo": pa.array([_T0, _T0 + 60_000_000, _T0], pa.int64()),
-            "hi": pa.array([_T0 + 120_000_000, _T0 + 180_000_000, _T0], pa.int64()),
+            "hi": pa.array([_T0 + 60_000_000 - 1, _T0 + 180_000_000, _T0], pa.int64()),
         },
         schema=SPAN_SCHEMA,
     )
     runs = _runs(3)
-    # runs 1 and 2 of "pres" are inside both of its spans, so the read answers them once for each
-    answered = pa.concat_tables([_stored(runs, kept=[True, True, False]), _stored(runs.slice(1), kept=[True, False])])
-    asked = _Asked(answered)
+    # run 0 of "pres" is inside its first span, runs 1 and 2 inside its second: each answered once
+    asked = _Asked(_stored(runs, kept=[True, True, False]))
     monkeypatch.setattr(keep_record, "read_prefix_ranges_arrow", asked)
     read = await read_spans(object(), _RECORD, spans)
     assert read.schema == DECISION_SCHEMA
-    assert sorted(read.column("run_id").to_pylist()) == [0, 1, 2]
+    assert read.column("run_id").to_pylist() == [0, 1, 2]
     ((_, table, call),) = asked.calls
     assert table == _DECISIONS
     assert call["column"] == "instant"
@@ -418,6 +419,104 @@ async def test_read_spans_reads_only_inside_the_span(monkeypatch: pytest.MonkeyP
     assert call["hi"].to_pylist() == spans.column("hi").to_pylist()
     assert call["prefixes"].columns == ("state", "tbl", "grp", "model", "rule")
     assert [column.to_pylist() for column in call["prefixes"].keys][2] == ["pres", "pres", "sen"]
+
+
+@pytest.mark.parametrize(
+    ("lo", "hi"),
+    [
+        ([_T0, _T0 + 60_000_000], [_T0 + 120_000_000, _T0 + 180_000_000]),
+        ([_T0 + 60_000_000, _T0], [_T0 + 60_000_000, _T0 + 60_000_000]),
+        ([_T0, _T0], [_T0 + 60_000_000, _T0 + 60_000_000]),
+    ],
+    ids=["overlapping", "one_inside_at_its_edge", "the_same_span_twice"],
+)
+async def test_read_spans_refuses_overlapping_spans_of_one_group(
+    monkeypatch: pytest.MonkeyPatch, lo: list[int], hi: list[int]
+) -> None:
+    """Flips if two spans of one group that share an instant are read (a run inside both would be answered twice, or
+    deduplicated on the loop) rather than refused before any read, naming the group; or if the same spans of two
+    different groups (the NULL group among them, stored as its sentinel) are refused."""
+    asked = _Asked(DECISION_SCHEMA.empty_table())
+    monkeypatch.setattr(keep_record, "read_prefix_ranges_arrow", asked)
+    one_group = pa.table(
+        {
+            **{name: _groups("pres", "pres").column(name) for name in GROUP_SCHEMA.names},
+            "lo": pa.array(lo, pa.int64()),
+            "hi": pa.array(hi, pa.int64()),
+        },
+        schema=SPAN_SCHEMA,
+    )
+    with pytest.raises(ValueError, match="'grp': 'pres'.*overlapping spans"):
+        await read_spans(object(), _RECORD, one_group)
+    assert not asked.calls
+    two_groups = one_group.set_column(2, "grp", pa.array(["pres", None], pa.string()))
+    await read_spans(object(), _RECORD, two_groups)
+    assert len(asked.calls) == 1
+
+
+#: the largest load measured for the dedupe this read no longer does (6,000 spans, 120,000 decisions read)
+_NIGHT_GROUPS = 3_000
+_NIGHT_RUNS_A_SPAN = 20
+
+
+async def test_read_spans_hashes_the_spans_not_the_rows_read_at_night_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if the spans read hashes the rows it read (the old dedupe, ``distinct_keys`` over every column of every
+    decision, on the loop: 19.4 ms of a laptop's CPU at this size) rather than only the spans, or answers other than
+    each run the read answered, once. 3,000 groups, two disjoint spans each, 20 runs a span: 120,000 decisions."""
+    spans_count = 2 * _NIGHT_GROUPS
+    grp = [f"g{group}" for group in range(_NIGHT_GROUPS)] * 2
+    gap = 1_000 * 60_000_000
+    spans = pa.table(
+        {
+            "state": ["PA"] * spans_count,
+            "tbl": ["lsf_feed_race"] * spans_count,
+            "grp": grp,
+            "model": ["m1"] * spans_count,
+            "rule": pa.array([1] * spans_count, pa.int32()),
+            "lo": pa.array([_T0] * _NIGHT_GROUPS + [_T0 + gap] * _NIGHT_GROUPS, pa.int64()),
+            "hi": pa.array([_T0 + gap - 1] * _NIGHT_GROUPS + [_T0 + 2 * gap] * _NIGHT_GROUPS, pa.int64()),
+        },
+        schema=SPAN_SCHEMA,
+    )
+    rows = spans_count * _NIGHT_RUNS_A_SPAN
+    span_of = [span for span in range(spans_count) for _ in range(_NIGHT_RUNS_A_SPAN)]
+    runs = pa.table(
+        {
+            "state": ["PA"] * rows,
+            "tbl": ["lsf_feed_race"] * rows,
+            "grp": [grp[span] for span in span_of],
+            "model": ["m1"] * rows,
+            "rule": pa.array([1] * rows, pa.int32()),
+            "instant": pa.array(
+                [
+                    (_T0 if span < _NIGHT_GROUPS else _T0 + gap) + run % _NIGHT_RUNS_A_SPAN
+                    for run, span in enumerate(span_of)
+                ],
+                pa.int64(),
+            ),
+            "run_id": pa.array(list(range(rows)), pa.int64()),
+        },
+        schema=RUN_SCHEMA,
+    )
+    asked = _Asked(_stored(runs, kept=[True] * rows))
+    monkeypatch.setattr(keep_record, "read_prefix_ranges_arrow", asked)
+    # every hash a key's codes take (threetears.core.arrow_keys.key_codes, under distinct_keys too) is one
+    # dictionary_encode of a column: its length is the values hashed
+    hashed: list[int] = []
+    encode = pc.dictionary_encode
+
+    def counted(values: Any, *args: Any, **kwargs: Any) -> Any:
+        hashed.append(len(values))
+        return encode(values, *args, **kwargs)
+
+    monkeypatch.setattr(pc, "dictionary_encode", counted)
+    read = await read_spans(object(), _RECORD, spans)
+    monkeypatch.undo()
+
+    assert read.num_rows == rows, "each run the read answered, once: rows read are the rows answered"
+    assert max(hashed, default=0) <= spans_count, (
+        f"the read hashed {max(hashed)} values of one column: the rows read ({rows}), not the spans ({spans_count})"
+    )
 
 
 async def test_read_spans_of_no_span_reads_nothing(monkeypatch: pytest.MonkeyPatch) -> None:

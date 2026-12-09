@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: `read_spans` takes a group's spans disjoint and refuses overlapping ones
+
+`keep_record.read_spans` no longer deduplicates the decisions it reads. Before, it hashed every column of every row
+read (`arrow_keys.distinct_keys`) on the caller's loop: 19.4 ms of a laptop's CPU at 120,000 rows, and prod's
+watchdog caught it holding the loop. Its contract is now that no instant lies in two spans of one group (spans that
+only touch are fine). A run then lies in one span and is read once. Overlapping spans raise `ValueError`, naming the
+group and both spans, before anything is read. The check looks at the spans only: 0.5 ms at 6,000 spans.
+
+**Consumers (the reports product):** `lsf_pull._keep_spans` merges a group's spans where they overlap or touch, and
+keeps them apart across a gap. Ship that reports change before, or with, the 3tears release that holds this one: an
+older reports' overlapping spans are refused here.
+
 ### core: a result file past its bound is refused as its own type
 
 `shared_arrow.ResultFileTooBigError`, a `SharedArrowFullError` with fields `needs` (the bytes the file needed) and
