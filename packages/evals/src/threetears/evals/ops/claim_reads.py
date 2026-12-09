@@ -558,7 +558,7 @@ def claim_read_create(
         )
     if planned_items is not None and planned is not None:
         raise ValidationFailedError(
-            "a claim read plans its items in all (planned_items) or per stratum (per_stratum), one of the two",
+            "a claim read plans its items in all (claim_items) or per stratum (per_stratum), one of the two",
             remedy="name one plan",
         )
     if campaign_id is not None:
@@ -1106,7 +1106,7 @@ async def claim_read_repeat(
             why = "; ".join(plan.skipped) or "every item was repeated by that judge already"
             raise ValidationFailedError(
                 f"no cell of claim read {read_id} can be repeated: {why}",
-                remedy="name another judge (judge_model), or draw a read over runs whose grades are stored",
+                remedy="name another judge (repeat_judge), or draw a read over runs whose grades are stored",
             )
         for client in plan.clients.values():
             await refresh_prices(client)

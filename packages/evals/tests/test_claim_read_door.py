@@ -323,6 +323,7 @@ async def test_a_plan_per_stratum_is_fixed_before_the_draw_and_one_past_its_stra
     assert planned == {"contradicted": 3, "true_ungrounded": 0, "unverifiable": 0, "supported": 4}
     assert past.is_error and "planned past" in past.text, past.text
     assert both.is_error and "one of the two" in both.text, both.text
+    assert "(claim_items) or per stratum (per_stratum)" in both.text, "the parameters the action takes"
     assert unknown.is_error and "holds a stored grade" in unknown.text, unknown.text
 
 
@@ -509,6 +510,7 @@ async def test_a_repeat_stores_each_judges_reading_on_the_read_and_ledgers_each_
     assert {spend.purpose for spend in spends} == {"judge", "second_judge"}
     assert all(spend.priced_ceiling_usd is not None for spend in spends), "every call priced as it was sent"
     assert again.is_error and "already" in again.text, "a judge that repeated every item is not asked again"
+    assert "(repeat_judge)" in again.text, "the remedy names the parameter the action takes"
 
 
 async def test_a_judges_repeat_enters_a_read_only_from_its_own_repeat_job() -> None:
