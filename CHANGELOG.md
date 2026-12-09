@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a set's pass names each table whose changed keys it could not give
+
+`update_set` answered a table whose keys are unknown (a gap in its durable list, say) only as a count by reason
+(`SetUpdate.read_costs.cannot_advance`), so a caller could not say which table failed. `SetUpdate.keys_unknown` now
+names them: table name to its `UnknownReason` (`MovedTable.reason`), one entry a table of the set, empty when the read
+gave every table's keys. Every existing field keeps its name and meaning.
+
+**Consumers (the reports product):** nothing breaks. The set walk's loud failure for an unnamed cut can name the table
+from `keys_unknown` instead of the counts.
+
 ### core: the set position's two rules close the shared bookmark's data-loss hole
 
 A set's position (`update_set`'s one read per set) could be made while a slow replica was still writing one cut's
