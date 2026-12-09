@@ -209,6 +209,7 @@ from threetears.core.collections.delta_files import (
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
+    EpochChange,
     EpochChangeReader,
     complete_scopes,
     names_file_after,
@@ -1086,6 +1087,23 @@ def _versions_arg(versions: Mapping[str | None, str]) -> tuple[tuple[str | None,
     :rtype: tuple[tuple[str | None, str], ...]
     """
     return tuple(sorted(versions.items(), key=lambda item: (item[0] is not None, item[0] or "")))
+
+
+def _listed_keys(records: Sequence[EpochChange | None]) -> tuple[bytes | None, ...]:
+    """the keys each record names, as the held files' worker takes them (IPC), None for none. Blocking: on a thread.
+
+    Why off the loop: a take reads all its due records in one turn of the loop, and each listed record's keys made one
+    Arrow batch from their Python rows there, a record at a time: a take of ten records of 100,000 keys made 1,000,000
+    keys in one turn, one of the long turns the loop-stall guard failed the held-cap tests on (2026-12-09).
+
+    :param records: by position with the take's files, the record whose keys it lists, None for one that lists none
+    :ptype records: Sequence[EpochChange | None]
+    :return: each one's keys, as IPC, or None
+    :rtype: tuple[bytes | None, ...]
+    """
+    return tuple(
+        None if record is None else ipc_bytes(text_key_batch([row.ids for row in record.rows])) for record in records
+    )
 
 
 def _clears_split(table: FollowedTable, state: _TableState) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
@@ -6381,9 +6399,10 @@ class CopyFollower:
         # function-local: each file read, its epoch, the states left, and those taken alone (None: every one not left)
         files: list[tuple[str, str, tuple[str, ...], tuple[str, ...] | None]] = []
         unread: list[str] = []  # function-local: the epochs whose record says every state is left
-        # function-local: by position with ``files``, the keys each one's record names (IPC), None for one that lists
-        # none: the worker judges each file by them, as the writer does, since the keys heard are the file's now
-        listed: list[bytes | None] = []
+        # function-local: by position with ``files``, the record whose keys it names, None for one that lists none: the
+        # worker judges each file by them (as IPC, made off the loop, :func:`_listed_keys`), as the writer does, since
+        # the keys heard are the file's now
+        listing: list[EpochChange | None] = []
         named: dict[str, _HeldFile] = {}  # function-local: an epoch's states, its record's
         # function-local: each epoch's write version, as its entry holds it or its record's file names it (the record
         # read here for the take, option A's one read: no other). One an epoch taken, never one a key
@@ -6433,11 +6452,7 @@ class CopyFollower:
             )
             # the record's own keys, already decoded as the log answered it; bounded by a record's size cap (a commit
             # too big to list names none, keys_unknown), one batch a record, never kept past this read
-            listed.append(
-                ipc_bytes(text_key_batch([row.ids for row in record.rows]))
-                if record.rows and not record.keys_unknown
-                else None
-            )
+            listing.append(record if record.rows and not record.keys_unknown else None)
             # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
             stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
         taken: list[str] = []  # function-local: the epochs heard as keys, every state of them
@@ -6456,6 +6471,7 @@ class CopyFollower:
                 scope = followed.scope
                 at = followed.scope_in_key
                 leaves = scope is not None and any(leave or alone is not None for _, _, leave, alone in files)
+                listed = await asyncio.to_thread(_listed_keys, listing)
                 blob, read, answer, left = await self._workers.run(
                     held_files_job,
                     name,
@@ -6469,7 +6485,7 @@ class CopyFollower:
                     (scope[0], followed.key[at] if at is not None else None, scope[1])
                     if leaves and scope is not None
                     else None,
-                    tuple(listed),
+                    listed,
                 )
                 heard = from_ipc(blob)
                 why = answer or why
