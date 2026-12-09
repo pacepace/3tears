@@ -23,6 +23,7 @@ from threetears.evals.ops.blind_reads import (
     BLIND_READ_SITTING_ANSWER_ACTION,
     BlindReadLine,
     BlindReadListing,
+    BlindSittingDrawn,
     BlindSittingProgress,
     blind_read_answer,
     blind_read_close,
@@ -32,6 +33,7 @@ from threetears.evals.ops.blind_reads import (
     blind_read_sheet,
     blind_read_sitting,
     blind_read_sitting_answer,
+    blind_read_sitting_create,
     blind_reads_list,
 )
 from threetears.evals.ops.host import OpsHost
@@ -42,6 +44,25 @@ from threetears.evals.schema.blind_read import BlindSheet, BlindSittingSheet
 
 #: How an action names a read.
 ReadId = Annotated[str, Field(min_length=1, description="The blind read, by the id blind_read_create returned.")]
+
+
+#: What a draw asks, plans, names and declares: one meaning each, which a read's draw and a sitting's share.
+AskedCriteria = Annotated[
+    list[str] | None,
+    Field(description="Criteria, by dimension name; omitted takes every dimension a result was judged on."),
+]
+PlannedItems = Annotated[
+    int | None,
+    Field(ge=1, description="The items the preference is read over, fixed now; omitted is all, up to 30."),
+]
+ReadName = Annotated[str | None, Field(min_length=1, description="What the read is called.")]
+DeclaredReviewer = Annotated[
+    str | None,
+    Field(
+        min_length=1,
+        description="A model to read the sheet too, by id, declared now or never; not the judge's own model.",
+    ),
+]
 
 
 class BlindReadCreateParams(EvalBaseModel):
@@ -60,22 +81,28 @@ class BlindReadCreateParams(EvalBaseModel):
         ),
     ] = None
     read_aspect: Annotated[str | None, get_args(ReadAspect)[1]] = None
-    criteria: Annotated[
-        list[str] | None,
-        Field(description="Criteria, by dimension name; omitted takes every dimension a result was judged on."),
-    ] = None
-    planned_items: Annotated[
-        int | None,
-        Field(ge=1, description="The items the preference is read over, fixed now; omitted is all, up to 30."),
-    ] = None
-    read_name: Annotated[str | None, Field(min_length=1, description="What the read is called.")] = None
-    reviewer: Annotated[
-        str | None,
+    criteria: AskedCriteria = None
+    planned_items: PlannedItems = None
+    read_name: ReadName = None
+    reviewer: DeclaredReviewer = None
+
+
+class BlindReadSittingCreateParams(EvalBaseModel):
+    """``blind_read_sitting_create``."""
+
+    campaign_id: CampaignId
+    candidates: Annotated[
+        list[str],
         Field(
-            min_length=1,
-            description="A model to read the sheet too, by id, declared now or never; not the judge's own model.",
+            min_length=2,
+            description="The candidate arms, two or more, each by its label or its variant key; never the control.",
         ),
-    ] = None
+    ]
+    read_aspect: Annotated[str | None, get_args(ReadAspect)[1]] = None
+    criteria: AskedCriteria = None
+    planned_items: PlannedItems = None
+    read_name: ReadName = None
+    reviewer: DeclaredReviewer = None
 
 
 class BlindReadSheetParams(EvalBaseModel):
@@ -180,6 +207,26 @@ async def _create(host: OpsHost, caller: Caller, params: BlindReadCreateParams) 
             campaign_id=params.campaign_id,
             run_ids=params.run_ids,
             candidate=params.candidate,
+            aspect=params.read_aspect,
+            criteria=params.criteria,
+            planned_items=params.planned_items,
+            name=params.read_name,
+            reviewer=params.reviewer,
+        ),
+        eval_host,
+        caller.scope_id,
+    )
+
+
+async def _sitting_create(host: OpsHost, caller: Caller, params: BlindReadSittingCreateParams) -> BlindSittingDrawn:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(
+            blind_read_sitting_create,
+            created_by=caller.identity,
+            campaign_id=params.campaign_id,
+            candidates=params.candidates,
             aspect=params.read_aspect,
             criteria=params.criteria,
             planned_items=params.planned_items,
@@ -302,7 +349,7 @@ async def _review_path(stage: ConformanceStage) -> Mapping[str, Any]:
 
 
 def blind_read_actions(workflow: str) -> tuple[Action, ...]:
-    """The blind read's nine actions, in the order help lists them.
+    """The blind read's ten actions, in the order help lists them.
 
     :param workflow: The help index's group they are listed under.
     :return: The actions.
@@ -365,6 +412,24 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             ),
         ),
         Action(
+            name="blind_read_sitting_create",
+            summary="Draw a sitting: the control against each of several candidates, each case shown once.",
+            workflow=workflow,
+            permission="write",
+            params=BlindReadSittingCreateParams,
+            result=BlindSittingDrawn,
+            handler=_sitting_create,
+            render=render.render_model,
+            example={"campaign_id": "0193a1b2-campaign", "candidates": ["v2", "v3", "v4"], "read_aspect": "top-up"},
+            detail=(
+                "One pair read per candidate against the campaign's control or reference, each over its own share of "
+                "the cases every candidate can be read on, dealt at random. A case is shown once in the sitting, so "
+                "the control's output never comes back to tell a rater which slot it is; each candidate is read on "
+                "about 1/k of the cases. Serve them with blind_read_sitting. Each read keeps its own seed, planned "
+                "length (planned_items, per candidate), preference and close."
+            ),
+        ),
+        Action(
             name="blind_read_sitting",
             summary="Read one sheet over several blind reads, interleaved, for one person to answer in one sitting.",
             workflow=workflow,
@@ -375,11 +440,11 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             render=render.render_model,
             example={"read_ids": [read_id, "blind-0193a1b2c3e5"], "rater": "ana@example.com"},
             detail=(
-                "Typically a campaign's control against each of its candidates, one pair read per candidate: one "
-                "person reads them all on one sheet. Answering from the top answers the first items of every read's "
-                "own order, so each read's sample stays random, and each read keeps its own preference and close. It "
-                "shows what each read's sheet shows and names no read per item. A case can come back beside another "
-                "output. The reads must be open and ask the same criteria in the same words."
+                "The reads blind_read_sitting_create drew: one person reads every candidate on one sheet. Answering "
+                "from the top answers the first items of every read's own order, so each read's sample stays random, "
+                "and each read keeps its own preference and close; a closed read's items leave the sheet. It shows "
+                "what each read's sheet shows and names no read per item. Reads that show one case are refused: its "
+                "control output would come back."
             ),
         ),
         Action(

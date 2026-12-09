@@ -1632,6 +1632,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `blind_read_create` | `write` | `campaign_id?`, `run_ids?`, `candidate?`, `read_aspect?`, `criteria?`, `planned_items?`, `read_name?`, `reviewer?` | Draw a blind read: a campaign's judged outputs in a seeded random order, for people to answer. |
 | `blind_read_sheet` | `read` | `read_id`, `rater?` | Read a blind read's sheet: the items in order, content and criteria only, for a rater to answer. |
 | `blind_read_answer` | `write` | `read_id`, `item`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?` | Record a person's answer to one item of a blind read, relayed by a caller the host attests. |
+| `blind_read_sitting_create` | `write` | `campaign_id`, `candidates`, `read_aspect?`, `criteria?`, `planned_items?`, `read_name?`, `reviewer?` | Draw a sitting: the control against each of several candidates, each case shown once. |
 | `blind_read_sitting` | `read` | `read_ids`, `rater?` | Read one sheet over several blind reads, interleaved, for one person to answer in one sitting. |
 | `blind_read_sitting_answer` | `write` | `read_ids`, `item`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?` | Record a person's answer to one item of a sitting, on the read that holds it. |
 | `blind_read_review` | `spend`, job | `read_id` | Have a blind read's declared reviewer model answer its sheet, priced and capped, as a job. |
@@ -1686,13 +1687,14 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `campaign_behavior` | `string` | What the sweep's campaign measures. |
 | `campaign_description` | `string` | The sweep's campaign's description. |
 | `campaign_filter` | `string` or `null` | List only the insights this campaign's analyses minted, by id; omitted lists every campaign's. |
-| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `campaign_disposition`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `campaign_disposition`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`, `blind_read_sitting_create`) | `string` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `bars_propose`) | `string` or `null` | The baseline campaign, as campaigns_list names it; or name schedule instead. |
 | `campaign_name` | `string` | The campaign every arm's run joins as it is created. It is created exploratory, since a sweep takes no design; declare one with campaign_create, an aspect over the sweep's run_ids and arms from from_run_ids. |
 | `candidate` (on `writer_promotion`, `writer_pairwise`) | `string` | The candidate arm, by its label or its variant key; never the control. |
 | `candidate` (on `blind_read_create`) | `string` or `null` | The candidate arm, by its label or its variant key; never the control. |
 | `candidate_run_id` | `string` | The run read against the baseline (B), as runs_list names it. |
+| `candidates` | array of `string` | The candidate arms, two or more, each by its label or its variant key; never the control. |
 | `case_material` | `string` | What the output is judged against: its source, or its facts. |
 | `case_name` | `string` | A case's name, as the report should call it: one token such as double-charge, not a bare number or a generated id, and used by no other case of its template or of a case set listing it. |
 | `case_set` | `string` | The case set's name; a new name starts at version 1. |

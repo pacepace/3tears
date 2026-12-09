@@ -233,3 +233,9 @@ pin, paid pass, the owner's human review.
 asked (1) to close #1338 with option A dropped as not needed, (2) to file the wrong-relation contradiction (a true
 claim read unverifiable through a `contradicts` stance taken from another relation) as a verifier regression case,
 and (3) to file the restate drop for its own look, the owner said: "Yes to all recommendations".
+
+**2026-12-09.** On #1397, asked (1) whether to force the verify pass over the inherited v0.96.7 release-section
+failures (R-1 of the evals line), which fail the same way on the branch's merge-base, instead of adding those sections
+on this branch, and (2) whether a sitting should read each candidate on its own random share of the cases (about 1/k
+of them), so no control output is shown twice, the owner said "Yes to both". See the Decisions in
+`.prawduct/artifacts/build-plan-evals-blind-read-sittings.md`. Not granted: merging any PR, a tag.

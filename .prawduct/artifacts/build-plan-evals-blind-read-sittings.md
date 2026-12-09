@@ -28,7 +28,9 @@ order). A simulation test holds it.
   rubric. `claim_read_create(campaign_id, aspect=...)` likewise. An unknown aspect is refused, naming the campaign's
   aspects. `aspect` without `campaign_id` is refused. A campaign whose aspects ran two templates, with no aspect
   named, is refused with a remedy that says to name one and lists them.
-- `blind_read_sitting(read_ids, rater)` serves one sheet over several open reads, interleaved. Answering it from the
+- `blind_read_sitting_create(campaign_id, candidates, read_aspect?)` draws one pair read per candidate, each over its
+  own disjoint, seeded share of the cases every candidate can be read on, so no case is shown twice in the sitting.
+- `blind_read_sitting(read_ids, rater)` serves one sheet over several reads that share no case, interleaved. Answering it from the
   top answers the first items of every read's own order, so each read's sample stays random. It shows nothing a
   read's own sheet would not, and no read id per item. `blind_read_sitting_answer(read_ids, item, ...)` records the
   answer on the read that holds the item, through the same attestation and rules as `blind_read_answer`.
@@ -44,6 +46,14 @@ order). A simulation test holds it.
 - No package version bump: the evals line bumps at merge (the 2026-12-01 ruling).
 
 **Decisions:**
+- [DECISION (revised 2026-12-09 on the cumulative review's paired native review): a sitting shows each case once.
+  `blind_read_sitting_create` draws the candidates' pair reads over disjoint, seeded, balanced shares of the cases
+  every candidate can be read on, and a sitting refuses reads that share a case | sat together, reads over one
+  population show a case once per candidate with the same control output, so a rater who recognises the repeated text
+  knows which slot is the control, and no preference in the sitting is blind. A sentence on the sheet cannot fix
+  that. The cost is option (a)'s: each candidate is read on about N/K cases. A host that needs every case per
+  candidate draws separate pair reads and answers them in separate sittings, as before. Still no durable change: each
+  read is a control and one candidate | reversible | user can veto]
 - [DECISION (the issue left it to the engine): option (b), a sitting shared across pair reads, not option (a), one
   stored read over several candidates | (a) makes a stored `BlindRead` hold more than two arms. An older build of the
   same durable major refuses that document (`arms` max 2). So under the durable rules (`schema/versioning.py`: a
@@ -64,9 +74,15 @@ order). A simulation test holds it.
 - [DECISION (inferred): the sitting's sheet names no read per item. Answering routes by the item id, which is unique
   per read (a digest of the read's seed, population and position). An item id held by two reads of the sitting is
   refused as ambiguous | a read id per item would let a rater group the items by candidate]
-- [DECISION (inferred): `aspect` names an aspect by its label or its printed short name, as an arm is named by label
+- [DECISION (inferred): a closed read leaves the sitting's sheet, and the rest of the sitting goes on; an answer is
+  refused only when the read holding its item is closed | each read keeps its own close]
+- [DECISION (inferred): `aspect` names an aspect by its label or its printed short name (also the campaign's name,
+  where the page prints it in place of an engine-given label), as an arm is named by label
   or variant key | the page prints the short name, so a person copying it from a table reaches the aspect]
-- [DECISION (inferred): the parameter on both actions is `aspect`. A claim read narrowed to an aspect keeps its
+- [DECISION (forced): the action parameter is `read_aspect` (ops: `aspect`), because the catalogue already declares
+  `aspect` as "the aspect a run joins" and refuses one name with two meanings. A sitting answer is its own
+  PersonOperation, `blind_read_sitting_answer`, which a host vouches for apart from a single read's answer]
+- [DECISION (inferred): the ops parameter is `aspect`. A claim read narrowed to an aspect keeps its
   `campaign_id` provenance, and so does a blind read | the issue's words, and a read stays found by
   `blind_reads_list(campaign_id)`]
 

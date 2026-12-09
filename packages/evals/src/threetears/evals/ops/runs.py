@@ -976,29 +976,38 @@ def attested_person(
     return canonical.strip()
 
 
-def campaign_read_runs(campaign: EvalCampaign, aspect: str | None) -> list[str]:
+def campaign_read_runs(campaign: EvalCampaign, aspect: str | None) -> tuple[str | None, list[str]]:
     """The runs a read drawn over ``campaign`` is over: every run it holds, or the runs of the one aspect named.
 
     The one narrowing a blind read and a claim read share. An aspect is one template's runs, so a read over one asks
-    one rubric; it is named by its label, or by the short name a page prints for it, since a person copies the name
-    from a page.
+    one rubric. It is named by its label, or by the name a page prints for it (its short name, or the campaign's name
+    in place of an engine-given label), since a person copies the name from a page.
 
     :param campaign: The campaign drawn over.
-    :param aspect: The aspect, by label or printed short name; None for every run of the campaign.
-    :return: The run ids, in the campaign's order.
+    :param aspect: The aspect, by label or printed name; None for every run of the campaign.
+    :return: The aspect's label (None when none was named) and the run ids, in the campaign's order.
     :raises ValidationFailedError: The campaign has no aspect of that name.
     """
     if aspect is None:
-        return list(campaign.run_ids)
+        return None, list(campaign.run_ids)
     found = campaign.aspect(aspect) or next(
-        (each for each in campaign.aspects if printed_aspect_name(each.label, each.short_name) == aspect), None
+        (
+            each
+            for each in campaign.aspects
+            if aspect
+            in (
+                printed_aspect_name(each.label, each.short_name),
+                printed_aspect_name(each.label, each.short_name, campaign=campaign.name),
+            )
+        ),
+        None,
     )
     if found is None:
         raise ValidationFailedError(
             f"campaign {campaign.id} has no aspect {aspect!r}",
-            remedy=f"name one of its aspects by label: {aspect_labels(campaign)}",
+            remedy=f"name one of its aspects by label (read_aspect): {aspect_labels(campaign)}",
         )
-    return list(found.run_ids)
+    return found.label, list(found.run_ids)
 
 
 def aspect_labels(campaign: EvalCampaign) -> str:

@@ -263,7 +263,7 @@ async def test_a_campaign_read_names_one_aspect_and_draws_over_that_aspect_s_run
         subject_id=fixture.campaign.subject_id,
         behavior=fixture.campaign.behavior,
         aspects=[
-            {"label": "first", "run_ids": [first]},
+            {"label": "score", "run_ids": [first]},
             {"label": "second", "short_name": "Second pass", "run_ids": [second]},
         ],
         exploratory=True,
@@ -274,6 +274,9 @@ async def test_a_campaign_read_names_one_aspect_and_draws_over_that_aspect_s_run
     whole = await _call(host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign)
     narrowed = await _call(
         host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="Second pass"
+    )
+    by_campaign_name = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="two passes"
     )
     unknown = await _call(
         host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="third"
@@ -287,7 +290,11 @@ async def test_a_campaign_read_names_one_aspect_and_draws_over_that_aspect_s_run
     read = _stored(host, narrowed.structured["read_id"])
     assert [run_id for arm in read.arms for run_id in arm.run_ids] == [second]
     assert {item.run_id for item in read.items} == {second}
-    assert unknown.is_error and "no aspect 'third'" in unknown.text and "'first', 'second'" in unknown.text
+    assert read.name.endswith("aspect second"), "named by the aspect's label, however the caller named it"
+    # An engine-given label with no short name is printed as the campaign's name, which reaches it too.
+    assert not by_campaign_name.is_error, by_campaign_name.text
+    assert {item.run_id for item in _stored(host, by_campaign_name.structured["read_id"]).items} == {first}
+    assert unknown.is_error and "no aspect 'third'" in unknown.text and "'score', 'second'" in unknown.text
     assert no_campaign.is_error and "an aspect is part of a campaign" in no_campaign.text, no_campaign.text
 
 

@@ -565,7 +565,7 @@ def claim_read_create(
         campaign = host.storage.load_campaign(campaign_id, scope_id)
         if campaign is None:
             raise NotFoundError("campaign", campaign_id, remedy=FIND_CAMPAIGN)
-        run_ids = campaign_read_runs(campaign, aspect)
+        aspect, run_ids = campaign_read_runs(campaign, aspect)
     assert run_ids is not None
     arms, cells = _graded(host, _runs(host, run_ids, scope_id), scope_id, criterion)
     if not cells:

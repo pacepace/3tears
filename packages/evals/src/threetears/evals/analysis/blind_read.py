@@ -7,9 +7,10 @@ actions) calls these four and re-implements none of them:
   same answers under the same criteria and seed draw the same order, whichever order the store lists them in, so a
   door that keeps no document recomputes the draw.
 - :func:`blind_sheet` is the blinded view: content and criteria, no arm, run or result, no judge score.
-  :func:`blind_sitting` is one sheet over several reads, interleaved so that answering it from the top answers the
-  first items of every read's own order (:func:`sitting_order`): one person reads several pair reads in one sitting,
-  and each read keeps its own sample, preference and close.
+  :func:`blind_sitting` is one sheet over several reads that share no case, interleaved so that answering it from
+  the top answers the first items of every read's own order (:func:`sitting_order`): one person reads several pair
+  reads in one sitting, and each read keeps its own sample, preference and close. The reads are drawn over disjoint
+  shares of the cases (:func:`share_cases`), so no control output is shown twice.
 - :func:`read_sample` says whether a rater's answered items are the first ``m`` of the order (a random sample)
   or any other set (``selected``).
 - :func:`close_blind_read` turns the answers into ratings and reads them: the judge's scores against each reader
@@ -135,13 +136,6 @@ SHEET_INSTRUCTIONS: Final = (
     "top; you may stop anywhere, and what you have answered from the top is a random sample. Skipping ahead is "
     "allowed, and then the sample is no longer random. Where two outputs are shown they are in a random order: "
     "judge each on its own, then say which is better, or that neither is."
-)
-
-#: What a sitting's sheet tells its rater: the sheet's paragraph, and that a case can come back. A sitting holds
-#: several reads over one population, so one case's output can be shown again, beside another output.
-SITTING_INSTRUCTIONS: Final = (
-    f"{SHEET_INSTRUCTIONS} A case can come back later in the sheet beside another output: answer each item on its "
-    "own, as if you had not seen the case before."
 )
 
 #: What a rating written from a blind read says in place of the rated content: the read carries it.
@@ -457,6 +451,25 @@ def blind_sheet(read: BlindRead, *, rater: str | None = None, label_keys: bool =
     )
 
 
+def share_cases(cases: Collection[str], shares: int, salt: str) -> list[list[str]]:
+    """``cases`` dealt into ``shares`` disjoint shares of sizes differing by one at most, by a seeded order.
+
+    What a sitting's reads are drawn over, one share per candidate: so no case is shown twice in the sitting, and with
+    it the control's output for that case. Each share is a simple random sample of the cases (the order is a seeded
+    permutation, dealt in turn), whatever order ``cases`` comes in.
+
+    :param cases: The cases every candidate can be read on.
+    :param shares: How many shares: one per candidate.
+    :param salt: What seeds the order: a digest of what is drawn over, so the same draw deals the same shares.
+    :return: The shares, in candidate order, each in the seeded order.
+    :raises ValueError: Fewer cases than shares, so a candidate would be read on none.
+    """
+    if len(cases) < shares:
+        raise ValueError(f"{len(cases)} cases cannot be shared among {shares} candidates, one case at least each")
+    order = sorted(set(cases), key=lambda case: _sha("blind-sitting-share", salt, case))
+    return [order[at::shares] for at in range(shares)]
+
+
 def sitting_order(reads: Sequence[BlindRead]) -> list[tuple[BlindRead, BlindItem]]:
     """The order a sitting over ``reads`` shows their items in: rounds, each holding the next item of every read that
     has one, the reads in a seeded order per round.
@@ -468,8 +481,9 @@ def sitting_order(reads: Sequence[BlindRead]) -> list[tuple[BlindRead, BlindItem
 
     :param reads: The reads sat together.
     :return: Each item with the read that holds it, in the sitting's order.
-    :raises ValueError: Fewer than two reads; a read named twice; criteria worded differently; or an item id two reads
-        hold.
+    :raises ValueError: Fewer than two reads; a read named twice; criteria worded differently; or a case two reads
+        show, whose control output would repeat and tell the rater which slot is the control. An item is of one case,
+        so no item id is held by two reads of a sitting, and an answer's item names the one read it is for.
     """
     if len(reads) < 2:
         raise ValueError(f"a sitting is over two reads or more; {len(reads)} was given, and one is its own sheet")
@@ -482,11 +496,14 @@ def sitting_order(reads: Sequence[BlindRead]) -> list[tuple[BlindRead, BlindItem
             "a sitting's sheet states its criteria once, and these reads ask different criteria or word them "
             f"differently: {', '.join(f'{read_id} asks {[name for name, _ in worded[read_id]]}' for read_id in ids)}"
         )
-    held: dict[str, str] = {}
+    shown: dict[str, str] = {}
     for read in reads:
         for item in read.items:
-            if held.setdefault(item.item, read.id) != read.id:
-                raise ValueError(f"item {item.item} is held by reads {held[item.item]} and {read.id}")
+            if shown.setdefault(item.case_id, read.id) != read.id:
+                raise ValueError(
+                    f"reads {shown[item.case_id]} and {read.id} both show one case, so sat together its control output "
+                    "would come back and tell the rater which slot is the control"
+                )
     sitting = _sha("blind-sitting", *ids)
     ordered: list[tuple[BlindRead, BlindItem]] = []
     for position in range(max(len(read.items) for read in reads)):
@@ -506,7 +523,7 @@ def blind_sitting(
 
     The sheet names no read per item, so nothing on it groups the items by the candidate each read pairs with the
     control; an answer names its item, which one read of the sitting holds. Each read keeps its own planned length,
-    preference and close.
+    preference and close: a closed read's items leave the sheet, and the others stay in their order.
 
     :param reads: The reads sat together.
     :param rater: Whose progress to report (``answered`` and ``next``); None reports none.
@@ -518,12 +535,12 @@ def blind_sitting(
     sheets = {read.id: blind_sheet(read, rater=rater, label_keys=label_keys) for read in reads}
     shown = {item.item: item for sheet in sheets.values() for item in sheet.items}
     answered = {item for sheet in sheets.values() for item in sheet.answered}
-    items = [shown[item.item] for _, item in ordered]
-    names = list(dict.fromkeys(read.name for read in reads))
+    items = [shown[item.item] for read, item in ordered if read.closed_at is None]
+    by_id = sorted(reads, key=lambda read: read.id)
     return BlindSittingSheet(
-        read_ids=sorted(read.id for read in reads),
-        name="; ".join(names),
-        instructions=SITTING_INSTRUCTIONS,
+        read_ids=[read.id for read in by_id],
+        name="; ".join(dict.fromkeys(read.name for read in by_id)),
+        instructions=SHEET_INSTRUCTIONS,
         criteria=sheets[reads[0].id].criteria,
         items=items,
         answered=[item.item for item in items if item.item in answered],
@@ -1383,5 +1400,6 @@ __all__ = [
     "shares_family",
     "sheet_criterion",
     "single_verdicts",
+    "share_cases",
     "sitting_order",
 ]

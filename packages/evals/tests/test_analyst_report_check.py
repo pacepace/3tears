@@ -529,10 +529,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: Remeasure that run_remeasure returns gained cuts_recorded and recut on its help page. Diffed against the text served
 #: before: nothing else moved.
 #: The evals tool moved again when a campaign read came to name one aspect and several pair reads to share one sitting
-#: (#1397): blind_read_create's and claim_read_create's new ``read_aspect`` and details, and the new blind_read_sitting
-#: and blind_read_sitting_answer actions (their help pages, their lines in help and their parameters). Diffed against
-#: the text served before: nothing else moved.
-_EVALS_BYTES = "89472939993a25342a82e1706e07851214dcc9f809f71ab8a144d4e255310fc5"
+#: (#1397): blind_read_create's and claim_read_create's new ``read_aspect`` and details, and the new
+#: blind_read_sitting_create, blind_read_sitting and blind_read_sitting_answer actions (their help pages, their lines in
+#: help and their parameters). Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "b7a09b45033362fa0644aa22a3f900b6fc5e6614c42abec03b3cd8cc756845eb"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
