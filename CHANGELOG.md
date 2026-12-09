@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a result file past its bound is refused as its own type
+
+`shared_arrow.ResultFileTooBigError`, a `SharedArrowFullError` with fields `needs` (the bytes the file needed) and
+`bound` (the most one piece may grow to), is what a pieced result slot raises when one file passes the bound it may
+grow to. A store with no room for the next piece, or for a piece to grow, still raises the plain
+`SharedArrowFullError`. The message is unchanged, and the error crosses the pool as itself, both fields kept.
+
+**Consumers (the reports product):** `browser_files.build_failed_itself` catches `except ResultFileTooBigError` (or
+`isinstance(error, ResultFileTooBigError)`) in place of matching "more than one piece of" in the message.
+
 ### core: a traced job no longer counts the worker's memory sampler
 
 A shared Arrow worker's private memory sampler (`_PrivatePeak`, every 20 ms on Linux while a job runs) read

@@ -140,7 +140,7 @@ from threetears.core.process_memory import (
     unregister_holders,
 )
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
-from threetears.interfaces.errors import sendable_error
+from threetears.interfaces.errors import PicklesWhole, sendable_error
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
 from threetears.observe.metrics import counter, histogram
 
@@ -184,6 +184,7 @@ __all__ = [
     "RUN_LIST_KEY",
     "RUN_LIST_SCHEMA",
     "PiecedSlot",
+    "ResultFileTooBigError",
     "SegmentGoneError",
     "SegmentSlot",
     "SharedArrowFullError",
@@ -435,6 +436,32 @@ def epochs_version(epochs: Mapping[str, int]) -> str:
 class SharedArrowFullError(RuntimeError):
     """a write or a reservation would pass the bytes it may take (the store's, or its own bound); nothing of it was
     kept."""
+
+
+class ResultFileTooBigError(PicklesWhole, SharedArrowFullError):
+    """one file of a result needs more than one piece may grow to: refused whatever room the store has, so no retry
+    of the same result fits. A :class:`SharedArrowFullError`, so a caller catching that still does; typed, so a caller
+    tells a result too big for its bound from a store without room, and it crosses the pool as itself.
+
+    :ivar needs: the bytes the file needed
+    :ivar bound: the most bytes one piece may grow to
+    """
+
+    def __init__(self, what: str, needs: int, bound: int) -> None:
+        """record what was refused.
+
+        :param what: what the file holds
+        :ptype what: str
+        :param needs: the bytes the file needed
+        :ptype needs: int
+        :param bound: the most bytes one piece may grow to
+        :ptype bound: int
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(f"{what} needs {needs} bytes, more than one piece of {bound} bytes")
+        self.needs = needs
+        self.bound = bound
 
 
 class SegmentGoneError(LookupError):
@@ -2979,8 +3006,9 @@ class _Pieces(_Place):
         :ptype what: str
         :return: its path in the next piece
         :rtype: Path
-        :raises SharedArrowFullError: when it is the piece's only file and bigger than a piece may grow to (or than
-            the room the store had for this one), or the store has no room for another piece
+        :raises ResultFileTooBigError: when it is the piece's only file and bigger than a piece may grow to
+        :raises SharedArrowFullError: when it is the piece's only file and bigger than the room the store had for this
+            one, or the store has no room for another piece
         """
         if self._begun <= 1:
             most = max(self._slot.piece_bytes, self._slot.grow_to)
@@ -2989,7 +3017,7 @@ class _Pieces(_Place):
             # past the bound itself, whatever room the piece was given: the refusal names the bound, never the room
             # (a file past ``grow_to`` in a piece reserved small once read as a store short of room)
             if self._bytes >= most or needs > most:
-                raise SharedArrowFullError(f"{what} needs {needs} bytes, more than one piece of {most} bytes")
+                raise ResultFileTooBigError(what, needs, most)
             raise SharedArrowFullError(
                 f"{what} needs {needs} bytes, more than the {self._bytes} bytes the store had room for"
             )

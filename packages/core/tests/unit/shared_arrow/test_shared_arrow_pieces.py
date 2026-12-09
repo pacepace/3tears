@@ -32,6 +32,7 @@ from packages.core.tests.unit.shared_arrow import jobs
 from threetears.core.shared_arrow import (
     MappedSegment,
     Parts,
+    ResultFileTooBigError,
     SharedArrowFullError,
     SharedArrowPool,
     SharedArrowStore,
@@ -170,7 +171,7 @@ class TestABigResult:
     def test_a_part_bigger_than_one_piece_fails_naming_it(self, tmp_path: Path) -> None:
         store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
         slot = store.reserve_pieces(1 << 20, minimum=1 << 20)
-        with pytest.raises(SharedArrowFullError, match=r"part 'huge'.* bytes"):
+        with pytest.raises(ResultFileTooBigError, match=r"part 'huge'.* bytes") as refused:
             with slot.writing() as write:
                 write(
                     {
@@ -180,6 +181,8 @@ class TestABigResult:
                         )
                     }
                 )
+        assert refused.value.bound == 1 << 20
+        assert refused.value.needs > refused.value.bound
         store.discard(slot)
         assert store.segments() == ()
         assert store.status()["slots_open"] == 0
@@ -206,9 +209,11 @@ class TestAPieceThatGrows:
     def test_a_part_past_grow_to_fails_naming_it(self, tmp_path: Path) -> None:
         store = SharedArrowStore(tmp_path / "shm", max_bytes=24 << 20)
         slot = store.reserve_pieces(1 << 20, minimum=1 << 20, grow_to=2 << 20)
-        with pytest.raises(SharedArrowFullError, match=r"part 'huge'.* bytes"):
+        with pytest.raises(ResultFileTooBigError, match=r"part 'huge'.* bytes") as refused:
             with slot.writing() as write:
                 write({TABLE: Parts(schema=_part(0).schema, parts={"huge": _part(1, rows=4 * PART_ROWS)})})
+        assert refused.value.bound == 2 << 20
+        assert refused.value.needs > refused.value.bound
         store.discard(slot)
         assert store.segments() == ()
         assert store.status()["pieces_grown"] == 0
@@ -219,9 +224,10 @@ class TestAPieceThatGrows:
         refused = store.refused
         # ~5.6 MB held of 12 MiB: a part of ~9 MB passes the room there is, however far the piece may grow
         slot = store.reserve_pieces(1 << 20, minimum=1 << 20, grow_to=64 << 20)
-        with pytest.raises(SharedArrowFullError, match="no room to grow"):
+        with pytest.raises(SharedArrowFullError, match="no room to grow") as full:
             with slot.writing() as write:
                 write({TABLE: Parts(schema=_part(0).schema, parts={"huge": _part(1, rows=12 * PART_ROWS)})})
+        assert not isinstance(full.value, ResultFileTooBigError)
         store.discard(slot)
         assert store.refused == refused + 1
         assert store.segments() == ()
