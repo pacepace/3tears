@@ -85,8 +85,8 @@ from threetears.core.backends.broker_generation import (
     record_reply_generations,
 )
 from threetears.core.backends.read_bounds import read_setting_fields
-from threetears.core.backends import request_timing
-from threetears.core.backends.request_timing import built_here, note_round_trip, timed_build
+from threetears.core import request_timing
+from threetears.core.request_timing import built_here, note_round_trip, timed_build
 from threetears.core.ddl.row_epoch import lane_record
 from threetears.core.backends.protocol import (
     L3AnswerCutError,
@@ -194,7 +194,7 @@ _COPY_BUILDS.submit(int).result()
 
 async def _on_copy_thread(build: Callable[..., Any], *args: Any) -> Any:
     """``build(*args)`` on the copy build thread, in the caller's context (as ``asyncio.to_thread`` runs it), timed as
-    an encode: its wait for the thread and its run (:mod:`~threetears.core.backends.request_timing`).
+    an encode: its wait for the thread and its run (:mod:`~threetears.core.request_timing`).
 
     :param build: the build
     :ptype build: Callable[..., Any]

@@ -36,7 +36,8 @@ from packages.core.tests.unit.collections.restore_pool import (
     lost_log as _lost_log,
     restored_records as _restored_records,
 )
-from threetears.core.backends.arrow_copy import distinct_scopes
+from threetears.core.arrow_distinct import distinct_scopes
+from threetears.core.backends import arrow_copy
 from threetears.core.backends.protocol import LoadFile
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
@@ -188,6 +189,14 @@ def test_the_scopes_of_5000_rows_are_found_by_arrow_in_well_under_a_millisecond_
     each_ms = (time.perf_counter() - started) * 1000 / 20
     assert len(found) == 50 and found[0] == "state:S00"
     assert each_ms < 5.0, f"{each_ms:.3f} ms to find 50 scopes in 5,000 rows"
+
+
+def test_the_old_path_reexports_the_moved_distinct_scopes_as_the_same_object() -> None:
+    """Flips if ``threetears.core.backends.arrow_copy`` stops re-exporting ``distinct_scopes`` from its new home
+    (``threetears.core.arrow_distinct``, 0.97.0) as the very same function: code importing the old path (the hub, an
+    older consumer) would break or run a second copy."""
+    assert arrow_copy.distinct_scopes is distinct_scopes
+    assert "distinct_scopes" in arrow_copy.__all__
 
 
 async def test_a_direct_load_touches_its_files_scopes_in_a_transaction_before_its_rows(tmp_path: Path) -> None:
