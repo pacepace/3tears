@@ -76,14 +76,17 @@ def _doc() -> DocPage:
 
 
 @cache
+def _page(name: str) -> str:
+    """One of :func:`_pages`, built alone, so a test reading one page builds no other."""
+    with frozen_clock():
+        if name == "doc":
+            return doc_page_html(_doc())
+        return campaign_report_html(kairo_page(), static=name == "campaign static")
+
+
 def _pages() -> dict[str, str]:
     """A code page, drawn and static, and a written report's page: every stylesheet the package serves."""
-    with frozen_clock():
-        return {
-            "campaign": campaign_report_html(kairo_page()),
-            "campaign static": campaign_report_html(kairo_page(), static=True),
-            "doc": doc_page_html(_doc()),
-        }
+    return {name: _page(name) for name in ("campaign", "campaign static", "doc")}
 
 
 def _style(page: str) -> str:
@@ -702,27 +705,35 @@ def test_at_688_px_a_name_never_breaks_at_its_hyphen_and_the_appendix_ends_quiet
 # =============================================================================
 
 
+#: Each fault the render check must fail a page for: the rule put in the page's stylesheet, and the check's line
+#: that names it.
+_RENDER_FAULTS = {
+    "faint": ("th{color:color-mix(in srgb,var(--muted) 50%,var(--surface))!important}", "contrast:"),
+    "stray": ("p{font-size:13px!important}", "sizes:"),
+    "boxed": (".tbl{border:1px solid var(--line)!important}", "tables:"),
+    "filled": ("thead th{background:var(--sunk)!important}", "tables:"),
+}
+
+
 @pytest.mark.browser
-def test_the_render_check_holds_contrast_type_and_tables_in_both_themes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", [None, *_RENDER_FAULTS], ids=lambda fault: fault or "as served")
+@pytest.mark.parametrize("name", ["campaign", "doc"])
+def test_the_render_check_holds_contrast_type_and_tables_in_both_themes(
+    name: str, fault: str | None, tmp_path: Path
+) -> None:
     """``scripts/check.py`` passes Kairo's campaign page and written report at 1200, 1104, 688 and 390 px, light and
     dark, and fails each page with one fault put in: faint header text, a size off the scale, a boxed table, a filled
-    header row."""
+    header row. Each page and fault is a check of its own, one render check each."""
     reason = chromium_unavailable()
     if reason is not None:
         pytest.skip(f"headless Chromium cannot launch: {reason}")
-    faults = (
-        ("faint", "th{color:color-mix(in srgb,var(--muted) 50%,var(--surface))!important}", "contrast:"),
-        ("stray", "p{font-size:13px!important}", "sizes:"),
-        ("boxed", ".tbl{border:1px solid var(--line)!important}", "tables:"),
-        ("filled", "thead th{background:var(--sunk)!important}", "tables:"),
-    )
-    for name in ("campaign", "doc"):
-        good = tmp_path / f"{name}.html"
-        good.write_text(_pages()[name], encoding="utf-8")
-        checked, runs = render_checked(good, tmp_path / "shots")
+    page = tmp_path / f"{name}-{fault or 'as served'}.html"
+    if fault is None:
+        page.write_text(_pages()[name], encoding="utf-8")
+        checked, runs = render_checked(page, tmp_path / "shots")
         assert checked.returncode == 0 and len(runs) == 8, checked.stdout + checked.stderr
-        for fault, rule, said in faults:
-            bad = tmp_path / f"{name}-{fault}.html"
-            bad.write_text(_pages()[name].replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
-            checked, _ = render_checked(bad, tmp_path / "shots")
-            assert checked.returncode == 1 and said in checked.stdout, (name, fault, checked.stdout)
+        return
+    rule, said = _RENDER_FAULTS[fault]
+    page.write_text(_pages()[name].replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
+    checked, _ = render_checked(page, tmp_path / "shots")
+    assert checked.returncode == 1 and said in checked.stdout, (name, fault, checked.stdout)

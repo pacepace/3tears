@@ -985,6 +985,12 @@ def _kairo_campaign_html() -> str:
     return campaign_report_html(kairo_page())
 
 
+@cache
+def _doc_html() -> str:
+    """Kairo's written report, as :func:`_pages` serves it as ``doc``, built alone."""
+    return doc_page_html(_doc_page("prototype3/kairo"))
+
+
 @pytest.mark.browser
 @pytest.mark.parametrize("width", FRAMES)
 def test_a_pinned_column_holds_its_floor_and_wraps_only_at_its_words_on_kairo_s_contrasts_and_scorecard(
@@ -1144,44 +1150,58 @@ def test_the_written_headline_takes_a_third_fewer_lines_at_688_px(tmp_path: Path
 
 
 @pytest.mark.browser
-def test_the_render_check_fails_a_table_that_fits_by_crushing_its_key_column(tmp_path: Path) -> None:
+@pytest.mark.parametrize("crushed", [False, True], ids=["as served", "crushed"])
+def test_the_render_check_fails_a_table_that_fits_by_crushing_its_key_column(crushed: bool, tmp_path: Path) -> None:
     """``scripts/check.py`` passes Kairo's pages, and fails the same campaign page with its pinned column let shrink
     to nothing (the 0.93 stylesheet's ``min-width:0; overflow-wrap:anywhere``): a table "fits" only where no pinned
-    cell is under its floor and no word in one breaks but an id-like cell's."""
+    cell is under its floor and no word in one breaks but an id-like cell's. The page as served and as crushed are a
+    check each, one render check each."""
     _browser()
-    good = tmp_path / "good.html"
-    good.write_text(_kairo_campaign_html(), encoding="utf-8")
-    checked, runs = render_checked(good, tmp_path / "shots")
-    assert checked.returncode == 0 and len(runs) == 8, checked.stdout + checked.stderr
-    crushed = tmp_path / "crushed.html"
-    crushed.write_text(
+    if not crushed:
+        good = tmp_path / "good.html"
+        good.write_text(_kairo_campaign_html(), encoding="utf-8")
+        checked, runs = render_checked(good, tmp_path / "shots")
+        assert checked.returncode == 0 and len(runs) == 8, checked.stdout + checked.stderr
+        return
+    page = tmp_path / "crushed.html"
+    page.write_text(
         _kairo_campaign_html().replace(
             "</style>", ".tbl :is(th,td):first-child{min-width:0!important;overflow-wrap:anywhere!important}</style>", 1
         ),
         encoding="utf-8",
     )
-    checked, runs = render_checked(crushed, tmp_path / "shots")
+    checked, runs = render_checked(page, tmp_path / "shots")
     assert checked.returncode == 1 and "crushed:" in checked.stdout, checked.stdout
 
 
+#: The faults the render check fails Kairo's written report for: the rule put in its stylesheet, and the check's line
+#: that names it.
+_DOC_FAULTS = {
+    "uncued": (".tbl{animation:none!important}", "uncued:"),
+    "wide": (".mast{max-width:none!important}", "measures:"),
+}
+
+
 @pytest.mark.browser
-def test_the_render_check_fails_a_frame_with_no_cue_and_a_first_screen_at_two_measures(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fault", [None, *_DOC_FAULTS], ids=lambda fault: fault or "as served")
+def test_the_render_check_fails_a_frame_with_no_cue_and_a_first_screen_at_two_measures(
+    fault: str | None, tmp_path: Path
+) -> None:
     """``scripts/check.py`` passes Kairo's written report, and fails it with its frames' fade taken away (a table
     overflows its frame at 688 px with no cue) and with its masthead let run the page's width (the first screen at two
-    measures, as at 0.94.0)."""
+    measures, as at 0.94.0). The report as served and each fault are a check each, one render check each."""
     _browser()
-    good = tmp_path / "good.html"
-    good.write_text(_served()["doc"], encoding="utf-8")
-    checked, runs = render_checked(good, tmp_path / "shots")
-    assert checked.returncode == 0 and len(runs) == 8, checked.stdout + checked.stderr
-    for name, rule, said in (
-        ("uncued", ".tbl{animation:none!important}", "uncued:"),
-        ("wide", ".mast{max-width:none!important}", "measures:"),
-    ):
-        bad = tmp_path / f"{name}.html"
-        bad.write_text(_served()["doc"].replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
-        checked, _ = render_checked(bad, tmp_path / "shots")
-        assert checked.returncode == 1 and said in checked.stdout, checked.stdout
+    if fault is None:
+        good = tmp_path / "good.html"
+        good.write_text(_doc_html(), encoding="utf-8")
+        checked, runs = render_checked(good, tmp_path / "shots")
+        assert checked.returncode == 0 and len(runs) == 8, checked.stdout + checked.stderr
+        return
+    rule, said = _DOC_FAULTS[fault]
+    bad = tmp_path / f"{fault}.html"
+    bad.write_text(_doc_html().replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
+    checked, _ = render_checked(bad, tmp_path / "shots")
+    assert checked.returncode == 1 and said in checked.stdout, checked.stdout
 
 
 # =============================================================================

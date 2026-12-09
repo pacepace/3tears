@@ -28,7 +28,8 @@ rule under its header: a table is ruled with hairlines, never boxed or tinted. A
 to 43%", set in its .iv span), or a cell of figures (.figs) broken anywhere but between its figure and the bracket
 after it: its figure (.pt) and its bracket with the parentheses (.iv, or .aside for a count) each hold one line, named
 with its table's caption, heading or name. 1104 px and 688 px are the frames a host gives the page (Discodon's iframe at a 1440
-and a 1024 px window). Writes a full-page PNG per run. Exit code 1 when any check fails.
+and a 1024 px window). Writes a full-page PNG per run. The eight renders run at once, each in a page of its own,
+and report together once all are drawn, in the order above. Exit code 1 when any check fails.
 """
 
 import asyncio, pathlib, re, sys, urllib.parse
@@ -135,22 +136,33 @@ PROBE = r"""async () => {
     window.scrollTo(0, 0);
   }
   // a table wider than its frame fades the frame's right edge (a mask, over every cell) until it is scrolled to its
-  // end, and a frame that fits shows none
+  // end, and a frame that fits shows none. Each frame's fade follows its own scroll alone (a scroll timeline of its
+  // own), so every frame that scrolls is read at its start in one frame drawn, then at its end in the next.
   const frame = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
-  const uncued = [];
+  const faded = f => getComputedStyle(f).maskImage !== 'none';
+  const cues = [];
   for (const f of document.querySelectorAll('.tbl')) {
     if (!f.offsetParent || f.clientWidth <= 2 || f.closest('details:not([open])')) continue;
     const name = `"${(f.querySelector('tr > :first-child')?.textContent||'').trim().slice(0,24)}"`;
-    const faded = () => getComputedStyle(f).maskImage !== 'none';
     // overflowing is what the browser scrolls, which a rounded scrollWidth misses by a pixel either way
     f.scrollLeft = f.scrollWidth; const scrolls = f.scrollLeft > 0; f.scrollLeft = 0;
-    if (scrolls) {
-      f.scrollLeft = 0; await frame(); const start = faded();
-      f.scrollLeft = f.scrollWidth; await frame(); const end = faded();
-      f.scrollLeft = 0; await frame();
-      if (!start) uncued.push(`${name} overflows its frame with no cue`);
-      if (end) uncued.push(`${name} still fades scrolled to its end`);
-    } else if (faded()) uncued.push(`${name} fits its frame but fades`);
+    cues.push({f, name, scrolls, fits: scrolls ? null : faded(f)});
+  }
+  const scrolling = cues.filter(c => c.scrolls);
+  if (scrolling.length) {
+    for (const c of scrolling) c.f.scrollLeft = 0;
+    await frame(); for (const c of scrolling) c.start = faded(c.f);
+    for (const c of scrolling) c.f.scrollLeft = c.f.scrollWidth;
+    await frame(); for (const c of scrolling) c.end = faded(c.f);
+    for (const c of scrolling) c.f.scrollLeft = 0;
+    await frame();
+  }
+  const uncued = [];
+  for (const c of cues) {
+    if (c.scrolls) {
+      if (!c.start) uncued.push(`${c.name} overflows its frame with no cue`);
+      if (c.end) uncued.push(`${c.name} still fades scrolled to its end`);
+    } else if (c.fits) uncued.push(`${c.name} fits its frame but fades`);
   }
   // the first screen's text reads at one measure: every part of it there is, one maximum width
   const measures = [], widths = new Set();
@@ -319,67 +331,60 @@ def offline(fonts, blocked):
     return answer
 
 
+WIDTHS = (1200, 1104, 688, 390)
+SCHEMES = ("light", "dark")
+CHECKS = (
+    "past",
+    "overlaps",
+    "crossed",
+    "wrapped",
+    "unpinned",
+    "crushed",
+    "under",
+    "uncued",
+    "measures",
+    "contrast",
+    "sizes",
+    "tables",
+)
+
+
+async def render(browser, page_path, out_dir, fonts, width, scheme):
+    """One render of `page_path` at `width` px in `scheme`, in a page of its own: whether it failed, and its lines."""
+    pg = await browser.new_page(viewport={"width": width, "height": 900}, color_scheme=scheme)
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    blocked = []
+    if fonts is not None:
+        await pg.route(re.compile(r"^https?://"), offline(fonts, blocked))
+    await pg.goto(page_path.resolve().as_uri())
+    errors += await settle(pg)
+    errors += [f"blocked: {url} (--fonts serves Google Fonts only)" for url in blocked]
+    res = await pg.evaluate(PROBE)
+    shot = out_dir / f"{page_path.stem}-{width}-{scheme}.png"
+    await pg.screenshot(path=str(shot), full_page=True)
+    bad = bool(errors or res["scrollWidth"] > width or any(res[k] for k in CHECKS))
+    lines = [f"{'FAIL' if bad else 'ok  '} {width}px {scheme:5}  scrollWidth={res['scrollWidth']}  screenshot={shot}"]
+    lines += [f"       {k}: {line}" for k in CHECKS for line in res[k]]
+    lines += [f"       error: {e}" for e in errors]
+    await pg.close()
+    return bad, lines
+
+
 async def run(page_path, out_dir, fonts=None):
-    failed = False
     async with async_playwright() as p:
         # Chromium's shared memory goes to /tmp: in a container /dev/shm is 64 MB, too small for a full-page render
         browser = await p.chromium.launch(args=["--disable-dev-shm-usage"])
-        for width in (1200, 1104, 688, 390):
-            for scheme in ("light", "dark"):
-                pg = await browser.new_page(viewport={"width": width, "height": 900}, color_scheme=scheme)
-                errors = []
-                pg.on("pageerror", lambda e: errors.append(str(e)))
-                pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
-                blocked = []
-                if fonts is not None:
-                    await pg.route(re.compile(r"^https?://"), offline(fonts, blocked))
-                await pg.goto(page_path.resolve().as_uri())
-                errors += await settle(pg)
-                errors += [f"blocked: {url} (--fonts serves Google Fonts only)" for url in blocked]
-                res = await pg.evaluate(PROBE)
-                shot = out_dir / f"{page_path.stem}-{width}-{scheme}.png"
-                await pg.screenshot(path=str(shot), full_page=True)
-                bad = (
-                    errors
-                    or res["scrollWidth"] > width
-                    or res["past"]
-                    or res["overlaps"]
-                    or res["crossed"]
-                    or res["wrapped"]
-                    or res["unpinned"]
-                    or res["crushed"]
-                    or res["under"]
-                    or res["uncued"]
-                    or res["measures"]
-                    or res["contrast"]
-                    or res["sizes"]
-                    or res["tables"]
-                )
-                failed |= bool(bad)
-                print(
-                    f"{'FAIL' if bad else 'ok  '} {width}px {scheme:5}  scrollWidth={res['scrollWidth']}  screenshot={shot}"
-                )
-                for k in (
-                    "past",
-                    "overlaps",
-                    "crossed",
-                    "wrapped",
-                    "unpinned",
-                    "crushed",
-                    "under",
-                    "uncued",
-                    "measures",
-                    "contrast",
-                    "sizes",
-                    "tables",
-                ):
-                    for line in res[k]:
-                        print(f"       {k}: {line}")
-                for e in errors:
-                    print(f"       error: {e}")
-                await pg.close()
+        # Every render at once, each in a page (and a context) of its own, so one page's layout, script and screenshot
+        # run beside the others' rather than after them; the report keeps the order of WIDTHS, then SCHEMES.
+        renders = await asyncio.gather(
+            *(render(browser, page_path, out_dir, fonts, width, scheme) for width in WIDTHS for scheme in SCHEMES)
+        )
         await browser.close()
-    return failed
+    for _, lines in renders:
+        print("\n".join(lines))
+    return any(bad for bad, _ in renders)
 
 
 if __name__ == "__main__":
