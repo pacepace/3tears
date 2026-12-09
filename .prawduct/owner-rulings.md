@@ -239,3 +239,8 @@ failures (R-1 of the evals line), which fail the same way on the branch's merge-
 on this branch, and (2) whether a sitting should read each candidate on its own random share of the cases (about 1/k
 of them), so no control output is shown twice, the owner said "Yes to both". See the Decisions in
 `.prawduct/artifacts/build-plan-evals-blind-read-sittings.md`. Not granted: merging any PR, a tag.
+
+**2026-12-09 (later).** On #1397, asked (1) to merge `evals/blind-read-sittings` into `evals/main` with a true merge,
+push it and move #1163's branch (`evals/trust-numbers`) to that head, and (2) to tell Discodon about the new
+`blind_read_sitting_answer` PersonOperation, `read_aspect` and the sitting actions, the owner said "Yes to all recs".
+Not granted: merging any PR, a tag.
