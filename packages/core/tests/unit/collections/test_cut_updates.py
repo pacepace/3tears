@@ -1688,6 +1688,29 @@ async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
     assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
 
 
+async def test_a_set_pass_names_each_table_whose_keys_it_could_not_give_and_why(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's pass whose read could not give a table's changed keys (a gap in its durable list) says only a
+    count by reason, names a table whose keys it read, or names one on a clean pass: the caller must say which table
+    failed, since no cut is named for it. The results table is named with its reason; the lsf table, read, is not."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    clean = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert clean.keys_unknown == {}, "a clean pass named a table whose keys it could not give"
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]), gap=True)
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    assert done.keys_unknown == {RESULTS_TABLE: UnknownReason.LIST_GAP}
+    assert done.read_costs.cannot_advance == {"list_gap": 1}, "the count by reason changed meaning"
+
+
 def _when(done: CutUpdate) -> str:
     """the data time a cut's written version lists."""
     return str(_written(done).live["data_time"])
