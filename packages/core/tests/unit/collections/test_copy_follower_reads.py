@@ -424,6 +424,15 @@ class _World:
 
     async def started(self) -> None:
         """L3 and the writer's first full at inc:1; the copy starts from it."""
+        # the setup's L3 statements and part files run in a thread: together they held the loop past the loop-stall
+        # guard's limit on a slow runner (threetears.core.testing.loop_stall)
+        await asyncio.to_thread(self._seeded)
+        await self.follower.start()
+        assert await self.follower.catch_up()
+        self.l3.statements = 0
+
+    def _seeded(self) -> None:
+        """L3's rows and the writer's first full at inc:1, before the copy starts."""
         for name in _OPTED:
             self.l3.put(name, _ROWS)
         for race_id, name in ((1, "gov"), (2, "sen"), (3, "house")):
@@ -448,9 +457,6 @@ class _World:
                 for name in _OPTED
             },
         )
-        await self.follower.start()
-        assert await self.follower.catch_up()
-        self.l3.statements = 0
 
     def write(self, table: str, rows: list[tuple[str, int, int]]) -> None:
         """a commit: L3 changed and its delta file saved before the record names it."""

@@ -59,6 +59,7 @@ from threetears.agent.tools.call_scope import ToolCallScope, enter_call_scope
 from threetears.agent.tools.context_envelope import CallContext
 from threetears.core.data.migrations import MigrationRunner
 from threetears.core.ddl.row_epoch import next_epoch
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 from threetears.core.testing.schemas import drop_schema
 
 from packages.agent.workspace.tests.helpers.workspace_shims import FakeWorkspaceContext
@@ -90,7 +91,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16; this suite exercises the ``vector`` codec path."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 @pytest.fixture(scope="module")

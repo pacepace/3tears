@@ -7,11 +7,22 @@ unknown, so everything derived from the table goes.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
+from types import SimpleNamespace
+
 import pytest
 
 from threetears.core.collections import announce_unheard_writes
-from threetears.core.collections.generation import GenerationMarks, GenerationVerdict
+from threetears.core.collections.epoch_change import ChangedRow
+from threetears.core.collections.generation import (
+    GenerationMarks,
+    GenerationVerdict,
+    collection_classes,
+    note_tenancy_class,
+    restore_collection_classes,
+)
 from threetears.core.exceptions import GenerationUnavailableError
+from threetears.core.tenancy import TENANT_BY_SCHEMA, epoch_change_key, tenant_column
 
 
 def _settle(marks: GenerationMarks, table: str, token: str | None) -> GenerationVerdict:
@@ -81,3 +92,76 @@ async def test_an_advance_that_returns_no_generation_fails_the_announcement() ->
     with pytest.raises(GenerationUnavailableError, match="roles"):
         await announce_unheard_writes(source, ["groups", "roles"])
     assert source.counts == {"groups": 1, "roles": 1}, "every table is still attempted"
+
+
+class _Recording:
+    """a source that keeps the change log: notes the key each record is appended under."""
+
+    def __init__(self) -> None:
+        self.keys: list[str] = []
+
+    async def current(self, table_name: str) -> str:
+        return "inc:0"
+
+    async def advance(self, table_name: str) -> str:
+        raise AssertionError("a recording source is advanced with its change")
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        reason: str | None = None,
+    ) -> str:
+        self.keys.append(epoch_change_key(table_name, tenant))
+        return f"inc:{len(self.keys)}"
+
+
+class _DeclaredByColumn:
+    """a class that declares its table's tenancy: a platform table keyed by its customer."""
+
+    schema = SimpleNamespace(name="announced_declared")
+    tenancy = tenant_column("customer_id")
+
+
+@pytest.fixture
+def declared() -> Iterator[None]:
+    saved = collection_classes()
+    note_tenancy_class(_DeclaredByColumn)
+    yield
+    restore_collection_classes(saved)
+
+
+async def test_a_table_no_class_declares_is_announced_under_the_tenancy_given(declared: None) -> None:
+    """Flips if the tenancy given is ignored: a provider table no imported class declares goes on ``_all``, where none
+    of its pods read it, and every pod keeps the rows the upgrade rewrote."""
+    source = _Recording()
+    await announce_unheard_writes(source, ["announced_provider"], schema="agent_a", tenancy=TENANT_BY_SCHEMA)
+    assert source.keys == ["s-agent_a.announced_provider.e"]
+
+
+async def test_the_tenancy_by_table_keys_only_the_tables_it_names(declared: None) -> None:
+    source = _Recording()
+    await announce_unheard_writes(
+        source,
+        ["announced_provider", "announced_other"],
+        schema="agent_a",
+        tenancy={"announced_provider": TENANT_BY_SCHEMA},
+    )
+    assert source.keys == ["_all.announced_other.e", "s-agent_a.announced_provider.e"]
+
+
+async def test_a_class_declared_table_keeps_its_declaration_whatever_tenancy_is_given(declared: None) -> None:
+    """Flips if the tenancy given overrides a class's declaration: the table's records would leave the key its pods
+    read them by."""
+    source = _Recording()
+    await announce_unheard_writes(source, ["announced_declared"], schema="agent_a", tenancy=TENANT_BY_SCHEMA)
+    assert source.keys == ["_all.announced_declared.e"]
+
+
+async def test_without_a_tenancy_an_undeclared_table_goes_on_all_as_before(declared: None) -> None:
+    source = _Recording()
+    await announce_unheard_writes(source, ["announced_provider"], schema="agent_a")
+    assert source.keys == ["_all.announced_provider.e"]
