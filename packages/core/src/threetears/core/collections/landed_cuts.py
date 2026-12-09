@@ -87,19 +87,17 @@ if TYPE_CHECKING:
     from threetears.core.coordination import KVLease
 
 __all__ = [
-    "LANDED_PREFIX",
     "Held",
     "Landed",
     "LandedCuts",
     "LandedFollow",
-    "LandedNoteContendedError",
     "Reclaim",
 ]
 
 log = get_logger(__name__)
 
 #: the landed notes' keys' leading token, so a note is never a lease's key in the shared leases bucket it sits in
-LANDED_PREFIX: Final = "file-set-landed"
+_LANDED_PREFIX: Final = "file-set-landed"
 
 #: how many times an announcement writes again after a compare-and-set lost to another writer: each loss is another
 #: writer's note, read again, and one at or past this version ends it; a second try nearly always lands
@@ -115,14 +113,14 @@ _ANNOUNCED = counter(
 )
 
 
-def _landed_key(cut: CutKey, prefix: str = LANDED_PREFIX) -> str:
+def _landed_key(cut: CutKey, prefix: str = _LANDED_PREFIX) -> str:
     """the key naming a cut's landed note, before the lease's owner scope: ``<prefix>.<set segments>.<cut>`` (the set's
     ``/`` as the key's ``.``), the shape of the cut's claim key (``cut_claims.cut_lease_key``), so two cuts never share
     one.
 
     :param cut: the cut
     :ptype cut: CutKey
-    :param prefix: the key's leading token (:data:`LANDED_PREFIX`)
+    :param prefix: the key's leading token (``_LANDED_PREFIX``)
     :ptype prefix: str
     :return: the key
     :rtype: str
@@ -140,7 +138,7 @@ def _version_of(value: bytes) -> int | None:
     return version if version >= 0 else None
 
 
-class LandedNoteContendedError(RuntimeError):
+class _LandedNoteContendedError(RuntimeError):
     """an announcement lost every compare-and-set it tried: other writers kept moving the note. ``CutClaims`` logs it;
     the next claim of the cut repairs the note."""
 
@@ -152,11 +150,11 @@ class LandedCuts:
     :param lease: the lease the cuts' claims are held under (``CutClaims``'s); its bucket and owner scope are the
         notes' (:meth:`~threetears.core.coordination.KVLease.stored_key`)
     :ptype lease: KVLease
-    :param prefix: the notes' keys' leading token (:data:`LANDED_PREFIX`)
+    :param prefix: the notes' keys' leading token (``_LANDED_PREFIX``)
     :ptype prefix: str
     """
 
-    def __init__(self, lease: KVLease, *, prefix: str = LANDED_PREFIX) -> None:
+    def __init__(self, lease: KVLease, *, prefix: str = _LANDED_PREFIX) -> None:
         self._lease = lease
         self._prefix = prefix
 
@@ -199,7 +197,7 @@ class LandedCuts:
         :return: the version the note holds once this call ends, at or past ``version``
         :rtype: int
         :raises ValueError: when ``version`` is negative
-        :raises LandedNoteContendedError: when every compare-and-set lost
+        :raises _LandedNoteContendedError: when every compare-and-set lost
         """
         if version < 0:
             raise ValueError(f"a landed version is never negative, got {version}")
@@ -219,7 +217,7 @@ class LandedCuts:
             if landed is not None:
                 _ANNOUNCED.labels(result="raised").inc()
                 return version
-        raise LandedNoteContendedError(
+        raise _LandedNoteContendedError(
             f"the landed note {key!r} lost {_ANNOUNCE_TRIES} compare-and-sets in a row to other writers; the next "
             "claim of the cut repairs it"
         )
