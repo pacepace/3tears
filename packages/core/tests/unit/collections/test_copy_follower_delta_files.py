@@ -2872,6 +2872,9 @@ async def test_a_copy_holding_the_row_epoch_holds_l3s_epoch_for_every_row_it_rea
     lock.commit("state:VA", "state:IL")
 
     assert await follower.catch_up()
+    # the record naming no file is taken alone, by the pass after the keys-only file's (v0.96.6's rule, kept at the
+    # fold: CopyFollower._take_files_of, which pokes that pass)
+    assert await follower.catch_up()
 
     assert await _same_now(backend, l3)
     assert _held_epochs(backend) == _l3_epochs(l3)
