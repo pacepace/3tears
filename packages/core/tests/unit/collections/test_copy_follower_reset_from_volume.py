@@ -3303,6 +3303,20 @@ async def test_a_loads_intent_wait_no_later_record_ends_still_stops_holding_at_i
 _LOAD_STATES = tuple(f"S{n}" for n in range(10))
 
 
+@pytest.fixture
+def _kept_past_the_loop() -> Iterator[list[_World]]:
+    """the worlds a test of 1,000,000-key backlogs keeps alive until its teardown, off the event loop.
+
+    Why: the fake log keeps each commit's record decoded, a ``ChangedRow`` a key (four Python objects), 1.1-1.6M of
+    them in these tests, which no log holds (a real record is bounded at 256 KiB). Held only by the test's coroutine,
+    they were all freed in the turn of the loop that ended it, 0.6-1.4 s of loop-thread CPU in C with no Python frame,
+    and the loop-stall guard failed the test there ("held by: the callback <Handle Task.task_wakeup()> (no sample)",
+    2026-12-09). Kept here, they are freed in the fixture's teardown, a synchronous one, outside any turn of the loop."""
+    kept: list[_World] = []
+    yield kept
+    kept.clear()
+
+
 async def _backlog_then_a_load(world: _World) -> str:
     """the copy started; 1,000,000 keys pending over ten states (ten commits of 100,000, heard and not yet applied),
     then a load's intent naming every one of those states: one pass hears them all, begins the load's wait and puts
@@ -3333,7 +3347,7 @@ async def _heard_while_waiting(world: _World, keys: int) -> None:
 
 
 async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_backlog_before_it(
-    _volume: Path,
+    _volume: Path, _kept_past_the_loop: list[_World]
 ) -> None:
     """Flips if a load's wait counts the backlog pending before it toward HELD_WHILE_WAITING_CAP (decision 29's
     2026-12-07 amendment): 1,000,000 keys pending, a load naming every state they hold begins its wait, a pass puts the
@@ -3342,6 +3356,7 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
     (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M counted, at most 122k heard during any wait."""
     asks = _JoinAsks()
     world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
+    _kept_past_the_loop.append(world)
     file = await _backlog_then_a_load(world)
     await _heard_while_waiting(world, 100_000)
     assert _RESET not in world.follower.status().waiting_for_full, world.follower.status().waiting_for_full
@@ -3368,12 +3383,15 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
     world.follower.stop()
 
 
-async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(_volume: Path) -> None:
+async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(
+    _volume: Path, _kept_past_the_loop: list[_World]
+) -> None:
     """Flips if the cap's memory bound gives way for what a wait adds: over the same 1,000,000-key backlog, 600,000
     keys heard after the load's wait began pass HELD_WHILE_WAITING_CAP (500,000), and the table stops holding and waits
     for the writer's full of the states it forgot, as before."""
     asks = _JoinAsks()
     world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
+    _kept_past_the_loop.append(world)
     await _backlog_then_a_load(world)
     await _heard_while_waiting(world, 600_000)
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
