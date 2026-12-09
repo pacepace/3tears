@@ -71,6 +71,12 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loo
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
+# Declined on purpose (owner, 2026-12-09, #1463): the copy's key work runs in a forkserver worker process, reached over
+# a unix socket, and no in-process mode stands in for it in tests. `testament cacheability` stops listing it as a cause.
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/process_workers.py:ProcessWorkers._submitted"
+why = "the copy's key work runs in a worker process by design: a forkserver child is never cacheable"
+
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
 # cache or environment key and change no batching. Order matters: a test belongs to the FIRST area
