@@ -786,9 +786,6 @@ def test_a_tally_holds_every_count_the_diagnostics_read_and_the_tags_nest() -> N
     """Hedged and attributed are counted apart, so each share exists; a claim carrying both counts under both."""
     mixed = _mixed()
     assert (mixed.hedged, mixed.attributed, mixed.contradicted) == (2, 2, 2)
-    # The asserted claims split into true, false and undetermined: one false, and the other either of the two.
-    assert {_mixed(asserted_true=true).asserted_true for true in (0, 1)} == {0, 1}
-    assert "asserted_true" not in mixed.model_dump(), "a count stored before the field is left out, as it was"
     assert _tally(units=2, units_with_false=1, by_judge=(mixed,)).units_with_false == 1
 
 
@@ -811,22 +808,38 @@ def test_a_tally_holds_every_count_the_diagnostics_read_and_the_tags_nest() -> N
         ),
         pytest.param({"web_checked": 0, "web_decided": 0}, "true_ungrounded", id="true-ungrounded-unchecked"),
         pytest.param({"web_decided": 3, "web_checked": 3}, "web_decided", id="web-decided-unasserted"),
-        pytest.param({"asserted_true": 2}, "asserted_true + asserted_contradicted", id="more-true-than-asserted"),
-        pytest.param(
-            {"asserted_true": 1, "unverifiable": 3, "true_ungrounded": 0},
-            "asserted_true",
-            id="more-asserted-true-than-true-claims",
-        ),
-        pytest.param(
-            {"asserted_true": 0, "unverifiable": 0},
-            "asserted - asserted_true - asserted_contradicted",
-            id="more-undetermined-than-unverifiable",
-        ),
     ],
 )
 def test_counts_no_set_of_claims_could_give_are_refused(changes: dict[str, Any], named: str) -> None:
     with pytest.raises(ValidationError, match=f"do not nest: .*{re.escape(named)}"):
         _mixed(**changes)
+
+
+def test_a_tally_s_asserted_claims_split_into_true_false_and_undetermined() -> None:
+    """``_mixed`` asserts two claims, one false; the other is true or undetermined, and a tally holding no count of
+    true claims (one stored before it) leaves the field out."""
+    assert {_tally(by_judge=(_mixed(),), units_with_false=1, asserted_true=n).asserted_true for n in (0, 1)} == {0, 1}
+    assert "asserted_true" not in _tally(by_judge=(_mixed(),), units_with_false=1).model_dump()
+
+
+@pytest.mark.parametrize(
+    ("asserted_true", "changes"),
+    [
+        pytest.param(2, {}, id="more-true-and-false-than-asserted"),
+        pytest.param(1, {"unverifiable": 3, "true_ungrounded": 0}, id="more-asserted-true-than-true-claims"),
+        pytest.param(0, {"unverifiable": 0}, id="more-undetermined-than-unverifiable"),
+    ],
+)
+def test_a_count_of_true_claims_no_set_of_claims_could_give_is_refused(
+    asserted_true: int, changes: dict[str, Any]
+) -> None:
+    with pytest.raises(ValidationError, match=f"counts {asserted_true} asserted claims true"):
+        _tally(by_judge=(_mixed(**changes),), units_with_false=1, asserted_true=asserted_true)
+
+
+def test_a_silent_cell_counts_no_true_claim() -> None:
+    with pytest.raises(ValidationError, match="silent cell"):
+        _tally(silent=True, units=0, session_claims=0, by_judge=(), asserted_true=1)
 
 
 def test_a_tally_s_units_with_a_false_claim_rest_on_asserted_contradictions_and_grounding_on_documents() -> None:

@@ -256,3 +256,15 @@ false rate over decided claims, from the 2026-12-03 truth-objective ruling). The
 flagged ungrounded as two counts) moves to #1466.
 
 **2026-12-09 (night, #1399).** Relayed by the Discodon session (recorded in Discodon's owner-rulings.md too). Asked whether the 2026-12-03 truth objective still stands under the 2026-12-09 truth source (truth decided only on shared evidence): the aggregate is false ÷ (true + false), with the true, false and undetermined counts shown beside it. Owner: "yes, thanks for the explanation". So #1399 is built as rewritten, not closed: a `<c>_true` count and `<c>_false_decided_share`. Earlier the same day, the owner also ruled that the decided false rate is displayed only, never ranked, for now. That settles #1399's one open question: `false_decided_share` stays a diagnostic beside R1, and neither ranks beside R1 nor replaces it. Not granted: a release.
+
+**2026-12-09 (night, #1468).** Relayed by the Discodon session (recorded in Discodon's owner-rulings.md too). Asked
+whether 3tears should build #1468: claim evidence per criterion, additive, where a criterion naming no cut reads today's
+single evidence, with Discodon moving its pin once it lands. Owner: "Yep go". No cross-criterion claim reader is in
+scope (Discodon, same day: D4's cross-criterion matching is not in this plan). Not granted: merging into `evals/main`,
+a release.
+
+**2026-12-09 (night, #1399 verify).** Asked whether to force the verify pass over the review fixes for #1399, as
+granted for #1397 the same day, since the only failures are the three inherited v0.96.7 release-section tests that
+fail the same way on the merge-base e71cb845e. The recommendation (yes; then land the fixes in one commit, push the
+branch, and ask before merging into `evals/main`) drew the owner's "yes to recs". Not granted: merging into
+`evals/main`, a release.

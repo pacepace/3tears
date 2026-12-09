@@ -6890,13 +6890,6 @@ class ClaimJudgeCounts(CoreShapeModel):
         description="Claims nominated and not checked on the web: past the cell's budget, refused by the cost cap, or "
         "cut by the cell's deadline.",
     )
-    asserted_true: int | None = Field(
-        default=None,
-        ge=0,
-        exclude_if=lambda value: value is None,
-        description="Asserted claims read true: supported, or confirmed by the web (true_ungrounded). None (left out) "
-        "for counts stored before the field, which no other count can give, so a reading that needs it is absent.",
-    )
 
     @model_validator(mode="after")
     def _counts_nest(self) -> Self:
@@ -6911,7 +6904,7 @@ class ClaimJudgeCounts(CoreShapeModel):
         unasserted = self.claims - self.asserted
         unasserted_contradicted = self.contradicted - self.asserted_contradicted
         supported = self.claims - self.contradicted - self.unverifiable - self.true_ungrounded
-        parts: tuple[tuple[str, int, int], ...] = (
+        parts = (
             ("asserted", self.asserted, self.claims),
             ("hedged", self.hedged, unasserted),
             ("attributed", self.attributed, unasserted),
@@ -6934,18 +6927,6 @@ class ClaimJudgeCounts(CoreShapeModel):
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
         )
-        if self.asserted_true is not None:
-            # An asserted claim is true, false or undetermined, and each part is one of the claims of that verdict.
-            undetermined = self.asserted - self.asserted_true - self.asserted_contradicted
-            parts += (
-                (
-                    "asserted_true + asserted_contradicted",
-                    self.asserted_true + self.asserted_contradicted,
-                    self.asserted,
-                ),
-                ("asserted_true", self.asserted_true, supported + self.true_ungrounded),
-                ("asserted - asserted_true - asserted_contradicted", undetermined, self.unverifiable),
-            )
         if over := sorted({name for name, part, whole in parts if part > whole}):
             raise ValueError(f"a claim tally's counts do not nest: {', '.join(over)}")
         return self
@@ -7042,6 +7023,14 @@ class ClaimTally(CoreShapeModel):
         description="Its grade's `web_replayed`: the cell's web checks read results a recording served, never a live "
         "search, so a page says its web verdicts are a recording's. Left out while False.",
     )
+    asserted_true: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Asserted world claims read true: supported, or confirmed by the web (true_ungrounded), over every "
+        "judge. None (left out) for a tally stored before the count, which no other count gives, so the readings that "
+        "need it are absent.",
+    )
     derived: dict[str, float] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
@@ -7089,6 +7078,7 @@ class ClaimTally(CoreShapeModel):
             or self.web_loss is not None
             or self.derived
             or self.derived_unread is not None
+            or self.asserted_true
         ):
             raise ValueError(
                 "a silent cell's tally counts no unit and no claim, loses no step and carries no derived reading"
@@ -7105,6 +7095,20 @@ class ClaimTally(CoreShapeModel):
                 f"a tally counts {self.units_with_false} units with a false claim, and {false} asserted contradicted "
                 "claims: each such unit holds one"
             )
+        if self.asserted_true is not None:
+            # An asserted claim is true, false or undetermined, and each part is one of the claims of that verdict.
+            asserted = sum(entry.asserted for entry in self.by_judge)
+            decided_true = sum(e.claims - e.contradicted - e.unverifiable for e in self.by_judge)
+            unverifiable = sum(entry.unverifiable for entry in self.by_judge)
+            if (
+                self.asserted_true + false > asserted
+                or self.asserted_true > decided_true
+                or asserted - self.asserted_true - false > unverifiable
+            ):
+                raise ValueError(
+                    f"a tally counts {self.asserted_true} asserted claims true, and its judges count {asserted} "
+                    f"asserted, {false} of them false, {decided_true} claims true and {unverifiable} unverifiable"
+                )
         if not self.documents_declared and any(entry.grounded_specific for entry in self.by_judge):
             raise ValueError("a tally counts grounded claims, and the cell declared no documents to ground them")
         if not self.grounded and (self.ground_loss is not None or any(e.grounded_specific for e in self.by_judge)):

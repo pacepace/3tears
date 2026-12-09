@@ -13,7 +13,7 @@ now). `<c>_true` counts the asserted world claims read true (supported, or confi
 those no shared evidence settled, and with `<c>_false` they add up to the asserted claims. `<c>_false_decided_share` is
 false over true and false: an undetermined claim is in neither part, so an arm that says more than the evidence can
 check reads neither better nor worse on it, as it reads better on `<c>_false_share`. A cell with no decided asserted
-claim has no decided share. The counts need one new stored count, `ClaimJudgeCounts.asserted_true` (core minor 15.26,
+claim has no decided share. The counts need one new stored count, `ClaimTally.asserted_true` (core minor 15.27,
 optional), so a tally stored before it carries none of the three until its cell's claims are counted again.
 
 ### evals: several candidates read against the control in one sitting (#1397)

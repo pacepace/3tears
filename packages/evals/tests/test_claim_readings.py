@@ -310,11 +310,23 @@ def test_a_tally_stored_before_the_true_count_reads_no_count_of_the_truth_object
     """Nothing else stored gives the asserted true count, so its three readings are absent and every other stands."""
     tally = claim_tally(_grade(_swap(1, _false(1))), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=_RUN_ONLY)
     stored = tally.model_dump(mode="json")
-    for entry in stored["by_judge"]:
-        del entry["asserted_true"]
+    del stored["asserted_true"]
     older = claim_readings(_C, ClaimTally.model_validate(stored))
 
     assert _moved(claim_readings(_C, tally), older) == {"true", "undetermined", "false_decided_share"}
+    assert not {f"{_C}_true", f"{_C}_undetermined", f"{_C}_false_decided_share"} & older.keys()
+
+
+def test_a_cell_with_no_world_claim_counts_none_true_and_one_stored_before_the_count_reads_none() -> None:
+    """A tally of session claims alone holds no judge's counts, so only the tally says whether it counted true claims:
+    a fresh one reads 0 of each, one stored before the count reads neither, and neither has a decided share."""
+    tally = claim_tally(_grade((_session(),)), _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT)), grounded_in=None)
+    stored = tally.model_dump(mode="json")
+    del stored["asserted_true"]
+    fresh, older = claim_readings(_C, tally), claim_readings(_C, ClaimTally.model_validate(stored))
+
+    assert (fresh[f"{_C}_true"], fresh[f"{_C}_undetermined"]) == (0.0, 0.0)
+    assert f"{_C}_false_decided_share" not in fresh
     assert not {f"{_C}_true", f"{_C}_undetermined", f"{_C}_false_decided_share"} & older.keys()
 
 

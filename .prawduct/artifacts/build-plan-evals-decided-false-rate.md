@@ -38,23 +38,27 @@ the evals line bumps at merge.
   the owner's "true=8, false=1, undetermined=3" would not add up to the claims the rate is over. `<c>_undetermined`
   is added for the same reason; `unverifiable` stays as it is | reversible: diagnostics only, nothing ranks | user can
   veto]
-- [DECISION: one stored count, `ClaimJudgeCounts.asserted_true` (optional, default None, left out while None),
-  folded into core minor 15.26, which no release has shipped (#1439 set the precedent of reshaping an unreleased
-  minor). The tally holds no per-tag split of `unverifiable` or `true_ungrounded`, so the asserted true count cannot
-  be derived from what is stored. A cell whose judge counts lack it carries none of the three readings; a re-measure
-  that recounts the grade fills it | additive minor | user can veto]
+- [DECISION (revised on the boundary review): one stored count, `ClaimTally.asserted_true` (optional, default None,
+  left out while None), in core minor 15.27. Not folded into 15.26: no release shipped 15.26, but Discodon's pinned
+  evals-line commit reads and writes it, and its `extra="forbid"` read would refuse the field. On the tally, not per
+  judge, so a stored tally with no world claim still tells "counted none" from "counted before the field". The tally
+  holds no per-tag split of `unverifiable` or `true_ungrounded`, so the asserted true count cannot be derived from
+  what is stored. A tally without it carries none of the three readings until its cell is counted again (a re-judge,
+  or a re-measure that re-cuts it) | additive minor | user can veto]
 
 ## Chunks
 
 ### Chunk 01 -- the true count, the undetermined count and the decided false rate (#1399)
 
-- `schema/models.py`: `ClaimJudgeCounts.asserted_true` (optional), nested by `_counts_nest`.
-- `kernel/claims/readings.py`: `_counted` writes it; three `_ReadingSpec`s; `claim_readings` reads them, absent when
-  any of the cell's judge counts lacks the field.
-- `schema/versioning.py` 15.26 ledger line, `MIGRATIONS.toml` 15.26 note, `CHANGELOG.md`, core shape pins.
-- Tests beside the `false_share` tests in `tests/test_claim_readings.py`: the baseline, a lie, a doubted detail, a cell
-  with only unverifiable asserted claims (outside the rate's population), a tally stored without the count; and the
-  nesting refusal in `tests/test_claim_schema.py`.
+- `packages/evals/src/threetears/evals/schema/models.py`: `ClaimTally.asserted_true` (optional), checked against its
+  judges' counts.
+- `packages/evals/src/threetears/evals/kernel/claims/readings.py`: `claim_tally` writes it; three reading specs;
+  `claim_readings` reads them, absent when the tally lacks the field.
+- `packages/evals/src/threetears/evals/schema/versioning.py` (15.27 ledger line), `packages/evals/MIGRATIONS.toml`,
+  `CHANGELOG.md`, `packages/evals/tests/test_core_schema_pins.py`.
+- Tests beside the `false_share` tests in `packages/evals/tests/test_claim_readings.py`: the baseline, a lie, a doubted
+  detail, a cell with only unverifiable asserted claims (outside the rate's population), a tally stored without the
+  count; and the refusals in `packages/evals/tests/test_claim_schema.py`.
 
 **Acceptance:** the issue's three checkboxes; the readings' unit tests and the core shape pins green.
 **Critic mode:** final.

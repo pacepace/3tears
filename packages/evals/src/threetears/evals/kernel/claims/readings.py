@@ -160,7 +160,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=False,
             formula="asserted world claims supported or confirmed by the web",
             population=_COUNTED_TRUE,
-            evidence=f"{_TRUTH}; {_ASSERTED}. With the false and undetermined claims it adds up to the asserted ones",
+            evidence=f"{_TRUTH}; {_ASSERTED}. With the false and undetermined claims it adds up to the asserted ones. "
+            "A grade stored before conflicts were asked again reads a conflict supported, so counts it here",
         ),
         "undetermined": _ClaimReadingSpec(
             "Undetermined claims",
@@ -169,8 +170,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             formula="asserted world claims neither true nor false",
             population=_COUNTED_TRUE,
             evidence="asserted world claims no case evidence covered and no web check settled, and those whose case "
-            f"evidence both supports and contradicts them; {_ASSERTED}. Unlike the unverifiable claims, it counts "
-            "no hedged or attributed claim",
+            f"evidence both supports and contradicts them (a grade stored before conflicts were asked again reads "
+            f"those supported); {_ASSERTED}. Unlike the unverifiable claims, it counts no hedged or attributed claim",
         ),
         "false_decided_share": _ClaimReadingSpec(
             "False share of decided claims",
@@ -181,7 +182,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             "the true ones",
             evidence=f"{_TRUTH}; {_ASSERTED}. An undetermined claim is in neither part, so an arm that strays where "
             "the shared evidence cannot reach neither gains nor loses by it, as it gains in the false share of "
-            "asserted claims",
+            "asserted claims. It is one cell's share, so a mean of it weighs each cell alike; the share over all of "
+            "an arm's decided claims is its false claims over its true and false ones",
         ),
         "claims": _ClaimReadingSpec(
             "World claims",
@@ -348,12 +350,8 @@ def claim_readings(
             f"claim criterion {criterion!r} is read as grounded={grounded}, and its tally records grounded={tally.grounded}"
         )
     count = _summed(tally.by_judge)
-    # A count stored before the true count existed lacks it, and nothing else stored gives it.
-    true = (
-        None
-        if any(entry.asserted_true is None for entry in tally.by_judge)
-        else sum(entry.asserted_true or 0 for entry in tally.by_judge)
-    )
+    # A tally stored before the true count existed lacks it, and nothing else stored gives it.
+    true = tally.asserted_true
     decided = (true or 0) + count.asserted_contradicted
     values: dict[str, float | None] = {
         "false_per_unit": _ratio(count.asserted_contradicted, tally.units),
@@ -789,7 +787,7 @@ def claim_tally(
     groups: dict[tuple[object, ...], list[GradedClaim]] = {}
     calls: dict[tuple[object, ...], ClaimCall] = {}
     units_with_false: set[int] = set()
-    session = 0
+    session = true = 0
     for place, claim in enumerate(grade.claims):
         if claim.segment >= len(evidence.segments):
             raise ValueError(
@@ -831,6 +829,7 @@ def claim_tally(
             raise ValueError(f"world claim {place} names no call that decided it")
         if claim.verdict == "contradicted" and _asserted(claim) and unit is not None:
             units_with_false.add(unit)
+        true += _asserted(claim) and claim.verdict in ("supported", "true_ungrounded")
         call = grade.calls[claim.decided_by]
         key = (
             call.served_model,
@@ -851,6 +850,7 @@ def claim_tally(
         ground_loss=ground_loss,
         web_loss=grade.web_loss,
         web_replayed=grade.web_replayed,
+        asserted_true=true,
     )
 
 
@@ -882,7 +882,6 @@ def _counted(call: ClaimCall, claims: list[GradedClaim]) -> ClaimJudgeCounts:
         evidence_conflicts=sum(claim.evidence_conflict for claim in claims),
         web_checked=sum(claim.web == "checked" for claim in claims),
         web_skipped=sum(claim.web == "skipped_cap" for claim in claims),
-        asserted_true=sum(claim.verdict in ("supported", "true_ungrounded") for claim in asserted),
     )
 
 
