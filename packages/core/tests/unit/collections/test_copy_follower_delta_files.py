@@ -2782,7 +2782,8 @@ def _commit_votes(
 async def _held_world(volume: Path) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
     """a copy current at L3's five rows of VA and none of IL, paging as the copy does by default: each page
     is some ten DuckDB statements, and at the 50 keys a page of the small tests these tests' millions of keys made tens
-    of thousands of pages, which were their time, not what they prove. A 100,000-key commit is still a hundred pages."""
+    of thousands of pages, which were their time, not what they prove. A commit still spans many pages: a hundred at
+    :data:`_HELD_ROWS`, five at the held-cap test's twentieth of it."""
     world = _world(page_size=DEFAULT_PAGE_SIZE)
     l3, log, _lock, _backend, follower = world
     await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(5)])
@@ -2976,12 +2977,15 @@ def _held_gauge() -> float:
     return REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _TABLE}) or 0.0
 
 
-#: the held-cap test's scale: the copy's own HELD_WHILE_WAITING_CAP (500,000) and PASS_STAGE_KEYS (250,000) and the
-#: test's 100,000-key commits (:data:`_HELD_ROWS`), each a twentieth. Why (#1463, 2026-12-09): at the copy's own cap it
-#: held 1,200,000 keys in their files, 48.5 s before chunk 02 and 11-15 s after, a long pole of the default suite (its
-#: p99 is 3.5 s). What it proves is a ratio, never a size: the backlog six fifths of the cap, the keys heard in the wait
-#: a fifth of it, then six fifths; a twentieth keeps each, and a commit (5,000 keys) is still past
-#: ``copy_key_work.INLINE_KEYS`` (2,000), so its keys go the worker's way as before
+#: the held-cap test's scale: its cap, the pass's bound and the inline bound its commits sit at, and the commits, a
+#: twentieth of the copy's own: HELD_WHILE_WAITING_CAP (500,000), PASS_STAGE_KEYS (250,000),
+#: ``copy_key_work.HEARD_INLINE_TEXT_KEYS`` (100,000) and the 100,000-key commits (:data:`_HELD_ROWS`). Why (#1463, 2026-12-09): at the copy's own cap it held 1,200,000 keys
+#: in their files, 48.5 s a run while it paged at 50 keys and 11-15 s once it paged as the copy does (64717a504), a
+#: long pole of the default suite (its p99 is 3.5 s). What it proves is a ratio, never a size: the backlog six fifths of
+#: the cap, the keys heard in the wait a fifth of it, then six fifths, each commit heard on the loop (at
+#: HEARD_INLINE_TEXT_KEYS, as 100,000 was) and its scopes found in the worker (past ``copy_key_work.INLINE_KEYS``,
+#: 2,000, unscaled). Measured on the pool with a probe (2026-12-09): the same worker jobs at both sizes, job for job;
+#: KEPT_STAGE_ROWS is never compared at either
 _HELD_SCALE = 20
 _HELD_CAP = copy_follower.HELD_WHILE_WAITING_CAP // _HELD_SCALE
 _HELD_COMMIT = _HELD_ROWS // _HELD_SCALE
@@ -2999,7 +3003,11 @@ async def test_the_held_cap_trips_on_keys_heard_in_a_wait_and_never_on_the_backl
     600,000."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", _HELD_CAP)
     monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", copy_follower.PASS_STAGE_KEYS // _HELD_SCALE)
-    assert _HELD_COMMIT > copy_key_work.INLINE_KEYS
+    monkeypatch.setattr(copy_follower, "HEARD_INLINE_TEXT_KEYS", copy_key_work.HEARD_INLINE_TEXT_KEYS // _HELD_SCALE)
+    # the ratios it proves: the backlog past the cap, a commit under it and six over it, heard on the loop, its scopes
+    # found in the worker
+    assert _HELD_COMMIT < _HELD_CAP < 6 * _HELD_COMMIT
+    assert copy_key_work.INLINE_KEYS < _HELD_COMMIT <= copy_key_work.HEARD_INLINE_TEXT_KEYS // _HELD_SCALE
     since = await _holders()
     world = await _held_world(_volume)
     l3, log, lock, backend, follower = world
