@@ -375,7 +375,7 @@ def _part_kept_by_the_code_rule(root: Path, written: Sequence[pa.Table], run: in
     assert manifest is not None
     part = next(p for p in manifest.tables[TABLE].parts if p.scope == "state:S00")
     through = int(part.version.split(":")[1])
-    stored = read_volume_file(root / part.file)
+    stored = read_volume_file(root / part.whole_file)
     if "_3tears_deleted" in stored.column_names:
         stored = stored.filter(pc.invert(pc.fill_null(stored.column("_3tears_deleted"), False)))
     held = stored.select(SCHEMA.names).cast(SCHEMA)

@@ -637,7 +637,8 @@ async def _staged_notes(shared: SharedCopy, volume: Path, label: str, geos: Sequ
     try:
         rows = pa.concat_tables(merged_rows_files(segment.tables)).sort_by([("geo_id", "ascending")])
         assert rows.column("geo_id").to_pylist() == list(geos)
-        return rows.column("note").to_pylist()
+        notes: list[Any] = rows.column("note").to_pylist()
+        return notes
     finally:
         segment.close()
 

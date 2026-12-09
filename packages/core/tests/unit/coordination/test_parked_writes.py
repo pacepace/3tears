@@ -1,7 +1,7 @@
 """``ParkedWrites``: an extra write that failed is parked in NATS and done again until it lands (rulings 2026-12-03).
 
 Over the in-memory KV double and a real ``KVLease``, so compare-and-swap, revisions, the bucket's bound and the lease
-are the genuine article. Every test runs in VIRTUAL time (:mod:`.virtual_time`): the retrier's waits (1 s doubling to
+are the genuine article. Every test runs in VIRTUAL time (:mod:`threetears.core.testing.virtual_time`): the retrier's waits (1 s doubling to
 60 s) and the lease's renewals are on the event loop's clock, so many rounds cost no wall-clock time.
 
 The module is new in 0.96.6: there is no "before" to show these failing on, except the three hand-over tests (a holder
@@ -27,11 +27,10 @@ from threetears.core.coordination.parked_writes import (
     ParkedWrites,
     ParkedWritesUnavailableError,
 )
+from threetears.core.testing import in_virtual_time
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.core.utils.pg_pool_acquire import PoolAcquireTimeoutError
 from threetears.nats.subject_permissions import PARKED_WRITES_BUCKET
-
-from .virtual_time import in_virtual_time
 
 
 def _busy() -> BaseException:

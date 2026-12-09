@@ -130,7 +130,7 @@ def test_a_standing_bar_under_the_new_log_stays_when_a_lost_logs_bar_joins_it(wh
     assert joined.incarnation == "new"
     assert joined.why == why
     assert joined.reasons == {"lost epoch log", why}
-    assert joined.scopes == {"state:IL", "state:VA"}
+    assert joined.scopes == frozenset({"state:IL", "state:VA"})
 
 
 @pytest.mark.parametrize(

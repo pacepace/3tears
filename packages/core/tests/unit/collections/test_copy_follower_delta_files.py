@@ -2021,7 +2021,7 @@ async def test_a_load_writing_two_runs_drops_the_older_from_the_copy_and_the_fol
     assert manifest is not None
     (part,) = [part for part in manifest.tables[_TABLE].parts if part.scope == "state:VA"]
     assert part.file != told.commits[-1][0][_TABLE], "the file holding the dropped row is never named as the part"
-    assert read_volume_file(_volume / part.file).column("geo_id").to_pylist() == [101]
+    assert read_volume_file(_volume / part.whole_file).column("geo_id").to_pylist() == [101]
 
 
 async def test_a_load_sends_its_drop_on_its_last_request_alone_once_every_other_committed(_volume: Path) -> None:

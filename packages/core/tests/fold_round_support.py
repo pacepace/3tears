@@ -74,5 +74,5 @@ def folded_part_rows(
     current = current_full_manifest(root)
     assert current is not None  # noqa: S101 -- the round published one
     (folded,) = current.tables[table].parts
-    rows: list[dict[str, Any]] = read_volume_file(root / folded.file).to_pylist()
+    rows: list[dict[str, Any]] = read_volume_file(root / folded.whole_file).to_pylist()
     return rows

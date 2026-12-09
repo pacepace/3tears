@@ -130,6 +130,8 @@ from threetears.core.sql_fragments import quote_identifier
 from threetears.observe import get_logger
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from threetears.core.collections.base import BaseCollection
 
 __all__ = ["CallerTransaction", "SharedAdvance", "outcome_known", "save_delta_files", "shared_advance_for"]
@@ -931,18 +933,19 @@ class CallerTransaction:
     def record_deletes(
         self,
         collection: BaseCollection[Any],
-        keys: Sequence[Sequence[Any]],
+        keys: Sequence[Sequence[Any]] | pa.Table,
         *,
         scope: Any = None,
         epoch: int | None = None,
     ) -> None:
-        """record keys ``collection`` deleted in this transaction, each its values in key order, as its table's delete
+        """record keys ``collection`` deleted in this transaction, each its values in key order (or an Arrow table of
+        the key columns, as ``delete_arrow`` records them: bulk keys never as Python objects), as its table's delete
         markers; nothing for a table that does not opt in. One key a key the delete enrolled.
 
         :param collection: the collection that deleted them
         :ptype collection: BaseCollection
         :param keys: the keys
-        :ptype keys: Sequence[Sequence[Any]]
+        :ptype keys: Sequence[Sequence[Any]] | pyarrow.Table
         :param scope: for a table whose key does not name a row's state, the keys' state, which each marker carries
             (:meth:`~threetears.core.collections.delta_files.TableDelta.deletes`, decision 27); None otherwise
         :ptype scope: Any

@@ -524,7 +524,7 @@ async def test_a_store_holding_the_row_epoch_is_written_with_it_null_and_still_t
     piece = read_volume_file(tmp_path / tx.pieces[0].file)
     assert tx.layout == PIECES_LAYOUT and piece.schema.equals(_HELD_STORE)
     assert piece.column("epoch").null_count == piece.num_rows, "the fold's epoch written as if it were exact"
-    assert set(read_volume_file(tmp_path / tx.file).column("epoch").to_pylist()) == {_FOLD_EPOCH}
+    assert set(read_volume_file(tmp_path / tx.whole_file).column("epoch").to_pylist()) == {_FOLD_EPOCH}
     applied, rows = await _held_loaded(tmp_path, (tx,), _HELD_STORE)
     assert sum(applied.adopted) == 1, applied.adopted
     assert len(rows) == 6 and {row[3] for row in rows} == {None}
@@ -538,7 +538,7 @@ async def test_a_store_file_holding_a_row_epoch_is_converted_and_its_epochs_load
     part = await asyncio.to_thread(
         write_full_part, tmp_path, _HELD, "state:TX", rows, "inc:4", key=_HELD_KEY, scope_column="state"
     )
-    assert part.layout == STORE_LAYOUT and read_volume_file(tmp_path / part.file).schema.equals(_HELD_STORE)
+    assert part.layout == STORE_LAYOUT and read_volume_file(tmp_path / part.whole_file).schema.equals(_HELD_STORE)
     applied, held = await _held_loaded(tmp_path, (part,), _HELD_STORE, _held_columns(_HELD_STORE))
     assert sum(applied.adopted) == 0, "a file holding the fold's epochs taken as its bytes"
     assert held == [(row["state"], row["geo_id"], row["votes"], None) for row in rows.to_pylist()]

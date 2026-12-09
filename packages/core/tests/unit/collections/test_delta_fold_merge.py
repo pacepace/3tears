@@ -262,7 +262,7 @@ def _unreadable_part(tmp_path: Path) -> Any:
         "inc:1",
         key=_KEY,
     )
-    path = tmp_path / part.file
+    path = tmp_path / part.whole_file
     damaged = bytearray(path.read_bytes())
     damaged[0] ^= 0xFF
     path.write_bytes(bytes(damaged))

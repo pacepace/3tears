@@ -1739,7 +1739,7 @@ class CollectionRegistry:
                             reason=f"epoch {record.token} loaded or cleared key prefixes, applied from the durable list",
                             cleared=(prefixes, record.token),
                         )
-                    await self._tell_keys(table_name, record.token, reach)
+                    await self._tell_keys(table_name, record.token, reach, record.file)
                 applied.append((record.token, record.file, reach.keys_only))
                 ranges.append((record.token, record.s_min, record.s_max))
             marks.applied(table_name, record.token)
@@ -2175,7 +2175,7 @@ class CollectionRegistry:
         :return: nothing
         :rtype: None
         """
-        await self._tell_keys(change.table, change.token, reach)
+        await self._tell_keys(change.table, change.token, reach, change.delta_file)
         log.info(
             "a reset's epoch applied from its delta file: the table cleared, then its rows",
             extra={

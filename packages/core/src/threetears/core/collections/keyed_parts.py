@@ -583,14 +583,14 @@ def _wanted(
             for tier_name in tier_names:
                 wanted[tier_name] = searched[picked]
             continue
-        runs = np.asarray(
+        key_runs = np.asarray(
             pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64()).to_numpy(
                 zero_copy_only=False
             ),
             dtype=np.int64,
         )
-        tier = np.searchsorted(firsts, runs, side="right") - 1
-        inside = (tier >= 0) & (runs <= lasts[np.clip(tier, 0, None)])
+        tier = np.searchsorted(firsts, key_runs, side="right") - 1
+        inside = (tier >= 0) & (key_runs <= lasts[np.clip(tier, 0, None)])
         for index in np.unique(tier[inside]):
             wanted[tier_names[int(index)]] = searched[picked[inside & (tier == index)]]
     return wanted, unheld
