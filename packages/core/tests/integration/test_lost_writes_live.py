@@ -6,7 +6,8 @@ it against YugabyteDB). The gates of the write-mark removal (Pace 2026-11-22):
 - the writer's connection class keeps each transaction's start until it ends, and each statement's outside one;
 - after coordination's migrations no write-mark trigger and no mark function remains, on the platform schema's tables
   or an agent schema's, and one an older replica puts back is taken down by the backstop;
-- a table carrying an epoch is read as switched on; one without it is not.
+- a table carrying an epoch whose restore index carries the restore declaration is read as switched on; one without
+  the epoch, or with the column and no declaration (``scope_epochs``, the run markers: H-8), is not.
 
 What a dead writer's window announces is read from the tables' epoch ranges since the ring retired (append-only L3
 chunk 7): ``test_epoch_range_readers`` holds it, its rows, its gone markers and its runs deleted whole.
@@ -26,10 +27,14 @@ import pytest
 
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.lost_writes import tables_switched_by_epoch
+from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
 from threetears.core.coordination.migrations import register as register_coordination
 from threetears.core.data.migrations import MigrationRunner
 from threetears.core.data.migrations.session import ConnectionSession
+from threetears.core.ddl.row_epoch import ROW_STAMPED
 from threetears.core.ddl.write_marks import MARK_FUNCTION, WRITE_MARK_TRIGGER
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.core.testing.plans import on_yugabyte
 from threetears.core.utils.write_ledger import WriteLedger, write_ledger_connection_class
 
 pytestmark = pytest.mark.integration
@@ -94,7 +99,8 @@ class _Db:
 
 @pytest.fixture
 async def db(db_container: str) -> AsyncIterator[_Db]:
-    """a schema holding one table carrying an epoch (switched on), on a pool keeping a writer ledger."""
+    """a schema holding one table carrying an epoch column and no restore declaration, on a pool keeping a writer
+    ledger."""
     schema = f"lost_{uuid.uuid4().hex[:8]}"
     table = f"lost_rows_{uuid.uuid4().hex[:6]}"
     ledger = WriteLedger()
@@ -141,10 +147,28 @@ async def test_the_connection_class_keeps_each_write_s_start_until_it_ends(db: _
     assert db.ledger.open_writes == 0
 
 
+#: a stamped table: its (bucket, epoch) restore index carries the restore declaration
+_STAMPED = TableSchema(
+    name="stamped_rows",
+    primary_key="id",
+    columns=[Column("id", STRING_TYPE)],
+    row_epoch=ROW_STAMPED,
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
 async def test_a_table_carrying_an_epoch_is_read_as_switched_on(db: _Db) -> None:
+    """Flips if a table is switched on by its epoch column alone (H-8): the fixture's table carries the column and no
+    restore declaration, as ``scope_epochs`` and the run markers do, and is not; the declared one is."""
     await db.pool.execute(f"CREATE TABLE {db.schema}.plain_rows (id TEXT PRIMARY KEY)")
-    found = await tables_switched_by_epoch(db.pool, db.schema, [db.table, "plain_rows", "absent_rows"])
-    assert found == frozenset({db.table})
+    async with db.pool.acquire() as conn:
+        yugabyte = await on_yugabyte(conn)
+        await conn.execute(f"SET search_path TO {db.schema}")
+        for statement in _STAMPED.create_statements(yugabyte=yugabyte):
+            await conn.execute(statement)
+        await conn.execute("RESET search_path")
+    found = await tables_switched_by_epoch(db.pool, db.schema, [_STAMPED.name, db.table, "plain_rows", "absent_rows"])
+    assert found == frozenset({_STAMPED.name})
 
 
 async def _mark_triggers(pool: asyncpg.Pool, schemas: Sequence[str]) -> list[tuple[str, str]]:
