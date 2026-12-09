@@ -1230,6 +1230,75 @@ async def test_a_reply_never_sent_leaves_the_route_map_when_its_connection_retir
     await client.shutdown()
 
 
+async def test_a_request_handed_on_with_its_return_address_leaves_no_route() -> None:
+    """whoever the forward reaches answers the request, never this process, so its route is spent at the forward.
+
+    on the prod hub (2026-12-09) routes this process would never use stayed until a handover that never came,
+    and rebuilding the grown map took about 20 s of every minute.
+    """
+    conn = _Conn("current")
+    client = await _connected(conn)
+
+    async def _cb(msg: IncomingMessage) -> None:
+        assert msg.reply_subject is not None
+        await client.publish_raw(
+            subject=Subject.raw("calls.downstream"), payload=msg.data, reply_to=Subject.raw(msg.reply_subject)
+        )
+
+    await client.subscribe(Subject.raw("calls"), cb=_cb)
+    for index in range(3):
+        await conn.subs[0].queue_in.put(_Msg(b"call", reply=f"_INBOX.requester.{index}", subject="calls"))
+    await _until(lambda: len(conn.published) == 3)
+    await _settle()
+
+    assert dict(client.reply_routes) == {}
+    await client.shutdown()
+
+
+async def test_a_pinned_reply_spends_its_route() -> None:
+    """a reply sent on a pinned run's connection is still the reply: its route leaves as on every reply path."""
+    conn = _Conn("current")
+    client = await _connected(conn)
+    pin = client.publish_pin()
+
+    async def _cb(msg: IncomingMessage) -> None:
+        assert msg.reply_subject is not None
+        await client.publish_raw(subject=Subject.raw(msg.reply_subject), payload=b"done", pin=pin)
+
+    await client.subscribe(Subject.raw("calls"), cb=_cb)
+    await conn.subs[0].queue_in.put(_Msg(b"call", reply="_INBOX.requester.1", subject="calls"))
+    await _until(lambda: conn.published == [("_INBOX.requester.1", b"done")])
+    await _settle()
+
+    assert dict(client.reply_routes) == {}
+    await client.shutdown()
+
+
+async def test_requests_left_in_a_dropped_subscriptions_backlog_leave_no_route() -> None:
+    """a request still waiting when its subscription is dropped is never handled here, so never answered here."""
+    conn = _Conn("current")
+    client = await _connected(conn)
+    started = asyncio.Event()
+
+    async def _cb(msg: IncomingMessage) -> None:
+        assert msg.reply_subject is not None
+        await client.publish_raw_reply(reply_subject=msg.reply_subject, payload=b"done")
+        started.set()
+        await asyncio.Event().wait()  # holds the serial dispatch, so the rest wait in the backlog
+
+    sub = await client.subscribe(Subject.raw("calls"), cb=_cb)
+    for index in range(4):
+        await conn.subs[0].queue_in.put(_Msg(b"call", reply=f"_INBOX.requester.{index}", subject="calls"))
+    await started.wait()
+    await _settle()
+    assert set(client.reply_routes) == {"_INBOX.requester.1", "_INBOX.requester.2", "_INBOX.requester.3"}
+
+    await client.unsubscribe(sub)
+
+    assert dict(client.reply_routes) == {}
+    await client.shutdown()
+
+
 def test_a_route_is_added_and_removed_within_budget_with_a_thousand_in_flight() -> None:
     """the route map is frozen and rebuilt per request; at 1,000 requests in flight that stays cheap.
 

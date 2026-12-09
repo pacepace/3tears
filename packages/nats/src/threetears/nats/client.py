@@ -701,9 +701,11 @@ class _SubscriptionFeed:
     :param note_reply: records which connection received a request, so the reply leaves on it;
         ``None`` for a subscription whose callback cannot reply
     :ptype note_reply: Callable[[str, Any], None] | None
+    :param forget_reply: forgets that route again for a request this feed took but never handed on
+    :ptype forget_reply: Callable[[str], None] | None
     """
 
-    __slots__ = ("_backlog", "_subject", "_note_reply", "_current", "_receivers", "_receiving")
+    __slots__ = ("_backlog", "_subject", "_note_reply", "_forget_reply", "_current", "_receivers", "_receiving")
 
     def __init__(
         self,
@@ -711,6 +713,7 @@ class _SubscriptionFeed:
         backlog: ReceiptBacklog,
         subject: Subject,
         note_reply: Callable[[str, Any], None] | None,
+        forget_reply: Callable[[str], None] | None = None,
     ) -> None:
         """bind the feed to its backlog; no receiver runs until :meth:`attach`.
 
@@ -720,12 +723,15 @@ class _SubscriptionFeed:
         :ptype subject: Subject
         :param note_reply: records which connection received a request, or ``None``
         :ptype note_reply: Callable[[str, Any], None] | None
+        :param forget_reply: forgets a recorded route whose request never reached the backlog, or ``None``
+        :ptype forget_reply: Callable[[str], None] | None
         :return: nothing
         :rtype: None
         """
         self._backlog = backlog
         self._subject = subject
         self._note_reply = note_reply
+        self._forget_reply = forget_reply
         self._current: Any = None
         # frozensets replaced whole (one or two receivers per feed): a reader holding one never sees it change
         self._receivers: frozenset[asyncio.Task[None]] = frozenset()
@@ -866,9 +872,17 @@ class _SubscriptionFeed:
         """
         try:
             async for msg in raw_subscription.messages:
-                if self._note_reply is not None and msg.reply:
+                noted = self._note_reply is not None and bool(msg.reply)
+                if noted:
                     self._note_reply(msg.reply, connection)
-                await self._backlog.put(msg, received=time.monotonic())
+                try:
+                    await self._backlog.put(msg, received=time.monotonic())
+                except asyncio.CancelledError:
+                    # cancelled waiting for room (the subscription was dropped): the request is lost here,
+                    # so its route goes with it rather than staying in the map for the process's life
+                    if noted and self._forget_reply is not None:
+                        self._forget_reply(msg.reply)
+                    raise
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — diag only
@@ -4700,7 +4714,9 @@ class NatsClient:
         connection for life and records nothing.
 
         An entry leaves when the reply is sent -- by any publish method, all of which go through
-        :meth:`_reply_connection` -- or when its connection is retired, which drops every route
+        :meth:`_reply_connection`, a pinned one included -- when the request is handed on with its
+        return address, when it is still in the backlog of a subscription that is dropped
+        (:meth:`_drop_reply_route`), or when its connection is retired, which drops every route
         that pointed at it (:meth:`_forget_connection`). The map is frozen and replaced whole.
 
         :param reply_subject: the request's reply subject
@@ -4734,6 +4750,22 @@ class NatsClient:
             if not route.is_closed:
                 return route
         return await self._lifecycle.publishing_connection()
+
+    def _drop_reply_route(self, reply_subject: str) -> None:
+        """forget the route of a request this process will never answer itself.
+
+        For the requests whose reply never goes through :meth:`_reply_connection`: one handed on with its
+        return address (someone else answers), one still in a dropped subscription's backlog, one whose reply
+        left on a pinned run's connection. Each used to keep its entry until its connection retired, which a
+        process that never hands over never does: on the prod hub (2026-12-09, 0.96.5, up for days) the map had
+        grown so large that about 20 s of every minute went to rebuilding it in :func:`with_reply_route`.
+
+        :param reply_subject: the request's reply subject
+        :ptype reply_subject: str
+        :return: nothing
+        :rtype: None
+        """
+        self._reply_routes = without_reply_route(self._reply_routes, reply_subject)
 
     async def _pinned_connection(self, pin: PublishPin) -> _NatsPyClient:
         """the connection a pinned run publishes on, pinning it at the run's first publish.
@@ -5570,9 +5602,13 @@ class NatsClient:
         """
         reply = None if reply_to is None else reply_to.path
         try:
-            connection = (
-                await self._pinned_connection(pin) if pin is not None else await self._reply_connection(subject.path)
-            )
+            if pin is None:
+                connection = await self._reply_connection(subject.path)
+            else:
+                connection = await self._pinned_connection(pin)
+                # a pinned publish to a request's reply subject is that request's reply: its route is spent, as on
+                # every other reply path (the connection stays the run's, as before)
+                self._drop_reply_route(subject.path)
             # a publish handing the running request on with its return address carries its expectation of an
             # answer, so the responder it reaches answers a failure (failure_answer.forwarded_headers)
             await _publish_on(connection, subject.path, payload, reply=reply, headers=forwarded_headers(reply))
@@ -5588,6 +5624,9 @@ class NatsClient:
                 label="publish failed",
             ) from exc
         self._note_publish_success()
+        if reply is not None:
+            # handed on with its return address: whoever this reaches answers it, never this process
+            self._drop_reply_route(reply)
         note_published(subject.path, reply_to=reply)
 
     # ------------------------------------------------------------------
@@ -5856,6 +5895,7 @@ class NatsClient:
             backlog=backlog,
             subject=subject,
             note_reply=self._note_reply_route if raw_cb is not None else None,
+            forget_reply=self._drop_reply_route if raw_cb is not None else None,
         )
 
         async def _dispatch() -> None:
@@ -5905,6 +5945,11 @@ class NatsClient:
                 )
             finally:
                 await feed.cancel()
+                # requests still waiting in the backlog when the subscription is dropped are never handled, so
+                # never answered here: their routes leave now instead of staying in the map for the process's life
+                for undispatched in backlog.take_held():
+                    if undispatched.reply:
+                        self._drop_reply_route(undispatched.reply)
 
         # the subscribe and the registration are one step against a renewal: a subscription
         # made on the old connection after the renewal enumerated them would never be moved.
