@@ -55,7 +55,7 @@ from prometheus_client import REGISTRY  # noqa: E402
 from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
-from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
+from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettled  # noqa: E402
 import threetears.core.arrow_keys as arrow_keys  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
@@ -2778,8 +2778,10 @@ def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower],
 
 
 async def _held_world(volume: Path) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
-    """a copy current at L3's ``_HELD_ROWS`` rows of VA and none of IL."""
-    world = _world()
+    """a copy current at L3's ``_LOOP_ROWS`` rows of VA and none of IL, paging as the copy does by default: each page
+    is some ten DuckDB statements, and at the 50 keys a page of the small tests these tests' millions of keys made tens
+    of thousands of pages, which were their time, not what they prove. A 100,000-key commit is still a hundred pages."""
+    world = _world(page_size=DEFAULT_PAGE_SIZE)
     l3, log, _lock, _backend, follower = world
     await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(5)])
     await follower.warm()
