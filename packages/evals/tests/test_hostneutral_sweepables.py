@@ -330,9 +330,9 @@ CORE_PINNED: tuple[tuple[tuple[int, int], frozenset[str]], ...] = (
             "simulator_sent_settings",
         },
     ),
-    # 66/16 (#1439): the pooling rule moved again and no declaration did. The cut a run's claim tallies were counted
-    # under (`ClaimTally.segmentation`) joins the definitions a cell holds one of, and a tally that recorded none
-    # matches nothing. It is no declared sweepable, so the set holds, and the bundle's shape holds. A cell-model-only
+    # 66/16 (#1439): the pooling rule moved again and no declaration did. The cut a run's cells were counted under
+    # (`EvalResult.claim_cut`) joins the definitions a cell holds one of, and a claim tally stored before cuts were
+    # recorded matches nothing. It is no declared sweepable, so the set holds, and the bundle's shape holds. A cell-model-only
     # bump.
     (
         (66, 16),
