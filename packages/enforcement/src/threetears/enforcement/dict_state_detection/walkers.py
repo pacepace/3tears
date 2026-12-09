@@ -42,6 +42,7 @@ the rationale.
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from threetears.enforcement.common import (
@@ -348,6 +349,8 @@ def _scan_module(
 def find_dict_state_violations(
     src_roots: tuple[Path, ...],
     repo_root: Path,
+    *,
+    modules: Sequence[tuple[Path, ast.Module]] | None = None,
 ) -> list[Violation]:
     """walk ``src_roots`` for raw-dict persistent state in ``__init__``.
 
@@ -364,18 +367,29 @@ def find_dict_state_violations(
     :param repo_root: repo root (retained for parity with sibling
         domains; relative-path rendering happens at report time)
     :ptype repo_root: Path
+    :param modules: every module under the directories of ``src_roots``,
+        already parsed, in walk order (a caller running several walks
+        over one workspace parses it once); ``None`` parses them here
+    :ptype modules: Sequence[tuple[Path, ast.Module]] | None
     :return: violations in source order (root-major, then file-major,
         then statement-major)
     :rtype: list[Violation]
     """
     _ = repo_root
     violations: list[Violation] = []
-    for root in src_roots:
-        for module_path in iter_python_files(root):
-            tree = parse_python_file(module_path)
-            if tree is None:
-                continue
-            _scan_module(tree, module_path, violations)
+    # parsed one at a time when none are handed in, so no more trees are held than the parse cache keeps
+    walked: Iterable[tuple[Path, ast.Module]] = (
+        modules
+        if modules is not None
+        else (
+            (module_path, tree)
+            for root in src_roots
+            for module_path in iter_python_files(root)
+            if (tree := parse_python_file(module_path)) is not None
+        )
+    )
+    for module_path, tree in walked:
+        _scan_module(tree, module_path, violations)
     return violations
 
 
