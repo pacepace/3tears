@@ -902,16 +902,25 @@ async def test_a_grade_records_its_lost_ground_step_so_its_tally_is_recomputed_f
 
     grade = lost_trace.claim_grades[_CRITERION]
     assert grade.ground_loss == "unreadable"
-    assert grade_tally(grade, lost_trace.claim_evidence, criterion, derivation=None) == lost.claim_tallies[_CRITERION]
+    assert (
+        grade_tally(grade, lost_trace.claim_evidence, criterion, derivation=None, cut=None)
+        == lost.claim_tallies[_CRITERION]
+    )
     assert whole_trace.claim_grades[_CRITERION].ground_loss is None
     assert (
-        grade_tally(whole_trace.claim_grades[_CRITERION], whole_trace.claim_evidence, criterion, derivation=None)
+        grade_tally(
+            whole_trace.claim_grades[_CRITERION], whole_trace.claim_evidence, criterion, derivation=None, cut=None
+        )
         == (whole.claim_tallies[_CRITERION])
     )
     with pytest.raises(ValueError, match="grounded"):
         # The control: a grade that forgot its ground step's loss could not be read back at all.
         grade_tally(
-            grade.model_copy(update={"ground_loss": None}), lost_trace.claim_evidence, criterion, derivation=None
+            grade.model_copy(update={"ground_loss": None}),
+            lost_trace.claim_evidence,
+            criterion,
+            derivation=None,
+            cut=None,
         )
 
 
@@ -936,7 +945,7 @@ async def test_a_cell_whose_candidate_said_nothing_asks_nothing_and_is_tallied_s
         assert claim_readings(name, tally) == {}, "no reading, never a count of 0 false claims"
         grade = trace.claim_grades[name]
         assert (grade.calls, grade.claims) == ((), ())
-        assert grade_tally(grade, trace.claim_evidence, criterion, derivation=None) == tally
+        assert grade_tally(grade, trace.claim_evidence, criterion, derivation=None, cut=None) == tally
     assert not [row for row in result.usage if row.role == "judge" and row.call_count]
 
 
@@ -981,7 +990,7 @@ async def test_undeclared_documents_under_grounded_in_lose_the_ground_step_alone
     grade = trace.claim_grades[_CRITERION]
     assert grade.ground_loss == "documents_undeclared" and grade.claims[0].verdict == "supported"
     (criterion,) = _template().claim_criteria
-    assert grade_tally(grade, trace.claim_evidence, criterion, derivation=None) == tally
+    assert grade_tally(grade, trace.claim_evidence, criterion, derivation=None, cut=None) == tally
     assert trace.claim_losses == {}, "a ground step never asked failed at nothing, so no call is kept for it"
 
 

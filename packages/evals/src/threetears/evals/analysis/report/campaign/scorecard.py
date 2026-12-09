@@ -1773,10 +1773,19 @@ def _choice_matrix(
     arms it is shown ahead of there; then the row across every aspect, where one is given."""
     labels = readings.arm_labels()
     arms = list(dict.fromkeys(key for pair in readings.pairs for key in (pair.first, pair.second)))
+    # An exploratory campaign's reference leads, marked as the control is: the baseline its operator named, which
+    # orders the columns and nothing else, since every pair is read alike.
+    reference = campaign.reference.variant_key if campaign.reference is not None else None
+    arms.sort(key=lambda arm: arm != reference)
     columns = [
         TableColumn(key="aspect", header="Aspect", term="aspect"),
         TableColumn(key="cases", header="Cases", term="cases"),
-        *(TableColumn(key=_arm_column(arm), header=f"{labels[arm]} (%)") for arm in arms),
+        *(
+            TableColumn(key=_arm_column(arm), header=f"▸ {labels[arm]} (%)", term="reference")
+            if arm == reference
+            else TableColumn(key=_arm_column(arm), header=f"{labels[arm]} (%)")
+            for arm in arms
+        ),
     ]
     rows: list[dict[str, TableCell]] = []
     for aspect in campaign.aspects:

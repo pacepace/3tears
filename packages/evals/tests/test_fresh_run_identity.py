@@ -24,7 +24,7 @@ import pytest
 from threetears.evals import Answer, Eval, Log, Model, Result
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.metrics import holds_host_measure
-from threetears.evals.kernel.scoring import definitions_unrecorded
+from threetears.evals.kernel.scoring import claim_cuts, definitions_unrecorded
 from threetears.evals.ops import LaunchArguments, OpsHost, run_launch
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.schema import TurnMessage
@@ -52,7 +52,7 @@ def _unrecorded(storage: EvalStorage, run_id: str, scope_id: str) -> list[str]:
         assert results, "the run stored its results"
         missing: list[str] = []
         holds = any(holds_host_measure(result.host_measures) for result in results)
-        if definitions_unrecorded(run, holds_host_measures=holds):
+        if definitions_unrecorded(run, holds_host_measures=holds, cuts=claim_cuts(results)):
             missing.append("measure_definition")
         if any(row.role == "candidate" and not row.served_model for result in results for row in result.usage):
             missing.append("served_model")

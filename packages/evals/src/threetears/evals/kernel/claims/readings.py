@@ -710,7 +710,8 @@ def claim_tally(
       no claim, and carries no reading at all (:func:`claim_readings`).
     - **Units** are the evidence's distinct units, however many segments each spans; a unit holds a false claim when
       any of its segments holds an asserted contradicted world claim, read off the segment, which a claim's ``unit``
-      must agree with.
+      must agree with. The units are the cut's (``ClaimEvidence.segmentation``), which the cell's result records
+      (``EvalResult.claim_cut``): cells under two cuts are two definitions of every per-unit reading, never pooled.
     - A **failed web step** costs only the web's decisions: the claims it left undecided read ``lost`` and count
       unverifiable, and the tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed
       from it keeps the loss.

@@ -161,6 +161,15 @@ class Arm(_Part):
         exclude_if=lambda value: value is None,
         description="Whether the arm is one thing, a state per coordinate.",
     )
+    # Left out unless set, so an input with no reference digests as it did before the field.
+    reference: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether the arm is an exploratory campaign's reference: the baseline its page lists first and reads the "
+            "others beside. Its role stays `challenger`, since nothing is tested against it."
+        ),
+    )
 
 
 class Precision(_Part):
@@ -1224,6 +1233,25 @@ class CallRead(_Part):
     )
 
 
+class DispositionRead(_Part):
+    """What was decided about one arm, as the first screen reads it: the decision, why, who, and what moved since."""
+
+    arm: str = Field(description="The arm's id.")
+    disposition: Literal["advanced", "not_advanced", "stopped"] = Field(
+        description="What was decided: it goes on, it gets no further spend (its readings kept), or it was halted."
+    )
+    reason: str = Field(description="Why, in the decider's words.")
+    decided_by: str = Field(description="Who decided, as the recording surface knows them.")
+    decided_at: str = Field(description="When it was recorded (ISO-8601).")
+    made_by: Maker | None = Field(default=None, description="A person or a model; none where it recorded neither.")
+    model: str | None = Field(default=None, description="The model that decided, by id.")
+    on_behalf_of: str | None = Field(default=None, description="Who a model decided for.")
+    runs_joined_since: int = Field(ge=0, description="Runs that joined the evidence after the decision.")
+    identity_changed: bool = Field(
+        description="Whether the evidence's fingerprint differs from the one the decision was read against."
+    )
+
+
 #: The one act that would close a caveat, as a closed kind; ``no_action`` where nothing the package knows of closes it,
 #: with the reason the step states (:data:`NoActionReason`). ``inspect_arm`` is a person reading the cells the caveat
 #: counts on the arms it names (the cells a candidate said nothing in) to tell whether the candidate declined or its
@@ -1469,6 +1497,12 @@ class FirstScreen(_Part):
         default_factory=list, description="The arms code's own read of the options calls: what ranks a caveat on them."
     )
     call: CallRead | None = Field(default=None, description="The call, where one was made.")
+    # Left out while none is recorded, so a first screen with no disposition reads as it did before the field.
+    dispositions: list[DispositionRead] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="What was decided about each arm that has a decision recorded, in the order recorded.",
+    )
     steps: list[RemedyStep] = Field(
         default_factory=list,
         description="What would change each reason shown, in their order; under a gate, what would lift it.",

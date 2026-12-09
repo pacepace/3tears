@@ -95,7 +95,10 @@ from threetears.evals.kernel.host.bars import PassCriterion
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import MATCH_MEASURE, MetricDescriptor, holds_host_measure
 from threetears.evals.kernel.scoring import (
+    ClaimCuts,
     capability_scores,
+    claim_cuts,
+    ordered_cuts,
     compute_composite_summary,
     compute_async_delivery_summary,
     compute_cost_summary,
@@ -2027,6 +2030,14 @@ def bisect_runs(
     }
 
 
+def _definitions_shown(run: EvalRun, cuts: ClaimCuts, *, cut: bool) -> Any:
+    """A run's definitions as a bisection shows them: its recorded map, beside the cuts its cells were counted under
+    (``None`` for a cell holding a claim tally whose cut was never recorded) where either run's cells were cut."""
+    if not cut:
+        return run.measure_definitions
+    return {"measure_definitions": run.measure_definitions, "claim_cuts": ordered_cuts(cuts)}
+
+
 def _identity_coordinates(
     run_a: EvalRun, results_a: Sequence[ResultView], run_b: EvalRun, results_b: Sequence[ResultView]
 ) -> dict[str, tuple[Literal["differs", "same", "unknown"], Any, Any]]:
@@ -2035,12 +2046,17 @@ def _identity_coordinates(
     apart = split_coordinates([run_a, run_b], [*results_a, *results_b])
     found: dict[str, tuple[Literal["differs", "same", "unknown"], Any, Any]] = {}
     held = any(holds_host_measure(result.host_measures) for result in (*results_a, *results_b))
-    if held or run_a.measure_definitions or run_b.measure_definitions:
+    cuts_a, cuts_b = claim_cuts(results_a), claim_cuts(results_b)
+    if held or run_a.measure_definitions or run_b.measure_definitions or cuts_a or cuts_b:
         levels = measure_definition_levels([run_a, run_b], {run_a.id: list(results_a), run_b.id: list(results_b)})
         verdict: Literal["differs", "same", "unknown"] = (
             "same" if "measure_definition" not in apart else "unknown" if None in levels.values() else "differs"
         )
-        found[MEASURE_DEFINITIONS_DIMENSION] = (verdict, run_a.measure_definitions, run_b.measure_definitions)
+        found[MEASURE_DEFINITIONS_DIMENSION] = (
+            verdict,
+            _definitions_shown(run_a, cuts_a, cut=bool(cuts_a or cuts_b)),
+            _definitions_shown(run_b, cuts_b, cut=bool(cuts_a or cuts_b)),
+        )
     attested = attested_served_models([run_a, run_b])
 
     def answered(results: Sequence[ResultView]) -> list[str]:

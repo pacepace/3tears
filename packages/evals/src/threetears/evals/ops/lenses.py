@@ -92,7 +92,7 @@ from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale
 from threetears.evals.schema.store_port import GroupMeasure
 
 
-from threetears.evals.kernel.scoring import CompositeBasis
+from threetears.evals.kernel.scoring import CompositeBasis, claim_cuts
 
 from threetears.evals.ops.host import OpsHost
 
@@ -595,7 +595,8 @@ DETECTABLE_EFFECT_ASSUMPTIONS = (
 #: definition of each host measure, or some recorded none: the variance is pooled over them all the same, so a shift
 #: between definitions widens it. Until the planning read keeps them apart, the block says so.
 _DEFINITIONS_POOLED = (
-    "; and its variance pools earlier runs read under different definitions of a host measure, or under none recorded"
+    "; and its variance pools earlier runs read under different definitions of a host measure or claim cuts, or under "
+    "none recorded"
 )
 
 
@@ -946,18 +947,30 @@ def _counted(
     readings: Iterable[ResultView], counts: dict[str, int], holding: dict[str, list[ResultView]]
 ) -> Iterator[ResultView]:
     """``readings``, each handed on as it is read, counted per run into ``counts``: which runs the planning read found
-    results of, and how many, known once the walk ends; and the first of each run's that holds a host measure kept in
-    ``holding``, all :func:`~threetears.evals.analysis.bundle.observations.measure_definition_levels` asks of them.
+    results of, and how many, known once the walk ends; and kept in ``holding``, per run, the first that holds a host
+    measure and each counted under a claim cut none kept before it holds (or holding a claim tally whose cut was never
+    recorded, where none kept before it does), all
+    :func:`~threetears.evals.analysis.bundle.observations.measure_definition_levels` asks of them.
 
     :param readings: The read's readings, walked once.
     :param counts: Where each run's count is added.
-    :param holding: Where each run's first result holding a host measure is kept, by run id.
+    :param holding: Where each run's kept results are, by run id.
     :return: The readings, in their order.
     """
+    cut: dict[str, set[str | None]] = {}
+    measured: set[str] = set()
     for reading in readings:
-        counts[reading.eval_run_id] = counts.get(reading.eval_run_id, 0) + 1
-        if reading.eval_run_id not in holding and holds_host_measure(reading.host_measures):
-            holding[reading.eval_run_id] = [reading]
+        run_id = reading.eval_run_id
+        counts[run_id] = counts.get(run_id, 0) + 1
+        held = cut.setdefault(run_id, set())
+        # The cut its cells were counted under, as claim_cuts reads it: one per result.
+        cuts = claim_cuts([reading])
+        measures = run_id not in measured and holds_host_measure(reading.host_measures)
+        if measures or not cuts <= held:
+            holding.setdefault(run_id, []).append(reading)
+            held |= cuts
+            if measures:
+                measured.add(run_id)
         yield reading
 
 

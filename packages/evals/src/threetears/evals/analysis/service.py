@@ -33,13 +33,14 @@ from threetears.evals.analysis.campaign_bundle import (
     build_campaign_bundle,
 )
 from threetears.evals.analysis.campaign_readings import campaign_readings
-from threetears.evals.analysis.caveats import call_read
+from threetears.evals.analysis.caveats import call_read, disposition_read
 from threetears.evals.schema.reading_states import Maker
 from threetears.evals.analysis.campaigns import campaign_arms_spelled
 from threetears.evals.analysis.generation_tally import GenerationTally
 from threetears.evals.analysis.bundle.schema import BundleInspection
 from threetears.evals.analysis.report import CampaignReport, Verdict
 from threetears.evals.analysis.report.keys.names import input_check_name
+from threetears.evals.analysis.report_input import DispositionRead
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel.metrics import goal_check_measure
 from threetears.evals.analysis.report.model import ReportBlock, TrialDetail
@@ -62,7 +63,13 @@ from threetears.evals.analysis.report.doc_page.store import StoredReportPage, re
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.campaign import CampaignDeclaration, EvalAnalysisAttempt, EvalCampaign
 from threetears.evals.kernel.campaign_writes import serialized_campaign_write
-from threetears.evals.kernel.declaration import CampaignCall, OverriddenBar, resolve_control_arm
+from threetears.evals.kernel.declaration import (
+    ArmDisposition,
+    CampaignCall,
+    Disposition,
+    OverriddenBar,
+    resolve_control_arm,
+)
 from threetears.evals.kernel.errors import (
     ConflictError,
     EvalServiceError,
@@ -812,8 +819,14 @@ def _with_first_screen(bundle: CampaignBundle, campaign: EvalCampaign) -> Campai
     if not bundle.arms and not any(aspect.variant_index for aspect in bundle.aspects):
         return bundle
     call = call_read(campaign.call, bundle) if campaign.call is not None else None
-    built = report_input(bundle, call=call)
+    built = report_input(bundle, call=call, dispositions=disposition_reads(campaign, bundle))
     return bundle.model_copy(update={"caveat_list": built.caveat_list, "first_screen": built.first_screen})
+
+
+def disposition_reads(campaign: EvalCampaign, bundle: CampaignBundle) -> list[DispositionRead]:
+    """Each disposition the campaign holds, in the order recorded, read against ``bundle``
+    (:func:`~threetears.evals.analysis.caveats.disposition_read`)."""
+    return [disposition_read(disposition, bundle) for disposition in campaign.dispositions]
 
 
 def assemble_campaign_bundle(host: EvalHost, campaign_id: str, scope_id: str) -> CampaignBundle:
@@ -1060,6 +1073,7 @@ def _campaign_page(
         lead=lead,
         folds_alone=folds_alone,
         aspect_forms=forms,
+        dispositions={held.variant_key: disposition_read(held, bundle) for held in campaign.dispositions},
     )
     if analysis is None:
         return page
@@ -1437,21 +1451,9 @@ def record_campaign_call(
         arm did not break or miss; or a floor or bar is named twice.
     :raises ConflictError: The campaign changed while its readings were read.
     """
-    if (made_by == "model") != (model is not None) or (on_behalf_of is not None and made_by != "model"):
-        raise ValidationFailedError(
-            "a model's call names its model, and only a model's call names a model or whom it was made for",
-            remedy="record a model's call with its model (and on_behalf_of where it acted for someone), or a "
-            "person's with neither",
-        )
+    _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="call")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
-    if analysis_id is None:
-        bundle = _assembled_campaign_bundle(campaign, storage=host.storage, profile=host.profile)
-    else:
-        try:
-            bundle = analysis_campaign_bundle(_reported_analysis(host.storage, campaign_id, scope_id, analysis_id))
-        except RefusedInput as unread:
-            # Frozen over a bundle of another shape: no call can be read against it until it is generated again.
-            raise ValidationFailedError.refusing(unread) from unread
+    bundle = _decision_bundle(host, campaign, analysis_id)
     readings = bundle.readings
     if readings.kind == "measurement":
         raise ValidationFailedError(
@@ -1504,10 +1506,119 @@ def record_campaign_call(
             made_by=made_by,
             model=model,
             on_behalf_of=on_behalf_of,
+            evidence_fingerprint=bundle.fingerprint(),
         )
     except ValueError as invalid:
         raise ValidationFailedError(str(invalid), remedy="name each floor and each bar once") from invalid
     return _save_call(host.storage, campaign, call)
+
+
+def _refuse_a_misnamed_maker(made_by: Maker | None, model: str | None, on_behalf_of: str | None, *, what: str) -> None:
+    """Refuse a model named on what no model made, or a model's ``what`` naming no model.
+
+    :raises ValidationFailedError: ``model`` is set exactly when ``made_by`` is not ``model``, or ``on_behalf_of`` is
+        set on what no model made.
+    """
+    if (made_by == "model") != (model is not None) or (on_behalf_of is not None and made_by != "model"):
+        raise ValidationFailedError(
+            f"a model's {what} names its model, and only a model's {what} names a model or whom it was made for",
+            remedy=f"record a model's {what} with its model (and on_behalf_of where it acted for someone), or a "
+            "person's with neither",
+        )
+
+
+def _decision_bundle(host: EvalHost, campaign: EvalCampaign, analysis_id: str | None) -> CampaignBundle:
+    """The readings a decision on ``campaign`` is read against: those frozen with ``analysis_id``, which must be the
+    campaign's report, else code's readings of the evidence as it stands now.
+
+    :raises NotFoundError: No analysis ``analysis_id`` in the scope.
+    :raises ValidationFailedError: The analysis is not the campaign's report, or is frozen over a bundle of a shape
+        this build no longer reads.
+    """
+    if analysis_id is None:
+        return _assembled_campaign_bundle(campaign, storage=host.storage, profile=host.profile)
+    try:
+        return analysis_campaign_bundle(_reported_analysis(host.storage, campaign.id, campaign.scope_id, analysis_id))
+    except RefusedInput as unread:
+        # Frozen over a bundle of another shape: no decision can be read against it until it is generated again.
+        raise ValidationFailedError.refusing(unread) from unread
+
+
+def record_arm_disposition(
+    host: EvalHost,
+    campaign_id: str,
+    scope_id: str,
+    *,
+    arm: str,
+    disposition: Disposition,
+    reason: str,
+    decided_by: str,
+    analysis_id: str | None = None,
+    made_by: Maker | None = None,
+    model: str | None = None,
+    on_behalf_of: str | None = None,
+) -> EvalCampaign:
+    """Record what was decided about one arm of a campaign: advanced, not advanced or stopped, why, and who decided.
+
+    A screen ends with a decision about each arm, not one winner, and this records one: it never removes the arm,
+    whose readings stay in every table, and it leaves every other arm's disposition as it was. A new disposition on
+    an arm replaces that arm's earlier one. It is recorded with the campaign's runs and the bundle's fingerprint, read
+    as :func:`record_campaign_call` reads them (with ``analysis_id``, the readings frozen with that analysis, which
+    must be the campaign's report; without, code's readings of the evidence as it stands), so every page flags a
+    disposition whose evidence moved after it. It works on a declared or an exploratory campaign alike. An arm adopted
+    is the campaign's call (:func:`record_campaign_call`), never a disposition.
+
+    :param host: The host: where the campaign's runs, results and analyses are read, and its vocabulary.
+    :param campaign_id: The campaign.
+    :param scope_id: The scope it lives in.
+    :param arm: The arm, by the label its page shows it under or by its variant key.
+    :param disposition: ``advanced``, ``not_advanced`` or ``stopped``.
+    :param reason: Why, in the decider's words; required.
+    :param decided_by: Who decided, as the recording surface knows them.
+    :param analysis_id: The analysis whose report the decision was made over — the campaign's report; None for code's
+        readings alone.
+    :param made_by: Whether a person or a model decided; None records neither, and it reads as not recorded, never as
+        a person's. Whoever calls this vouches for a person's: an action reaches it only through
+        :func:`~threetears.evals.ops.campaign_disposition`, which asks the host first.
+    :param model: The model that decided, by id; set exactly when ``made_by`` is ``model``.
+    :param on_behalf_of: Who a model decided for; a model's decision only.
+    :return: The campaign as persisted, holding the disposition.
+    :raises NotFoundError: No campaign with that id in the scope, or no analysis ``analysis_id`` in it.
+    :raises ValidationFailedError: The arm is none of the campaign's; the reason is blank; a model is named on what no
+        model decided, or a model's decision names none; the analysis is another campaign's, archived, not the
+        campaign's report, or frozen over a bundle of a shape this build no longer reads.
+    :raises ConflictError: The campaign changed while its readings were read.
+    """
+    _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="disposition")
+    campaign = _load_campaign(host.storage, campaign_id, scope_id)
+    bundle = _decision_bundle(host, campaign, analysis_id)
+    decided = next((each for each in bundle.arms if each.variant_key == arm), None) or next(
+        (each for each in bundle.arms if each.label == arm), None
+    )
+    if decided is None:
+        raise ValidationFailedError(
+            f"campaign {campaign_id} has no arm {arm!r}",
+            remedy=f"name one of its arms by label or variant key: {[each.label for each in bundle.arms]}",
+        )
+    try:
+        recorded = ArmDisposition(
+            arm=decided.label,
+            variant_key=decided.variant_key,
+            disposition=disposition,
+            reason=reason,
+            analysis_id=analysis_id,
+            run_ids=list(campaign.run_ids),
+            evidence_fingerprint=bundle.fingerprint(),
+            decided_by=decided_by,
+            made_by=made_by,
+            model=model,
+            on_behalf_of=on_behalf_of,
+        )
+    except ValueError as invalid:
+        raise ValidationFailedError(
+            str(invalid), remedy="say why the arm was decided so, and on what figure"
+        ) from invalid
+    return _save_disposition(host.storage, campaign, recorded)
 
 
 def _reported_analysis(storage: AnalysisStore, campaign_id: str, scope_id: str, analysis_id: str) -> EvalAnalysis:
@@ -1542,15 +1653,47 @@ def _save_call(storage: EvalStorage, read: EvalCampaign, call: CampaignCall) -> 
     :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s.
     :raises NotFoundError: The campaign was deleted meanwhile.
     """
+    current = _unchanged_since(storage, read, what="call")
+    storage.save_campaign(current.model_copy(update={"call": call}))
+    log.info("eval.record_campaign_call campaign=%s scope=%s arm=%s", read.id, read.scope_id, call.variant_key)
+    return _load_campaign(storage, read.id, read.scope_id)
+
+
+def _unchanged_since(storage: EvalStorage, read: EvalCampaign, *, what: str) -> EvalCampaign:
+    """The campaign as stored now, refused where its declaration or membership is no longer ``read``'s: a decision
+    (``what``) read against ``read``'s readings would be recorded on another campaign.
+
+    :raises ConflictError: The question, arms, aspects or floors changed since ``read``.
+    :raises NotFoundError: The campaign was deleted meanwhile.
+    """
     current = _load_campaign(storage, read.id, read.scope_id)
     unchanged = ("question", "arms", "aspects", "floors")
     if any(getattr(current, field) != getattr(read, field) for field in unchanged):
         raise ConflictError(
-            f"campaign {read.id} changed while its readings were read, so the call was read against another campaign",
-            remedy="record the call again; it is read against the campaign as it stands",
+            f"campaign {read.id} changed while its readings were read, so the {what} was read against another campaign",
+            remedy=f"record the {what} again; it is read against the campaign as it stands",
         )
-    storage.save_campaign(current.model_copy(update={"call": call}))
-    log.info("eval.record_campaign_call campaign=%s scope=%s arm=%s", read.id, read.scope_id, call.variant_key)
+    return current
+
+
+@serialized_campaign_write
+def _save_disposition(storage: EvalStorage, read: EvalCampaign, disposition: ArmDisposition) -> EvalCampaign:
+    """Write ``disposition`` onto the campaign ``read`` was, replacing its arm's earlier one and keeping every other
+    arm's, refusing when the campaign has changed since: the disposition was read against its readings then.
+
+    :raises ConflictError: The stored campaign's declaration or membership is no longer ``read``'s.
+    :raises NotFoundError: The campaign was deleted meanwhile.
+    """
+    current = _unchanged_since(storage, read, what="disposition")
+    kept = [held for held in current.dispositions if held.variant_key != disposition.variant_key]
+    storage.save_campaign(current.model_copy(update={"dispositions": [*kept, disposition]}))
+    log.info(
+        "eval.record_arm_disposition campaign=%s scope=%s arm=%s disposition=%s",
+        read.id,
+        read.scope_id,
+        disposition.variant_key,
+        disposition.disposition,
+    )
     return _load_campaign(storage, read.id, read.scope_id)
 
 
@@ -1670,6 +1813,7 @@ __all__ = [
     "campaign_stopped_short",
     "campaign_verdicts",
     "record_campaign_call",
+    "record_arm_disposition",
     "inspect_campaign_bundle",
     "running_analysis_attempt",
     "list_insights",

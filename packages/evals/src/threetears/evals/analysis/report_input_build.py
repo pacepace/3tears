@@ -89,6 +89,7 @@ from threetears.evals.analysis.report_input import (
     Aspect,
     BarRead,
     CallRead,
+    DispositionRead,
     CaseOverlap,
     Caveats,
     Contrast,
@@ -196,6 +197,7 @@ def report_input(
     excerpt: ExcerptAt = "start",
     counted: bool = False,
     call: CallRead | None = None,
+    dispositions: Sequence[DispositionRead] | None = None,
 ) -> ReportInput:
     """The report input for one campaign, read off its bundle, with its one caveat list and its first screen.
 
@@ -210,6 +212,8 @@ def report_input(
         share. An uncounted input carries none of them, so it digests as it did.
     :param call: The campaign's call as the first screen reads it; None reads the one the bundle was assembled with,
         if any.
+    :param dispositions: What was decided about each arm, as the first screen reads it; None reads those the bundle
+        was assembled with, if any.
     :return: The input.
     """
     built = _Builder(bundle).build(
@@ -217,10 +221,13 @@ def report_input(
     )
     if call is None and bundle.first_screen is not None:
         call = bundle.first_screen.call
+    if dispositions is None:
+        dispositions = bundle.first_screen.dispositions if bundle.first_screen is not None else []
     # The list is raised off the input the bundle built, and the first screen read off the list: both are copied
     # onto the input, which the models check field by field already.
     caveats = raise_caveats(built, bundle)
     value = screen(built, caveats, gate=gate_of(bundle), call=call, evidence=evidence_of(bundle))
+    value = value.model_copy(update={"dispositions": list(dispositions)})
     return built.model_copy(update={"caveat_list": caveats, "first_screen": value})
 
 
@@ -333,6 +340,7 @@ class _Builder:
         arms: list[Arm] = []
         seen: set[str] = set()
         roles = {key: arm.role for arm in bundle.arms for key in bundle.arm_keys(arm)}
+        references = {arm.variant_key for arm in bundle.arms if arm.reference}
         declared = declared_arm_names(bundle.arms)
         # The name each arm is printed by: a label a person gave as written, one code computed by the display rule.
         printed = printed_arm_labels(bundle)
@@ -376,6 +384,7 @@ class _Builder:
                     settings={"model": model, **settings},
                     reasoning_ratio=ratios.get(label),
                     identity=identity,
+                    reference=key in references,
                     **declared_name,
                 )
             )

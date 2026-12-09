@@ -784,7 +784,7 @@ def _cell_of(
     served_unrecorded: bool = False,
 ) -> PassHatKCell:
     """The cell of ``run`` for a contestant whose responses named ``served`` (and, ``served_unrecorded``, one named none)."""
-    return pass_hat_k_cell(run, profile, served=served, served_unrecorded=served_unrecorded)
+    return pass_hat_k_cell(run, profile, served=served, served_unrecorded=served_unrecorded, cuts=())
 
 
 class TestTheCellARunsAttemptsPoolUnder:

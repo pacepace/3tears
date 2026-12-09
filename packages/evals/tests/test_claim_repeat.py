@@ -165,6 +165,7 @@ async def _first(*, replayed: bool = False) -> tuple[ClaimGrade, _Search]:
         graded={},
         search=search,
         derivation=None,
+        cut=None,
     )
     assert graded.grade.claims[0].verdict == "true_ungrounded" and graded.grade.web[0].windows
     return graded.grade, search

@@ -171,6 +171,8 @@ the document, so extending one is a major. Each, and why:
   semantics of an analysis design.
 - ``ArmRole`` — which arm of a campaign every other is read against; an arm of a role an older build cannot name
   would be read against nothing, or as the control.
+- ``ArmDisposition.disposition`` — what was decided about an arm; a decision an older build cannot name would print
+  as none, so a stopped arm would read as still in play.
 - The campaign's own rules — unique aspect labels, a run in one aspect at most, floors on its aspects and each key
   once, at most one control arm and it first — are closed the same way: a minor cannot relax one, since an older
   build refuses every document it would admit (a campaign holding a run in two aspects, which strata may want, is
@@ -565,7 +567,18 @@ CORE_SCHEMA_VERSION: int = 15
 #:   at this minor under its newer-minor tolerance and keeps both fields; it never reads the new type (every read
 #:   selects by ``doc_type``), and its core reset and wipe do not reach it (a new doc type's two disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 25
+#: - **v15.26** — a result records the cut its claim tallies are counted under: ``EvalResult.claim_cut`` (a ``ClaimCut``:
+#:   the name its claim evidence records, or the cut a re-measure re-cut the cell into with each segment's unit and tags
+#:   under it; default None, left out while unset, so a result stored before it is stored byte for byte as before),
+#:   written whenever the cell's claims phase had evidence, graded or lost. The cut is part of the definition of every
+#:   per-unit reading and of every reading a host derives from a claim criterion: a run's measure-definition level
+#:   composes the cuts its cells were counted under, so runs counted under two cuts never pool, and a run holding a
+#:   claim tally with no recorded cut pools with nothing until a re-measure records it from the cell's trace.
+#:   ``MeasureReread`` gains ``cut`` (a ``CutReread``: the cut before, and the tallies it replaced), and may then read
+#:   no measure; ``MeasureRemeasure`` gains ``cuts_recorded`` and ``recut`` (left out while 0). In no identity, key, label key or digest. An
+#:   older build reads such a result under its newer-minor tolerance and keeps the field, and pools it as it always did.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 26
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -1111,7 +1124,19 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   build's edit keeps ``bars`` as stored; one that declares the schedule anew leaves it out, as any declaration not
 #:   stating it does. Declare ``bars`` once every process that ticks runs this build.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 14
+#: - **v17.15** — an exploratory campaign may name its arms, and mark one candidate as its reference:
+#:   ``CampaignArm.reference`` (default false, written only when true), at most one per campaign, first, and only on a
+#:   campaign no aspect of which declares a design. A reference orders the page and is what a blind pair read draws a
+#:   candidate against; nothing is tested against it, so an older build reading it as a plain candidate reads the
+#:   campaign as the same choice, its pages listing the arms by the labels this build names them by.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+#: - **v17.16** — a campaign records what was decided about each arm: ``EvalCampaign.dispositions`` (default empty,
+#:   written only when one is recorded), each an ``ArmDisposition`` (the arm by label and variant key; ``advanced``,
+#:   ``not_advanced`` or ``stopped``; its reason; who decided, as a call records it; the campaign's runs and the
+#:   bundle's fingerprint at the time), one per arm at most. A disposition removes no arm from any reading, so an older
+#:   build reading none reads the same campaign and the same readings, its pages leaving the decisions unsaid.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 16
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

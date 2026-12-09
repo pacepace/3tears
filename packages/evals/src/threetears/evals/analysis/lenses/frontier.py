@@ -61,6 +61,10 @@ from threetears.evals.kernel.scoring import (
     pass_hat_k_at,
     PassHatKCell,
     UnpooledReason,
+    ClaimCuts,
+    claim_cuts,
+    cut_unrecorded,
+    ordered_cuts,
     pass_hat_k_cell,
     pass_hat_k_cell_alone,
     pass_hat_k_cell_reason,
@@ -1250,6 +1254,10 @@ def _pass_hat_k_cells(
     for result in results:
         weight[result.eval_run_id] = weight.get(result.eval_run_id, 0) + 1
     holding = {result.eval_run_id for result in results if holds_host_measure(result.host_measures)}
+    by_run: dict[str, list[ResultView]] = {}
+    for result in results:
+        by_run.setdefault(result.eval_run_id, []).append(result)
+    cuts_of = {run_id: claim_cuts(by_run[run_id]) for run_id in weight}
     of_run = {
         run_id: pass_hat_k_cell(
             runs[run_id],
@@ -1257,6 +1265,7 @@ def _pass_hat_k_cells(
             served=served[run_id].served,
             served_unrecorded=served[run_id].unrecorded,
             holds_host_measures=run_id in holding,
+            cuts=cuts_of[run_id],
         )
         for run_id in weight
     }
@@ -1292,7 +1301,16 @@ def _pass_hat_k_cells(
                 reason=None if why is None else why[0],
                 detail=None
                 if why is None
-                else _cell_detail(why[1], cell, headline, runs[run_ids[0]], reference, profile),
+                else _cell_detail(
+                    why[1],
+                    cell,
+                    headline,
+                    runs[run_ids[0]],
+                    reference,
+                    profile,
+                    run_cuts=cuts_of.get(run_ids[0], frozenset()),
+                    reference_cuts=cuts_of.get(members[headline][0], frozenset()),
+                ),
                 served_models=list(cell.served),
             )
         )
@@ -1307,6 +1325,9 @@ class _CellPair(NamedTuple):
     run: EvalRun
     reference: EvalRun
     profile: HostProfile | None
+    #: The cuts the cell's run's cells were counted under, and the headline's run's (:func:`claim_cuts`).
+    run_cuts: ClaimCuts = frozenset()
+    reference_cuts: ClaimCuts = frozenset()
 
 
 def _no_recorded_context(pair: _CellPair) -> str:
@@ -1342,24 +1363,46 @@ def _other_template_digest(pair: _CellPair) -> str:
     )
 
 
+def _cuts_named(cuts: ClaimCuts) -> str:
+    """A run's recorded cuts, named."""
+    return ", ".join(cut for cut in ordered_cuts(cuts) if cut is not None)
+
+
 def _other_measure_definitions(pair: _CellPair) -> str:
-    """A cell of one run that recorded no measure definitions, or a cell whose host defined a measure otherwise."""
+    """A cell of one run that recorded no measure definitions, or no claim cut, or a cell whose host defined a measure
+    otherwise, or whose claims were cut otherwise."""
     if pair.cell.definitions_unrecorded:
+        if cut_unrecorded(pair.run_cuts):
+            return (
+                "it holds claim tallies stored before the cut they were counted under was recorded, so nothing says "
+                "which definition of its claim readings they hold; a re-measure (run_remeasure) records each cell's "
+                "cut from its trace"
+            )
         return (
             "its results hold a host measure and it recorded no definition of its host's measures, so nothing says "
             "which definition its values were read under; its host states the definitions it ran under "
             "(attest_measure_definitions), or a re-measure reads it again under the current ones"
         )
+    said: list[str] = []
     own, headline = pair.run.measure_definitions or {}, pair.reference.measure_definitions or {}
-    if not own or not headline:
+    if bool(own) != bool(headline):
         recorded, silent = ("it", "the headline's runs") if own else ("the headline's runs", "it")
-        return f"{recorded} recorded its host's measure definitions and {silent} recorded none"
-    moved = sorted(name for name in {*own, *headline} if own.get(name) != headline.get(name))
-    return (
-        f"its host defined {', '.join(moved)} otherwise than when the headline's runs were read (another definition "
-        "digest), so its values are not the headline's quantity; a re-measure reads it again under the current "
-        "definitions"
-    )
+        said.append(f"{recorded} recorded its host's measure definitions and {silent} recorded none")
+    elif moved := sorted(name for name in {*own, *headline} if own.get(name) != headline.get(name)):
+        said.append(
+            f"its host defined {', '.join(moved)} otherwise than when the headline's runs were read (another "
+            "definition digest), so its values are not the headline's quantity; a re-measure reads it again under "
+            "the current definitions"
+        )
+    if set(pair.run_cuts) != set(pair.reference_cuts):
+        mine, theirs = _cuts_named(pair.run_cuts), _cuts_named(pair.reference_cuts)
+        said.append(
+            (f"its claims were cut into units under {mine}" if mine else "its claims were cut under no cut")
+            + (f" and the headline's under {theirs}" if theirs else " and the headline's were not cut")
+            + ", so its claim readings are not the headline's quantity; a re-measure re-cuts it into its host's "
+            "current cut, where its host can re-cut it"
+        )
+    return "; and ".join(said) or "its measure definitions differ from the headline's"
 
 
 def _other_context(pair: _CellPair) -> str:
@@ -1453,6 +1496,9 @@ def _cell_detail(
     run: EvalRun,
     reference: EvalRun,
     profile: HostProfile | None,
+    *,
+    run_cuts: ClaimCuts,
+    reference_cuts: ClaimCuts,
 ) -> str:
     """Word what differs between a cell and the headline, in the field the reason was read from.
 
@@ -1466,9 +1512,11 @@ def _cell_detail(
     :param run: A run of ``cell``.
     :param reference: A run of ``headline``.
     :param profile: The host that re-derives a context, or ``None``.
+    :param run_cuts: The cuts ``run``'s cells were counted under (:func:`claim_cuts`).
+    :param reference_cuts: ``reference``'s.
     :return: The sentence.
     """
-    return _CELL_WORDINGS[field](_CellPair(cell, headline, run, reference, profile))
+    return _CELL_WORDINGS[field](_CellPair(cell, headline, run, reference, profile, run_cuts, reference_cuts))
 
 
 def _cell_pass_hat_k(

@@ -36,6 +36,7 @@ from dataclasses import dataclass, replace
 from typing import Final
 
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
+from threetears.evals.kernel.claims.cuts import counted_evidence
 from threetears.evals.kernel.claims.derived import ClaimDerivation, derive_claim_readings
 from threetears.evals.kernel.host.measures import ClaimReaderDefect
 from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedClaim
@@ -65,6 +66,7 @@ from threetears.evals.schema.completion import CompletionClient, CompletionProto
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import (
+    ClaimCut,
     CLAIM_READER_DEFECT_CHARS,
     CLAIM_TRACE_BYTES,
     ClaimCall,
@@ -180,9 +182,19 @@ def criterion_fingerprints(template: EvalTemplate, client: CompletionClient) -> 
 
 
 def grade_tally(
-    grade: ClaimGrade, evidence: ClaimEvidence, criterion: ClaimCriterion, *, derivation: ClaimDerivation | None
+    grade: ClaimGrade,
+    evidence: ClaimEvidence,
+    criterion: ClaimCriterion,
+    *,
+    derivation: ClaimDerivation | None,
+    cut: ClaimCut | None,
 ) -> ClaimTally:
     """The tally a stored grade gives, recomputed from it alone: what the cell's result stores for the criterion.
+
+    Counted under the cut the cell's result records (:func:`~threetears.evals.kernel.claims.cuts.counted_evidence`):
+    where a re-measure re-cut the cell, each claim counts toward the unit the new cut gives its segment, never the unit
+    stored on the grade, and the host's readings read the same evidence, so the engine's counts and the host's move
+    together. The grade is checked against the evidence as stored, which it graded.
 
     The grade records its ground step's loss (:attr:`ClaimGrade.ground_loss`), so a recomputed tally loses
     groundedness exactly where the grading did, and never truth. The host's readings of the grade
@@ -194,9 +206,12 @@ def grade_tally(
     :param criterion: The criterion, whose ``grounded_in`` the counts read.
     :param derivation: The host's readings of the criterion (its reader and measures), or None for a criterion no
         measure derives from. Required, so every caller says which.
+    :param cut: The cut the cell's result records (``EvalResult.claim_cut``), or None for a cell graded now, or stored
+        before cuts were, which counts under ``evidence`` as it is. Required, so every caller says which.
     :return: The tally.
     :raises ValueError: The grade does not grade ``evidence`` (another digest), its claims do not give a tally
-        (:func:`~threetears.evals.kernel.claims.readings.claim_tally`), or ``derivation`` is another criterion's.
+        (:func:`~threetears.evals.kernel.claims.readings.claim_tally`), ``derivation`` is another criterion's, or
+        ``cut`` does not place ``evidence``'s segments.
     """
     if derivation is not None and derivation.criterion != criterion.name:
         raise ValueError(
@@ -207,12 +222,22 @@ def grade_tally(
             f"claim criterion {criterion.name!r}'s grade names claim evidence {grade.claim_evidence_digest[:12]}, "
             f"and the trace stores {claim_evidence_digest(evidence)[:12]}"
         )
-    tally = claim_tally(grade, evidence, grounded_in=criterion.grounded_in, ground_loss=grade.ground_loss)
+    counted = counted_evidence(cut, evidence)
+    if counted is not evidence:
+        # Each claim counts toward the unit its segment holds under the cut; the number on the grade is the graded cut's.
+        grade = grade.model_copy(
+            update={
+                "claims": tuple(
+                    claim.model_copy(update={"unit": counted.segments[claim.segment].unit}) for claim in grade.claims
+                )
+            }
+        )
+    tally = claim_tally(grade, counted, grounded_in=criterion.grounded_in, ground_loss=grade.ground_loss)
     if derivation is None or tally.silent:
         # A silent cell has nothing for a reader to read: it carries no reading of the criterion, derived ones included.
         return tally
     try:
-        derived = derive_claim_readings(derivation, grade, evidence)
+        derived = derive_claim_readings(derivation, grade, counted)
     except ClaimReaderDefect as defect:
         # The host's code failed on a cell whose grade is paid for: the cell keeps its grade and its counts, its derived
         # readings are marked unread with the defect, and the operator sees it here; a re-measure with a fixed reader
@@ -398,6 +423,7 @@ async def grade_criterion(
     client: CompletionClient,
     graded: Mapping[str, ClaimGrade],
     derivation: ClaimDerivation | None,
+    cut: ClaimCut | None,
     truth_kept: Callable[[GradedCriterion], None] | None = None,
     search: Search | None = None,
     sink: ClaimCallSink | None = None,
@@ -418,6 +444,8 @@ async def grade_criterion(
     :param graded: The grades the cell's trace already holds from the criteria graded before this one, which the
         trace's cap counts beside this one.
     :param derivation: The host's readings of the criterion, made with every tally (:func:`grade_tally`), or None.
+    :param cut: The cut the cell's tallies are counted under (:func:`grade_tally`): None for a cell graded now, the
+        result's ``claim_cut`` for a stored one graded again.
     :param truth_kept: Told what the cell keeps if its deadline strikes in a later step: before a ground step starts,
         the grade and tally its truth step leaves, its ground step lost to the deadline (``ground_loss``
         ``deadline``), since the ground step's length grows with what the arm fetched; and before a web step starts,
@@ -445,7 +473,9 @@ async def grade_criterion(
             claim_evidence_digest=claim_evidence_digest(evidence),
             calls=(),
         )
-        return GradedCriterion(grade=grade, tally=grade_tally(grade, evidence, criterion, derivation=derivation))
+        return GradedCriterion(
+            grade=grade, tally=grade_tally(grade, evidence, criterion, derivation=derivation, cut=cut)
+        )
     checker = web_checker(criterion, client, sink=sink)
     # Each step folds its completions into a ledger it requires; the judge phase bills the calls from the client.
     ledger = RoleUsageLedger(role="judge")
@@ -492,7 +522,7 @@ async def grade_criterion(
             web,
             size=lambda grade: claim_payload_bytes(evidence, {**graded, criterion.name: grade}),
         )
-        tally = grade_tally(grade, evidence, criterion, derivation=derivation)
+        tally = grade_tally(grade, evidence, criterion, derivation=derivation, cut=cut)
         return GradedCriterion(
             grade=grade, tally=tally, ground_failure=verification.ground_failure, web_failure=failure
         )
@@ -545,6 +575,7 @@ async def grade_or_loss(
     graded: Mapping[str, ClaimGrade],
     what: str,
     derivation: ClaimDerivation | None,
+    cut: ClaimCut | None,
     truth_kept: Callable[[GradedCriterion], None] | None = None,
     search: Search | None = None,
     sink: ClaimCallSink | None = None,
@@ -564,6 +595,7 @@ async def grade_or_loss(
     :param graded: The grades the cell's trace already holds from criteria graded before this one.
     :param what: What is graded, for the log line a loss writes ("Eval run r: claim criterion c for case=k").
     :param derivation: See :func:`grade_criterion`.
+    :param cut: See :func:`grade_criterion`.
     :param truth_kept: See :func:`grade_criterion`.
     :param search: The host's search, for a criterion with a web budget (:func:`grade_criterion`). A caller refuses
         such a criterion with no search before it asks anything (the run's launch refusal), so a missing one never
@@ -583,6 +615,7 @@ async def grade_or_loss(
             client=client,
             graded=graded,
             derivation=derivation,
+            cut=cut,
             truth_kept=truth_kept,
             search=search,
             sink=sink,
@@ -641,6 +674,7 @@ async def finish_web_step(
     graded: Mapping[str, ClaimGrade],
     search: Search,
     derivation: ClaimDerivation | None,
+    cut: ClaimCut | None,
 ) -> GradedCriterion:
     """Finish the web step a stored grade lost (its ``web_loss``), and only that step.
 
@@ -659,6 +693,7 @@ async def finish_web_step(
     :param graded: The trace's other criteria's grades, which its cap counts beside this one.
     :param search: The host's search, billed by the caller.
     :param derivation: The host's readings of the criterion, made with the finished grade's tally, or None.
+    :param cut: The cut the result's tallies are counted under (``EvalResult.claim_cut``): :func:`grade_tally`.
     :return: The grade with its web step finished, and its tally.
     :raises ValueError: The grade lost no web step, the criterion declares no web budget, it would grade under another
         fingerprint than the grade's, or the grade does not grade ``evidence``.
@@ -718,7 +753,9 @@ async def finish_web_step(
         kept=grade.web,
     )
     return GradedCriterion(
-        grade=finished, tally=grade_tally(finished, evidence, criterion, derivation=derivation), web_failure=failure
+        grade=finished,
+        tally=grade_tally(finished, evidence, criterion, derivation=derivation, cut=cut),
+        web_failure=failure,
     )
 
 

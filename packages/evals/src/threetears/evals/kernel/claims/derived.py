@@ -95,8 +95,12 @@ def _frozen(value: object) -> object:
 def claim_view(grade: ClaimGrade, evidence: ClaimEvidence) -> ClaimView:
     """What a claim reader is handed of one cell's grade and claim evidence: a frozen copy of the fields it reads.
 
+    Each claim's unit is its segment's under ``evidence``, never the number stored on the grade: the two agree on a
+    cell graded under the evidence's own cut, and where a re-measure re-cut the cell, only the segment's is the new
+    cut's.
+
     :param grade: The criterion's grade of the cell.
-    :param evidence: The cell's claim evidence.
+    :param evidence: The cell's claim evidence, as graded or as re-cut.
     :return: The view.
     """
     session = evidence.session
@@ -110,7 +114,7 @@ def claim_view(grade: ClaimGrade, evidence: ClaimEvidence) -> ClaimView:
                 specific=claim.specific,
                 hedged=claim.hedged,
                 attributed=claim.attributed,
-                unit=claim.unit,
+                unit=evidence.segments[claim.segment].unit,
                 segment=claim.segment,
             )
             for claim in grade.claims

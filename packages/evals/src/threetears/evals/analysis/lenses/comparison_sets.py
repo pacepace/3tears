@@ -17,7 +17,13 @@ from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.identity import case_set_fingerprint, resolve_context_identity
 from threetears.evals.kernel.metrics import holds_host_measure
-from threetears.evals.kernel.scoring import definitions_unrecorded, remeasure_unfinished
+from threetears.evals.kernel.scoring import (
+    claim_cuts,
+    cut_unrecorded,
+    definitions_unrecorded,
+    ordered_cuts,
+    remeasure_unfinished,
+)
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.analysis.reporting import (
     _subject_id_of,
@@ -202,11 +208,14 @@ def _listed(run_ids: Iterable[str]) -> str:
 
 
 class MeasureDefinitionReading(NamedTuple):
-    """What a group's runs recorded about their host measures' definitions."""
+    """What a group's runs recorded about their measures' definitions: their host measures', and the cuts their cells
+    were counted under."""
 
-    #: Two runs recorded different definitions (``measure_definitions_differ``).
+    #: Two runs recorded different definitions, or claim tallies counted under different cuts
+    #: (``measure_definitions_differ``).
     differ: bool
-    #: A run's results hold a host measure and the run recorded no definitions (``context_incomplete``).
+    #: A run's results hold a host measure and the run recorded no definitions, or hold a claim tally that recorded
+    #: no cut (``context_incomplete``).
     silent: bool
     #: What a reader is told, or ``None`` when there is nothing to say.
     disclosure: str | None
@@ -220,7 +229,9 @@ def measure_definition_disclosure(
     Read off what each run RECORDED (``EvalRun.measure_definitions``), never the host's registry as it is today, and
     off what its results hold: a run that recorded none is named only when one of its supplied results holds a host
     measure (:func:`~threetears.evals.kernel.metrics.holds_host_measure`), since a run with no host measure has no
-    value a definition could have moved. A caller that supplies no results therefore hears of no silent run.
+    value a definition could have moved. A caller that supplies no results therefore hears of no silent run. The cuts
+    a run's cells were counted under (``EvalResult.claim_cut``) are read off its results the same way: two cuts are two
+    definitions of every claim reading, and a cell holding a claim tally whose cut was never recorded is a silence.
 
     **What it says is kept apart is what is kept apart**: the frontier's pass^k cells, and a campaign's own cells,
     where a host measure's definition is a dimension of the rig
@@ -235,6 +246,7 @@ def measure_definition_disclosure(
     :return: The reading.
     """
     recorded = [run for run in runs if run.measure_definitions]
+    cuts = {run.id: claim_cuts(results_by_run.get(run.id, ())) for run in runs}
     silent = [
         run.id
         for run in runs
@@ -243,8 +255,14 @@ def measure_definition_disclosure(
             holds_host_measures=any(
                 holds_host_measure(result.host_measures) for result in results_by_run.get(run.id, ())
             ),
+            # The host-measure silence alone: a cut never recorded is its own sentence (``uncut``).
+            cuts=(),
         )
     ]
+    uncut = sorted(run.id for run in runs if cut_unrecorded(cuts[run.id]))
+    # A run's recorded cuts; one holding an unrecorded cut is named as a silence, never counted as another cut.
+    known = {run.id: tuple(cut for cut in ordered_cuts(cuts[run.id]) if cut is not None) for run in runs}
+    recut = len({held for held in known.values() if held}) > 1
     remeasured = [run.id for run in runs if run.measure_remeasures and not remeasure_unfinished(run)]
     unfinished = [run.id for run in runs if remeasure_unfinished(run)]
     attested = [run.id for run in runs if run.measure_attestation is not None]
@@ -264,12 +282,31 @@ def measure_definition_disclosure(
             "a boundary, a pivot withholds a cell that would pool them, and the frontier reads one definition's runs. "
             "A re-measure reads a run again under the current definitions."
         )
+    if recut:
+        by_cut: dict[tuple[str, ...], list[str]] = {}
+        for run in runs:
+            if known[run.id]:
+                by_cut.setdefault(known[run.id], []).append(run.id)
+        groups = "; ".join(_listed(run_ids) for _held, run_ids in sorted(by_cut.items(), key=lambda kv: kv[1]))
+        sentences.append(
+            "The claims were cut into units in more than one way across these runs (runs counted under one cut "
+            f"together: {groups}), so their per-unit readings, and every reading a host derives from a claim "
+            "criterion, are not one quantity. They are kept apart as two definitions are. A re-measure re-cuts a run "
+            "into its host's current cut, where its host can re-cut it."
+        )
     if silent:
         sentences.append(
             f"{_listed(silent)} hold host measures and recorded no measure definitions, so nothing says which "
             "definition their values were read under. Each is a cell of its own, in pass^k and in a campaign, "
             "where it is pooled and compared with nothing. Their host states the definitions they ran under "
             "(runs_attest, coordinate measure_definition), or re-measures them (run_remeasure)."
+        )
+    if uncut:
+        sentences.append(
+            f"{_listed(uncut)} hold claim tallies stored before the cut they were counted under was recorded, so "
+            "nothing on them says which definition of the per-unit readings they hold. Each is a cell of its own, in "
+            "pass^k and in a campaign, where it is pooled and compared with nothing. A re-measure (run_remeasure) "
+            "records each cell's cut from its trace."
         )
     if attested:
         sentences.append(
@@ -287,7 +324,9 @@ def measure_definition_disclosure(
             "under two definitions and each is a cell of its own, in pass^k and in a campaign, until it is "
             "re-measured again."
         )
-    return MeasureDefinitionReading(bool(moved), bool(silent or unfinished), " ".join(sentences) or None)
+    return MeasureDefinitionReading(
+        bool(moved or recut), bool(silent or uncut or unfinished), " ".join(sentences) or None
+    )
 
 
 class _ServedModelGroupReading(NamedTuple):

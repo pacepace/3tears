@@ -191,6 +191,7 @@ PersonOperation = Literal[
     "blind_read_answer",
     "claim_read_answer",
     "campaign_record",
+    "campaign_disposition",
     "judge_case_author",
 ]
 

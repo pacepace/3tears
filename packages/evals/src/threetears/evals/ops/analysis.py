@@ -61,6 +61,7 @@ from threetears.evals.analysis.service import (
     get_analysis,
     list_insights,
     record_campaign_call,
+    record_arm_disposition,
     record_written_generation,
     report_doc_report,
     running_analysis_attempt,
@@ -79,7 +80,9 @@ from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.kernel.declaration import (
     ArmRole,
     CampaignArm,
+    ArmDisposition,
     CampaignCall,
+    Disposition,
     Margin,
     OverriddenBar,
     lever_names_of,
@@ -139,6 +142,10 @@ log = get_logger(__name__)
 #: The catalogue action that records a campaign call: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
 CAMPAIGN_RECORD_ACTION: Final[PersonOperation] = "campaign_record"
+
+#: The catalogue action that records a disposition on one arm: its ``Action`` name, and the ``operation`` the host's
+#: ``attests_person`` check is asked about.
+CAMPAIGN_DISPOSITION_ACTION: Final[PersonOperation] = "campaign_disposition"
 
 
 #: The most characters a campaign's name may hold when it is created or renamed: a qualifier beside the title code
@@ -350,12 +357,14 @@ QUESTION_DESCRIPTION = (
 
 #: What a campaign's arms are, said once.
 ARMS_DESCRIPTION = (
-    "The arms, each {label, role: control|candidate (default candidate), from_run_ids: [run id, ...], short_name?}: a "
-    "contestant stack, read from the first of its runs, each a run one of the campaign's aspects holds, all carrying "
-    "one variant key. short_name is what a page prints for the arm where space is tight (chart labels, table cells), "
-    f"at most {DECLARED_NAME_CHARS} characters and no other arm's label or short name; omitted, the page computes one "
-    "from what differs from the control. One control at most, read first. Omitted, an adopted campaign's arms are "
-    "carried and every other variant among the runs is read as a candidate."
+    "The arms, each {label, role: control|candidate (default candidate), reference?, from_run_ids: [run id, ...], "
+    "short_name?}: a contestant stack, read from the first of its runs, each a run one of the campaign's aspects "
+    "holds, all carrying one variant key. short_name is what a page prints for the arm where space is tight (chart "
+    f"labels, table cells), at most {DECLARED_NAME_CHARS} characters and no other arm's label or short name; omitted, "
+    "the page computes one from what differs from the control. One control at most, read first, on a declared "
+    "campaign only. An exploratory campaign names no control; reference: true marks one candidate as its reference "
+    "instead, listed first and drawn against by a blind pair read, with nothing tested against it. Omitted, an "
+    "adopted campaign's arms are carried and every other variant among the runs is read as a candidate."
 )
 
 #: What a campaign's aspects are, said once.
@@ -422,7 +431,8 @@ ARM_SHORT_NAMES_DESCRIPTION = (
 EXPLORATORY_DESCRIPTION = (
     "True says no aspect of the campaign declares a design: someone learning to run evals, or testing an intuition "
     "with no settled question. Its report and analysis say once that its readings confirm nothing, and each aspect's "
-    "design is inferred from its runs; it names no question, arm, floor or margin. Required when no aspect declares a "
+    "design is inferred from its runs; it names no question, floor, margin or control, and may name its arms and "
+    "mark one as its reference (arms, reference: true), which adds no test or verdict. Required when no aspect declares a "
     "design, and refused beside one. An assertion checked and never stored: a campaign is exploratory exactly while "
     "no aspect declares a design."
 )
@@ -430,8 +440,8 @@ EXPLORATORY_DESCRIPTION = (
 #: What the control run is, said once for the operation and the action.
 CONTROL_RUN_DESCRIPTION = (
     "One of the campaign's runs whose variant becomes the control arm, the stack every other is read against: its "
-    "variant key is resolved from the run, so nobody types it. Needs a declared campaign. Null clears the control; "
-    "omitted leaves it as it is."
+    "variant key is resolved from the run, so nobody types it. Needs a declared campaign; an exploratory one marks a "
+    "reference in arms instead. Null clears the control; omitted leaves it as it is."
 )
 
 #: What an aspect named beside a membership change is, said once.
@@ -471,8 +481,9 @@ class CampaignDefinition(EvalBaseModel):
 
 
 class CampaignChanges(EvalBaseModel):
-    """What an update of a campaign may change: its name, its description, its declaration and its control — each
-    only when given.
+    """What an update of a campaign may change: its name, its description, its declaration and its control, and an
+    exploratory campaign's arms (``arms``, replacing them whole, refused on a declared campaign) — each only when
+    given.
 
     Membership is not here: runs join and leave through :func:`campaign_runs_add` and :func:`campaign_runs_remove`,
     whose rules a generic update would skip. An omitted field is left as stored; ``aspects`` replaces the aspects
@@ -493,6 +504,9 @@ class CampaignChanges(EvalBaseModel):
     floors: list[dict[str, Any]] | None = Field(default=None, description=FLOORS_DESCRIPTION)
     short_names: dict[str, str | None] | None = Field(default=None, description=SHORT_NAMES_DESCRIPTION)
     arm_short_names: dict[str, str | None] | None = Field(default=None, description=ARM_SHORT_NAMES_DESCRIPTION)
+    # One description with the create's, since the action names both `campaign_arms`: on an update they are an
+    # exploratory campaign's arms, replacing those it names whole at any time, and refused on a declared campaign.
+    arms: list[dict[str, Any]] | None = Field(default=None, description=ARMS_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
     control_from_run_id: str | None = Field(default=None, min_length=1, description=CONTROL_RUN_DESCRIPTION)
 
@@ -1208,8 +1222,8 @@ def campaign_update(
     :raises ConflictError: The campaign holds a run, and the change writes its declaration or re-points or clears its
         control.
     :raises ValidationFailedError: No field is set; a design this host cannot honour, an aspect with runs or with no
-        margin; a withdrawal without ``exploratory``, or ``exploratory`` beside a design; or a control run on an
-        exploratory campaign or that the campaign does not hold.
+        margin; a withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared
+        campaign or naming a control; or a control run on an exploratory campaign or that the campaign does not hold.
     :raises LeverCoordinateError: The control run recorded no lever map, and the host's variant map disagrees with
         its own registry — whether or not the run has results.
     :raises StorageError: The write failed.
@@ -1377,6 +1391,95 @@ def campaign_record(
     )
     assert campaign.call is not None  # just recorded and re-read
     return CampaignCallLine(campaign_id=campaign.id, call=campaign.call)
+
+
+class ArmDispositionLine(EvalBaseModel):
+    """What was decided about one arm of a campaign, as stored."""
+
+    campaign_id: str
+    disposition: ArmDisposition
+
+
+def campaign_disposition(
+    host: EvalHost,
+    campaign_id: str,
+    scope_id: str,
+    *,
+    arm: str,
+    disposition: Disposition,
+    reason: str,
+    decided_by: str,
+    analysis_id: str | None = None,
+    made_by: Maker | None = None,
+    person: str | None = None,
+    model: str | None = None,
+    on_behalf_of: str | None = None,
+) -> ArmDispositionLine:
+    """Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
+
+    **Who decided** is attested as a call's is (:func:`campaign_record`): a person's disposition
+    (``made_by="person"``) is recorded only when the host attests the caller for that person, under the host's name
+    for them, and is refused (403) otherwise with nothing written; a model's names its model, and whom it acted for
+    where it did; one that says neither reads as not recorded, never as a person's.
+
+    The arm stays in every reading; the disposition is printed beside it, and flagged on every page once runs join or
+    the evidence's fingerprint moves after it (:func:`~threetears.evals.analysis.service.record_arm_disposition`). A
+    new disposition on an arm replaces that arm's earlier one and leaves the others'.
+
+    :param host: The host whose store holds the campaign.
+    :param campaign_id: The campaign.
+    :param scope_id: The scope it lives in.
+    :param arm: The arm, by the label its page shows or by its variant key.
+    :param disposition: ``advanced``, ``not_advanced`` or ``stopped``.
+    :param reason: Why, in the decider's words; required.
+    :param decided_by: Who decided, as the calling surface knows them.
+    :param analysis_id: The analysis whose report the decision was made over; None for code's readings alone.
+    :param made_by: A person or a model; None records neither.
+    :param person: Whose decision it is, a person's only, in the caller's spelling.
+    :param model: The model that decided, by id.
+    :param on_behalf_of: Who a model decided for.
+    :return: The disposition as stored.
+    :raises EvalServiceError: Status 403: a person's disposition the host does not attest the caller for; nothing is
+        written.
+    :raises NotFoundError: No campaign with that id in the scope, or no such analysis.
+    :raises ValidationFailedError: See :func:`~threetears.evals.analysis.service.record_arm_disposition`.
+    :raises ConflictError: The campaign changed while its readings were read.
+    """
+    if (made_by == "person") != (person is not None):
+        raise ValidationFailedError(
+            "a person's disposition names the person, and only a person's disposition names one",
+            remedy="record a person's disposition with person=<who decided>, or a model's with model=<its id>",
+        )
+    if made_by == "person":
+        assert person is not None
+        decided_by = attested_person(
+            host,
+            scope_id=scope_id,
+            collected_by=decided_by,
+            person=person,
+            operation=CAMPAIGN_DISPOSITION_ACTION,
+            what="arm disposition",
+            unchecked_remedy=(
+                "record the disposition as a model's (made_by=model, model=<its id>, on_behalf_of=<who it acted "
+                "for>); a host that relays people's decisions is built with attests_person=<its check>"
+            ),
+            refused_remedy="record the disposition as a caller the host attests for that person, or as a model's",
+        )
+    campaign = record_arm_disposition(
+        host,
+        campaign_id,
+        scope_id,
+        arm=arm,
+        disposition=disposition,
+        reason=reason,
+        decided_by=decided_by,
+        analysis_id=analysis_id,
+        made_by=made_by,
+        model=model,
+        on_behalf_of=on_behalf_of,
+    )
+    # Just recorded and re-read: the arm's one disposition is the one recorded last.
+    return ArmDispositionLine(campaign_id=campaign.id, disposition=campaign.dispositions[-1])
 
 
 def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archived: bool) -> CampaignLine:
@@ -2873,6 +2976,8 @@ __all__ = [
     "campaign_archive",
     "campaign_create",
     "campaign_record",
+    "campaign_disposition",
+    "ArmDispositionLine",
     "campaign_runs_add",
     "campaign_runs_remove",
     "campaign_update",

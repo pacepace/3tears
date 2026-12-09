@@ -181,11 +181,13 @@ _CAMPAIGN_UPDATABLE_FIELDS: tuple[str, ...] = (
     "floors",
     "short_names",
     "arm_short_names",
+    "arms",
 )
 
 #: The part of an update that rewrites the declaration: frozen once any aspect holds a run. ``short_names`` and
 #: ``arm_short_names`` are not in it: what a page prints for an aspect or an arm asks nothing of its runs, so each
-#: stays editable, as ``name`` does.
+#: stays editable, as ``name`` does. Nor is ``arms``, which an update writes only on an exploratory campaign, where an
+#: arm is what its pages call a variant and nothing is read against it.
 _DECLARATION_FIELDS = frozenset({"question", "aspects", "floors"})
 
 
@@ -202,7 +204,18 @@ class ArmDefinition(EvalBaseModel):
     label: str = Field(min_length=1, description="What a reader calls the arm; unique within the campaign.")
     role: ArmRole = Field(
         default="candidate",
-        description="`control`: the arm every other is read against, one at most. `candidate`: an arm read against it.",
+        description=(
+            "`control`: the arm every other is read against, one at most, on a declared campaign only. `candidate`: an "
+            "arm read against it, or on an exploratory campaign any arm."
+        ),
+    )
+    reference: bool = Field(
+        default=False,
+        description=(
+            "On an exploratory campaign, the one candidate its pages list first and read the others beside, and a "
+            "blind pair read draws against: the baseline by name, with nothing tested against it. Refused on a "
+            "declared campaign, which names a control instead."
+        ),
     )
     from_run_ids: list[str] = Field(
         min_length=1,
@@ -385,7 +398,10 @@ def create_campaign(
 
     **A campaign is declared or exploratory, and the caller says which.** It is declared when an aspect, its own or
     an adopted one, declares a design; ``exploratory=True`` says none does, and is refused beside one, as a campaign
-    declaring nothing is refused without it. An exploratory campaign names no question, arm, floor or margin.
+    declaring nothing is refused without it. An exploratory campaign names no question, floor, margin or control: each
+    is read against a design. It may name its arms, since naming what is compared claims nothing, and mark one
+    candidate as its reference (``reference``), which its pages list first and a blind pair read draws against; a
+    declared campaign marks none, and names a control instead.
 
     :param storage: The campaign store.
     :param definition: The campaign, as above.
@@ -405,7 +421,8 @@ def create_campaign(
         outside the scope, in two aspects, or of two revisions of one template in one aspect; adopts two aspects under
         one label, or a run two sources hold; names no control and gives a margin or a floor; gives a margin
         for an aspect it did not adopt, or a floor on an aspect that declares no design; says neither declared nor
-        exploratory, or both; names an arm from a run no aspect holds, from runs carrying two keys, or one an adopted
+        exploratory, or both; is exploratory and names a question, floor, margin or control, or is declared and marks
+        a reference; names an arm from a run no aspect holds, from runs carrying two keys, or one an adopted
         aspect knows under another key; or declares a design this host cannot honour.
     :raises LeverCoordinateError: An arm's run recorded no lever map, and the host's variant map disagrees with its
         own registry.
@@ -451,12 +468,13 @@ def create_campaign(
     ]
     declared = any(aspect.design is not None for aspect in aspects)
     _refuse_an_unsaid_kind(declared=declared, exploratory=exploratory)
-    if not declared and (authored.question or authored.arms or authored.floors or authored.margins):
+    if not declared and (authored.question or authored.floors or authored.margins):
         raise ValidationFailedError(
-            "an exploratory campaign declares no question, arm, floor or margin: each is read against a declared "
-            "design, and no aspect of this one declares a design",
-            remedy="declare a design on an aspect, or leave question, arms, floors and margins out",
+            "an exploratory campaign declares no question, floor or margin: each is read against a declared design, "
+            "and no aspect of this one declares a design",
+            remedy="declare a design on an aspect, or leave question, floors and margins out",
         )
+    _refuse_a_baseline_of_the_other_kind(authored.arms, declared=declared)
     adopted_labels = {aspect.label for aspect in adopted}
     floors = _floors(
         sources,
@@ -470,9 +488,7 @@ def create_campaign(
     declared_at, declared_by = _when_declared(
         sources, added=bool(authored.question) or any(a.design is not None for a in own), now=now, by=created_by
     )
-    arms = (
-        _resolve_arms(storage, scope_id, aspects, authored.arms, sources, at=now, profile=profile) if declared else []
-    )
+    arms = _resolve_arms(storage, scope_id, aspects, authored.arms, sources, at=now, profile=profile, declared=declared)
     _hold_relative_terms_to_a_control(
         has_control=any(arm.role == "control" for arm in arms),
         declared=own,
@@ -849,20 +865,27 @@ def _resolve_arms(
     *,
     at: str,
     profile: HostProfile,
+    declared: bool,
 ) -> list[CampaignArm]:
     """The arms a create names, each addressed from its runs, held to the arms its adopted aspects already name.
 
     An arm named here that is a source's arm keeps the source's ``named_at``: naming it again changes nothing that
     was read against it. It keeps the source's ``short_name`` too, unless it declares its own. Every other arm named
-    here is named ``at``.
+    here is named ``at``. A source's reference stays the reference only where this campaign is exploratory and names
+    none of its own: a reference orders an exploratory page and nothing reads it, so a declared campaign adopting a
+    screen names its control instead, and a create naming its own reference has chosen another baseline.
 
     :raises ValidationFailedError: An arm's run is in no aspect, its runs carry two keys, or an adopted aspect names
         an arm of the same label or role under another key; or two adopted aspects disagree about one.
     """
     holder = {run_id: aspect.label for aspect in aspects for run_id in aspect.run_ids}
     named = [_arm_from_runs(storage, scope_id, arm, holder, at=at, profile=profile) for arm in defined]
+    keeps_reference = not declared and not any(arm.reference for arm in named)
     for source in sources:
-        for other in source.arms:
+        for adopted in source.arms:
+            other = (
+                adopted if keeps_reference or not adopted.reference else adopted.model_copy(update={"reference": False})
+            )
             index, same = next(
                 (
                     (index, arm)
@@ -894,7 +917,36 @@ def _resolve_arms(
                     kept["short_name"] = other.short_name
                 if kept:
                     named[index] = same.model_copy(update=kept)
-    return sorted(named, key=lambda arm: arm.role != "control")
+    return sorted(named, key=lambda arm: not (arm.role == "control" or arm.reference))
+
+
+def _refuse_a_baseline_of_the_other_kind(arms: Sequence[ArmDefinition], *, declared: bool) -> None:
+    """Refuse a control on an exploratory campaign, and a reference on a declared one: each kind names its baseline by
+    one word.
+
+    A control is what a declared campaign's contrasts, margins and floors are read against. An exploratory campaign's
+    aspects declare no design, so none is read against anything, and a control there would read the campaign as a
+    change its pages could not show; its reference names the baseline and nothing more.
+
+    :param arms: The arms as the caller names them.
+    :param declared: Whether the campaign the write leaves declares a design.
+    :raises ValidationFailedError: A control on an exploratory campaign, or a reference on a declared one.
+    """
+    if not declared and (control := next((arm for arm in arms if arm.role == "control"), None)):
+        raise ValidationFailedError(
+            f"arm {control.label!r} is named the control, and an exploratory campaign has no control: no aspect of it "
+            "declares a design, so nothing would be read against it",
+            remedy=(
+                "mark the arm as the reference instead (role candidate, reference: true), which lists it first and is "
+                "what a blind pair read draws against; or declare a design on an aspect"
+            ),
+        )
+    if declared and (reference := next((arm for arm in arms if arm.reference), None)):
+        raise ValidationFailedError(
+            f"arm {reference.label!r} is marked the reference, and the campaign declares a design: a declared "
+            "campaign reads its arms against a control",
+            remedy="name the arm the control (role control) and leave reference out",
+        )
 
 
 def _one_arm(arm: CampaignArm, other: CampaignArm) -> bool:
@@ -941,6 +993,7 @@ def _arm_from_runs(
     return CampaignArm(
         label=defined.label,
         role=defined.role,
+        reference=defined.reference,
         variant_key=first.key,
         levers=first.levers,
         identity_version=first.identity_version,
@@ -1104,8 +1157,10 @@ def update_campaign(
     """Amend a campaign's name, description, declaration or control.
 
     Only ``name``, ``description``, ``question``, ``aspects`` (:class:`AspectDefinition`, replacing the aspects whole),
-    ``floors``, ``short_names`` (an aspect's label to what a page prints for it, or null to print the label) and
-    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one) may be named, and an unrecognised key is refused rather than ignored. A write of the declaration —
+    ``floors``, ``short_names`` (an aspect's label to what a page prints for it, or null to print the label),
+    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one) and, on an
+    exploratory campaign, ``arms`` (:class:`ArmDefinition`, replacing its named arms whole) may be named, and an
+    unrecognised key is refused rather than ignored. A write of the declaration —
     ``question``, ``aspects`` or ``floors`` — is stamped with ``updated_by`` and dated now, and every aspect it
     declares is dated now too; the declaration gate runs here exactly as it does at creation.
 
@@ -1122,8 +1177,13 @@ def update_campaign(
     update reaches the aspects only while the campaign holds none. A declared aspect declares its margin.
 
     **Withdrawing the declaration is said, not implied.** Aspects none of which declares a design leave the campaign
-    exploratory only beside ``exploratory=True``, which also clears its question, floors and arms; and
-    ``exploratory=True`` is refused beside a design, and on a declared campaign this update leaves declared.
+    exploratory only beside ``exploratory=True``, which also clears its question, floors and arms (its control among
+    them); and ``exploratory=True`` is refused beside a design, and on a declared campaign this update leaves declared.
+
+    **An exploratory campaign names its arms here, at any time** (``arms``): labels, short names and at most one
+    reference, each addressed from a run one of its aspects holds, as at creation. Nothing is read against them, so
+    the freeze that holds a declaration once runs join does not hold them. A declared campaign's arms are its
+    declaration, named at creation, and ``arms`` is refused on one.
 
     **The control is named here too** (``control_from_run_id``, resolved as :func:`set_campaign_control` resolves it)
     and ``clear_control`` clears it. Either needs a declared campaign — as this update leaves it.
@@ -1144,7 +1204,8 @@ def update_campaign(
         names a control where one is already named (:func:`_refuse_frozen_declaration`).
     :raises ValidationFailedError: Nothing to change, a field that is not updatable, an aspect holding runs, a floor
         on an undeclared aspect, a declaration this host cannot honour; a
-        withdrawal without ``exploratory``, or ``exploratory`` beside a design; or a control named beside
+        withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared campaign, beside
+        ``arm_short_names``, naming a control, or addressed from a run no aspect holds; or a control named beside
         ``clear_control``, on an exploratory campaign, or from a run the campaign does not hold.
     :raises LeverCoordinateError: ``control_from_run_id``'s run recorded no lever map, and the host's variant
         map disagrees with its own registry.
@@ -1220,6 +1281,21 @@ def update_campaign(
             "it would not be",
             remedy="withdraw the declaration with it (aspects that declare no design), or leave exploratory out",
         )
+    if "arms" in updates:
+        if declared:
+            raise ValidationFailedError(
+                f"campaign '{campaign_id}' declares a design, and a declared campaign's arms are its declaration, "
+                "named when it is created",
+                remedy=(
+                    "name its control with control_from_run_id, and give its arms short names with arm_short_names; "
+                    "or create a campaign that adopts these aspects (aspects_from) and names the arms"
+                ),
+            )
+        if "arm_short_names" in updates:
+            raise ValidationFailedError(
+                "the update both names the arms and names them short (arm_short_names)",
+                remedy="give each arm its short_name in arms, and leave arm_short_names out",
+            )
     arms = list(campaign.arms)
     if not declared and not campaign.exploratory and not exploratory:
         # A declaration is what an analysis of the campaign is judged against, and un-declaring one turns every
@@ -1230,9 +1306,20 @@ def update_campaign(
             remedy="send exploratory: true with it to withdraw the declaration, or keep a design on an aspect",
         )
     if not declared:
-        question, floors, arms = "", [], []
+        question, floors = "", []
+        if not campaign.exploratory:
+            # Withdrawing the declaration takes its control with it: an exploratory campaign reads nothing against one.
+            arms = []
         if writes:
             writes = writes | {"question"}
+    if "arms" in updates:
+        try:
+            defined = [ArmDefinition.model_validate(item) for item in updates["arms"]]
+        except (ValidationError, TypeError) as e:
+            raise ValidationFailedError(f"invalid campaign update: {e}", remedy=SCHEMA_REMEDY) from e
+        _refuse_a_baseline_of_the_other_kind(defined, declared=False)
+        arms = _resolve_arms(storage, scope_id, aspects, defined, (), at=now, profile=profile, declared=False)
+        changes["arms"] = arms
     if "arm_short_names" in updates:
         arms = _named_arms(arms, arm_names)
         changes["arms"] = arms
@@ -1266,7 +1353,10 @@ def update_campaign(
                         else "declares nothing"
                     )
                     + ". A control is the reference point of a comparison, so there is nothing for it to reference",
-                    remedy="declare a design on an aspect in the same update, or leave control_from_run_id out",
+                    remedy=(
+                        "mark the arm as the campaign's reference instead (arms, with reference: true on it), or "
+                        "declare a design on an aspect in the same update"
+                    ),
                 )
         else:
             held = campaign.model_copy(update={"aspects": aspects})

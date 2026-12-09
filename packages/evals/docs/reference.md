@@ -211,7 +211,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`CORE_RESET_DOC_TYPES`** · constant (frozenset) · Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - **`CORE_SCHEMA_MINOR`** · *host contract* · constant (int) · The core minor this build writes within `CORE_SCHEMA_VERSION`.
-  <br>`= 25`
+  <br>`= 26`
 - **`CORE_SCHEMA_VERSION`** · *host contract* · constant (int) · The core version this build writes. Every bump is a baseline reset, appends one line here and moves `CORE_BASELINE_VERSION` with it.
   <br>`= 15`
 - **`COST_CAP_ORIGINS`** · *host contract* · constant (tuple) · The values of `CostCapOrigin` this build knows, in the order its readers list them.
@@ -224,7 +224,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`DURABLE_DOC_TYPES`** · constant (frozenset) · What people author, by `doc_type`: the `durable` entries of `DOC_TYPE_FACTS`, derived as `CORE_DOC_TYPES` is.
 - **`DURABLE_SCHEMA_MINOR`** · *host contract* · constant (int) · The durable minor this build writes within `DURABLE_SCHEMA_VERSION`, under the core's minor rules.
-  <br>`= 14`
+  <br>`= 16`
 - **`DURABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The durable version this build writes.
   <br>`= 17`
 - **`EVAL_DOC_TYPES`** · constant (tuple) · Every `doc_type` the engine writes — the set the operator wipe sweeps.
@@ -281,6 +281,7 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
 - **`ActionSeam`** · protocol · A kind's synchronous tools, as the cassette lane records and replays them.
 - **`AdmissionRefusedError`** · *host contract* · exception · A launch refused because it would admit more unfinished runs than the process may hold (status 429).
 - **`AdmittedCall`** · dataclass · A planned call its budget admitted, at the ceiling it was priced at.
+- **`ArmDisposition`** · *host contract* · model · What was decided about one arm of a campaign, why, by whom, and the evidence it was read against.
 - **`Aspect`** · model · One part of what a campaign asks, read on its own runs: its template, its margin, its design and its runs.
 - **`AspectDesign`** · *host contract* · model · What one aspect of a campaign set out to vary and hold itself to — the declaration, one aspect's worth.
 - **`AuthoredJudgeCase`** · model · A calibration case written by hand: an output, the criterion it is judged on, and the verdict it must get.
@@ -348,6 +349,8 @@ The engine's kernel: the behaviour every other package runs on, over the shapes 
 
 - **`AuthoredVerdict`** · type alias · An expected verdict as its author states it: a score on the criterion's scale (1-5 ordinal; 1 pass, 0 fail), or `"pass"` / `"fail"` on a pass/fail criterion.
   <br>`Annotated[int, Field(strict=True)] | Literal['pass', 'fail']`
+- **`Disposition`** · *host contract* · literal · What a person or a model decided about one arm of a campaign.
+  <br>`'advanced'` | `'not_advanced'` | `'stopped'`
 - **`MeritAxis`** · literal · The merit axes a measure can serve.
   <br>`'quality'` | `'cost'` | `'latency'` | `'reliability'`
 - **`ToolWrap`** · type alias · What the action seam is handed: maps the candidate's tools, by name, to the tools it should use — each declared recorded tool wrapped for the cassette run, every other one unchanged.
@@ -435,7 +438,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`CompletionRole`** · *host contract* · literal · The apparatus roles the engine asks a host for a completion client in.
   <br>`'judge'` | `'simulator'` | `'analysis'` | `'variation'` | `'proposer'` | `'analyst'`
 - **`PersonOperation`** · *host contract* · literal · The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
-  <br>`'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'judge_case_author'`
+  <br>`'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'campaign_disposition'` | `'judge_case_author'`
 
 **Constants**
 
@@ -668,7 +671,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 **Constants**
 
 - **`CELL_MODEL_VERSION`** · *host contract* · constant (int) · The cell model this module implements, stamped onto every analysis generated under it (`GenerationProvenance.cell_model_version`).
-  <br>`= 15`
+  <br>`= 16`
 - **`DECLARED_NAME_CHARS`** · *host contract* · constant (int) · The most characters a declared display name holds: an aspect's short name, a goal check's name, a stratum's name.
   <br>`= 32`
 - **`GOAL_CHECK`** · *host contract* · constant (str) · What a page calls a goal check its template names nothing and whose expression names no subject a reader can read (`_check_subject`): numbered where an aspect reads several such.
@@ -816,6 +819,8 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
   <br>`await_job(host: OpsHost, started: JobsStarted, scope_id: str) -> list[JobStatus]`
 - **`campaign_create`** · function · Create a campaign over runs already in the scope, declared as it is created when the definition says so.
   <br>`campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: str, *, created_by: str) -> CampaignLine`
+- **`campaign_disposition`** · *host contract* · function · Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
+  <br>`campaign_disposition(host: EvalHost, campaign_id: str, scope_id: str, *, arm: str, disposition: Disposition, reason: str, decided_by: str, analysis_id: str | None = None, made_by: Maker | None = None, person: str | None = None, model: str | None = None, on_behalf_of: str | None = None) -> ArmDispositionLine`
 - **`campaign_export`** · *host contract* · function · Assemble one campaign's closure, read-only: the documents, the profile declaration and the manifest a writer case is minted from.
   <br>`campaign_export(host: EvalHost, scope_id: str, campaign_id: str, *, built_by: str | None, paged: bool = False, after_doc_type: str | None = None, after_document_id: str | None = None, max_bytes: int | None = None) -> CampaignExport`
 - **`campaign_record`** · *host contract* · function · Record a call on a campaign — the arm decided, why, who made it, and each broken floor and missed bar it overrides.
@@ -1098,6 +1103,8 @@ Everything the engine knows about one consuming product.
 | `tool_actions` | `ToolActionReader \| None` | `None` | How a goal check learns which actions a tool has, so a misspelled one is refused at authoring. |
 | `measure_rereader` | `MeasureRereader \| None` | `None` | How this host reads a stored result's measures again under its current definitions. See `MeasureRereader`. |
 | `claim_readers` | `Mapping[str, ClaimReader]` | `dict()` | How this host reads each claim criterion's grade into its own readings of it, by criterion name. See `ClaimReader`. |
+| `claim_cuts` | `frozenset[str]` | `frozenset()` | PROVISIONAL. The names of the cuts this host's kinds cut claim evidence under today (`ClaimEvidence.segmentation`): more than one where two kinds cut differently (live cells, witnessed journals). |
+| `claim_recut` | `ClaimRecutter \| None` | `None` | PROVISIONAL. How this host cuts a stored cell's claim evidence again under one of its current cuts, from its trace. See `ClaimRecutter`. |
 | `kinds` | `tuple[KindContract, ...]` | `()` | What each candidate kind's runs carry beyond the engine's own fields: its overlays and its spec. |
 | `listing_elisions` | `frozenset[str]` | `frozenset()` | Paths inside `EvalRun.host_payload` that a read LISTING many runs leaves out. |
 | `release_label` | `str \| None` | `None` | The `label` sweepable whose value names the BUILD of the product that ran — an app version. |
@@ -1286,7 +1293,7 @@ Its top-level fields, in declaration order; each one's type is described in the 
 | `arm_mechanisms` | `list[ArmMechanismReading]` | `[]` | Each arm's mean of every covariate read as an observed mechanism (today the candidate's reasoning share, `reasoning_ratio`), sorted by arm then covariate. |
 | `arm_served_models` | `list[ArmServedModel]` | `[]` | Which model the provider's responses named as having answered each arm's candidate calls, sorted by arm. |
 | `arm_production_footings` | `dict[str, PooledProductionFooting]` | `{}` | Arm (variant key) -> what each of its runs set away from the subject's production configuration, read off the host's sweepable declarations: `runs` maps run id -> that run's footing (`moved` with levels, `unchecked`, `held`; null for a run nobody could check). |
-| `cell_model_version` | `int` | `15` | Which definition of a cell produced `cells`. |
+| `cell_model_version` | `int` | `16` | Which definition of a cell produced `cells`. |
 | `host_declarations_digest` | `str` | required | sha256 of the host's declared sweepables (each one's name, role, blank rule and whether it is a dimension of the rig, `Sweepable.rig_dimension`) and world dimension names — the declarations that partition observations into apparatus classes and arms (`host_declarations_digest`). |
 | `cells` | `list[Cell]` | `[]` | Every (variant, apparatus class) that any observation landed in, with how many observations pooled there and over how many cases and repeats per case. |
 | `variant_index` | `list[VariantIndexEntry]` | `[]` | One entry per keyed variant — the variant key and the resolved lever map it was digested from. |
@@ -1568,10 +1575,11 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | Action | Class | Parameters | Description |
 |---|---|---|---|
 | `campaign_create` | `write` | `name`, `subject_id`, `behavior`, `description?`, `question?`, `campaign_arms?`, `aspects?`, `floors?`, `margins?`, `aspects_from?`, `exploratory?` | Create a campaign: one question asked of its arms, measured on one or more aspects. |
-| `campaign_update` | `write` | `campaign_id`, `name?`, `description?`, `question?`, `aspects?`, `floors?`, `short_names?`, `arm_short_names?`, `exploratory?`, `control_from_run_id?` | Rename or redescribe a campaign, or declare, amend or withdraw its declaration before its first run. |
+| `campaign_update` | `write` | `campaign_id`, `name?`, `description?`, `question?`, `aspects?`, `floors?`, `short_names?`, `arm_short_names?`, `campaign_arms?`, `exploratory?`, `control_from_run_id?` | Rename or redescribe a campaign, or declare, amend or withdraw its declaration before its first run. |
 | `campaign_runs_add` | `write` | `campaign_id`, `run_ids`, `aspect?` | Put runs in a campaign's aspect — runs launched after it was created, or measured on their own first. |
 | `campaign_runs_remove` | `write` | `campaign_id`, `run_ids`, `aspect?` | Take runs out of a campaign; the runs and their results stay, in any other campaign too. |
 | `campaign_record` | `write` | `campaign_id`, `arm`, `call_reason?`, `floors_overridden?`, `bars_overridden?`, `analysis_id?`, `made_by?`, `person?`, `call_model?`, `on_behalf_of?` | Record a call on a campaign: the arm decided, why, who made it, and each warning it overrides. |
+| `campaign_disposition` | `write` | `campaign_id`, `arm`, `disposition`, `disposition_reason`, `analysis_id?`, `made_by?`, `person?`, `call_model?`, `on_behalf_of?` | Record what was decided about one arm: advanced, not advanced or stopped, why, and who decided. |
 | `analysis_generate` | `spend`, job | `campaign_id`, `model?` | Write a campaign's report with the analyst and the report editor (paid model turns), as a job to poll. |
 | `analysis_estimate` | `read` | `campaign_id`, `model?` | State the report budget a campaign's analysis generation would be held to, without spending. |
 | `judge_second` | `spend`, job | `run_id`, `second_judge_model`, `second_judge_config_ids?`, `second_judge_temperature?`, `result_ids?`, `sample_fraction?`, `sample_seed?` | Ask a second judge to score a seeded share of a finished run's judged results, as a job; read agreement. |
@@ -1649,13 +1657,13 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | Parameter | Type | Description |
 |---|---|---|
 | `analysis_id` (on `analysis_archive`, `analysis_delete`) | `string` | A stored analysis's id, as analyses_list names it. |
-| `analysis_id` (on `campaign_record`, `writer_case_mint`) | `string` or `null` | A stored analysis's id, as analyses_list names it. |
+| `analysis_id` (on `campaign_record`, `campaign_disposition`, `writer_case_mint`) | `string` or `null` | A stored analysis's id, as analyses_list names it. |
 | `answer_reason` | `string` | The person's own words for the answer, where given. |
 | `apparatus_settings` | `object` or `null` | Host-declared apparatus values to set the runs' rig up with, by apparatus dimension (e.g. who sits in an adjudicator's seat) — each a string, a bool or a number, and one the template's kind reads; refused otherwise. Recorded on every run and part of its measurement context, so one template can be compared at two. |
 | `apply` | `boolean` | Store the re-graded check verdicts, and settle claim criteria still pending from their stored grade at no cost; false (the default) reports and writes nothing. A result with judged dims whose judging failed or claim criteria it lost is refused, since grading them again spends and this action makes no model call: apply with judges=false to store the checks alone. |
 | `archive_reason` | `string` or `null` | Why the record is archived (an analysis shown false or superseded, a writer case that can no longer measure anything); cleared on restore. |
 | `archived` | `boolean` | The state to set: true retires the record, false restores it. |
-| `arm` | `string` | The decided arm, by the label the campaign's page shows it under or by its variant key. |
+| `arm` | `string` | The arm decided about, by the label the campaign's page shows it under or by its variant key. |
 | `arm_schedule` | `'interleaved'` \| `'sequential'` \| `'concurrent'` or `null` | How the arms share time and provider capacity. interleaved (the default): every arm at once, their cases taken in turn case by case under one width shared by the launch, which costs nothing and absorbs a provider's bad minute across every arm. sequential: one arm after another. concurrent: every arm side by side at its own width, the fastest, loading the providers with every arm at once, so one arm can take a provider's rationing. Latency under test runs the arms sequential and takes no other. Recorded on every run. |
 | `arm_short_names` | `object` or `null` | A named arm's label to its short name, what a page prints for it where space is tight (at most 32 characters, no other arm's label or short name), or to null to let the page compute one. An arm not named keeps its own. Editable once runs have joined, since it changes nothing any run measures. |
 | `arms` | array of `object` | The arms, in the order they launch and take their turns: each {model, label?, overlays?, apparatus_settings?, judge_model?, simulator_model?} — its own model and what it sets differently from its siblings. |
@@ -1669,13 +1677,14 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `baseline_run_id` | `string` | The run read as the baseline (A), as runs_list names it. |
 | `behavior` | `string` | Which aspect of the subject is under test. |
 | `built_by` | `string` or `null` | Provenance: the module:callable this host's profile comes from, recorded in the profile as built_by. The mint never imports it; its operator names the factory (--host). Omitted, the profile names none. |
-| `call_model` | `string` or `null` | The model that made the call, by id; a model's call only. |
+| `call_model` | `string` or `null` | The model that decided, by id; a model's decision only. |
 | `call_reason` | `string` | Why the call was made, in the decider's words. |
-| `campaign_arms` | array of `object` | The arms, each {label, role: control\|candidate (default candidate), from_run_ids: [run id, ...], short_name?}: a contestant stack, read from the first of its runs, each a run one of the campaign's aspects holds, all carrying one variant key. short_name is what a page prints for the arm where space is tight (chart labels, table cells), at most 32 characters and no other arm's label or short name; omitted, the page computes one from what differs from the control. One control at most, read first. Omitted, an adopted campaign's arms are carried and every other variant among the runs is read as a candidate. |
+| `campaign_arms` (on `campaign_create`) | array of `object` | The arms, each {label, role: control\|candidate (default candidate), reference?, from_run_ids: [run id, ...], short_name?}: a contestant stack, read from the first of its runs, each a run one of the campaign's aspects holds, all carrying one variant key. short_name is what a page prints for the arm where space is tight (chart labels, table cells), at most 32 characters and no other arm's label or short name; omitted, the page computes one from what differs from the control. One control at most, read first, on a declared campaign only. An exploratory campaign names no control; reference: true marks one candidate as its reference instead, listed first and drawn against by a blind pair read, with nothing tested against it. Omitted, an adopted campaign's arms are carried and every other variant among the runs is read as a candidate. |
+| `campaign_arms` (on `campaign_update`) | array of `object` or `null` | The arms, each {label, role: control\|candidate (default candidate), reference?, from_run_ids: [run id, ...], short_name?}: a contestant stack, read from the first of its runs, each a run one of the campaign's aspects holds, all carrying one variant key. short_name is what a page prints for the arm where space is tight (chart labels, table cells), at most 32 characters and no other arm's label or short name; omitted, the page computes one from what differs from the control. One control at most, read first, on a declared campaign only. An exploratory campaign names no control; reference: true marks one candidate as its reference instead, listed first and drawn against by a blind pair read, with nothing tested against it. Omitted, an adopted campaign's arms are carried and every other variant among the runs is read as a candidate. |
 | `campaign_behavior` | `string` | What the sweep's campaign measures. |
 | `campaign_description` | `string` | The sweep's campaign's description. |
 | `campaign_filter` | `string` or `null` | List only the insights this campaign's analyses minted, by id; omitted lists every campaign's. |
-| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `campaign_disposition`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `bars_propose`) | `string` or `null` | The baseline campaign, as campaigns_list names it; or name schedule instead. |
 | `campaign_name` | `string` | The campaign every arm's run joins as it is created. It is created exploratory, since a sweep takes no design; declare one with campaign_create, an aspect over the sweep's run_ids and arms from from_run_ids. |
@@ -1697,7 +1706,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `column_factor` | `string` | The coordinate the columns are; a pooled ranking across the rows is checked for reversal on it. |
 | `condition_filter` | `'ok'` \| `'candidate_fail'` \| `'infra_exclude'` or `null` | List only results in this condition: ok (delivered, scored), candidate_fail (scored as a hard fail) or infra_exclude (a harness fault, in no aggregate). |
 | `confirm` | `string` | Must echo the id of what is destroyed, exactly. |
-| `control_from_run_id` | `string` or `null` | One of the campaign's runs whose variant becomes the control arm, the stack every other is read against: its variant key is resolved from the run, so nobody types it. Needs a declared campaign. Null clears the control; omitted leaves it as it is. |
+| `control_from_run_id` | `string` or `null` | One of the campaign's runs whose variant becomes the control arm, the stack every other is read against: its variant key is resolved from the run, so nobody types it. Needs a declared campaign; an exploratory one marks a reference in arms instead. Null clears the control; omitted leaves it as it is. |
 | `coordinate` | `'served_model'` \| `'measure_definition'` | Which coordinate of the runs' identity is stated: measure_definition (what each host measure counted when the runs' values were read) or served_model (the model that answered their candidate calls). No other coordinate is stated after the fact. |
 | `criteria` | array of `string` or `null` | Criteria, by dimension name; omitted takes every dimension a result was judged on. |
 | `criterion` | `string` | The rubric dimension's name on that template. |
@@ -1708,9 +1717,11 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `description` (on `campaign_update`) | `string` or `null` | A longer description of the campaign. |
 | `dev_set` | `string` | The set the cases a change is tuned on join. |
 | `dim_filter` | `string` or `null` | List only the configs asking for this dimension. |
+| `disposition` | `'advanced'` \| `'not_advanced'` \| `'stopped'` | What was decided: advanced (it goes on), not_advanced (no further spend; its readings stay), or stopped (halted). An arm adopted is the campaign's call (campaign_record). |
+| `disposition_reason` | `string` | Why the arm was decided so, in the decider's words, with the figure it was decided on. |
 | `draft_by` | `string` or `null` | The model whose drafted label the person confirmed, by id: recorded as a confirmed draft, kept apart from the person's own labels and never counted as one. Omitted: the person's own label. |
 | `expected` | `integer` or `'pass'` \| `'fail'` | The verdict the output must get: 'pass' or 'fail' (or 1 / 0) on a pass/fail dimension, a score from 1 to 5 on an ordinal one. Refused, naming both, when the dimension's scale cannot hold it. |
-| `exploratory` | `boolean` | True says no aspect of the campaign declares a design: someone learning to run evals, or testing an intuition with no settled question. Its report and analysis say once that its readings confirm nothing, and each aspect's design is inferred from its runs; it names no question, arm, floor or margin. Required when no aspect declares a design, and refused beside one. An assertion checked and never stored: a campaign is exploratory exactly while no aspect declares a design. |
+| `exploratory` | `boolean` | True says no aspect of the campaign declares a design: someone learning to run evals, or testing an intuition with no settled question. Its report and analysis say once that its readings confirm nothing, and each aspect's design is inferred from its runs; it names no question, floor, margin or control, and may name its arms and mark one as its reference (arms, reference: true), which adds no test or verdict. Required when no aspect declares a design, and refused beside one. An assertion checked and never stored: a campaign is exploratory exactly while no aspect declares a design. |
 | `export_after_case_id` | `string` or `null` | The previous page's page.next_after_case_id, beside export_after_run_id: read the page of that run that starts after this case of it; omitted starts at the run after it. |
 | `export_after_doc_type` | `string` or `null` | The previous page's next_after_doc_type; omitted for the first page. |
 | `export_after_document_id` | `string` or `null` | The previous page's next_after_document_id, named with export_after_doc_type. |
@@ -1744,7 +1755,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `launch_group_filter` | `string` or `null` | Only the calls one launch's case generation made; its runs carry this id. |
 | `launched_run_ids` | array of `string` or `null` | The runs the estimated launch made (the run ids its launch job names, as run_ids), with predicted_cost: each predicted cell then says how many of its observations came from other runs. |
 | `limit` | `integer` | The most rows to return, up to 200. |
-| `made_by` | `'person'` \| `'model'` or `null` | Who made the call: a person (name them in person; the host must vouch that you relay their call) or a model (name it in call_model). Omitted records neither, and the call never reads as a person's. |
+| `made_by` | `'person'` \| `'model'` or `null` | Who decided: a person (name them in person; the host must vouch that you relay their decision) or a model (name it in call_model). Omitted records neither, and the decision never reads as a person's. |
 | `margins` | `object` | An adopted aspect's label to its margin, in points of a 0-100 pass rate, more than 0 and less than 100: a margin declared at adoption, carrying the time it was added. |
 | `max_cost_usd` | `number` or `null` | A per-run cost cap in dollars, at or below the host's ceiling; it can only lower that ceiling, and a value above it is refused. |
 | `max_metered_calls` | `integer` or `null` | A per-run metered-call ceiling, at or below the host's; it can only lower that ceiling. None inherits the host's. |
@@ -1761,14 +1772,14 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `name` (on `campaign_update`) | `string` or `null` | The campaign's name, as an operator reads it in a list: at most 32 characters. Put the detail (the arms, the round, the case count) in question or description, never in the name. |
 | `note` | `string` | Why the output must get that verdict, in the author's words. |
 | `offset` | `integer` | Skip this many rows; the previous page's next_offset. |
-| `on_behalf_of` | `string` or `null` | Who the model made the call for; a model's call only. |
+| `on_behalf_of` | `string` or `null` | Who the model decided for; a model's decision only. |
 | `output` | `string` | The output under review, as the judge reads it. |
 | `overlays` | `object` or `null` | The knobs this launch turns on the template's kind, by field. |
 | `pairwise_job` | `string` or `null` | The completed writer_pairwise job over this candidate, whose report is the primary reading; without one the read never promotes. |
 | `part` | `'record'` \| `'judge'` \| `'spans'` | Which part of the stored trace to return: record (the output the kind stored, its call ledger and end state, beside the result), judge (what the judge was sent) or spans (the stored spans). |
 | `per_stratum` | `object` or `null` | The claims planned per stratum, fixed now; a stratum left out plans none. |
 | `person` (on `result_rate_person`, `blind_read_answer`, `label_queue_rate`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
-| `person` (on `campaign_record`, `judge_case_author`) | `string` or `null` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
+| `person` (on `campaign_record`, `campaign_disposition`, `judge_case_author`) | `string` or `null` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `planned_items` | `integer` or `null` | The items the preference is read over, fixed now; omitted is all, up to 30. |
 | `predicted_cost` | `object` or `null` | A cost pivot's plan: the structured result launch_estimate returned before these runs. The cell at each priced arm's model and template then shows its predicted cost beside the cost observed. |
 | `prefer` | `'A'` \| `'B'` \| `'tie'` or `null` | Of an item showing two outputs: the better slot, or tie. |

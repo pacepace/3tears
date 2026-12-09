@@ -2125,6 +2125,32 @@ relays that person's call, under the name you return, and is refused (403) with 
 that says neither is stored as every call before the field was, and reads as made by nobody recorded: never as a
 person's. The call, a campaign's listing (`CampaignLineCall`) and the command line's JSON carry all three.
 
+### Recording what was decided about each arm
+
+A screen ends with a decision about each arm, not one winner. `campaign_disposition` (the operation, and the action of
+the same name, which needs write permission) records one: an arm `advanced`, `not_advanced` (no further spend; its
+readings stay) or `stopped`, with a reason, on a declared or an exploratory campaign.
+
+```python
+from threetears.evals.ops import campaign_disposition
+
+campaign_disposition(
+    host, campaign_id, scope_id,
+    arm="careful", disposition="stopped", decided_by="brooks",
+    reason="Leaked a field in 3 of 40 cases (0.075).",
+)
+```
+
+It is stored on the campaign (`ArmDisposition`, `EvalCampaign.dispositions`) with who decided, attested exactly as a
+call's maker is (the action's `made_by`, `person`, `call_model` and `on_behalf_of`), and with the evidence it was read
+against: the campaign's runs and its bundle's fingerprint, read as a call reads them (over `analysis_id` where given,
+which must be the campaign's report). One per arm: a new one on an arm replaces that arm's earlier one and leaves the
+others'. It removes nothing: every arm stays in every table, and the campaign page prints a table of what was decided
+about each arm, flagged `evidence moved since` once a run joins or the evidence changes after the decision, which is how
+a wrong stop is caught. An arm the campaign does not have, and a blank reason, are refused. An arm adopted is the
+campaign's call (`campaign_record`), never a disposition; where the call is the later decision on an arm, the table
+reads it as adopted.
+
 ### Blind reads through your host
 
 A blind read is a seeded random order of a campaign's judged outputs that a person (or a declared model) answers

@@ -262,6 +262,44 @@ async def test_the_draw_takes_no_seed_and_a_second_draw_over_the_same_outputs_ta
     assert [item.case_id for item in one.items] != [item.case_id for item in two.items]
 
 
+async def test_an_exploratory_campaign_s_reference_is_what_a_pair_read_draws_a_candidate_against() -> None:
+    host, fixture, _ = _world()
+    run_of: dict[str, str] = {}
+    for run_id in fixture.campaign.run_ids:
+        for result in off_loop(host.eval_host.storage.query_eval_results_by_run, run_id, TOYHOST_SCOPE):
+            run_of.setdefault(result.variant_key, run_id)
+    (reference, reference_run), (candidate, candidate_run) = run_of.items()
+    created = await _call(
+        host,
+        "campaign_create",
+        name="screen",
+        subject_id=fixture.campaign.subject_id,
+        behavior=fixture.campaign.behavior,
+        aspects=[{"label": fixture.campaign.behavior, "run_ids": list(fixture.campaign.run_ids)}],
+        exploratory=True,
+    )
+    assert not created.is_error, created.text
+    screen = created.structured["id"]
+
+    unnamed = await _call(host, "blind_read_create", campaign_id=screen, candidate=candidate)
+    named = await _call(
+        host,
+        "campaign_update",
+        campaign_id=screen,
+        campaign_arms=[
+            {"label": "C", "reference": True, "from_run_ids": [reference_run]},
+            {"label": "V+", "from_run_ids": [candidate_run]},
+        ],
+    )
+    drawn = await _call(host, "blind_read_create", campaign_id=screen, candidate="V+")
+
+    assert unnamed.is_error and "reference: true" in unnamed.text, unnamed.text
+    assert not named.is_error, named.text
+    assert not drawn.is_error, drawn.text
+    read, _ = _stored(host, drawn.structured["read_id"])
+    assert [(arm.key, arm.role) for arm in read.arms] == [(reference, "control"), (candidate, "candidate")]
+
+
 async def test_a_reviewer_that_is_the_judge_s_own_model_is_refused_at_the_draw() -> None:
     host, fixture, _ = _world()
 

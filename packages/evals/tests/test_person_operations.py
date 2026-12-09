@@ -20,9 +20,10 @@ _SRC = Path(__file__).parents[1] / "src" / "threetears" / "evals"
 _OPERATIONS = get_args(PersonOperation)
 
 
-def test_the_type_is_the_six_actions_own_names() -> None:
+def test_the_type_is_the_person_tier_actions_own_names() -> None:
     assert sorted(_OPERATIONS) == sorted(
         [
+            analysis.CAMPAIGN_DISPOSITION_ACTION,
             analysis.CAMPAIGN_RECORD_ACTION,
             blind_reads.BLIND_READ_ANSWER_ACTION,
             claim_reads.CLAIM_READ_ANSWER_ACTION,
@@ -54,7 +55,7 @@ def test_no_parameter_or_constant_types_a_person_operation_as_plain_text() -> No
 
 
 def test_no_prose_lists_the_operations_by_hand() -> None:
-    """a paragraph naming most of the six is a second list, which a seventh operation would leave behind."""
+    """a paragraph naming most of the operations is a second list, which a new operation would leave behind."""
     listed: list[str] = []
     for path in [_GUIDE, *sorted(_SRC.rglob("*.py"))]:
         for paragraph in re.split(r"\n\s*\n", path.read_text(encoding="utf-8")):

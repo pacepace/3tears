@@ -109,7 +109,7 @@ NEEDS A SHIPPED EXAMPLE (#1199): the only door to each; no shipped example uses 
   ops.start_action_job: A host's own action runs work that is not one paid call as a job through it
     (`start_paid_call` covers one paid call).
 
-ACTIONS: 106, called without writing Python
+ACTIONS: 107, called without writing Python
   actions.eval_catalogue() holds them; transports.fastmcp.mount_fastmcp serves them over MCP
     (https://github.com/pacepace/3tears/blob/<tag>/packages/evals/docs/serving.md).
   Find what is there: templates_list, judge_configs_list, runs_list, runs_unreadable,
@@ -117,14 +117,14 @@ ACTIONS: 106, called without writing Python
   Run and watch: sweep_launch, case_set_mint, run_launch, launch_estimate, job_poll, job_cancel,
     job_resume, jobs_resumable, run_get, results_list, result_get
   Analyse and report: campaign_create, campaign_update, campaign_runs_add, campaign_runs_remove,
-    campaign_record, analysis_generate, analysis_estimate, judge_second, judge_second_estimate,
-    judge_repeat, judge_repeat_estimate, judge_repeat_agreement, judge_drift_check,
-    judge_temperature, judge_temperature_estimate, analyses_list, insights_list, insight_get,
-    analyses_undescribable, report_read, analyst_gaps_list, bars_propose, writer_template_create,
-    writer_case_mint, writer_promotion, writer_pairwise, judge_template_create, judge_cases_freeze,
-    judge_cases_list, judge_case_author, judge_profiles_record, judge_profiles_list, scope_pivot,
-    runs_compare, runs_bisect, scope_out_of_run_spend, scope_history, scope_frontier, scope_export,
-    campaign_export
+    campaign_record, campaign_disposition, analysis_generate, analysis_estimate, judge_second,
+    judge_second_estimate, judge_repeat, judge_repeat_estimate, judge_repeat_agreement,
+    judge_drift_check, judge_temperature, judge_temperature_estimate, analyses_list, insights_list,
+    insight_get, analyses_undescribable, report_read, analyst_gaps_list, bars_propose,
+    writer_template_create, writer_case_mint, writer_promotion, writer_pairwise,
+    judge_template_create, judge_cases_freeze, judge_cases_list, judge_case_author,
+    judge_profiles_record, judge_profiles_list, scope_pivot, runs_compare, runs_bisect,
+    scope_out_of_run_spend, scope_history, scope_frontier, scope_export, campaign_export
   Curate: cases_rename, run_archive, run_label, campaign_archive, result_regrade, run_remeasure,
     runs_attest, result_rate, result_rate_person, blind_read_create, blind_read_sheet,
     blind_read_answer, blind_read_review, blind_read_close, blind_read_get, blind_reads_list,

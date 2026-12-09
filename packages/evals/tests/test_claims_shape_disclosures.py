@@ -63,7 +63,7 @@ from threetears.evals.schema.claim_read import (
 )
 from threetears.evals.analysis.campaign_readings import campaign_readings
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
-from threetears.evals.schema.models import ClaimCriterion, ClaimTally, PageBudget, RepairBudget
+from threetears.evals.schema.models import ClaimCriterion, ClaimCut, ClaimTally, PageBudget, RepairBudget
 
 MODEL = "scripted/claims"
 MEMORY = ":memory:"
@@ -512,6 +512,7 @@ def _stored(counts: Mapping[str, list[float]]) -> tuple[list[EvalRun], dict[str,
                 rubric_scores=[],
                 cost_usd=None,
                 claim_tallies={_CRITERION: _tally(value)},
+                claim_cut=ClaimCut(segmentation="drafts"),
             )
             for at, value in enumerate(values)
         ]

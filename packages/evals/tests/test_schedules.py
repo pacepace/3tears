@@ -3,7 +3,8 @@
 Driven over the toy host's operations host and store, with the store's clock moved by hand between ticks, so a day
 passes without a test waiting for one. Each test is one acceptance property of the schedule primitive: what a
 scheduled run records, one run per day across a restart with a missed day recorded, one launch for two ticks at one
-slot, no overlap, the monitoring figure and the day's cap refused at admission, the stop for a stuck schedule, every
+slot, no overlap, the monitoring figure and the day's cap refused at admission, a pause and the stop for a stuck
+schedule, every
 outcome reaching the host's sink (a raising one changing nothing), the spend mode on every launch and run, a hand run
 as apparatus, and the regression check of a completed run with the boundary a moved judge puts across it.
 """
@@ -40,6 +41,7 @@ from threetears.evals.ops import (
     run_launch,
     schedule_create,
     schedule_fires,
+    schedule_pause,
     schedule_resume,
     schedule_run_now,
     schedule_update,
@@ -474,6 +476,62 @@ async def test_after_n_outcomes_in_a_row_other_than_completed_the_schedule_suspe
     await _tick(_ticker(healthy, outcomes), clock, _START + timedelta(days=4, hours=2))
     assert len(_runs(healthy)) == 1, "resumed, it launches again"
     assert [kind for kind, _slot in outcomes.kinds()].count("suspended") == 1, "the suspension was delivered once"
+
+
+async def test_a_paused_schedule_launches_nothing_and_misses_no_day_and_resumes_from_now() -> None:
+    clock = _Clock(_START)
+    host = _host(clock)
+    await schedule_create(host, _declaration(), TOYHOST_SCOPE, created_by="ops")
+    outcomes = _Outcomes()
+    ticker = _ticker(host, outcomes)
+
+    paused = await schedule_pause(host, "nightly", TOYHOST_SCOPE)
+    for day in range(2):
+        await _tick(ticker, clock, _START + timedelta(days=day, hours=2))
+
+    assert paused.paused and paused.version == 1, "a pause edits no declaration, so the version it was at stands"
+    assert (_fires(host), _runs(host), outcomes.kinds()) == ([], [], []), "two due days: no launch and no miss"
+
+    await schedule_resume(host, "nightly", TOYHOST_SCOPE)
+    await _tick(ticker, clock, _START + timedelta(days=2, hours=2))
+
+    assert [fire.slot for fire in _fires(host)] == ["daily:2026-12-01"], "resumed from now, with no backlog of days"
+    assert len(_runs(host)) == 1 and outcomes.kinds() == []
+    edited = await schedule_update(host, _declaration(max_cost_usd=0.9), TOYHOST_SCOPE, version=paused.version)
+    assert edited.version == 2
+
+
+class _PausedOnRead(InMemoryDocumentStore):
+    """Once ``pausing`` is set, every read of a schedule finds it paused: an operator who paused it after the tick
+    read the scope's schedules, and before the tick read it again to write a suspension."""
+
+    pausing = False
+
+    def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        read, etag = super().get_with_etag(doc_id, scope_id)
+        if self.pausing and read is not None and doc_id == schedule_doc_id("nightly"):
+            return {**read, "paused": True}, etag
+        return read, etag
+
+
+async def test_a_schedule_paused_while_its_tick_would_suspend_it_is_not_suspended() -> None:
+    clock = _Clock(_START)
+    store = _PausedOnRead()
+    await schedule_create(_host(clock, store=store), _declaration(max_cost_usd=0.9), TOYHOST_SCOPE, created_by="ops")
+    refusing = _host(clock, store=store, settings=_MONITORING.model_copy(update={"monitoring_max_cost_usd": 0.5}))
+    outcomes = _Outcomes()
+    ticker = _ticker(refusing, outcomes)
+    for day in range(2):
+        await _tick(ticker, clock, _START + timedelta(days=day, hours=2))
+
+    # The third refusal is decided on this tick, which then reads the schedule to suspend it, and finds it paused.
+    store.pausing = True
+    await _tick(ticker, clock, _START + timedelta(days=2, hours=2))
+    store.pausing = False
+
+    stored, _ = off_loop(refusing.eval_host.storage.load_schedule_with_etag, schedule_doc_id("nightly"), TOYHOST_SCOPE)
+    assert stored is not None and stored.suspended is None
+    assert [kind for kind, _slot in outcomes.kinds()] == ["refused", "refused", "refused"]
 
 
 async def test_every_outcome_other_than_completed_reaches_the_port_with_its_run() -> None:

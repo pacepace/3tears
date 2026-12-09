@@ -159,6 +159,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "analysis/report/blocks.py:GuardrailOutcome",
         "analysis/criteria.py:CriterionStatus",
         "analysis/criteria.py:GateStatus",
+        "kernel/declaration.py:Disposition",
         "kernel/surface.py:GuardrailDecision",
         "ops/report_writer/writer_promotion.py:PromotionDecision",
     ),

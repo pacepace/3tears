@@ -56,12 +56,12 @@ NEVER_MOVES = 15
 PINNED_DURABLE_SCHEMA_VERSION = 17
 
 #: The ``DURABLE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_DURABLE_SCHEMA_MINOR = 14
+PINNED_DURABLE_SCHEMA_MINOR = 16
 
 #: Each durable type's validation JSON schema, normalised as the core pins normalise it, by ``doc_type``.
 DURABLE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under durable 17.14: every durable type's ``schema_minor`` default moved, and the schedule's declaration
-    # gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
+    # Re-taken under durable 17.16: every durable type's ``schema_minor`` default moved, and the campaign gained
+    # ``dispositions`` (``ArmDisposition``). Under 17.15 the campaign's arm gained ``reference``. Under 17.14 the schedule's declaration gained ``bars`` (``ScheduleBars``). Under 17.13 the schedule's watch gained ``thresholds``
     # (``MeasureThreshold``). Under 17.12: every durable type's ``schema_minor`` default moved, and the schedule
     # (``eval_schedule``) is a new type. (Under 17.11 a rating's shape gained ``confirmed_draft`` (``ConfirmedDraft``);
     # under 17.10 the claim read (``claim_read``) was a new type; under 17.9 the
@@ -69,19 +69,19 @@ DURABLE_SHAPE_DIGESTS: dict[str, str] = {
     # ``context``; under 17.7 the test case's shape gained ``reference`` (``ReferenceKey``); under 17.6 the campaign's
     # gained ``Aspect.undo`` and ``Aspect.undo_ignored``; under 17.5 the blind read's gained ``BlindPreference.shares``
     # and ``stake_items``.)
-    "blind_read": "0ccce22f4b874f5fb8395da9342a67233815314021cdcabef2bed085b10046de",
-    "calibration_rating": "7fab29053690ec1a1853cca5fbc89f0d17e4144b3efa3d748e9d6123f3f0f70a",
-    "case_set": "1f4aa77f0623a6bff93a9388d732a2a75141da35217c2ae8ffb5baef9ee5eb42",
-    "claim_read": "36b0e35cebf281bcd75a89c62da8584166c2c20a3a51fe0bf34d70d691fce6aa",
-    "eval_analyst_gap": "d406396da88652353e7d61615937e32710bb88058e21395b7f13bd8f9ecb06ec",
-    "eval_campaign": "6c187acaf16bb2d822dd11d03fcc0d619e608dd61fe8c4742d9a43d068ed68e3",
-    "eval_schedule": "787b84d6c5f619ba541bcabab5849b504e026b371177ac51953ac71e4b92b906",
-    "eval_template": "f5c049c2e305562f0bc0c9be4b1e34eb45b70634a4b3a6e3d60c190aab67d3cf",
-    "eval_test_case": "6004aaf9444eb734a9e5ab8d197519eeb12701457f24def2837459cc9074c7b5",
-    "judge_config": "61a1e1974ab21804dd111f1a87239f93ce9ea06c5e0c43712de2c9876cf40b05",
-    "judge_config_tombstone": "56172175c935abdf2f07ba65dc6b64f42c8b5bcd400f2f19b158ee18605336df",
-    "rubric_dim": "7a63d6ca88d118a2e66e5c3e40ec508d8263c92cedcb3c9f129a421e7aa00745",
-    "rubric_dim_tombstone": "dfe2aa489e7f1123fc660f269a14d713336c00821c327f7d52dd6ccab4beb0e8",
+    "blind_read": "3644834e4a8fa7a4f53326b4522a6341f3f43f6c7affaba4e1077f6bccd86dc2",
+    "calibration_rating": "d1fde98120c08882edb26e5be074d1d4fb000854820774a160e89b042bd40ff9",
+    "case_set": "e300665bb0ca378b1280d5aeb036f09f222ca2cb38522289b84a831a93909f47",
+    "claim_read": "1e1616589d2f85a19593d7f203222c9b9dbe31ee484d1a6cbecd4d6ecd6b2082",
+    "eval_analyst_gap": "e81ce063b64454c1c4af2831b4d5f133b3f1b95b94d96e3fdf3b9245282de8d9",
+    "eval_campaign": "d06d82671b12d85069ca9048b97c1feda784a08d906a453f442d60f2fa97c0d8",
+    "eval_schedule": "c9c17033063dba801c64a1b857066af724392bb37ac5f1d1f67eb13561fd2876",
+    "eval_template": "a762b42541361b37e725d51f6d1c973f37e24f582bc4bec82bc9132d225b67ea",
+    "eval_test_case": "32f7d63ac5f12062938964fe7051973fd4c82f25657a3827d73ec466b3dc739e",
+    "judge_config": "c9363f75a158c86b39de4d04206d32f721e8175aa65be29bbd6072592f71c1eb",
+    "judge_config_tombstone": "a757cd181c16851b63f53cd09b34bed542738b0d3c55dfdf895afba9145b1a35",
+    "rubric_dim": "97f77826884280c794460c2ac2cbd3bac58516e20b8b0cb0d48a680af27b6d10",
+    "rubric_dim_tombstone": "e0662c2c848485a38c99eede3503df96ba8e254f261453bcdae09f1761e00574",
 }
 
 #: The fields the store addresses each durable type by, pinned: a durable step may never touch one.

@@ -349,6 +349,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "kernel/claims/__init__.py": {},
     "kernel/claims/extraction.py": {},
     "kernel/claims/readings.py": {},
+    "kernel/claims/cuts.py": {},
     "kernel/claims/failures.py": {},
     "kernel/claims/call_sink.py": {},
     "kernel/claims/verbatim.py": {},

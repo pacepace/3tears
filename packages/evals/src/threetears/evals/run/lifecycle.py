@@ -586,6 +586,7 @@ async def _regrade_claims(
                 graded={other: grade for other, grade in graded.items() if other != name},
                 search=client.search,
                 derivation=derivations.get(name),
+                cut=inputs.cut,
             )
         else:
             outcome = await grade_or_loss(
@@ -596,6 +597,7 @@ async def _regrade_claims(
                 graded=graded,
                 what=f"Re-judge of result {result_id}: claim criterion {name}",
                 derivation=derivations.get(name),
+                cut=inputs.cut,
                 search=client.search if criteria[name].web is not None else None,
                 sink=sinks.setdefault(name, ClaimCallSink()),
             )

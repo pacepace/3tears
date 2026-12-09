@@ -50,7 +50,10 @@ class BlindReadCreateParams(EvalBaseModel):
     ] = None
     candidate: Annotated[
         str | None,
-        Field(min_length=1, description="The candidate arm, by its label or its variant key; never the control."),
+        Field(
+            min_length=1,
+            description="The candidate arm, by its label or its variant key; never the control.",
+        ),
     ] = None
     criteria: Annotated[
         list[str] | None,
@@ -235,8 +238,8 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             render=render.render_model,
             example={"campaign_id": "0193a1b2-campaign", "candidate": "v2", "planned_items": 20},
             detail=(
-                "Over a campaign's control and one candidate (a pair read: each item shows the two outputs of one "
-                "case in random slots, and asks which is better), or over runs of one arm (each item shows one "
+                "Over a campaign's control, or an exploratory campaign's reference, and one candidate (a pair read: "
+                "each item shows the two outputs of one case in random slots, and asks which is better), or over runs of one arm (each item shows one "
                 "output). There is no seed: it is derived from the outputs, the arms and how many reads were drawn "
                 "over them before, which earlier_reads states. A reviewer model is declared here or never."
             ),

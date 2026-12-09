@@ -622,6 +622,7 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_cannot_tell_boundary",
             "judge_config_ids",
             "judge_cut_short",
+            "claim_cut",
             "claim_failures",
             "claim_tallies",
             "judge_error",
@@ -809,6 +810,7 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_cannot_tell_boundary",
             "judge_config_ids",
             "judge_cut_short",
+            "claim_cut",
             "claim_failures",
             "claim_tallies",
             "judge_error",
@@ -940,6 +942,7 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_cannot_tell_boundary",
             "judge_config_ids",
             "judge_cut_short",
+            "claim_cut",
             "claim_failures",
             "claim_tallies",
             "judge_error",
@@ -1661,12 +1664,12 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "usage[].cost_usd",
             }
         ),
-        # The regression watch reads host_measures (#1187): a history step between runs read under different definitions,
-        # or none recorded where a result holds a host measure, is a boundary with no verdict across it.
+        # The regression watch reads host_measures (#1187), and each claim tally's cut (#1439): a history step between
+        # runs read under different definitions, or none recorded where a result holds a host measure or a claim tally,
+        # is a boundary with no verdict across it.
         "regressed": frozenset(
             {
                 "claim_failures",
-                "claim_tallies",
                 "async_deliveries",
                 "async_deliveries[].model_copy()",
                 "async_deliveries[].substituted",
@@ -1755,6 +1758,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
         "toyhost": frozenset(
             {
                 "candidate_code_raised",
+                "claim_cut",
                 "claim_failures",
                 "claim_tallies",
                 "written_over",

@@ -59,8 +59,10 @@ from typing import TYPE_CHECKING, Any
 from pydantic import Field
 
 from threetears.evals.kernel.claims.derived import claim_derivations, derive_claim_readings
+from threetears.evals.kernel.claims.cuts import counted_evidence, cut_of, recorded_cut
+from threetears.evals.kernel.claims.grading import grade_tally
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
-from threetears.evals.kernel.host.measures import MeasureRereadRequest
+from threetears.evals.kernel.host.measures import ClaimReaderDefect, ClaimRecutRequest, MeasureRereadRequest
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.remedies import FIND_RUN
 from threetears.evals.kernel.scoring import remeasure_unfinished
@@ -71,6 +73,8 @@ from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.reading_states import AttestableCoordinate
 from threetears.evals.schema.models import (
     NON_TERMINAL_RUN_STATUSES,
+    ClaimEvidence,
+    CutReread,
     MeasureAttestation,
     MeasureRemeasure,
     MeasureReread,
@@ -80,7 +84,8 @@ from threetears.evals.schema.models import (
 
 if TYPE_CHECKING:
     from threetears.evals.kernel.host.eval_host import EvalHost
-    from threetears.evals.schema.models import ClaimTally, EvalResult, EvalRun, EvalTrace
+    from threetears.evals.kernel.host.measures import ClaimRecutter
+    from threetears.evals.schema.models import ClaimCriterion, ClaimCut, ClaimTally, EvalResult, EvalRun, EvalTrace
 
 log = get_logger(__name__)
 
@@ -108,8 +113,27 @@ class Remeasure(EvalBaseModel):
     reread: list[str] = Field(
         default_factory=list, description="The measures a stored value of which was read again, sorted."
     )
-    results_reread: int = Field(default=0, description="The results one or more of whose values were read again.")
+    results_reread: int = Field(
+        default=0,
+        description="The results one or more of whose values were read again, or whose claim cut was recorded or moved.",
+    )
     values_changed: int = Field(default=0, description="The stored values the current definition reads otherwise.")
+    cuts_recorded: int = Field(
+        default=0,
+        description="PROVISIONAL. The results holding claim tallies stored before their cut was recorded whose cut was "
+        "read off their trace, with no count moved.",
+    )
+    recut: int = Field(
+        default=0,
+        description="PROVISIONAL. The results counted under a claim cut the host no longer declares current, re-cut "
+        "through the host's re-cut (HostProfile.claim_recut) and counted again under the new cut, the host's derived "
+        "readings with them.",
+    )
+    cuts_unrecorded: int = Field(
+        default=0,
+        description="PROVISIONAL. The results holding claim tallies stored before their cut was recorded whose trace "
+        "holds no claim evidence to read it from: left as they are, so the run stays a cell of its own.",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +144,8 @@ class _Reread:
     :ivar tallies: Its claim tallies whose derived readings were read again, by criterion, as they now stand.
     :ivar derived: The derived readings read again, by name, each now held or (absent) not carried.
     :ivar derived_was: What the derived readings read again held before, for each one held.
+    :ivar cut: The cut its claims are now counted under, where this re-measure recorded or moved it; None otherwise.
+    :ivar cut_was: What it kept of the claims when it did: the cut before, and the tallies it counted again.
     """
 
     result: EvalResult
@@ -128,6 +154,8 @@ class _Reread:
     tallies: dict[str, ClaimTally]
     derived: dict[str, float | None]
     derived_was: dict[str, float]
+    cut: ClaimCut | None = None
+    cut_was: CutReread | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +166,9 @@ class _Plan:
     now: dict[str, str]
     moved: list[str]
     rereads: list[_Reread]
+    cuts_recorded: int = 0
+    recut: int = 0
+    cuts_unrecorded: int = 0
 
 
 async def remeasure_run(host: EvalHost, run_id: str, scope_id: str, *, apply: bool = False) -> Remeasure:
@@ -154,9 +185,15 @@ async def remeasure_run(host: EvalHost, run_id: str, scope_id: str, *, apply: bo
     :raises ValidationFailedError: The run is still pending or running; a measure whose definition moved shaped the
         run (``MetricDescriptor.shapes_run``); a result holds a value of a moved measure and the host wires no
         reader; the reader left such a value unanswered; or a result's tally of a criterion a moved measure derives
-        from has no stored grade to read it again from. Raised before anything is written.
+        from has no stored grade to read it again from. A result counted under a cut the host no longer declares
+        (``HostProfile.claim_cuts``) where the host wires no ``claim_recut`` (naming both cuts), whose trace holds no
+        claim evidence to re-cut, or whose criterion the run's template no longer declares. Raised before anything is
+        written.
     :raises ValueError: The host's reader answered a measure it was not asked, or a value whose type contradicts its
-        measure's declared data type: the host's defect, raised before anything is written.
+        measure's declared data type; or the host's re-cut answered no claim evidence, evidence under a cut it does
+        not declare current, or evidence that adds, drops, reorders or rewrites a segment or moves the documents or
+        session record. The host's defect, raised before anything is written. Whatever the host's ``claim_recut``
+        raises propagates as raised, with a note naming the result it was cutting.
     :raises ClaimReaderDefect: The host's claim reader raised, or answered what its measures cannot hold: the host's
         defect, raised before anything is written.
     :raises ConflictError: Something else wrote a result, or the run, since it was read. Results written before the
@@ -174,6 +211,9 @@ async def remeasure_run(host: EvalHost, run_id: str, scope_id: str, *, apply: bo
         moved=plan.moved,
         reread=sorted({name for reread in plan.rereads for name in (*reread.values, *reread.derived)}),
         results_reread=len(plan.rereads),
+        cuts_recorded=plan.cuts_recorded,
+        recut=plan.recut,
+        cuts_unrecorded=plan.cuts_unrecorded,
         values_changed=sum(
             1
             for reread in plan.rereads
@@ -192,12 +232,16 @@ async def remeasure_run(host: EvalHost, run_id: str, scope_id: str, *, apply: bo
     if apply:
         await run_blocking(host.blocking_executor, _write, host, plan, report, scope_id)
     log.info(
-        "eval.remeasure run=%s applied=%s moved=%s results_reread=%d values_changed=%d",
+        "eval.remeasure run=%s applied=%s moved=%s results_reread=%d values_changed=%d cuts_recorded=%d recut=%d "
+        "cuts_unrecorded=%d",
         run.id,
         apply,
         ",".join(plan.moved) or "-",
         report.results_reread,
         report.values_changed,
+        report.cuts_recorded,
+        report.recut,
+        report.cuts_unrecorded,
     )
     return report
 
@@ -219,10 +263,9 @@ def _plan(host: EvalHost, run_id: str, scope_id: str) -> _Plan:
             remedy=f"re-measure once it has finished (job_poll run:{run.id})",
         )
     now, was = measures.definition_digests(), run.measure_definitions
-    # A host deriving readings from claim criteria may hold cells its reader could not read, which a re-measure reads
-    # under unchanged definitions too: its results are read even where nothing moved.
-    if was == now and not remeasure_unfinished(run) and not measures.derived:
-        return _Plan(run=run, now=now, moved=[], rereads=[])
+    # Every result is read, even where no definition moved: a host deriving readings from claim criteria may hold
+    # cells its reader could not read, and any claim tally may hold no recorded cut, or one the host no longer declares
+    # current, which a re-measure reads under unchanged definitions too.
     moved = sorted(name for name in {*now, *(was or {})} if was is None or was.get(name) != now.get(name))
     # A measure the host no longer declares has no current definition to read under: its stored values stay as
     # the cell wrote them, undescribed, and the run's record drops its digest.
@@ -237,9 +280,14 @@ def _plan(host: EvalHost, run_id: str, scope_id: str) -> _Plan:
         )
     derived_of = {d.name: d.derived_from for d in measures.derived if d.derived_from is not None}
     derivations = claim_derivations(host.profile)
+    current_cuts, recutter = host.profile.claim_cuts, host.profile.claim_recut
+    criteria: dict[str, ClaimCriterion] = {}
     rereads: list[_Reread] = []
     unanswered: list[str] = []
     ungraded: list[str] = []
+    stale: list[str] = []
+    untraced: list[str] = []
+    cuts_recorded = recut_count = cuts_unrecorded = 0
     for listed in storage.query_eval_results_by_run(run.id, scope_id):
         result, etag = storage.load_eval_result_with_etag(listed.id, scope_id)
         if result is None:
@@ -287,15 +335,66 @@ def _plan(host: EvalHost, run_id: str, scope_id: str) -> _Plan:
         tallies: dict[str, ClaimTally] = {}
         derived: dict[str, float | None] = {}
         derived_was: dict[str, float] = {}
-        for criterion in sorted({derived_of[name] for name in derived_asked}):
+        # The cut the cell's claims are counted under, recorded or moved here where it must be (#1439).
+        cut, cut_was, recut_criteria = result.claim_cut, None, set[str]()
+        if (cut is None and result.claim_tallies) or (
+            cut is not None and current_cuts and cut.segmentation not in current_cuts
+        ):
+            stored = trace_of()
+            evidence = None if stored is None else stored.claim_evidence
+            if evidence is None:
+                if cut is None:
+                    # Nothing holds the cut a legacy cell was counted under: it stays unrecorded, and the run alone.
+                    cuts_unrecorded += 1
+                else:
+                    untraced.append(f"{result.id}: cut {cut.segmentation!r}")
+            else:
+                counted = cut or cut_of(evidence)
+                if not current_cuts or counted.segmentation in current_cuts:
+                    # Stored before cuts were recorded, under a cut still current: its counts stand.
+                    cut, cut_was = counted, CutReread(was=None)
+                    cuts_recorded += 1
+                elif recutter is None:
+                    stale.append(f"{result.id}: cut {counted.segmentation!r}")
+                else:
+                    assert stored is not None
+                    cut = recorded_cut(evidence, _recut(recutter, run, result, stored, current_cuts))
+                    for criterion, tally in sorted(result.claim_tallies.items()):
+                        grade = stored.claim_grades.get(criterion)
+                        if grade is None:
+                            ungraded.append(f"{result.id} ({criterion})")
+                            continue
+                        tallies[criterion] = grade_tally(
+                            grade,
+                            evidence,
+                            _criterion_of(host, run, scope_id, criterion, criteria),
+                            derivation=derivations.get(criterion),
+                            cut=cut,
+                        )
+                        if tallies[criterion].derived_unread is not None:
+                            # The host's reader failed on the re-cut cell: a re-measure pays for nothing, so it refuses.
+                            raise ClaimReaderDefect(
+                                f"the host's claim reader for {criterion!r} could not read result '{result.id}' "
+                                f"re-cut into {cut.segmentation!r}: {tallies[criterion].derived_unread}"
+                            )
+                        names = sorted(name for name, of in derived_of.items() if of == criterion)
+                        derived.update({name: tallies[criterion].derived.get(name) for name in names})
+                        derived_was.update({name: tally.derived[name] for name in names if name in tally.derived})
+                        recut_criteria.add(criterion)
+                    cut_was = CutReread(
+                        was=result.claim_cut, tallies={name: result.claim_tallies[name] for name in recut_criteria}
+                    )
+                    recut_count += 1
+        for criterion in sorted({derived_of[name] for name in derived_asked} - recut_criteria):
             stored = trace_of()
             grade = None if stored is None else stored.claim_grades.get(criterion)
             evidence = None if stored is None else stored.claim_evidence
             if grade is None or evidence is None:
                 ungraded.append(f"{result.id} ({criterion})")
                 continue
-            read = derive_claim_readings(derivations[criterion], grade, evidence)
-            tally = result.claim_tallies[criterion]
+            # Read as the cell is counted: under the cut its result records, never the cut its grade was graded under.
+            read = derive_claim_readings(derivations[criterion], grade, counted_evidence(cut, evidence))
+            tally = tallies.get(criterion, result.claim_tallies[criterion])
             names = [name for name in derived_asked if derived_of[name] == criterion]
             derived.update({name: read.get(name) for name in names})
             derived_was.update({name: tally.derived[name] for name in names if name in tally.derived})
@@ -306,18 +405,45 @@ def _plan(host: EvalHost, run_id: str, scope_id: str) -> _Plan:
                     "derived_unread": None,
                 }
             )
-        if values or tallies:
+        if values or tallies or cut_was is not None:
             rereads.append(
                 _Reread(
-                    result=result, etag=etag, values=values, tallies=tallies, derived=derived, derived_was=derived_was
+                    result=result,
+                    etag=etag,
+                    values=values,
+                    tallies=tallies,
+                    derived=derived,
+                    derived_was=derived_was,
+                    cut=cut if cut_was is not None else None,
+                    cut_was=cut_was,
                 )
             )
+    if stale:
+        named = "; ".join(stale[:_NAMED_IN_A_REFUSAL])
+        more = len(stale) - _NAMED_IN_A_REFUSAL
+        raise ValidationFailedError(
+            f"run '{run.id}' cannot be re-measured: {len(stale)} result(s) were counted under a claim cut the host "
+            f"no longer declares current ({named}{f', and {more} more' if more > 0 else ''}); the host's current "
+            f"cuts are {', '.join(map(repr, sorted(current_cuts)))}, and it wires no re-cut (HostProfile.claim_recut), "
+            "so nothing can count them under a current cut",
+            remedy="wire a claim_recut on the host's profile, or run it again under the current cut; nothing was "
+            "written",
+        )
+    if untraced:
+        named = ", ".join(untraced[:_NAMED_IN_A_REFUSAL])
+        more = len(untraced) - _NAMED_IN_A_REFUSAL
+        raise ValidationFailedError(
+            f"run '{run.id}' cannot be re-measured: {len(untraced)} result(s) were counted under a claim cut the host "
+            f"no longer declares current, and their trace holds no claim evidence to re-cut ({named}"
+            f"{f', and {more} more' if more > 0 else ''})",
+            remedy="run it again under the current cut; nothing was written",
+        )
     if ungraded:
         named = ", ".join(ungraded[:_NAMED_IN_A_REFUSAL])
         more = len(ungraded) - _NAMED_IN_A_REFUSAL
         raise ValidationFailedError(
-            f"run '{run.id}' cannot be re-measured: {len(ungraded)} claim tally(ies) hold readings derived from their "
-            f"criterion and have no stored grade to read them again from ({named}{f', and {more} more' if more > 0 else ''})",
+            f"run '{run.id}' cannot be re-measured: {len(ungraded)} claim tally(ies) must be counted again (a reading "
+            f"derived from their criterion moved, or their cut did) and have no stored grade to count them from ({named}{f', and {more} more' if more > 0 else ''})",
             remedy="run it again under the current definition; nothing was written",
         )
     if unanswered:
@@ -329,7 +455,65 @@ def _plan(host: EvalHost, run_id: str, scope_id: str) -> _Plan:
             "and nothing guesses it under the current one",
             remedy="have the reader answer every measure a result holds, or run it again under the current definition",
         )
-    return _Plan(run=run, now=now, moved=moved, rereads=rereads)
+    return _Plan(
+        run=run,
+        now=now,
+        moved=moved,
+        rereads=rereads,
+        cuts_recorded=cuts_recorded,
+        recut=recut_count,
+        cuts_unrecorded=cuts_unrecorded,
+    )
+
+
+def _recut(
+    recutter: ClaimRecutter, run: EvalRun, result: EvalResult, trace: EvalTrace, current: frozenset[str]
+) -> ClaimEvidence:
+    """The host's re-cut of one cell's claim evidence, held to a current cut.
+
+    :raises ValueError: The host's re-cut answered no claim evidence, or evidence under a cut it does not declare
+        current: the host's defect, raised before anything is written.
+    """
+    try:
+        answered = recutter(ClaimRecutRequest(run=run, result=result, trace=trace))
+    except Exception as exc:
+        # Re-raised as the host raised it, findable: the hook is handed no way to name the cell itself.
+        exc.add_note(f"raised by the host's claim_recut cutting result '{result.id}' of run '{run.id}'")
+        raise
+    if not isinstance(answered, ClaimEvidence):
+        raise ValueError(
+            f"the host's claim_recut answered a {type(answered).__name__} for result '{result.id}', not the cell's "
+            "ClaimEvidence under a current cut"
+        )
+    if answered.segmentation not in current:
+        raise ValueError(
+            f"the host's claim_recut cut result '{result.id}' under {answered.segmentation!r}, which its claim_cuts "
+            f"({', '.join(map(repr, sorted(current)))}) do not declare current"
+        )
+    return answered
+
+
+def _criterion_of(
+    host: EvalHost, run: EvalRun, scope_id: str, name: str, held: dict[str, ClaimCriterion]
+) -> ClaimCriterion:
+    """The run's template's claim criterion ``name``, read once per re-measure, for the ``grounded_in`` a re-cut
+    tally's counts are held to.
+
+    :raises ValidationFailedError: The run names no template, its template is not stored, or it no longer declares
+        the criterion.
+    """
+    if name not in held:
+        template = None if run.template_id is None else host.storage.load_template(run.template_id, scope_id)
+        declared = {} if template is None else {criterion.name: criterion for criterion in template.claim_criteria}
+        if name not in declared:
+            raise ValidationFailedError(
+                f"run '{run.id}' cannot be re-measured: its claim criterion {name!r} must be re-cut, and its template "
+                + ("is not stored" if template is None else "no longer declares it")
+                + ", so nothing says which documents its claims were grounded in",
+                remedy="run it again under the current cut; nothing was written",
+            )
+        held.update(declared)
+    return held[name]
 
 
 def _shapes_run(host: EvalHost, name: str) -> bool:
@@ -353,7 +537,12 @@ def _write(host: EvalHost, plan: _Plan, report: Remeasure, scope_id: str) -> Non
     """
     storage, run = host.storage, plan.run
     record = MeasureRemeasure(
-        was=run.measure_definitions, now=plan.now, reread=report.reread, results_reread=report.results_reread
+        was=run.measure_definitions,
+        now=plan.now,
+        reread=report.reread,
+        results_reread=report.results_reread,
+        cuts_recorded=report.cuts_recorded,
+        recut=report.recut,
     )
 
     def _begin(current: EvalRun) -> dict[str, Any] | None:
@@ -373,24 +562,33 @@ def _write(host: EvalHost, plan: _Plan, report: Remeasure, scope_id: str) -> Non
         )
     for reread in plan.rereads:
         result = reread.result
+        reread_names = sorted({*reread.values, *reread.derived})
+        # A result whose claim cut alone was recorded or moved re-reads no measure: its entry keeps the cut before and
+        # the tallies it counted again (``cut``).
+        reread_entry = (
+            [
+                MeasureReread(
+                    definitions={name: plan.now[name] for name in reread_names},
+                    was={
+                        **{
+                            name: result.host_measures[name]
+                            for name in sorted(reread.values)
+                            if name in result.host_measures
+                        },
+                        **reread.derived_was,
+                    },
+                    cut=reread.cut_was,
+                )
+            ]
+            if reread_names or reread.cut_was is not None
+            else []
+        )
         updated = result.model_copy(
             update={
                 "host_measures": {**result.host_measures, **reread.values},
                 "claim_tallies": {**result.claim_tallies, **reread.tallies},
-                "measure_rereads": [
-                    *result.measure_rereads,
-                    MeasureReread(
-                        definitions={name: plan.now[name] for name in sorted({*reread.values, *reread.derived})},
-                        was={
-                            **{
-                                name: result.host_measures[name]
-                                for name in sorted(reread.values)
-                                if name in result.host_measures
-                            },
-                            **reread.derived_was,
-                        },
-                    ),
-                ],
+                "measure_rereads": [*result.measure_rereads, *reread_entry],
+                **({"claim_cut": reread.cut} if reread.cut is not None else {}),
             }
         )
         try:

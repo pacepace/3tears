@@ -60,7 +60,7 @@ from threetears.evals.kernel.result_condition import resolve_result_condition
 from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.kernel.scoring import result_composite
 from threetears.evals.schema import ClaimCriterion, EvalResult, EvalRun, EvalTemplate, PageBudget, RepairBudget
-from threetears.evals.schema.models import ClaimJudgeCounts, ClaimTally, EvalCaseStratum
+from threetears.evals.schema.models import ClaimCut, ClaimJudgeCounts, ClaimTally, EvalCaseStratum
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import (
     fixture_variant_key,
@@ -81,6 +81,8 @@ MEMORY = "memory-model"
 LOOKUP = "lookup-model"
 CASES = 12
 K = 2
+#: The cut every fresh cell's result records, as a graded cell's does.
+_CUT = "answers"
 _SHA = "c" * 64
 
 
@@ -171,7 +173,7 @@ def _result(run: EvalRun, model: str, case: int, k: int, **fields: Any) -> EvalR
         goal_state_outcomes=[],
         rubric_scores=[],
         cost_usd=None,
-        **fields,
+        **{"claim_cut": ClaimCut(segmentation=_CUT), **fields},
     )
 
 

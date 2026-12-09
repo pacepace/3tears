@@ -3928,7 +3928,26 @@ class MeasureRemeasure(EvalBaseModel, CoreShapeModel):
             "no result of the run held a value is not here: there was nothing to read again."
         ),
     )
-    results_reread: int = Field(default=0, ge=0, description="How many of the run's results had a value read again.")
+    results_reread: int = Field(
+        default=0,
+        ge=0,
+        description="How many of the run's results had a value read again, or the cut their claims are counted under "
+        "recorded or moved.",
+    )
+    cuts_recorded: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: count == 0,
+        description="PROVISIONAL. How many results stored before their claim cut was recorded had it read off their "
+        "trace, no count moved.",
+    )
+    recut: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: count == 0,
+        description="PROVISIONAL. How many results counted under a claim cut the host no longer declares current were "
+        "re-cut through the host's re-cut and counted again under the new cut.",
+    )
 
 
 class MeasureAttestation(EvalBaseModel, CoreShapeModel):
@@ -6913,6 +6932,42 @@ class ClaimJudgeCounts(CoreShapeModel):
         return self
 
 
+class CutSegment(CoreShapeModel):
+    """PROVISIONAL. One segment of a cell's claim evidence as a re-cut placed it: only what a cut may move."""
+
+    model_config = _CLAIM_RECORD
+
+    unit: int | None = Field(
+        default=None, ge=0, description="The unit it is, or is part of, under the cut; None for none."
+    )
+    tags: dict[str, str] = Field(default_factory=dict, description="The host's labels for it under the cut.")
+
+
+class ClaimCut(CoreShapeModel):
+    """PROVISIONAL. The cut a cell's claim tallies are counted under: one per cell, since a cell has one claim evidence
+    (:attr:`EvalResult.claim_cut`).
+
+    The cut decides how many units the cell has and which unit each claim counts toward, so it is part of the
+    definition of every per-unit reading and of every reading a host derives from a claim criterion: runs whose cells
+    were counted under another cut are read per definition and never pooled.
+    """
+
+    model_config = _CLAIM_RECORD
+
+    segmentation: str = Field(
+        min_length=1,
+        description="The cut's name: the one the cell's claim evidence records (`ClaimEvidence.segmentation`), or the "
+        "one a re-measure re-cut the cell into.",
+    )
+    segments: tuple[CutSegment, ...] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Where a re-measure re-cut the cell: each segment's unit and tags under this cut, in the order of "
+        "the trace's evidence's segments, whose text, documents and session record a cut never moves. None (left "
+        "out): the cut is the trace's evidence's own, as the cell was graded.",
+    )
+
+
 class ClaimTally(CoreShapeModel):
     """A cell's counts under one claim criterion, derived from its grade, on the result
     (:attr:`EvalResult.claim_tallies`) so every reading is computed without reading the trace."""
@@ -7196,6 +7251,21 @@ class EvalTrace(CoreDocumentModel):
         return self
 
 
+class CutReread(EvalDocumentModel, CoreShapeModel):
+    """PROVISIONAL. What a re-measure kept of a cell's claims when it recorded or moved their cut
+    (:attr:`MeasureReread.cut`)."""
+
+    was: ClaimCut | None = Field(
+        description="The cut the cell's claims were counted under before; None: recorded none (stored before cuts were)."
+    )
+    tallies: dict[DimName, ClaimTally] = Field(
+        default_factory=dict,
+        exclude_if=lambda tallies: not tallies,
+        description="criterion -> its tally as it stood, for each tally counted again under the new cut. Empty where "
+        "only the cut was recorded and no count moved.",
+    )
+
+
 class MeasureReread(EvalDocumentModel, CoreShapeModel):
     """One re-read of a result's host measures under another definition, recorded on the result it changed.
 
@@ -7205,8 +7275,9 @@ class MeasureReread(EvalDocumentModel, CoreShapeModel):
 
     reread_at: str = Field(default_factory=utc_now_iso)
     definitions: dict[str, str] = Field(
-        min_length=1,
-        description="measure key -> the definition digest its value was read again under, for each measure re-read.",
+        default_factory=dict,
+        description="measure key -> the definition digest its value was read again under, for each measure re-read. "
+        "Empty only where the re-read recorded or moved the cell's claim cut and read no measure again (``cut``).",
     )
     was: dict[str, bool | float | str] = Field(
         default_factory=dict,
@@ -7215,6 +7286,19 @@ class MeasureReread(EvalDocumentModel, CoreShapeModel):
             "absent here and present in host_measures was first read by this re-read."
         ),
     )
+    cut: CutReread | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="PROVISIONAL. Where the re-read recorded or moved the cut the cell's claims are counted under: the "
+        "cut before, and the tallies it replaced.",
+    )
+
+    @model_validator(mode="after")
+    def _read_something(self) -> Self:
+        """:raises ValueError: The re-read names no measure and no cut."""
+        if not self.definitions and self.cut is None:
+            raise ValueError("a measure re-read reads at least one measure again, or records or moves a claim cut")
+        return self
 
 
 class JudgeRescore(EvalDocumentModel, CoreShapeModel):
@@ -8165,6 +8249,16 @@ class EvalResult(CoreDocumentModel):
             "phase was due, tallied or lost: what a re-judge of a lost criterion must still grade under, as a dim's "
             "judge_config_ids names the prompt a re-judge must ask it with. A tallied criterion's equals its tally's. "
             "Empty when no criterion was due."
+        ),
+    )
+    claim_cut: ClaimCut | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "PROVISIONAL. The cut this cell's claim tallies are counted under, recorded whenever its claims phase had "
+            "claim evidence, graded or lost: part of the definitions every claim reading is read under, so runs "
+            "counted under two cuts never pool. None (left out): no claims phase had evidence, or a result stored "
+            "before the cut was recorded, whose tallies pool with nothing until a re-measure records it from the trace."
         ),
     )
     claim_rescores: list[ClaimRescore] = Field(

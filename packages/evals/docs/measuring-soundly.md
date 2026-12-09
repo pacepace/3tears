@@ -150,7 +150,7 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 | Field | What it does | Needed for |
 |---|---|---|
 | `question` | The one thing the campaign asks of its arms, in your words: what would make a candidate the one to adopt. Empty, it asks nothing, and every reading is [exploratory](reading-reports.md#readings-no-question-asked-about-exploratory) though a design is declared. | a confirmatory answer |
-| `arms` | `{label, role, from_run_ids}` each, the control first. The server reads each arm's variant key from its runs and refuses runs of one arm that carry two keys, naming each. The arms decide the [kind](concepts.md#campaign-kind): one arm is a measurement, several with no control a choice (every pair read both ways), a control and candidates a change. | A/B, single changes, grid |
+| `arms` | `{label, role, from_run_ids, short_name?, reference?}` each, the control (or an exploratory campaign's reference) first. The server reads each arm's variant key from its runs and refuses runs of one arm that carry two keys, naming each. The arms decide the [kind](concepts.md#campaign-kind): one arm is a measurement, several with no control a choice (every pair read both ways), a control and candidates a change. | A/B, single changes, grid |
 | `aspects[].margin` | How far, in points of the pass rate, a candidate may fall below the control on this aspect before it is shown worse. Optional, and never assumed: a question with one is a non-inferiority question, and a question with none a superiority question, its drop read against zero; with no control a margin is refused, and the remedy is an absolute bar. | a change |
 | `aspects[].design.axes` (required) | The levers and levels you meant to compare. Each declared axis gets a row in `bundle.coverage`, `unswept` if it held one level; compare the row's `levels` with yours. | every declared aspect |
 | `aspects[].design.held_fixed` (required) | Whether the cases held the stimulus fixed, and whether the rig was commissioned or found. | every declared aspect |
@@ -189,8 +189,13 @@ as such. Leave it out when you are learning how to run evals, or testing an
 intuition you cannot yet put as a question. A campaign with no design is **exploratory**: its report and its
 bundle say so once, at the top, and its readings confirm nothing. Its analysis reads the design inferred from
 the runs, and never calls that design declared. Do not declare a design you do not have just to get past this:
-a made-up question makes leads read as answers, which is worse than declaring none. When an exploratory
-campaign finds something worth knowing, declare the campaign that tests it. A design that names
+a made-up question makes leads read as answers, which is worse than declaring none. An exploratory campaign
+still names its arms, since naming what you compare claims nothing: `arms` (at creation, or `campaign_update` at any
+time) gives each a label and a short name, and `reference: true` marks the one you read the others beside. The
+reference is listed first, marked ▸ in the arms table, and is what a blind pair read draws a candidate against; it is
+not a control, so nothing is tested against it and the campaign is still a choice. A control, a question, a floor or a
+margin on an exploratory campaign is refused. When an exploratory campaign finds something worth knowing, declare
+the campaign that tests it. A design that names
 an axis your host cannot vary is refused naming `declarable_axes()`, which lists the levers and open families
 your host accepts.
 

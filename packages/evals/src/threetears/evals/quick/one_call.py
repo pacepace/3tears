@@ -43,7 +43,7 @@ import inspect
 import json
 import math
 import sys
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, cast
@@ -658,6 +658,7 @@ def callable_host(
     guardrails: Mapping[str, Guardrail] | None = None,
     derived: Sequence[MetricDescriptor] = (),
     claim_readers: Mapping[str, ClaimReader] | None = None,
+    claim_cuts: Iterable[str] = (),
 ) -> EvalHost:
     """The least host there is: the shared core, one measure per scorer, no world, an in-memory store.
 
@@ -699,6 +700,8 @@ def callable_host(
         :class:`~threetears.evals.quick.claims.Claims` declares them (``Claims.derived``); none by default.
     :param claim_readers: The claim reader for each criterion ``derived`` reads from, by criterion name
         (``Claims.read``); ``None`` registers none.
+    :param claim_cuts: PROVISIONAL. The cuts its claim graders cut each answer under today (``Claims.segmentation``),
+        declared current (``HostProfile.claim_cuts``); none by default.
     :return: The host.
     :raises ValueError: A scorer has no usable name, two share one, or one takes a classifier measure's name or
         any other engine core measure's; a lever name is unusable or repeated; a margin names no scorer,
@@ -752,6 +755,7 @@ def callable_host(
             tool_actions=None if world is None or not world.stateful else world.tool_actions,
             variant_levers=_arm_levels if arms else None,
             claim_readers=dict(claim_readers or {}),
+            claim_cuts=frozenset(claim_cuts),
         ),
         storage=EvalStorage(InMemoryDocumentStore() if store is None else store),
         # A quick run's model calls go through the package's own client, whose errors this reads: a judge's call the

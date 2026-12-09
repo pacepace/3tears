@@ -39,6 +39,69 @@ recorded `failed` with "the page has no readable text". The two reasons stay dis
 
 **Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
 
+### evals: runs counted under two claim cuts never pool (#1439)
+
+**Changed:** a result records the cut its claims are counted under (`EvalResult.claim_cut`, a `ClaimCut`, core minor
+15.26), written whenever the claims phase had evidence, graded or lost, and the cut is part of the definitions a run's
+readings were read under: a campaign's cells, pass^k and every
+contrast keep runs under two cuts apart, as they keep two definitions of a host measure apart (cell model 16). This
+covers the engine's per-unit counts (`units`, `units_with_false`) and every reading a host derives from the criterion,
+so a host changing its cut raises no `definition_revision` by hand, and runs under a cut that did not move keep
+pooling. A two-run bisection names the cut, and a comparison set says the claims were cut two ways.
+
+**Added:** `HostProfile.claim_cuts` names the cuts a host's kinds cut under today, and `HostProfile.claim_recut`
+(`ClaimRecutter`, handed a `ClaimRecutRequest`) cuts a stored cell's claim evidence again under one of them. A
+re-measure records a stored cell's missing cut from its trace (`Remeasure.cuts_recorded`; a cell with no trace stays
+unrecorded, `Remeasure.cuts_unrecorded`), and re-cuts a cell under a cut the host no longer declares through the hook,
+counting each stored grade again under the new cut, the engine's counts and the host's derived readings together
+(`Remeasure.recut`). The trace keeps the evidence its grade graded; the result's cut records each segment's unit and
+tags under the new one, and every later count of the cell (a re-measure of a moved definition, a re-judge, settling a
+pending row) reads it, so a re-cut cell stays re-cut. The run records the counts (`MeasureRemeasure.cuts_recorded`,
+`recut`) and each re-cut result the cut and tallies it held before (`MeasureReread.cut`, a `CutReread`). A
+re-cut that adds, drops, reorders or rewrites a segment, or touches the documents or session record, is refused as the
+host's defect. With no hook, the run is refused naming the stored cut and the current ones. The quick path's `Claims`
+declares its own cut.
+
+**Changed:** a claim reader's view (`ClaimView`) reads each claim's unit off its segment, never off the grade. The two
+agree on every cell graded under its own cut, so no reading moves for a cell that was not re-cut.
+
+**For hosts:** a result stored before this release recorded no cut, so a run holding one pools with nothing until it
+is re-measured (`run_remeasure`), which records each cell's cut from its trace. Re-measure stored claim-graded runs
+once this lands. A stored call or disposition reads its evidence as moved, since every campaign bundle now carries
+cell model 16. Declare `claim_cuts` once you rename a cut, and wire `claim_recut` to bring runs under the old cut
+across; a host declaring none refuses nothing on a cut.
+
+### evals: a campaign records what was decided about each arm, and flags a decision whose evidence moved (#1437)
+
+**Added:** `campaign_disposition` (op and action, write permission) records that an arm was `advanced`,
+`not_advanced` or `stopped`, with a required reason, who decided (a person attested by the host as a call's person is,
+or a model and whom it acted for) and the evidence it was read against: the campaign's runs and the bundle's
+fingerprint at the time (`ArmDisposition`, on `EvalCampaign.dispositions`, durable minor 17.16). One per arm: a new one
+on an arm replaces that arm's earlier one and leaves the others'. It works on a declared or an exploratory campaign, and
+it removes no arm from any reading. The campaign page prints a decisions table, every arm in it (`No decision` where
+none is recorded, the call's arm `Adopted` or `Kept` where the call is the later decision), each with who, when, why
+and what moved since, flagged `evidence moved since` once a run joins or the evidence changes. The report input's first
+screen carries each disposition beside the call (`FirstScreen.dispositions`, outside the input's digest). An arm the
+campaign does not have, or a blank reason, is refused.
+
+**Fixed:** a recorded call stores the bundle's fingerprint (`CampaignCall.evidence_fingerprint`). Nothing wrote it
+before, so a call's read never said whether its evidence had moved.
+
+**For hosts:** a host whose `attests_person` check names the operations it relays adds `campaign_disposition` where it
+relays a person's decisions. An adopted arm stays the campaign's call (`campaign_record`), never a disposition.
+
+### evals: an exploratory campaign names its arms and its reference (#1438)
+
+**Added:** an exploratory campaign names its arms, at creation (`campaign_arms`) or with `campaign_update` at any time,
+replacing them whole, and may mark one candidate as its reference (`reference: true`; `CampaignArm.reference`, durable
+minor 17.15). The reference is listed first, marked with ▸ on the page and as `reference` on the report input's arm,
+and is the arm a blind pair read draws a candidate against. Nothing is tested against it: the campaign stays a choice.
+A control on an exploratory campaign is refused, saying to mark a reference; a reference on a declared campaign is
+refused, saying to name a control. A declared campaign adopting a screen drops the screen's reference and names its own
+control.
+
+**For hosts:** `arms` beside `exploratory: true` is now accepted where it was refused.
+
 ### evals: a scheduled run is held to its behaviour's registered bars, read on its frozen cases
 
 **Added:** `ScheduleDeclaration.bars` (`ScheduleBars`, durable minor 17.14) holds a schedule's completed runs to the

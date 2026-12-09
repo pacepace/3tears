@@ -190,7 +190,7 @@ def test_a_store_that_reorders_the_recorded_map_moves_neither_the_context_key_no
         == resolve_context_identity(reordered, profile).context_key
     )
     same = stored.model_copy(update={"id": reordered.id})
-    assert pass_hat_k_cell(same, profile) == pass_hat_k_cell(reordered, profile)
+    assert pass_hat_k_cell(same, profile, cuts=()) == pass_hat_k_cell(reordered, profile, cuts=())
 
 
 def test_the_component_is_additive_a_run_with_no_recorded_definitions_keeps_the_key_it_had() -> None:
@@ -524,9 +524,9 @@ async def test_a_remeasured_run_joins_the_current_definitions_cell_and_is_marked
     assert pooled.run_ids == sorted([old.id, new.id])
     assert old.id in _comparison(storage, after)["measure_definition_disclosure"], "and the page says which run"
     # Read with no host to derive it, the stamped key is the launch's: it joins neither cell by assumption.
-    unhosted = pass_hat_k_cell(run, None, served=("m",))
-    assert unhosted != pass_hat_k_cell(old, None, served=("m",))
-    assert unhosted != pass_hat_k_cell(new, None, served=("m",))
+    unhosted = pass_hat_k_cell(run, None, served=("m",), cuts=())
+    assert unhosted != pass_hat_k_cell(old, None, served=("m",), cuts=())
+    assert unhosted != pass_hat_k_cell(new, None, served=("m",), cuts=())
 
     again = await remeasure_run(host.eval_host, old.id, TOYHOST_SCOPE, apply=True)
     assert again.already_current and not again.applied

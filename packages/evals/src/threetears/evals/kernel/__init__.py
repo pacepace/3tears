@@ -101,11 +101,13 @@ from threetears.evals.kernel.covariates import (
     fold_phase_timings,
 )
 from threetears.evals.kernel.declaration import (
+    ArmDisposition,
     ArmRole,
     Aspect,
     AspectDesign,
     CampaignArm,
     CampaignCall,
+    Disposition,
     Floor,
     MembershipChange,
     OverriddenBar,
@@ -431,13 +433,15 @@ __all__ = [
     "AttemptOutcome",
     "AttributionScope",
     # The campaign of aspects: one question, its arms, per aspect the design it is read under, its floors and the
-    # call a person records.
+    # call a person records, and what was decided about each arm.
+    "ArmDisposition",
     "ArmRole",
     "Aspect",
     "AspectDesign",
     "AspectAnalysis",
     "CampaignArm",
     "CampaignCall",
+    "Disposition",
     "Floor",
     "MembershipChange",
     "OverriddenBar",

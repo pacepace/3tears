@@ -39,6 +39,7 @@ from threetears.evals.analysis.report.campaign.depth_blocks import depth_blocks,
 from threetears.evals.analysis.report.campaign.answer_blocks import (
     NO_LONGER_READS,
     call_blocks,
+    decision_blocks,
     unread_analysis_blocks,
 )
 from threetears.evals.analysis.report.campaign.common import ANSWERED_WORDS, rate_words
@@ -96,6 +97,7 @@ from threetears.evals.analysis.report.verdict import (
 from threetears.evals.analysis.report.words import heading_case
 from threetears.evals.analysis.style import CANNOT_TELL_APART, EVIDENCE_TERM
 from threetears.evals.analysis.completeness import bundle_stopped_short
+from threetears.evals.analysis.report_input import DispositionRead
 
 __all__ = ["build_campaign_report"]
 
@@ -112,6 +114,7 @@ def build_campaign_report(
     arms: Sequence[CampaignArm] | None = None,
     lead: Sequence[ReportBlock] | None = None,
     folds_alone: bool = False,
+    dispositions: Mapping[str, DispositionRead] | None = None,
 ) -> CampaignReport:
     """Lay a campaign out as code's page: under the title the question, where its report is, what warns and the
     person's call; then the Scorecard, Design & provenance, then one fold per aspect.
@@ -144,6 +147,9 @@ def build_campaign_report(
     :param folds_alone: Whether the folds are laid out without the page's own blocks, as a report document's evidence
         record is (:func:`~.provenance.for_the_campaign`, ``alone``): each fold then keeps its judge's calibration
         line, which the page's own Design & provenance would otherwise state once.
+    :param dispositions: What was decided about each arm, by variant key, each read against the evidence the page
+        reads (runs joined since, and whether its fingerprint moved), which the page's decisions table prints beside
+        every arm; None or empty prints no such table.
     :return: The page, ``basis="code_only"``.
     :raises RefusedInput: An aspect has no page, a page is keyed by a label the campaign does not hold, the readings
         are of another campaign, or a given lead is empty or holds a block outside the ``answer`` section.
@@ -160,6 +166,7 @@ def build_campaign_report(
         lead=lead,
         folds_alone=folds_alone,
         aspect_forms={},
+        dispositions=dispositions,
     )
 
 
@@ -176,6 +183,7 @@ def build_campaign_report_in_aspect_forms(
     lead: Sequence[ReportBlock] | None = None,
     folds_alone: bool = False,
     aspect_forms: Mapping[str, PageForms],
+    dispositions: Mapping[str, DispositionRead] | None = None,
 ) -> CampaignReport:
     """A campaign's code-only page (:func:`build_campaign_report`), its lead reading each aspect's figures in the
     forms that aspect's own page was built in: the engine's route for a caller that built those pages in forms it
@@ -192,6 +200,7 @@ def build_campaign_report_in_aspect_forms(
     :param arms: As :func:`build_campaign_report` reads them.
     :param lead: As :func:`build_campaign_report` reads it.
     :param folds_alone: As :func:`build_campaign_report` reads it.
+    :param dispositions: As :func:`build_campaign_report` reads them.
     :param aspect_forms: The forms each aspect's own page was built in, by its label
         (:meth:`~threetears.evals.analysis.report.forms.PageForms.of_bundle`), which the lead's figures read as that
         page's verdict line does; an aspect left out has its forms built here, from its page's bundle. They stay the
@@ -239,6 +248,7 @@ def build_campaign_report_in_aspect_forms(
     blocks += depth_blocks(campaign, readings, reports, names=names, forms=forms)
     blocks += bar_blocks(readings, reports, names=names, forms=forms)
     blocks += call_blocks(campaign, readings, call, names=names, reports=reports, forms=forms)
+    blocks += decision_blocks(campaign, readings, call, dispositions or {})
     # Design & provenance: the design and when each criterion was set, then what depth says once. What each check's
     # name stands for is the glossary's (``CampaignReport.glossary``).
     blocks += provenance_blocks(bundles, readings.arm_labels(), names=names, forms=forms)

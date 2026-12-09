@@ -517,7 +517,18 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when bars_propose came to take a schedule as its baseline: its summary (in the help index
 #: too), detail, parameters and result fields, and the input schema's ``schedule``. Diffed against the text served
 #: before: nothing else moved.
-_EVALS_BYTES = "44bff877d209985beaaf099b0ee2f74fbc3b9a00689d9aa7465c6ce911902f9b"
+#: The evals tool moved again when an exploratory campaign came to name its arms and a reference (#1438): the arms,
+#: exploratory and control-run descriptions, campaign_create's and campaign_update's details, campaign_update's new
+#: ``campaign_arms`` parameter, and blind_read_create's detail. Diffed against the text served before: nothing else
+#: moved.
+#: The evals tool moved again when a campaign came to record what was decided about each arm (#1437): the new
+#: campaign_disposition action (its help page, its line in help and its parameters), and the descriptions of arm,
+#: made_by, call_model and on_behalf_of, which it shares with campaign_record and which now say "decision" where they
+#: said "call". Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when a re-measure came to hold claim tallies to the host's current cuts (#1439): the
+#: Remeasure that run_remeasure returns gained cuts_recorded and recut on its help page. Diffed against the text served
+#: before: nothing else moved.
+_EVALS_BYTES = "37ada7cec33118ab4dcbda21d168d83c7162a8959e639b5bc919834125be84e7"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
