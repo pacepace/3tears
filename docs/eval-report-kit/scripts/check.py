@@ -28,8 +28,9 @@ rule under its header: a table is ruled with hairlines, never boxed or tinted. A
 to 43%", set in its .iv span), or a cell of figures (.figs) broken anywhere but between its figure and the bracket
 after it: its figure (.pt) and its bracket with the parentheses (.iv, or .aside for a count) each hold one line, named
 with its table's caption, heading or name. 1104 px and 688 px are the frames a host gives the page (Discodon's iframe at a 1440
-and a 1024 px window). Writes a full-page PNG per run. The eight renders run at once, each in a page of its own,
-and report together once all are drawn, in the order above. Exit code 1 when any check fails.
+and a 1024 px window). Writes a full-page PNG per run. The eight renders run two at a time (RENDERS_AT_ONCE), each in
+a page of its own, and report together once all are drawn, in the order above; a render that raises (a screenshot past
+its timeout) fails as itself, on a FAIL line naming the error. Exit code 1 when any check fails.
 """
 
 import asyncio, pathlib, re, sys, urllib.parse
@@ -349,39 +350,67 @@ CHECKS = (
 )
 
 
-async def render(browser, page_path, out_dir, fonts, width, scheme):
-    """One render of `page_path` at `width` px in `scheme`, in a page of its own: whether it failed, and its lines."""
-    pg = await browser.new_page(viewport={"width": width, "height": 900}, color_scheme=scheme)
-    errors = []
-    pg.on("pageerror", lambda e: errors.append(str(e)))
-    pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
-    blocked = []
-    if fonts is not None:
-        await pg.route(re.compile(r"^https?://"), offline(fonts, blocked))
-    await pg.goto(page_path.resolve().as_uri())
-    errors += await settle(pg)
-    errors += [f"blocked: {url} (--fonts serves Google Fonts only)" for url in blocked]
-    res = await pg.evaluate(PROBE)
-    shot = out_dir / f"{page_path.stem}-{width}-{scheme}.png"
-    await pg.screenshot(path=str(shot), full_page=True)
+#: The renders drawn at once. A full-page screenshot rasterises the whole page, and a tall page at 390 px is many
+#: screens deep: eight at once on a busy runner starved one another until a screenshot outlasted Playwright's 30 s
+#: timeout, failing a good page. Two at a time shares the browser between two renders, where eight at once shared it
+#: eight ways, and still overlaps one render's waits (its fonts, its frames) with another's work.
+RENDERS_AT_ONCE = 2
+
+
+async def render(browser, limit, page_path, out_dir, fonts, width, scheme):
+    """One render of `page_path` at `width` px in `scheme`, in a page of its own, once `limit` lets it start: whether it
+    failed, and its lines. Its page is closed however the render ends."""
+    async with limit:
+        pg = await browser.new_page(viewport={"width": width, "height": 900}, color_scheme=scheme)
+        try:
+            errors = []
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+            blocked = []
+            if fonts is not None:
+                await pg.route(re.compile(r"^https?://"), offline(fonts, blocked))
+            await pg.goto(page_path.resolve().as_uri())
+            errors += await settle(pg)
+            errors += [f"blocked: {url} (--fonts serves Google Fonts only)" for url in blocked]
+            res = await pg.evaluate(PROBE)
+            shot = out_dir / f"{page_path.stem}-{width}-{scheme}.png"
+            await pg.screenshot(path=str(shot), full_page=True)
+        finally:
+            await pg.close()
     bad = bool(errors or res["scrollWidth"] > width or any(res[k] for k in CHECKS))
     lines = [f"{'FAIL' if bad else 'ok  '} {width}px {scheme:5}  scrollWidth={res['scrollWidth']}  screenshot={shot}"]
     lines += [f"       {k}: {line}" for k in CHECKS for line in res[k]]
     lines += [f"       error: {e}" for e in errors]
-    await pg.close()
     return bad, lines
 
 
+def raised(width, scheme, error):
+    """A render that raised (a screenshot past its timeout, a page that crashed): a failed render whose lines name the
+    error, in the place its report would have had."""
+    return True, [
+        f"FAIL {width}px {scheme:5}  scrollWidth=unread  screenshot=none",
+        f"       error: the render raised {type(error).__name__}: {error}",
+    ]
+
+
 async def run(page_path, out_dir, fonts=None):
+    runs = [(width, scheme) for width in WIDTHS for scheme in SCHEMES]
     async with async_playwright() as p:
         # Chromium's shared memory goes to /tmp: in a container /dev/shm is 64 MB, too small for a full-page render
         browser = await p.chromium.launch(args=["--disable-dev-shm-usage"])
-        # Every render at once, each in a page (and a context) of its own, so one page's layout, script and screenshot
-        # run beside the others' rather than after them; the report keeps the order of WIDTHS, then SCHEMES.
-        renders = await asyncio.gather(
-            *(render(browser, page_path, out_dir, fonts, width, scheme) for width in WIDTHS for scheme in SCHEMES)
-        )
-        await browser.close()
+        try:
+            # RENDERS_AT_ONCE at a time, each in a page (and a context) of its own, so one page's layout, script and
+            # screenshot run beside another's rather than after it. A render that raises is returned, not thrown: it
+            # fails as itself, and every other render still finishes and reports.
+            limit = asyncio.Semaphore(RENDERS_AT_ONCE)
+            drawn = await asyncio.gather(
+                *(render(browser, limit, page_path, out_dir, fonts, width, scheme) for width, scheme in runs),
+                return_exceptions=True,
+            )
+        finally:
+            await browser.close()
+    # The report keeps the order of WIDTHS, then SCHEMES, whichever render finished first.
+    renders = [raised(*at, one) if isinstance(one, BaseException) else one for at, one in zip(runs, drawn)]
     for _, lines in renders:
         print("\n".join(lines))
     return any(bad for bad, _ in renders)

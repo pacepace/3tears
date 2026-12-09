@@ -686,7 +686,7 @@ def plug_in_separating(cases: int, level: float) -> Counter[tuple[int, int]]:
 def _bet_step(
     state: tuple[float, float, float, float], z: float, t: int, alpha: float, horizon: int
 ) -> tuple[float, float, float, float]:
-    """One value of the plug-in bet against the null 1/2, as ``stats._plug_in_stakes`` and ``stats._log_capital_path``
+    """One value of the plug-in bet against the null 1/2, as ``stats._plug_in_stakes`` and ``stats._log_capitals``
     compute it: ``(total, squares, log capital, most log capital)`` after ``z``, the ``t``-th value."""
     total, squares, log_capital, most = state
     stake = math.sqrt(2.0 * math.log(1.0 / alpha) / (horizon * ((0.25 + squares) / (t + 1))))

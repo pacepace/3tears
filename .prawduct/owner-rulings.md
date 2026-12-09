@@ -233,3 +233,9 @@ pin, paid pass, the owner's human review.
 asked (1) to close #1338 with option A dropped as not needed, (2) to file the wrong-relation contradiction (a true
 claim read unverifiable through a `contradicts` stance taken from another relation) as a verifier regression case,
 and (3) to file the restate drop for its own look, the owner said: "Yes to all recommendations".
+
+**2026-12-09 (test long poles).** Asked whether to `--force` the verify pass on review rev-20261209T082953Z-635adec1
+for perf/evals-test-long-poles, whose saved suite evidence holds 3 failures (the v0.96.7-sections tests, red on clean
+`evals/main` too, request 6ef36ece; they clear when the evals line takes develop after #1447), or wait for #1447. The
+owner said "Yes to recommendations": force the verify pass, then commit and push the review fixes. Not granted:
+merging any PR.

@@ -60,6 +60,7 @@ from packages.evals.tests.test_result_reading_fields import (
     ENRICHED_SCOPE,
     REGRESSED_SCOPE,
     REPORT_NOW,
+    WATCH_PIECE,
     Campaign,
     add_a_regressed_step,
     enrich,
@@ -72,10 +73,10 @@ from packages.evals.tests.test_result_reading_fields import (
 LOGGER = "threetears.evals.analysis.reads"
 
 #: Each campaign the aggregates are read over, by piece (:data:`AGGREGATE_PIECES`): the regressed campaign's family is
-#: read without its lenses, so it is the first piece alone.
+#: read without its lenses, so it is its regression watch's piece alone (:data:`WATCH_PIECE`).
 AGGREGATE_READS = [
     *((name, piece) for name in ("scaled", "enriched") for piece in AGGREGATE_PIECES),
-    ("regressed", AGGREGATE_PIECES[0]),
+    ("regressed", WATCH_PIECE),
 ]
 
 #: A read-tier line's lens and its path.
@@ -127,11 +128,11 @@ def _pinned_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class TestEveryFamilyAnswersAlikeOnEitherPath:
     # A piece of the family at a time (AGGREGATE_PIECES), so the pool spreads them: the family read without its lenses
-    # (the regressed campaign's) is its first piece alone.
+    # (the regressed campaign's) is the watch's piece alone.
     @pytest.mark.parametrize(("name", "piece"), AGGREGATE_READS)
     def test_the_aggregates(self, name: str, piece: str, caplog: pytest.LogCaptureFixture) -> None:
         as_is, hidden = both_paths(name)
-        steps = regressed_steps(as_is) if piece == AGGREGATE_PIECES[0] else []
+        steps = regressed_steps(as_is) if piece == WATCH_PIECE else []
         lenses = name != "regressed"
 
         with caplog.at_level(logging.INFO, logger=LOGGER):

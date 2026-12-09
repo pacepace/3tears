@@ -34,7 +34,7 @@ from __future__ import annotations
 import functools
 import math
 import sys
-from collections.abc import Collection, Hashable, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from fractions import Fraction
 from functools import lru_cache
 from itertools import accumulate
@@ -1491,15 +1491,13 @@ def no_spread_p(a: Sequence[Fraction], b: Sequence[Fraction], *, paired: bool) -
     :param paired: Whether the two are one-to-one.
     :return: The exact p, or ``None`` when the values have spread and a t-test reads them.
     """
-    tolerance = _rounding_tolerance(a, b)
     if paired:
-        # Values with spread usually show it by the second pair, so the differences are taken one at a time until two
-        # differ, and all of them only where none does.
-        first = Fraction(b[0] - a[0])
-        if any(abs(Fraction(y - x) - first) > tolerance for x, y in zip(a, b)):
+        if _differences_vary(a, b):
             return None
+        tolerance = _rounding_tolerance(a, b)
         diffs = [y - x for x, y in zip(a, b)]
         return 1.0 if _all_equal([Fraction(0), *diffs], tolerance=tolerance) else _sign_flip_p(len(diffs))
+    tolerance = _rounding_tolerance(a, b)
     if not (_all_equal(a, tolerance=tolerance) and _all_equal(b, tolerance=tolerance)):
         return None
     return 1.0 if abs(a[0] - b[0]) <= tolerance else _constant_split_p(len(a), len(b))
@@ -1906,17 +1904,19 @@ def _require_exact(sample: Sequence[float | Fraction]) -> None:
 
 
 def _differences_vary(sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction]) -> bool:
-    """Whether two aligned samples' exact paired differences are not one amount: :func:`no_spread_p` paired is None
-    exactly where this is True.
+    """Whether two aligned samples' paired differences, each value read exactly (:func:`exact_decimal`), are not one
+    amount: some difference lies further from the first than the rounding their operands carry
+    (:func:`_rounding_tolerance`). The one rule of a paired spread: :func:`no_spread_p` paired is None exactly where
+    this is True, and :func:`separation_test` asks it first, over the values as given.
 
     Read one pair at a time, so values with spread are told apart at the second pair rather than after reading every
-    value exactly. The tolerance is :func:`_rounding_tolerance`'s, over the floats, which are the exact values read
-    back (a float's shortest decimal round-trips to it), so it is the one ``no_spread_p`` takes over the exact values.
+    value exactly. Floats or their exact decimals give the same answer: the tolerance over the floats is the one over
+    their exact values read back (a float's shortest decimal round-trips to it), and an exact value reads as itself.
     """
     tolerance = _rounding_tolerance(sample_a, sample_b)
     first = exact_decimal(sample_b[0]) - exact_decimal(sample_a[0])
     return any(
-        abs((exact_decimal(y) - exact_decimal(x)) - first) > tolerance for x, y in zip(sample_a, sample_b, strict=True)
+        abs((exact_decimal(y) - exact_decimal(x)) - first) > tolerance for x, y in zip(sample_a, sample_b, strict=False)
     )
 
 
@@ -2247,10 +2247,10 @@ def bet_decided_at(
     down = _mixture_log_path([1.0 - z for z in scaled], 0.5)
     threshold = math.log(1.0 / alpha)
     log_up, log_down = math.log(toward), math.log1p(-toward)
-    for index, (u, d) in enumerate(zip(up, down)):
-        if _log_add_exp(u + log_up, d + log_down) >= threshold:
-            upward = u + log_up >= d + log_down
-            return index + 1, upward, math.exp(u if upward else d)
+    for index, hedged in enumerate(_log_add_exps([u + log_up for u in up], down, log_down)):
+        if hedged >= threshold:
+            upward = up[index] + log_up >= down[index] + log_down
+            return index + 1, upward, math.exp(up[index] if upward else down[index])
     return None
 
 
@@ -2404,44 +2404,35 @@ def _betting_p_staked(scaled: Sequence[float], stakes: Sequence[float], m: float
         return 0.0 if any(z > 0.0 for z in scaled) else 1.0
     if m >= 1.0:
         return 1.0
-    # _capital_p of _log_capital_path, read off the path's peak as it runs rather than off the path kept.
-    return min(1.0, math.exp(-_log_capital_peak(scaled, stakes, m)))
+    # _capital_p of the bet's path: the most its log capital reaches, its start (0.0) among the capitals compared, so
+    # a capital that never rises above its start reads p = 1.
+    return min(1.0, math.exp(-max(_log_capitals(scaled, stakes, m))))
 
 
-def _log_capital_path(scaled: Sequence[float], stakes: Sequence[float], m: float) -> list[float]:
-    """The one bet every test by betting here makes: its log capital after each value, against the rescaled null ``m``
-    in ``(0, 1)``, each value multiplying the capital by ``1 + λ (z − m)`` with ``λ`` its stake capped at
-    :data:`_BET_CAP` ``/ m``, so no value at the bottom of the range can ruin it.
+def _log_capitals(scaled: Sequence[float], stakes: Sequence[float] | float, m: float) -> Iterator[float]:
+    """The one bet every test by betting here makes: its log capital against the rescaled null ``m`` in ``(0, 1)``,
+    first the 0.0 it starts at (a capital of 1), then after each value, each value multiplying the capital by
+    ``1 + λ (z − m)`` with ``λ`` its stake capped at :data:`_BET_CAP` ``/ m``, so no value at the bottom of the range can
+    ruin it.
+
+    Every reading of a bet reads it here: :func:`_betting_p_staked` its peak, :func:`_mixture_log_path` each of its
+    stakes' paths (dropping the start).
 
     :param scaled: The values on ``[0, 1]``, in the order bet on.
-    :param stakes: Each value's stake before its cap.
+    :param stakes: Each value's stake before its cap, or one stake staked on every value.
     :param m: The rescaled null mean, strictly inside ``(0, 1)``.
-    :return: The log capital after each value, in order.
+    :return: The log capital at the start and after each value, in order, as it is read.
     """
     cap = _BET_CAP / m
-    log1p = math.log1p
-    log_capital = 0.0
-    path = []
-    # min() spelled as a comparison, which picks the same float, without a builtin call per value: a bisection runs
-    # this loop over every value 33 times a bound.
-    for z, stake in zip(scaled, stakes):
-        log_capital += log1p((cap if cap < stake else stake) * (z - m))
-        path.append(log_capital)
-    return path
-
-
-def _log_capital_peak(scaled: Sequence[float], stakes: Sequence[float], m: float) -> float:
-    """The most :func:`_log_capital_path` ever reaches, and 0.0 (the capital it starts at) where it never rises above
-    that: ``max(0.0, max(path))``, the figure :func:`_capital_p` reads, found as the path runs, by the same arithmetic,
-    without keeping it."""
-    cap = _BET_CAP / m
-    log1p = math.log1p
-    log_capital = peak = 0.0
-    for z, stake in zip(scaled, stakes):
-        log_capital += log1p((cap if cap < stake else stake) * (z - m))
-        if log_capital > peak:
-            peak = log_capital
-    return peak
+    # min() spelled as a comparison, which picks the same float, without a builtin call per value: a bisection reads
+    # this over every value 33 times a bound, and a mixture ten times a reading. One stake on every value is capped once,
+    # and multiplies each value's distance from the null without a stake read beside it.
+    if isinstance(stakes, float):
+        bet = cap if cap < stakes else stakes
+        moves = [bet * (z - m) for z in scaled]
+    else:
+        moves = [(cap if cap < stake else stake) * (z - m) for z, stake in zip(scaled, stakes)]
+    return accumulate(map(math.log1p, moves), initial=0.0)
 
 
 def _capital_p(log_path: Sequence[float]) -> float:
@@ -2487,17 +2478,22 @@ ADVICE_BARS: Mapping[Literal["easy", "hard"], float] = MappingProxyType(
 )
 
 
-def _log_add_exp(a: float, b: float) -> float:
-    """``log(e^a + e^b)``, without overflow."""
-    if a == -math.inf:
-        return b
-    high, low = (a, b) if a >= b else (b, a)
-    return high + math.log1p(math.exp(low - high))
+def _log_add_exps(a: Iterable[float], b: Iterable[float], weight: float) -> list[float]:
+    """``log(e^x + e^(weight + y))`` for each pair ``x``, ``y`` of ``a`` and ``b`` taken together, without overflow:
+    ``weight + y`` where ``x`` is ``-inf`` (nothing yet), else the larger plus ``log1p`` of ``e`` to their difference.
+    The one sum of capitals held as logs, ``b``'s each scaled by ``e^weight`` (a log weight); a list at a time, so a
+    path's values cost no call each."""
+    log1p, exp, nothing = math.log1p, math.exp, -math.inf
+    return [
+        y if x == nothing else (x + log1p(exp(y - x)) if x >= y else y + log1p(exp(x - y)))
+        for x, log_capital in zip(a, b, strict=True)
+        for y in (weight + log_capital,)
+    ]
 
 
 def _mixture_log_path(scaled: Sequence[float], m: float) -> list[float]:
     """The mixture stake's log capital after each value against the rescaled null ``m``: the weighted mean of
-    :data:`_MIXTURE_STAKES` bets (:func:`_log_capital_path`), the j-th staking ``j / D`` of the cap :data:`_BET_CAP`
+    :data:`_MIXTURE_STAKES` bets (:func:`_log_capitals`), the j-th staking ``j / D`` of the cap :data:`_BET_CAP`
     ``/ m`` on every value with weight :data:`_MIXTURE_WEIGHTS` (in proportion to ``j``). No stake or weight depends on
     a declared count, on α or on the values, so the mixture is one capital however many values follow (Waudby-Smith and
     Ramdas 2024, §5.6).
@@ -2518,30 +2514,13 @@ def _mixture_log_path(scaled: Sequence[float], m: float) -> list[float]:
         return path
     if m >= 1.0:
         return [0.0] * len(scaled)
-    # Each bet is _log_capital_path's with one stake on every value, spelled out: the value's distance from the null
-    # is taken once for all ten bets, and the running sum starts at 0.0 as that loop's does, so every capital is the
-    # same float. Each value's mix adds the bets in order of j by _log_add_exp's arithmetic, a bet at a time across
-    # every value rather than a value at a time: the first bet's term is the mix's start (the sum from nothing), and no
-    # later sum can be -inf (every log capital here is finite: no stake loses the whole capital), so the -inf case is
-    # never taken after it.
-    cap = _BET_CAP / m
-    log1p, exp = math.log1p, math.exp
-    distances = [z - m for z in scaled]
-    mixed: list[float] = []
+    # Each value's mix adds the bets in order of j, a bet at a time across every value rather than a value at a time,
+    # from nothing (-inf), so each value's sum is the same float a value-at-a-time loop makes.
+    mixed = [-math.inf] * len(scaled)
     for j, log_weight in enumerate(_LOG_MIXTURE_WEIGHTS, start=1):
-        stake = j / _MIXTURE_STAKES * _BET_CAP / m
-        bet = cap if cap < stake else stake
-        running = accumulate(map(log1p, [bet * distance for distance in distances]), initial=0.0)
-        next(running)
-        if j == 1:
-            mixed = [log_weight + log_capital for log_capital in running]
-            continue
-        mixed = [
-            total + log1p(exp(term - total))
-            if total >= (term := log_weight + log_capital)
-            else term + log1p(exp(total - term))
-            for total, log_capital in zip(mixed, running, strict=True)
-        ]
+        bet = _log_capitals(scaled, j / _MIXTURE_STAKES * _BET_CAP / m, m)
+        next(bet)  # the start, which no value has moved
+        mixed = _log_add_exps(mixed, bet, log_weight)
     return mixed
 
 
@@ -2559,12 +2538,7 @@ def _hedged_log_path(scaled: Sequence[float], m: float, toward: float = 0.5) -> 
     up = _mixture_log_path(scaled, m)
     down = _mixture_log_path([1.0 - z for z in scaled], 1.0 - m)
     log_up, log_down = math.log(toward), math.log1p(-toward)
-    log1p, exp = math.log1p, math.exp
-    # _log_add_exp(u + log_up, d + log_down), inlined: the same arithmetic without a call per value.
-    return [
-        b if a == -math.inf else (a + log1p(exp(b - a)) if a >= b else b + log1p(exp(a - b)))
-        for a, b in zip([u + log_up for u in up], [d + log_down for d in down], strict=True)
-    ]
+    return _log_add_exps([u + log_up for u in up], down, log_down)
 
 
 def _hedged_p(scaled: Sequence[float], m: float, toward: float = 0.5) -> float:

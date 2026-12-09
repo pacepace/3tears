@@ -101,6 +101,7 @@ from packages.evals.tests.test_result_reading_fields import (
     CAMPAIGNS,
     PINNED,
     REPORT_NOW,
+    WATCH_PIECE,
     Campaign,
     campaign,
     read_aggregates,
@@ -231,16 +232,16 @@ class TestEveryFamilyReadsReadingsAsResults:
         assert family(read) == outputs
 
     # A piece of the family at a time (AGGREGATE_PIECES, the whole read in their order), so the pool spreads them: the
-    # family read without its lenses (the regressed campaign's) is its first piece alone, and the regression watch,
+    # family read without its lenses (the regressed campaign's) is WATCH_PIECE alone, and the regression watch,
     # which alone reads the regressed steps, reads in that piece.
     @pytest.mark.parametrize(
         ("name", "piece"),
-        [*((name, piece) for name in CAMPAIGNS for piece in AGGREGATE_PIECES), ("regressed", AGGREGATE_PIECES[0])],
+        [*((name, piece) for name in CAMPAIGNS for piece in AGGREGATE_PIECES), ("regressed", WATCH_PIECE)],
     )
     def test_the_aggregates(self, name: str, piece: str, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(analysis_service, "utc_now_iso", lambda: REPORT_NOW)
         read = campaign(name)
-        steps = regressed_steps(read) if piece == AGGREGATE_PIECES[0] else []
+        steps = regressed_steps(read) if piece == WATCH_PIECE else []
         family = functools.partial(read_aggregates, lenses=name != "regressed", piece=piece)
 
         outputs, handed = self._as_readings(family, read, steps)

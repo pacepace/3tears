@@ -320,20 +320,20 @@ def test_a_code_page_s_title_is_a_label_at_twenty_px() -> None:
     """The code page's title is the campaign's name, a label over the lead: it sets at the scale's 20 px step, where
     a written report's headline keeps the hero size."""
     for name in ("campaign", "campaign static"):
-        rules = _top_rules(_style(_pages()[name]))
+        rules = _top_rules(_style(_page(name)))
         assert rules["article > header > h1"].get("font-size") == "var(--t-lg)", name
-    assert _top_rules(_style(_pages()["doc"]))["h1"]["font-size"] == "var(--t-hero)"
+    assert _top_rules(_style(_page("doc")))["h1"]["font-size"] == "var(--t-hero)"
 
 
 def test_a_headline_over_ninety_characters_sets_in_at_twenty_px() -> None:
     """Production, 0.94: a 40-word writer headline was set at the hero size and ran six lines at 1104 px, the size a
     one-word campaign id got too. A headline over 90 characters is classed ``long``, which sets at the scale's 20 px
     step; one of 90 keeps the hero size."""
-    assert '<h1 class="long">' in _pages()["doc"], "the control: Kairo's 148-character headline"
+    assert '<h1 class="long">' in _page("doc"), "the control: Kairo's 148-character headline"
     for length, opened in ((90, "<h1>"), (91, '<h1 class="long">')):
         page = doc_page_html(_doc().model_copy(update={"headline": "a" * length}))
         assert f"{opened}{'a' * length}</h1>" in page, (length, page.split("<h1", 1)[1][:120])
-    long = _top_rules(_style(_pages()["doc"]))["h1.long"]
+    long = _top_rules(_style(_page("doc")))["h1.long"]
     assert long["font-size"] == "var(--t-lg)", long
 
 
@@ -461,7 +461,7 @@ def test_a_header_term_is_underlined_dotted_at_its_first_header_only() -> None:
     assert len(links) == 2, markup
     assert 'class="seen"' not in links[0] and 'class="seen"' in links[1], links
     for name in ("campaign", "doc"):
-        rules = _top_rules(_style(_pages()[name]))
+        rules = _top_rules(_style(_page(name)))
         assert (
             rules["th a"]["text-decoration"] == "underline dotted" and rules["th a.seen"]["text-decoration"] == "none"
         )
@@ -469,7 +469,7 @@ def test_a_header_term_is_underlined_dotted_at_its_first_header_only() -> None:
     # told by its title, the term's sentence; a goal check's link carries one title for every check and is left out.
     headed = [
         (found.group(1), 'class="seen"' in anchor)
-        for cell in re.findall(r"<th\b[^>]*>.*?</th>", _pages()["campaign"], re.S)
+        for cell in re.findall(r"<th\b[^>]*>.*?</th>", _page("campaign"), re.S)
         for anchor in re.findall(r"<a\b[^>]*>", cell)
         if (found := re.search(r'title="([^"]+)"', anchor)) is not None and found.group(1) != escape(CHECK_LINK_TITLE)
     ]
@@ -478,7 +478,7 @@ def test_a_header_term_is_underlined_dotted_at_its_first_header_only() -> None:
     for title, seen in headed:
         assert seen == (title in first), title
         first.add(title)
-    prose = re.findall(r'<a class="term"[^>]*>', _pages()["campaign"])
+    prose = re.findall(r'<a class="term"[^>]*>', _page("campaign"))
     assert prose and not any("seen" in anchor for anchor in prose)
 
 
@@ -729,11 +729,11 @@ def test_the_render_check_holds_contrast_type_and_tables_in_both_themes(
         pytest.skip(f"headless Chromium cannot launch: {reason}")
     page = tmp_path / f"{name}-{fault or 'as served'}.html"
     if fault is None:
-        page.write_text(_pages()[name], encoding="utf-8")
+        page.write_text(_page(name), encoding="utf-8")
         checked, runs = render_checked(page, tmp_path / "shots")
         assert checked.returncode == 0 and len(runs) == 8, checked.stdout + checked.stderr
         return
     rule, said = _RENDER_FAULTS[fault]
-    page.write_text(_pages()[name].replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
+    page.write_text(_page(name).replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
     checked, _ = render_checked(page, tmp_path / "shots")
     assert checked.returncode == 1 and said in checked.stdout, (name, fault, checked.stdout)
