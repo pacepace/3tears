@@ -347,7 +347,6 @@ class ShapeDependencies:
                         self._changed = with_entries(self._changed, moved)
             if message.generation is not None and message.bump_rows is not None:
                 self._marks.hear(table, message.generation, message.bump_rows)
-            self._restore_floor(table)
         if deps:
             self._notify(deps)
 
@@ -366,12 +365,16 @@ class ShapeDependencies:
         """
         with self._lock:
             self._marks.adopt(table, self._registry.generation_marks)
+            # the only restore: a floor is unset only while the mark has no generation (_adopt sets it from the
+            # mark, _on_row unsets it only then), and a mark gains one only by an adopt; a row's hear never gives
+            # it one, so _on_row never finds an unset floor beside a mark with a generation
             self._restore_floor(table)
 
     def _restore_floor(self, table: str) -> None:
-        """set an unset floor for ``table`` from the registry's newest heard generation, once its mark has one.
+        """set an unset floor for ``table`` from the newest generation heard, once its mark has one.
 
-        Called under the lock, on the events that already arrive (a catch-up, a row); nothing waits or polls.
+        Called under the lock, on the catch-up that already arrives, after the mark is adopted; nothing waits or
+        polls.
 
         Why (2026-12-08, a hub on a new database: ``group_members`` and ``namespaces`` held floors of
         ``None`` while every mark had a generation, so :meth:`stamp` was ``None`` for good and the
@@ -396,7 +399,7 @@ class ShapeDependencies:
         """
         if self._floor.get(table) is not None or self._marks.recorded(table) is None:
             return
-        newest = _generation(self._registry.generation_marks.highest_heard(table))
+        newest = _generation(self._marks.highest_heard(table))
         if newest is None:
             return
         lost = table in self._lost
