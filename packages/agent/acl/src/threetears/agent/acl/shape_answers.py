@@ -196,6 +196,9 @@ class ShapeDependencies:
         self._marks = GenerationMarks()
         # per table: a few, so each change rebuilds the snapshot whole
         self._floor: Mapping[str, _Generation | None] = frozen(dict.fromkeys(self._tables))
+        # the tables whose floor a row naming no generation took while this cache's mark had none: the row's
+        # reach is unknown at every generation heard so far, so the floor comes back past them (_restore_floor)
+        self._lost: frozenset[str] = frozenset()
         # dep -> table -> the newest generation of a row of that table reaching it. One per group, role or agent
         # some heard row reached (a person's own membership reaches none), each an access-table write: rarely
         # changed, so each change rebuilds the snapshots whole
@@ -299,9 +302,13 @@ class ShapeDependencies:
         """
         self._marks.adopt(table, self._registry.generation_marks)
         floor = _generation(self._marks.highest_heard(table))
+        # a floor lost to a row naming no generation comes back past everything heard (_restore_floor)
+        past_now = past_now or table in self._lost
         self._floor = with_entry(
             self._floor, table, floor if floor is None or not past_now else (floor[0], floor[1] + 1)
         )
+        if floor is not None:
+            self._lost = self._lost - {table}
         self._changed = frozen((dep, without_entry(tables, table)) for dep, tables in self._changed.items())
 
     def _on_row(self, table: str, message: CacheInvalidationMessage) -> None:
@@ -328,6 +335,7 @@ class ShapeDependencies:
                     changed_at = None if newest is None else (newest[0], newest[1] + 1)
                 if changed_at is None:
                     self._floor = with_entry(self._floor, table, None)
+                    self._lost = self._lost | {table}
                 else:
                     moved: dict[str, Mapping[str, _Generation]] = {}
                     for dep in deps:
@@ -339,6 +347,7 @@ class ShapeDependencies:
                         self._changed = with_entries(self._changed, moved)
             if message.generation is not None and message.bump_rows is not None:
                 self._marks.hear(table, message.generation, message.bump_rows)
+            self._restore_floor(table)
         if deps:
             self._notify(deps)
 
@@ -347,7 +356,8 @@ class ShapeDependencies:
 
         A table's epochs are not numbered one apart, so a heard row never moves this cache's mark by
         itself; the registry's walk of the table's epochs does, and this follows it. The floor and the
-        changes recorded stay: an answer stamped before the move is judged by them as before.
+        changes recorded stay: an answer stamped before the move is judged by them as before. A floor
+        that is unset is set here once the mark has a generation (:meth:`_restore_floor`).
 
         :param table: the table caught up
         :ptype table: str
@@ -356,6 +366,42 @@ class ShapeDependencies:
         """
         with self._lock:
             self._marks.adopt(table, self._registry.generation_marks)
+            self._restore_floor(table)
+
+    def _restore_floor(self, table: str) -> None:
+        """set an unset floor for ``table`` from the registry's newest heard generation, once its mark has one.
+
+        Called under the lock, on the events that already arrive (a catch-up, a row); nothing waits or polls.
+
+        Why (2026-12-08, a hub on a new database: ``group_members`` and ``namespaces`` held floors of
+        ``None`` while every mark had a generation, so :meth:`stamp` was ``None`` for good and the
+        access-shape prewarm answered 503): a floor was set only by :meth:`_adopt`, and one left unset --
+        by a first sight while the store held no generation, or by a row naming no generation heard
+        while this cache's mark had none -- was never set again.
+
+        Why the floor chosen is safe: an answer is served only when its stamp is at or past the floor
+        (:meth:`valid`), so whatever is stamped below it is not trusted. While the floor was unset this
+        replica stamped nothing (:meth:`stamp` is ``None``), and every row it heard naming a generation
+        was recorded against its deps, so an unset floor with nothing lost comes back where
+        :meth:`_adopt` would put it, the newest generation heard. A floor lost to a row naming no
+        generation comes back one past the newest heard, as that row's reach is recorded when this
+        cache's mark has a generation (:meth:`_on_row`): the row may have landed after any answer
+        stamped at or below that generation, on this replica or a peer that put it in L2, so none of
+        those is trusted; only an answer stamped after a later generation is applied here.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        if self._floor.get(table) is not None or self._marks.recorded(table) is None:
+            return
+        newest = _generation(self._registry.generation_marks.highest_heard(table))
+        if newest is None:
+            return
+        lost = table in self._lost
+        self._floor = with_entry(self._floor, table, (newest[0], newest[1] + 1) if lost else newest)
+        self._lost = self._lost - {table}
 
     def _on_first_sight(self, table: str) -> None:
         """start ``table`` from the registry's mark at its first sight; nothing derived is dropped.
