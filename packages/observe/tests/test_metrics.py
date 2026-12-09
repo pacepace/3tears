@@ -235,12 +235,51 @@ class TestAccessors:
         with pytest.raises(ValueError, match="Duplicated timeseries"):
             histogram("test.accessor.shared_name_conflict")
 
+    def test_a_histogram_with_no_buckets_keeps_prometheus_defaults(self) -> None:
+        """Flips if a histogram that names no buckets stops getting prometheus' own (every existing metric's)."""
+        from prometheus_client import REGISTRY, Histogram
+
+        name = _unique("test.accessor.default_buckets")
+        histogram(name).observe(0.2)
+        bounds = {
+            sample.labels["le"]
+            for family in REGISTRY.collect()
+            for sample in family.samples
+            if sample.name == f"{name.replace('.', '_')}_bucket"
+        }
+        assert bounds == {"+Inf" if bound == float("inf") else str(bound) for bound in Histogram.DEFAULT_BUCKETS}
+
+    def test_a_histogram_takes_the_buckets_it_names(self) -> None:
+        """Flips if ``buckets=`` is dropped: a value between 10 s and 30 s then lands only in ``+Inf``."""
+        from prometheus_client import REGISTRY
+
+        name = _unique("test.accessor.named_buckets")
+        registered = name.replace(".", "_")
+        timed = histogram(name, label_names=("pool",), buckets=(1.0, 15.0, 30.0))
+        timed.labels(pool="p").observe(12.0)
+
+        assert REGISTRY.get_sample_value(f"{registered}_bucket", {"pool": "p", "le": "1.0"}) == 0.0
+        assert REGISTRY.get_sample_value(f"{registered}_bucket", {"pool": "p", "le": "15.0"}) == 1.0
+        assert REGISTRY.get_sample_value(f"{registered}_bucket", {"pool": "p", "le": "30.0"}) == 1.0
+        assert histogram(name, label_names=("pool",), buckets=(1.0, 15.0, 30.0)) is timed
+
+    def test_one_name_with_other_buckets_is_refused(self) -> None:
+        """Flips if a second request for one name with other buckets (or none) is quietly given the first
+        registration, or a second one: the shape a dashboard reads must be the one the code asked for."""
+        name = _unique("test.accessor.bucket_conflict")
+        histogram(name, buckets=(1.0, 2.0))
+        with pytest.raises(ValueError, match="Duplicated timeseries"):
+            histogram(name, buckets=(1.0, 5.0))
+        with pytest.raises(ValueError, match="Duplicated timeseries"):
+            histogram(name)
+
     def test_accessor_passthrough_without_prometheus(self, monkeypatch: pytest.MonkeyPatch) -> None:
         with _metrics_without_prometheus(monkeypatch):
             from threetears.observe import metrics
 
             c = metrics.counter("test.accessor.passthrough")
             h = metrics.histogram("test.accessor.passthrough.histogram")
+            metrics.histogram("test.accessor.passthrough.bucketed", buckets=(1.0, 2.0)).observe(1.5)
             g = metrics.gauge("test.accessor.passthrough.gauge")
 
             # every method is safe to call and does nothing

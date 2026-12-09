@@ -161,11 +161,13 @@ class WholeReads:
             label_names=(*self._labels, "why"),
         )
 
-    def count(self, why: str, **labels: str) -> None:
+    def count(self, why: str, *, detail: Mapping[str, Any] | None = None, **labels: str) -> None:
         """count one whole read for ``why``, and say so in the log.
 
         :param why: one of :attr:`whys`
         :ptype why: str
+        :param detail: more the log line says, never a label (how many parts a partial reload loaded)
+        :ptype detail: Mapping[str, Any] | None
         :param labels: the counter's other labels (``table=``)
         :ptype labels: str
         :return: nothing
@@ -180,5 +182,7 @@ class WholeReads:
         log.log(
             logging.INFO if why in self._expected else logging.WARNING,
             self._said,
-            extra={"extra_data": {"metric": self._metric, "why": why, "what": self._whys[why], **labels}},
+            extra={
+                "extra_data": {"metric": self._metric, "why": why, "what": self._whys[why], **(detail or {}), **labels}
+            },
         )

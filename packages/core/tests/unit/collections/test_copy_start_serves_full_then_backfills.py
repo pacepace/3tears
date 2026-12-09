@@ -4,8 +4,8 @@ in passes bounded by size, never publishing a state partly applied.
 Why (reports pod restart, a prod P1, 2026-12-01): a start loaded the full, recorded no stamp, took the table's mark as
 its OLDEST part's version, and readers got nothing current until the first catch-up had replayed every delta since that
 oldest part, for every state: 1.21M keys replayed for an 862k-row full, one pass of 740k keys. The owner's design (Pace):
-"we can't do a full load"; back fill, "loaded in segments based on size not on states"; a state is never served partial
-("yes as long as the state data isn't partial"); stale is OK, missing is not.
+never a full load; back fill, in segments by size rather than by state; a state is never served partial; stale is OK,
+missing is not.
 
 The world: one scoped table, a part a state on the volume. ``S0``'s part is old (``inc:1``); ``S1``-``S3``'s parts are
 newer, each holding every run the night committed to its state. The log holds those runs' commits (their delta files
@@ -272,7 +272,7 @@ async def test_the_start_replays_no_key_its_states_part_already_holds(_volume: P
             if world.caught_up(await world.follower.catch_up()):
                 break
         staged = sum(world.passes.keys)
-        assert world.newer_held() == {"S0": _BIG_ROWS, "S1": _SMALL_ROWS}
+        assert await asyncio.to_thread(world.newer_held) == {"S0": _BIG_ROWS, "S1": _SMALL_ROWS}
         assert world.l3.statements == 0
         assert staged == _NEWER_KEYS, (
             f"catch-up staged {staged:,} keys over {len(world.passes.keys)} passes; only {_NEWER_KEYS:,} are newer "
@@ -287,10 +287,10 @@ async def test_a_pass_stages_at_most_its_bound_even_for_one_state_and_no_state_i
     the bound alone included (size bounds a pass, not state boundaries), or if a reader ever sees a state's commit
     partly applied between passes."""
     async with _World(_volume) as world:
-        seen = [world.newer_held()]
+        seen = [await asyncio.to_thread(world.newer_held)]
         for _ in range(100):
             caught = await world.follower.catch_up()
-            seen.append(world.newer_held())
+            seen.append(await asyncio.to_thread(world.newer_held))
             if world.caught_up(caught):
                 break
         whole = {"S0": (0, _BIG_ROWS), "S1": (0, _SMALL_ROWS)}

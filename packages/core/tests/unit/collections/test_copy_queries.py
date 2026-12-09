@@ -184,14 +184,14 @@ class TestAQueryRunsInAWorker:
         keys = pa.table({"office_key": pa.array([str(n) for n in range(0, 5_000, 7)], pa.string())})
         answer = await queries.run(sql, binds, tables={"keys": keys})
         assert answer.version == "c-0"
-        assert (await _answer(answer)).equals(_in_process(store, "c-0", sql, binds, keys=keys))
+        assert (await _answer(answer)).equals(await asyncio.to_thread(_in_process, store, "c-0", sql, binds, keys=keys))
 
     async def test_a_declared_query_answers_by_name_and_the_locators_are_no_views(
         self, queries: CopyQueries, store: SharedArrowStore
     ) -> None:
         sql = "SELECT count(*) AS n FROM results WHERE state = ?"
         answer = await queries.run_named("gated", ["/", sql, "AZ"])
-        assert (await _answer(answer)).equals(_in_process(store, "c-0", sql, ["AZ"]))
+        assert (await _answer(answer)).equals(await asyncio.to_thread(_in_process, store, "c-0", sql, ["AZ"]))
         with pytest.raises(duckdb.CatalogException):
             await queries.run(f'SELECT * FROM "{_LOCATED}results"')
         with pytest.raises(KeyError):
@@ -210,7 +210,7 @@ class TestAQueryReadsItsVersion:
     ) -> None:
         gate = tmp_path / "gate"
         sql = "SELECT sum(votes) AS v, count(*) AS n FROM results"
-        before = _in_process(store, "c-0", sql, [])
+        before = await asyncio.to_thread(_in_process, store, "c-0", sql, [])
         # running when the publish lands, and waiting behind it for the one worker: both submitted at c-0
         running = asyncio.create_task(one_worker.run_named("gated", [str(gate), sql]))
         await _until(lambda: one_worker.status().admitted == 1)
@@ -225,7 +225,7 @@ class TestAQueryReadsItsVersion:
         # submitted after the publish: the version current then
         after = await one_worker.run(sql)
         assert after.version == "c-1"
-        assert (await _answer(after)).equals(_in_process(store, "c-1", sql, []))
+        assert (await _answer(after)).equals(await asyncio.to_thread(_in_process, store, "c-1", sql, []))
 
     async def test_a_query_names_the_version_it_reads(self, one_worker: CopyQueries, store: SharedArrowStore) -> None:
         lease = await asyncio.to_thread(store.lease, "c-0")
@@ -334,7 +334,7 @@ class TestADeadWorker:
             gate.touch()
             for task, state in zip(running, ("AZ", "GA"), strict=True):
                 answer = await task
-                assert (await _answer(answer)).equals(_in_process(store, "c-0", sql, [state]))
+                assert (await _answer(answer)).equals(await asyncio.to_thread(_in_process, store, "c-0", sql, [state]))
             assert queries.status().died == 1
             assert queries.status().answered == 2
         finally:
@@ -365,6 +365,9 @@ class TestArrowEndToEnd:
 
 
 _KEY = ["state", "office_key", "candidate_id"]
+
+#: "results" as these tests publish it: one table, held whole, no scope, no runs
+_WHOLE: dict[str, Any] = {"scope": None, "run": None, "locator": None}
 
 
 class _RowsNamed:
@@ -421,36 +424,40 @@ class TestKeyedLookups:
         await _worker_pid(queries)
         keys = _keys(count)
         with _RowsNamed() as calls:
-            answer = await queries.lookup("results", keys, _KEY)
+            answer = await queries.lookup("results", keys, _KEY, **_WHOLE)
         assert answer.worker != os.getpid()
         assert calls.probes == 0 and calls.connects == 0
         found = (await _answer(answer)).sort_by("candidate_id")
-        assert found.equals(_held_rows_of(store, keys))
+        assert found.equals(await asyncio.to_thread(_held_rows_of, store, keys))
 
     async def test_a_lookup_reads_the_version_it_names(self, queries: CopyQueries, store: SharedArrowStore) -> None:
         keys = _keys(10)
         lease = await asyncio.to_thread(store.lease, "c-0")
         try:
             await _publish(store, "c-1", _rows(5, 9))
-            answer = await queries.lookup("results", keys, _KEY, version="c-0")
+            answer = await queries.lookup("results", keys, _KEY, version="c-0", **_WHOLE)
             assert answer.version == "c-0"
-            assert (await _answer(answer)).sort_by("candidate_id").equals(_held_rows_of(store, keys))
+            assert (
+                (await _answer(answer))
+                .sort_by("candidate_id")
+                .equals(await asyncio.to_thread(_held_rows_of, store, keys))
+            )
         finally:
             await asyncio.to_thread(lease.release)
 
     @pytest.mark.parametrize("count", [1, 2])
     async def test_a_lookup_of_a_table_the_copy_lacks_is_refused(self, queries: CopyQueries, count: int) -> None:
         with pytest.raises(LookupError, match="no table"):
-            await queries.lookup("absent", _keys(count), _KEY)
+            await queries.lookup("absent", _keys(count), _KEY, **_WHOLE)
         with pytest.raises(KeyError):
-            await queries.lookup("results", _keys(count).select(["state"]), _KEY)
+            await queries.lookup("results", _keys(count).select(["state"]), _KEY, **_WHOLE)
 
     async def test_a_lookup_in_a_worker_crosses_as_arrow(self, queries: CopyQueries) -> None:
         await _worker_pid(queries)
         keys = _keys(20_001)
         tracemalloc.start()
         try:
-            answer = await queries.lookup("results", keys, _KEY)
+            answer = await queries.lookup("results", keys, _KEY, **_WHOLE)
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()

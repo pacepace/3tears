@@ -18,6 +18,7 @@ from typing import Any
 import asyncpg
 import pytest
 from sqlalchemy import Column, DateTime, Float, MetaData, String, Table, Text
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 from threetears.core.testing.kv import FakeKvBucket
 
 from threetears.agent.acl import AclCache
@@ -39,7 +40,7 @@ def db_image() -> str:
     :return: docker image reference
     :rtype: str
     """
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 @pytest.fixture(scope="module")

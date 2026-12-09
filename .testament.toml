@@ -71,6 +71,26 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loo
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
+# Declined on purpose (owner, 2026-12-09, #1463): the copy's key work runs in a forkserver worker process, reached over
+# a unix socket, and no in-process mode stands in for it in tests. `testament cacheability` stops listing it as a cause.
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/process_workers.py:ProcessWorkers._submitted"
+why = "the copy's key work runs in a worker process by design: a forkserver child is never cacheable"
+
+# The same worker processes' start, as the recorder sees it (#1463): the forkserver started as a subprocess, its
+# server reached over a unix socket, and the shared Arrow pool's probes of each new generation of workers.
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/processes.py:start_worker_server"
+why = "starts the forkserver the worker processes are forked from: a child process by design, never cacheable"
+
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/shared_arrow.py:_wake_server"
+why = "reaches the forkserver over its unix socket: another process by design, never cacheable"
+
+[[suites.default.uncacheable]]
+site = "packages/core/src/threetears/core/shared_arrow.py:SharedArrowPool._started_generation"
+why = "probes each new generation of shared Arrow worker processes: another process by design, never cacheable"
+
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
 # cache or environment key and change no batching. Order matters: a test belongs to the FIRST area
@@ -122,6 +142,12 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
+# `docker-heavy`: the capacity label the pool's big machines declare. The suite holds
+# test_copy_start_prod_shape.py, which builds a start at cobalt prod's shape and refuses under 12 GiB free. On
+# markpace-mbp (no such label; its Docker had 6.0 to 6.6 GiB free) it refused 10 runs of 10, 2026-12-03 to 12-04; on
+# brooks-14th-mbp and brooks-nas (both labelled) it passed 7 of 7. With no labelled quiet runner the suite ends
+# unavailable, as above, never a pass.
+requires = ["docker-heavy"]
 
 [suites.loop_timing.areas]
 evals = ["packages/evals/**"]
@@ -218,6 +244,7 @@ default_selection = [
     "packages/nats/tests/integration/test_agent_bucket_grant_live.py",
     "packages/nats/tests/integration/test_agent_table_grant_live.py",
     "packages/nats/tests/integration/test_an_existing_durable_follows_its_code_live.py",
+    "packages/nats/tests/integration/test_change_log_rollup_live.py",
     "packages/nats/tests/integration/test_connection_kick_live.py",
     "packages/nats/tests/integration/test_credential_refusal_live.py",
     "packages/nats/tests/integration/test_credential_renewal_live.py",

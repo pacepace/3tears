@@ -19,6 +19,7 @@ from threetears.core.data.migrations import (
     make_unique_index_live_only,
     make_unique_indexes_live_only,
 )
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 pytestmark = pytest.mark.integration
 
@@ -26,7 +27,7 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16 to match the rest of the core integration suite."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 class _Store:

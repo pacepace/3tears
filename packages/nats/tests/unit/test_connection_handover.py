@@ -13,7 +13,7 @@ import asyncio
 import time
 from collections.abc import Mapping
 from datetime import timedelta
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,12 +35,14 @@ from .wire_server import wire_server
 pytestmark = pytest.mark.asyncio
 
 
-# parity-exempt: stands in for nats-py's Msg on a subscription; the wrapper reads data, reply and subject only
+# parity-exempt: stands in for nats-py's Msg on a subscription; the wrapper reads data, reply, subject and headers only
 class _Msg:
     def __init__(self, data: bytes, *, reply: str = "", subject: str = "events.x") -> None:
         self.data = data
         self.reply = reply
         self.subject = subject
+        # None as on a nats-py message sent without any headers; the dispatch reads them
+        self.headers: dict[str, str] | None = None
 
 
 # parity-exempt: stands in for a nats-py core Subscription; the wrapper iterates messages, drains and unsubscribes
@@ -1225,6 +1227,176 @@ async def test_a_reply_never_sent_leaves_the_route_map_when_its_connection_retir
     await _until(lambda: current.is_closed)
     await _until(lambda: not client.reply_routes)
     assert set(seen_before) == {"_INBOX.requester.old"}, "the map is replaced whole, never changed under a reader"
+    await client.shutdown()
+
+
+async def test_a_request_handed_on_with_its_return_address_leaves_no_route() -> None:
+    """whoever the forward reaches answers the request, never this process, so its route is spent at the forward.
+
+    on the prod hub (2026-12-09) routes this process would never use stayed until a handover that never came,
+    and rebuilding the grown map took about 20 s of every minute.
+    """
+    conn = _Conn("current")
+    client = await _connected(conn)
+
+    async def _cb(msg: IncomingMessage) -> None:
+        assert msg.reply_subject is not None
+        await client.publish_raw(
+            subject=Subject.raw("calls.downstream"), payload=msg.data, reply_to=Subject.raw(msg.reply_subject)
+        )
+
+    await client.subscribe(Subject.raw("calls"), cb=_cb)
+    for index in range(3):
+        await conn.subs[0].queue_in.put(_Msg(b"call", reply=f"_INBOX.requester.{index}", subject="calls"))
+    await _until(lambda: len(conn.published) == 3)
+    await _settle()
+
+    assert dict(client.reply_routes) == {}
+    await client.shutdown()
+
+
+async def test_a_pinned_reply_spends_its_route() -> None:
+    """a reply sent on a pinned run's connection is still the reply: its route leaves as on every reply path."""
+    conn = _Conn("current")
+    client = await _connected(conn)
+    pin = client.publish_pin()
+
+    async def _cb(msg: IncomingMessage) -> None:
+        assert msg.reply_subject is not None
+        await client.publish_raw(subject=Subject.raw(msg.reply_subject), payload=b"done", pin=pin)
+
+    await client.subscribe(Subject.raw("calls"), cb=_cb)
+    await conn.subs[0].queue_in.put(_Msg(b"call", reply="_INBOX.requester.1", subject="calls"))
+    await _until(lambda: conn.published == [("_INBOX.requester.1", b"done")])
+    await _settle()
+
+    assert dict(client.reply_routes) == {}
+    await client.shutdown()
+
+
+async def test_requests_left_in_a_dropped_subscriptions_backlog_leave_no_route() -> None:
+    """a request still waiting when its subscription is dropped is never handled here, so never answered here."""
+    conn = _Conn("current")
+    client = await _connected(conn)
+    started = asyncio.Event()
+
+    async def _cb(msg: IncomingMessage) -> None:
+        assert msg.reply_subject is not None
+        await client.publish_raw_reply(reply_subject=msg.reply_subject, payload=b"done")
+        started.set()
+        await asyncio.Event().wait()  # holds the serial dispatch, so the rest wait in the backlog
+
+    sub = await client.subscribe(Subject.raw("calls"), cb=_cb)
+    for index in range(4):
+        await conn.subs[0].queue_in.put(_Msg(b"call", reply=f"_INBOX.requester.{index}", subject="calls"))
+    await started.wait()
+    await _settle()
+    assert set(client.reply_routes) == {"_INBOX.requester.1", "_INBOX.requester.2", "_INBOX.requester.3"}
+
+    await client.unsubscribe(sub)
+
+    assert dict(client.reply_routes) == {}
+    await client.shutdown()
+
+
+class _Clock:
+    """the client's monotonic clock, moved on by a test; asyncio's own clock is left alone."""
+
+    def __init__(self) -> None:
+        self.ahead = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.ahead
+
+
+def _clocked(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    clock = _Clock()
+    monkeypatch.setattr("threetears.nats.client.time", SimpleNamespace(monotonic=clock.monotonic))
+    return clock
+
+
+async def _ignoring(client: NatsClient) -> None:
+    """subscribe ``calls`` with a handler that never answers.
+
+    :param client: the client
+    :ptype client: NatsClient
+    :return: nothing
+    :rtype: None
+    """
+
+    async def _cb(msg: IncomingMessage) -> None:
+        del msg
+
+    await client.subscribe(Subject.raw("calls"), cb=_cb)
+
+
+async def test_routes_of_requests_never_answered_leave_once_their_time_is_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """with no handover, a request nobody answers must not keep its route for the life of the process.
+
+    on the prod hub (2026-12-09, 0.96.5, up for days) such routes grew the map until rebuilding it took about
+    20 s of every minute. no request carries its time limit, so the limit is the client's longest request (30 s).
+    """
+    clock = _clocked(monkeypatch)
+    conn = _Conn("current")
+    client = await _connected(conn)
+    await _ignoring(client)
+    for index in range(5):
+        await conn.subs[0].queue_in.put(_Msg(b"call", reply=f"_INBOX.ignored.{index}", subject="calls"))
+    await _settle()
+    assert len(client.reply_routes) == 5
+
+    clock.ahead = 29.0  # inside the limit: a late reply is still owed its route
+    await conn.subs[0].queue_in.put(_Msg(b"call", reply="_INBOX.within", subject="calls"))
+    await _settle()
+    assert len(client.reply_routes) == 6
+
+    clock.ahead = 61.0  # every one of them is past its time
+    await conn.subs[0].queue_in.put(_Msg(b"call", reply="_INBOX.fresh", subject="calls"))
+    await _settle()
+    assert set(client.reply_routes) == {"_INBOX.fresh"}
+    await client.shutdown()
+
+
+async def test_a_late_reply_inside_the_limit_still_finds_an_aged_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """a route in the older generation is still a route: the reply leaves on the connection that received it."""
+    clock = _clocked(monkeypatch)
+    current, successor = _Conn("current"), _Conn("successor")
+    client = await _connected(current, successor)
+    await _ignoring(client)
+    await current.subs[0].queue_in.put(_Msg(b"call", reply="_INBOX.owed", subject="calls"))
+    await _settle()
+
+    clock.ahead = 31.0  # the generation turns over: the owed route is now in the older one
+    await current.subs[0].queue_in.put(_Msg(b"call", reply="_INBOX.next", subject="calls"))
+    await _settle()
+    await client.renew_connection(retire_after=timedelta(seconds=30))
+    await _settle()
+    await client.publish_raw_reply(reply_subject="_INBOX.owed", payload=b"done")
+
+    assert current.published == [("_INBOX.owed", b"done")]
+    assert successor.published == []
+    assert set(client.reply_routes) == {"_INBOX.next"}
+    await client.shutdown()
+
+
+async def test_the_route_map_stays_bounded_by_two_limits_of_unanswered_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """bound: at most the unanswered requests received in the last two limits (here 2 x 20), whatever the uptime."""
+    clock = _clocked(monkeypatch)
+    conn = _Conn("current")
+    client = await _connected(conn)
+    await _ignoring(client)
+    per_window = 20
+    largest = 0
+    for window in range(50):  # 50 limits of 30 s each: 25 minutes of unanswered requests
+        clock.ahead = window * 30.0
+        for index in range(per_window):
+            await conn.subs[0].queue_in.put(_Msg(b"call", reply=f"_INBOX.{window}.{index}", subject="calls"))
+        await _settle()
+        largest = max(largest, len(client.reply_routes))
+
+    assert largest <= 2 * per_window, f"{largest} routes held after {50 * per_window} unanswered requests"
     await client.shutdown()
 
 

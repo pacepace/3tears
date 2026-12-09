@@ -47,6 +47,7 @@ from threetears.core.data.migrations import (
 )
 from threetears.core.data.schema import ColumnDef, IndexDef, TableDef
 from threetears.core.data.store import DataStore
+from threetears.core.testing.fixtures import PGVECTOR_IMAGE
 
 pytestmark = pytest.mark.integration
 
@@ -69,7 +70,7 @@ _Query = Callable[..., Awaitable[list[dict[str, Any]]]]
 @pytest.fixture(scope="session")
 def db_image() -> str:
     """pin pgvector/pg16 to match the rest of the core integration suite."""
-    return "pgvector/pgvector:pg16"
+    return PGVECTOR_IMAGE
 
 
 def _with_database(url: str, database: str) -> str:

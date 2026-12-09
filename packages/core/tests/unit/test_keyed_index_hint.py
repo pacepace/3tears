@@ -39,8 +39,9 @@ from threetears.core.keyed import (
     register_table_indexes,
     serving_index,
 )
-from threetears.core.ddl.row_epoch import ROW_STAMPED
-from threetears.interfaces.keyed.keys import partial_predicate, stated_literals
+from threetears.core.ddl.row_epoch import ROW_STAMPED, primary_key_index_name
+from threetears.interfaces.keyed.keys import index_scan_hint, partial_predicate, stated_literals
+from threetears.interfaces.keyed.rows import KeyBatch, keyed_read_statement
 from threetears.core.testing.l1_tables import L1_EVICTION_INFO, TEST_L1_TABLE
 
 from packages.core.tests.optional_support import present
@@ -811,3 +812,38 @@ class TestASetOnALeadingColumnBindsIt:
             (read,) = [sql for sql in reader.asked if not sql.startswith("SELECT version()")]
             assert read.startswith("/*+ IndexOnlyScan(t ai_grants_ns) */ ") is hinted, read
             assert ("/*+" in read) is hinted, read
+
+
+def test_a_keyed_read_names_its_index_beside_the_join_hint() -> None:
+    """Flips if a keyed read naming an index (quiet cleanup's read of a page's versions by the primary key, run 19:
+    27 s through the scope index, 17 ms by the key) does not carry it in the statement's one hint comment, which
+    pg_hint_plan reads alone, beside the batched join; or carries one when none is named."""
+    keys = KeyBatch(("a", "b"), keys=[["x"], ["y"]])
+    named = keyed_read_statement("t1", ["a", "b"], keys, {}, index="t1_pkey")
+    sql, _ = named.render((["x"], ["y"]), yugabyte=True)
+    assert sql.startswith("/*+ YbBatchedNL(ANY_subquery t) IndexOnlyScan(t t1_pkey) */ SELECT ")
+    assert sql.count("/*+") == 1
+    plain, _ = keyed_read_statement("t1", ["a", "b"], keys, {}).render((["x"], ["y"]), yugabyte=True)
+    assert plain.startswith("/*+ YbBatchedNL(ANY_subquery t) */ SELECT ")
+    one = KeyBatch(("a",), keys=[["x"]])
+    single, _ = keyed_read_statement("t1", ["a"], one, {}, index="t1_pkey").render((["x"],))
+    assert single.startswith("/*+ IndexOnlyScan(t t1_pkey) */ SELECT ")
+    assert not keyed_read_statement("t1", ["a"], one, {}).render((["x"],))[0].startswith("/*+")
+
+
+def test_a_keyed_read_names_no_index_its_statement_cannot_carry() -> None:
+    """Flips if an index is taken for a list of keys (Redshift, SQLite: no hint) or a name a hint cannot carry."""
+    with pytest.raises(ValueError, match="index"):
+        keyed_read_statement("t1", ["a"], KeyBatch(("a",), keys=[["x"]], as_list=True), {}, index="t1_pkey")
+    with pytest.raises(ValueError, match="plain identifier"):
+        index_scan_hint('t1_pkey) */ DROP TABLE "x')
+
+
+def test_the_primary_key_index_name_is_the_servers() -> None:
+    """Flips if the name cleanup hints is not the one PostgreSQL and YugabyteDB give an unnamed primary key: the
+    table's own name, cut to 58 bytes past 63, then ``_pkey``; a schema-qualified table by its own name."""
+    assert primary_key_index_name("latest_results_candidates_by_id") == "latest_results_candidates_by_id_pkey"
+    assert primary_key_index_name("ns_ea0c.latest_results_candidates_by_id") == "latest_results_candidates_by_id_pkey"
+    long = "x" * 70
+    assert primary_key_index_name(long) == "x" * 58 + "_pkey"
+    assert len(primary_key_index_name(long)) == 63
