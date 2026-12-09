@@ -16,28 +16,53 @@ from pydantic import Field
 
 from threetears.evals.actions import render
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
-from threetears.evals.actions.params import CampaignId
+from threetears.evals.actions.params import CampaignId, ReadAspect
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.blind_reads import (
     BLIND_READ_ANSWER_ACTION,
+    BLIND_READ_SITTING_ANSWER_ACTION,
     BlindReadLine,
     BlindReadListing,
+    BlindSittingDrawn,
+    BlindSittingProgress,
     blind_read_answer,
     blind_read_close,
     blind_read_create,
     blind_read_get,
     blind_read_review,
     blind_read_sheet,
+    blind_read_sitting,
+    blind_read_sitting_answer,
+    blind_read_sitting_create,
     blind_reads_list,
 )
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted
 from threetears.evals.ops.runs import PERSON_DESCRIPTION
 from threetears.evals.schema.base import EvalBaseModel
-from threetears.evals.schema.blind_read import BlindSheet
+from threetears.evals.schema.blind_read import BlindSheet, BlindSittingSheet
 
 #: How an action names a read.
 ReadId = Annotated[str, Field(min_length=1, description="The blind read, by the id blind_read_create returned.")]
+
+
+#: What a draw asks, plans, names and declares: one meaning each, which a read's draw and a sitting's share.
+AskedCriteria = Annotated[
+    list[str] | None,
+    Field(description="Criteria, by dimension name; omitted takes every dimension a result was judged on."),
+]
+PlannedItems = Annotated[
+    int | None,
+    Field(ge=1, description="The items the preference is read over, fixed now; omitted is all, up to 30."),
+]
+ReadName = Annotated[str | None, Field(min_length=1, description="What the read is called.")]
+DeclaredReviewer = Annotated[
+    str | None,
+    Field(
+        min_length=1,
+        description="A model to read the sheet too, by id, declared now or never; not the judge's own model.",
+    ),
+]
 
 
 class BlindReadCreateParams(EvalBaseModel):
@@ -55,22 +80,29 @@ class BlindReadCreateParams(EvalBaseModel):
             description="The candidate arm, by its label or its variant key; never the control.",
         ),
     ] = None
-    criteria: Annotated[
-        list[str] | None,
-        Field(description="Criteria, by dimension name; omitted takes every dimension a result was judged on."),
-    ] = None
-    planned_items: Annotated[
-        int | None,
-        Field(ge=1, description="The items the preference is read over, fixed now; omitted is all, up to 30."),
-    ] = None
-    read_name: Annotated[str | None, Field(min_length=1, description="What the read is called.")] = None
-    reviewer: Annotated[
-        str | None,
+    read_aspect: Annotated[str | None, get_args(ReadAspect)[1]] = None
+    criteria: AskedCriteria = None
+    planned_items: PlannedItems = None
+    read_name: ReadName = None
+    reviewer: DeclaredReviewer = None
+
+
+class BlindReadSittingCreateParams(EvalBaseModel):
+    """``blind_read_sitting_create``."""
+
+    campaign_id: CampaignId
+    candidates: Annotated[
+        list[str],
         Field(
-            min_length=1,
-            description="A model to read the sheet too, by id, declared now or never; not the judge's own model.",
+            min_length=2,
+            description="The candidate arms, two or more, each by its label or its variant key; never the control.",
         ),
-    ] = None
+    ]
+    read_aspect: Annotated[str | None, get_args(ReadAspect)[1]] = None
+    criteria: AskedCriteria = None
+    planned_items: PlannedItems = None
+    read_name: ReadName = None
+    reviewer: DeclaredReviewer = None
 
 
 class BlindReadSheetParams(EvalBaseModel):
@@ -83,29 +115,74 @@ class BlindReadSheetParams(EvalBaseModel):
     ] = None
 
 
+#: How an action names the reads sat together.
+SittingReadIds = Annotated[
+    list[str],
+    Field(
+        min_length=2,
+        description=(
+            "The blind reads sat together, by the ids blind_read_create returned: two or more open reads asking the "
+            "same criteria, typically the control against each candidate of one campaign."
+        ),
+    ),
+]
+
+
+class BlindReadSittingParams(EvalBaseModel):
+    """``blind_read_sitting``."""
+
+    read_ids: SittingReadIds
+    rater: Annotated[
+        str | None,
+        Field(min_length=1, description="Whose progress to show (answered, next), as the host names them."),
+    ] = None
+
+
+#: What a person's answer to one item carries, on a read's sheet or a sitting's: one meaning per field, which both
+#: answering actions declare after what names the read or the sitting.
+AnsweredItem = Annotated[str, Field(min_length=1, description="The item answered, as the sheet names it.")]
+AnsweringPerson = Annotated[str, Field(min_length=1, description=PERSON_DESCRIPTION)]
+AnswerVerdicts = Annotated[
+    dict[str, str],
+    Field(
+        description=(
+            "A verdict per output and criterion the item shows, keyed '<slot>/<criterion>' (e.g. "
+            "'A/answer.grounded'), each answered as the sheet's levels word it: pass or fail, or 1 to 5."
+        )
+    ),
+]
+AnswerPrefer = Annotated[
+    Literal["A", "B", "tie"] | None,
+    Field(description="Of an item showing two outputs: the better slot, or tie."),
+]
+AnswerSkip = Annotated[
+    bool, Field(description="The person passes on the item: no verdict or preference. A skip is an answer.")
+]
+AnswerReason = Annotated[str, Field(description="The person's own words for the answer, where given.")]
+
+
 class BlindReadAnswerParams(EvalBaseModel):
     """``blind_read_answer``."""
 
     read_id: ReadId
-    item: Annotated[str, Field(min_length=1, description="The item answered, as the sheet names it.")]
-    person: Annotated[str, Field(min_length=1, description=PERSON_DESCRIPTION)]
-    verdicts: Annotated[
-        dict[str, str],
-        Field(
-            description=(
-                "A verdict per output and criterion the item shows, keyed '<slot>/<criterion>' (e.g. "
-                "'A/answer.grounded'), each answered as the sheet's levels word it: pass or fail, or 1 to 5."
-            )
-        ),
-    ] = Field(default_factory=dict)
-    prefer: Annotated[
-        Literal["A", "B", "tie"] | None,
-        Field(description="Of an item showing two outputs: the better slot, or tie."),
-    ] = None
-    skip: Annotated[
-        bool, Field(description="The person passes on the item: no verdict or preference. A skip is an answer.")
-    ] = False
-    answer_reason: Annotated[str, Field(description="The person's own words for the answer, where given.")] = ""
+    item: AnsweredItem
+    person: AnsweringPerson
+    verdicts: AnswerVerdicts = Field(default_factory=dict)
+    prefer: AnswerPrefer = None
+    skip: AnswerSkip = False
+    answer_reason: AnswerReason = ""
+
+
+class BlindReadSittingAnswerParams(EvalBaseModel):
+    """``blind_read_sitting_answer``."""
+
+    read_ids: SittingReadIds
+    item: AnsweredItem
+    person: AnsweringPerson
+    verdicts: AnswerVerdicts = Field(default_factory=dict)
+    prefer: AnswerPrefer = None
+    skip: AnswerSkip = False
+    answer_reason: AnswerReason = ""
 
 
 class BlindReadParams(EvalBaseModel):
@@ -130,6 +207,27 @@ async def _create(host: OpsHost, caller: Caller, params: BlindReadCreateParams) 
             campaign_id=params.campaign_id,
             run_ids=params.run_ids,
             candidate=params.candidate,
+            aspect=params.read_aspect,
+            criteria=params.criteria,
+            planned_items=params.planned_items,
+            name=params.read_name,
+            reviewer=params.reviewer,
+        ),
+        eval_host,
+        caller.scope_id,
+    )
+
+
+async def _sitting_create(host: OpsHost, caller: Caller, params: BlindReadSittingCreateParams) -> BlindSittingDrawn:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(
+            blind_read_sitting_create,
+            created_by=caller.identity,
+            campaign_id=params.campaign_id,
+            candidates=params.candidates,
+            aspect=params.read_aspect,
             criteria=params.criteria,
             planned_items=params.planned_items,
             name=params.read_name,
@@ -167,6 +265,37 @@ async def _answer(host: OpsHost, caller: Caller, params: BlindReadAnswerParams) 
         ),
         eval_host,
         params.read_id,
+        caller.scope_id,
+    )
+
+
+async def _sitting(host: OpsHost, caller: Caller, params: BlindReadSittingParams) -> BlindSittingSheet:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(blind_read_sitting, rater=params.rater),
+        eval_host,
+        params.read_ids,
+        caller.scope_id,
+    )
+
+
+async def _sitting_answer(host: OpsHost, caller: Caller, params: BlindReadSittingAnswerParams) -> BlindSittingProgress:
+    eval_host = host.eval_host
+    return await run_blocking(
+        eval_host.blocking_executor,
+        partial(
+            blind_read_sitting_answer,
+            collected_by=caller.identity,
+            person=params.person,
+            item=params.item,
+            verdicts=params.verdicts,
+            prefer=params.prefer,
+            skipped=params.skip,
+            reason=params.answer_reason,
+        ),
+        eval_host,
+        params.read_ids,
         caller.scope_id,
     )
 
@@ -220,7 +349,7 @@ async def _review_path(stage: ConformanceStage) -> Mapping[str, Any]:
 
 
 def blind_read_actions(workflow: str) -> tuple[Action, ...]:
-    """The blind read's seven actions, in the order help lists them.
+    """The blind read's ten actions, in the order help lists them.
 
     :param workflow: The help index's group they are listed under.
     :return: The actions.
@@ -240,7 +369,8 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             detail=(
                 "Over a campaign's control, or an exploratory campaign's reference, and one candidate (a pair read: "
                 "each item shows the two outputs of one case in random slots, and asks which is better), or over runs of one arm (each item shows one "
-                "output). There is no seed: it is derived from the outputs, the arms and how many reads were drawn "
+                "output). A campaign whose aspects ran two templates is read one aspect at a time (read_aspect). "
+                "There is no seed: it is derived from the outputs, the arms and how many reads were drawn "
                 "over them before, which earlier_reads states. A reviewer model is declared here or never."
             ),
         ),
@@ -279,6 +409,64 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
                 "The host decides whether this caller relays this person's answers; without its word the call is "
                 "refused (refused, 403) and nothing is written. The person's earlier answer to the item is replaced. "
                 "A model's answers come only from the read's own review (blind_read_review)."
+            ),
+        ),
+        Action(
+            name="blind_read_sitting_create",
+            summary="Draw a sitting: the control against each of several candidates, each case shown once.",
+            workflow=workflow,
+            permission="write",
+            params=BlindReadSittingCreateParams,
+            result=BlindSittingDrawn,
+            handler=_sitting_create,
+            render=render.render_model,
+            example={"campaign_id": "0193a1b2-campaign", "candidates": ["v2", "v3", "v4"], "read_aspect": "top-up"},
+            detail=(
+                "One pair read per candidate against the campaign's control or reference, each over its own share of "
+                "the cases every candidate can be read on, dealt at random. A case is shown once in the sitting, so "
+                "the control's output never comes back to tell a rater which slot it is; each candidate is read on "
+                "about 1/k of the cases. Serve them with blind_read_sitting. Each read keeps its own seed, planned "
+                "length (planned_items, per candidate), preference and close."
+            ),
+        ),
+        Action(
+            name="blind_read_sitting",
+            summary="Read one sheet over several blind reads, interleaved, for one person to answer in one sitting.",
+            workflow=workflow,
+            permission="read",
+            params=BlindReadSittingParams,
+            result=BlindSittingSheet,
+            handler=_sitting,
+            render=render.render_model,
+            example={"read_ids": [read_id, "blind-0193a1b2c3e5"], "rater": "ana@example.com"},
+            detail=(
+                "The reads blind_read_sitting_create drew: one person reads every candidate on one sheet. Answering "
+                "from the top answers the first items of every read's own order, so each read's sample stays random, "
+                "and each read keeps its own preference and close; a closed read's items leave the sheet. It shows "
+                "what each read's sheet shows and names no read per item. Reads that show one case are refused: its "
+                "control output would come back."
+            ),
+        ),
+        Action(
+            name=BLIND_READ_SITTING_ANSWER_ACTION,
+            summary="Record a person's answer to one item of a sitting, on the read that holds it.",
+            workflow=workflow,
+            permission="write",
+            params=BlindReadSittingAnswerParams,
+            result=BlindSittingProgress,
+            handler=_sitting_answer,
+            render=render.render_model,
+            example={
+                "read_ids": [read_id, "blind-0193a1b2c3e5"],
+                "item": "3f9a0c1d2e4b",
+                "person": "ana@example.com",
+                "verdicts": {"A/chat.tone": "pass", "B/chat.tone": "fail"},
+                "prefer": "B",
+            },
+            detail=(
+                "As blind_read_answer, under this action's own name, which the host's check is asked about. It returns "
+                "the person's progress through the sitting, never a read's line, which would tell which candidate the "
+                "item paired with."
             ),
         ),
         Action(

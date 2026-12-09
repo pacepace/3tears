@@ -438,7 +438,7 @@ The host contract — what a consuming product declares, and what the engine nev
 - **`CompletionRole`** · *host contract* · literal · The apparatus roles the engine asks a host for a completion client in.
   <br>`'judge'` | `'simulator'` | `'analysis'` | `'variation'` | `'proposer'` | `'analyst'`
 - **`PersonOperation`** · *host contract* · literal · The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
-  <br>`'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'campaign_disposition'` | `'judge_case_author'`
+  <br>`'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'blind_read_sitting_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'campaign_disposition'` | `'judge_case_author'`
 
 **Constants**
 
@@ -1629,16 +1629,19 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `runs_attest` | `write` | `run_ids`, `coordinate`, `measure_definitions?`, `served_model?`, `attestation_note?` | State one coordinate of stored runs that they did not record: their measure definitions or served model. |
 | `result_rate` | `write` | `result_id`, `rubric_dim`, `score`, `rating_reason` | Rate one judged dimension of one result, as an agent — kept beside people's ratings, never pooled. |
 | `result_rate_person` | `write` | `result_id`, `rubric_dim`, `score`, `rating_reason`, `person`, `rating_source`, `rated_at?` | Record a person's rating of one judged dimension, relayed by a caller the host attests for them. |
-| `blind_read_create` | `write` | `campaign_id?`, `run_ids?`, `candidate?`, `criteria?`, `planned_items?`, `read_name?`, `reviewer?` | Draw a blind read: a campaign's judged outputs in a seeded random order, for people to answer. |
+| `blind_read_create` | `write` | `campaign_id?`, `run_ids?`, `candidate?`, `read_aspect?`, `criteria?`, `planned_items?`, `read_name?`, `reviewer?` | Draw a blind read: a campaign's judged outputs in a seeded random order, for people to answer. |
 | `blind_read_sheet` | `read` | `read_id`, `rater?` | Read a blind read's sheet: the items in order, content and criteria only, for a rater to answer. |
 | `blind_read_answer` | `write` | `read_id`, `item`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?` | Record a person's answer to one item of a blind read, relayed by a caller the host attests. |
+| `blind_read_sitting_create` | `write` | `campaign_id`, `candidates`, `read_aspect?`, `criteria?`, `planned_items?`, `read_name?`, `reviewer?` | Draw a sitting: the control against each of several candidates, each case shown once. |
+| `blind_read_sitting` | `read` | `read_ids`, `rater?` | Read one sheet over several blind reads, interleaved, for one person to answer in one sitting. |
+| `blind_read_sitting_answer` | `write` | `read_ids`, `item`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?` | Record a person's answer to one item of a sitting, on the read that holds it. |
 | `blind_read_review` | `spend`, job | `read_id` | Have a blind read's declared reviewer model answer its sheet, priced and capped, as a job. |
 | `blind_read_close` | `write` | `read_id` | Close a blind read: its answers become ratings, and what they say of the judge is read. |
 | `blind_read_get` | `read` | `read_id` | Read one blind read: what was drawn, who has answered how far, and once closed what it found. |
 | `blind_reads_list` | `read` | `campaign_id?` | List the scope's blind reads, oldest first, or those drawn over one campaign. |
 | `label_queue_list` | `read` | `campaign_id?`, `run_ids?`, `read_id?`, `criteria?`, `limit?`, `offset?` | List the items a person should label next, blind: most judge disagreement first, or a read's order. |
 | `label_queue_rate` | `write` | `campaign_id?`, `run_ids?`, `read_id?`, `handle`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?`, `draft_by?` | Record a person's label of one queue item, relayed by a caller the host attests for them. |
-| `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
+| `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `read_aspect?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
 | `claim_read_sheet` | `read` | `claim_read_id`, `rater?` | Read a claim read's sheet: each claim, its passage and the evidence shown, for a rater to label. |
 | `claim_read_answer` | `write` | `claim_read_id`, `item`, `person`, `claim_answers?`, `skip?`, `answer_reason?` | Record a person's answer to one claim of a claim read, relayed by a caller the host attests. |
 | `claim_read_close` | `write` | `claim_read_id` | Close a claim read: its figures and checks are read, and later answers are refused. |
@@ -1684,13 +1687,14 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `campaign_behavior` | `string` | What the sweep's campaign measures. |
 | `campaign_description` | `string` | The sweep's campaign's description. |
 | `campaign_filter` | `string` or `null` | List only the insights this campaign's analyses minted, by id; omitted lists every campaign's. |
-| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `campaign_disposition`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`) | `string` | A campaign's id, as campaigns_list names it. |
+| `campaign_id` (on `campaign_update`, `campaign_runs_add`, `campaign_runs_remove`, `campaign_record`, `campaign_disposition`, `analysis_generate`, `analysis_estimate`, `analyses_list`, `report_read`, `writer_promotion`, `writer_pairwise`, `campaign_export`, `campaign_archive`, `blind_read_sitting_create`) | `string` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `writer_case_mint`, `blind_read_create`, `blind_reads_list`, `label_queue_list`, `label_queue_rate`, `claim_read_create`, `claim_reads_list`) | `string` or `null` | A campaign's id, as campaigns_list names it. |
 | `campaign_id` (on `bars_propose`) | `string` or `null` | The baseline campaign, as campaigns_list names it; or name schedule instead. |
 | `campaign_name` | `string` | The campaign every arm's run joins as it is created. It is created exploratory, since a sweep takes no design; declare one with campaign_create, an aspect over the sweep's run_ids and arms from from_run_ids. |
 | `candidate` (on `writer_promotion`, `writer_pairwise`) | `string` | The candidate arm, by its label or its variant key; never the control. |
 | `candidate` (on `blind_read_create`) | `string` or `null` | The candidate arm, by its label or its variant key; never the control. |
 | `candidate_run_id` | `string` | The run read against the baseline (B), as runs_list names it. |
+| `candidates` | array of `string` | The candidate arms, two or more, each by its label or its variant key; never the control. |
 | `case_material` | `string` | What the output is judged against: its source, or its facts. |
 | `case_name` | `string` | A case's name, as the report should call it: one token such as double-charge, not a bare number or a generated id, and used by no other case of its template or of a case set listing it. |
 | `case_set` | `string` | The case set's name; a new name starts at version 1. |
@@ -1778,7 +1782,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `pairwise_job` | `string` or `null` | The completed writer_pairwise job over this candidate, whose report is the primary reading; without one the read never promotes. |
 | `part` | `'record'` \| `'judge'` \| `'spans'` | Which part of the stored trace to return: record (the output the kind stored, its call ledger and end state, beside the result), judge (what the judge was sent) or spans (the stored spans). |
 | `per_stratum` | `object` or `null` | The claims planned per stratum, fixed now; a stratum left out plans none. |
-| `person` (on `result_rate_person`, `blind_read_answer`, `label_queue_rate`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
+| `person` (on `result_rate_person`, `blind_read_answer`, `blind_read_sitting_answer`, `label_queue_rate`, `claim_read_answer`) | `string` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `person` (on `campaign_record`, `campaign_disposition`, `judge_case_author`) | `string` or `null` | Whose verdict it is, as you name them; the host must vouch that you relay it for them, and records it under its own name for them. |
 | `planned_items` | `integer` or `null` | The items the preference is read over, fixed now; omitted is all, up to 30. |
 | `predicted_cost` | `object` or `null` | A cost pivot's plan: the structured result launch_estimate returned before these runs. The cell at each priced arm's model and template then shows its predicted cost beside the cost observed. |
@@ -1791,8 +1795,10 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `rater` | `string` or `null` | Whose progress to show (answered, next), as the host names them. |
 | `rating_reason` | `string` | Why that score, in the rater's own words. |
 | `rating_source` | `string` | Where the person gave the rating, e.g. a blind read's id. |
+| `read_aspect` | `string` or `null` | One aspect of the campaign, by its label or the short name its page prints: the read is over that aspect's runs alone, so one template. Omitted is every run of the campaign. |
 | `read_id` (on `blind_read_sheet`, `blind_read_answer`, `blind_read_review`, `blind_read_close`, `blind_read_get`) | `string` | The blind read, by the id blind_read_create returned. |
 | `read_id` (on `label_queue_list`, `label_queue_rate`) | `string` or `null` | The blind read, by the id blind_read_create returned. |
+| `read_ids` | array of `string` | The blind reads sat together, by the ids blind_read_create returned: two or more open reads asking the same criteria, typically the control against each candidate of one campaign. |
 | `read_name` | `string` or `null` | What the read is called. |
 | `reason` | `string` or `null` | Why, recorded on a cancelled run. |
 | `repeat_judge` | `string` or `null` | The judge's model, by id; omitted asks each run's own judge again. |

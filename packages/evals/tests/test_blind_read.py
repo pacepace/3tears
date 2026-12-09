@@ -39,11 +39,14 @@ from threetears.evals.analysis.report.blind_rates import blind_rates
 from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.analysis.blind_read import (
     blind_sheet,
+    blind_sitting,
     close_blind_read,
     draw_blind_read,
     exact_sign_test_p,
     read_preference,
     read_sample,
+    share_cases,
+    sitting_order,
 )
 from threetears.evals.quick import blind as files
 from threetears.evals.quick.blind import (
@@ -331,6 +334,97 @@ def test_the_sheet_reports_one_rater_s_progress_and_the_first_unanswered_item() 
     assert sheet.answered == [read.items[0].item, read.items[1].item] and sheet.next == read.items[2].item
     assert blind_sheet(read).answered == [] and blind_sheet(read).next == read.items[0].item
     assert [level.value for level in sheet.criteria[0].levels] == ["pass", "fail"]
+
+
+def _pair_reads(*sizes: int) -> list[BlindRead]:
+    """One pair read per size, each over its own run of cases and none shared: a sitting's reads."""
+    results, evidence = _campaign(sum(sizes))
+    reads, first = [], 0
+    for at, size in enumerate(sizes):
+        cases = {f"case-{case:03d}" for case in range(first, first + size)}
+        first += size
+        mine = [result for result in results if result.test_case_id in cases]
+        reads.append(_draw(mine, evidence, seed=at + 1, name="a sitting"))
+    return reads
+
+
+def test_cases_are_dealt_into_disjoint_balanced_shares_whatever_order_they_come_in() -> None:
+    cases = [f"case-{at:03d}" for at in range(11)]
+
+    shares = share_cases(cases, 3, "salt")
+
+    assert sorted(case for share in shares for case in share) == cases
+    assert sorted(len(share) for share in shares) == [3, 4, 4]
+    assert share_cases(list(reversed(cases)), 3, "salt") == shares
+    assert share_cases(cases, 3, "other salt") != shares
+    with pytest.raises(ValueError, match="2 cases cannot be shared among 3 candidates"):
+        share_cases(cases[:2], 3, "salt")
+
+
+def test_a_sitting_interleaves_every_read_one_item_each_per_round_in_a_drawn_order() -> None:
+    reads = _pair_reads(8, 8, 5)
+    ordered = sitting_order(reads)
+
+    assert sorted(item.item for _, item in ordered) == sorted(item.item for read in reads for item in read.items)
+    rounds = [ordered[at : at + 3] for at in range(0, 15, 3)] + [ordered[at : at + 2] for at in range(15, 21, 2)]
+    for position, held in enumerate(rounds):
+        assert sorted(read.id for read, _ in held) == sorted(read.id for read in reads if position < len(read.items))
+        assert all(item is read.items[position] for read, item in held)
+    assert len({tuple(read.id for read, _ in held) for held in rounds[:5]}) > 1, "the order within a round is drawn"
+    assert sitting_order(list(reversed(reads))) == ordered, "the same reads in any order sit alike"
+
+
+def test_a_sitting_s_sheet_names_no_read_per_item_and_reports_a_rater_s_progress_through_it() -> None:
+    reads = _pair_reads(4, 4)
+    ordered = sitting_order(reads)
+    first, second = ordered[0], ordered[1]
+    answered = [_with(read, [_answer(read, 0)]) for read in reads]
+    sheet = blind_sitting(answered, rater="owner", label_keys=False)
+
+    assert sheet.read_ids == sorted(read.id for read in reads)
+    assert [item.item for item in sheet.items] == [item.item for _, item in ordered]
+    assert sheet.answered == [first[1].item, second[1].item] and sheet.next == ordered[2][1].item
+    assert sheet.instructions == blind_sheet(reads[0]).instructions
+    assert sheet.name == "a sitting"
+    rest = sheet.model_dump(exclude={"read_ids"})
+    assert not any(read.id in json.dumps(rest) for read in reads), "only the sitting names its reads"
+    assert all(item.ask.preference for item in sheet.items)
+
+
+def test_a_closed_read_s_items_leave_the_sitting_s_sheet_and_its_name_is_the_reads_in_any_order() -> None:
+    one, other = _pair_reads(4, 4)
+    one = one.model_copy(update={"name": "first"})
+    other = other.model_copy(update={"name": "second", "closed_at": "t2"})
+
+    sheet = blind_sitting([one, other])
+
+    assert [item.item for item in sheet.items] == [item.item for item in one.items]
+    assert sheet.name == blind_sitting([other, one]).name
+
+
+def test_a_sitting_is_refused_over_one_read_a_read_twice_other_criteria_or_a_case_two_reads_show() -> None:
+    one, other = _pair_reads(4, 4)
+    results, evidence = _campaign(12)
+    later = [result for result in results if result.test_case_id >= "case-008"]
+    reworded = draw_blind_read(
+        later,
+        evidence,
+        [GROUNDED.model_copy(update={"description": "Every fact is in the current policy."})],
+        _arms(),
+        scope_id="scope",
+        created_by="test",
+        created_at="t0",
+    )
+    again = _draw(*_campaign(4), seed=9)
+
+    for reads, refusal in (
+        ([one], "two reads or more"),
+        ([one, other, one], "named twice"),
+        ([one, reworded], "word them differently"),
+        ([one, again], "both show one case"),
+    ):
+        with pytest.raises(ValueError, match=refusal):
+            sitting_order(reads)
 
 
 def test_the_page_is_one_static_file_that_loads_nothing_and_guards_every_use_of_storage() -> None:

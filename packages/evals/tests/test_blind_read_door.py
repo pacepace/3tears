@@ -72,6 +72,7 @@ from packages.evals.tests.fixtures.courierhost import (
     courier_sheet_page,
 )
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_JUDGED_DIMENSION
+from packages.evals.tests.fixtures.toyhost.run import toyhost_template
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture, settled
 
@@ -300,6 +301,88 @@ async def test_an_exploratory_campaign_s_reference_is_what_a_pair_read_draws_a_c
     assert [(arm.key, arm.role) for arm in read.arms] == [(reference, "control"), (candidate, "candidate")]
 
 
+async def _two_aspects(host: OpsHost, fixture: OpsFixture) -> tuple[str, dict[str, list[str]]]:
+    """An exploratory screen over two aspects on two templates, each holding a run of the reference (C) and of the
+    candidate (S): the toy campaign's runs are the top-up aspect's, and a copy of each, with its results judged alike,
+    is the story aspect's. Returns the screen's id and each aspect's runs."""
+    storage = host.eval_host.storage
+    templates = {"top-up": "tpl-top-up", "story": "tpl-story"}
+    for template_id in templates.values():
+        off_loop(storage.save_template, toyhost_template().model_copy(update={"id": template_id}))
+    runs: dict[str, list[str]] = {"top-up": [], "story": []}
+    arm_run: dict[str, str] = {}
+    for run_id in fixture.campaign.run_ids:
+        run = off_loop(storage.load_eval_run, run_id, TOYHOST_SCOPE)
+        assert run is not None
+        off_loop(storage.save_eval_run, run.model_copy(update={"template_id": templates["top-up"]}))
+        copy_id = f"{run_id[:-4]}5ory"
+        off_loop(storage.save_eval_run, run.model_copy(update={"id": copy_id, "template_id": templates["story"]}))
+        held = off_loop(storage.query_eval_results_by_run, run_id, TOYHOST_SCOPE)
+        evidence = off_loop(storage.load_judge_evidence, [result.id for result in held], TOYHOST_SCOPE)
+        for result in held:
+            arm_run.setdefault(result.variant_key, run_id)
+            copied = result.model_copy(update={"id": f"{result.id}-story", "eval_run_id": copy_id})
+            trace = make_eval_trace(
+                result_id=copied.id,
+                scope_id=TOYHOST_SCOPE,
+                eval_run_id=copy_id,
+                judge_evidence=evidence[result.id],
+                judged_artifact=JudgedArtifact.DOCUMENT,
+            )
+            off_loop(storage.save_eval_result, copied, trace)
+        runs["top-up"].append(run_id)
+        runs["story"].append(copy_id)
+    (reference_run, candidate_run) = arm_run.values()
+    created = await _call(
+        host,
+        "campaign_create",
+        name="caveat screen",
+        subject_id=fixture.campaign.subject_id,
+        behavior=fixture.campaign.behavior,
+        aspects=[
+            {"label": "top-up", "template_id": templates["top-up"], "run_ids": runs["top-up"]},
+            {"label": "story", "short_name": "Story arc", "template_id": templates["story"], "run_ids": runs["story"]},
+        ],
+        exploratory=True,
+    )
+    assert not created.is_error, created.text
+    screen = str(created.structured["id"])
+    named = await _call(
+        host,
+        "campaign_update",
+        campaign_id=screen,
+        campaign_arms=[
+            {"label": "C", "reference": True, "from_run_ids": [reference_run]},
+            {"label": "S", "from_run_ids": [candidate_run]},
+        ],
+    )
+    assert not named.is_error, named.text
+    return screen, runs
+
+
+async def test_a_campaign_read_over_aspects_of_two_templates_is_narrowed_to_the_aspect_named() -> None:
+    host, fixture, _ = _world()
+    screen, runs = await _two_aspects(host, fixture)
+
+    unnamed = await _call(host, "blind_read_create", campaign_id=screen, candidate="S")
+    top_up = await _call(host, "blind_read_create", campaign_id=screen, candidate="S", read_aspect="top-up")
+    story = await _call(host, "blind_read_create", campaign_id=screen, candidate="S", read_aspect="Story arc")
+    unknown = await _call(host, "blind_read_create", campaign_id=screen, candidate="S", read_aspect="journal")
+    no_campaign = await _call(host, "blind_read_create", run_ids=runs["top-up"][:1], read_aspect="top-up")
+
+    assert unnamed.is_error and "2 templates" in unnamed.text, unnamed.text
+    assert "(read_aspect): 'top-up', 'story'" in unnamed.text, unnamed.text
+    for drawn, aspect in ((top_up, "top-up"), (story, "story")):
+        assert not drawn.is_error, drawn.text
+        read, _ = _stored(host, drawn.structured["read_id"])
+        assert sorted(run_id for arm in read.arms for run_id in arm.run_ids) == sorted(runs[aspect])
+        assert [arm.role for arm in read.arms] == ["control", "candidate"]
+        assert {output.run_id for item in read.items for output in item.outputs} <= set(runs[aspect])
+        assert read.name.endswith(f"aspect {aspect}"), "the read names the aspect by its label, however it was named"
+    assert unknown.is_error and "no aspect 'journal'" in unknown.text and "'story'" in unknown.text, unknown.text
+    assert no_campaign.is_error and "an aspect is part of a campaign" in no_campaign.text, no_campaign.text
+
+
 async def test_a_reviewer_that_is_the_judge_s_own_model_is_refused_at_the_draw() -> None:
     host, fixture, _ = _world()
 
@@ -391,6 +474,222 @@ async def test_no_response_field_carries_a_word_kept_internal() -> None:
     }
     assert "table" in declared and "reviewer_checks" in declared
     assert not [field for field in declared if any(word in field for word in INTERNAL_WORDS)], sorted(declared)
+
+
+# --- a sitting: several candidates on one sheet ---------------------------------------------------------------
+
+
+def _sitting_attests(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """A host vouching for :data:`CALLER` relaying a read's answers and a sitting's."""
+    relayed = ("blind_read_answer", "blind_read_sitting_answer")
+    return person.lower() if caller == CALLER.identity and operation in relayed else None
+
+
+async def _three_arms(host: OpsHost, fixture: OpsFixture) -> str:
+    """An exploratory screen of a reference (C) and two candidates (S1, S2): the toy campaign's two runs, and a copy of
+    the candidate's run as a second candidate whose outputs differ, judged alike. Returns the screen's id."""
+    storage = host.eval_host.storage
+    arm_run: dict[str, str] = {}
+    for run_id in fixture.campaign.run_ids:
+        for result in off_loop(storage.query_eval_results_by_run, run_id, TOYHOST_SCOPE):
+            arm_run.setdefault(result.variant_key, run_id)
+    (reference_run, candidate_run) = arm_run.values()
+    run = off_loop(storage.load_eval_run, candidate_run, TOYHOST_SCOPE)
+    assert run is not None
+    second_run = f"{candidate_run[:-4]}5ec2"
+    off_loop(storage.save_eval_run, run.model_copy(update={"id": second_run}))
+    held = off_loop(storage.query_eval_results_by_run, candidate_run, TOYHOST_SCOPE)
+    shown = off_loop(storage.load_judge_evidence, [result.id for result in held], TOYHOST_SCOPE)
+    for result in held:
+        evidence = JudgeEvidence(
+            case_material=shown[result.id].case_material, artifact=f"{shown[result.id].artifact}, redrawn"
+        )
+        key = label_key_of(evidence, DIM)
+        scores = [
+            score.model_copy(
+                update={
+                    "output_fingerprint": key.output_fingerprint,
+                    "criterion_fingerprint": key.criterion_fingerprint,
+                }
+            )
+            if score.dim == DIM.name
+            else score
+            for score in result.rubric_scores
+        ]
+        copied = result.model_copy(
+            update={
+                "id": f"{result.id}-s2",
+                "eval_run_id": second_run,
+                "variant_key": "5" * 64,
+                "rubric_scores": scores,
+            }
+        )
+        trace = make_eval_trace(
+            result_id=copied.id,
+            scope_id=TOYHOST_SCOPE,
+            eval_run_id=second_run,
+            judge_evidence=evidence,
+            judged_artifact=JudgedArtifact.DOCUMENT,
+        )
+        off_loop(storage.save_eval_result, copied, trace)
+    runs = [*fixture.campaign.run_ids, second_run]
+    created = await _call(
+        host,
+        "campaign_create",
+        name="caveat screen",
+        subject_id=fixture.campaign.subject_id,
+        behavior=fixture.campaign.behavior,
+        aspects=[{"label": fixture.campaign.behavior, "run_ids": runs}],
+        exploratory=True,
+    )
+    assert not created.is_error, created.text
+    screen = str(created.structured["id"])
+    named = await _call(
+        host,
+        "campaign_update",
+        campaign_id=screen,
+        campaign_arms=[
+            {"label": "C", "reference": True, "from_run_ids": [reference_run]},
+            {"label": "S1", "from_run_ids": [candidate_run]},
+            {"label": "S2", "from_run_ids": [second_run]},
+        ],
+    )
+    assert not named.is_error, named.text
+    return screen
+
+
+async def _sat(host: OpsHost, fixture: OpsFixture) -> list[BlindRead]:
+    """A sitting drawn over the screen's two candidates: its reads, in the order the candidates were named."""
+    screen = await _three_arms(host, fixture)
+    drawn = await _call(host, "blind_read_sitting_create", campaign_id=screen, candidates=["S1", "S2"])
+    assert not drawn.is_error, drawn.text
+    return [_stored(host, line["read_id"])[0] for line in drawn.structured["reads"]]
+
+
+async def test_a_sitting_reads_each_candidate_against_the_control_on_its_own_share_of_the_cases() -> None:
+    host, fixture, _ = _world()
+    screen = await _three_arms(host, fixture)
+
+    drawn = await _call(host, "blind_read_sitting_create", campaign_id=screen, candidates=["S1", "S2"])
+    one = await _call(host, "blind_read_sitting_create", campaign_id=screen, candidates=["S1", "S1"])
+
+    assert not drawn.is_error, drawn.text
+    reads = [_stored(host, line["read_id"])[0] for line in drawn.structured["reads"]]
+    assert drawn.structured["read_ids"] == sorted(read.id for read in reads)
+    assert [[arm.role for arm in read.arms] for read in reads] == [["control", "candidate"]] * 2
+    assert reads[0].arms[0] == reads[1].arms[0] and reads[0].arms[1].key != reads[1].arms[1].key
+    cases = [{item.case_id for item in read.items} for read in reads]
+    assert not cases[0] & cases[1], "each case is shown once in the sitting"
+    assert abs(len(cases[0]) - len(cases[1])) <= 1 and min(map(len, cases)) >= 1
+    assert len({read.name for read in reads}) == 1, "one name, which says nothing of the candidates"
+    assert one.is_error and "two candidates or more" in one.text, one.text
+
+
+async def test_a_sitting_unblinds_nothing_and_an_answer_through_it_lands_on_the_read_that_holds_its_item() -> None:
+    host, fixture, _ = _world()
+    reads = await _sat(host, fixture)
+    ids = [read.id for read in reads]
+    relaying = _with(host, attests_person=_sitting_attests)
+
+    sheet = await _call(relaying, "blind_read_sitting", read_ids=ids, rater=PERSON)
+    assert not sheet.is_error, sheet.text
+    items = [item["item"] for item in sheet.structured["items"]]
+    holder, other = sorted(reads, key=lambda read: read.items[0].item != items[0])
+    answered = await _call(
+        relaying,
+        "blind_read_sitting_answer",
+        read_ids=ids,
+        item=items[0],
+        person="Ana@Example.com",
+        verdicts={f"A/{DIM.name}": "4", f"B/{DIM.name}": "2"},
+        prefer="A",
+    )
+    again = await _call(relaying, "blind_read_sitting", read_ids=list(reversed(ids)), rater=PERSON)
+
+    assert all(_unblinding(read, sheet.structured) == [] for read in reads)
+    assert len(items) == sum(len(read.items) for read in reads)
+    assert not answered.is_error, answered.text
+    assert answered.structured == {
+        "read_ids": sorted(ids),
+        "person": PERSON,
+        "answered": 1,
+        "items": len(items),
+        "next": items[1],
+    }, "the person's progress, and nothing that names the read holding the item"
+    stored, _ = _stored(host, holder.id)
+    assert [(answer.item, answer.rater, answer.collected_by) for answer in stored.answers] == [
+        (items[0], PERSON, CALLER.identity)
+    ]
+    assert _stored(host, other.id)[0].answers == []
+    assert again.structured["answered"] == [items[0]] and again.structured["next"] == items[1]
+    assert again.structured["name"] == sheet.structured["name"], "the same reads in any order sit alike"
+
+
+async def test_a_sitting_answer_is_refused_as_a_read_s_own_would_be_and_under_its_own_operation() -> None:
+    host, fixture, _ = _world()
+    reads = await _sat(host, fixture)
+    ids = [read.id for read in reads]
+    item = reads[0].items[0].item
+    relaying = _with(host, attests_person=_sitting_attests)
+    verdicts = {f"A/{DIM.name}": "4", f"B/{DIM.name}": "2"}
+    answer: dict[str, Any] = {"item": item, "person": PERSON, "verdicts": verdicts}
+
+    # The world's host vouches for a read's own answer and not for a sitting's: a host opts in per operation.
+    unvouched = await _call(host, "blind_read_sitting_answer", read_ids=ids, **answer)
+    off_scale = await _call(
+        relaying, "blind_read_sitting_answer", read_ids=ids, **{**answer, "verdicts": {f"A/{DIM.name}": "9"}}
+    )
+    unheld = await _call(relaying, "blind_read_sitting_answer", read_ids=ids, **{**answer, "item": "0123456789ab"})
+    alone = await _call(relaying, "blind_read_sitting", read_ids=ids[:1])
+    twice = await _call(relaying, "blind_read_sitting", read_ids=[ids[0], ids[0]])
+
+    assert unvouched.refusal is not None and unvouched.refusal.status == 403, unvouched.text
+    assert off_scale.is_error and "does not hold" in off_scale.text, off_scale.text
+    assert unheld.is_error and "no read of the sitting holds" in unheld.text, unheld.text
+    assert alone.is_error and twice.is_error and "named twice" in twice.text, (alone.text, twice.text)
+    assert all(_stored(host, read.id)[0].answers == [] for read in reads), "no refused answer was written"
+
+
+async def test_pair_reads_that_show_one_case_are_never_sat_together() -> None:
+    host, fixture, _ = _world()
+    first, second = await _pair_read(host, fixture), await _pair_read(host, fixture)
+
+    sat = await _call(host, "blind_read_sitting", read_ids=[first["read_id"], second["read_id"]])
+
+    assert sat.is_error and "control output" in sat.text and "blind_read_sitting_create" in sat.text, sat.text
+
+
+async def test_a_closed_read_leaves_the_sitting_s_sheet_and_the_others_go_on() -> None:
+    host, fixture, _ = _world()
+    closing, going_on = await _sat(host, fixture)
+    ids = [closing.id, going_on.id]
+    relaying = _with(host, attests_person=_sitting_attests)
+    verdicts = {f"A/{DIM.name}": "4", f"B/{DIM.name}": "2"}
+
+    closed = await _call(relaying, "blind_read_close", read_id=closing.id)
+    sheet = await _call(relaying, "blind_read_sitting", read_ids=ids, rater=PERSON)
+    refused = await _call(
+        relaying,
+        "blind_read_sitting_answer",
+        read_ids=ids,
+        item=closing.items[0].item,
+        person=PERSON,
+        verdicts=verdicts,
+    )
+    kept = await _call(
+        relaying,
+        "blind_read_sitting_answer",
+        read_ids=ids,
+        item=going_on.items[0].item,
+        person=PERSON,
+        verdicts=verdicts,
+    )
+
+    assert not closed.is_error, closed.text
+    assert [item["item"] for item in sheet.structured["items"]] == [item.item for item in going_on.items]
+    assert refused.is_error and "was closed" in refused.text, refused.text
+    assert not kept.is_error, kept.text
+    assert [answer.item for answer in _stored(host, going_on.id)[0].answers] == [going_on.items[0].item]
 
 
 # --- who may answer --------------------------------------------------------------------------------------------

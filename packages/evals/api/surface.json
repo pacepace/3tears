@@ -221,6 +221,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.schema.BlindSittingSheet": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.schema.BlindSlot": {
       "kind": "literal",
       "signature": "",
@@ -3633,7 +3638,7 @@
     },
     "threetears.evals.kernel.host.PersonOperation": {
       "kind": "literal",
-      "signature": "'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'campaign_disposition'` | `'judge_case_author'",
+      "signature": "'result_rate_person'` | `'label_queue_rate'` | `'blind_read_answer'` | `'blind_read_sitting_answer'` | `'claim_read_answer'` | `'campaign_record'` | `'campaign_disposition'` | `'judge_case_author'",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.host.ProductionDepartureReader": {

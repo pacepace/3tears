@@ -6,6 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: several candidates read against the control in one sitting (#1397)
+
+**Added:** `blind_read_sitting_create` draws a sitting over a campaign's control (or reference) and two or more
+`candidates`: one pair read per candidate, each over its own share of the cases every candidate can be read on. The
+cases are dealt at random into balanced shares (`share_cases`), so each case is shown once in the sitting, and the
+control's output never comes back to tell a rater which slot it is. Each candidate is read on about 1/k of the cases.
+`blind_read_sitting` serves one sheet (`BlindSittingSheet`) over a sitting's reads. The items are interleaved in
+rounds, each round holding the next item of every read in a seeded order, so answering from the top answers the first
+items of every read's own order: each read's sample stays random, and each read keeps its own planned length,
+preference and close. A closed read's items leave the sheet. The sheet names no read per item, and reads that show
+one case are refused. `blind_read_sitting_answer` records a person's answer on the read that holds the item, under its
+own `PersonOperation` (`blind_read_sitting_answer`), which a host's `attests_person` vouches for apart from a single
+read's answer. It returns the person's progress through the sitting (`BlindSittingProgress`), never a read's line,
+which names that read's arms. The core is `share_cases`, `sitting_order` and `blind_sitting` in
+`threetears.evals.analysis.blind_read`.
+
+### evals: a campaign read narrowed to one aspect (#1397)
+
+**Added:** `blind_read_create` and `claim_read_create` take `read_aspect` (ops: `aspect`): one aspect of the campaign,
+by its label or the short name its page prints. The read is drawn over that aspect's runs alone, so a blind read asks
+one template's rubric, and a pair read can name the reference and one candidate on one aspect of a screen. A campaign
+read over aspects of more than one template, with no aspect named, is refused with a remedy that names the aspects.
+An aspect is also reached by the name its page prints, and a read drawn over one is named by the aspect's label.
+An unknown aspect, and an aspect without a campaign, are refused.
+
 ### evals: runs counted under two claim cuts never pool (#1439)
 
 **Changed:** a result records the cut its claims are counted under (`EvalResult.claim_cut`, a `ClaimCut`, core minor
