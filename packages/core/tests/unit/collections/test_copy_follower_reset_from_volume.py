@@ -4297,12 +4297,12 @@ async def test_a_copy_hearing_a_restored_record_reads_nothing_from_l3_and_reload
     assert world.same(_OTHER, _PLAIN)
     # a full past the copy's mark but before the restored record: never taken
     read.clear()
-    _recovered(world, past_mark, ("state:VA",))
+    await _recovered(world, past_mark, ("state:VA",))
     await asyncio.sleep(0.05)
     assert _RESET in world.follower.status().waiting_for_full
     assert read == []
     # the writer's recovery, at the restored record
-    _recovered(world, at, ("state:VA", "state:IL"))
+    await _recovered(world, at, ("state:VA", "state:IL"))
     await world.reloaded(_RESET)
     assert asks.fulls == [_RESET], "asked once a wait"
     for _ in range(3):
@@ -4338,13 +4338,13 @@ async def test_a_copy_waiting_for_a_lost_log_raises_its_bar_to_a_restored_record
     # the hole stays at the missing record; a later walk, once it is read again, meets the restored one
     world.log.records[(_RESET, lost)] = EpochChange(table=_RESET, token=lost, rows=[ChangedRow(ids=["VA", "1"])])
     await world.follower.catch_up()
-    _recovered(world, lost, ("state:VA",))
+    await _recovered(world, lost, ("state:VA",))
     # the status says why the look refused that full, naming the wait's bar: the restored record's epoch
     said = await _refused_full_at(world, _RESET, lost)
     assert said.endswith(f"from before the lost epoch log at {at}"), said
     assert _RESET in world.follower.status().waiting_for_full, "a full before the restored record was taken"
     # a full held at exactly the record's epoch is taken: the bar includes the record itself
-    _recovered(world, at, ("state:VA",))
+    await _recovered(world, at, ("state:VA",))
     await world.reloaded(_RESET)
     assert await world.follower.catch_up()
     assert world.same()
