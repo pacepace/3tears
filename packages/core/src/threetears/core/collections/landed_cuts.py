@@ -442,6 +442,8 @@ class LandedFollow:
             reconnect = bucket.next_reconnect()
             replayed: set[CutKey] | None = set()
             try:
+                # sender-posture: own-consumer -- a note or claim counts only through the KV prefix watch, which takes
+                # an update only with its own consumer's ack reply
                 async with aclosing(bucket.watch_prefix(prefix=prefix)) as watch:
                     async for update in watch:
                         if update is None:
