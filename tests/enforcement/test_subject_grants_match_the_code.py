@@ -289,6 +289,8 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
         "packages/core/src/threetears/core/collections/base.py::BaseCollection.watch_l2_write_generation": _ON_THE_INBOX,
         # the parked-writes doorbell is followed through the KV key watch, on the inbox
         "packages/core/src/threetears/core/coordination/parked_writes.py::ParkedWrites._watch": _ON_THE_INBOX,
+        # a cut's landed notes and claims are followed through the KV prefix watch, on the inbox
+        "packages/core/src/threetears/core/collections/landed_cuts.py::LandedFollow._follow": _ON_THE_INBOX,
         "packages/epoch/src/threetears/epoch/listener.py::EpochListener.subscribe": {
             # hub gateway/service.py:660, the catalog epoch; the hub's mcp.rbac listener is ungated
             Principal.GATEWAY: (str(Subjects.gateway_catalog_epoch()),),

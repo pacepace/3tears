@@ -9,9 +9,9 @@ on:
     # ever stamps it and the PR blocks forever on a check that cannot run.
     # Found the first time a hotfix needed to reach main without shipping the
     # unreleased work sitting on develop.
-    # `release/0.96.x` is the 0.96 maintenance line, cut from v0.96.5: main and develop already carry
-    # 0.97.0, so a 0.96 fix has no other base a check can run against.
-    branches: [develop, main, release/0.96.x]
+    # `release/0.96.x` (the 0.96 maintenance line) is not listed here: a PR into it runs that line's
+    # own ci.yml, which lists it; develop's never did.
+    branches: [develop, main]
     # ready_for_review on top of the default three: a draft runs nothing (the gate on `route` and
     # `integration` below), so marking it ready is the event that runs the suite once.
     types: [opened, synchronize, reopened, ready_for_review]
