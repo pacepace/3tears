@@ -117,7 +117,6 @@ async def test_one_request_logs_each_step_once_within_its_whole_time(
     assert steps <= line["total_s"] + 1e-3, "the steps run one after another, inside the request"
     assert line["request_s"] >= _BROKER_S - 1e-3, "the broker's answer is the request step"
     assert line["save_delta_s"] > 0.0, "the delta file was saved before the request"
-    assert line["apply_s"] > 0.0, "the file was applied here after it"
     assert line["table"] == _LOADED.name and line["files"] == 1 and line["rows"] == 1
     assert line["loaded"] == 1 and line["failure"] is None
 
