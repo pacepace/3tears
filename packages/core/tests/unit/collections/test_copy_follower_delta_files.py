@@ -2758,21 +2758,23 @@ async def test_a_delta_file_copy_not_started_from_the_volume_reads_a_restored_re
 _HELD_ROWS = 100_000
 
 
-def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower], volume: Path, n: int) -> str:
-    """the writer's commit ``n``: VA's ``_HELD_ROWS`` keys' votes set to ``n``, its file saved and L3 written before the
+def _commit_votes(
+    world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower], volume: Path, n: int, keys: int = _HELD_ROWS
+) -> str:
+    """the writer's commit ``n``: VA's first ``keys`` keys' votes set to ``n``, its file saved and L3 written before the
     record, keys unknown (too many to list), as a bulk load's. Its file's name. A test's own setup, run on a thread."""
     l3, log, _lock, _backend, _follower = world
     rows = pa.table(
         {
-            "state": pa.array(["VA"] * _HELD_ROWS, pa.string()),
-            "geo_id": pa.array(range(_HELD_ROWS), pa.int64()),
-            "votes": pa.repeat(pa.scalar(n, pa.int64()), _HELD_ROWS),
-            "note": pa.nulls(_HELD_ROWS, pa.string()),
-            "date_created": pa.nulls(_HELD_ROWS, pa.string()),
+            "state": pa.array(["VA"] * keys, pa.string()),
+            "geo_id": pa.array(range(keys), pa.int64()),
+            "votes": pa.repeat(pa.scalar(n, pa.int64()), keys),
+            "note": pa.nulls(keys, pa.string()),
+            "date_created": pa.nulls(keys, pa.string()),
         }
     )
     name = _save_arrow(volume, f"held{n}", rows, ["state", "geo_id", "votes"])
-    l3.db.execute(f"UPDATE {_TABLE} SET votes = ? WHERE state = 'VA' AND geo_id < ?", [n, _HELD_ROWS])  # noqa: S608
+    l3.db.execute(f"UPDATE {_TABLE} SET votes = ? WHERE state = 'VA' AND geo_id < ?", [n, keys])  # noqa: S608
     log.too_large(name, scopes=["state:VA"])
     return name
 
@@ -2974,38 +2976,57 @@ def _held_gauge() -> float:
     return REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _TABLE}) or 0.0
 
 
+#: the held-cap test's scale: the copy's own HELD_WHILE_WAITING_CAP (500,000) and PASS_STAGE_KEYS (250,000) and the
+#: test's 100,000-key commits (:data:`_HELD_ROWS`), each a twentieth. Why (#1463, 2026-12-09): at the copy's own cap it
+#: held 1,200,000 keys in their files, 48.5 s before chunk 02 and 11-15 s after, a long pole of the default suite (its
+#: p99 is 3.5 s). What it proves is a ratio, never a size: the backlog six fifths of the cap, the keys heard in the wait
+#: a fifth of it, then six fifths; a twentieth keeps each, and a commit (5,000 keys) is still past
+#: ``copy_key_work.INLINE_KEYS`` (2,000), so its keys go the worker's way as before
+_HELD_SCALE = 20
+_HELD_CAP = copy_follower.HELD_WHILE_WAITING_CAP // _HELD_SCALE
+_HELD_COMMIT = _HELD_ROWS // _HELD_SCALE
+
+
 async def test_the_held_cap_trips_on_keys_heard_in_a_wait_and_never_on_the_backlog_held_by_file_name(
-    _volume: Path, caplog: pytest.LogCaptureFixture
+    _volume: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Flips if the changes held by file name count toward HELD_WHILE_WAITING_CAP before a wait began, if keys heard
-    in a wait stop counting toward it, or if any of them is held as a key: 600,000 keys held in their files under a
-    write, then a wait for IL's gone file begins (it holds the whole table) and 100,000 keys are heard: the cap counts
-    100,000 and does not trip; 500,000 more: it counts 600,000, past the cap (no full to wait for here: it says so and
-    keeps holding). No key is held as a key throughout."""
+    in a wait stop counting toward it, or if any of them is held as a key: six fifths of the cap held in their files
+    under a write, then a wait for IL's gone file begins (it holds the whole table) and a fifth of the cap is heard: the
+    cap counts that and does not trip; five fifths more: it counts six fifths, past the cap (no full to wait for here:
+    it says so and keeps holding). No key is held as a key throughout. Scaled a twentieth (:data:`_HELD_SCALE`): a
+    cap of 25,000, a 30,000-key backlog, 5,000 then 30,000 heard; at the copy's own cap, 500,000, 600,000, 100,000 and
+    600,000."""
+    monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", _HELD_CAP)
+    monkeypatch.setattr(copy_follower, "PASS_STAGE_KEYS", copy_follower.PASS_STAGE_KEYS // _HELD_SCALE)
+    assert _HELD_COMMIT > copy_key_work.INLINE_KEYS
     since = await _holders()
     world = await _held_world(_volume)
     l3, log, lock, backend, follower = world
     lock.held = frozenset({"state:VA"})
     for n in range(6):
-        await asyncio.to_thread(_commit_votes, world, _volume, 200 + n)
+        await asyncio.to_thread(_commit_votes, world, _volume, 200 + n, _HELD_COMMIT)
         await follower.catch_up()
-    assert follower.status().pending == {_TABLE: 600_000}
+    assert follower.status().pending == {_TABLE: 6 * _HELD_COMMIT}
+    assert 6 * _HELD_COMMIT > copy_follower.HELD_WHILE_WAITING_CAP, "the backlog is past the cap"
     gone = _save(_volume, "il", ("rows", [_row("IL", 1, 1, None, _LATER)], ["state", "geo_id", "votes"]))
     (_volume / gone).unlink()
     log.commit([("IL", 1)], delta_file=gone)
     await follower.catch_up()
     assert gone in follower.status().waiting_for_file[_TABLE]
     caplog.set_level(logging.WARNING, logger=copy_follower.__name__)
-    await asyncio.to_thread(_commit_votes, world, _volume, 300)
+    await asyncio.to_thread(_commit_votes, world, _volume, 300, _HELD_COMMIT)
     await follower.catch_up()
-    assert _held_gauge() == 100_000, "the backlog held before the wait counted toward the cap"
+    assert _held_gauge() == _HELD_COMMIT, "the backlog held before the wait counted toward the cap"
     assert not [r for r in caplog.records if "past its cap" in r.getMessage()]
     assert await _held_bytes(since) == 0
     for n in range(5):
-        await asyncio.to_thread(_commit_votes, world, _volume, 301 + n)
+        await asyncio.to_thread(_commit_votes, world, _volume, 301 + n, _HELD_COMMIT)
         await follower.catch_up()
         assert await _held_bytes(since) == 0, "a key heard in the wait was held as a key"
-    assert _held_gauge() == 600_000 > copy_follower.HELD_WHILE_WAITING_CAP, "keys heard in a wait stopped counting"
+    assert _held_gauge() == 6 * _HELD_COMMIT > copy_follower.HELD_WHILE_WAITING_CAP, (
+        "keys heard in a wait stopped counting"
+    )
     assert [r for r in caplog.records if "past its cap" in r.getMessage()], "the cap's trip was not said"
     assert l3.statements == 0
 
