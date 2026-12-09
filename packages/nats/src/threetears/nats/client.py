@@ -872,9 +872,10 @@ class _SubscriptionFeed:
         """
         try:
             async for msg in raw_subscription.messages:
-                noted = self._note_reply is not None and bool(msg.reply)
-                if noted:
+                noted = False
+                if self._note_reply is not None and msg.reply:
                     self._note_reply(msg.reply, connection)
+                    noted = True
                 try:
                     await self._backlog.put(msg, received=time.monotonic())
                 except asyncio.CancelledError:
@@ -2411,8 +2412,9 @@ def with_reply_route(
     """``routes`` with ``reply_subject`` routed to ``connection``, as a new frozen map.
 
     The reply-route map (:attr:`NatsClient.reply_routes`) is replaced whole on every change, never
-    changed in place, so no coroutine sees it change under it. One entry per request in flight,
-    which number in the hundreds: a rebuild costs tens of microseconds (about 45 us to add and
+    changed in place, so no coroutine sees it change under it. One entry per request in flight, and
+    an unanswered one leaves once its time is up (:meth:`NatsClient._age_reply_routes`), so they
+    number in the hundreds, not in what the process received since it started: a rebuild costs tens of microseconds (about 45 us to add and
     remove one route with 1,000 in flight, measured on an M-series laptop; the budget is pinned in
     tests/unit/test_connection_handover.py).
 
@@ -2426,6 +2428,25 @@ def with_reply_route(
     :rtype: Mapping[str, nats.aio.client.Client]
     """
     return MappingProxyType({**routes, reply_subject: connection})
+
+
+#: an empty route generation, shared: frozen, so nothing can change it
+_NO_REPLY_ROUTES: Final[Mapping[str, Any]] = MappingProxyType({})
+
+
+def _without_connection(routes: Mapping[str, _NatsPyClient], connection: _NatsPyClient) -> Mapping[str, _NatsPyClient]:
+    """``routes`` without every route to ``connection``, as a new frozen map (``routes`` itself when it has none).
+
+    :param routes: one route generation
+    :ptype routes: Mapping[str, nats.aio.client.Client]
+    :param connection: the retired connection
+    :ptype connection: nats.aio.client.Client
+    :return: the next map
+    :rtype: Mapping[str, nats.aio.client.Client]
+    """
+    if not any(via is connection for via in routes.values()):
+        return routes
+    return MappingProxyType({reply: via for reply, via in routes.items() if via is not connection})
 
 
 def without_reply_route(routes: Mapping[str, _NatsPyClient], reply_subject: str) -> Mapping[str, _NatsPyClient]:
@@ -3364,6 +3385,8 @@ class NatsClient:
         "_renewal_task",
         "_handover_lock",
         "_reply_routes",
+        "_reply_routes_old",
+        "_reply_routes_since",
         "_push_consumers",
         "_abandonment",
         "_successor_move",
@@ -3402,10 +3425,15 @@ class NatsClient:
         self._handover_lock = asyncio.Lock()
         # request reply subject -> the connection that received the request, recorded whenever a
         # handover can occur so a reply owed across one leaves on the connection NATS lets answer it.
-        # one entry per request in flight; it leaves when the reply is sent or when its connection is
-        # retired (:meth:`_note_reply_route`). frozen and replaced whole on every change
-        # (:func:`with_reply_route`, which states the cost), so no coroutine sees it change under it.
+        # one entry per request in flight; it leaves when the reply is sent, when its connection is
+        # retired, or when the request's time is up (:meth:`_note_reply_route`). frozen and replaced whole
+        # on every change (:func:`with_reply_route`, which states the cost), so no coroutine sees it change
+        # under it. two generations: new routes go to the young one; the old one is the young one of the
+        # window before, dropped whole at the next turn (:meth:`_age_reply_routes`).
         self._reply_routes: Mapping[str, _NatsPyClient] = MappingProxyType({})
+        self._reply_routes_old: Mapping[str, _NatsPyClient] = MappingProxyType({})
+        # time.monotonic() when the young generation started taking routes
+        self._reply_routes_since: float = time.monotonic()
         # durable push consumers, which a handover moves by rebinding the durable on the successor.
         # small and bounded (a durable per consumer this client binds): a tuple replaced whole, never changed in place
         # (Pace, decision 45), like the other two lists below
@@ -4697,11 +4725,35 @@ class NatsClient:
         :rtype: None
         """
         self._lifecycle.forget(connection)
-        routes = self._reply_routes
-        if any(via is connection for via in routes.values()):
-            self._reply_routes = MappingProxyType(
-                {reply: via for reply, via in routes.items() if via is not connection}
-            )
+        self._reply_routes = _without_connection(self._reply_routes, connection)
+        self._reply_routes_old = _without_connection(self._reply_routes_old, connection)
+
+    def _age_reply_routes(self) -> None:
+        """turn the route generations over once a request's time is up: old ones leave whole, young become old.
+
+        A requester stops listening when its request times out. No request carries its time limit on the
+        wire (a 3tears request stamps only ``Threetears-Expects-Answer``), so the limit is this client's
+        own declared longest request (:attr:`_longest_request_seconds`, 30 s unless the client says
+        otherwise) -- the same bound a handover already gives a reply owed across it, since the replaced
+        connection is kept that long and its routes leave with it. Every route is added after a turn
+        check, so the young generation holds routes at most one limit apart; each lives at least one
+        limit and at most about two, and the map holds at most the unanswered requests of the last two
+        limits, whatever the uptime. Before this, a request never answered kept its route until a
+        handover a long-running process may never make: on the prod hub (2026-12-09, 0.96.5, up for days)
+        the grown map cost about 20 s of every minute in :func:`with_reply_route`.
+
+        :return: nothing
+        :rtype: None
+        """
+        now = time.monotonic()
+        limit = self._longest_request_seconds
+        elapsed = now - self._reply_routes_since
+        if elapsed < limit:
+            return
+        # past two limits even the youngest route has had its full time: both generations go
+        self._reply_routes_old = self._reply_routes if elapsed < 2 * limit else _NO_REPLY_ROUTES
+        self._reply_routes = _NO_REPLY_ROUTES
+        self._reply_routes_since = now
 
     def _note_reply_route(self, reply_subject: str, connection: _NatsPyClient) -> None:
         """remember which connection received a request, so its reply can leave on that connection.
@@ -4728,6 +4780,7 @@ class NatsClient:
         """
         if not self._lifecycle.can_hand_over:
             return
+        self._age_reply_routes()
         self._reply_routes = with_reply_route(self._reply_routes, reply_subject, connection)
 
     async def _reply_connection(self, reply_subject: str) -> _NatsPyClient:
@@ -4745,8 +4798,10 @@ class NatsClient:
         :rtype: nats.aio.client.Client
         """
         route = self._reply_routes.get(reply_subject)
+        if route is None:
+            route = self._reply_routes_old.get(reply_subject)
         if route is not None:
-            self._reply_routes = without_reply_route(self._reply_routes, reply_subject)
+            self._drop_reply_route(reply_subject)
             if not route.is_closed:
                 return route
         return await self._lifecycle.publishing_connection()
@@ -4766,6 +4821,7 @@ class NatsClient:
         :rtype: None
         """
         self._reply_routes = without_reply_route(self._reply_routes, reply_subject)
+        self._reply_routes_old = without_reply_route(self._reply_routes_old, reply_subject)
 
     async def _pinned_connection(self, pin: PublishPin) -> _NatsPyClient:
         """the connection a pinned run publishes on, pinning it at the run's first publish.
@@ -5180,7 +5236,9 @@ class NatsClient:
         :return: reply subject -> the connection that received the request
         :rtype: Mapping[str, nats.aio.client.Client]
         """
-        return self._reply_routes
+        if not self._reply_routes_old:
+            return self._reply_routes
+        return MappingProxyType({**self._reply_routes_old, **self._reply_routes})
 
     @property
     def raw(self) -> _NatsPyClient:
