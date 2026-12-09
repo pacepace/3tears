@@ -276,8 +276,10 @@ class CapabilityOverride(BaseModel):
     (rare but legitimate when a deployment disables a capability the
     provider supports), the request-settings facts (a deployment
     correcting a registry or provider-published fact that is wrong for
-    it, the "behavioural quirks" case), and the three cost fields
-    (deployments may negotiate custom pricing). Embedding / transcription / image-gen /
+    it, the "behavioural quirks" case), and the cost fields, prompt-cache
+    reads and writes included (deployments may negotiate custom pricing,
+    and 3tears ships no prices for most models, so an override is how a
+    consumer prices one). Embedding / transcription / image-gen /
     speech / reranking capability shapes are left to the canonical
     registry; if a real override case for those surfaces, extend this
     schema rather than letting consumers shadow the registry locally.
@@ -311,6 +313,12 @@ class CapabilityOverride(BaseModel):
     :ptype cost_per_input_token: Decimal | None
     :param cost_per_output_token: override per-output-token USD cost
     :ptype cost_per_output_token: Decimal | None
+    :param cost_per_cache_read_token: override per-token USD cost of a
+        prompt-cache read
+    :ptype cost_per_cache_read_token: Decimal | None
+    :param cost_per_cache_write_token: override per-token USD cost of a
+        prompt-cache write
+    :ptype cost_per_cache_write_token: Decimal | None
     :param cost_per_request: override flat per-request USD cost
     :ptype cost_per_request: Decimal | None
     """
@@ -334,6 +342,8 @@ class CapabilityOverride(BaseModel):
     structured_output: bool | None = None
     cost_per_input_token: Decimal | None = None
     cost_per_output_token: Decimal | None = None
+    cost_per_cache_read_token: Decimal | None = None
+    cost_per_cache_write_token: Decimal | None = None
     cost_per_request: Decimal | None = None
 
 

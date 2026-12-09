@@ -18,6 +18,7 @@ import copy
 import json
 import secrets
 import time
+from dataclasses import dataclass
 from collections.abc import Awaitable, Callable, Mapping
 from types import TracebackType
 from typing import Any
@@ -32,6 +33,7 @@ __all__ = [
     "ComfyUIClient",
     "ComfyUIError",
     "ComfyUIImageProvider",
+    "QueuedGraph",
 ]
 
 #: the most of ComfyUI's error text kept on a :class:`ComfyUIError`
@@ -60,6 +62,45 @@ class ComfyUIError(RuntimeError):
         """
         super().__init__(message)
         self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class QueuedGraph:
+    """one graph on a ComfyUI's queue, running or waiting.
+
+    :param prompt_id: its prompt id
+    :ptype prompt_id: str
+    :param number: its place number (ComfyUI's order)
+    :ptype number: float
+    :param client_id: the client_id it was queued with (who queued it), or ``None``
+    :ptype client_id: str | None
+    :param running: True while it runs, False while it waits
+    :ptype running: bool
+    """
+
+    prompt_id: str
+    number: float
+    client_id: str | None
+    running: bool
+
+
+def _queued(item: Any, *, running: bool) -> QueuedGraph | None:
+    """one entry of ComfyUI's ``/queue`` lists (``[number, prompt_id, prompt, extra_data, ...]``), or None when it
+    isn't one.
+
+    :param item: the entry
+    :ptype item: Any
+    :param running: from ``queue_running``
+    :ptype running: bool
+    :return: the graph, or None
+    :rtype: QueuedGraph | None
+    """
+    if not isinstance(item, (list, tuple)) or len(item) < 2:
+        return None
+    extra = item[3] if len(item) > 3 and isinstance(item[3], dict) else {}
+    cid = extra.get("client_id")
+    number = item[0] if isinstance(item[0], (int, float)) else 0
+    return QueuedGraph(str(item[1]), float(number), str(cid) if cid is not None else None, running)
 
 
 class ComfyUIClient:
@@ -327,6 +368,45 @@ class ComfyUIClient:
         """
         body = (await self._send("GET", "/queue", repeatable=True, timeout=timeout)).json()
         return len(body.get("queue_running") or []) + len(body.get("queue_pending") or [])
+
+    async def queued(self, *, timeout: float | None = None) -> list[QueuedGraph]:
+        """every graph on the server's queue, the running ones first, each with who queued it.
+
+        :param timeout: this request's timeout; ``None`` is the client's
+        :ptype timeout: float | None
+        :return: the graphs, running then waiting (in ComfyUI's order)
+        :rtype: list[QueuedGraph]
+        """
+        body = (await self._send("GET", "/queue", repeatable=True, timeout=timeout)).json()
+        running = [_queued(x, running=True) for x in body.get("queue_running") or []]
+        waiting = sorted(
+            (g for g in (_queued(x, running=False) for x in body.get("queue_pending") or []) if g),
+            key=lambda g: g.number,
+        )
+        return [g for g in running if g] + waiting
+
+    async def interrupt(self, prompt_id: str | None = None) -> None:
+        """stop the graph running now. With ``prompt_id``, only when that graph is the one running (ComfyUI
+        ignores the call otherwise); without, whatever runs.
+
+        :param prompt_id: the graph to stop, or ``None`` for the running one
+        :ptype prompt_id: str | None
+        :return: nothing
+        :rtype: None
+        """
+        body = {"prompt_id": prompt_id} if prompt_id is not None else {}
+        await self._send("POST", "/interrupt", repeatable=True, json=body)
+
+    async def delete_queued(self, prompt_ids: list[str]) -> None:
+        """take waiting graphs off the queue (a running one is stopped with :meth:`interrupt`).
+
+        :param prompt_ids: the graphs' prompt ids
+        :ptype prompt_ids: list[str]
+        :return: nothing
+        :rtype: None
+        """
+        if prompt_ids:
+            await self._send("POST", "/queue", repeatable=True, json={"delete": list(prompt_ids)})
 
 
 def _text(response: httpx.Response) -> str:

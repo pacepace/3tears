@@ -14,6 +14,146 @@
   "table": "audit_events"
  },
  {
+  "index": "idx_conv_request_deliveries_claimed",
+  "pins": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "claimed_by",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.claims_of",
+  "sql": "SELECT * FROM \"conversation_request_deliveries\" AS t WHERE t.\"status\" = $1 AND t.\"claimed_by\" = $2",
+  "table": "conversation_request_deliveries"
+ },
+ {
+  "index": "idx_conv_request_deliveries_pending",
+  "pins": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_deliveries",
+  "sql": "SELECT * FROM \"conversation_request_deliveries\" AS t WHERE t.\"status\" = $1 ORDER BY t.\"date_updated\" LIMIT 10",
+  "table": "conversation_request_deliveries"
+ },
+ {
+  "index": "idx_conv_request_deliveries_unread",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "recipient",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries",
+  "sql": "SELECT * FROM \"conversation_request_deliveries\" AS t WHERE t.\"customer_id\" = $1 AND t.\"recipient\" = $2 AND t.\"status\" = $3 ORDER BY t.\"date_sent\" LIMIT 10",
+  "table": "conversation_request_deliveries"
+ },
+ {
+  "index": "idx_conv_requests_addressed",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.addressed_to; packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests",
+  "sql": "SELECT * FROM \"conversation_requests\" AS t WHERE t.\"customer_id\" = $1 AND t.\"status\" = $2 ORDER BY t.\"date_created\" LIMIT 10",
+  "table": "conversation_requests"
+ },
+ {
+  "index": "idx_conv_requests_due",
+  "pins": [
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.due",
+  "sql": "SELECT * FROM \"conversation_requests\" AS t WHERE t.\"status\" = $1 ORDER BY t.\"expires_at\" LIMIT 10",
+  "table": "conversation_requests"
+ },
+ {
+  "index": "idx_conv_requests_open",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   },
+   {
+    "column": "status",
+    "kind": "param",
+    "literal": null,
+    "param": 3
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests",
+  "sql": "SELECT * FROM \"conversation_requests\" AS t WHERE t.\"customer_id\" = $1 AND t.\"conversation_id\" = $2 AND t.\"status\" = $3",
+  "table": "conversation_requests"
+ },
+ {
+  "index": "idx_conv_waiting_messages_order",
+  "pins": [
+   {
+    "column": "customer_id",
+    "kind": "param",
+    "literal": null,
+    "param": 1
+   },
+   {
+    "column": "conversation_id",
+    "kind": "param",
+    "literal": null,
+    "param": 2
+   }
+  ],
+  "purpose": "packages/conversations/src/threetears/conversations/turnline/collections.py::WaitingMessagesCollection.read_conversation",
+  "sql": "SELECT * FROM \"conversation_waiting_messages\" AS t WHERE t.\"customer_id\" = $1 AND t.\"conversation_id\" = $2 ORDER BY t.\"date_queued\" LIMIT 10",
+  "table": "conversation_waiting_messages"
+ },
+ {
   "index": "idx_folders_user",
   "pins": [
    {

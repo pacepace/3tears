@@ -143,8 +143,6 @@ async def world(db_container: str) -> AsyncIterator[tuple[str, uuid.UUID]]:
         register_acl(runner)
         register_tools_platform(runner, depends_on=("agent_acl",))
         await runner.apply_for_platform_schema(_Store(held))
-        # the hub's platform schema takes group-in-group members; acl v001's check names users and agents only
-        await held.execute("ALTER TABLE group_members DROP CONSTRAINT group_members_member_type_check")
         role = uuid.uuid4()
         await held.execute(
             "INSERT INTO roles (role_id, name, description, permissions, epoch)"
@@ -179,7 +177,9 @@ async def world(db_container: str) -> AsyncIterator[tuple[str, uuid.UUID]]:
             _TYPE,
             next_epoch(),
         )
-        for table in ("groups", "group_members", "role_assignments", "namespaces"):
+        # every table the set reads, as a deployment's autovacuum keeps them: the walk joins roles, which the old
+        # statement does not, so an unanalyzed roles table would price the new side's plan from defaults alone
+        for table in ("groups", "group_members", "role_assignments", "namespaces", "roles"):
             await held.execute(f"ANALYZE {table}")
         caller = uuid.uuid4()
         nested = await held.fetchval(

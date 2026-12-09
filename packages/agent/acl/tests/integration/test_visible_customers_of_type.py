@@ -199,7 +199,6 @@ async def test_a_group_with_no_row_still_carries_the_walk_to_its_parent(conn: as
     """Flips if a caller in group A, A with no row and a member of granting group B (with its row), loses B's
     customer: the evaluator's membership walk reads no group row, so only the GRANTING group's row is required, and
     an inner join of the group on every walked edge would drop A's edge and B's grant with it."""
-    await _allow_group_members(conn)
     for table, constraint in (
         ("role_assignments", "role_assignments_group_fk"),
         ("group_members", "group_members_group_fk"),
@@ -383,12 +382,6 @@ async def _granting_groups(conn: asyncpg.Connection) -> list[uuid.UUID]:
     return groups
 
 
-async def _allow_group_members(conn: asyncpg.Connection) -> None:
-    """let ``group_members`` hold a group: the hub's platform schema takes group-in-group members, acl v001's check
-    names users and agents only."""
-    await conn.execute("ALTER TABLE group_members DROP CONSTRAINT group_members_member_type_check")
-
-
 @pytest.mark.parametrize("typed", [False, True])
 async def test_the_keyed_set_gives_the_rows_the_joined_set_gave(conn: asyncpg.Connection, typed: bool) -> None:
     """Flips if the keyed read of the caller's groups (their memberships, then each group edge up, then those groups'
@@ -396,7 +389,6 @@ async def test_the_keyed_set_gives_the_rows_the_joined_set_gave(conn: asyncpg.Co
     NULLs, ties, a tenant boundary (tenant 1's members are another user), a page boundary. Members by index: the
     caller in group i; group i-1 (the caller's) in group i, a nested hop; group i-1 (itself reached by a hop) in
     group i, two hops, past the default nesting; another user in group i."""
-    await _allow_group_members(conn)
     groups = await _granting_groups(conn)
     caller, other = uuid.uuid4(), uuid.uuid4()
 
@@ -444,7 +436,6 @@ async def test_the_keyed_set_gives_the_rows_the_joined_set_gave(conn: asyncpg.Co
 async def test_the_set_reaches_a_grant_through_a_nested_group(conn: asyncpg.Connection) -> None:
     """Flips if a caller in group A, A a member of granting group B, does not get B's customer (the nested hop the
     rewrite reads from the caller's groups up)."""
-    await _allow_group_members(conn)
     user, customer = uuid.uuid4(), uuid.uuid4()
     await _grant(conn, user, "all")
     await conn.execute("DELETE FROM role_assignments")

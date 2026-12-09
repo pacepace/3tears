@@ -188,7 +188,7 @@ class TestARoundThatEndsWithThePersonsMessage:
         query, _system = _convert([*_prior_turns(), HumanMessage(_LATEST)])
 
         assert '<prompt-turn role="person">\nWhere is tea from?\n</prompt-turn>' in query
-        assert "[Tool calls: threetears.web_search({'q': 'tea'})]" in query
+        assert '[Tool calls: threetears.web_search({"q": "tea"})]' in query
         assert '<prompt-turn role="tool" name="threetears.web_search">\n<untrusted nonce=bbbb2222>' in query
         assert '<prompt-turn role="assistant">\nTea is from China.\n</prompt-turn>' in query
 
@@ -219,7 +219,7 @@ class TestAToolRound:
 
         progress = query.index("<prompt-progress>")
         assert query.index("</prompt-history>") < progress
-        assert progress < query.index("[Tool calls: threetears.memory_search({'q': 'first'})]")
+        assert progress < query.index('[Tool calls: threetears.memory_search({"q": "first"})]')
         assert query.index("first question: tea") < query.index("</prompt-progress>") < query.index(_CURRENT_OPEN)
         assert "<untrusted" not in query.partition(_CURRENT_OPEN)[2]
 

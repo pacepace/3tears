@@ -48,7 +48,7 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.core.testing.loop_lateness import HostTicker, Tick, added_lateness, latest, ticks_while, trusted
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -65,8 +65,6 @@ _ARROW_TYPES = {
     DATETIMETZ_TYPE: pa.timestamp("us", tz="UTC"),
 }
 _VALUES = tuple((f"c{index}", _KINDS[index % len(_KINDS)]) for index in range(_WIDTH))
-#: what each tick of the loop's ticker asks to sleep
-_TICK = 0.002
 _AT = datetime(2026, 11, 3, tzinfo=UTC)
 
 _SCHEMA = TableSchema(
@@ -219,8 +217,9 @@ async def _written(
     listeners: tuple[Callable[[], None], ...] = (),
     hub: _Hub | None = None,
     kind: type[Any] = _Candidates,
-) -> tuple[list[Tick], list[Tick]]:
-    """the loop's ticks and the host's idle loop's while one transaction writes :data:`_REAL` rows with ``save``.
+) -> list[Gap]:
+    """the gaps between the loop's ticks, with the process's CPU over each, while one transaction writes :data:`_REAL`
+    rows with ``save``.
 
     The collector is held for the window, as a serving process holds it through a refresh (the reports pod's
     ``collector_held``): a collection the write's allocations set off walks the heap with the GIL held, wherever the
@@ -237,14 +236,14 @@ async def _written(
         async with backend.acquire() as conn, CallerTransaction(conn):
             await save(collection, conn)
 
-    gc.collect()
+    # the heap collected on a thread before the window: on the loop, beside the test's setup, a whole collection
+    # held one turn past the loop-stall guard's 0.25 s on a busy host (2026-12-02)
+    await asyncio.to_thread(gc.collect)
     gc.disable()
     try:
-        with HostTicker() as host:
-            ticks = await ticks_while(write, every=_TICK)
+        return await cpu_gaps_while(write)
     finally:
         gc.enable()
-    return ticks, host.ticks
 
 
 #: the collection a baseline's steps enroll their keys under: only its identity is read
@@ -254,13 +253,13 @@ _STAND_IN = MagicMock()
 def _loop_steps(rows: list[dict[str, Any]], *, stamped: bool) -> float:
     """what the write's per-row steps alone take here, done as the loop once did them, so the bound is in proportion
     to this machine: ``save_arrow``'s keys zipped from their columns, checked for a twin and enrolled; ``save_rows``'
-    rows each stamped and keyed, then the same."""
+    rows each stamped and keyed, then the same. Timed on the thread's CPU clock, as the write's hold is."""
     transaction = CallerTransaction(MagicMock())
     stamps = {"date_created": _AT, "date_updated": _AT}
     columns = [[row[name] for row in rows] for name in _KEY]
     gc.disable()
     try:
-        started = time.perf_counter()
+        started = time.thread_time()
         if stamped:
             data: list[dict[str, Any] | None] = []
             keys: list[tuple[Any, ...]] = []
@@ -273,7 +272,7 @@ def _loop_steps(rows: list[dict[str, Any]], *, stamped: bool) -> float:
         assert len(set(keys)) == len(keys)
         for key, each in zip(keys, data, strict=True):
             transaction.enroll(_STAND_IN, key, row=each)
-        return time.perf_counter() - started
+        return time.thread_time() - started
     finally:
         gc.enable()
 
@@ -285,12 +284,12 @@ def _delete_steps(rows: list[dict[str, Any]]) -> float:
     keys = [tuple(row[name] for name in _KEY) for row in rows]
     gc.disable()
     try:
-        started = time.perf_counter()
+        started = time.thread_time()
         named = [tuple(key) for key in keys]
         assert not [key for key in named if len(key) != len(_KEY)]
         for key in named:
             transaction.enroll(_STAND_IN, key if len(key) > 1 else key[0], row=None)
-        return time.perf_counter() - started
+        return time.thread_time() - started
     finally:
         gc.enable()
 
@@ -306,14 +305,14 @@ def _rehydrated(row: dict[str, Any]) -> dict[str, Any]:
 def _returned_steps(rows: list[dict[str, Any]], encoded: list[bytes]) -> float:
     """what a returning delete's per-row steps alone take here, done as the loop once did them: each row the delete
     returned (``encoded``: :func:`_returning_replies`) read from the broker's JSON, its key bound, its values coerced
-    as read, and its key enrolled then restated with it. Timed on the calling thread: run on a worker thread, never
+    as read, and its key enrolled then restated with it. Timed on the calling thread's CPU clock: run on a worker thread, never
     the loop the test times."""
     replies = [json.loads(reply)["rows"] for reply in encoded]
     transaction = CallerTransaction(MagicMock())
     key_columns = [_SCHEMA.column(name) for name in _KEY]
     gc.disable()
     try:
-        started = time.perf_counter()
+        started = time.thread_time()
         named = [tuple(row[name] for name in _KEY) for row in rows]
         for key in named:
             transaction.enroll(_STAND_IN, key, row=None)
@@ -324,7 +323,7 @@ def _returned_steps(rows: list[dict[str, Any]], encoded: list[bytes]) -> float:
                 bound = tuple(schema_sql.normalize_write_value(column, read[column.name]) for column in key_columns)
                 found[bound] = schema_sql.coerce_row(_SCHEMA, read)
         transaction.restate_many(_STAND_IN, found)
-        return time.perf_counter() - started
+        return time.thread_time() - started
     finally:
         gc.enable()
 
@@ -354,17 +353,23 @@ class _Holder:
             await self._builder
 
 
+#: the holders listening to the real-size listened write: four scope snapshots' two each. Enough that hearing every key
+#: in one stretch, as the old write did, is several times the write's other holds (3-5 ms, 10 ms seen once on a busy
+#: Linux host, 2026-12-02), so the bound in proportion to it tells the two apart
+_HOLDERS = 8
+
+
 def _heard_keys(count: int) -> float:
-    """what hearing ``count`` keys alone takes here, two :class:`_Holder`'s calls a key as the loop once made them;
-    from a coroutine."""
-    listeners = [_on_change(_Holder().changed), _on_change(_Holder().changed)]
+    """what hearing ``count`` keys alone takes here, :data:`_HOLDERS` :class:`_Holder`'s calls a key as the loop once
+    made them; from a coroutine."""
+    listeners = [_on_change(_Holder().changed) for _ in range(_HOLDERS)]
     gc.disable()
     try:
-        started = time.perf_counter()
+        started = time.thread_time()
         for row in range(count):
             for listener in tuple(listeners):
                 listener(row)
-        return time.perf_counter() - started
+        return time.thread_time() - started
     finally:
         gc.enable()
 
@@ -614,11 +619,16 @@ class TestAListenerHearsEveryKeyOnTheLoop:
 
 @pytest.mark.loop_timing
 class TestTheLoopRunsWhileARealSizeWriteIsSaved:
+    """Each hold is counted in CPU, the loop's own turn or the thread it waited on (``cpu_gaps_while``): a host's load
+    lengthens the wall time of a gap, never what the process spent in it."""
+
     @pytest.mark.parametrize("how", ["save_arrow", "save_rows"])
     async def test_a_ticker_is_never_held_while_33786_rows_are_written(self, how: str) -> None:
         rows = await asyncio.to_thread(_rows)
         table = await asyncio.to_thread(_table, rows)
-        one_pass = _loop_steps(rows, stamped=how == "save_rows")
+        # timed on a thread, the test's own setup: on the loop it held one turn past the loop-stall guard's 0.25 s
+        # beside the window's setup on a busy host (2026-12-02)
+        one_pass = await asyncio.to_thread(_loop_steps, rows, stamped=how == "save_rows")
         # the old write ran these steps, and more, in one stretch on the loop (save_arrow 10-11 ms held against 5 ms
         # of them, save_rows 43-46 ms against 17-20 ms, a 10-core Apple host, 2026-11-16); a stretch of half of them is a
         # step back onto the loop. 5 ms at the least, a GIL switch interval: the new write holds it 1.6-1.9 ms
@@ -631,20 +641,16 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
             else:
                 await collection.save_rows(rows, conn=conn)
 
-        ticks, host = await trusted(
-            lambda: _written(save, door=how == "save_arrow"), lambda measured: measured, host_may_be_late=bound
-        )
-        worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
-            f"the loop was held {worst * 1000:.1f} ms past the host's idle loop while {_REAL:,} rows were written "
-            f"with {how} ({latest(ticks, every=_TICK) * 1000:.1f} ms in all; the per-row steps take "
-            f"{one_pass * 1000:.1f} ms here)"
+        wall, held = longest_hold(await _written(save, door=how == "save_arrow"))
+        assert held < bound, (
+            f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
+            f"{_REAL:,} rows were written with {how} (the per-row steps take {one_pass * 1000:.1f} ms of CPU here)"
         )
 
     async def test_a_ticker_is_never_held_while_33786_keys_are_deleted(self) -> None:
         rows = await asyncio.to_thread(_rows)
-        keys = [_key(row) for row in range(_REAL)]
-        one_pass = _delete_steps(rows)
+        keys = await asyncio.to_thread(lambda: [_key(row) for row in range(_REAL)])
+        one_pass = await asyncio.to_thread(_delete_steps, rows)
         # the old delete ran these steps, and more (each key's values bound, the keys grouped into statements a JSON
         # text a key column a key), in one stretch on the loop; 5 ms at the least, a GIL switch interval
         bound = max(0.005, one_pass / 2)
@@ -652,13 +658,10 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         async def delete(collection: Any, conn: Any) -> None:
             await collection.delete_rows(keys, conn=conn)
 
-        ticks, host = await trusted(
-            lambda: _written(delete, door=False), lambda measured: measured, host_may_be_late=bound
-        )
-        worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
-            f"the loop was held {worst * 1000:.1f} ms past the host's idle loop while {_REAL:,} keys were deleted "
-            f"({latest(ticks, every=_TICK) * 1000:.1f} ms in all; the per-key steps take {one_pass * 1000:.1f} ms here)"
+        wall, held = longest_hold(await _written(delete, door=False))
+        assert held < bound, (
+            f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
+            f"{_REAL:,} keys were deleted (the per-key steps take {one_pass * 1000:.1f} ms of CPU here)"
         )
 
     async def test_a_ticker_is_never_held_while_a_listened_collection_writes_33786_rows(self) -> None:
@@ -668,24 +671,20 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         # the old write called the listeners a key at a time on the loop, every key in one stretch, as the write
         # evicted it and again as the commit settled it; 5 ms at the least, a GIL switch interval
         bound = max(0.005, one_pass / 2)
-        holders = (_Holder(), _Holder())
+        holders = tuple(_Holder() for _ in range(_HOLDERS))
 
         async def save(collection: Any, conn: Any) -> None:
             await collection.save_arrow(table, conn=conn)
 
-        ticks, host = await trusted(
-            lambda: _written(save, door=True, listeners=tuple(holder.changed for holder in holders)),
-            lambda measured: measured,
-            host_may_be_late=bound,
+        wall, held = longest_hold(
+            await _written(save, door=True, listeners=tuple(holder.changed for holder in holders))
         )
         for holder in holders:
             await holder.settled()
             assert holder.heard >= 2 * _REAL, "a holder did not hear every key as written and as settled"
-        worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
-            f"the loop was held {worst * 1000:.1f} ms past the host's idle loop while a listened collection wrote "
-            f"{_REAL:,} rows ({latest(ticks, every=_TICK) * 1000:.1f} ms in all; hearing the keys takes "
-            f"{one_pass * 1000:.1f} ms here)"
+        assert held < bound, (
+            f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while a "
+            f"listened collection wrote {_REAL:,} rows (hearing the keys takes {one_pass * 1000:.1f} ms of CPU here)"
         )
 
     async def test_a_ticker_is_never_held_while_33786_keys_are_deleted_returning_their_rows(self) -> None:
@@ -705,14 +704,9 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         async def delete(collection: Any, conn: Any) -> None:
             await collection.delete_rows(keys, conn=conn)
 
-        ticks, host = await trusted(
-            lambda: _written(delete, door=False, hub=_ReturningHub(replies), kind=_Kept),
-            lambda measured: measured,
-            host_may_be_late=bound,
-        )
-        worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
-            f"the loop was held {worst * 1000:.1f} ms past the host's idle loop while {_REAL:,} keys were deleted "
-            f"returning their rows ({latest(ticks, every=_TICK) * 1000:.1f} ms in all; the per-row steps take "
-            f"{one_pass * 1000:.1f} ms here)"
+        wall, held = longest_hold(await _written(delete, door=False, hub=_ReturningHub(replies), kind=_Kept))
+        assert held < bound, (
+            f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
+            f"{_REAL:,} keys were deleted returning their rows (the per-row steps take {one_pass * 1000:.1f} ms of CPU "
+            f"here)"
         )

@@ -64,6 +64,15 @@ the bound tracking callbacks as a plain list; forwarding it verbatim makes
 event stream. ``merge_configs(ensure_config(None), config)`` folds the list into
 the manager instead, preserving both.
 
+**Tool calls written as text** (a reply that ends ``<invoke name="...">`` instead of calling the
+tool) are made into real tool calls when the model was built with ``recover_written_tool_calls``
+on (see :mod:`threetears.models.written_tool_calls`). It happens where the junk filter does, so
+every route is covered: each stream goes through
+:class:`~threetears.models.providers._written_tool_calls_stream.WrittenToolCallStreamFilter` after
+the junk filter, and a non-streamed answer is promoted in ``_agenerate`` / ``_generate``, both before
+the reverse name translation, so a promoted call is matched against the wire names the call bound
+(``kwargs["tools"]``) and then translated back like any other.
+
 Mix in BEFORE the concrete base (``(NameTranslatingChatMixin, ChatX)``) so
 ``super()`` in each hook resolves to the provider class.
 """
@@ -75,22 +84,25 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.language_models.chat_models import agenerate_from_stream
+from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration
 from langchain_core.runnables.config import ensure_config, merge_configs
 
 from threetears.models.errors import ModelCallTimeout
 from threetears.models.providers._junk_tool_calls import JunkToolCallStreamFilter, drop_junk_tool_calls
 from threetears.models.providers._tool_call_provider_extra import StreamExtraResolver
+from threetears.models.providers._written_tool_calls_stream import WrittenToolCallStreamFilter
 from threetears.models.tool_name_translation import (
     build_name_translation,
     forward_translate_input,
     reverse_translate_message,
 )
+from threetears.models.written_tool_calls import bound_tool_names, promote_written_tool_calls
 
 if TYPE_CHECKING:
     from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
     from langchain_core.language_models import LanguageModelInput
-    from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
+    from langchain_core.messages import AIMessageChunk, BaseMessage
     from langchain_core.outputs import ChatGenerationChunk, ChatResult
     from langchain_core.runnables import Runnable, RunnableConfig
 
@@ -116,6 +128,33 @@ class NameTranslatingChatMixin:
         # the annotation out of the runtime class body, so the REQUIRED subclass
         # declarations are not flagged as shadowing a base private.
         _name_reverse_map: dict[str, str]
+        recover_written_tool_calls: bool
+
+    def _written_call_names(self, kwargs: dict[str, Any]) -> list[str]:
+        """The wire names of the tools this call bound, when written calls are to be promoted.
+
+        :param kwargs: the call's keyword arguments, where a binding puts ``tools``
+        :ptype kwargs: dict[str, Any]
+        :return: the names; empty when promotion is off or no tool is bound
+        :rtype: list[str]
+        """
+        if not self.recover_written_tool_calls:
+            return []
+        return bound_tool_names(kwargs.get("tools") or [])
+
+    def _promote_written(self, result: ChatResult, kwargs: dict[str, Any]) -> None:
+        """Promote the tool calls each generated message wrote as text, when that is on.
+
+        :param result: a non-streamed answer, its names still on the wire
+        :ptype result: ChatResult
+        :param kwargs: the call's keyword arguments
+        :ptype kwargs: dict[str, Any]
+        """
+        names = self._written_call_names(kwargs)
+        if names:
+            for generation in result.generations:
+                if isinstance(generation.message, AIMessage):
+                    promote_written_tool_calls(generation.message, names)
 
     def bind_tools(
         self,
@@ -189,6 +228,37 @@ class NameTranslatingChatMixin:
             reverse_translate_message(chunk, self._name_reverse_map)
             yield chunk
 
+    def stream(
+        self,
+        input: LanguageModelInput,
+        config: RunnableConfig | None = None,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> Iterator[AIMessageChunk]:
+        """sync mirror of :meth:`astream`, without which a sync stream handed calls back under wire names.
+
+        :param input: chat input (messages or string)
+        :ptype input: LanguageModelInput
+        :param config: optional runnable config
+        :ptype config: RunnableConfig | None
+        :param stop: optional stop sequences
+        :ptype stop: list[str] | None
+        :param kwargs: passthrough to ``super().stream``
+        :ptype kwargs: Any
+        :return: iterator of translated AIMessageChunks
+        :rtype: Iterator[AIMessageChunk]
+        """
+        merged_config = merge_configs(ensure_config(None), config)
+        for chunk in super().stream(  # type: ignore[misc]
+            forward_translate_input(input),
+            config=merged_config,
+            stop=stop,
+            **kwargs,
+        ):
+            reverse_translate_message(chunk, self._name_reverse_map)
+            yield chunk
+
     def call_deadline_s(self) -> float | None:
         """How long one call may run, or ``None`` for no limit beyond the SDK's own.
 
@@ -235,8 +305,10 @@ class NameTranslatingChatMixin:
         :rtype: AsyncIterator[ChatGenerationChunk]
         :raises ModelCallTimeout: when no chunk arrives within the deadline
         """
+        names = self._written_call_names(kwargs)
         stream = super()._astream(messages, stop=stop, **kwargs)  # type: ignore[misc]
         junk = JunkToolCallStreamFilter()
+        written = WrittenToolCallStreamFilter(names) if names else None
         extras = StreamExtraResolver()
         try:
             ended = False
@@ -253,6 +325,10 @@ class NameTranslatingChatMixin:
                     released = junk.finish()
                 except TimeoutError as exc:
                     raise ModelCallTimeout(f"no chunk within {self.call_deadline_s()} s") from exc
+                if written is not None:
+                    released = [kept for out in released for kept in written.feed(out)]
+                    if ended:
+                        released.extend(written.finish())
                 for out in released:
                     if run_manager is not None:
                         await run_manager.on_llm_new_token(out.text, chunk=out, **_token_extras(out))
@@ -283,12 +359,14 @@ class NameTranslatingChatMixin:
         :return: the parent's chunks, junk-named tool calls removed
         :rtype: Iterator[ChatGenerationChunk]
         """
+        names = self._written_call_names(kwargs)
         junk = JunkToolCallStreamFilter()
+        written = WrittenToolCallStreamFilter(names) if names else None
         extras = StreamExtraResolver()
         stream: Iterator[ChatGenerationChunk] = super()._stream(messages, stop=stop, **kwargs)  # type: ignore[misc]
 
-        def released() -> Iterator[ChatGenerationChunk]:
-            """the filter's output for each source chunk, then what it still holds.
+        def unjunked() -> Iterator[ChatGenerationChunk]:
+            """the junk filter's output for each source chunk, then what it still holds.
 
             :return: the chunks to emit, in order
             :rtype: Iterator[ChatGenerationChunk]
@@ -297,6 +375,19 @@ class NameTranslatingChatMixin:
                 yield from junk.feed(extras.resolve(chunk))
             extras.finish()
             yield from junk.finish()
+
+        def released() -> Iterator[ChatGenerationChunk]:
+            """the junk filter's output, through the written-call filter when there is one.
+
+            :return: the chunks to emit, in order
+            :rtype: Iterator[ChatGenerationChunk]
+            """
+            if written is None:
+                yield from unjunked()
+                return
+            for chunk in unjunked():
+                yield from written.feed(chunk)
+            yield from written.finish()
 
         for out in released():
             if run_manager is not None:
@@ -345,11 +436,39 @@ class NameTranslatingChatMixin:
             result = await agenerate_from_stream(
                 self._astream(wire, stop=stop, run_manager=run_manager, **kwargs),
             )
+        self._promote_written(result, kwargs)
         for generation in result.generations:
             reverse_translate_message(generation.message, self._name_reverse_map)
             drop_junk_tool_calls(generation.message)
         translated: ChatResult = result
         return translated
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        """the parent's non-streamed answer, its written tool calls promoted when that is on.
+
+        The sync non-streaming ``invoke`` reads this hook; its names are translated back by the
+        public ``invoke`` / ``generate``.
+
+        :param messages: chat messages
+        :ptype messages: list[BaseMessage]
+        :param stop: optional stop sequences
+        :ptype stop: list[str] | None
+        :param run_manager: LangChain run manager
+        :ptype run_manager: CallbackManagerForLLMRun | None
+        :param kwargs: passthrough
+        :ptype kwargs: Any
+        :return: the parent's answer
+        :rtype: ChatResult
+        """
+        result: ChatResult = super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)  # type: ignore[misc]
+        self._promote_written(result, kwargs)
+        return result
 
     async def agenerate(
         self,

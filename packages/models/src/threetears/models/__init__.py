@@ -85,6 +85,18 @@ from threetears.models.errors import (
     is_provider_error,
 )
 from threetears.models.factory import create_chat_model, create_embedding_model
+from threetears.models.key_pool import (
+    InMemoryKeyPoolStore,
+    KeyPool,
+    KeyPoolLease,
+    KeyPoolStore,
+    KeyPoolStoreError,
+    KeySpec,
+    NoKeyAvailableError,
+    NoOutputLimitError,
+    Secret,
+    reservation_estimate,
+)
 from threetears.models.preprocessing import (
     OBJECT_REFERENCE_BLOCK_TYPE,
     ObjectReference,
@@ -114,6 +126,7 @@ from threetears.models.price_lookup import (
     match_price,
     register_price_source,
 )
+from threetears.models.pricing import TokenRates, UnpricedModelError, cost_of_usage
 from threetears.models.registry import BUILTIN_PROVIDERS, ProviderRegistry
 from threetears.models.tool_name_validation import (
     ToolNameValidationError,
@@ -133,6 +146,7 @@ from threetears.models.tracking import (
     UsageTrackingCallback,
     current_usage_scope,
     default_usage_tracker,
+    estimate_input_tokens,
     extract_usage,
     set_default_usage_tracker,
     usage_scope,
@@ -153,6 +167,20 @@ from threetears.models.providers import (  # noqa: E402, F401
 
 __all__ = [
     "USAGE_METADATA_PREFIX",
+    "InMemoryKeyPoolStore",
+    "KeyPool",
+    "KeyPoolLease",
+    "KeyPoolStore",
+    "KeyPoolStoreError",
+    "KeySpec",
+    "NoKeyAvailableError",
+    "NoOutputLimitError",
+    "Secret",
+    "reservation_estimate",
+    "TokenRates",
+    "UnpricedModelError",
+    "cost_of_usage",
+    "estimate_input_tokens",
     "ExtractedUsage",
     "TokenSource",
     "UsageAccumulator",

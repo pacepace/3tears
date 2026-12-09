@@ -7,7 +7,6 @@ reaching into submodule paths.
 
 from threetears.enforcement.common.ast_helpers import (
     clear_parse_cache,
-    clear_with_parse_cache,
     iter_python_files,
     nodes_by_type,
     note_unscanned,
@@ -66,6 +65,12 @@ from threetears.enforcement.common.modes import (
     resolve_mode,
     ModeError,
 )
+from threetears.enforcement.common.source_modules import (
+    import_bindings,
+    import_entries,
+    module_name,
+    module_string_constants,
+)
 from threetears.enforcement.common.violations import (
     Violation,
 )
@@ -90,7 +95,6 @@ __all__ = [
     "argument_spellings",
     "callee_names",
     "clear_parse_cache",
-    "clear_with_parse_cache",
     "collect_class_base_graph",
     "constructed_registries",
     "constructed_registry_lines",
@@ -102,12 +106,16 @@ __all__ = [
     "find_local_test_roots",
     "find_repo_root",
     "find_worktree_root",
+    "import_bindings",
+    "import_entries",
     "is_logger_call",
     "is_private_name",
     "kept_for",
     "is_suppress_call",
     "iter_python_files",
     "l2_live_registries",
+    "module_name",
+    "module_string_constants",
     "names_a_live_client",
     "nodes_by_type",
     "note_unscanned",

@@ -57,12 +57,13 @@
 # callers.
 
 [[release]]
-version = "unreleased"
-since = "v0.96.3"
+version = "0.97.0"
+since = "v0.96.5"
 summary = """
-What v0.95.0 and v0.96.0 shipped is in their own sections. Since them: a large stored analysis or report snapshot is kept in parts, runs
-may be scheduled, their watched measures checked at figures of their own and their runs held to registered bars, a host is asked to vouch for a person per
-operation, and names no host, example or page uses leave the public roots. The durable versions are in `notes`.
+Outside 3tears-evals: the conversation request system, the turn line, written tool calls and the 0.97.0 contract step.
+In 3tears-evals: a large stored analysis or report snapshot is kept in parts, runs may be scheduled, their watched
+measures checked at figures of their own and their runs held to registered bars, a host is asked to vouch for a person
+per operation, and names no host, example or page uses leave the public roots. The durable versions are in `notes`.
 """
 notes = [
     "An analysis or report snapshot larger than one stored row (256 KiB of canonical JSON) is stored in parts: a head of its own type under its own id, holding what listings read and a manifest (`stored_parts`: the parts' count and the sha256 of their joined text), and parts of two new derived, regenerable types, `eval_analysis_part` and `eval_report_snapshot_part` (keyed `<head id>:part:<digest>:<n>`, naming the head in `head_id`), none larger than the bound. `EvalStorage` writes the parts before the head and joins them on every read through `get_many`, so a store adapter needs nothing new; a head whose parts do not join is refused with `UnreadableRecordError`. A document that fits one row is stored whole, and one stored whole by an earlier build still reads, so deploying needs no migration; `EvalStorage.split_stored_documents(scopes)` (new) stores the large ones already written in parts once, safe while the engine runs. `delete_analysis`, `delete_report_snapshot`, `drop_all_analyses`, `drop_derived`, `reset_core` and `nuke_all_eval_data` remove the parts with their head, and a campaign export carries them. A build from before this one refuses a head and leaves its parts on delete, which `drop_derived` clears. No relocation is needed: a `RoutedDocumentStore` places the new types by their facts; a host test listing every eval document type gains the two.",
@@ -566,6 +567,24 @@ production code imports and no shipped example or page uses: they leave the publ
 use each from the module defining it, where it stays. Port: nothing; a host that used one reads the value or behaviour
 through the declared name that carries it.
 """
+
+[[release]]
+version = "0.96.5"
+since = "v0.96.4"
+summary = """
+A core copy-start fix only (a part's inode and device are carried unsigned). No public name of 3tears-evals moved or
+was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
+version = "0.96.4"
+since = "v0.96.3"
+summary = """
+Core copy-follower, full-sweep and keyed-read fixes only. No public name of 3tears-evals moved or was removed, and no
+judge wording changed.
+"""
+notes = []
 
 [[release]]
 version = "0.96.3"

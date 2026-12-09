@@ -26,7 +26,7 @@ from threetears.core.collections.schema_backed import STRING_TYPE, Column, Table
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.core.testing.loop_lateness import HostTicker, Tick, added_lateness, latest, ticks_while, trusted
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold
 
 #: the key's columns: the 11-03 candidates table's seven
 _KEY = tuple(f"k{index}" for index in range(7))
@@ -34,8 +34,6 @@ _KEY = tuple(f"k{index}" for index in range(7))
 _MANY = 200
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
-#: what each tick of the loop's ticker asks to sleep
-_TICK = 0.002
 
 
 class _Candidate(BaseEntity):
@@ -127,14 +125,15 @@ def _enrollments(
 
 def _one_build(collection: Any) -> float:
     """what the per-key work alone takes here, a change record a key over :data:`_REAL` rows, done as the loop once
-    did it. Timed on the calling thread: run on a worker thread, never the loop the test times."""
+    did it. Timed on the calling thread's CPU clock, as the settle's hold is: run on a worker thread, never the loop
+    the test times."""
     rows = [_row(index, 0) for index in range(_REAL)]
     gc.disable()
     try:
-        started = time.perf_counter()
+        started = time.thread_time()
         for index, row in enumerate(rows):
             collection.changed_row(_key(index), row)
-        return time.perf_counter() - started
+        return time.thread_time() - started
     finally:
         gc.enable()
 
@@ -234,16 +233,17 @@ class TestManyRowsSettleOffTheLoop:
         assert heard == [_key(index) for index in range(_MANY)]
 
 
-async def _settled(instances: int, *, advancing: bool) -> tuple[list[Tick], list[Tick]]:
-    """the loop's ticks and the host's idle loop's while a transaction of :data:`_REAL` rows, round ``instances``
+async def _settled(instances: int, *, advancing: bool) -> list[Gap]:
+    """the gaps between the loop's ticks, with the process's CPU over each, while a transaction of :data:`_REAL` rows, round ``instances``
     instances of the table (``advancing``: switched on), ends; each row holding 40 columns more than its key, held by
     its enrollment alone.
 
-    The rows the transaction holds are frozen out of the garbage collector's reach for the window: an advancing
-    settle builds a change record a key, on its thread, and the collections that allocation sets off walk the heap
-    with the GIL held, 10-25 ms here over these rows (CPython 3.14's increments of the old generation, 2026-11-16).
-    That walk is the runtime's, sized by the process's heap, wherever the allocation runs; what this measures is
-    the settle's own hold."""
+    The collector is held for the window, as the other off-loop tests hold it and a serving process holds it through
+    a refresh (``collector_held``): an advancing settle builds a change record a key, on its thread, and the
+    collections that allocation sets off walk the heap with the GIL held, 10-25 ms here over these rows (CPython
+    3.14's increments of the old generation, 2026-11-16), and 35-45 ms with the rows frozen out of its reach, the
+    walk of the records themselves (2026-12-02). That walk is the runtime's, sized by the process's heap, wherever the
+    allocation runs; what this measures is the settle's own hold."""
     registry = _registry(_Source() if advancing else None)
     collections = [_collection(registry, advancing=advancing) for _ in range(instances)]
     transaction = CallerTransaction(_Conn())
@@ -251,13 +251,12 @@ async def _settled(instances: int, *, advancing: bool) -> tuple[list[Tick], list
     # the rows made on a thread, enrolled on the loop in one call: made on the loop they held one turn 0.5-0.75 s,
     # the loop-stall guard's red (2026-11-30)
     transaction.enroll_all(await asyncio.to_thread(_enrollments, collections, _REAL, width=40))
-    gc.freeze()
+    await asyncio.to_thread(gc.collect)
+    gc.disable()
     try:
-        with HostTicker() as host:
-            ticks = await ticks_while(lambda: transaction.__aexit__(None, None, None), every=_TICK)
+        return await cpu_gaps_while(lambda: transaction.__aexit__(None, None, None))
     finally:
-        gc.unfreeze()
-    return ticks, host.ticks
+        gc.enable()
 
 
 @pytest.mark.loop_timing
@@ -271,13 +270,11 @@ class TestTheLoopRunsWhileARealSizeTransactionSettles:
         # what the per-key work alone takes here -- a change record a key -- so the bound is in proportion to this
         # machine: the loop once ran all of it (and more) in one stretch, 41-71 ms in the WD2 bench
         one_build = await asyncio.to_thread(_one_build, _collection())
+        # held is counted in CPU, the loop's turn or the thread it waited on (cpu_gaps_while): a host's load lengthens
+        # the wall time of a gap, never what the process spent in it
         bound = max(0.02, one_build / 2)
-        ticks, host = await trusted(
-            lambda: _settled(instances, advancing=advancing), lambda measured: measured, host_may_be_late=bound
-        )
-        worst = added_lateness(ticks, host, every=_TICK)
-        assert worst < bound, (
-            f"the loop was held {worst * 1000:.0f} ms past the host's idle loop while {_REAL:,} rows settled "
-            f"({latest(ticks, every=_TICK) * 1000:.0f} ms in all; a change record a key takes "
-            f"{one_build * 1000:.0f} ms)"
+        wall, held = longest_hold(await _settled(instances, advancing=advancing))
+        assert held < bound, (
+            f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
+            f"{_REAL:,} rows settled (a change record a key takes {one_build * 1000:.0f} ms of CPU here)"
         )

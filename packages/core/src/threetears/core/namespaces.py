@@ -340,7 +340,8 @@ def namespace_contains(node: str, name: str) -> bool:
     fail-closed direction; normalizing it would make the value grant
     more than it says while its author reads it as written. refusing a
     malformed node belongs at write time -- the platform's
-    ``role_assignments_scope_shape`` CHECK does that -- because this
+    ``role_assignments_scope_shape`` CHECK and agent-acl's
+    ``role_assignments_subtree_root_check`` do that -- because this
     function runs inside the rbac evaluator's inner loop, where raising
     would turn one bad row into a failure of every authorization
     question the caller asks.

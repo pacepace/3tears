@@ -34,7 +34,6 @@ from threetears.core.keyed import (
     run_inline,
 )
 from threetears.core.keyed.held import HeldArrow, HeldMapping
-from threetears.core.testing.loop_lateness import quietly
 
 _HASHED = (HashColumn("name"), HashColumn("votes", HashKind.INTEGER))
 
@@ -217,9 +216,8 @@ def test_a_held_table_without_the_hash_column_is_refused(typed: duckdb.DuckDBPyC
 #: reports' held rows for one state's geographies (S/o34t: ~340k), in 120 groups
 _HELD_ROWS = 340_000
 
-#: the most the host's own idle loop may be late while the two forms are timed for the comparison to judge them: a
-#: host busier than that stretches the two sides unevenly (:func:`~threetears.core.testing.loop_lateness.quietly`)
-_HOST_MAY_BE_LATE = 0.020
+#: rounds of the two forms, taken turn about; each form is judged on its least
+_ROUNDS = 5
 
 
 @pytest.mark.loop_timing
@@ -247,20 +245,19 @@ def test_the_arrow_form_matches_reports_held_size_no_slower_than_the_mapping() -
         within = held.within(0, moved)
         within.compare([texts for texts, _ in answered], [hashed for _, hashed in answered])
 
-    def best(build: Any) -> float:
-        times = []
-        for _ in range(3):
-            start = time.perf_counter()
-            ask(build())
-            times.append(time.perf_counter() - start)
-        return min(times)
+    def cpu(build: Any) -> float:
+        # the process's CPU, every thread's (pyarrow.compute runs on its own pool): a host that is busy, or that pages
+        # this process's memory out (a laptop's VM, whose host swaps it), adds wall time to a form and no CPU, so the
+        # two forms are compared on the work each does, never on what the host did to either
+        start = time.process_time()
+        ask(build())
+        return time.process_time() - start
 
     lanes, modulus = (1, 9, 17, 25), 2**32
-    by_mapping, by_arrow = quietly(
-        lambda: (
-            best(lambda: HeldMapping.of(mapping, canonical, lanes, modulus)),
-            best(lambda: HeldArrow(table, ["county", "id"], kinds, lanes, modulus, key_text)),
-        ),
-        host_may_be_late=_HOST_MAY_BE_LATE,
-    )
+    mapping_runs: list[float] = []
+    arrow_runs: list[float] = []
+    for _ in range(_ROUNDS):
+        mapping_runs.append(cpu(lambda: HeldMapping.of(mapping, canonical, lanes, modulus)))
+        arrow_runs.append(cpu(lambda: HeldArrow(table, ["county", "id"], kinds, lanes, modulus, key_text)))
+    by_mapping, by_arrow = min(mapping_runs), min(arrow_runs)
     assert by_arrow <= by_mapping, f"{_HELD_ROWS:,} held rows: Arrow {by_arrow:.3f} s, mapping {by_mapping:.3f} s"

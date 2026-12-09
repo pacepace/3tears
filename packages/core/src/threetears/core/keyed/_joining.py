@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
+from dataclasses import fields as dataclass_fields
 from datetime import date, datetime
 from decimal import Decimal
 from types import MappingProxyType
@@ -50,6 +51,9 @@ class Joined:
         counted by when it is not NULL (``COUNT(dc.description)``), or None to count every matching row
         (``COUNT(*)``); every read row is then kept once, with no joined column (``columns`` empty)
     :ptype counts: Mapping[str, str | None]
+    :ivar shape: everything the join's SQL is written from, each mapping's columns and values beside their types:
+        what a statement held by its call's shape keys the join by (``threetears.core.keyed.joins``). The mappings
+        are copied read-only when the join is built, so the shape is computed once and holds while the join lives
     """
 
     table: str
@@ -60,8 +64,8 @@ class Joined:
     matched: str | None = None
     casts: Mapping[str, str] = field(default_factory=dict)
     counts: Mapping[str, str | None] = field(default_factory=dict)
-    #: what a statement joining this table is written from (every field, in order, each pin's value beside its
-    #: type), computed once: None when a pin's value is not hashable (an AnyOf of a list)
+    #: what a statement joining this table is written from (every field, in order, each mapping's keys and values
+    #: beside their types), computed once: None when a pin's value is not hashable (an AnyOf of a list)
     shape: Hashable | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -71,20 +75,23 @@ class Joined:
         (``threetears.core.keyed.joins._statement_key``), and rebuilding the joins' part from their mappings every call
         cost ~3 us of the visible-customer set's ~24 us of Python (its joins a module constant, rebuilt each call;
         test_visible_customers_speed_live). The mappings are copied read-only so the shape computed here stays true.
+        The shape is derived from the fields, so a field added to Joined is in it without a line here (two joins
+        differing in it never share one held statement).
+
+        :return: nothing
+        :rtype: None
         """
-        for name in ("on", "columns", "casts", "counts"):
-            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
-        if self.by is not None:
-            object.__setattr__(self, "by", MappingProxyType(dict(self.by)))
-        shape: Hashable | None = (
-            self.table,
-            tuple(self.on.items()),
-            tuple(self.columns.items()),
-            self.left,
-            None if self.by is None else tuple((type(c), c, type(v), v) for c, v in self.by.items()),
-            self.matched,
-            tuple(self.casts.items()),
-            tuple(self.counts.items()),
+        # frozen: each field set once, here, through object's own setter
+        for each in dataclass_fields(self):
+            if each.name == "shape":
+                continue
+            value = getattr(self, each.name)
+            if isinstance(value, Mapping):
+                object.__setattr__(self, each.name, MappingProxyType(dict(value)))
+        shape: Hashable | None = tuple(
+            (each.name, _field_shape(getattr(self, each.name)))
+            for each in dataclass_fields(self)
+            if each.name != "shape"
         )
         try:
             hash(shape)
@@ -93,6 +100,20 @@ class Joined:
             # by its shape: it is written for its call (joins._statement_key answers None)
             shape = None
         object.__setattr__(self, "shape", shape)
+
+
+def _field_shape(value: Any) -> Hashable:
+    """one field of a :class:`Joined` as its shape holds it: a mapping as its items, each key and value beside its
+    type (``1`` and ``True`` are written apart), anything else beside its type.
+
+    :param value: the field's value
+    :ptype value: Any
+    :return: the shape of it
+    :rtype: Hashable
+    """
+    if isinstance(value, Mapping):
+        return tuple((type(key), key, type(held), held) for key, held in value.items())
+    return (type(value), value)
 
 
 #: a Python value's SQL type, for an ``on`` column given no cast

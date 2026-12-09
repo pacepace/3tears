@@ -34,6 +34,8 @@ version history:
 - v011 stores a namespace's owner by id: ``owner_namespace_id`` (backfilled from the owner's name a page of keys at a
   time) and its index, which ``list_owned_by`` reads; v003's index by the owner's name is dropped. ``owner_namespace``
   stays the owner's name, the evaluator's in-process ownership key (3tears v0.95.0).
+- v012 widens ``role_assignments.scope_type`` to admit ``subtree`` and ``group_members.member_type`` to admit ``group``,
+  the two shapes the evaluator resolves and v001's checks refused, and refuses a malformed subtree root (3tears v0.97.0).
 
 ``agent_tools_platform`` ALTERs ``namespaces``; a deployment that runs
 both registers it with ``depends_on=("agent_acl",)``.
@@ -59,6 +61,9 @@ from threetears.agent.acl.migrations.v008_names_hold_live_rows_only import names
 from threetears.agent.acl.migrations.v009_grant_indexes_take_the_hub_s_shape import grant_indexes_take_the_hub_s_shape
 from threetears.agent.acl.migrations.v010_live_pages_read_live_indexes import live_pages_read_live_indexes
 from threetears.agent.acl.migrations.v011_owner_namespace_by_id import owner_namespace_by_id
+from threetears.agent.acl.migrations.v012_tables_admit_subtree_grants_and_nested_groups import (
+    tables_admit_subtree_grants_and_nested_groups,
+)
 from threetears.core.data.migrations import MigrationRunner, MigrationScope, PackageMigrations
 
 PACKAGE_NAME = "agent_acl"
@@ -85,6 +90,7 @@ def register(runner: MigrationRunner) -> PackageMigrations:
     pkg.version(9)(grant_indexes_take_the_hub_s_shape)
     pkg.version(10)(live_pages_read_live_indexes)
     pkg.version(11)(owner_namespace_by_id)
+    pkg.version(12)(tables_admit_subtree_grants_and_nested_groups)
     # the five access tables are switched on: each carries the write-mark trigger from this run
     pkg.mark_write_generation(
         GroupCollection.schema,

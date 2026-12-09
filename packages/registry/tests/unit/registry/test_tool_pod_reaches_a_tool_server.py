@@ -111,14 +111,17 @@ class _ScopeRecordingTool(TearsTool):
 class _RefusingTool(TearsTool):
     """answers every call with the failure it was built with."""
 
-    def __init__(self, error_code: str | None) -> None:
+    def __init__(self, error_code: str | None, *, content: str = "", metadata: dict[str, Any] | None = None) -> None:
         self.error_code = error_code
+        self.content = content
+        self.metadata = metadata
 
     async def execute(self, **kwargs: Any) -> ToolResult:
         del kwargs
         return ToolResult(
             success=False,
-            content="",
+            content=self.content,
+            metadata=self.metadata,
             error="what this call changes was changed by someone else",
             error_code=self.error_code,
         )
@@ -349,6 +352,58 @@ class TestAToolsOwnRefusalCode:
 
         # the client's own placeholder for a failure the answer did not name
         assert excinfo.value.error_code == "UNKNOWN"
+        # and a failure that carried no detail carries none to the caller
+        assert excinfo.value.content == ""
+        assert excinfo.value.metadata is None
+
+
+class TestAToolsOwnFailureDetail:
+    """a failed call's content and metadata reach the caller through the real pod and proxy, as a success's do.
+
+    a tool's own code is outside the platform's closed vocabulary, so it cannot ride on ``ToolResult.error_code``;
+    the tool puts it in its metadata and its structure in its content, and the caller reads both off the error.
+    """
+
+    _BODY = json.dumps({"reason": "stale", "expected_version": 3, "found_version": 4})
+
+    @pytest.mark.asyncio
+    async def test_a_tools_own_code_and_json_content_reach_the_caller_intact(self) -> None:
+        tool = _RefusingTool(None, content=self._BODY, metadata={"error_code": "x"})
+        client, _tool, hop, _pod_id = await _composed(with_signer=True, tool=tool)
+
+        with pytest.raises(ToolCallError) as excinfo:
+            await client.call(_TOOL, _VERSION, {})
+
+        error = excinfo.value
+        assert error.metadata == {"error_code": "x"}
+        assert json.loads(error.content) == {"reason": "stale", "expected_version": 3, "found_version": 4}
+        # the platform code is unchanged: the tool named none, so the caller sees the client's placeholder
+        assert error.error_code == "UNKNOWN"
+        assert "changed by someone else" in str(error)
+        assert len(hop.forwarded) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_platform_code_still_sets_the_error_code_beside_the_detail(self) -> None:
+        tool = _RefusingTool(CONFLICT, content=self._BODY, metadata={"error_code": "x"})
+        client, _tool, _hop, _pod_id = await _composed(with_signer=True, tool=tool)
+
+        with pytest.raises(ToolCallError) as excinfo:
+            await client.call(_TOOL, _VERSION, {})
+
+        assert excinfo.value.error_code == "CONFLICT"
+        assert excinfo.value.metadata == {"error_code": "x"}
+        assert json.loads(excinfo.value.content)["reason"] == "stale"
+
+    @pytest.mark.asyncio
+    async def test_a_success_still_returns_the_reply_and_raises_nothing(self) -> None:
+        """the A/B: the same path answering success hands back the reply, its content as the tool returned it."""
+        client, _tool, _hop, _pod_id = await _composed(with_signer=True, tool=_ScopeRecordingTool())
+
+        reply = await client.call(_TOOL, _VERSION, {"text": "hi"})
+
+        assert reply.success is True
+        assert json.loads(reply.content) == {"text": "hi"}
+        assert reply.error_code is None
 
 
 class TestTheForwardedCallCarriesADelegatedToken:

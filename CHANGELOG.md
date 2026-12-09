@@ -2689,6 +2689,1007 @@ too, so a difference that size needs more cases. The figures themselves are unch
 estimate's text updates its match; a reader of those intervals must accept none where the arm holds under five
 differing cases. Nothing stored changes shape.
 
+### models: a reply that writes the same tool call thousands of times runs it once
+
+**Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
+its output ran out, and `promote_written_tool_calls` made every copy a real call: samhla ran them all, and their
+results overflowed every later call's context window. `resolved_written_calls` (which every promotion reads) now
+runs a call written again with the same arguments once, and promotes nothing when one reply writes more than
+64 distinct calls: the markup is left as written, so `WrittenToolCallMiddleware` asks the
+model again. Both are logged at WARNING.
+
+**Consumers:** nothing to change.
+
+### langgraph, models: a summary backlog no longer locks a conversation out, nor its key
+
+**Fixed:** `RollingSummaryMiddleware` sent every unfolded message to the summarizer in one call. A backlog that built
+up while summary calls failed (a quota running out, say) grew past the model's context window, so the summary call
+could never succeed again, and the model call after it, sent the whole unfolded window, failed the same way. A
+backlog is now folded in chunks of at most `fold_budget` tokens (new; default four times `token_budget`), each call
+carrying the summary so far. A chunk may end inside a run of tool results (one answer that made 4362 tool calls had
+results past the window on their own), so the summary is stored only where no tool result follows: a failure part
+way keeps what was stored, the next turn carries on, and no stored cursor orphans a tool result. One message bigger
+than `fold_budget` is clipped in the summarizer's transcript (the history keeps it whole). The circuit breaker counted those oversized calls as provider failures: five opened the breaker on that
+credential, every probe was the same call, and every other conversation on the key was refused while the provider
+was up. A request the provider rejects (`is_request_rejected`, new: an `invalid_request`, or HTTP 400, 404, 413, 422)
+now counts against neither breaker, and a probe it answers closes the breaker. 401, 402, 403, 429, 5xx and
+connection failures count as before.
+
+**Consumers:** nothing to change. A host whose summary model has a small context window passes `fold_budget`.
+
+### models, core: a model key pool, and a budget ledger every process shares
+
+**Added:** `threetears.models.key_pool`: a chat model run on 1..n API keys for one provider, each inside an
+operator-set budget per billing period, moved to the next key when the active one cannot serve, the move recorded in
+the pool's store so every process sharing it moves too (docs/model-key-pool.md). `KeyPoolMetrics` is its Prometheus
+exporter (`KeyPool(observer=metrics)`); a store's `snapshot` reports each open hold as a `ReservationSnapshot`; a
+reserve that reuses an id the account still holds raises `ReservationAlreadyOpen`. `threetears.core.coordination`'s
+`BudgetLedger` is the durable store: one compare-and-swap row per account, so concurrent reserves in any number of
+processes never together pass the budget, each won swap persisted to L3 before the call returns. Its tables come from
+core v009 (`coordination_ledger_accounts`, `coordination_documents`).
+
+**Consumers:** a host that budgets keys builds a `KeyPool` and passes every process the same `BudgetLedger` (the
+default in-memory store budgets per process). A host running core's coordination migrations gets v009 on its next run;
+nothing to change otherwise.
+
+### core: the write-mark contract step
+
+**Removed:** core v008 drops `collection_write_marks` (empty since v006) and its v004 index, and
+`WriteBackstop.drop_leftover_write_mark_triggers` is gone with it: by `WRITE_MARKS_CONTRACT_RELEASE` no replica older
+than 0.95 is left to write a mark.
+
+**Consumers:** a host that called `WriteBackstop.drop_leftover_write_mark_triggers` (it found triggers only on a
+schema that skipped v006) deletes the call; v008 runs with the next coordination migration.
+
+### agent-acl: the package's tables admit a subtree grant and a group in a group
+
+**Fixed:** the evaluator resolves a `subtree` assignment (a namespace-name node and everything beneath it) and a
+`member_type='group'` membership (a group nested in a group), and the tables this package creates refused both rows:
+v001's `role_assignments_scope_type_check` admitted `namespace`, `type_customer` and `all`, and
+`group_members_member_type_check` admitted `user` and `agent`. A host on the package's own tables could store neither,
+so a grant on a project and the work beneath it had to be written one namespace at a time. agent-acl v012 replaces
+both checks with the full closed sets and adds `role_assignments_subtree_root_check`, which refuses a subtree root
+that is missing, empty, carries surrounding whitespace, or starts or ends with the separator (containment compares
+exactly, so such a root would cover nothing). The package's own integration tests no longer drop the member-type check
+to test nesting.
+
+**Changed:** `docs/adoption/agent-acl.md` and the package README state the model: the four scopes, the namespace
+tree, nested groups, the owner namespace, the person-and-agent intersection, the handing-down rule, and that a grant
+outlives its author. The README's wiring example called `evaluate_decision` with loaders it no longer takes, and its
+ownership and primary-key lines described an earlier schema.
+
+**Consumers:** a host on this package's tables gets v012 on its next migration run. No row written through v001's
+checks can fail it. A host that dropped or widened either check itself gets the package's closed sets back: v012
+replaces a check of the same name, and stops with a check violation if a stored row is outside them, so reconcile
+those rows first. A host whose own migrations create these tables (the hub) does not run this package's migrations
+and is unaffected. Write a nested membership only after
+`GroupMemberCollection.membership_would_cycle` answers false.
+
+### core: a copy still reads the old whole-table record until 0.98.0
+
+**Fixed:** 0.97.0's contract step had deleted the copy's read of the whole-table record naming no reach
+(`legacy_whole_record`) and read it as a schema change instead. A hub older than 0.96.4 still announces a migration in
+that form during a roll, so the read is back as 0.96.5 has it: `CopyFollower` reads the table again whole under the
+`rolling_upgrade` read and counts it `copy_follower_whole_reads_total{why="legacy_whole_record"}`, a checkpoint writes
+it whole under the same kind, and the DuckDB and shared-copy applies empty the table under it. Every declaration names
+`until="0.98.0"`, and `no_whole_reads` refuses them from that release. Why: a release reads what the release before it
+writes, during a roll (the owner's rolling-upgrade ruling of 2026-11-12), and a 0.97.0 copy can follow a 0.96.3 hub.
+Until 0.98.0 a table this process drops whole itself is counted `legacy_whole_record` too, and a partition on columns no
+key leads is read whole again rather than refused, both as 0.96.x does.
+
+### core: a subscript write on a worker that has not loaded the row writes it, or raises
+
+**Fixed:** `BaseCollection.__setitem__` (`collection[key][field] = value`) wrote only to the L1 row it found; on a
+worker whose L1 did not hold the row it changed nothing and said nothing, so a field set on one of four workers was
+lost on the other three (a consumer's conversation time stayed hours stale). The setter now pulls the row through
+(L2, then L3) and writes it, and raises `KeyError` when no tier holds the key.
+
+**Consumers:** none to change; a write that was silently dropped now lands, and one for a key that exists nowhere
+raises instead of passing.
+
+### testing: a timing test is held to its own bare work on the same host, and a parallel run leaves timing tests out
+
+**Changed:** the copy-start budget tests (`test_copy_start_budget`, `test_copy_start_newest_first_budget`) bound a
+start at 17x its bare work (every file the night left read off the volume and each table put in key order, timed on
+the same host in the same run: `copy_start_world_support.bare_start`) instead of 2 minutes scaled by a single-threaded
+CPU probe, which judged the host: one dev host failed alone at 202 s and 256 s against 153 s. Measured alone on that
+host: 11.2x and 12.0x. The start's seconds are still printed and recorded beside the 2 minutes. A parallel run
+(`-n`) leaves `loop_timing` tests out and says how to run them alone (`tests/timing_suite.py`), guarded by
+`tests/enforcement/test_timing_suite_guard.py`.
+
+### models: OpenRouter `max_retries=0` is one attempt, and the retry contract is documented
+
+**Fixed:** `create_openrouter_chat(..., max_retries=0)` retried a 5XX for up to an hour. `langchain-openrouter`
+(0.2.9) passes the `openrouter` SDK no retry setting at `0`, and the SDK (0.10.8) reads none as its own default, a
+backoff bounded by an hour. The factory now sends `retries=None` with each call at `max_retries=0` (in `model_kwargs`,
+unless the caller put a `retries` there), so a 5XX is sent once and raised. The docstring states the contract:
+`max_retries=n` is a backoff budget of `n * 150` seconds on a 5XX or a failed connection, not a count (the default `2`
+may retry one call for about 300 s), and a caller-passed `client=` owns its own retries, `max_retries` not applied.
+(#776, and #965 item 3)
+
+**Consumers:** a host that worked around this with `model_kwargs={"retries": None}` can drop it; it still works. A
+host passing its own `client=` sets that client's `retry_config`.
+
+### models: an OpenRouter error mid-stream raises instead of ending the answer
+
+**Fixed:** OpenRouter reports a failure mid-stream as a chunk whose choice finishes with `"error"`, the failure in a
+top-level `error` object. `langchain-openrouter` (0.2.9) raises only when that chunk has no choices, so with the
+documented shape the stream ended and the caller took the text so far for the whole answer. The factory's model now
+raises `ModelProviderError` (provider `OpenRouter`, `status` the reported code, `detail` its message, `reason` its
+`error_type` when sent) on `stream`, `astream` and an `ainvoke` that streams, or `ModelRateLimitError` for a 429. A
+chunk finishing with `"error"` and no `error` object raises too (`reason="error"`). The no-choices shape still raises
+LangChain's own `ValueError`, as before. (#1311)
+
+**Consumers:** a caller that treated a short streamed answer as complete now gets the error; `is_provider_error`,
+`is_provider_answer` and `is_rate_limit` already classify it.
+
+### models: a capability override sets prompt-cache prices
+
+**Added:** `CapabilityOverride(cost_per_cache_read_token=..., cost_per_cache_write_token=...)`, applied by
+`get_capabilities` and `list_capabilities` like the other cost fields. Before, an override had no field for either, so
+a model priced only through `register_capability_override` carried no cache prices, and a cost function falling back
+to the input rate overcounted cache reads and undercounted cache writes. (#1315)
+
+**Consumers:** a host that prices a model through an override and sees cache traffic sets both fields.
+
+### enforcement: a gate that no erasure path deletes audit rows
+
+**Added:** the `threetears.enforcement.audit_row_deletes` domain (`AuditRowDeletesConfig`,
+`run_audit_row_deletes_enforcement`, `find_audit_row_delete_violations`, `collect_audit_row_deletes`, `AuditRowDelete`,
+`AuditRowDeleteScan`, `DEFAULT_DELETE_HELPERS`, `is_delete_shaped`), run over every package by
+`tests/enforcement/test_audit_rows_are_never_deleted_by_erasure.py`. It fails, naming the file, line and function,
+when any function but `prune_audit_events` deletes from `audit_events` (a `DELETE FROM` or `TRUNCATE` in SQL text, or
+a keyed delete helper naming the table, literally or through a module-level constant), and when a function on an
+erasure path (`erasure.py`, `anonymize.py`, `anonymize_audit_rows`, their callers, and what any of those call,
+resolved through imports) refers to `prune_audit_events`. `AuditRowDeletesConfig` refuses a `delete_helpers` name
+`is_delete_shaped` does not accept, since the walker reads only calls so named. Erasure anonymizes audit rows and never
+deletes them; the norm in `security-model.md` is now steady-state (pacepace/3tears#1313). Nothing changes for a
+consumer.
+
+**Added:** `threetears.enforcement.common.module_name`, `import_entries`, `import_bindings` and
+`module_string_constants`: how a scanned file reads as a module (its dotted name, its imports made absolute, its
+module-level string constants), shared by `audit_details` and `audit_row_deletes` instead of restated in each.
+`threetears.enforcement.audit_details.event_types.module_name` is the same function, re-exported.
+
+### core: the pool start's retry rule is public
+
+**Added:** `threetears.core.utils.is_retryable_connect_error(error) -> bool`, the rule
+`create_pool_with_startup_timeout` retries a failed connect by (it was the private `_is_retryable`): a timed-out,
+refused or dropped connect, a server starting, shutting down or out of connections or memory, and a resolver's
+`EAI_AGAIN` are retried; a wrong password, a missing database, a certificate that does not verify and a name that does
+not resolve are not. Pass it as `retry_on` to `threetears.observe.retry_bounded` to retry a single connect by the same
+rule as the pool start. **Consumers:** identity's `identity_core/db/connect.py` drops its restated `_is_transient` and
+retries its migration connect with `retry_on=is_retryable_connect_error` (pacepace/3tears#548).
+
+### core: speed tests bound work done, not the host's load (#1374)
+
+**Added:** `threetears.core.testing.calibrate.tree_cpu_seconds()`, the CPU this process and every process descended
+from it have spent, reaped ones included (`/proc` on Linux, `ps -A -S` elsewhere), and
+`best_tree_cpu_interleaved(bare, path, runs=)`, each side's least tree CPU over runs taken turn about, for a path whose
+work is spread over worker processes this process started. `best_seconds_interleaved` takes `between=`, an untimed
+awaitable run before each run of the pair. `threetears.core.testing.loop_lateness.cpu_gaps_while(work, every=)`, the gaps
+between an event loop's ticks while `work()`'s awaitable runs, each as a `Gap` (its wall seconds and the process's
+CPU seconds over it), and `longest_hold(gaps)`, the gap the process spent the most CPU over: a loop hold that a host's
+load cannot lengthen.
+
+**Changed:** four core speed tests that failed by runner and moment now measure what their bound is about:
+
+- `test_shared_arrow_publish_cost`: the publish, at N and 10N parts, and its bare write, on the publishing thread's
+  own CPU clock (it runs wholly on that thread), never "could not measure".
+- `test_copy_tier_bound`'s start bound: the tree's CPU of a tiered start against a start of the rows held whole, five
+  runs a side turn about; a host paging to disk no longer leaves it unmeasured.
+- `test_copy_follower_stage_speed`'s wire-speed bound: the pass's tree CPU plus its counted round trips to the log,
+  within 3.5x the bare wire work for the same rows (one bulk apply into a copy of the same night), measured in the
+  same run turn about, in place of a figure in seconds scaled by the host-factor probe.
+- `test_shared_arrow_claim_cost`: each run's claim and bare map files written for that run in the same moment, so
+  neither maps pages the host set aside; one run's files are held at a time, not 1.6 GB.
+
+### core: a long reply, a returning delete and a commit's settle no longer hold the event loop for milliseconds at a time
+
+**Fixed:** the work these already did on worker threads held the serving loop past a GIL switch interval (5 ms), in
+stretches the thread never handed it a turn in. Measured as the process's CPU while the loop waited, on a Linux host,
+33,786 rows each, quiet and with every core busy:
+
+- A reply read on a thread (`fetch`, `fetchrow`, `fetch_page`, a transaction's `tx.fetch`) was made text in one C call
+  before its decode took a turn: a 12 MB reply's pages faulted in, 3-9 ms, 26-30 ms with every core busy. It is now
+  made text and decoded a quarter megabyte at a time (`threetears.core.backends.json_in_turns.loads_in_turns`), with
+  `json.loads`' answer and, for a reply that is not JSON, its exact error. A keyed read now holds the loop 1.6 ms, a
+  refill 2.0 ms.
+- A returning delete's restated keys, and a commit's enrollments a restatement replaced, were freed whole by whichever
+  thread let go of them last (26-30 ms with every core busy); they are now emptied off the loop with the rest of the
+  settle. A key-led delete's per-column grouping is let go of a slice at a time
+  (`threetears.core.loop_turns.emptied_in_turns`). 3.6 ms held now.
+- A settle's change records were made on a thread that took no turns (11-18 ms with the collector held), and a shared
+  advance's records were freed on the loop as the settle returned (16-18 ms). The records are made taking turns, and
+  let go of off the loop: 10-11 ms held now with the collector held (one instance advancing; 6-11 ms for two sharing
+  an advance). Taking turns does not shorten the garbage collector's walk of the new records, one C call: a process
+  that leaves its collector running through a settle of this size is held by that walk, 30-40 ms for two instances
+  sharing an advance with the transaction's rows frozen out of its reach and about 215 ms with nothing frozen, before
+  this change and after it (measured 2026-12-02).
+
+Rows, values, order and errors are unchanged. Part of #1374.
+
+**Fixed:** a `SharedArrowPool` job given to a pool whose worker had died between jobs could fail with
+`BrokenProcessPool` though it never reached a worker, when the executor had not yet heard the death on its own thread.
+The pool now keeps its workers' process ids, and a pool one of whose workers' process is gone is replaced before the
+job is given, as `run()` says. Part of #1374.
+
+### web: @3tears/web-suggest, suggestions while typing (a pre-release)
+
+**Added:** a package for a page that suggests while someone types, and for the route that answers it, in any language.
+
+- A specification (`spec/spec.txt`) with JSON Schemas and recorded cases for the contract and the session.
+- `contract`, `session` and `picker` as ES modules, and `picker.bundle.js`, the three in one file with no dependencies.
+- `spec/check.py` (Python 3.12 or later, standard library only), which asks a host's own route the recorded questions
+  and says where an answer breaks the contract. It never prints what was typed or sent back.
+
+It may change until a second, different app uses it. Part of #1357.
+
+### nats, registry, core: a tool pod's own events reach the agents granted that pod, kept while they are away
+
+**Added:** a tool pod can publish events outside any call, on `Subjects.tool_pod_events(pod_id, event)`
+(`{ns}.tools.events.{pod_id}.{event}`; `pod_id` is the pod's `tool_pods.id`, canonicalised, and `event` is one token
+of letters, digits, `-` and `_`), with `Subjects.tool_pod_events_pod_wildcard(pod_id)` (`{ns}.tools.events.{pod_id}.*`)
+and `Subjects.tool_pod_events_wildcard()` (`{ns}.tools.events.>`). A tool pod's minted grant publishes its own subtree
+and no other pod's. The registry declares the `{ns}-tool-events` stream over the family at startup
+(`threetears.nats.tool_events`: `TOOL_EVENTS_STREAM_SUFFIX`, `TOOL_EVENTS_RETENTION_SECONDS`, `TOOL_EVENTS_MAX_BYTES`,
+`tool_events_stream_name()`, `tool_events_consumer_name()`), limits retention bounded by
+`THREETEARS_REGISTRY_TOOL_EVENTS_MAX_AGE` seconds and `THREETEARS_REGISTRY_TOOL_EVENTS_MAX_BYTES`
+(`threetears.registry.config.get_tool_events_max_age` / `get_tool_events_max_bytes`; seven days and 128 MiB by default,
+oldest first), on memory storage: a broker restart that takes every copy takes the stored events. The pod publishes with
+`NatsClient.jetstream_publish(..., headers={"Nats-Msg-Id": <its event id>})` and counts an event published once the
+`PubAck` arrives. **Added:** `build_permissions(..., tool_pod_event_grants: Sequence[str | UUID] | None = None)`, the
+`tool_pods.id` of each pod whose events an agent pod reads, as the operator declared them on the agent's row: each
+becomes one `JsCapability.STREAM_CONSUMER` grant on the stream filtered to that pod's subtree and pinned to the one
+consumer name `tool_events_consumer_name(agent_id, pod_id)`, so the agent creates that consumer (durable if it likes)
+with that filter in its create subject, reads nothing else, and no other agent can re-create it.
+**Added:** `JsResource.stream_consumer(..., consumer_name: str | None = None)` and
+`js_api_grants_for_stream(..., consumer_name=None)`: a consumer grant pinned to one name; `None` keeps any name. Refused
+(`ValueError`) for any other principal and for an id that is not a uuid. A host's auth callout passes it to enable
+the grant; omitted, nothing changes. The registry principal's grant names the stream; the L2 sizing declares its kind
+(`tool-events`, kept).
+
+**Fixed:** an agent pod's minted grant now subscribes its own `{ns}.tools.updates.{agent_id}.*` subtree
+(`Subjects.tools_updates_caller_subtree`, named with the authenticated agent id), so an agent that calls a tool
+through the registry with updates asked for receives the tool's progress and log entries. Before, the broker
+accepted the subscription and delivered nothing.
+
+**Fixed:** a tool's failure reaches a caller through the registry with its `content` and `metadata`, not only its
+`error_code` and `error`. **Added:** `ToolCallError(..., content: str = "", metadata: dict[str, Any] | None = None)`,
+read as `ToolCallError.content` and `ToolCallError.metadata`: the failed answer's, unchanged (`""` and `None` when it
+carried none, and on the client's own refusals and transport faults). `ToolCallError.error_code` is unchanged: a
+platform code, or `UNKNOWN` for a failure that names none. A tool's own code, outside `TOOL_RESULT_ERROR_CODES`, goes in
+its `ToolResult.metadata` (for example `{"error_code": "..."}`) and the caller reads it from `ToolCallError.metadata`.
+Before, the client raised with the code and message alone, so every tool-specific failure read as `UNKNOWN`.
+
+## v0.97.0 -- 2026-12-01
+
+### models, langgraph: a tool call the model wrote as text runs
+
+A model sometimes writes a tool call into its reply as markup instead of making it: on the Claude
+subscription route a reply ended in a bare, unclosed `<invoke name="...">` with `<parameter>` lines;
+other models write Hermes' `<function=...>`, `<tool_call>{...}`, GLM's or DeepSeek's tags. The reply
+carried no `tool_calls`, so the agent loop ended the turn on it, the person read the markup, and
+nothing ran.
+
+**Added (models):** `threetears.models.written_tool_calls`: `parse_written_tool_calls`,
+`strip_written_tool_calls`, `has_written_tool_call`, `promote_written_tool_calls`,
+`match_bound_tool_name` (a written name as bound, in wire form, or as the CLI's
+`mcp__<server>__<name>`), `bound_tool_names`, `resolved_written_calls`, `log_promoted` and the
+syntax table `WRITTEN_CALL_OPENERS`.
+
+**Added (models):** `create_chat_model(..., recover_written_tool_calls=True)`, and the same setting on
+every provider's chat model (Anthropic, OpenAI, OpenRouter, the Claude subscription route). A reply
+that made no call of its own and whose every written call names a bound tool with a valid name comes
+back with those calls in `tool_calls` (fresh ids, the bound names) and only its prose as text. A
+stream holds the markup from its opening tag until the reply is decided, so neither the person nor
+a token callback sees it; a reply that only shows a tag in passing is released whole at its end. On
+the subscription route a promoted call rides the last chunk as a made one does. Off by default:
+it turns text into an action. Each promotion is logged at INFO.
+
+**Added (langgraph):** `WrittenToolCallMiddleware`, in
+`threetears.langgraph.middleware_written_tool_calls` (the new `[models]` extra), for `create_agent`.
+Its `after_model` promotes a written call to a tool the step offered (replacing the reply by id),
+or, when the markup cannot run, appends a corrective `HumanMessage` and jumps back to the model, at
+most `max_corrections` (2) times in a row, the last try optionally with `last_try_tool_choice`;
+past that the reply keeps only its prose. Its `wrap_model_call` runs the model once and records the
+tools offered in a private state field; a `before_agent` node resets the count each invocation.
+`recursion_limit_for` now counts a middleware's `extra_model_calls_per_step`, which this one sets
+to its `max_corrections`.
+
+**Fixed (models):** a sync `stream()` on the OpenAI, OpenRouter and Anthropic chat models handed
+tool calls back under their wire names (`threetears_calculator` for `threetears.calculator`): only
+the async `astream` translated them back. `stream` now does too.
+
+### conversations: one request system for approvals, questions and messages
+
+**Added:** `threetears.conversations.requests`, a library that records a *request* -- an approval, a
+question or a message -- addressed to people (`user:`), agents (`agent:`), ACL groups (`group:`, expanded
+and recorded when sent) or holders of a right (`right:<action>@<namespace>`), and settles it from the
+answers through a pluggable policy. Each consumer runs it in its own process against its own database; a
+hub serves the same library over NATS. The design, with the owner's rulings and the migration paths for
+existing brokers and asks tables, is [docs/conversation-requests-design.md](docs/conversation-requests-design.md).
+
+- **The payload is LangChain's stock HITL shape.** An approval's payload is the `HITLRequest`
+  (`action_requests`, `review_configs`) unchanged, answered with the stock decisions; a question or
+  message adds a `request` block beside it. `RequestBroker.answer` returns the value the consumer passes
+  to `Command(resume=...)` on its own graph, keyed by interrupt id. The library never runs a tool,
+  touches a checkpoint or adds to a graph.
+- **Policies are pluggable.** `any` (the default), `all` and `n_of` are built in; a new one is a
+  `RequestPolicy` subclass passed to `register_policy`. Approvals are decided per action; one reject
+  vetoes under every policy; an edit needs a single approver.
+- **Who may answer.** An agent never answers its own request; agents approve only where
+  `allow_agent_approvers` is set; every answer is checked against the address it fills
+  (`AclAddressResolver` uses `evaluate_decision` for a right). The answerer is proved by a pluggable
+  `AnswererVerifier` (`SessionVerifier` for an in-process consumer).
+- **Exactly once.** Every change is a compare-and-set: an approval settles once, one sender claims each
+  recipient's copy (claim, sent, release, reopen a dead sender's claims), a held call runs at most once
+  through the consumer's own `HeldCallRunner` and, once stale, can only be declined.
+- **Yolo.** A tool's `ConfirmationRule` (new in `3tears-interfaces`) asks `always`, `never` or
+  `unless_yolo`; `interrupt_on_for` builds the stock `HumanInTheLoopMiddleware` map, using its `when`
+  predicate for yolo, and every skipped call is recorded as an approval auto-approved by yolo with who
+  turned it on. `record_pause` records one request per pending interrupt after a paused turn.
+- **Timeouts** settle through the same path as an answer, fired by scheduled-jobs (`expiry_dispatch`,
+  kind `conversation_request.expire`) or swept by `RequestBroker.expire_due`.
+- **Audit:** `security.request.created` / `.answered` / `.approved` / `.denied` / `.expired` /
+  `.withdrawn`, each with the kind and whether yolo auto-approved it. An approval also emits the old
+  `security.exploit.approval.requested` / `.approved` / `.denied` names for one release.
+- **Storage:** `CollectionRequestStore` over three collections (`conversation_requests`, its answers and
+  its per-recipient delivery ledger), from the `conversation_requests` migration package
+  (`register_requests(runner, scope=...)`, agent or platform scope). `MemoryRequestStore` is the
+  in-memory tier.
+- **conversations v016:** `conversations.yolo_by` / `yolo_since`, both or neither, and
+  `Conversation.turn_yolo_on` / `turn_yolo_off` / `yolo`.
+
+**Added, beside it:**
+
+- **agent-tools:** `TearsTool.confirmation`, an optional `ConfirmationRule`; `requires_confirmation`
+  is unchanged, and the LangChain adapter carries the rule like the flag.
+- **interfaces:** `threetears.interfaces.confirmation` (`AskMode`, `ConfirmationRule`).
+- **langgraph:** `detect_interrupts` returns every pending interrupt with its id (`PendingInterrupt`);
+  `detect_interrupt` keeps its contract. `render_interrupt_prompt` renders a question (its choices, or
+  yes/no) and a message from the `request` block.
+- **nats:** `Subjects.hub_request_withdraw` and `Subjects.hub_request_events`, granted to no principal
+  until a consumer uses them. The `hub_approval_record` / `hub_approval_resolve` docstrings name the
+  widened bodies and `tool.approve`, not the stale `exploit.approve`.
+- **agent-audit:** `request_id` is a safe key, and the `security.request` family's structural keys are
+  declared.
+
+- **A request lives on after it settles** (`conversation_requests` v002: `revision`, `closers`,
+  `closed_by`, `date_closed`, `close_note` on requests; `revision` on answers; additive and defaulted).
+  `RequestBroker.update_details` changes the app's `details` under the CAS; `reopen` puts a settled
+  question back to pending under the next revision (an addressee only; approvals and messages are
+  final) and `revise` replaces an answerer's answer, the old answers kept; `close` marks a request
+  done with a note, apart from its status (the asker, an addressee or a `closers` address; a paused
+  turn is answered or withdrawn instead). `addressed_to(customer_id, address, statuses)` on both
+  stores and the broker lists by recipient. Audit adds `security.request.reopened` / `.closed`.
+- **An answer carries app details:** `RequestBroker.answer(..., details=)` stores the app's own part of an
+  answer whole (answers v002 column `details`), and the `details` answer shape is a question answered
+  entirely in the app's own form (checked by the app; value and words optional).
+### agent-tools: `tool_search` with neither a query nor a family lists every tool
+
+**Added:** over a catalog with families (`group_of` given), `tool_search` called with no query and no family answers
+with every tool it can reach: the families in name order, each tool as its name and the first sentence of its
+description, and the tools no family claims last under `other`. It hands none of them over (`on_hit` is not called),
+so a listing never binds the whole catalog; the model searches for the one it wants after. Before, the call was a
+`[TOOL ERROR]`, and a model asked to look at its tools had no way to see them all (metallm, production, 2026-11-29).
+The tool's description and the `query` field's say so. A catalog without families still needs a query.
+
+**Consumers:** a description held verbatim elsewhere (metallm's `tool_descriptions_manifest`) moves with the pin.
+### mcp: a tool can answer bad input in its own shape, and a host can log every call
+
+**Added:** `McpTool(..., enforce_input_schema: bool = True)`. `False` makes the listed input schema advice to the
+client: a call is not checked against it, so input it refuses reaches the authorizer and the handler (after
+`prepare_arguments`), which answer it in the server's own error envelope. An argument named as the context parameter
+is still refused. **Added:** `McpServer(..., call_observer: CallObserver | None = None)`
+(`CallObserver = Callable[[CallRecord], None]`; `CallRecord(tool_name, identity, code, duration, cancelled, error)`,
+both exported from `threetears.mcp`), told once of every `tools/call` as it ends: a success, each of the server's own
+refusals, the authorizer's, a tool's named failure, a raised error, a cancellation, and a request the SDK refused as
+malformed (`MALFORMED_REQUEST`). A caller refused before the server resolved it is resolved for the record. An
+observer that raises is contained and logged, and the call's answer is unchanged. Defaults leave both as before.
+
+### mcp: the call context names its caller and its request's headers
+
+**Added:** `CallContext.identity` (`Identity | None`), the caller the server resolved and the authorizer allowed for
+the call, and `CallContext.headers` (`Mapping[str, str] | None`), the headers of the HTTP request that carried it
+(read-only, looked up in any case, `Authorization` included; the call's own POST in a stateful session; `None` over
+stdio), both read-only properties and keywords of the constructor defaulting to `None`. `Identity(..., host: Any =
+None)`: the host's own object for the caller, set by its identity provider or resolver and read by its own code
+(authorizer, `tools_for`, handlers); the package never reads it, and it takes no part in equality, hashing or
+`repr`. A host that kept its caller in a context variable of its own reads it from the call's context.
+
+### mcp: each caller's own tools and instructions
+
+**Added:** `McpServer(..., tools_for: CallerToolProvider | None = None)`, in place of `registry=` or `tool_provider=`
+(`CallerToolProvider = Callable[[Identity], Iterable[McpTool] | Awaitable[Iterable[McpTool]]]`, exported from
+`threetears.mcp`). The server resolves the caller, then asks it for that caller's tools on every `tools/list` and
+`tools/call`: a caller is listed only those, and a call naming one it leaves out answers `UNKNOWN_TOOL` word for
+word as a name nobody registered. A caller that cannot be resolved gets a JSON-RPC `IDENTITY_UNAVAILABLE` error on
+`tools/list`, and `IDENTITY_UNAVAILABLE` on `tools/call` before any lookup. `instructions=` also takes a callable of
+the caller (`Identity | None`, `None` when it cannot be resolved), answering the text or `None`, sync or async:
+called for each `initialize` (handshake era) and `server/discover` (2026-07-28) with the caller the carrying request
+names. A stateful session keeps its `initialize`'s instructions. `notify_tools_changed()` still tells every client;
+each lists again as itself. With a string, a `registry=` or a `tool_provider=`, nothing changes.
+
+### registry, agent/tools, nats, core, mcp, tool-contract: a tool's progress and log entries travel over the mesh
+
+**Added:** a caller on the mesh can ask for a tool's updates while it runs, and an MCP face in front of it hands them
+to its own client. `ToolCallClient.call(..., updates=sink)` takes a sink shaped like `threetears.mcp.CallContext`
+(pass the MCP handler's own context): it subscribes `Subjects.tools_updates(caller, call)` and sends
+`ProxyCallRequest.updates` (`threetears.core.tool_wire.CallUpdates`: the subject, the sink's progress token, the least
+severe log level it takes). The registry refuses an updates subject that does not name the verified caller
+(`MALFORMED_REQUEST`), mints `Subjects.tools_progress(pod, call)` per forward, forwards it on `CallRequest.updates`, and
+relays each `CallUpdate` (progress or log entry, numbered by `seq`) from the pod to the caller, bounded per call; the
+relay and the caller drain what is still arriving for a bounded quiet (`UpdateDrain`) before they stop listening. On the
+pod, `ToolServer` passes an `execute` that declares the MCP call context a context whose progress token and log levels
+are the caller's; its reports are queued and sent in order by `threetears.agent.tools.call_updates.CallUpdatePublisher`,
+never blocking the tool, and flushed for at most `UPDATE_FLUSH_SECONDS` before the answer. A call that asks for nothing
+is sent, forwarded and run exactly as before. `threetears.nats` adds the bounds (`POD_UPDATES_PER_SECOND`,
+`RELAY_UPDATES_PER_SECOND`, `MAX_UPDATE_BYTES`, `UpdateBudget`) and the ownership checks
+(`progress_subject_is_owned_by_pod`, `updates_subject_is_owned_by_caller`); `threetears.tool_contract.mcp_face` adds
+`mesh_context_parameter` and `mesh_call_context`; `threetears.mcp.CallContext` gains `log_levels`, and `log` sends
+nothing outside them.
+
+**Grants:** a tool pod publishes `{ns}.tools.progress.{pod}.>` and subscribes `{ns}.tools.updates.{pod}.*`; an agent
+pod publishes `{ns}.tools.progress.{agent}.>` (its in-process server); the registry subscribes `{ns}.tools.progress.>`
+and publishes `{ns}.tools.updates.*.*`. Deploy the registry and the auth callout before callers ask for updates; a
+registry or pod older than the field ignores it and the call runs without updates.
+
+### core (shared Arrow): a let-go no longer holds the serving loop for one free
+
+**Fixed:** letting a mapping's tables go (`MappedTables.close`, `MappedSegment.close`) could hold the event loop for
+one free: the frees' small blocks wait in glibc's fast bins and a later free merged them all at once, inside one
+table's free with the interpreter lock held (25-117 ms for one table of an idle reader's 2237 lent ones). The let-go
+now calls `malloc_trim` (where the C library has it) every 64 tables, through `ctypes`, which lets the lock go:
+measured 1.0-3.3 ms past the host. `MappedTables.close` and `MappedSegment.close` take `loop=`, the loop a let-go on
+another thread hands its turns to, where they had been only offered (a sleep).
+
+### core, agent/acl: the visible-customer set's fixed Python cost, cut
+
+**Changed:** `Joined` copies its mappings read-only when it is built and carries its `shape`, computed once from every field, which a
+walk held by its call's shape (`read_reached` with `depth`) keys each join by: the key was rebuilt from every join's
+mappings on every call, half of the walk's Python. `visible_customers` answers whether a role's stored permissions
+act on a type once a process (bounded at 1,024 pairs), not once a call. On the pool's PostgreSQL runners the set
+measured 1.51-1.63x the reached-CTE it replaced (was 1.63-1.84x, and 2.0x on one busy run, against its bar of 2x),
+YugabyteDB 1.08x (was 1.17x). `test_visible_customers_speed_live` analyzes `roles` too, as a deployment's autovacuum
+does: the walk joins it and the old statement does not.
+
+### tool-contract: a TearsTool served over MCP
+
+**Added:** `threetears.tool_contract.mcp_face.mcp_tool(tool, *, required_permission, name=None, title=None,
+annotations=None)` (the `mcp` extra, `3tears-tool-contract[mcp]`): the `McpTool` that serves a `TearsTool` through
+3tears-mcp's `McpServer`, listed with the tool's description, input and output schema. A successful `ToolResult` is
+its content (and, for a tool with an output schema, its content as `structuredContent`); a failed one is
+`isError` with its content and its code on the protocol result: `error_code`, else `metadata["error_code"]`, else
+`TOOL_ERROR`; a failure of a tool with an output schema carries its JSON object content as `structuredContent` too,
+its text unchanged (the output schema binds successes only: the server and the SDK's clients check no failure against
+it). An `execute` that declares a `CallContext` parameter is passed the call's context, with `run`
+unchanged. A tool whose `face_mcp` is `False` is refused. Arguments are checked against the input schema before
+`run`, so a loose value the schema refuses is `INVALID_ARGUMENTS`, not coerced.
+
+### agent/audit: a failed publish is reported and counted, not only logged
+
+**Added:** `publish_audit` answers `AuditPublishOutcome` (`PUBLISHED`, `SKIPPED`, `FAILED`), and
+`audit_publish_failure_count()` counts the process's failed publishes, also exported as the Prometheus counter
+`threetears_audit_publish_failures_total` by event type where `prometheus_client` is installed. Publishing still
+never raises.
+
+### tool-contract (new package): the TearsTool contract installs without the platform
+
+**Added:** `3tears-tool-contract` (`threetears.tool_contract`): `TearsTool`, `ToolResult`, `MCPToolDefinition`, the
+five result codes and `TOOL_RESULT_ERROR_CODES`, and `coerce_value` / `normalize_kwargs`, moved from
+3tears-agent-tools. Its dependencies are 3tears-observe and 3tears-tool-schema only, so a host serving its tools
+locally installs no NATS client, Postgres driver, LangGraph or LangChain. `TearsTool.face_rest`'s type,
+`RestAffordance`, stays in core and is imported for type checking only.
+
+**Changed:** `threetears.agent.tools.base_tool` and `threetears.agent.tools.coercion` re-export the contract's
+objects (the same classes and functions; every existing import keeps working), and 3tears-agent-tools depends on
+3tears-tool-contract. Two
+effects of the move: the warning `TearsTool.run` logs when its input coercion falls back is logged under
+`threetears.tool_contract.tool`, not `threetears.agent.tools.base_tool`; and patching `normalize_kwargs` on
+`threetears.agent.tools.base_tool` or `.coercion` no longer reaches `TearsTool.run`, which calls the contract's own
+(patch `threetears.tool_contract.tool.normalize_kwargs`).
+
+**Tests:** `tests/enforcement/test_tool_contract_installs_light.py` reads `uv.lock` (`uv export --frozen`) for what
+an install of the contract (with and without its `mcp` extra), of 3tears-mcp's base, of 3tears-tool-schema and of
+3tears-observe pulls, and fails on a NATS client, a Postgres driver, LangGraph or LangChain.
+
+**Release:** the first release with this package needs its PyPI pending trusted publisher registered first
+(`docs/releasing.md`, "A release that adds a package").
+
+### mcp: a tool can prepare its arguments before they are checked
+
+**Added:** `McpTool(..., prepare_arguments: Callable[[Mapping[str, Any]], dict[str, Any]] | None = None)`, and the same
+keyword on `threetears.tool_contract.mcp_face.mcp_tool`. Given a call's arguments read-only before they are checked
+against the input schema, it answers new ones, which the schema checks, a call authorizer sees and the handler is
+called with: a tool keeps accepting a looser form (`"5"` for an integer) without loosening its published schema. A
+hook that raises, or answers something other than a dict, refuses the call as `INVALID_ARGUMENTS`, logged. A tool
+without one is unchanged.
+
+### mcp: a dropped connection cancels the call it carried
+
+**Fixed:** a stateful session's `tools/call` ran on after the client closed the connection carrying it, with no
+`notifications/cancelled` and no DELETE (SDK 2.3 cancels only on those two, and stateless, when the request's task
+ends). The HTTP transport now watches each request (`http.disconnect` on its receive, a failed send before its
+response is complete) and cancels the call that request carried, only that one; the handler sees `CancelledError` and
+`ctx.cancelled` is set, as for `notifications/cancelled`. Tested over uvicorn with a raw client dropping its
+connection, stateless and stateful, on 2025-11-25 and 2026-07-28, with a call that completes and a second call on the
+same session left running. **Added:** `threetears.mcp.http_server.on_request_drop(callback)`, the hook it rests on.
+
+### mcp: an authorizer's refusal can carry the server's own content
+
+**Added:** `Refusal(..., content: Mapping[str, Any] | str | None = None)`. A call refused with `content` is answered as
+`tool_error` answers a tool's failure: `isError`, the content as the text block (and as `structuredContent` when it
+is a mapping), the refusal's code, message and argument under `_meta["threetears.mcp/error"]`. A server whose
+failures keep one envelope for its clients keeps it for refusals too. Without `content`, the refusal answers as
+before. A resource refusal, a JSON-RPC error, does not use it.
+
+### mcp: a server advertises its version and instructions
+
+**Added:** `McpServer(..., version: str = "", instructions: str | None = None)`, passed to the SDK server. On the
+handshake-era protocols both ride the `initialize` result (`serverInfo.version`, `instructions`); on 2026-07-28 the
+instructions ride `server/discover` and the version each result's `serverInfo` stamp. Unset, the version is empty
+and no instructions are sent, as before.
+
+### mcp: resources and tool calls under one gate; the call context read through type aliases
+
+**Added:** `ResourceRequest(uri, variables, required_permission, action)` and the `ResourceAuthorizer` protocol
+(`threetears.mcp.auth`, exported from `threetears.mcp`). An authorizer whose class defines
+`authorize_resource(identity, request) -> bool | Refusal` decides each fixed resource a listing would hold and every
+read, subscription and listen stream naming a resource, with the URI's template variables, as `authorize_call`
+decides a tool call; a refusal carries its own code. A gate written only in `authorize_call` does not reach resources.
+
+**Added:** `threetears.mcp.tool.context_parameter_of(tool_name, handler, input_schema)`: a handler's call-context
+parameter found as `McpTool` finds it, for a host wrapping a callable of its own (the TearsTool MCP face uses it).
+
+**Fixed:** a handler parameter annotated with a PEP 695 alias of the call context (`type Ctx = CallContext | None`)
+was not passed the context, and nothing was logged; an alias is now read as what it stands for.
+
+**Changed:** a connection's `logging/setLevel` level is kept until the connection's own teardown, as the push
+registry keeps a connection, not until its initialize parameters are collected. The once-per-code logs of an
+unregistered error code are bounded.
+
+### mcp: resources
+
+**Added:** `threetears.mcp.resources`: `McpResource`, `McpResourceTemplate` (RFC 6570, read with the URI's
+variables), `ResourceRegistry`, `ResourceProvider`, `ResourceContent`, `RESOURCE_REFUSED`, all exported from
+`threetears.mcp` but the last. A `ResourceReader` is the callable that reads a template's resource. `McpServer(resources=...)` or `McpServer(resource_provider=...)` serves
+`resources/list`, `resources/templates/list` and `resources/read`, each resource and template with a required
+permission: a listing holds what the caller may read. `resources/subscribe` and `resources/unsubscribe` in
+stateful mode, and resource URIs on a 2026-07-28 `subscriptions/listen` stream, which the server now checks
+against the caller's identity and permissions. `McpServer.notify_resource_updated(uri)` and
+`notify_resources_changed()`. A refusal is a JSON-RPC error carrying the error model's detail in `data`. A server
+given no resources declares no `resources` capability, as before.
+
+**Changed:** a `subscriptions/listen` request is served only to a caller whose identity resolves.
+
+### mcp: stateful mode pushes list changes, and resolves the bearer for every message
+
+**Added:** `McpServer.notify_tools_changed()`: `notifications/tools/list_changed` to every handshake-era connection
+that outlives its requests (a stateful Streamable-HTTP session, stdio), kept until it closes, and to every
+2026-07-28 `subscriptions/listen` stream that asked for it (the server now serves `subscriptions/listen`). The
+handshake-era `tools.listChanged` capability is declared where it is delivered: in stateful mode and on stdio,
+not in stateless mode. `threetears.mcp.http_server.current_transport_pushes()` says which.
+
+**Changed:** `stateless=False` is no longer documented as unsafe for bearer identity: each message on a stateful
+session is resolved as the caller its own HTTP request names, so a token revoked while the session is open is
+refused (`IDENTITY_UNAVAILABLE`) on its next message and no tool runs. Tests pin it, with cancellation
+(`notifications/cancelled`, the client deleting its session) reaching the call context in stateful mode.
+
+### mcp: an authorizer that sees the call
+
+**Added:** `ToolCall(tool_name, arguments, required_permission)`, `Refusal(code, message, argument=None)` and the
+`CallAuthorizer` protocol (`threetears.mcp.auth`, exported from `threetears.mcp`). An authorizer whose class
+defines `authorize_call(identity, call) -> bool | Refusal` is given the call, its arguments checked and read-only,
+in place of `allows`, before the handler runs; a `Refusal` answers its own code. An authorizer with `allows` alone
+is called as before.
+
+### mcp: a failed call carries a code of a closed set on its protocol result
+
+**Added:** `threetears.mcp.errors`: `ErrorCode(code, description, retryable)`, `ErrorCodes` (a server's closed code
+set: the built-in codes plus the server's own, `register`, `map_exception`, `get`, `for_exception`, `all`),
+`McpToolError(code, message, argument=...)` for a handler to raise, the built-in codes and `ERROR_META_KEY`.
+`McpServer(error_codes=...)` and `McpServer.error_codes`. Every failed `tools/call` now carries
+`{code, message, retryable, argument?}` under `_meta["threetears.mcp/error"]`, and each framework refusal has its
+own code: an argument-validation failure is `INVALID_ARGUMENTS` naming the argument at fault (it had no code), and
+a returned failure that names none is `TOOL_ERROR`. The built-in set holds the five `ToolResult` codes of
+3tears-agent-tools with their meaning. `tool_error` takes `code=`, `message=` and `argument=`, and text as well as
+a mapping. A failure naming a code the server never registered answers `HANDLER_ERROR` and logs an error once per
+code.
+
+**Changed:** the framework's refusal text gains `retryable` beside `code` and `message` in its `error` object (and
+`argument` when one is named); a client reading only `code` and `message` is unaffected.
+
+### core (git store): an adopted hand edit gets a new version, so a stale copy cannot save over it
+
+**Fixed:** `GitRepo.commit_paths` adopted a hand-edited row file as it was. A person rarely changes
+`date_updated`, so a copy of the row loaded before the edit still held the stored version, passed the
+compare-and-swap on save, and wrote over the edit. The writer now gives every adopted row edit a new version: now,
+or one microsecond past the version HEAD holds when that is later (an edit pasted from an old copy can move it
+back). `commit_files`, which adopts edits made in another tree and sent as bytes, does the same for the row files
+it is sent (a moved file keeps its version and its bytes). Stamping the version decodes the row and encodes it
+again through the layout's codec, so an adopted row file is written in the codec's formatting (a JSON file's
+indentation and spacing; in the person's own working tree for `commit_paths`, in the committed bytes for
+`commit_files`); its content is kept. A row file the codec cannot read (bad JSON, a version that is not an instant,
+or one with no zone at HEAD) refuses the whole call with a `GitStoreError` naming the file, and nothing is committed.
+A file that is not a row, a removal, and a row of a table with no version column are committed as they are; the
+file keeps its mode. A commit made with git itself, outside the store, keeps the version it wrote;
+`docs/adoption/core-git.md` says so.
+
+### core (git store): a write-buffered flush is one commit
+
+**Added:** `GitDurableStore.transaction(message=...)`, a change set over the repository opened the way a database
+store opens a transaction. `flush_pending` takes its batch path for a git-backed table now: every row a flush writes
+lands in one commit, where it was one commit per row. A row changed since it was read, or a hand edit waiting on one
+row's file, refuses the whole set, and the flush falls back to its per-entity path, as for a database transaction
+that failed: the other rows land and the refused one is re-enqueued.
+
+**Added:** a change set a process that is not the writer would forward as one NATS request larger than the broker's
+`max_payload` (1 MB untuned) is refused before it is sent, with `ForwardTooLargeError`, a
+`TransactionTooLargeError` (`threetears.core.backends.protocol`). `flush_pending` answers that error by writing the
+batch per entity, logged at info, not as a failed batch. A forwarded set whose reply times out may already be
+committed by the writer: the flush writes its rows again one by one, which changes nothing on an `update` table and,
+on a `raise` table, has each landed row refused as present, retried and dropped with an error logged (the row is
+stored).
+
+**Tests:** `test_row_hash_live.py` names its table `hashed_results`: the process-wide key registry is by table name,
+and other modules declare a `results` table with other keys, so the test failed whenever one ran first in its worker.
+
+### core: a durable-store collection names its store table, and adopts a row L3 already holds
+
+**Added:** `DurableStoreCollection(..., store_table=...)` and its `store_table` property: the name the durable store
+knows the table by, when it is not the collection's `table_name`. The caches (L1, L2, the cross-pod invalidation)
+key by `table_name`; `fetch_one`, `upsert`, `delete` and `scan` go to `store_table`. Many collections, each cached
+under a name of its own, can stand over one store table (a git layout's bare `scenes`). `None` keeps `table_name`.
+
+**Added:** `BaseCollection.adopt_stored_row(row)`: a row the durable tier already holds, written outside the
+collection (an application that uses the git store writes and stages its own files): every cache drops its copy --
+this process's L1 (fenced, so a read in flight does not cache an older row) and its absent-marker, L2, and every
+peer's L1 by the broadcast -- and the next read takes the row from L3; a switched-on collection advances its write
+generation. The row is never put: a save of the same key may have committed after the caller's write, and an older
+row put over it would stay with nothing to evict it. L3 is not touched. A collection whose record is L2 (its store,
+or `l2_first`) is refused (`ValueError`): dropping its key would read as the row gone. It replaces writing L1, L2 and the broadcast
+through private members. A table maps to one collection in `bind_collections`, so `store_table` collections (one per
+repository over one layout table) are each bound on their own repository.
+
+### core: a git layout format version, deletes in a caller's transaction, and current docstrings
+
+**Added:** `TemplateLayout(format_version=, migrate_format=)`, and the `FormatVersioned` protocol a product's own
+layout satisfies to do the same: a git store's layout names the format its files are written in, recorded in the
+repository (`.threetears/layout-format`). The writer, while it takes the repository over (the lease held, before it
+serves a change), brings one recorded under an older format to the layout's with `await migrate_format(repo,
+from_version)` (the files to write), committed with the new version as ONE commit. A new repository -- no format
+recorded and no row -- is stamped with the layout's format and not migrated. A layout that names no format records
+nothing and behaves as before.
+
+**Added:** `NewerLayoutFormatError` (a `GitStoreError`): a repository recorded under a newer format than the layout
+reads is refused wherever a process meets it -- on opening, on a writer's takeover (the lease is let go), and after a
+clone follows origin onto it (a pull, a sync, a hand commit noticed), after which that clone refuses every read until
+the repository is back at a format it reads. An older repository with no `migrate_format` is refused at takeover.
+
+**Added:** `BaseCollection.delete(key, conn=...)` deletes inside a caller's transaction on every L3 store, the
+SQLite store's connection and a git change set as well as Postgres: `DurableStoreCollection` deletes through its
+store on `conn` (`delete_from_store_on`, by its `store_table`) and reads the row before it goes on `conn`
+(`fetch_from_store_in_transaction`) for its `invalidation_columns`. The joined delete takes the key out of this
+process's L1 and the write buffer at once and is announced once the transaction commits, as before. A collection
+whose direct delete does what a caller's transaction cannot keep is refused with `ValueError` before anything is
+read or written: one that caches absences (as a joined save is), one that deletes its own way (it overrides
+`delete_from_store` below the class whose `delete_from_store_on` it inherits, which a joined delete would skip), and
+one with no `delete_from_store_on` at all (was `NotImplementedError`, after the transaction was joined).
+
+**Changed:** docstrings, tests and the L3-seam migration guide that named a `GitL3Backend` now name the git store's
+class, `GitDurableStore`.
+
+### core: SQLite as an L3, and one L3 contract every store keeps
+
+**Added:** `SqliteL3Backend` (`threetears.core.backends`), an L3 durable store in one SQLite file, for a deployment of
+one process on one machine with no database server and no NATS. It serves `SchemaBackedCollection` and
+`DurableStoreCollection` as Postgres does -- save, read, the compare-and-swap on `cas_column` (and the NULL-safe and
+ordered ones), delete, scans in key pages, many-row writes, truncate, a caller's transaction -- with the statements
+the Postgres store generates (`$N` and `::type` rewritten), so a collection behaves the same on either. The file is
+in WAL mode with every commit synced (a write that returned survives SIGKILL), held by one process (`flock`;
+`SqliteStoreLockedError` for a second), and carries a format version (`SqliteStoreFormatError` for a file of
+another). Registering a schema creates its table -- `NOT NULL` where the schema says so, and its unique indexes and
+unique constraints, so the store admits the rows Postgres admits -- or adds a new nullable or constant-defaulted column to
+the stored one and refuses any other change, naming it (a new column defaulted to `now()` among them: SQLite cannot
+add one in place). A write the constraints refuse
+raises the `asyncpg` exception Postgres raises (`UniqueViolationError` for a duplicate), so a caller's `except`
+holds on either store. A write whose task is cancelled runs its statement to the end before the lock is released,
+so it lands whole or not at all. `health()` answers a readiness probe. Raw SQL written for Postgres alone fails as SQLite
+reports it, so change notes, scope epochs, delta files, Arrow copies and partition loads stay Postgres features.
+
+**Added:** `l3_store(url)`: one setting picks the L3, `sqlite:///<path>` or a `postgresql://` DSN (a pool started the
+platform's way, `init_connection` on each connection), closed when the block ends.
+
+**Added:** `SchemaRegisteringStore` (`threetears.core.backends.protocol`): a schema-backed collection registers its
+schema with any store that takes one, not only `SqlL3Backend`.
+
+**Changed:** the rule choosing a schema-registered upsert's statement (fenced update, NULL-safe compare-and-swap
+upsert, or plain insert) is `schema_sql.build_upsert_statement`, which `SqlL3Backend` and `SqliteL3Backend` both
+call, so the two stores cannot drift apart on it.
+
+**Tests:** `packages/core/tests/l3_contract.py` is the behaviour an L3 owes, run unchanged against Postgres (the
+integration suite), SQLite and the git store: every store keeps the first tier (a row written whole, conflict modes,
+compare-and-swap, deletes, composite keys, scans, many rows, a transaction, and a `DurableStoreCollection` over it
+with L2 and without); Postgres and SQLite keep the schema tier on top. Docs: `docs/adoption/core-sqlite.md` compares
+the three L3s and says when to use each.
+
+**Fixed:** `processes.name_process` returned `Any` where it is declared `bool` (`typecheck.sh core` failed).
+
+**Fixed:** `RowFollower.settled` (epoch) spun for ever on Python 3.14 once its tasks had finished: a gather over tasks
+already done returns without yielding to the loop, so the done callbacks that drop them never ran. It now drops the
+finished tasks itself. `packages/evals/docs/reference.md` is regenerated (it had fallen behind the package).
+
+**Fixed:** `LocalGrantAuthorizer` (mcp) applied each grant change by copying its whole grant cache, twice: one walked
+change cost 2-3 ms over 20,000 grants, ten times the keyed read it makes (its integration speed test failed). The
+cache is now split over 256 read-only shards, so a change copies one shard and leaves the rest shared, and a grant
+read again unchanged rebuilds nothing.
+
+### mcp: the server declares the `logging` capability and serves `logging/setLevel` on the handshake-era protocols
+
+**Added:** on the handshake-era protocols (up to 2025-11-25) `McpServer` declares the `logging` capability in its
+`initialize` result and serves `logging/setLevel` (owner-confirmed 2026-11-25), as the specification has a server
+that sends log entries do. After a connection's `setLevel`, its later calls send `CallContext.log` entries at that
+level and every more severe one; a later `setLevel` replaces it, and another connection keeps every level. A
+connection that sends none gets every level, as before. In stateless mode each request is a connection of its own,
+so a `setLevel` is answered and leaves nothing for a later call. On 2026-07-28 the capability is not declared (the
+protocol removed it and the request) and the per-request opt-in is unchanged. The SDK's deprecation warning for the
+capability is not raised when the server is built.
+
+### mcp: which HTTP transports carry a handler's progress and log entries, and a warning when one cannot
+
+A handler's `CallContext.report_progress` and `CallContext.log` reach the client on the call's own SSE
+stream, before the result, through a transport built with `json_response=False`: in stateless and
+stateful mode, on protocols 2025-11-25 and 2026-07-28. A client that gives up on the call cancels the
+handler and sets `ctx.cancelled`; the SDK client both sends the cancellation and drops the call's
+stream, and the tests do not tell those two apart. The mcp tests now prove each of these with the
+SDK's clients over real connections, the handler waiting after every entry until the client holds it.
+The README says which transport options carry what, and a test pins that over a plain-JSON stateless
+transport a client that stops waiting does not cancel the handler.
+
+**Changed:** `json_response=True` stays the default, and its response is the result alone, so a
+handler's progress or log entry has nowhere to go. The server now logs one warning per server, the
+first time that happens, naming `json_response=False`, in stateless and in stateful mode; before, it
+was dropped without a word.
+
+**Added:** `current_request_streams()` (`threetears.mcp.http_server`) says whether the request being
+served can carry notifications ahead of its result.
+
+### mcp: a tool handler can ask for the call's context
+
+**Added:** `CallContext` (`threetears.mcp`). A handler that declares a parameter annotated `CallContext`
+is passed the call's context in it; the server finds the parameter from the handler's signature when
+the `McpTool` is built. A handler that declares none is called with its arguments only, as before.
+
+- `progress_token`, and `report_progress(progress, total=None, message=None)`, which sends
+  `notifications/progress` for the call when the client sent a token and nothing otherwise. Each value
+  must be finite and greater than the last (the protocol's rule); one that is not raises `ValueError`.
+- `log(level, data, *, logger=None)`, a `notifications/message` entry on the call's own stream. On
+  protocol 2026-07-28 and later it is sent only when the request opted in at that level.
+- `cancelled` and `wait_cancelled()`, set when the call is cancelled, for work the call started outside
+  its own task. The handler itself still sees the cancellation as `CancelledError`.
+- `tool_name` and `request_id`. `McpTool.context_parameter` names the parameter, or is `None`.
+
+**Progress and log entries need `json_response=False`.** They ride the call's SSE stream, and the
+Streamable-HTTP transport's default, `json_response=True` (`McpHttpTransport`, `build_http_app`,
+`serve_http`), answers with one JSON body, so on the default they reach no one. A server whose
+handlers send them builds its transport with `json_response=False`.
+
+The parameter may be annotated `CallContext | None` (or `Optional[CallContext]`); the server passes a
+context either way. A tool whose handler declares two context parameters, a positional-only one, one
+named as an input property, or one that names `CallContext` in any other form is refused with
+`ValueError` when the `McpTool` is built. An annotation that cannot be evaluated (a type imported only
+for type checking) is read by its module's import statements, so an alias of the call context is
+found and `threetears.core`'s own `CallContext` is not taken for it; one that names nothing the module
+imports is logged as a warning, once per tool and parameter. A call that
+passes an argument named as the context (a schema allowing extra properties lets it through) is refused
+as an input validation error before the handler runs. The context holds no MCP SDK type.
+
+### mcp, models, evals: 3tears requires MCP SDK 2.x; mcp 1.x support is dropped
+
+**Changed (breaking):** `3tears-mcp` and the `3tears-models` `claude-cli` extra declare `mcp>=2.0,<3`
+(were `>=1.27,<3`), and the `3tears-evals` `fastmcp` extra declares `fastmcp>=4.0,<5` and
+`fastmcp-slim>=4.0,<5` (were `>=3.4.2,<5`; fastmcp 3 needs mcp 1, fastmcp 4 is the first major on mcp
+2). A consumer still on mcp 1.x or fastmcp 3 stays on the release before this one until it moves to
+2.x; the move is mcp's own (see "For a consumer moving to mcp 2.x" under the entry that added 2.x
+support). The new `scripts/test-mcp-floor.sh` runs the MCP tests of all three packages on exactly the
+declared floors (mcp 2.0.0, fastmcp and fastmcp-slim 4.0.0) in CI's `check` job and in
+`check-all.sh`, so a floor cannot fall behind the code unnoticed; the suite also runs on the locked mcp
+2.3 and fastmcp 4.0.
+
+Consumers were checked before the change (2026-11-25). Of the known applications that install
+3tears-mcp, 3tears-models or the evals `fastmcp` extra, three resolve mcp 2.2 or 2.3 (the one on the
+`fastmcp` extra resolves fastmcp 4.1), which this range covers. Four still resolve mcp 1.x: two are
+pinned to old 3tears releases (0.49 and 0.76), and two are on 3tears 0.93 with mcp 1.28. Each moves
+to mcp 2.x before it takes this release or any later one. None resolves fastmcp 3.
+
+- `McpServer` registers its handlers only through 2.x's `Server(on_list_tools=, on_call_tool=)`. The
+  runtime switch on the installed SDK and the 1.x decorator path are gone. What it does on top of the
+  SDK is unchanged: it checks arguments against the tool's `inputSchema`, passes a call with no
+  arguments as `{}`, returns every success as a `CallToolResult`, and a bug that escapes dispatch
+  reaches the client as a JSON-RPC error.
+- The CLI pool (`threetears.models.claude_cli_pool`) gives each borrower's copy of an in-process tool
+  server its own handler table only the 2.x way; the 1.x branch, which rebound the public
+  `request_handlers` dict, is gone. Behaviour on 2.x is unchanged.
+- `scripts/test-mcp-v1.sh` and its CI step are removed: nothing in 3tears runs on mcp 1.x any more.
+  The tests' 1.x shims (reading SDK models by wire name, the fastmcp 3 `initialize_result` fallback,
+  the 1.x handler lookups) are gone, with every assertion kept.
+
+### testing: the host's idle-loop ticker says it is ticking only once it has ticked
+
+**Fixed:** `HostTicker` announced itself before its first tick, so on a loaded runner the first ticks a caller took
+after entering could come before any host tick, and `added_lateness` refused them ("no host baseline at that
+moment"), which `trusted()` does not catch. Seen in discodon's port of this helper on its CI runners. The ticker
+now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
+`test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. No API change.
+
+### conversations: a request reaches whoever it is for
+
+**Added:** the request broker announces each step to listeners; a delivery sender (`requests.delivery`) sends each
+recipient's row through that recipient's channel (`requests.channels`) and tells an agent asker what happened; an HTTP
+event stream (`requests.stream`) carries a recipient's rows to an agent, and `threetears-mcp`'s channel bridge carries
+that stream into a Claude Code session (following a mounted app's redirect to the slashed path, with its key, and
+saying when the stream answers with an error). `RequestBroker.unread` (`RequestStore.unread_deliveries`) is a
+recipient's inbox: the rows sent to it and not read yet, oldest first, each with its request. A sweep reads only the
+pending rows some channel here sends (`pending_deliveries(routed=)`): rows no channel sends no longer fill its limit. The store's collections are `ConversationRequestsCollection`, `RequestAnswersCollection` and `RequestDeliveriesCollection`; the stream is `stream_app`, its caller proved by an `Authenticate` callable.
+
+### conversations: the turn line
+
+**Added:** `threetears.conversations.turnline`: a conversation runs one turn at a time; messages sent meanwhile wait,
+can be taken back until taken, and go together, in the order sent, as the next turn. Its store, collections and
+migration package, and the frames a page sends and reads (`turn_line_frames`). Its names: a turn's `Run` and the `TurnLineEvent` (kinds `TurnLineEventKind`) every `TurnLineListener` is told; `MemoryTurnLineStore` and `CollectionTurnLineStore` over `WaitingMessagesCollection`; `register_turn_line` for its migrations; `TurnLineFrameHandler` reads and answers a page's frames.
+
+### models: the bracketed written tool call
+
+**Added:** the form a flattened history shows (`[Tool calls: name({...})]`) is recognised, parsed (Python or JSON
+literal arguments), stripped with any stray tag closers and held back in a stream; the Claude CLI route renders past
+calls with JSON arguments.
+
+### langgraph: a stopped run's unanswered tool calls are closed
+
+**Added:** `threetears.langgraph.stopped.close_unanswered` answers the tool calls a stopped run left without results,
+so the thread's next model call is not refused for them.
+
+### models: ComfyUI's queue
+
+**Added:** `ComfyUIClient.queued()` lists the queue with who queued each graph (`client_id`), the running one first;
+`interrupt()` stops the running graph (only a named one, when given); `delete_queued()` takes waiting graphs off. Each entry is a `QueuedGraph`.
+
+### @3tears/web-chat
+
+**Added:** a chat's turns as ordered parts with stable ids (reasoning, answer text, tool calls, the app's own) from
+stream events and stored history, nothing shown replaced or moved (`useChatTurns`); the turn line as a page sees it
+(`useTurnLine`) and the frames a page sends; the chat's WebSocket (`openChatSocket`, `useChatSocket`): reopened with a
+capped growing wait, the heartbeat answered, frames handed over by type, and a page left open across a deploy
+reloaded once the app says it is safe. The app draws every part.
+moment"), which `trusted()` does not catch. Seen in a port of this helper on another project's CI runners. The ticker
+now records a tick before it announces, so every moment after `__enter__` returns has a host tick under it.
+`test_the_host_has_ticked_before_it_says_it_is_ticking` pins that; on an idle host it fails on the old ticker. It
+runs apart from other load (`loop_timing`), as every test that starts a `HostTicker` does. No API change.
+
+## v0.96.5 -- 2026-12-02
+
+### core: a copy starts from a volume that numbers its files above 2**63
+
+**Fixed:** a start's plan and a step's page carried each verified part's inode and device as signed 64-bit numbers
+(`delta_files.CHECKED_FILE_TYPE`, new in v0.96.4), so on a volume whose inodes are above 2**63 (EFS) every start from
+the volume failed in `VolumeFulls.part_plan` with `OverflowError: Python int too large to convert to C long` and the
+replica never opened its copy (cobalt prod 2026-12-03 01:50 UTC: the first replica of the release retried every 43 s).
+Both are unsigned now, as `st_ino` and `st_dev` are and as `held_files` and `shared_arrow` already typed them. Rolling:
+the type is a column of one process's plan and of the pages it hands its own workers, never read by another replica.
+
+## v0.96.4 -- 2026-12-02
+
+### core: the writer never sweeps a full's files a live copy is reading; a later record ends a load's intent wait before the cap counts
+
+**Fixed:** a copy's reload or start from the volume could read a full whose parts the writer's fold swept under it: the
+sweep (`volume_fulls.deletable_full_files`) kept only the current manifest and the one before it, and during a back fill
+a manifest lived 5-10 s while a reload of one table read its parts for ~25 s (cobalt prod 2026-12-02 10:50-10:52 UTC:
+three reloads of lsf_feed_why failed on `FileNotFoundError`). Now a copy (`CopyFollower`) names the manifest it reads in
+its beat (`CopyBeat.fulls`, `CopyBeats.pin_full` / `unpin_full`) and the fold keeps every file a pinned manifest names
+(`deletable_full_files(pinned=)`, read once a round through `CopyPositions.pinned_fulls`); a gone copy's pins go with
+its beat (the existing stale-beat recovery), never by a timer. A round whose read of the beats fails deletes no full file
+(`delta_fold_full_deletes_kept_total`). Bound: at most one full's bytes per pinned manifest. Rolling: a beat without
+`fulls` pins nothing and an older writer ignores it, so either side alone behaves as before.
+
+**Fixed:** a table waiting for a load's intent file counted the changes of the later record that applies that same file
+(and of the records after it) as held behind it, so the held cap tripped and states were reloaded whole though the wait
+was over (cobalt prod 2026-12-02 10:49:16: 510,720 held, 46 states of lsf_feed_why reloaded). The registry now tells a
+copy the file an epoch is applied from (`DerivedCacheRegistration.on_file_read`, `register_derived_cache(on_file_read=)`)
+before its keys, and the copy ends an earlier intent's wait there, as the writer's `superseded` does. The cap is unchanged:
+a wait that never ends still stops holding at it.
+
+**Fixed:** a copy's beat is renewed by the time since its last renewal (monotonic), not only when a whole interval
+passes with no change: a busy copy (a change more often than every 5 s, as through a back fill) renewed never, so with a
+pins-only beat a quieter replica's recovery removed its beat and pins after the stale time, and the busy copy never ran
+the recovery itself. Now one put and one recovery pass an interval, busy or quiet.
+
+**Hosts:** a fold that keeps its delta files (`retention="keep"`) must now be given the copies' beats too, and each copy a
+beat, for the pins to work: `CopyBeats(lease, copy_id=..., marks=False)` beats for pins alone (a put each interval and
+at each pin, never one a change). With no beats both sides behave as before.
+
+### core: quiet cleanup keeps each table's newest reset marker
+
+**Fixed:** quiet cleanup (`QuietCleanup._clear_resets`, versioned and stamped tables alike) deleted every reset marker
+below the floor F, the newest included, so a reader whose change log aged out (24 h retention: a freeze or an idle day)
+could not ask the markers whether a table was emptied since it last looked and took every such table for emptied (cobalt
+prod 2026-12-02 14:08 and 14:20 UTC: three AP race tables, seen :15492/:15507/:15524 and the log at :0, reloaded cold).
+Now each table's newest marker stays, one row per table ever reset: older ones go in one delete by the key
+`(table_name, scope)` bounded below the newest found, the kept one too once a newer marker is below F. The progress still
+moves to F, so no later round reads the kept marker again. It hides nothing more: every version older than it is gone,
+and reads already cut at the newest marker (`reset_cut`). Rolling: a cleanup older than 0.96.4 still deletes every
+marker below F while it runs.
+
+### core: a migration's announcement records a reset
+
+**Changed:** `generation.announce_unheard_writes` records a migration's write as a reset (`RESET_REASON`), the
+whole-table form every follower of 0.95.0 on reads as that table's cold start, not the whole-table record naming no
+reach that writers older than 0.95.0 wrote. No reset marker is written: the table keeps its rows. Rolling: a hub older
+than 0.96.4 still announces the old form mid-roll, so a copy's read of it (`legacy_whole_record`) stays until 0.98.0.
+
+### core: the empty probe of a versioned table neither sorts nor chooses every key's newest
+
+**Changed:** `keyed.empty_tables` probes a versioned L3 table by seeking, from the first version it reads, that key's
+newest live version (`LATERAL`, a seek of the stored key, `NOT EXISTS` a newer version), the run markers by a `LATERAL`
+seek of their key, and stops at the first key whose newest is live (`LIMIT 1`); the same answer as a row of
+`newest_relation`. It read the table through `newest_relation`'s `DISTINCT ON (key) ... ORDER BY key, epoch DESC` with
+nothing pinned, a sort of every version before its `LIMIT 1`: past the 5 s read deadline on a 1.08M-row table (reports,
+prod 2026-12-02, ten loads). Measured on 100,000 versions: 11 rows read on PostgreSQL, 7 on YugabyteDB. Consumers:
+nothing to change; the answer is the same.
+
+**Added:** `interfaces.keyed.keys.marker_seek` and `reset_cut`, the run-marker seek and reset cut the probe's statement
+is written with (each a keyed builder over the table it is handed); and the whole-read kind `probe`
+(`threetears.core.declared.whole_read(..., kind="probe")`, Pace 2026-12-02): a statement asking one row (`LIMIT 1`) that
+steps past gone rows, its proof a live plan test under `tests/integration/`. The gate lets only its `unknown-predicate`
+and `calls-whole-read` through, and the codebase holds the one, the empty-table probe's
+(`tests/enforcement/test_one_probe_declaration.py`).
+
+### core: the writer writes each full part as the copy's store holds it; the copy serves its bytes
+
+**Added:** `write_full_part(..., scope_column=)` writes a state's part already in the copy's store layout
+(layout `store-1`: one state, key order, column tokens stamped); its manifest entry carries `layout` and
+`part`. A copy's start takes such a file as its part as it is: one byte copy volume to store (`WriteStep.copy`, hashed as
+it passes), no read, no settle, no re-cut. Counted by `parts_adopted` on `copy applied a change`
+(`shared_copy.apply_job`'s outcome, `adopted`). Additive: a manifest part without `layout` loads as before, and a copy older than this ignores the new fields. `DeltaFolds` writes the layout
+for every scoped table.
+
+### core: a per-run table's full is written cut into run-range pieces, newest first; a copy serves them as cut
+
+**Added:** `FoldedTable.runs` (the table's `FollowedTable.runs`). With it the writer also writes each state's part cut
+into pieces (listed in `FullPart.pieces`): contiguous run-number ranges, highest first, each up
+to `piece_bytes` (the state's bytes over `copy_parts.TIER_TARGET`, at least `TIER_BYTES`), a run never split, each named
+as the copy's tier of its range and flagged when it holds a group's newest run. A copy's start plans from the manifest
+alone, loads the flagged pieces before readers come in and back fills the rest newest first, each adopted as the writer's
+bytes (`parts_adopted` the piece count); a later change lands in the piece whose range holds its run. Order is by run
+number, which equals time order except when upstream recomputes an older time under a new number (seen once in a replay
+capture: 2 of 203 adjacent pairs). Expand step: the whole state file is still written beside the pieces (older copies and
+the fold read it), so a per-run table's full writes twice its bytes until the contract step. Hosts opt in per table:
+`FoldedTable.of(schema, scope=..., runs=<the table's FollowedTable.runs>)`.
+
+### core: a per-run table's newest runs are judged per declared group, not the key alone
+
+**Added:** `FollowedTable.runs` takes columns after the time column: each value of them keeps its own newest run
+(`copy_parts.newest_runs`). A reader taking each model's newest run names the model column, so a start serves every
+model's newest run before readers come in, never one model's in the back fill. Additive: `(run, time)` judges by the key
+as before. `arrow_keys.instant_seconds` is the instant-to-seconds kernel the copy and the writer share.
+
+### core: the writer writes a state's part in exactly the columns the copy holds
+
+**Added:** `FoldedTable.store` (a `pa.Schema`: the table's columns as the copy holds them, its `SharedCopyBackend`
+schema) and `FoldedTable.computed` (the copy's own `ColumnHooks` by name, `"package.module:ATTRIBUTE"`: the same
+module-level object the copy is handed, resolved by `delta_fold.column_hooks` in the fold's worker process, which is
+handed plain data only; the store schema crosses as IPC bytes). With a store schema the writer
+also writes each state's rows in exactly that schema as the copy's part files (layout `pieces-1`, listed in
+`FullPart.pieces`): the L3 bookkeeping columns left out, each column cast whole (NUMERIC text to decimal), the
+computed columns computed by the hook over the state's rows whole. A per-run table's pieces are its run-range tiers,
+any other table's one piece the state's part. A cast that does not fit, or a row marked gone, fails the write. The
+part's own file, its fingerprint and the fold's column check stay the fold's columns. A copy takes each piece as its
+part byte for byte (`parts_adopted`), a table with computed columns too when every part carries them (else it
+converts and computes as before), and holds a pieced per-run table in tiers below the tier floor. Additive: no store
+schema writes and loads as before; an older copy reads the part's own file. `FoldedTable.as_stored(rows)` gives
+rows in the store schema as the writer writes them. A table with a store schema never names its delta file as its
+part. `SharedCopy` (testing) takes `schemas`, `declared` and `columns`.
+
 ## v0.96.3 -- 2026-12-01
 
 ### core: a copy's start tells its listeners once its whole settle ends

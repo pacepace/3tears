@@ -272,7 +272,9 @@ _ByCollection = dict[int, tuple["BaseCollection[Any]", list[Any], list[dict[str,
 #: one enrollment: the collection that wrote a row, its key, and the row as the write saw it
 type _Enrollment = tuple["BaseCollection[Any]", Any, dict[str, Any] | None]
 
-#: one restatement: how many enrollments were made before it, the collection, and each key onto its row as stored
+#: one restatement: how many enrollments were made before it, the collection, and each key onto its row as stored. A
+#: many-key restatement's mapping is the transaction's own copy (:meth:`CallerTransaction.restate_many`), read only
+#: until the settle has laid it over the enrollments, then emptied off the loop (:func:`_released`)
 type _Restatement = tuple[int, "BaseCollection[Any]", Mapping[Any, dict[str, Any]]]
 
 
@@ -360,6 +362,27 @@ def _grouped_enrollments(
     keyed = [enrollment for enrollment in enrolled if enrollment[0].table_name not in marked]
     by_collection, shared = _grouped(keyed, loop)
     return enrolled, by_collection, shared, _beside_reach(enrolled, marked, loop)
+
+
+def _grouped_enrollments_taken(
+    handed: list[tuple[Sequence[tuple[_Enrollment, ...]], Sequence[tuple[_Restatement, ...]]]],
+    loop: asyncio.AbstractEventLoop | None = None,
+    marked: _MarkedShapes | None = None,
+) -> tuple[list[_Enrollment], _ByCollection, dict[str, SharedAdvance], _Beside]:
+    """:func:`_grouped_enrollments` of the enrollments and restatements taken from ``handed``, for a thread: what the
+    thread holds of them is its own, let go of as it returns, never kept by the thread pool after.
+
+    :param handed: the enrollments and restatements, taken from it
+    :ptype handed: list[tuple[Sequence[tuple[_Enrollment, ...]], Sequence[tuple[_Restatement, ...]]]]
+    :param loop: the caller's event loop, handed the thread's turns; None on the loop itself
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :param marked: as :func:`_grouped_enrollments` takes it
+    :ptype marked: Mapping[str, tuple[tuple[str, ...], ...]] | None
+    :return: as :func:`_grouped_enrollments` answers
+    :rtype: tuple[list[_Enrollment], _ByCollection, dict[str, SharedAdvance], _Beside]
+    """
+    chunks, restated = handed.pop()
+    return _grouped_enrollments(chunks, restated, loop, marked)
 
 
 def _beside_reach(
@@ -499,8 +522,9 @@ def _grouped(
 def _released(
     enrolled: list[tuple[BaseCollection[Any], Any, dict[str, Any] | None]],
     by_collection: _ByCollection,
-    shared: Mapping[str, SharedAdvance],
+    shared: list[Mapping[str, SharedAdvance]],
     loop: asyncio.AbstractEventLoop | None = None,
+    laid: Sequence[list[Any] | dict[Any, Any]] = (),
 ) -> None:
     """empty a settled transaction's enrollments, their grouping and its shared advances' change records a slice at a
     time, taking turns with the caller's loop (:func:`~threetears.core.loop_turns.emptied`); for a thread. A slice's
@@ -514,19 +538,31 @@ def _released(
     :ptype enrolled: list[tuple[BaseCollection[Any], Any, dict[str, Any] | None]]
     :param by_collection: their grouping by collection (:func:`_grouped`)
     :ptype by_collection: dict[int, tuple[BaseCollection[Any], list[Any], list[dict[str, Any] | None]]]
-    :param shared: the advances its tables' instances shared (:func:`_grouped`)
-    :ptype shared: Mapping[str, SharedAdvance]
+    :param shared: the advances its tables' instances shared (:func:`_grouped`), the one reference the settle keeps to
+        them, in a list this takes it from: an advance made handed its records to the generation source, which may
+        keep them, so they are only let go of, and let go of here, a record at a time; dropped whole as the settle
+        returned, a shared advance's 33,786 records held the loop 16-18 ms (2026-12-02)
+    :ptype shared: list[Mapping[str, SharedAdvance]]
     :param loop: the caller's event loop, handed the thread's turns; None off any loop
     :ptype loop: asyncio.AbstractEventLoop | None
+    :param laid: what the settle laid over the enrollments and holds alone after: the transaction's own copies of its
+        restatements, whose keys nothing else holds, and the enrollments as first made, a restated one replaced in
+        ``enrolled``. Dropped whole, a returning delete's 33,786 keys held the loop 26-30 ms on a busy host, freed by
+        whichever thread let go of them last (2026-12-02)
+    :ptype laid: Sequence[list[Any] | dict[Any, Any]]
     :return: nothing
     :rtype: None
     """
-    # an advance made handed its records to the generation source, which may keep them: those are only let go of.
-    # One no instance made never left this module
-    held: list[list[Any]] = [advance.changed for advance in shared.values() if advance.bump is None]
+    advances = shared.pop()
+    # an advance made handed its records to the generation source, which may keep them: this thread's own list of
+    # them is emptied, so each record the source did not keep is freed here once the advance below is let go of. One
+    # no instance made never left this module, and is emptied itself
+    held: list[list[Any]] = [advance.changed for advance in advances.values() if advance.bump is None]
+    handed = [list(advance.changed) for advance in advances.values() if advance.bump is not None]
+    del advances
     for _, keys, rows in by_collection.values():
         held += (rows, keys)
-    emptied([*held, enrolled], loop)
+    emptied([*held, *handed, enrolled, *laid], loop)
 
 
 class CallerTransaction:
@@ -1321,7 +1357,9 @@ class CallerTransaction:
         :rtype: None
         """
         held = dict(rows.items() if turns is None else stepped(rows.items(), turns))
-        self._restated = with_chunk(self._restated, ((self._enrolled_count, collection, MappingProxyType(held)),))
+        # the dict itself, never a proxy over it: the settle empties it off the loop once it is laid over the
+        # enrollments (_released), and a proxy's dict cannot be emptied. Nothing reads it but _enrollments
+        self._restated = with_chunk(self._restated, ((self._enrolled_count, collection, held),))
 
     async def __aenter__(self) -> CallerTransaction:
         """open the transaction and make it findable from the writes that join it.
@@ -1543,10 +1581,22 @@ class CallerTransaction:
             # a key (the WD2 bench, 2026-11-16, 179 columns, save_rows and save_arrow alike); on a thread the loop
             # is handed a turn every half millisecond (LoopTurns). Pure work over this transaction's own list, awaited
             # before anything is settled, so the order every cache hears its keys in is unchanged
+            # handed in a list the thread takes them from: the thread pool keeps a call's arguments until its thread
+            # next runs, and on a busy host that was after the settle had let go of the rows, so the enrollments were
+            # freed there whole, 80-100 ms of the interpreter lock (2026-12-02)
+            handed: list[tuple[Sequence[tuple[_Enrollment, ...]], Sequence[tuple[_Restatement, ...]]]] = [
+                (chunks, restated)
+            ]
             enrolled, by_collection, shared, beside = await asyncio.to_thread(
-                _grouped_enrollments, chunks, restated, asyncio.get_running_loop(), marked
+                _grouped_enrollments_taken, handed, asyncio.get_running_loop(), marked
             )
-        # the chunks no longer hold the rows alone: the enrollments do, freed off the loop below (_released)
+        # the chunks no longer hold the rows alone: the enrollments do, freed off the loop below (_released). What the
+        # chunks and restatements hold alone (each restated key, each enrollment a restatement replaced) is freed there
+        # too: dropped here, or by the thread that grouped them, it was freed in one stretch
+        laid: list[list[Any] | dict[Any, Any]] = []
+        if count >= _SETTLE_OFF_LOOP_ROWS:
+            laid = [list(chain.from_iterable(chunks))]
+            laid += [rows for _, _, rows in chain.from_iterable(restated) if isinstance(rows, dict)]
         del chunks, restated
         sharing = _SHARED.set(shared)
         try:
@@ -1594,7 +1644,10 @@ class CallerTransaction:
         if count >= _SETTLE_OFF_LOOP_ROWS:
             # the enrollments often hold the only reference to the rows a write sent: freeing 33,786 rows of 179
             # columns at once held the loop 25 ms (save_rows, the WD2 bench); freed a slice at a time on a thread
-            await asyncio.to_thread(_released, enrolled, by_collection, shared, asyncio.get_running_loop())
+            # the advances handed over in a list the thread takes them from: the settle keeps no reference of its own
+            handing: list[Mapping[str, SharedAdvance]] = [shared]
+            del shared
+            await asyncio.to_thread(_released, enrolled, by_collection, handing, asyncio.get_running_loop(), laid)
         if count:
             log.debug(
                 "caller transaction ended; the rows its writes touched were evicted from every cache",
