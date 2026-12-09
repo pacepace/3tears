@@ -7,6 +7,7 @@ written between the two is read by key, not missed until a restart.
 from __future__ import annotations
 
 import asyncio
+import gc
 import random
 import tracemalloc
 from collections.abc import Mapping
@@ -1243,3 +1244,105 @@ async def test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_with
     print(f"cold build of {_SPEED_ROWS} rows: {took * 1000:.1f} ms found by id, {baseline * 1000:.1f} ms without")
     problem = budget_problem("the cold build with a found-by lookup", took, baseline, factor=2.4)
     assert problem is None, problem
+
+
+#: the most objects Python's cycle collector may walk in one turn of the cold build: the young generations it walks
+#: there hold at most its first threshold of new objects (2,000) and ten of those batches' survivors (20,000), and a
+#: step's 4,096 rows set off at most a few young collections of them. A full (oldest-generation) collection walks every
+#: tracked object outside the frozen heap: every held row, every earlier build's, every row the cold read answered
+_WALKED_A_TURN = 50_000
+
+
+@pytest.mark.loop_timing
+async def test_no_turn_of_the_cold_build_makes_the_collector_walk_more_than_a_step() -> None:
+    """Flips if one turn of the event loop in the cold build makes Python's cycle collector walk more than a step's
+    worth of objects (counted, not timed), at the size and in the shape of
+    test_the_cold_build_with_a_found_by_lookup_costs_little_more_than_without: 17,143 rows of two UUIDs, built
+    without a lookup and found by id, turn about, seven times each.
+
+    Why: that test failed the loop-stall guard (0.267 s in one turn, limit 0.25 s, the exclusive loop_timing suite on
+    brooks-nas, CI at 2309c3b84), its one sample in ``_load``'s row pass at ``values.append(dict(row))`` under the
+    report plugin's collector hook: the turn's rows are a step (4,096) and cost about 3 ms, but the row pass allocates
+    about five tracked objects a row (the row's copy, its key, a found-by entry, and the held map's own) and set off a
+    full collection there, which walked every tracked object the process held outside its frozen heap
+    (docs/diagnosis/standing-rows-stall.md). The work of that one turn grows with what is held, not with the step.
+
+    Counted, each turn: the rows judged, the tracked objects allocated (net, as the collector counts them), and the
+    objects each collection in it walked (its generations' sizes as it starts). From a frozen heap with the
+    collector's counts at zero, so the same objects are allocated and collected in the same turns every run."""
+    pick = random.Random(_SPEED_ROWS)
+    judged = 0
+
+    def stands(row: Mapping[str, Any]) -> bool:
+        nonlocal judged
+        judged += 1
+        return not row["is_deleted"]
+
+    plain = Standing(
+        table=_TABLE, key=("customer_id", "id"), key_types=("uuid", "uuid"), held=("is_deleted",), member=stands
+    )
+    found = Standing(
+        table=_TABLE,
+        key=("customer_id", "id"),
+        key_types=("uuid", "uuid"),
+        held=("is_deleted",),
+        member=stands,
+        found_by=("id",),
+        found_by_types=("uuid",),
+    )
+    # what came before the test is frozen out of the collector, and its counts start at zero (a collection of
+    # nothing): the turns that collect, and what each walks, are this test's alone
+    gc.freeze()
+    gc.collect()
+    cold_rows = [
+        {"customer_id": UUID(int=pick.getrandbits(128)), "id": UUID(int=pick.getrandbits(128)), "is_deleted": False}
+        for _ in range(_SPEED_ROWS)
+    ]
+    walked = 0
+    allocated = 0
+    young = gc.get_count()[0]
+    collections: list[int] = []
+
+    def collecting(phase: str, info: dict[str, int]) -> None:
+        nonlocal walked, allocated, young
+        if phase == "start":
+            generation = info["generation"]
+            walked += sum(len(gc.get_objects(each)) for each in range(generation + 1))
+            allocated += gc.get_count()[0] - young
+            young = 0
+            collections.append(generation)
+
+    # (rows judged, tracked objects allocated, objects the collector walked, its collections' generations) a turn
+    per_turn: list[tuple[int, int, int, tuple[int, ...]]] = []
+    seen_rows = 0
+
+    def close_turn() -> None:
+        nonlocal seen_rows, walked, allocated, young
+        count = gc.get_count()[0]
+        per_turn.append((judged - seen_rows, allocated + count - young, walked, tuple(collections)))
+        seen_rows, walked, allocated, young = judged, 0, 0, count
+        collections.clear()
+
+    async def tick() -> None:
+        while True:
+            await asyncio.sleep(0)
+            close_turn()
+
+    gc.callbacks.append(collecting)
+    ticker = asyncio.create_task(tick())
+    try:
+        for _ in range(7):
+            for standing in (plain, found):
+                assert await _held_from(standing, cold_rows).count() == _SPEED_ROWS
+    finally:
+        ticker.cancel()
+        gc.callbacks.remove(collecting)
+    close_turn()
+    rows, allocs, most, generations = max(per_turn, key=lambda turn: turn[2])
+    assert most <= _WALKED_A_TURN, (
+        f"the busiest turn of {len(per_turn)} had the collector walk {most:,} objects (bound {_WALKED_A_TURN:,}): "
+        f"collections of generations {generations} in a turn that judged {rows:,} rows and allocated {allocs:,} "
+        f"tracked objects; the most rows any turn judged was {max(turn[0] for turn in per_turn):,}, the most "
+        f"allocated {max(turn[1] for turn in per_turn):,}; full collections in "
+        f"{sum(1 for turn in per_turn if 2 in turn[3])} turns"
+    )
