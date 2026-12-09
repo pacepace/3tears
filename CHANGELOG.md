@@ -6,6 +6,8 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.96.7 -- 2026-12-08
+
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
