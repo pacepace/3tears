@@ -151,7 +151,7 @@ class ChangeWatch:
             return
         kept = tuple(page for page in self.pages if page.table not in replaced) + mine
         self.pages, self.whole = kept, self.whole | replaced
-        self.nbytes = sum(page.rows.nbytes for page in kept)
+        self.nbytes = sum(page.nbytes for page in kept)  # as each page was made: never measured on the loop
         if self.nbytes > self.max_bytes:
             self.pages, self.nbytes, self.overrun = (), 0, True
 
@@ -353,7 +353,7 @@ class ApplyLane:
             pages=held,
             whole=frozenset(whole),
             mark=mark,
-            nbytes=sum(page.rows.nbytes for page in held),
+            nbytes=sum(page.nbytes for page in held),  # as each page was made: never measured on the loop
             done=loop.create_future(),
             seq=self._given,
             reload=reload,

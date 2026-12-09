@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a change's pages carry their sizes; the event loop measures none
+
+`shared_copy.ChangePage` gains `nbytes` (its rows' Arrow bytes) and `file_bytes` (for a page of part files, the bytes
+its files hold on the volume; 0 otherwise), both set once where the page is made and read by everything that sized a
+page on the event loop: a change's result piece (`copy_pieces.paged_bytes`, under `SharedCopyBackend._applied` and
+each part file `_land_by_state` lands), the apply lane's queue bound, a reload's watch and the reload lane's bound.
+Before, each of those walked `pyarrow.Table.nbytes` over every chunk of every column on the loop, on every change
+applied: a page joined from thousands of staged pages held prod's loop past 50 ms (7 of 38 saved stalls, both pods,
+2026-12-09). A staged page is sized on the staging thread, a joined page from its pages' sum (Arrow counts each chunk's
+buffers, so the sum is the joined table's own `nbytes`), a page of part files from the file sizes it is given. Every
+bound counts what it counted before. A page made without the sizes measures its rows as it is made: make it off the
+loop or give them.
+
+**Consumers (the reports product):** nothing to do. `ChangePage(kind, table, rows)` stands; the hooks' pages are made
+in the apply worker and are measured there.
+
 ### core: a result file past its bound is refused as its own type
 
 `shared_arrow.ResultFileTooBigError`, a `SharedArrowFullError` with fields `needs` (the bytes the file needed) and

@@ -1,12 +1,13 @@
 """how much room a copy's change or reload reserves for its result's pieces
 (:class:`~threetears.core.collections.shared_copy.SharedCopyBackend`, ``SharedArrowStore.reserve_pieces``): sized to
-the largest file its job may write, within a share of the store. Arrow ``nbytes`` alone, no row read.
+the largest file its job may write, within a share of the store. The bytes each page carries
+(``shared_copy.ChangePage.nbytes``), no row read or measured.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Final, Protocol
+from typing import Final, Protocol
 
 from threetears.core.frozen_state import EMPTY
 
@@ -26,7 +27,13 @@ PARTS: Final = "parts"
 
 
 class _PagedRows(Protocol):
-    """a page of a change or a reload as its piece is sized: its table and its rows (a ``shared_copy.ChangePage``)."""
+    """a page of a change or a reload as its piece is sized: its kind, its table and the sizes it was made with (a
+    ``shared_copy.ChangePage``)."""
+
+    @property
+    def kind(self) -> str:
+        """the page's kind (:data:`PARTS` for a page of part files)."""
+        ...
 
     @property
     def table(self) -> str:
@@ -34,8 +41,13 @@ class _PagedRows(Protocol):
         ...
 
     @property
-    def rows(self) -> Any:
-        """the rows, a ``pyarrow.Table``."""
+    def nbytes(self) -> int:
+        """its rows' Arrow bytes, as the page was made."""
+        ...
+
+    @property
+    def file_bytes(self) -> int:
+        """for a page of part files, the bytes its files hold on the volume."""
         ...
 
 
@@ -89,16 +101,15 @@ _RELOAD_STORE_SHARE: Final = 4
 
 def paged_bytes(page: _PagedRows) -> int:
     """the bytes a page's rows stand for: its rows' Arrow ``nbytes``, or for a page of part files (:data:`PARTS`) the
-    bytes its files hold on the volume. No row read.
+    bytes its files hold on the volume, each as the page carries it from where it was made (``ChangePage``'s why: on
+    the event loop, a page's rows are never measured). No row read.
 
     :param page: the page
     :ptype page: _PagedRows
     :return: bytes
     :rtype: int
     """
-    if getattr(page, "kind", None) == PARTS:
-        return sum(int(size) for size in page.rows.column("bytes").to_pylist())  # one a file, never one a row
-    return int(page.rows.nbytes)
+    return page.file_bytes if page.kind == PARTS else page.nbytes
 
 
 def apply_piece_bytes(max_bytes: int, pages: Sequence[_PagedRows], held: Mapping[str, int] = EMPTY) -> int:

@@ -530,17 +530,32 @@ class ChangePage:
     :ivar places: for a page joining several of its change's pages, each run of its rows, in row order: its place and
         its rows. Neighbouring pages with places are one run of the change, applied in place order (a place given
         once, rising across changes: ``copy_stages``); empty for a page applied where it stands
+    :ivar nbytes: its rows' Arrow bytes (``pyarrow.Table.nbytes``), as held in this process: what the apply lane's
+        queue, a reload's watch and a change's result piece count it at. Given where the page is made from what is
+        known there (a joined page: its pages' sum); measured from its rows when not given, so a page made without it
+        is made off the event loop (a staging thread, a worker)
+    :ivar file_bytes: for a page of part files (:data:`PARTS`), the bytes its files hold on the volume (its rows'
+        ``bytes``, summed): what its change's result piece counts it at (``copy_pieces.paged_bytes``); 0 for any other
+        page. Summed from its rows when not given
 
     **Why places.** Each page crosses to the apply worker as a file of its own, and a follower stages a big change a
     page of keys and a page of rows at a time, the two kinds alternating: a commit of 25,000 keys in pages of 50 was
     some 1,900 files, past the process's open files. Joined by kind with their places, they cross as a few, and the
     worker slices them back (zero-copy) into the order they were staged in.
+
+    **Why the sizes are carried** (prod, 2026-12-09: 7 of 38 saved event-loop stalls past 50 ms, both pods).
+    ``Table.nbytes`` walks every chunk of every column, and a joined page holds a chunk for each page it joined: the
+    loop measured each page on every change applied (``copy_pieces.paged_bytes``) and again in the apply lane and a
+    reload's watch (20,000 chunks of 12 columns: 0.5 s). A page is sized once, where it is made, and nothing on the loop
+    measures its rows (``test_copy_page_bytes``).
     """
 
     kind: str
     table: str
     rows: pa.Table
     places: tuple[tuple[int, int], ...] = ()
+    nbytes: int = -1
+    file_bytes: int = -1
 
     def __post_init__(self) -> None:
         if self.kind not in (ROWS, KEYS, DROPS, LEAVE, PARTS, TRIM):
@@ -553,6 +568,12 @@ class ChangePage:
             raise ValueError(
                 f"a page's places name {sum(r for _p, r in self.places)} rows; it holds {self.rows.num_rows}"
             )
+        # frozen: set once here, as made (the class docstring's why)
+        if self.nbytes < 0:
+            object.__setattr__(self, "nbytes", int(self.rows.nbytes))
+        if self.file_bytes < 0:
+            files = sum(int(size) for size in self.rows.column("bytes").to_pylist()) if self.kind == PARTS else 0
+            object.__setattr__(self, "file_bytes", files)
 
 
 #: a page of part files' rows (:data:`PARTS`): each file's path (absolute, on the delta-files volume every pod mounts),
@@ -641,7 +662,7 @@ def part_files_page(
         ],
         schema=_PART_FILES,
     )
-    return ChangePage(PARTS, table, named)
+    return ChangePage(PARTS, table, named, file_bytes=nbytes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -8308,8 +8329,12 @@ class SharedCopyBackend:
         for table in stepping:
             written: set[str] = set()  # function-local: a part name a state's part, never a row
             for page in (page for page in pages if page.table == table):
-                for at in range(page.rows.num_rows):
-                    parts, size = await self._landed_part(table, ChangePage(PARTS, table, page.rows.slice(at, 1)))
+                # each file's page sized from its own row's bytes, never measured here (ChangePage's why): its rows'
+                # share of the page's Arrow bytes, and its file's bytes, read with the file's name
+                share = page.nbytes // max(page.rows.num_rows, 1)
+                for at, file_bytes in enumerate(page.rows.column("bytes").to_pylist()):
+                    one = ChangePage(PARTS, table, page.rows.slice(at, 1), nbytes=share, file_bytes=int(file_bytes))
+                    parts, size = await self._landed_part(table, one)
                     written.update(parts)
                     wrote += size
             landed.append((table, frozenset(written)))
