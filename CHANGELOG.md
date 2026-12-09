@@ -6,6 +6,35 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: `WriterDrops` runs a product's own let-go decision
+
+**New** (the owner's ruling of 2026-12-09: extend `WriterDrops`, build no second mechanism). A table whose let-go rule
+is the product's own code hands its decision to `WriterDrops`, and keeps the note of the writer's unapplied commits,
+the takeover head, the readiness skip, the removals and the gauges unchanged. So a writer whose copy is behind its own
+last commit names what a caught-up writer would. `threetears.core.collections.writer_drops`:
+
+- `WriterDecision(job, unit, remembered, arguments=())`: `job(deciding) -> Decided` is a module function, run in a
+  worker of the pod's compute pool. `unit` is the columns each drop names, a leading slice of the key that holds the
+  scope column. `remembered` maps each table the note keeps per unapplied commit to its declared Arrow schema.
+- `WriterDrops(schema, *, pool, head, decision=None)`: hand a decision for a table that declares no keep rule as data.
+  With none, the table's `KeepNewestUnits` is the built-in decision, unchanged.
+- `Deciding` (in the worker): `rows`, `replaced`, `arguments`, `table`, `unit`, `scope_column`. `read(table, prefixes,
+  *, columns=None)` is the only read of the copy, by key prefix through the rule the version recorded. `overlay(rows,
+  name, *, among=None)` applies the note to rows read from the copy in the delta file's order: removals, then
+  remembered rows, then drops, then the write's replaced prefixes. `noted(name)` gives each pending commit's
+  remembered table.
+- `Decided(drops, remembered, counts)`: the units let go (the unit's columns), what to remember of this write (cast
+  to the declared schemas in the worker; an undeclared name is refused) and its `DropCounts`.
+- `NamedDrops.remembered`: new, with a default, so existing positional construction still works. `committed()` notes
+  it. `NamedDrops.units` stays the built-in decision's held units; it is None for a product's decision.
+- Gauge `threetears_writer_drops_noted_rows` by table: the rows the note keeps. A note entry is the size of its
+  commit, and goes once the copy's mark passes it.
+
+**Consumers (reports):** the forecast table's writer (`lsf_projections`) makes one `WriterDrops(schema, pool=, head=,
+decision=WriterDecision(job=<its whole-run decision>, unit=("join_state_code", "run_id"), remembered={...}))` and
+keeps it across its own lease takes the way the county writer does. Every write names through it: loads and page
+writes alike. Nothing changes for the county table.
+
 ### core: the set position's two rules close the shared bookmark's data-loss hole
 
 A set's position (`update_set`'s one read per set) could be made while a slow replica was still writing one cut's

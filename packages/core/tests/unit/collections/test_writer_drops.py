@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.delta_files import LoadDelta
 from threetears.core.collections.delta_fold import FoldedTable
 from threetears.core.collections.delta_keep import HELD_ORDER, KeepNewestUnits
-from threetears.core.collections.keep_units import held_units_of, held_units_schema
+from threetears.core.collections.keep_units import held_units_of, held_units_schema, units_let_go
 from threetears.core.collections.moved_rows import CopyAt
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
@@ -35,7 +36,17 @@ from threetears.core.collections.schema_backed import (
     rail_arrow_types,
 )
 from threetears.core.collections.shared_copy import KEYS, ROWS, ChangePage, SharedCopyBackend
-from threetears.core.collections.writer_drops import NamedDrops, ScopeNotReadyError, WriterCopy, WriterDrops
+from threetears.core.arrow_keys import distinct_keys, rows_named, rows_not_named
+from threetears.core.collections.writer_drops import (
+    Decided,
+    Deciding,
+    DropCounts,
+    NamedDrops,
+    ScopeNotReadyError,
+    WriterCopy,
+    WriterDecision,
+    WriterDrops,
+)
 from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore, read_version
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
@@ -830,3 +841,249 @@ async def test_a_restored_log_reads_the_takeover_head_once_more(world: _World) -
     with world.at("new:4") as copy:
         assert await writer.ready(copy, {"state:GA"}) == {"state:GA"}
     assert head.reads == 2
+
+
+# -- a product's own decision: the same note, head and readiness over a decision the product hands in -----------------
+
+#: a product's decision as reports' forecast table needs one: whole runs let go (the unit ``(state, run_id)``), a run
+#: let go only when none of its races keeps it, decided from the copy's held units of each race (the held-units table
+#: stands in for reports' runs index), the note and the write
+_RUN = ("state", "run_id")
+PRODUCT_SCHEMA = TableSchema(
+    name=TABLE,
+    primary_key=KEY,
+    columns=list(COLUMNS),
+    l1_eviction=TEST_L1_TABLE,
+    delta_files=True,
+    delta_state_scope=SCOPE,
+)
+
+
+def _whole_runs(deciding: Deciding) -> Decided:
+    """the runs none of whose races keeps them once the write is written: each race's held units read by the race
+    (its key prefix), the note overlaid; each run a race lets go read back by ``(state, run_id)`` to find its other
+    races, which are read and decided too. A module function: a worker runs it, pickled by name."""
+    plain, held_table = deciding.arguments
+    rule = KeepNewestUnits.of(plain)
+    units = held_units_of(rule, deciding.rows)
+    groups = distinct_keys(units, rule.group)
+    read = deciding.read(held_table, groups)
+    held = read.rows.combine_chunks()
+    held_rows, held_parts = read.counts.taken, read.counts.parts_mapped
+    combined, noted, taken = deciding.overlay(held, "units", among=(groups, rule.group))
+    gone = units_let_go(rule, combined, units)
+    runs = distinct_keys(gone, _RUN)
+    run_rows = run_parts = 0
+    if runs.num_rows:
+        found = deciding.read(deciding.table, runs)
+        run_rows, run_parts = found.counts.taken, found.counts.parts_mapped
+        theirs, _, _ = deciding.overlay(
+            held_units_of(rule, found.rows.combine_chunks()).cast(held.schema), "units", among=(runs, _RUN)
+        )
+        mine = units.take(pa.array(rows_named(units, runs, _RUN), pa.int64()))
+        every_unit = pa.concat_tables([theirs, mine.select(theirs.schema.names).cast(theirs.schema)])
+        others = distinct_keys(every_unit, rule.group)
+        others = others.take(rows_not_named(others, groups, rule.group))
+        if others.num_rows:
+            more = deciding.read(held_table, others)
+            held_rows, held_parts = held_rows + more.counts.taken, held_parts + more.counts.parts_mapped
+            every = pa.concat_tables([groups, others.cast(groups.schema)])
+            combined, noted, taken = deciding.overlay(
+                pa.concat_tables([held, more.rows.combine_chunks().cast(held.schema)]),
+                "units",
+                among=(every, rule.group),
+            )
+            gone = units_let_go(rule, combined, units)
+        kept = every_unit.take(rows_not_named(every_unit, gone, rule.unit))
+        runs = runs.take(rows_not_named(runs, distinct_keys(kept, _RUN), _RUN))
+    return Decided(
+        drops=runs,
+        remembered={"units": units},
+        counts=DropCounts(
+            groups=groups.num_rows,
+            held_rows_read=held_rows,
+            held_parts_read=held_parts,
+            unit_rows_read=run_rows,
+            unit_parts_read=run_parts,
+            noted_units=noted,
+            removed_units=taken,
+            units_named=runs.num_rows,
+        ),
+    )
+
+
+WHOLE_RUNS = WriterDecision(
+    job=_whole_runs, unit=_RUN, remembered={"units": HELD_SCHEMA}, arguments=(RULE.plain(), HELD)
+)
+
+
+def _deciding(world: _World, head: _Head) -> WriterDrops:
+    return WriterDrops(PRODUCT_SCHEMA, pool=world.pool, head=head, decision=WHOLE_RUNS)
+
+
+def _runs(named: NamedDrops) -> list[tuple[Any, ...]]:
+    return sorted(tuple(prefix[column] for column in _RUN) for prefix in named.copy_only_prefixes)
+
+
+def _races(run: int, time: str, *offices: str) -> pa.Table:
+    """one run's rows of each race of ``offices`` in GA, model a, at ``time``."""
+    return _rows(*[("GA", run, office, f"lsf a run {run}", time) for office in offices], geo=10 * run)
+
+
+_A = _races(2, "2026-11-03T21:00:00Z", "r", "s")
+_B = _races(3, "2026-11-03T22:00:00Z", "r", "s")
+
+
+async def test_a_product_decision_names_whole_runs_and_remembers_the_write(world: _World) -> None:
+    """Flips if a product's decision is not run (its drops are not its whole-run prefixes), its remembered tables are
+    not handed back for the note, or a run another race still keeps is named."""
+    await world.apply(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    writer = _deciding(world, _Head("inc:3"))
+    named = await _named(writer, world, _A, "inc:3")
+    assert _runs(named) == [("GA", 1)]
+    assert list(named.copy_only_prefixes) == [{"state": "GA", "run_id": 1}]
+    assert named.units is None and named.remembered["units"].schema == HELD_SCHEMA
+    assert named.remembered["units"].num_rows == 2
+    partial = await _named(writer, world, _races(2, "2026-11-03T21:00:00Z", "r"), "inc:3")
+    assert _runs(partial) == [], "run 1 is still race s's newest: no whole run goes"
+
+
+async def test_a_writer_one_commit_behind_names_what_a_caught_up_writer_names(world: _World) -> None:
+    """Flips if a product's decision made while the writer's copy has not applied the writer's own last commit misses
+    a run that commit wrote: the next write's run 3 lets run 2 go, and the behind writer must name it from its note
+    exactly as a writer whose copy holds the commit does. Without the note (a writer that knows nothing of it) the gap
+    shows: run 2 is never named."""
+    await world.apply(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    behind = _deciding(world, _Head("inc:3"))
+    first = await _named(behind, world, _A, "inc:3")
+    assert _runs(first) == [("GA", 1)]
+    behind.committed(first, "inc:4")
+    named = await _named(behind, world, _B, "inc:3")
+    assert named.counts.noted_units == 2
+    gap = await _named(_deciding(world, _Head("inc:3")), world, _B, "inc:3")
+    assert _runs(gap) == [("GA", 1)], "without the note the run the last commit wrote is missed"
+    await world.apply(_A)
+    await world.drop(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    caught_up = await _named(_deciding(world, _Head("inc:4")), world, _B, "inc:4")
+    assert _runs(named) == _runs(caught_up) == [("GA", 2)]
+
+
+async def test_a_product_decision_counts_this_writers_removal_until_the_copy_applies_it(world: _World) -> None:
+    """Flips if a run this writer removed (``removed`` by its whole-run prefix), in a commit its copy has not applied,
+    still counts for a product's decision: run 3 removed, run 2 written is its races' newest and run 1 goes; counted,
+    run 2 would go as well."""
+    await world.apply(pa.concat_tables([_races(1, "2026-11-03T20:00:00Z", "r", "s"), _B]))
+    writer = _deciding(world, _Head("inc:3"))
+    assert _runs(await _named(writer, world, _A, "inc:3")) == [("GA", 1), ("GA", 2)], "the gap"
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 3}])
+    named = await _named(writer, world, _A, "inc:3")
+    assert _runs(named) == [("GA", 1)]
+    assert named.counts.removed_units == 2
+
+
+def _noted_rows() -> float | None:
+    return REGISTRY.get_sample_value("threetears_writer_drops_noted_rows", {"table": TABLE})
+
+
+async def test_a_product_decisions_note_is_released_when_the_copys_mark_passes(world: _World) -> None:
+    """Flips if a product's note keeps a commit once the copy's mark passes it and holds none of its scopes back,
+    lets it go before, keeps more than the write's own remembered rows and drops, or its gauge does not say so."""
+    await world.apply(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    writer = _deciding(world, _Head("inc:3"))
+    first = await _named(writer, world, _A, "inc:3")
+    writer.committed(first, "inc:4")
+    assert _noted_rows() == 2 + 1, "the write's two held units and its one run let go: the write's, not the copy's"
+    await world.apply(_A)
+    await world.drop(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    held_back = await _named(writer, world, _B, "inc:4", held=frozenset({"state:GA"}))
+    assert writer.noted == ("inc:4",)
+    released = await _named(writer, world, _B, "inc:4")
+    assert not writer.noted and _noted_rows() == 0
+    assert _runs(held_back) == _runs(released) == [("GA", 2)]
+    assert released.counts.noted_units == 0
+
+
+async def test_a_product_decisions_takeover_skips_a_scope_until_its_copy_is_ready(world: _World) -> None:
+    """Flips if a writer that just took the lease runs a product's decision for a state while its copy is behind the
+    takeover head or holds the state back, or is not ready once the copy is at the head: then it names what the
+    commits before it make lose their place."""
+    ca = _rows(("CA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z"), geo=90)
+    await world.apply(pa.concat_tables([_races(1, "2026-11-03T20:00:00Z", "r", "s"), ca]))
+    writer = _deciding(world, _Head("inc:4"))
+    every = {"state:GA", "state:CA"}
+    with world.at("inc:3") as copy:
+        assert await writer.ready(copy, every) == frozenset()
+        with pytest.raises(ScopeNotReadyError):
+            await writer.name(_B, copy)
+    await world.apply(_A)
+    await world.drop(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    with world.at("inc:4", held=frozenset({"state:CA"})) as copy:
+        assert await writer.ready(copy, every) == {"state:GA"}
+        named = await writer.name(_B, copy)
+    assert _runs(named) == [("GA", 2)]
+    assert _gauge("threetears_keep_units_scope_skipped", "state:CA") == 1
+
+
+async def test_a_product_decision_refuses_what_it_cannot_decide(world: _World) -> None:
+    """Flips if a decision is taken for a table that declares its rule as data, or whose unit is not a leading slice
+    of the key holding the scope column, whose job is no module function, or whose remembered name is no identifier;
+    or a commit's remembered table of a name not declared is noted."""
+    bad = (
+        (TABLE_SCHEMA, WHOLE_RUNS),
+        (PRODUCT_SCHEMA, replace(WHOLE_RUNS, unit=("run_id",))),
+        (PRODUCT_SCHEMA, replace(WHOLE_RUNS, unit=("state", "office_key"))),
+        (PRODUCT_SCHEMA, replace(WHOLE_RUNS, job=lambda deciding: _whole_runs(deciding))),
+        (PRODUCT_SCHEMA, replace(WHOLE_RUNS, remembered={"held units": HELD_SCHEMA})),
+    )
+    for schema, decision in bad:
+        with pytest.raises(ValueError):
+            WriterDrops(schema, pool=world.pool, head=_Head("inc:3"), decision=decision)
+    writer = _deciding(world, _Head("inc:3"))
+    stray = NamedDrops((), None, None, None, frozenset(), DropCounts(), remembered={"other": HELD_SCHEMA.empty_table()})
+    with pytest.raises(ValueError):
+        writer.committed(stray, "inc:4")
+
+
+def _whole_runs_expected(kept: pa.Table, load: pa.Table) -> set[tuple[Any, ...]]:
+    """the whole runs of S17 the rule (the fold's) lets go once ``load`` is written beside the kept night: runs none of
+    whose units is kept. Blocking, CPU: off the loop."""
+    state = kept.filter(pc.equal(kept["state"], "S17"))
+    every = pa.concat_tables([state, load])
+    kept_after = FoldedTable.of(TABLE_SCHEMA, scope=SCOPE).kept(every)
+
+    def units(rows: pa.Table) -> set[tuple[Any, ...]]:
+        return set(zip(*(rows[column].to_pylist() for column in RULE.unit), strict=True))
+
+    kept_runs = {unit[:2] for unit in units(kept_after)}
+    return {unit[:2] for unit in units(every)} - kept_runs
+
+
+async def test_a_product_decision_beside_a_night_costs_the_change_not_the_table(world: _World) -> None:
+    """Flips if a product's decision for a 5-row write reads more of the copy as the table grows: the same write
+    beside its own state's rows alone and beside the night of 999,600 rows (51 states) reads exactly the same rows and
+    parts, names the same runs (those the fold's rule lets go whole: none here, each run kept by a race), and its note
+    keeps the write's rows alone."""
+    kept = await asyncio.to_thread(_kept_night)
+    state = kept.filter(pc.equal(kept["state"], "S17"))
+    rest = kept.filter(pc.not_equal(kept["state"], "S17"))
+    load = _rows(*[("S17", _RUNS, str(office), "lsf aaaa run 9", "2026-12-01T00:00:00Z") for office in range(5)])
+    expected = await asyncio.to_thread(_whole_runs_expected, kept, load)
+    await world.apply(state)
+    alone = _deciding(world, _Head("inc:1"))
+    with world.at("inc:1") as copy:
+        assert await alone.ready(copy, {"state:S17"}) == {"state:S17"}
+        small = await alone.name(load, copy)
+    await world.apply(rest)
+    night = _deciding(world, _Head("inc:2"))
+    with world.at("inc:2") as copy:
+        assert await night.ready(copy, {"state:S17"}) == {"state:S17"}
+        large = await night.name(load, copy)
+    assert set(_runs(large)) == set(_runs(small)) == expected
+    assert large.counts == small.counts, "the work is the change's: the other 50 states add no row and no part"
+    assert large.counts.groups == 5 and large.counts.held_parts_read >= 1
+    # the races let older runs go, so each such run's rows are read back by (state, run_id) to find its other races;
+    # each keeps a unit of it (every run of the night holds a unit of no time in some race), so no run goes whole
+    assert large.counts.unit_rows_read > 0 and large.counts.unit_parts_read >= 1
+    assert large.counts.held_rows_read + large.counts.unit_rows_read < state.num_rows, "never the state's rows whole"
+    night.committed(large, "inc:3")
+    assert _noted_rows() == large.remembered["units"].num_rows + len(expected), "the note holds the write's rows alone"
