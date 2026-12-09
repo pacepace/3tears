@@ -2702,6 +2702,73 @@ def test_a_keyed_helper_is_judged_by_the_statement_it_sends(tmp_path: Path) -> N
     assert any(function == "unread" and symbol.startswith("unknown-predicate read_keyed") for function, symbol in found)
 
 
+_PIN_RULES = {
+    "rules.py": """
+    from types import MappingProxyType
+    from typing import Any, Final, Mapping
+
+    from threetears.core.keyed import AnyOf
+
+    AGENT_RULE: Final[Mapping[str, Any]] = MappingProxyType({"is_deleted": False, "status": AnyOf(("active",))})
+    POD_RULE = {"status": "active"}
+    BUILT_RULE = build_rule()
+    TWICE_RULE = {"status": "active"}
+    TWICE_RULE = {"kind": "pod"}
+""",
+    "eligible.py": """
+    from types import MappingProxyType
+
+    from threetears.core.collections.schema_backed import TableSchema
+    from threetears.core.keyed import KeyBatch, copy_keyed_batch, read_by
+    from rules import AGENT_RULE, BUILT_RULE, TWICE_RULE
+    from rules import POD_RULE as RULE_OF_PODS
+
+    AGENTS = TableSchema(name="agents", primary_key="id", columns=[])
+    PODS = TableSchema(name="pods", primary_key="id", columns=[])
+    _OWN_RULE = MappingProxyType({"status": "active"})
+
+    async def eligible_agents(c, ids, cols):
+        return await copy_keyed_batch(c, "agents", keys=KeyBatch(("id",), [ids], ("uuid",)), columns=cols, by=AGENT_RULE)
+
+    async def eligible_pods(c, ids, cols):
+        return await copy_keyed_batch(c, "pods", keys=KeyBatch(("id",), [ids], ("uuid",)), columns=cols, by=RULE_OF_PODS)
+
+    async def own_rule(c, ids, cols):
+        return await copy_keyed_batch(c, "pods", keys=KeyBatch(("id",), [ids], ("uuid",)), columns=cols, by=_OWN_RULE)
+
+    async def every_eligible(c, cols):
+        return await read_by(c, "agents", by=AGENT_RULE, columns=cols)
+
+    async def built(c, ids, cols):
+        return await copy_keyed_batch(c, "pods", keys=KeyBatch(("id",), [ids], ("uuid",)), columns=cols, by=BUILT_RULE)
+
+    async def twice(c, ids, cols):
+        return await copy_keyed_batch(c, "pods", keys=KeyBatch(("id",), [ids], ("uuid",)), columns=cols, by=TWICE_RULE)
+
+    async def handed(c, ids, cols, rule):
+        return await copy_keyed_batch(c, "pods", keys=KeyBatch(("id",), [ids], ("uuid",)), columns=cols, by=rule)
+""",
+}
+
+
+def test_a_by_named_by_a_mapping_constant_is_judged_on_its_pins(tmp_path: Path) -> None:
+    """Flips if a ``by=`` naming a mapping of pins the repo binds once (imported, renamed, or the module's own; a
+    dict literal, read-only in ``MappingProxyType`` or not) is unseen rather than judged on its pins: a keyed batch
+    beside it passes, and a read keyed by its pins alone (no key in them) is named for what it is, not as unknown.
+    Flips too if a ``by=`` the walk cannot resolve (bound to a call, bound twice, handed in) stops being reported."""
+    found = _symbols(_config(tmp_path, _PIN_RULES))
+    for keyed in ("eligible_agents", "eligible_pods", "own_rule"):
+        assert not any(function == keyed for function, _ in found), found
+    whole = [symbol for function, symbol in found if function == "every_eligible"]
+    assert whole, found
+    assert not any(symbol.startswith("unknown-predicate") for symbol in whole), whole
+    for unseen in ("built", "twice", "handed"):
+        assert any(
+            function == unseen and symbol.startswith("unknown-predicate copy_keyed_batch(by)")
+            for function, symbol in found
+        ), found
+
+
 _PAGED_ORDERS = """
     from threetears.core.collections.schema_backed import Index, TableSchema
     from threetears.core.data.migrations.backfill import backfill_pages

@@ -30,6 +30,7 @@ from typing import Any
 
 from threetears.interfaces.keyed.filters import (
     Fragment,
+    Pin,
     assigned,
     by_conditions,
     narrowing,
@@ -200,6 +201,8 @@ def _chunks(keys: KeyBatch | None, batch: int, binder: KeyBinder) -> list[KeyChu
         return [None]
     if batch < 1:
         raise ValueError(f"a keyed write names at least one key a statement, got {batch}")
+    if any(isinstance(column, Pin) for column in keys.columns):
+        raise ValueError("a key batch by an expression (Pin) is a read's: a write names its rows by its key columns")
     unique = binder.distinct(keys)
     total = len(unique[0])
     return [tuple(column[start : start + batch] for column in unique) for start in range(0, total, batch)]

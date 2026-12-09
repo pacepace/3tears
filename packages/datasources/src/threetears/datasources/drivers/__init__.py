@@ -46,6 +46,7 @@ from threetears.datasources.drivers.connect_guard import (
 from threetears.datasources.drivers.errors import (
     DriverAuthError,
     DriverConnectError,
+    DriverConnectionWaitError,
     DriverCredentialPausedError,
     DriverMissingCredentialError,
     DriverPoolBusyError,
@@ -61,6 +62,7 @@ __all__ = [
     "Driver",
     "DriverAuthError",
     "DriverConnectError",
+    "DriverConnectionWaitError",
     "DriverCredentialPausedError",
     "DriverMissingCredentialError",
     "DriverPoolBusyError",

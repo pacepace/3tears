@@ -5,8 +5,8 @@ deleted each file the moment a new full covered it, with no input about copies: 
 their writer by a median 7.7 s found 536 files gone, each a lost file, and 91 whole-table reloads followed. So each copy
 says how far it has applied each table, and the fold deletes a covered file only once every live copy is past it.
 
-**The first rule: when in doubt, keep** (Pace, 2026-11-24: "really try to make sure we don't delete the deltas until all
-the pods don't need it"). Every doubt keeps every file that round, never a guess:
+**The first rule: when in doubt, keep** (Pace, 2026-11-24: never delete a delta until no pod
+needs it any more). Every doubt keeps every file that round, never a guess:
 
 - a copy registers a ``starting`` beat before it does anything else (:meth:`CopyBeats.register`): its position is
   unknown, so the fold deletes nothing while any copy is starting;
@@ -36,9 +36,13 @@ this same beat, so it is no new key and no new liveness: a copy that dies stops 
 its stale beat (:meth:`CopyBeats.recover_pass`, the writers' stale time) drops its pins with it; never a timer of its
 own. A beat with no ``fulls`` (a copy older than 0.96.4) pins nothing, and a writer older than 0.96.4 ignores it.
 
-A copy whose fold keeps its delta files (``retention="keep"``) beats for its pins alone (``CopyBeats(marks=False)``):
-it puts its beat each interval and at each pin, never after a change (its marks are not said), so a pin costs no L2 put
-a change.
+A copy whose fold keeps its delta files (``retention="keep"``) beats for its pins (``CopyBeats(marks=False)``): it puts
+its beat each interval and at each pin, never after a change, so a pin costs no L2 put a change. Each of those puts says
+the marks the copy held at its last interval (Pace's ruling, 2026-12-03): a fold that keeps its files still deletes a
+failed load's file whose record says nothing of it landed, once every copy is past that record (decision 51's
+exception), and judges it by these marks. They cost no put: they ride the puts already made. A mark said up to an
+interval late only keeps a file longer, never lets one go early. A copy older than 0.96.6 says none, which keeps every
+such file while it runs (``missing_table``).
 
 **No new grant.** The beats live in the pod's own key scope of the ``leases`` bucket, which every replica already
 reads and writes through its lease factory (``KVLease.stored_key``), the same scope its write lease is held in: the
@@ -261,8 +265,9 @@ class CopyBeats(CopyPositionsReader):
     :ptype beat_seconds: float
     :param clock: wall-clock seconds since the epoch
     :ptype clock: Callable[[], float]
-    :param marks: whether the beat says the copy's marks (a fold that deletes its delta files reads them); False beats
-        for the copy's pins alone (a fold that keeps its files): put each interval and at each pin, never after a change
+    :param marks: whether the beat is put after each change of the copy's marks (a fold that deletes its delta files);
+        False (a fold that keeps its files) puts it each interval and at each pin only, never after a change, saying the
+        marks of its last interval (module docstring)
     :ptype marks: bool
     :raises ValueError: when the copy id is not one token, or the stale time is not past a beat interval
     """
@@ -343,9 +348,16 @@ class CopyBeats(CopyPositionsReader):
         :rtype: bool
         """
         self._own()
-        said = epochs if self._marks else {}
-        held = MappingProxyType({table: epoch for table, epoch in sorted(said.items()) if epoch is not None})
-        if not renew and not self._starting and self._last is not None and dict(self._last) == dict(held):
+        held = MappingProxyType({table: epoch for table, epoch in sorted(epochs.items()) if epoch is not None})
+        # a pins-only beat (marks=False) says its marks too, but is never put for a change: only at its interval (or
+        # its first after the start) and with each pin, so it adds no L2 put (Pace's ruling, 2026-12-03, module
+        # docstring); a mark said late keeps a file longer, never lets one go early
+        if (
+            not renew
+            and not self._starting
+            and self._last is not None
+            and (not self._marks or dict(self._last) == dict(held))
+        ):
             return False
         async with self._putting:
             self._starting = False

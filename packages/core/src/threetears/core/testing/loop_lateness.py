@@ -159,6 +159,7 @@ asyncio.run(main())
 class TimesApart:
     """the gate a measurement whose verdict rests on the host passes as it starts: :func:`turn_holds`,
     :func:`cpu_gaps_while`, and :func:`~threetears.core.testing.calibrate.best_seconds`,
+    :func:`~threetears.core.testing.calibrate.bare_loop_lateness_beside`,
     :func:`~threetears.core.testing.calibrate.best_cpu_seconds` and
     :func:`~threetears.core.testing.calibrate.best_tree_cpu_interleaved` on a real clock.
 
