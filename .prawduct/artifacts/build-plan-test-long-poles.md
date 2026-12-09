@@ -123,6 +123,26 @@ Pool medians: `packages/core/tests/unit/collections/test_copy_follower_reset_fro
 
 **Acceptance:** as chunk 01: at least half off each, measured on the pool, same proof.
 
+### Chunk 03: the held-cap tests to scale, and their stall fix shown on busy runners (#1463)
+
+#1463 (filed 2026-12-09 by the testament session) reports the held-cap test at 150–460 s, uncacheable (`socket`, the
+copy's worker process) and failing 9 of about 20 runs on the loop-stall guard. Every failure it cites is on
+`plans/page-bytes-carried` (abb0725c4, 7cac29253), a tree without chunk 02: there the test still takes `(_volume:
+Path)`, and the loop thread was held by `Task.task_wakeup()` as the test ended (the fake log's records freed in the last
+turn, chunk 02's fix); the `shared_arrow._remove_parts`/`sweep` frames in those dumps are another thread's. On this
+branch the test already runs ~25 s on monad-1, with one pass recorded on the fixed tree.
+
+What is left: 25 s is still a pole (default's p99 is 3.5 s), and the fix has one run's evidence.
+
+**Acceptance:** the held-cap counting test and its trip sibling (and the delta-files held-cap test, if it shares the
+shape) prove the same property at a scale set by patching `HELD_WHILE_WAITING_CAP` down, as the file's other cap tests
+do: the backlog still past the cap and spanning more than one pass, the keys heard during the wait under it (over it
+for the trip test). Shown by mutation: counting the backlog toward the cap makes the counting test fail. Each falls
+to a few seconds on the pool; ten or more pool runs of each are green, busy runners included. Tests that reach the
+copy's worker process are declared uncacheable by one `site` entry in `.testament.toml` (owner ruling 2026-12-09:
+"mark tests uncacheable to avoid the noise"; a forkserver child is never cacheable), and the held-cap tests read
+`declared` on the pool, or the other cause they still have is named.
+
 ## Review
 
 Critic mode: cumulative-final (one review over both chunks at the boundary).
