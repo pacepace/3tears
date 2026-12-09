@@ -70,7 +70,7 @@ from threetears.evals.kernel.out_of_run import AdmittedCall, OutOfRunBudget, Pla
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
-from threetears.evals.ops.runs import attested_person
+from threetears.evals.ops.runs import attested_person, campaign_read_runs
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.claim_read import (
@@ -510,6 +510,7 @@ def claim_read_create(
     criterion: str,
     campaign_id: str | None = None,
     run_ids: Sequence[str] | None = None,
+    aspect: str | None = None,
     questions: Sequence[ClaimQuestion] | None = None,
     stratify_by: ClaimStratifier = "truth",
     planned_items: int | None = None,
@@ -528,6 +529,8 @@ def claim_read_create(
     :param criterion: The claim criterion whose grades are drawn, by name.
     :param campaign_id: The campaign whose runs the read is over; or None with ``run_ids``.
     :param run_ids: The runs it is over; or None with ``campaign_id``.
+    :param aspect: The one aspect of the campaign the read is over, by label or printed short name; None for every
+        run of the campaign.
     :param questions: What each item asks; None for true, grounded (where a ground step read the claims) and is_claim.
     :param stratify_by: The instrument's answer the draw is stratified by: its truth verdict, or its groundedness.
     :param planned_items: The items planned in all, spread over the strata by the misses each is expected to hold;
@@ -536,7 +539,8 @@ def claim_read_create(
         ``planned_items``.
     :param name: What the read is called; None names it after the campaign or the runs.
     :return: The read as stored.
-    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; both plans; a run holding two
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; an aspect without a campaign,
+        or none of the campaign's; both plans; a run holding two
         arms; no stored grade of the criterion; two definitions grading equally many cells; a plan past what a
         stratum holds; or nothing to draw.
     :raises NotFoundError: A campaign or run named is not stored.
@@ -545,7 +549,12 @@ def claim_read_create(
     if (campaign_id is None) == (run_ids is None):
         raise ValidationFailedError(
             "a claim read is drawn over a campaign (campaign_id) or over runs (run_ids), one of the two",
-            remedy="name the campaign, or the runs",
+            remedy="name the campaign, and an aspect to read one of its aspects; or the runs",
+        )
+    if campaign_id is None and aspect is not None:
+        raise ValidationFailedError(
+            "an aspect is part of a campaign, and the read names none",
+            remedy="name the campaign (campaign_id) with the aspect, or the runs alone",
         )
     if planned_items is not None and planned is not None:
         raise ValidationFailedError(
@@ -556,7 +565,7 @@ def claim_read_create(
         campaign = host.storage.load_campaign(campaign_id, scope_id)
         if campaign is None:
             raise NotFoundError("campaign", campaign_id, remedy=FIND_CAMPAIGN)
-        run_ids = campaign.run_ids
+        run_ids = campaign_read_runs(campaign, aspect)
     assert run_ids is not None
     arms, cells = _graded(host, _runs(host, run_ids, scope_id), scope_id, criterion)
     if not cells:
@@ -568,7 +577,8 @@ def claim_read_create(
     if questions is None:
         grounded = any(claim.grounded is not None for cell in cells for claim in cell.grade.claims)
         questions = [question for question in _DEFAULT_QUESTIONS if grounded or question != "grounded"]
-    label = name or (f"claim read of campaign {campaign_id}" if campaign_id else "claim read")
+    on = f", aspect {aspect}" if aspect is not None else ""
+    label = name or (f"claim read of campaign {campaign_id}{on}" if campaign_id else "claim read")
 
     def draw(seed: int) -> ClaimRead:
         try:

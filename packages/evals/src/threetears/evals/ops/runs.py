@@ -29,6 +29,8 @@ from threetears.evals.schema.models import (
     SecondJudge,
     SpendMode,
 )
+from threetears.evals.kernel.campaign import EvalCampaign
+from threetears.evals.kernel.declaration import printed_aspect_name
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import AdmittedJob, JobsStarted, start_job
 from threetears.evals.analysis.summary import EvalSummary, summarize_run
@@ -972,6 +974,36 @@ def attested_person(
         )
     # one person, one name: checked stripped above, so returned (and stored) stripped too
     return canonical.strip()
+
+
+def campaign_read_runs(campaign: EvalCampaign, aspect: str | None) -> list[str]:
+    """The runs a read drawn over ``campaign`` is over: every run it holds, or the runs of the one aspect named.
+
+    The one narrowing a blind read and a claim read share. An aspect is one template's runs, so a read over one asks
+    one rubric; it is named by its label, or by the short name a page prints for it, since a person copies the name
+    from a page.
+
+    :param campaign: The campaign drawn over.
+    :param aspect: The aspect, by label or printed short name; None for every run of the campaign.
+    :return: The run ids, in the campaign's order.
+    :raises ValidationFailedError: The campaign has no aspect of that name.
+    """
+    if aspect is None:
+        return list(campaign.run_ids)
+    found = campaign.aspect(aspect) or next(
+        (each for each in campaign.aspects if printed_aspect_name(each.label, each.short_name) == aspect), None
+    )
+    if found is None:
+        raise ValidationFailedError(
+            f"campaign {campaign.id} has no aspect {aspect!r}",
+            remedy=f"name one of its aspects by label: {aspect_labels(campaign)}",
+        )
+    return list(found.run_ids)
+
+
+def aspect_labels(campaign: EvalCampaign) -> str:
+    """The campaign's aspects as a remedy lists them: each label quoted, in the campaign's order."""
+    return ", ".join(repr(each.label) for each in campaign.aspects)
 
 
 def _prior(

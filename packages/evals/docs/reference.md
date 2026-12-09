@@ -1629,7 +1629,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `runs_attest` | `write` | `run_ids`, `coordinate`, `measure_definitions?`, `served_model?`, `attestation_note?` | State one coordinate of stored runs that they did not record: their measure definitions or served model. |
 | `result_rate` | `write` | `result_id`, `rubric_dim`, `score`, `rating_reason` | Rate one judged dimension of one result, as an agent — kept beside people's ratings, never pooled. |
 | `result_rate_person` | `write` | `result_id`, `rubric_dim`, `score`, `rating_reason`, `person`, `rating_source`, `rated_at?` | Record a person's rating of one judged dimension, relayed by a caller the host attests for them. |
-| `blind_read_create` | `write` | `campaign_id?`, `run_ids?`, `candidate?`, `criteria?`, `planned_items?`, `read_name?`, `reviewer?` | Draw a blind read: a campaign's judged outputs in a seeded random order, for people to answer. |
+| `blind_read_create` | `write` | `campaign_id?`, `run_ids?`, `candidate?`, `read_aspect?`, `criteria?`, `planned_items?`, `read_name?`, `reviewer?` | Draw a blind read: a campaign's judged outputs in a seeded random order, for people to answer. |
 | `blind_read_sheet` | `read` | `read_id`, `rater?` | Read a blind read's sheet: the items in order, content and criteria only, for a rater to answer. |
 | `blind_read_answer` | `write` | `read_id`, `item`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?` | Record a person's answer to one item of a blind read, relayed by a caller the host attests. |
 | `blind_read_review` | `spend`, job | `read_id` | Have a blind read's declared reviewer model answer its sheet, priced and capped, as a job. |
@@ -1638,7 +1638,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `blind_reads_list` | `read` | `campaign_id?` | List the scope's blind reads, oldest first, or those drawn over one campaign. |
 | `label_queue_list` | `read` | `campaign_id?`, `run_ids?`, `read_id?`, `criteria?`, `limit?`, `offset?` | List the items a person should label next, blind: most judge disagreement first, or a read's order. |
 | `label_queue_rate` | `write` | `campaign_id?`, `run_ids?`, `read_id?`, `handle`, `person`, `verdicts?`, `prefer?`, `skip?`, `answer_reason?`, `draft_by?` | Record a person's label of one queue item, relayed by a caller the host attests for them. |
-| `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
+| `claim_read_create` | `write` | `claim_criterion`, `campaign_id?`, `run_ids?`, `read_aspect?`, `questions?`, `stratify_by?`, `claim_items?`, `per_stratum?`, `read_name?` | Draw a claim read: graded claims drawn by the grader's verdict, for people to label blind. |
 | `claim_read_sheet` | `read` | `claim_read_id`, `rater?` | Read a claim read's sheet: each claim, its passage and the evidence shown, for a rater to label. |
 | `claim_read_answer` | `write` | `claim_read_id`, `item`, `person`, `claim_answers?`, `skip?`, `answer_reason?` | Record a person's answer to one claim of a claim read, relayed by a caller the host attests. |
 | `claim_read_close` | `write` | `claim_read_id` | Close a claim read: its figures and checks are read, and later answers are refused. |
@@ -1791,6 +1791,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `rater` | `string` or `null` | Whose progress to show (answered, next), as the host names them. |
 | `rating_reason` | `string` | Why that score, in the rater's own words. |
 | `rating_source` | `string` | Where the person gave the rating, e.g. a blind read's id. |
+| `read_aspect` | `string` or `null` | One aspect of the campaign, by its label or the short name its page prints: the read is over that aspect's runs alone, so one template. Omitted is every run of the campaign. |
 | `read_id` (on `blind_read_sheet`, `blind_read_answer`, `blind_read_review`, `blind_read_close`, `blind_read_get`) | `string` | The blind read, by the id blind_read_create returned. |
 | `read_id` (on `label_queue_list`, `label_queue_rate`) | `string` or `null` | The blind read, by the id blind_read_create returned. |
 | `read_name` | `string` or `null` | What the read is called. |

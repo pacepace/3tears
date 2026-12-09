@@ -33,6 +33,17 @@ _PAGE_MAX = 200
 
 CampaignId = Annotated[str, Field(min_length=1, description="A campaign's id, as campaigns_list names it.")]
 AnalysisId = Annotated[str, Field(min_length=1, description="A stored analysis's id, as analyses_list names it.")]
+#: One aspect of a campaign a read is narrowed to, by its label or the short name its page prints.
+ReadAspect = Annotated[
+    str,
+    Field(
+        min_length=1,
+        description=(
+            "One aspect of the campaign, by its label or the short name its page prints: the read is over that "
+            "aspect's runs alone, so one template. Omitted is every run of the campaign."
+        ),
+    ),
+]
 Offset = Annotated[int, Field(ge=0, description="Skip this many rows; the previous page's next_offset.")]
 Limit = Annotated[int, Field(ge=1, le=_PAGE_MAX, description=f"The most rows to return, up to {_PAGE_MAX}.")]
 
@@ -107,6 +118,7 @@ __all__ = [
     "MeasureKey",
     "NullIsOmitted",
     "Offset",
+    "ReadAspect",
     "SizedLimit",
     "SnapshotId",
     "written_arm",

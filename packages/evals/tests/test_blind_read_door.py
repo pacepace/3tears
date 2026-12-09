@@ -72,6 +72,7 @@ from packages.evals.tests.fixtures.courierhost import (
     courier_sheet_page,
 )
 from packages.evals.tests.fixtures.toyhost.corpus import TOYHOST_JUDGED_DIMENSION
+from packages.evals.tests.fixtures.toyhost.run import toyhost_template
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture, settled
 
@@ -298,6 +299,87 @@ async def test_an_exploratory_campaign_s_reference_is_what_a_pair_read_draws_a_c
     assert not drawn.is_error, drawn.text
     read, _ = _stored(host, drawn.structured["read_id"])
     assert [(arm.key, arm.role) for arm in read.arms] == [(reference, "control"), (candidate, "candidate")]
+
+
+async def _two_aspects(host: OpsHost, fixture: OpsFixture) -> tuple[str, dict[str, list[str]]]:
+    """An exploratory screen over two aspects on two templates, each holding a run of the reference (C) and of the
+    candidate (S): the toy campaign's runs are the top-up aspect's, and a copy of each, with its results judged alike,
+    is the story aspect's. Returns the screen's id and each aspect's runs."""
+    storage = host.eval_host.storage
+    templates = {"top-up": "tpl-top-up", "story": "tpl-story"}
+    for template_id in templates.values():
+        off_loop(storage.save_template, toyhost_template().model_copy(update={"id": template_id}))
+    runs: dict[str, list[str]] = {"top-up": [], "story": []}
+    arm_run: dict[str, str] = {}
+    for run_id in fixture.campaign.run_ids:
+        run = off_loop(storage.load_eval_run, run_id, TOYHOST_SCOPE)
+        assert run is not None
+        off_loop(storage.save_eval_run, run.model_copy(update={"template_id": templates["top-up"]}))
+        copy_id = f"{run_id[:-4]}5ory"
+        off_loop(storage.save_eval_run, run.model_copy(update={"id": copy_id, "template_id": templates["story"]}))
+        held = off_loop(storage.query_eval_results_by_run, run_id, TOYHOST_SCOPE)
+        evidence = off_loop(storage.load_judge_evidence, [result.id for result in held], TOYHOST_SCOPE)
+        for result in held:
+            arm_run.setdefault(result.variant_key, run_id)
+            copied = result.model_copy(update={"id": f"{result.id}-story", "eval_run_id": copy_id})
+            trace = make_eval_trace(
+                result_id=copied.id,
+                scope_id=TOYHOST_SCOPE,
+                eval_run_id=copy_id,
+                judge_evidence=evidence[result.id],
+                judged_artifact=JudgedArtifact.DOCUMENT,
+            )
+            off_loop(storage.save_eval_result, copied, trace)
+        runs["top-up"].append(run_id)
+        runs["story"].append(copy_id)
+    (reference_run, candidate_run) = arm_run.values()
+    created = await _call(
+        host,
+        "campaign_create",
+        name="caveat screen",
+        subject_id=fixture.campaign.subject_id,
+        behavior=fixture.campaign.behavior,
+        aspects=[
+            {"label": "top-up", "template_id": templates["top-up"], "run_ids": runs["top-up"]},
+            {"label": "story", "short_name": "Story arc", "template_id": templates["story"], "run_ids": runs["story"]},
+        ],
+        exploratory=True,
+    )
+    assert not created.is_error, created.text
+    screen = str(created.structured["id"])
+    named = await _call(
+        host,
+        "campaign_update",
+        campaign_id=screen,
+        campaign_arms=[
+            {"label": "C", "reference": True, "from_run_ids": [reference_run]},
+            {"label": "S", "from_run_ids": [candidate_run]},
+        ],
+    )
+    assert not named.is_error, named.text
+    return screen, runs
+
+
+async def test_a_campaign_read_over_aspects_of_two_templates_is_narrowed_to_the_aspect_named() -> None:
+    host, fixture, _ = _world()
+    screen, runs = await _two_aspects(host, fixture)
+
+    unnamed = await _call(host, "blind_read_create", campaign_id=screen, candidate="S")
+    top_up = await _call(host, "blind_read_create", campaign_id=screen, candidate="S", read_aspect="top-up")
+    story = await _call(host, "blind_read_create", campaign_id=screen, candidate="S", read_aspect="Story arc")
+    unknown = await _call(host, "blind_read_create", campaign_id=screen, candidate="S", read_aspect="journal")
+    no_campaign = await _call(host, "blind_read_create", run_ids=runs["top-up"][:1], read_aspect="top-up")
+
+    assert unnamed.is_error and "2 templates" in unnamed.text, unnamed.text
+    assert "aspect" in unnamed.text and "'top-up', 'story'" in unnamed.text, unnamed.text
+    for drawn, aspect in ((top_up, "top-up"), (story, "story")):
+        assert not drawn.is_error, drawn.text
+        read, _ = _stored(host, drawn.structured["read_id"])
+        assert sorted(run_id for arm in read.arms for run_id in arm.run_ids) == sorted(runs[aspect])
+        assert [arm.role for arm in read.arms] == ["control", "candidate"]
+        assert {output.run_id for item in read.items for output in item.outputs} <= set(runs[aspect])
+    assert unknown.is_error and "no aspect 'journal'" in unknown.text and "'story'" in unknown.text, unknown.text
+    assert no_campaign.is_error and "an aspect is part of a campaign" in no_campaign.text, no_campaign.text
 
 
 async def test_a_reviewer_that_is_the_judge_s_own_model_is_refused_at_the_draw() -> None:

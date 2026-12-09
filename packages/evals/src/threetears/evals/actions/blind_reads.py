@@ -16,7 +16,7 @@ from pydantic import Field
 
 from threetears.evals.actions import render
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
-from threetears.evals.actions.params import CampaignId
+from threetears.evals.actions.params import CampaignId, ReadAspect
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.blind_reads import (
     BLIND_READ_ANSWER_ACTION,
@@ -55,6 +55,7 @@ class BlindReadCreateParams(EvalBaseModel):
             description="The candidate arm, by its label or its variant key; never the control.",
         ),
     ] = None
+    read_aspect: Annotated[str | None, get_args(ReadAspect)[1]] = None
     criteria: Annotated[
         list[str] | None,
         Field(description="Criteria, by dimension name; omitted takes every dimension a result was judged on."),
@@ -130,6 +131,7 @@ async def _create(host: OpsHost, caller: Caller, params: BlindReadCreateParams) 
             campaign_id=params.campaign_id,
             run_ids=params.run_ids,
             candidate=params.candidate,
+            aspect=params.read_aspect,
             criteria=params.criteria,
             planned_items=params.planned_items,
             name=params.read_name,
@@ -240,7 +242,8 @@ def blind_read_actions(workflow: str) -> tuple[Action, ...]:
             detail=(
                 "Over a campaign's control, or an exploratory campaign's reference, and one candidate (a pair read: "
                 "each item shows the two outputs of one case in random slots, and asks which is better), or over runs of one arm (each item shows one "
-                "output). There is no seed: it is derived from the outputs, the arms and how many reads were drawn "
+                "output). A campaign whose aspects ran two templates is read one aspect at a time (read_aspect). "
+                "There is no seed: it is derived from the outputs, the arms and how many reads were drawn "
                 "over them before, which earlier_reads states. A reviewer model is declared here or never."
             ),
         ),

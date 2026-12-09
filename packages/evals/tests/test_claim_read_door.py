@@ -253,6 +253,44 @@ async def test_the_draw_takes_no_seed_and_a_second_draw_over_the_same_claims_tak
     assert first["excluded"] == {"redefined": 2}, "the cells of another definition are left out, counted"
 
 
+async def test_a_campaign_read_names_one_aspect_and_draws_over_that_aspect_s_runs_alone() -> None:
+    host, fixture, _ = _world()
+    first, second = fixture.campaign.run_ids
+    created = await _call(
+        host,
+        "campaign_create",
+        name="two passes",
+        subject_id=fixture.campaign.subject_id,
+        behavior=fixture.campaign.behavior,
+        aspects=[
+            {"label": "first", "run_ids": [first]},
+            {"label": "second", "short_name": "Second pass", "run_ids": [second]},
+        ],
+        exploratory=True,
+    )
+    assert not created.is_error, created.text
+    campaign = created.structured["id"]
+
+    whole = await _call(host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign)
+    narrowed = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="Second pass"
+    )
+    unknown = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="third"
+    )
+    no_campaign = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, run_ids=[second], read_aspect="second"
+    )
+
+    assert not whole.is_error and not narrowed.is_error, (whole.text, narrowed.text)
+    assert {item.run_id for item in _stored(host, whole.structured["read_id"]).items} == {first, second}
+    read = _stored(host, narrowed.structured["read_id"])
+    assert [run_id for arm in read.arms for run_id in arm.run_ids] == [second]
+    assert {item.run_id for item in read.items} == {second}
+    assert unknown.is_error and "no aspect 'third'" in unknown.text and "'first', 'second'" in unknown.text
+    assert no_campaign.is_error and "an aspect is part of a campaign" in no_campaign.text, no_campaign.text
+
+
 async def test_a_plan_per_stratum_is_fixed_before_the_draw_and_one_past_its_stratum_is_refused() -> None:
     host, fixture, _ = _world()
 

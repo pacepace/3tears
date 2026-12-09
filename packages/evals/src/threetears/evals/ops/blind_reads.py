@@ -68,7 +68,7 @@ from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
-from threetears.evals.ops.runs import attested_person
+from threetears.evals.ops.runs import aspect_labels, attested_person, campaign_read_runs
 from threetears.evals.run.blind_review import REVIEWER_PURPOSE, answer_score, answer_sheet, plan_review
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.run.ratings import rate_result
@@ -492,15 +492,18 @@ def _runs(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> list[EvalRun
 
 
 def _campaign_arms(
-    host: EvalHost, campaign_id: str, scope_id: str, candidate: str | None
-) -> tuple[list[BlindArm], list[EvalResult]]:
-    """The campaign's control (and the named candidate) as arms, each with the runs holding its results. An
-    exploratory campaign's reference stands where a control would: it is the arm the screen reads the others beside,
-    and a pair read of a candidate against it is how a person judges what the screen kept.
+    host: EvalHost, campaign_id: str, scope_id: str, candidate: str | None, aspect: str | None
+) -> tuple[list[BlindArm], list[EvalResult], str]:
+    """The campaign's control (and the named candidate) as arms, each with the runs holding its results, over every
+    run of the campaign or over the named aspect's. An exploratory campaign's reference stands where a control would:
+    it is the arm the screen reads the others beside, and a pair read of a candidate against it is how a person judges
+    what the screen kept.
 
+    :return: The arms, their results, and the remedy a read over runs of more than one template gives: name an aspect,
+        where the campaign has more than one and none was named.
     :raises NotFoundError: No such campaign, or a run it names is gone.
     :raises ValidationFailedError: It names no control or reference; the candidate is none of its arms, or is that
-        arm; a run holds results of both arms.
+        arm; no aspect of the name; a run holds results of both arms; an arm has no run.
     """
     campaign = host.storage.load_campaign(campaign_id, scope_id)
     if campaign is None:
@@ -527,7 +530,7 @@ def _campaign_arms(
         chosen.append((arm, "candidate"))
     results: list[EvalResult] = []
     runs_of: dict[str, list[str]] = {arm.variant_key: [] for arm, _ in chosen}
-    for run in _runs(host, campaign.run_ids, scope_id):
+    for run in _runs(host, campaign_read_runs(campaign, aspect), scope_id):
         held = host.storage.query_eval_results_by_run(run.id, scope_id)
         holders = {arm.variant_key for arm, _ in chosen if any(r.variant_key in _arm_keys(arm) for r in held)}
         if len(holders) > 1:
@@ -542,12 +545,19 @@ def _campaign_arms(
     arms = []
     for arm, role in chosen:
         if not runs_of[arm.variant_key]:
+            where = f" on aspect {aspect!r}" if aspect is not None else ""
             raise ValidationFailedError(
-                f"arm {arm.label} of campaign {campaign_id} has no run holding its results",
-                remedy="add the arm's runs to the campaign (campaign_runs_add), then draw",
+                f"arm {arm.label} of campaign {campaign_id} has no run holding its results{where}",
+                remedy=f"add the arm's runs to the campaign{where} (campaign_runs_add), then draw",
             )
         arms.append(BlindArm(key=arm.variant_key, role=role, run_ids=runs_of[arm.variant_key]))
-    return arms, results
+    several = aspect is None and len(campaign.aspects) > 1
+    remedy = (
+        f"name one of the campaign's aspects (aspect): {aspect_labels(campaign)}"
+        if several
+        else "draw over runs of one template"
+    )
+    return arms, results, remedy
 
 
 def _run_arm(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> tuple[list[BlindArm], list[EvalResult]]:
@@ -574,10 +584,12 @@ def _criteria(
     results: Sequence[EvalResult],
     scope_id: str,
     named: Sequence[str] | None,
+    one_template: str,
 ) -> list[RubricDim]:
     """The criteria asked, as the runs' one template words them, or else the scope's criteria catalogue.
 
-    Named, those; else every criterion the results were judged on.
+    Named, those; else every criterion the results were judged on. ``one_template`` is the remedy when the runs ran
+    more than one template: over a campaign of several aspects, to name one.
 
     :raises ValidationFailedError: The runs ran more than one template; a criterion is worded by neither; or nothing
         was judged.
@@ -588,7 +600,7 @@ def _criteria(
     if len(templates) > 1:
         raise ValidationFailedError(
             f"the read's runs ran {len(templates)} templates, and a read asks one rubric's criteria",
-            remedy="draw over runs of one template",
+            remedy=one_template,
         )
     rubric: dict[str, RubricDim] = {}
     if templates:
@@ -630,6 +642,7 @@ def blind_read_create(
     campaign_id: str | None = None,
     run_ids: Sequence[str] | None = None,
     candidate: str | None = None,
+    aspect: str | None = None,
     criteria: Sequence[str] | None = None,
     planned_items: int | None = None,
     name: str | None = None,
@@ -649,13 +662,16 @@ def blind_read_create(
         ``run_ids``.
     :param run_ids: Runs of one arm, for a read of their outputs alone; or None with ``campaign_id``.
     :param candidate: The candidate arm of the campaign, by label or variant key, for a pair read; None for singles.
+    :param aspect: The one aspect of the campaign the read is over, by label or printed short name; None for every
+        run of the campaign. An aspect is one template, so a read over one asks one rubric.
     :param criteria: The criteria asked, by dimension; None for every criterion of the runs' rubric.
     :param planned_items: The items the preference is read over; None for the population, up to 30.
     :param name: What the read is called; None names it after the campaign or the runs.
     :param reviewer: A model to read the sheet as a reference reviewer, by id; None for none.
     :return: The read as stored.
-    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; a candidate without a
-        campaign; the arms or criteria cannot be read (see the helpers); no case where every arm has a judged answer
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; a candidate or an aspect
+        without a campaign; no aspect of the name; runs of more than one template (over a campaign of several aspects,
+        the remedy names them); the arms or criteria cannot be read (see the helpers); no case where every arm has a judged answer
         with stored evidence; the reviewer is the judge's own model.
     :raises NotFoundError: A campaign, run or template named is not stored.
     :raises ConflictError: Another read over the same population was drawn at the same moment; ask again.
@@ -663,20 +679,29 @@ def blind_read_create(
     if (campaign_id is None) == (run_ids is None):
         raise ValidationFailedError(
             "a blind read is drawn over a campaign (campaign_id) or over runs (run_ids), one of the two",
-            remedy="name the campaign, and a candidate for a pair read; or the runs of one arm",
+            remedy=(
+                "name the campaign, a candidate for a pair read and an aspect to read one of its aspects; or the runs "
+                "of one arm"
+            ),
         )
     if campaign_id is None and candidate is not None:
         raise ValidationFailedError(
             "a candidate is an arm of a campaign, and the read names none",
             remedy="name the campaign (campaign_id) with the candidate",
         )
+    if campaign_id is None and aspect is not None:
+        raise ValidationFailedError(
+            "an aspect is part of a campaign, and the read names none",
+            remedy="name the campaign (campaign_id) with the aspect, or the runs alone",
+        )
     if campaign_id is not None:
-        arms, results = _campaign_arms(host, campaign_id, scope_id, candidate)
+        arms, results, one_template = _campaign_arms(host, campaign_id, scope_id, candidate, aspect)
     else:
         assert run_ids is not None
         arms, results = _run_arm(host, run_ids, scope_id)
+        one_template = "draw over runs of one template"
     runs = _runs(host, [run_id for arm in arms for run_id in arm.run_ids], scope_id)
-    asked = _criteria(host, runs, results, scope_id, criteria)
+    asked = _criteria(host, runs, results, scope_id, criteria, one_template)
     judges = {run.judge_model for run in runs} | {
         score.served_model
         for result in results
@@ -690,7 +715,8 @@ def blind_read_create(
         )
     mine = [result for result in results if any(result.eval_run_id in arm.run_ids for arm in arms)]
     evidence = host.storage.load_judge_evidence([result.id for result in mine], scope_id)
-    label = name or (f"blind read of campaign {campaign_id}" if campaign_id else "blind read")
+    on = f", aspect {aspect}" if aspect is not None else ""
+    label = name or (f"blind read of campaign {campaign_id}{on}" if campaign_id else "blind read")
 
     def draw(seed: int) -> BlindRead:
         return draw_blind_read(

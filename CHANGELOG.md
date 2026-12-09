@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a campaign read narrowed to one aspect (#1397)
+
+**Added:** `blind_read_create` and `claim_read_create` take `read_aspect` (ops: `aspect`): one aspect of the campaign,
+by its label or the short name its page prints. The read is drawn over that aspect's runs alone, so a blind read asks
+one template's rubric, and a pair read can name the reference and one candidate on one aspect of a screen. A campaign
+read over aspects of more than one template, with no aspect named, is refused with a remedy that names the aspects.
+An unknown aspect, and an aspect without a campaign, are refused.
+
 ### evals: runs counted under two claim cuts never pool (#1439)
 
 **Changed:** a result records the cut its claims are counted under (`EvalResult.claim_cut`, a `ClaimCut`, core minor
