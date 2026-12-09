@@ -1,6 +1,6 @@
 """A full's part the writer writes as a copy's store holds one part (``volume_fulls.STORE_LAYOUT``) is served by the
-copy as the writer's own bytes: no row decoded, checked, cut, cast or written again (Pace, 2026-12-02: "don't we need
-the writer to write in a format that is easy to read?").
+copy as the writer's own bytes: no row decoded, checked, cut, cast or written again (Pace, 2026-12-02: the writer
+writes in a format that is easy to read).
 
 The contract this pins (``volume_fulls.write_full_part``, ``shared_copy._loaded_as_is``):
 
@@ -132,7 +132,7 @@ def _served(shared: SharedCopy) -> dict[str, bytes]:
 
 def _body(root: Path, part: FullPart) -> bytes:
     """a volume file's IPC bytes: the file without its checksum trailer."""
-    return (root / part.file).read_bytes()[:-_TRAILER]
+    return (root / part.whole_file).read_bytes()[:-_TRAILER]
 
 
 # --- what the writer writes ------------------------------------------------------------------------------------------
@@ -152,7 +152,7 @@ def test_the_writer_names_the_copys_part_a_states_file_is(tmp_path: Path) -> Non
     assert (mixed.layout, mixed.part) == (None, None), "a file of two scope values is never one part"
     plain = write_full_part(tmp_path, _TABLE, "state:TX", _votes("TX", [1]), "inc:4", key=_KEY)
     assert (plain.layout, plain.part) == (None, None)
-    with pa.memory_map(str(tmp_path / part.file)) as source:
+    with pa.memory_map(str(tmp_path / part.whole_file)) as source:
         schema = pa.ipc.open_file(pa.BufferReader(source.read_buffer().slice(0, source.size() - _TRAILER))).schema
     assert COLUMN_TOKENS_KEY in (schema.metadata or {}), "the file carries a store part's column tokens"
 
@@ -221,11 +221,11 @@ async def test_a_damaged_store_layout_part_fails_the_load(tmp_path: Path) -> Non
     """Flips if a store-layout part whose bytes no longer match its checksum is served: taken as is, it is hashed as
     it is copied, and a mismatch fails the load."""
     part = _new_part(tmp_path, "TX", [1, 2, 3])
-    raw = bytearray((tmp_path / part.file).read_bytes())
+    raw = bytearray((tmp_path / part.whole_file).read_bytes())
     at = raw.find(b"\x0a\x00\x00\x00\x00\x00\x00\x00")  # a value of votes (10) in the batch's body
     assert at > 0
     raw[at] = 0x0B
-    (tmp_path / part.file).write_bytes(bytes(raw))
+    (tmp_path / part.whole_file).write_bytes(bytes(raw))
     manifest = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=(part,))})
     shared = await SharedCopy([_FOLLOWED]).started()
     try:
@@ -240,17 +240,25 @@ async def test_a_damaged_store_layout_part_fails_the_load(tmp_path: Path) -> Non
 async def test_a_sweep_never_takes_a_row_a_copy_serves(tmp_path: Path) -> None:
     """Flips if a served store-layout part still reads the volume's file (the writer's sweep would then take rows a
     copy serves), or the sweep lists a store-layout part a manifest in use names."""
-    first = (_new_part(tmp_path, "TX", [1, 2]), _new_part(tmp_path, "GA", [3]))
-    manifest = publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=first)})
-    shared = await SharedCopy([_FOLLOWED]).started()
-    try:
-        await _load(shared, tmp_path, manifest)
-        # two newer fulls, each a new TX part, GA's carried: the first TX part is named by neither in use
+
+    def written() -> tuple[tuple[FullPart, FullPart], Any]:
+        first = (_new_part(tmp_path, "TX", [1, 2]), _new_part(tmp_path, "GA", [3]))
+        return first, publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:4", parts=first)})
+
+    def newer() -> tuple[FullPart, FullPart, list[str]]:
         second = _new_part(tmp_path, "TX", [1, 2, 4], "inc:5")
         publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:5", parts=(second, first[1]))})
         third = _new_part(tmp_path, "TX", [1, 2, 4, 5], "inc:6")
         publish_full_manifest(tmp_path, term=1, tables={_TABLE: FullTable(version="inc:6", parts=(third, first[1]))})
-        swept = deletable_full_files(tmp_path)
+        return second, third, list(deletable_full_files(tmp_path))
+
+    # the writer's part files and manifests are written in a thread, off the loop the stall guard watches
+    first, manifest = await asyncio.to_thread(written)
+    shared = await SharedCopy([_FOLLOWED]).started()
+    try:
+        await _load(shared, tmp_path, manifest)
+        # two newer fulls, each a new TX part, GA's carried: the first TX part is named by neither in use
+        second, third, swept = await asyncio.to_thread(newer)
         assert first[0].file in swept
         assert not {second.file, third.file, first[1].file} & set(swept), "a part a manifest in use names is kept"
         for file in swept:

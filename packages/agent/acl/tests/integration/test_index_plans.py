@@ -32,16 +32,20 @@ from threetears.core.collections.delete_cascade import (
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, bucket_epoch_index_name, next_epoch
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, bucket_epoch_index_name, next_epoch
 from threetears.core.data.migrations import MigrationRunner
 from threetears.core.keyed import read_by
 from threetears.core.collections.scan_cache import ScanCache
 from threetears.interfaces.keyed import (
     AnyOf,
     Fragment,
+    KeyBatch,
+    Pin,
+    Selected,
     Sort,
     delete_keyed_statements,
     read_by_statement,
+    read_keyed_statements,
     update_keyed_statements,
 )
 from threetears.core.testing.captured import CapturedL3
@@ -336,7 +340,8 @@ async def _seed_namespaces(conn: asyncpg.Connection) -> None:
 
 
 async def test_namespaces_owner_agent_id(conn: asyncpg.Connection) -> None:
-    """Flips if an agent's own namespace, or an owned one by its triple, stops reading idx_namespaces_owner_agent_id."""
+    """Flips if an agent's own namespace, an owned one by its triple, or the ids of its namespaces of a type stop
+    reading idx_namespaces_owner_agent_id."""
     await _seed_namespaces(conn)
     agent = await conn.fetchval("SELECT owner_agent_id FROM namespaces WHERE owner_agent_id IS NOT NULL LIMIT 1")
     plan = await _planned(conn, acl.NamespaceCollection, lambda namespaces: namespaces.get_by_agent_id(agent, "agent"))
@@ -347,6 +352,11 @@ async def test_namespaces_owner_agent_id(conn: asyncpg.Connection) -> None:
         lambda namespaces: namespaces.get_by_owner_and_customer(
             namespace_type="agent", owner_agent_id=agent, customer_id=uuid.uuid4()
         ),
+    )
+    assert plan_uses_index(plan, "idx_namespaces_owner_agent_id"), plan.plan
+    # the ids of one agent's namespaces of a type, both partitions by key: the hub's workspace-allow materializer
+    plan = await _planned(
+        conn, acl.NamespaceCollection, lambda namespaces: namespaces.list_ids_by_agent_and_type(agent, "workspace")
     )
     assert plan_uses_index(plan, "idx_namespaces_owner_agent_id"), plan.plan
 
@@ -1050,6 +1060,56 @@ async def test_namespaces_tool_provider_pod(conn: asyncpg.Connection) -> None:
             plan, "idx_namespaces_type"
         )
         assert keyed and plan.rows_scanned == 40, json.dumps(plan.plan)[:2500]
+
+
+async def test_namespaces_tool_provider_pods_batch(conn: asyncpg.Connection) -> None:
+    """Flips if a batch of pods' provider nodes, read by a key batch of the expression
+    (``KeyBatch((Pin.expr("metadata->>'tool_pod_id'"),), ...)``: ``(metadata->>'tool_pod_id') = ANY($1::text[])``
+    after the partition's pins, the stamped table's live guard beside), stops reading
+    idx_namespaces_tool_provider_pod by its index condition, or reads more than the pods' own nodes."""
+    await _seed(
+        conn,
+        "namespaces",
+        row_scope="'customer'",
+        customer_id="gen_random_uuid()",
+        namespace_type="(ARRAY['tool', 'workspace', 'agent', 'knowledge'])[1 + g % 4]",
+        name="'n' || g",
+    )
+    await _seed(
+        conn,
+        "namespaces",
+        2000,
+        row_scope="'platform'",
+        customer_id="NULL",
+        namespace_type="(ARRAY['tool', 'model'])[1 + g % 2]",
+        name="'p' || g",
+    )
+    await _seed(
+        conn,
+        "namespaces",
+        40,
+        row_scope="'platform'",
+        customer_id="NULL",
+        namespace_type="'tool_provider'",
+        name="'tools.provider' || g",
+        metadata="jsonb_build_object('tool_pod_id', 'pod-' || (g % 20))",
+    )
+    statements = read_keyed_statements(
+        "namespaces",
+        keys=KeyBatch((Pin.expr("metadata->>'tool_pod_id'"),), [["pod-3", "pod-4", "pod-5"]]),
+        columns=["name", Selected("metadata->>'tool_pod_id'", "tool_pod_id")],
+        by={"namespace_type": "tool_provider", "row_scope": "platform"},
+        where=[Fragment(f'NOT t."{GONE_COLUMN}"')],
+        natively=True,
+    )
+    assert len(statements) == 1
+    ((sql, params),) = statements
+    assert "(metadata->>'tool_pod_id') = ANY($1::text[])" in sql, sql
+    plan = await explain_statement(conn, sql, *params)
+    assert plan_uses_index(plan, "idx_namespaces_tool_provider_pod"), json.dumps(plan.plan)[:2500]
+    assert plan.rows_scanned == 6, json.dumps(plan.plan)[:2500]
+    rows = await conn.fetch(sql, *params)
+    assert sorted(row["tool_pod_id"] for row in rows) == ["pod-3", "pod-3", "pod-4", "pod-4", "pod-5", "pod-5"]
 
 
 async def test_restricted_delete_count(conn: asyncpg.Connection) -> None:

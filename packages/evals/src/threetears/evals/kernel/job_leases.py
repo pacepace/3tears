@@ -59,7 +59,7 @@ import contextvars
 import random
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -112,6 +112,24 @@ SHUTDOWN_CAUSE = "process shut down"
 #: The status a run written lost takes (:data:`RUN_JOB`): what a run that stopped without finishing has always read,
 #: its cause on ``cancellation_reason`` and ``lost``.
 RUN_LOST_STATUS: Final = "cancelled"
+
+
+async def _pending_after(
+    sleep: Callable[[float], Awaitable[None]], waited: Sequence[asyncio.Future[Any]], seconds: float
+) -> set[asyncio.Future[Any]]:
+    """Wait until every one of ``waited`` is done or ``seconds`` have passed by ``sleep``; those still not done.
+
+    ``asyncio.wait(waited, timeout=seconds)`` timed by the leases' own ``sleep`` (:class:`JobLeases`), not the loop's
+    clock, so a test driving the leases' time drives every bound on a store call too. Nothing is cancelled here, a
+    future still pending included: whether to cancel it, and what to do when the caller is cancelled, is the caller's.
+    """
+    timer = asyncio.ensure_future(sleep(seconds))
+    try:
+        while not timer.done() and (pending := {future for future in waited if not future.done()}):
+            await asyncio.wait({*pending, timer}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        timer.cancel()
+    return {future for future in waited if not future.done()}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -714,8 +732,8 @@ class _Held:
     #: When the lease was last known extended, on this process's monotonic clock: as it was held (just after the
     #: write carrying its grant), then as each successful renewal's write, or the holder's own write extending it
     #: (:meth:`JobLeases.write_own`), was issued — before it, so the reckoning never credits the lease with more life
-    #: than the store gave it. Moved on the event loop only.
-    renewed_at: float = field(default_factory=time.monotonic)
+    #: than the store gave it. Moved on the event loop only. Read on the leases' own clock (:class:`JobLeases`).
+    renewed_at: float
     #: The renewal store call that outlived its deadline and has not yet returned, and when it was issued: while it is
     #: stuck no second renewal of the record is sent (:meth:`JobLeases._renew_one`).
     stuck_call: Future[tuple[float, RenewalVerdict, str | None]] | None = field(default=None)
@@ -724,7 +742,7 @@ class _Held:
 
 @dataclass(frozen=True, kw_only=True)
 class _ShuttingDown:
-    """A shutdown under way: the loss it writes, and when its bound ends on this process's monotonic clock."""
+    """A shutdown under way: the loss it writes, and when its bound ends on the leases' own (monotonic) clock."""
 
     cause: str
     deadline: float
@@ -789,6 +807,8 @@ class JobLeases:
         store: LeaseStore,
         *,
         lease_s: float = DEFAULT_JOB_LEASE_S,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         """Bind the leases to the store the records live in.
 
@@ -797,12 +817,29 @@ class JobLeases:
         :param lease_s: How long a lease lasts unless renewed, in seconds; renewed every
             :data:`~threetears.evals.schema.JOB_LEASE_RENEWAL_FRACTION` of it.
         :ptype lease_s: float
+        :param clock: This process's own monotonic clock, in seconds: every reckoning here of how old a lease is — the
+            self-fence after a whole lease unrenewed, what is left of it for a renewal's store call, a shutdown's
+            deadline, a late renewal's line — reads it, and nothing here reads another. :func:`time.monotonic` by
+            default. Injectable so a test drives the holder's time rather than racing it: on wall time a 1-3 s test
+            lease lapsed whenever a loaded runner stalled the process for that long. The store's time, which stamps
+            the expiry every reader honours, is the store's own (:meth:`~threetears.evals.kernel.EvalStorage.store_time`),
+            not this; a test drives both. Called from the lease pool's threads too, so it must be safe to call from
+            any thread.
+        :ptype clock: Callable[[], float]
+        :param sleep: How every wait here passes: the renewal interval, a contended renewal's backoff, and each bound
+            on a store call (a renewal's, an expiry's write, a shutdown's losses and its wait for running expiries).
+            :func:`asyncio.sleep` by default; a replacement must yield to the loop. Injected beside ``clock``: a test
+            that drives the clock must also own the waiting, or a wait would pass in real time against a clock that
+            never moves.
+        :ptype sleep: Callable[[float], Awaitable[None]]
         :raises ValueError: ``lease_s`` is not positive.
         """
         if not lease_s > 0:
             raise ValueError(f"a job lease lasts some time; lease_s must be positive, got {lease_s!r}")
         self._store = store
         self._lease_s = float(lease_s)
+        self._clock = clock
+        self._sleep = sleep
         self._executor: ThreadPoolExecutor | None = None
         self._holder_id = str(uuid.uuid7())
         # The leases one process holds: one per job it runs (tens), so a frozen map rebuilt whole on each hold and
@@ -926,7 +963,7 @@ class JobLeases:
                 f"{held.kind.name} job '{leased.id}': its lease passed to process {lease.holder} at epoch "
                 f"{lease.epoch}; this holding (epoch {held.epoch}) writes nothing more"
             )
-        issued = time.monotonic()  # before the store's time is read for the extension, as a renewal's is
+        issued = self._clock()  # before the store's time is read for the extension, as a renewal's is
         extended: JobLease | None = None
         if (
             held is not None
@@ -1094,7 +1131,13 @@ class JobLeases:
             {
                 **self._held,
                 record_id: _Held(
-                    kind=kind, record_id=record_id, scope_id=scope_id, cancel=cancel, stop=stop, epoch=epoch
+                    kind=kind,
+                    record_id=record_id,
+                    scope_id=scope_id,
+                    cancel=cancel,
+                    stop=stop,
+                    epoch=epoch,
+                    renewed_at=self._clock(),
                 ),
             }
         )
@@ -1141,7 +1184,7 @@ class JobLeases:
         if record_id in self._let_go:
             return True
         held = self._held.get(record_id)
-        return held is not None and time.monotonic() - held.renewed_at >= self._lease_s
+        return held is not None and self._clock() - held.renewed_at >= self._lease_s
 
     def forget(self, record_id: str) -> None:
         """Forget a record this process let go of: its job has ended, and writes nothing more. Idempotent."""
@@ -1164,12 +1207,12 @@ class JobLeases:
         renewing: dict[str, asyncio.Task[None]] = {}
         try:
             while self._held or renewing:
-                await asyncio.sleep(self.renew_every_s)
+                await self._sleep(self.renew_every_s)
                 for record_id, task in list(renewing.items()):
                     if task.done():
                         del renewing[record_id]
                         self._log_renewal_fault(record_id, task)
-                due = time.monotonic()
+                due = self._clock()
                 for record_id, held in list(self._held.items()):
                     if record_id not in renewing:
                         renewing[record_id] = asyncio.create_task(
@@ -1207,7 +1250,7 @@ class JobLeases:
                 return
             held.stuck_call = None
         for round_ in range(CONTENDED_RENEWAL_RETRIES + 1):
-            issued = time.monotonic()
+            issued = self._clock()
             started = issued
             verdict: RenewalVerdict | None = None
             reason: str | None = None
@@ -1216,19 +1259,26 @@ class JobLeases:
             hung = False
             pool: ThreadPoolExecutor | None = None
             call: Future[tuple[float, RenewalVerdict, str | None]] | None = None
-            left = held.renewed_at + self._lease_s - time.monotonic()
+            left = held.renewed_at + self._lease_s - self._clock()
             try:
                 if (
                     left > 0
                 ):  # none left: the lease is already unrenewed for a whole lease, and the last failure says why
                     pool = self._pool()
                     call = pool.submit(contextvars.copy_context().run, self._renew, held)
-                    async with asyncio.timeout(left) as deadline:
-                        renewal = await asyncio.wrap_future(call)
-                    started, verdict, reason = renewal
+                    waiting = asyncio.wrap_future(call)
+                    try:
+                        # Bounded by the leases' own sleep, not the loop's clock (_pending_after): a test driving
+                        # the clock drives this deadline too.
+                        hung = bool(await _pending_after(self._sleep, [waiting], left))
+                    finally:
+                        if not waiting.done():
+                            waiting.cancel()  # past its deadline, or this renewal cancelled: as a timeout cancels
+                    if hung:
+                        raise TimeoutError
+                    started, verdict, reason = waiting.result()
             # prawduct:ok-broad-except — a failed renewal is retried next interval; the lease outlives two failures
             except Exception as error:
-                hung = deadline.expired()
                 if hung and call is not None and not call.done():
                     held.stuck_call, held.stuck_since = call, issued
                     if self._executor is pool:
@@ -1261,9 +1311,9 @@ class JobLeases:
             if self._held.get(record_id) is not held:
                 return  # released while the renewal ran: its job wrote its own ending
             if verdict in ("renewed", "cancel"):
-                self._log_if_late(held, due, issued, started, time.monotonic())
+                self._log_if_late(held, due, issued, started, self._clock())
                 self._renewed(held, issued)
-            elif verdict in (None, "contended") and time.monotonic() - held.renewed_at >= self._lease_s:
+            elif verdict in (None, "contended") and self._clock() - held.renewed_at >= self._lease_s:
                 # Not renewed — failed, hung, or every write lost its race — for a whole lease. A hung call's deadline
                 # was the lease as it stood when the call began; the job's own writes may have extended it since
                 # (write_own), and then the lease is not lost, and the next interval renews it again.
@@ -1278,8 +1328,8 @@ class JobLeases:
                 self._act_on(held, verdict, reason, wait or self.renew_every_s)
             if not wait:
                 return
-            await asyncio.sleep(wait)
-            due = time.monotonic()
+            await self._sleep(wait)
+            due = self._clock()
             if self._held.get(record_id) is not held:
                 return
 
@@ -1287,7 +1337,7 @@ class JobLeases:
         """A renewal of ``held`` is due while its last one's store call is still stuck: send none. Expire the record once
         its lease is a whole lease unextended, as any record no renewal reaches; otherwise its job's own writes are
         keeping it, and the stuck call is logged."""
-        now = time.monotonic()
+        now = self._clock()
         stuck = TimeoutError(
             f"the renewal's store call has not returned in {round_half_even(now - held.stuck_since, 1)}s; no second renewal is sent "
             "while it is stuck, and its lease-pool thread was abandoned with the pool it ran on"
@@ -1379,14 +1429,23 @@ class JobLeases:
         """
         bound = self._lease_s
         if isinstance(shutting := self._shutdown, _ShuttingDown):
-            bound = min(bound, shutting.deadline - time.monotonic())
+            bound = min(bound, shutting.deadline - self._clock())
         if isinstance(shutting, _Down) or bound <= 0:
             raise TimeoutError(
                 "the process's shutdown had ended its wait for this expiry before the write was made, and closed the "
                 "lease pool; no store call is made after it"
             )
-        async with asyncio.timeout(bound):  # a hung store must not keep the job from stopping
-            return await run_blocking(self._pool(), call, *args)
+        # A hung store must not keep the job from stopping. Bounded by the leases' own sleep, not the loop's clock
+        # (_pending_after), and cancelled at the bound as a timeout cancels it.
+        writing = asyncio.ensure_future(run_blocking(self._pool(), call, *args))
+        try:
+            late = await _pending_after(self._sleep, [writing], bound)
+        finally:
+            if not writing.done():
+                writing.cancel()
+        if late:
+            raise TimeoutError
+        return writing.result()
 
     async def _expire(self, held: _Held) -> None:
         """Stop a job whose renewals have failed for a whole lease: its lease has lapsed by this process's own count.
@@ -1536,11 +1595,11 @@ class JobLeases:
     def _renew(self, held: _Held) -> tuple[float, RenewalVerdict, str | None]:
         """Renew one held lease: the blocking half of a renewal, one worker hop.
 
-        :return: When the worker started it (:func:`time.monotonic`), the verdict, and the cancel's reason when one was
+        :return: When the worker started it (on the leases' own clock), the verdict, and the cancel's reason when one was
             asked.
         :rtype: tuple[float, RenewalVerdict, str | None]
         """
-        started = time.monotonic()
+        started = self._clock()
         return (started, *self._renewal_round_trips(held))
 
     def _renewal_round_trips(self, held: _Held) -> tuple[RenewalVerdict, str | None]:
@@ -1614,7 +1673,7 @@ class JobLeases:
         :rtype: list[str]
         """
         bound = within if within is not None else 2 * self._lease_s + self.renew_every_s
-        deadline = time.monotonic() + bound
+        deadline = self._clock() + bound
         self._shutdown = _ShuttingDown(cause=cause, deadline=deadline)
         # Every held lease is the shutdown's from its first step, before it awaits anything: cut short at any await, it
         # leaves no lease held for a later hold's renewer to renew.
@@ -1662,7 +1721,7 @@ class JobLeases:
         writes = [asyncio.ensure_future(lose(one)) for one in held]
         if not writes:
             return []
-        _, late = await asyncio.wait(writes, timeout=bound)
+        late = await _pending_after(self._sleep, writes, bound)  # the leases' own sleep bounds it, not the loop's clock
         for write in late:
             write.cancel()  # its store call runs on in its thread; nothing awaits what it returns
         ended: list[str] = []
@@ -1696,9 +1755,10 @@ class JobLeases:
 
     async def _let_expiries_finish(self, deadline: float) -> None:
         """Wait for every expiry still running, an expiry a renewal started meanwhile included, until ``deadline``
-        (monotonic); cancel any still running then, which stops its job, and log it with what its record lacks."""
-        while self._expiries and (left := deadline - time.monotonic()) > 0:
-            await asyncio.wait(set(self._expiries), timeout=left)
+        (the leases' own clock); cancel any still running then, which stops its job, and log it with what its record
+        lacks."""
+        while self._expiries and (left := deadline - self._clock()) > 0:
+            await _pending_after(self._sleep, list(self._expiries), left)
         for expiry in set(self._expiries):
             expiry.cancel()
             log.error(

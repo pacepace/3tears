@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from threetears.core.collections.shared_copy import Applied, ChangePage, SharedCopyBackend, StagedReload
+from threetears.core.process_memory import HolderSize, register_holder, unregister_holders
 from threetears.observe import contain, get_logger
 
 __all__ = [
@@ -268,6 +269,47 @@ class ApplyLane:
         self._watches: tuple[ChangeWatch, ...] = ()
         self._reloads = 0
         self._settles = 0
+        #: the change being applied, its pages held until it is done: read by the process's memory report alone
+        #: (:meth:`_applying_size`); set and cleared by the lane's task
+        self._applying: _Change | None = None
+        # the lane's holders in the process's memory report (``process_memory.register_holder``): each from a count
+        # the lane keeps, never a walk of its pages
+        for name, measure in (
+            ("copy_lane.queued", ApplyLane._queued_size),
+            ("copy_lane.applying", ApplyLane._applying_size),
+            ("copy_lane.reload_kept", ApplyLane._kept_size),
+        ):
+            register_holder(self, name, measure)
+
+    def _queued_size(self) -> HolderSize:
+        """the changes queued behind the one applying: their pages' bytes, kept as each is queued and taken (the lane's
+        own bound, ``max_bytes``), and how many. Read on the memory report's thread.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=self._queued_bytes, count=len(self._queue))
+
+    def _applying_size(self) -> HolderSize:
+        """the change being applied: its pages' bytes (counted as it was given), and its pages.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        change = self._applying
+        return HolderSize(nbytes=0, count=0) if change is None else HolderSize(change.nbytes, len(change.pages))
+
+    def _kept_size(self) -> HolderSize:
+        """the changes the reloads' watches keep to apply over their reloads: their pages' bytes (each watch's own
+        count, bounded by its ``max_bytes``), and their pages.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        watches = self._watches
+        return HolderSize(
+            nbytes=sum(watch.nbytes for watch in watches), count=sum(len(watch.pages) for watch in watches)
+        )
 
     def status(self) -> LaneStatus:
         """what the lane holds and has done.
@@ -497,6 +539,7 @@ class ApplyLane:
             self._changed.notify_all()
         if self._task is not None:
             await self._task
+        unregister_holders(self)
 
     # -- the lane's task -------------------------------------------------------------------------------------------
 
@@ -511,6 +554,7 @@ class ApplyLane:
                 return False
             change, self._queue = self._queue[0], self._queue[1:]
             self._queued_bytes -= change.nbytes
+            self._applying = change
             self._busy = True
             self._changed.notify_all()
             return change
@@ -524,6 +568,10 @@ class ApplyLane:
                     else:
                         await self._merge_once()
                 finally:
+                    # the change applied is let go now, not when the next arrives: its pages (a pass's store files,
+                    # ``copy_stages.SharedCopyStages.merged_rows``) were held while the lane waited, idle
+                    step = None
+                    self._applying = None
                     async with self._changed:
                         self._busy = False
                         self._changed.notify_all()

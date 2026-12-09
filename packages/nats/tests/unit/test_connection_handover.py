@@ -35,12 +35,14 @@ from .wire_server import wire_server
 pytestmark = pytest.mark.asyncio
 
 
-# parity-exempt: stands in for nats-py's Msg on a subscription; the wrapper reads data, reply and subject only
+# parity-exempt: stands in for nats-py's Msg on a subscription; the wrapper reads data, reply, subject and headers only
 class _Msg:
     def __init__(self, data: bytes, *, reply: str = "", subject: str = "events.x") -> None:
         self.data = data
         self.reply = reply
         self.subject = subject
+        # None as on a nats-py message sent without any headers; the dispatch reads them
+        self.headers: dict[str, str] | None = None
 
 
 # parity-exempt: stands in for a nats-py core Subscription; the wrapper iterates messages, drains and unsubscribes

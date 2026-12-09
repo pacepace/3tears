@@ -85,8 +85,9 @@ GEOS = 2_876
 RESULTS_DELTA_OFFICES = OFFICES // 2
 FIRST_RUN = 17_937_446_339_260
 
-#: start to current at most, on the reference host (Pace, 2026-12-01: "2m is good"); printed and recorded beside the
-#: start's own seconds, the number to read on a pod's hardware. The tests bound a start by :func:`bare_start` instead.
+#: start to current at most, on the reference host (Pace, 2026-12-01: two minutes is the bar); printed and recorded
+#: beside the start's own seconds, the number to read on a pod's hardware. The tests bound a start by
+#: :func:`bare_start` instead.
 START_SECONDS = 120.0
 FULL_VERSION = "inc:1"
 BORN = 1_700_000_000_000_000

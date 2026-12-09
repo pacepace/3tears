@@ -1,5 +1,5 @@
-"""A copy starts from the volume, at election-night size, and is current within 2 minutes (Pace, 2026-12-01: "2m is
-good"; ``design-copy-memory.md`` in the reports repo, "Decided").
+"""A copy starts from the volume, at election-night size, and is current within 2 minutes (Pace, 2026-12-01: two
+minutes is the bar; ``design-copy-memory.md`` in the reports repo, "Decided").
 
 The world is the real follower over the real shared copy (its apply and query workers), a full on the volume written
 as the writer's fold writes it, and every delta a night holds between folds as delta files the log's records name.
@@ -27,9 +27,8 @@ pod's hardware. A ``loop_timing`` test, run alone.
 from __future__ import annotations
 
 import asyncio
-import resource
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -86,17 +85,6 @@ from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 #: 2026-12-03: 11.2x (92.0 s over 8.2 s); the newest-first start 12.0x. 17 is about 1.4x the higher, so a host's load
 #: does not fail it and a start a third slower than it is does.
 _START_FACTOR = 17.0
-
-
-@pytest.fixture(autouse=True)
-def _files_open() -> Iterator[None]:
-    """this process (and the workers it starts) may open as many files as the host allows, as a pod may: a night's
-    parts are thousands of files, which a query worker maps at once."""
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = hard if hard != resource.RLIM_INFINITY else max(soft, 65_536)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
-    yield
-    resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 @pytest.fixture

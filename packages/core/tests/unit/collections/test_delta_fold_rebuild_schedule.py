@@ -1,0 +1,300 @@
+"""The writer's rebuild of its fulls from L3 keeps its streams busy: no stream idles while a read may start, a small
+table is never queued behind a big table's parts, and the biggest table's parts are shared by every stream at the end.
+
+Why (run 18, 2026-12-08: 19 tables, 48.6M rows read in 1,560 s): tables started in name order, each held one of the 4
+tables at once while it waited for a stream, and a big table was cut into just 6 parts (one a stream). So
+result_snapshots_geography (6,853 rows, ~3 s of reading) logged 370 s, ~367 of them queued behind the LSF tables'
+parts, and lsf_projections (12.57M rows) read alone for the last 254 s as its six parts ended one by one.
+
+The read is timed on a virtual clock: each statement of the fake L3 costs its rows' time (one virtual millisecond a
+row), and a thread's work (DuckDB's statement, a page's write beside the full) costs none, so the schedule alone sets
+every number and each run gives the same ones. A loop that moved its clock while a thread worked would make a stream
+look idle while its page was written: this one waits for the thread first.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import selectors
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Executor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypeVar, TypeVarTuple, Unpack
+
+import pytest
+
+pa = pytest.importorskip("pyarrow")
+duckdb = pytest.importorskip("duckdb")
+
+from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable, RebuildConcurrency  # noqa: E402
+from threetears.core.collections.epoch_change import EpochChange, EpochWalk, walk_by_count  # noqa: E402
+from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema  # noqa: E402
+from threetears.core.collections.volume_fulls import current_full_manifest  # noqa: E402
+from threetears.core.keyed import ThreadedDuckDB  # noqa: E402
+from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
+from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
+
+#: the rebuild's shape under test: the default, 4 tables and 6 streams at once
+_SHAPE = RebuildConcurrency()
+#: rows a page; every full page costs the same
+_PAGE = 10
+#: virtual seconds a row of a statement's answer costs
+_ROW_SECONDS = 0.001
+#: how long, on the real clock, the loop waits for a thread or a worker process before calling the test stuck
+_REAL_WAIT_SECONDS = 60.0
+_SCOPE = ("state", "state:")
+_T = TypeVar("_T")
+_Args = TypeVarTuple("_Args")
+
+
+@dataclass(frozen=True)
+class _Shape:
+    """a fake table: each state's rows; ``led`` when its state leads its key (split past its first page)."""
+
+    states: tuple[int, ...]
+    led: bool = True
+
+    @property
+    def rows(self) -> int:
+        return sum(self.states)
+
+
+#: uneven tables, as a night's are: the biggest last in name order (lsf_projections in run 18), a tiny one after it
+#: (the result_* tables), one table its state does not lead (read whole by one stream: the AP tables)
+_TABLES: Mapping[str, _Shape] = {
+    "a_whole": _Shape((120,), led=False),
+    "b_big": _Shape((40,) * 12),
+    "c_tiny": _Shape((5,)),
+    "d_mid": _Shape((20,) * 12),
+    "e_tiny": _Shape((5,)),
+    "f_mid": _Shape((20,) * 12),
+    # its states uneven, as a night's are (a big state beside small ones): two big states side by side
+    "y_biggest": _Shape((40,) * 6 + (100, 100) + (40,) * 4),
+    "z_tiny": _Shape((5,)),
+}
+
+
+def _schema(name: str, shape: _Shape) -> TableSchema:
+    key = ("state", "geo_id") if shape.led else ("geo_id", "state")
+    return TableSchema(
+        name=name,
+        primary_key=key,
+        columns=[
+            Column("state", STRING_TYPE),
+            Column("geo_id", BIGINT_TYPE),
+            Column("votes", BIGINT_TYPE, nullable=True),
+        ],
+        l1_eviction=TEST_L1_TABLE,
+        delta_files=True,
+    )
+
+
+def _rows(shape: _Shape) -> list[dict[str, Any]]:
+    return [
+        {"state": f"S{state:02d}", "geo_id": state * 1000 + geo, "votes": geo}
+        for state, rows in enumerate(shape.states)
+        for geo in range(rows)
+    ]
+
+
+class _ThreadWaitingSelector(selectors.BaseSelector):
+    """the platform's selector, whose idle waits move the loop's virtual clock instead of passing, except while a
+    thread works for the loop: then it waits for the thread on the real clock, so a thread's work costs no virtual
+    time and the order of a moment's events is the schedule's alone."""
+
+    def __init__(self, loop: _VirtualLoop) -> None:
+        self._inner = selectors.DefaultSelector()
+        self._loop = loop
+
+    def register(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
+        return self._inner.register(fileobj, events, data)
+
+    def unregister(self, fileobj: Any) -> selectors.SelectorKey:
+        return self._inner.unregister(fileobj)
+
+    def modify(self, fileobj: Any, events: int, data: Any = None) -> selectors.SelectorKey:
+        return self._inner.modify(fileobj, events, data)
+
+    def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+        ready = self._inner.select(0)
+        if ready or (timeout is not None and timeout <= 0):
+            return ready
+        if self._loop.threads or timeout is None:
+            # a thread (or the worker process) answers by waking the loop: wait for it, the clock standing still
+            ready = self._inner.select(_REAL_WAIT_SECONDS)
+            if not ready:
+                raise RuntimeError("the loop waited for a thread or worker that never answered: the test is stuck")
+            return ready
+        self._loop.clock += timeout
+        return []
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def get_key(self, fileobj: Any) -> selectors.SelectorKey:
+        return self._inner.get_key(fileobj)
+
+    def get_map(self) -> Any:
+        return self._inner.get_map()
+
+
+class _VirtualLoop(asyncio.SelectorEventLoop):
+    """a selector event loop on a virtual clock that counts the thread work it waits for."""
+
+    def __init__(self) -> None:
+        self.clock = 0.0
+        self.threads = 0
+        super().__init__(selector=_ThreadWaitingSelector(self))
+
+    def time(self) -> float:
+        return self.clock
+
+    def run_in_executor(
+        self, executor: Executor | None, func: Callable[[Unpack[_Args]], _T], *args: Unpack[_Args]
+    ) -> asyncio.Future[_T]:
+        self.threads += 1
+        future = super().run_in_executor(executor, func, *args)
+        future.add_done_callback(self._thread_done)
+        return future
+
+    def _thread_done(self, _: asyncio.Future[Any]) -> None:
+        self.threads -= 1
+
+    async def shutdown_default_executor(self, timeout: float | None = None) -> None:
+        # asyncio.run's bound on joining the executor's threads is a timer: on this clock it would pass at once
+        await super().shutdown_default_executor(timeout=None)
+
+
+@dataclass(frozen=True)
+class _Statement:
+    """a statement the fake L3 answered: its table and its virtual start and end."""
+
+    table: str
+    start: float
+    end: float
+
+
+class _TimedL3(ThreadedDuckDB):
+    """L3 as a DuckDB whose every answer costs its rows' virtual time; keeps each statement's table, start and end."""
+
+    def __init__(self, tables: Mapping[str, _Shape]) -> None:
+        conn = duckdb.connect()
+        for name, shape in tables.items():
+            key = "state, geo_id" if shape.led else "geo_id, state"
+            conn.execute(f"CREATE TABLE {name} (state VARCHAR, geo_id BIGINT, votes BIGINT, PRIMARY KEY ({key}))")
+            conn.register("held", pa.Table.from_pylist(_rows(shape)))
+            conn.execute(f"INSERT INTO {name} SELECT * FROM held")  # noqa: S608 - the test's own names
+            conn.unregister("held")
+        super().__init__(conn)
+        self.statements: list[_Statement] = []
+
+    async def fetch(self, query: str, /, *params: Any) -> list[dict[str, Any]]:
+        if query.startswith("SELECT version()"):
+            return [{"v": "PostgreSQL 16.4"}]
+        return await super().fetch(query, *params)
+
+    async def fetch_arrow(
+        self, query: str, /, *params: Any, types: Mapping[str, Any] | None, size: int | None = None
+    ) -> Any:
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        answer = await super().fetch_arrow(query, *params, types=types, size=size)
+        await asyncio.sleep(max(answer.num_rows, 1) * _ROW_SECONDS)
+        named = re.search(r'FROM\s+"?(\w+)"?', query)
+        assert named is not None, query
+        self.statements.append(_Statement(named.group(1), start, loop.time()))
+        return answer
+
+
+class _Generations:
+    """each table's current generation."""
+
+    def __init__(self, tables: Sequence[str]) -> None:
+        self.tokens = {name: "inc:1" for name in tables}
+
+    async def current(self, table_name: str) -> str:
+        return self.tokens[table_name]
+
+    async def advance(self, table_name: str) -> str | None:
+        raise AssertionError("a rebuild advances nothing")
+
+
+class _Log:
+    """an epoch log of no change."""
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return None
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        return await walk_by_count(self, table_name, after, upto)
+
+
+def _in_flight(statements: Sequence[_Statement], at: float) -> list[_Statement]:
+    return [each for each in statements if each.start <= at < each.end]
+
+
+async def _rebuilt(root: Path) -> _TimedL3:
+    l3 = _TimedL3(_TABLES)
+    workers = ProcessWorkers(workers=1, name="test rebuild schedule")
+    folds = DeltaFolds(
+        root,
+        [FoldedTable.of(_schema(name, shape), scope=_SCOPE if shape.led else None) for name, shape in _TABLES.items()],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        rebuild=_SHAPE,
+    )
+    try:
+        rebuilt = await folds.start(l3, _Generations(list(_TABLES)), changes=_Log(), version=9, page_size=_PAGE)
+        assert sorted(rebuilt) == sorted(_TABLES)
+    finally:
+        await folds.close()
+        await workers.close()
+    return l3
+
+
+def test_the_rebuild_keeps_its_streams_busy_and_reads_a_small_table_first(tmp_path: Path) -> None:
+    """Flips if the rebuild's read leaves streams idle while reads could start (past the list-scheduling bound),
+    queues a small table behind a big table's parts, leaves the biggest table to read alone for longer than one state's
+    read, reads more statements or tables at once than its shape (6 streams, 4 tables), or publishes a row other than
+    L3's."""
+    l3 = asyncio.run(_rebuilt(tmp_path), loop_factory=_VirtualLoop)
+    statements = l3.statements
+    first = min(each.start for each in statements)
+    last = max(each.end for each in statements)
+    moments = sorted({each.start for each in statements})
+    # the longest read no stream can share: one state of a table its state leads, or a page of any other
+    state = max(rows for shape in _TABLES.values() if shape.led for rows in shape.states) * _ROW_SECONDS
+
+    # never past the shape: 6 statements, 4 tables at once
+    assert max(len(_in_flight(statements, at)) for at in moments) <= _SHAPE.streams
+    assert max(len({each.table for each in _in_flight(statements, at)}) for at in moments) <= _SHAPE.tables
+
+    # a tiny table is never queued behind a big table's parts: z_tiny, last in name order, is read before any table
+    # its state leads has ended (the old code: 0.196 s in, behind b_big's and d_mid's parts; now 0.033 s)
+    tiny_end = max(each.end for each in statements if each.table == "z_tiny")
+    big_ends = [
+        max(each.end for each in statements if each.table == name)
+        for name, shape in _TABLES.items()
+        if shape.led and shape.rows > _PAGE * 2
+    ]
+    assert tiny_end < min(big_ends), (tiny_end, big_ends)
+
+    # no stream idles while a read could start: the read ends within the list-scheduling bound (Graham's: the streams'
+    # work shared out, plus the longest read none can share). The old code: 0.436 s against a bound of 0.414 s
+    work = sum(each.end - each.start for each in statements)
+    assert last - first <= work / _SHAPE.streams + state + 1e-9, (last - first, work / _SHAPE.streams, state)
+
+    # the biggest table is not left to read alone at the end: once every other table's read has ended, it reads for
+    # at most one state's read (the old code: 0.208 s alone, its six parts ending one by one)
+    others_end = max(each.end for each in statements if each.table != "y_biggest")
+    assert last - others_end <= state + 1e-9, (last - others_end, state)
+
+    # the same rows as L3's, each table whole
+    manifest = current_full_manifest(tmp_path)
+    assert manifest is not None
+    for name, shape in _TABLES.items():
+        assert sum(held.rows for held in manifest.tables[name].parts) == shape.rows, name

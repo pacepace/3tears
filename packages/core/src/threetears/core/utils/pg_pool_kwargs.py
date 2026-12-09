@@ -1,10 +1,15 @@
 """asyncpg pool kwargs helper + pool-creation logging + startup-timeout wrapper.
 
-single source of truth for shared ``asyncpg.create_pool(...)`` kwargs
-across every 3tears consumer (hub L3 pool, gateway, ``AsyncpgDriver``).
-every ``create_pool`` call site splats :func:`get_pg_pool_kwargs` into
-the call so ``max_inactive_connection_lifetime`` is explicit, env-tunable,
-and never drifts site-by-site.
+single source of truth for shared pool kwargs across every 3tears consumer
+(hub L3 pool, gateway, ``AsyncpgDriver``), and the ONE place a platform pool
+is built: :func:`create_pool_with_startup_timeout`, whose pool
+(:class:`~threetears.core.utils.pg_pool_acquire.BoundedAcquirePool`) bounds the
+wait for a connection that asyncpg's own pool leaves unbounded. no package
+calls ``asyncpg.create_pool`` itself
+(``tests/enforcement/test_pools_are_built_by_the_helper.py``). every call site
+splats :func:`get_pg_pool_kwargs` into the call so
+``max_inactive_connection_lifetime`` is explicit, env-tunable, and never
+drifts site-by-site.
 
 Yugabyte-specific context
 -------------------------
@@ -31,12 +36,14 @@ Usage at a call site
 ::
 
     from threetears.core.utils.pg_pool_kwargs import (
+        create_pool_with_startup_timeout,
         get_pg_pool_kwargs,
         log_pool_created,
     )
 
-    pool = await asyncpg.create_pool(
+    pool = await create_pool_with_startup_timeout(
         dsn,
+        pool_name="l3",
         min_size=..., max_size=...,
         server_settings=..., init=..., connection_class=...,
         **get_pg_pool_kwargs(),
@@ -53,7 +60,7 @@ Usage at a call site
 a call site may pass any kwarg this helper does NOT return alongside the
 splat, which is the ordinary case::
 
-    pool = await asyncpg.create_pool(
+    pool = await create_pool_with_startup_timeout(
         dsn,
         **get_pg_pool_kwargs(),
         command_timeout=5,  # not returned by the helper, so no collision
@@ -67,14 +74,14 @@ with ``command_timeout`` as the worked example, which would have crashed
 pod startup the day this helper grew that key. Override by merging::
 
     kwargs = {**get_pg_pool_kwargs(), "max_inactive_connection_lifetime": 60}
-    pool = await asyncpg.create_pool(dsn, **kwargs)
+    pool = await create_pool_with_startup_timeout(dsn, **kwargs)
 
 Starting a pool inside a budget
 -------------------------------
 
-a service that cannot run without its database starts the pool through
-:func:`create_pool_with_startup_timeout`, which calls ``asyncpg.create_pool``
-itself so it can bound every connect and close what a failed attempt opened::
+every pool starts through :func:`create_pool_with_startup_timeout`, which builds
+the pool ``asyncpg.create_pool`` would (as a ``BoundedAcquirePool``) itself, so it
+can bound every connect and close what a failed attempt opened::
 
     pool = await create_pool_with_startup_timeout(
         dsn,
@@ -110,23 +117,27 @@ Anti-patterns
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import socket
 import ssl
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Final
 from urllib.parse import SplitResult, urlsplit
 
 import asyncpg
 
 from threetears.core.config import (
+    DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS,
     DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS,
     DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS,
     POOL_START_RETRY_FIRST_DELAY_SECONDS,
     POOL_START_RETRY_MAX_DELAY_SECONDS,
 )
 from threetears.core.utils._asyncpg_internals import raised_while_parsing_connect_parameters
+from threetears.core.utils.pg_pool_acquire import BoundedAcquirePool
 from threetears.observe import get_logger
 from threetears.observe.resilience import retry_bounded
 
@@ -168,6 +179,21 @@ _PLATFORM_SERVER_SETTINGS: dict[str, str] = {
     "hnsw.iterative_scan": "relaxed_order",
     "plan_cache_mode": "force_custom_plan",
 }
+
+#: ``asyncpg.create_pool``'s own keyword defaults (``min_size=10``, ``max_size=10``, ``max_queries=50000``,
+#: ``connection_class``, ``record_class``, ...), read off its signature. ``create_pool`` is only
+#: ``return Pool(dsn, <these keywords>, **connect_kwargs)`` (asyncpg 0.32.0 ``pool.py`` 1201-1388), and
+#: ``Pool.__init__`` requires most of them with no default of its own, so
+#: :func:`create_pool_with_startup_timeout` builds its :class:`BoundedAcquirePool` from these under the
+#: caller's own keywords: a pool starts exactly as ``create_pool`` would have started it, and an asyncpg
+#: release that moves a default moves it here too. Read-only: shared by every pool start.
+_CREATE_POOL_DEFAULTS: Final = MappingProxyType(
+    {
+        name: parameter.default
+        for name, parameter in inspect.signature(asyncpg.create_pool).parameters.items()
+        if parameter.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+)
 
 #: env var operators use to tune ``max_inactive_connection_lifetime``
 #: without a code change. verbose on purpose -- it is an operator tuning
@@ -815,6 +841,7 @@ async def create_pool_with_startup_timeout(
     connect_timeout: float | None = None,
     connect: Callable[..., Awaitable[asyncpg.Connection]] | None = None,
     platform_settings: bool = True,
+    acquire_timeout: float | None = DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS,
     **create_pool_kwargs: Any,
 ) -> asyncpg.Pool:
     """start an asyncpg pool, retrying stalled or refused connects, inside one startup budget.
@@ -849,6 +876,15 @@ async def create_pool_with_startup_timeout(
     network's (a driver's own error type) is neither retried nor wrapped: it propagates, after the
     attempt's connections are closed.
 
+    **the pool's wait for a connection is bounded.** the pool is a
+    :class:`~threetears.core.utils.pg_pool_acquire.BoundedAcquirePool`: a wait to get a connection
+    (``pool.acquire()``, and the implicit one inside ``pool.fetch`` / ``execute`` / ``copy_*`` ...) that
+    names no ``timeout=`` of its own is cut off at ``acquire_timeout``, and any wait that runs out raises
+    :class:`~threetears.core.utils.pg_pool_acquire.PoolAcquireTimeoutError` (a ``TimeoutError``), logs one
+    ERROR naming the pool, its ``max_size`` and the connections checked out, and counts one
+    ``threetears_pg_pool_acquire_timeouts_total{pool}``; every wait is one sample of
+    ``threetears_pg_pool_acquire_wait_seconds{pool}``. asyncpg's own default waited for ever.
+
     :param dsn: the PostgreSQL DSN, or ``None`` when ``host`` / ``port`` / ``user`` / ``database``
         are passed as keywords
     :ptype dsn: str | None
@@ -866,6 +902,11 @@ async def create_pool_with_startup_timeout(
         ``server_settings`` (the caller's keys win);
         False for a database the platform does not own
     :ptype platform_settings: bool
+    :param acquire_timeout: the limit in seconds (> 0) on a wait for a connection that names no
+        ``timeout=`` of its own (:data:`~threetears.core.config.DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS`);
+        ``None`` waits without limit, an explicit opt-out its caller says why it needs. a caller's own
+        ``acquire(timeout=...)`` always wins. ``pool_name`` is the metrics' ``pool`` label
+    :ptype acquire_timeout: float | None
     :param create_pool_kwargs: everything else ``asyncpg.create_pool`` takes (``min_size``,
         ``max_size``, ``server_settings``, ``init``, ``connection_class``, the
         :func:`get_pg_pool_kwargs` splat, ...), except ``timeout``, which the wrapper sets
@@ -877,7 +918,8 @@ async def create_pool_with_startup_timeout(
         that does not verify, a host name that does not exist); it names the attempts made
     :raises asyncpg.exceptions.ClientConfigurationError: a connect option asyncpg refuses, as its own
         type with the fixed message
-    :raises ValueError: when the bounds are inconsistent (see :func:`resolve_pool_connect_timeout`);
+    :raises ValueError: when the bounds are inconsistent (see :func:`resolve_pool_connect_timeout`) or
+        ``acquire_timeout`` is not positive;
         a DSN asyncpg cannot parse, with the fixed message; or a ``ValueError`` from anywhere else
         (a bad ``command_timeout``, a pool shape, a hook, ``init``), as itself
     :raises TypeError: when ``create_pool_kwargs`` carries ``timeout``
@@ -896,7 +938,7 @@ async def create_pool_with_startup_timeout(
     identity = _pool_identity(dsn, create_pool_kwargs)
     client_target = _keyword_target(create_pool_kwargs)
     # passed only when given: a caller naming ``host`` / ``port`` / ... starts the pool exactly as
-    # its own ``asyncpg.create_pool`` call did.
+    # its own ``asyncpg.create_pool`` call did. asyncpg hands it to every connect as a keyword.
     dsn_argument: dict[str, str] = {} if dsn is None else {"dsn": dsn}
     progress = _PoolStartProgress()
     started_at = time.monotonic()
@@ -904,8 +946,18 @@ async def create_pool_with_startup_timeout(
     async def attempt() -> asyncpg.Pool:
         progress.attempts += 1
         connections = _AttemptConnections(opener)
-        initialising = asyncpg.create_pool(
-            **dsn_argument, connect=connections.connect, timeout=per_connect, **create_pool_kwargs
+        # what ``asyncpg.create_pool`` builds (``Pool(<its keywords>, **connect_kwargs)``), as the
+        # bounded-acquire class: asyncpg's own defaults under the caller's keywords
+        initialising = BoundedAcquirePool(
+            pool_name=pool_name,
+            acquire_timeout=acquire_timeout,
+            **{
+                **_CREATE_POOL_DEFAULTS,
+                **dsn_argument,
+                **create_pool_kwargs,
+                "connect": connections.connect,
+                "timeout": per_connect,
+            },
         )
         started = False
         progress.attempt_in_flight = True
@@ -1060,6 +1112,7 @@ async def create_pool_with_startup_timeout(
 
 __all__ = [
     "DEFAULT_MAX_INACTIVE_LIFETIME_SECONDS",
+    "DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS",
     "DEFAULT_POOL_CONNECT_TIMEOUT_SECONDS",
     "DEFAULT_POOL_STARTUP_TIMEOUT_SECONDS",
     "ENV_MAX_INACTIVE_LIFETIME",
