@@ -720,6 +720,8 @@ module = [
     "threetears.core.backends.arrow_reply",
     # and a copy's rows sent as Arrow
     "threetears.core.backends.arrow_copy",
+    # and the distinct scopes of a column, matched in Arrow
+    "threetears.core.arrow_distinct",
     "threetears.core.backends.sql",
     # and a DuckDB read answered as Arrow (ThreadedDuckDB / InlineDuckDB fetch_arrow)
     "threetears.core.keyed.threaded",
@@ -788,6 +790,7 @@ module = [
     "packages.core.tests.unit.collections.copy_hooks",
     "packages.core.tests.unit.collections.pass_bound_world",
     "packages.core.tests.unit.collections.test_copy_parts",
+    "packages.core.tests.unit.collections.test_copy_page_bytes",
     "packages.core.tests.unit.collections.test_shared_copy",
     "packages.core.tests.unit.collections.test_keyed_parts",
     "packages.core.tests.unit.collections.test_keyed_prefix_reads",
