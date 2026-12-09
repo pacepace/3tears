@@ -58,6 +58,15 @@
 # callers.
 
 [[release]]
+version = "0.96.7"
+since = "v0.96.6"
+summary = """
+A nats fix only: the client's reply routes are dropped when a request is handed on, answered or unsubscribed, and
+aged out when never answered. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.96.6"
 since = "v0.96.5"
 summary = """
