@@ -118,6 +118,7 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "loop_timing and not integration and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
+uncacheable = "a wall-clock or CPU bound: its verdict measures how quiet the host was, which no tree or input keys, so a result is never reused"
 
 [suites.loop_timing.areas]
 evals = ["packages/evals/**"]
@@ -325,6 +326,7 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
+uncacheable = "a wall-clock or CPU bound: its verdict measures how quiet the host was, which no tree or input keys, so a result is never reused"
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1" }
 
 [suites.integration_timing.areas]
@@ -412,6 +414,7 @@ adapter = "pytest"
 command = ["uv", "run", "--frozen", "pytest", "-m", "integration and loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 exclusive = true
+uncacheable = "a wall-clock or CPU bound: its verdict measures how quiet the host was, which no tree or input keys, so a result is never reused"
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1", THREETEARS_TEST_ENGINE = "yugabyte" }
 
 [suites.integration_yugabyte_timing.areas]

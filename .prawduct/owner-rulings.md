@@ -5,6 +5,12 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-09.** Asked whether to decline caching for the `loop_timing` suite, whose verdict measures the host rather
+than the code, the owner said "yes to all". Landed in `.testament.toml` as `uncacheable` on the three exclusive timing
+suites (`loop_timing`, and `integration_timing` / `integration_yugabyte_timing`, which run the same `loop_timing`-marked
+tests over the integration services), held by `tests/enforcement/test_exclusive_suites_are_loop_timing.py`. The same
+answer approved filing testament's per-test clock and entropy pin as a testament issue, in place of a 3tears package.
+
 **2026-12-03.** On the five items left after phase 0 and phase 1 were built: "Yes to all". (1) Open the phase-0 PR
 (`chore/test-cacheability`) now. (2) Confirmed: every package that reads through `threetears.ambient` declares
 `3tears-ambient` in its dependency floor, and `ambient.real_now()` is the standard's one exception route, for an instant

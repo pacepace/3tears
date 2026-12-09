@@ -261,7 +261,10 @@ serving an earlier passing result on the same tree. Every difference from the sh
   with rather than replacing it, and the same `unit (testament pool)` job then runs
   `./scripts/ci-unit-pool.sh run loop_timing`: `testament run --suite loop_timing --fresh
   --no-cache --no-fallback`, every package's and `tests/`' loop_timing tests, each batch alone on a
-  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It runs after
+  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. The three timing suites
+  (`loop_timing`, `integration_timing`, `integration_yugabyte_timing`) also decline caching whole
+  (`uncacheable`): a verdict measures how quiet the host was, which no tree keys, so testament never reuses
+  one, even on a run without `--no-cache`. It runs after
   a unit verdict, passed or failed, so one failure does not hide the other; when the pool is lost
   during the unit run it is skipped, since the shards run these tests in `rest`.
   Why not GitHub's runner (2026-11-30): the tests are calibrated for a quiet host, and on GitHub's

@@ -1,4 +1,5 @@
-"""every exclusive suite of ``.testament.toml`` runs ``loop_timing`` tests and only those, and every shared suite none.
+"""every exclusive suite of ``.testament.toml`` runs ``loop_timing`` tests and only those, and declines caching whole;
+every shared suite runs none.
 
 The loop-stall guard (``threetears.core.testing.loop_stall``) knows a test runs alone on its runner by its
 ``loop_timing`` marker: such a test is held to exactly 0.25 s of loop-thread CPU a turn, a test of a shared suite to
@@ -36,3 +37,15 @@ def test_exclusive_suites_select_loop_timing_and_shared_suites_deselect_it() -> 
         if _selects_loop_timing(suite["command"]) is not bool(suite.get("exclusive"))
     ]
     assert not wrong, "suites whose isolation and loop_timing selection disagree:\n  " + "\n  ".join(wrong)
+
+
+def test_exclusive_suites_are_declared_uncacheable() -> None:
+    """Flips if an exclusive suite does not decline caching whole (``uncacheable = "<why>"``). Its verdict measures how
+    quiet the host was, which no tree or input keys, so a reused result would vouch for a measurement nobody took."""
+    suites = tomllib.loads(_MANIFEST.read_text())["suites"]
+    undeclared = [
+        name
+        for name, suite in suites.items()
+        if suite.get("exclusive") and not (isinstance(suite.get("uncacheable"), str) and suite["uncacheable"].strip())
+    ]
+    assert not undeclared, "exclusive suites that do not decline caching whole: " + ", ".join(undeclared)
