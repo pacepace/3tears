@@ -50,7 +50,13 @@ what it proves today.
 **Out of scope:** the evals long poles (their own plan on the evals line); tests on other people's branches
 (`test_shared_arrow_worker_heap.py`, not on develop).
 
-**Decisions made mid-build:** (none yet)
+**Decisions made mid-build:**
+- Owner, 2026-12-09: "for the ones targeting core develop, please go ahead and open a PR but do not merge it, wait for
+  maintainer. Write a good description with evidence of the test improvements delivered. advise on whether it's a
+  minor or fix release." So this branch gets a PR into develop once integrated, reviewed and green; the description
+  carries before/after pool timings per test with run ids; the release advice (minor if any public API grows, per
+  `test_api_growth_requires_a_minor_bump.py`, else a fix release) goes in the PR and to the owner. The evals branch is
+  not part of this ask.
 
 **Level:** Medium: test and enforcement-walker changes across two packages, no API change intended.
 
