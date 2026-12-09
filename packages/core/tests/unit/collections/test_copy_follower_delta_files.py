@@ -55,7 +55,7 @@ from prometheus_client import REGISTRY  # noqa: E402
 from threetears.core.cache.duckdb import DuckDBBackend  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
-from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
+from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettled  # noqa: E402
 import threetears.core.arrow_keys as arrow_keys  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
@@ -2778,8 +2778,10 @@ def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower],
 
 
 async def _held_world(volume: Path) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
-    """a copy current at L3's ``_HELD_ROWS`` rows of VA and none of IL."""
-    world = _world()
+    """a copy current at L3's ``_LOOP_ROWS`` rows of VA and none of IL, paging as the copy does by default: each page
+    is some ten DuckDB statements, and at the 50 keys a page of the small tests these tests' millions of keys made tens
+    of thousands of pages, which were their time, not what they prove. A 100,000-key commit is still a hundred pages."""
+    world = _world(page_size=DEFAULT_PAGE_SIZE)
     l3, log, _lock, _backend, follower = world
     await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(5)])
     await follower.warm()
@@ -2892,6 +2894,44 @@ async def test_changes_held_in_their_files_apply_in_epoch_order_once_the_write_e
         assert cursor.execute(
             f"SELECT votes, note FROM {_TABLE} WHERE state = 'VA' AND geo_id = 1"  # noqa: S608
         ).fetchone() == (40, "late")
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
+async def test_a_take_makes_the_keys_its_records_list_off_the_loop(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a take of changes held in their files makes the keys their records list into Arrow on the event loop:
+    it reads every record it takes in one turn, and ten records of 100,000 keys made 1,000,000 keys in that turn (one
+    of the long turns the held-cap tests failed the loop-stall guard on, 2026-12-09). The keys are made on a thread,
+    every record's, and the changes apply."""
+    on_loop: list[bool] = []
+    made = delta_files.text_key_batch
+
+    def counted(keys: Sequence[Sequence[str]]) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+        return made(keys)
+
+    monkeypatch.setattr(copy_follower, "text_key_batch", counted)
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    lock.held = frozenset({"state:VA"})
+    for n, geo in enumerate((1, 2)):
+        file = _save(_volume, f"w{n}", ("rows", [_row("VA", geo, 50 + n, None, _LATER)], ["state", "geo_id", "votes"]))
+        l3.update(("VA", geo), votes=50 + n)
+        log.commit([("VA", geo)], delta_file=file)
+        await follower.catch_up()
+    assert follower.status().held_files == {_TABLE: 2}
+    lock.held = None
+    lock.commit("state:VA")
+    assert await follower.catch_up()
+    assert on_loop == [False, False], on_loop
     assert await _same_now(backend, l3)
     assert l3.statements == 0
 

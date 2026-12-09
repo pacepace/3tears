@@ -47,6 +47,7 @@ from threetears.core.collections import CollectionRegistry  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections.change_notes import NotedKeysCursor, NotedKeysPage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
+from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS, heard_scopes_job  # noqa: E402
 from threetears.core.collections.copy_follower import (  # noqa: E402
@@ -104,6 +105,11 @@ _COLUMNS = (
 )
 _NAMES = tuple(column.name for column in _COLUMNS)
 _TYPES = rail_arrow_types(_COLUMNS)
+
+#: the page a pass stages in a test of 100,000-key commits: the copy's own default. Each page is some ten DuckDB
+#: statements; at 50 keys a page such a test made some 20 times the copy's statements (tens of thousands of pages), and
+#: they, not what it proves, were its time. Its pages are still many: a 100,000-key commit is a hundred of them
+_VOLUME_PAGE = DEFAULT_PAGE_SIZE
 
 _OPENED: list[Callable[[], None]] = []
 
@@ -336,9 +342,12 @@ class _World:
         fulls: VolumeFulls | None = None,
         recreate: Any = None,
         shared: bool = False,
+        page_size: int = 50,
     ) -> None:
         """``shared``: the copy is the copy's worker backend (``copy_stages.SharedCopyStages``: each change applied in
-        its apply worker, a reload staged in its reload worker), not the in-process DuckDB published as shared Arrow."""
+        its apply worker, a reload staged in its reload worker), not the in-process DuckDB published as shared Arrow.
+        ``page_size``: the keys a page of a pass stages (and an L3 read reads); 50 makes a small test's pass page, and a
+        test of 100,000-key commits takes the copy's own default (:data:`_VOLUME_PAGE`)."""
         self.volume = volume
         self.l3, self.log, self.lock = _L3(), _Log(), _Scopes()
         tables = [_followed(_RESET), _followed(_OTHER), _followed(_PLAIN)]
@@ -366,7 +375,7 @@ class _World:
             settled=self.lock.settled,
             generation=self.log.current,
             changes=self.log,
-            page_size=50,
+            page_size=page_size,
             stamp_table="scope_epochs",
             fulls=fulls or VolumeFulls(volume, [_followed(_RESET), _followed(_OTHER)], poll_seconds=0.01),
             beats=beats,
@@ -3332,7 +3341,7 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
     wait for a full, no ask for one; the copy ends equal to L3 with no L3 statement. Today's state, local run 15
     (2026-12-07): all 9 trips came 0-22 s into a wait with 518k-1.58M counted, at most 122k heard during any wait."""
     asks = _JoinAsks()
-    world = _World(_volume, recreate=asks)
+    world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
     file = await _backlog_then_a_load(world)
     await _heard_while_waiting(world, 100_000)
     assert _RESET not in world.follower.status().waiting_for_full, world.follower.status().waiting_for_full
@@ -3364,7 +3373,7 @@ async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(_vo
     keys heard after the load's wait began pass HELD_WHILE_WAITING_CAP (500,000), and the table stops holding and waits
     for the writer's full of the states it forgot, as before."""
     asks = _JoinAsks()
-    world = _World(_volume, recreate=asks)
+    world = _World(_volume, recreate=asks, page_size=_VOLUME_PAGE)
     await _backlog_then_a_load(world)
     await _heard_while_waiting(world, 600_000)
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
@@ -4606,7 +4615,7 @@ async def test_files_held_past_the_full_are_read_a_pass_bound_at_a_time_in_epoch
     run 15 (2026-12-07): a table waited 17 min while some 3.8M of its rows were written, fulls 9-11 min apart."""
     monkeypatch.setattr(copy_follower, "HELD_WHILE_WAITING_CAP", 3)
     bound = copy_follower.PASS_STAGE_KEYS
-    world = _World(_volume, recreate=_JoinAsks())
+    world = _World(_volume, recreate=_JoinAsks(), page_size=_VOLUME_PAGE)
     await _past_cap(world)
     epochs: list[str] = []
     va: list[tuple[str, int, int]] = []
