@@ -30,6 +30,7 @@ read back), never on entries built by hand:
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import math
 import random
@@ -41,6 +42,7 @@ from typing import Any, cast, get_args
 import pytest
 
 from packages.evals.tests.caveat_pins import CASE_DIRS, PINS, read_fixture, built_inputs, caveat_reads, stored_inputs
+from packages.evals.tests.simulation_support import Draws, SeededDraws
 from threetears.evals.actions.engine import eval_catalogue
 from threetears.evals.analysis import answer, caveats, costs, criteria, per_input, stats
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
@@ -93,9 +95,16 @@ _INPUTS: dict[str, ReportInput] = {}
 
 def _inputs() -> dict[str, ReportInput]:
     if not _INPUTS:
-        _INPUTS.update(stored_inputs())
+        _INPUTS.update(_stored_inputs())
         _INPUTS.update(built_inputs())
     return _INPUTS
+
+
+@functools.cache
+def _stored_inputs() -> dict[str, ReportInput]:
+    """Every stored input a fixture holds, read once per process: a test that reads only these does not wait on the
+    hot-path campaigns every built input assembles."""
+    return dict(stored_inputs())
 
 
 def _case_bundle(name: str) -> CampaignBundle:
@@ -156,7 +165,7 @@ def _every_state() -> Iterator[tuple[str, str, str | None]]:
 def test_a_reading_in_each_state_raises_one_caveat_with_its_class_reach_state_and_reason(
     state: ReadingState, reason: Reason, coordinate: Coordinate | None
 ) -> None:
-    stored = _inputs()["stored:report_inputs/r4/input.json"]
+    stored = _stored_inputs()["stored:report_inputs/r4/input.json"]
     contrast = stored.contrasts[0]
     held = stored.model_copy(
         update={
@@ -990,7 +999,7 @@ def test_a_first_screen_showing_a_percentile_s_point_estimate_offers_no_act_that
     """On a stored input's own first screen, read through the list, the class E reason shown is a gate cleared on a
     95th percentile, which the engine states no interval for at any size: the step says no added case gives it one,
     and offers no launch."""
-    stored = _inputs()["stored:report_inputs/r2/input.json"]
+    stored = _stored_inputs()["stored:report_inputs/r2/input.json"]
     value = screen(stored, caveat_list(stored))
     by_id = {caveat.id: caveat for caveat in caveat_list(stored)}
 
@@ -1006,13 +1015,13 @@ def test_a_first_screen_showing_a_percentile_s_point_estimate_offers_no_act_that
 
 
 def test_a_gate_cleared_exactly_on_its_line_reads_no_size() -> None:
-    held = _inputs()["stored:report_inputs/r1/input.json"]
+    held = _stored_inputs()["stored:report_inputs/r1/input.json"]
     borderline = next(caveat for caveat in caveat_list(held) if caveat.kind == "borderline")
     assert plan_of(held, borderline) == Plan(unsized="on_the_line"), "an arm reads 90 against a gate at 90"
 
 
 def test_a_figure_with_too_few_cases_is_sized_to_the_floor_and_one_where_every_case_read_alike_is_not() -> None:
-    stored = _inputs()["stored:report_inputs/r4/input.json"]
+    stored = _stored_inputs()["stored:report_inputs/r4/input.json"]
     for reason, cases, plan in (
         ("too_few", 3, Plan(2)),
         ("too_few", None, Plan(unsized="no_count")),
@@ -1038,7 +1047,7 @@ _SEED, _TOLERANCE = 20261115, 0.025
 _GATE, _GATED, _GATE_TASK = "trouble.resolves", "atlas-m", "trouble"
 
 
-def _standardized(rng: random.Random, count: int, mean: float, spread: float) -> list[float]:
+def _standardized(rng: Draws, count: int, mean: float, spread: float) -> list[float]:
     """``count`` values whose mean and sample spread are exactly ``mean`` and ``spread``: today's cases, read as the
     truth a simulation draws new cases from."""
     drawn = [rng.gauss(0.0, 1.0) for _ in range(count)]
@@ -1051,7 +1060,7 @@ def _gate_input(values: list[float]) -> ReportInput:
     """r1 with the gated arm's figure on the gate read from ``values`` by the pipeline's own mean interval (its
     clustered standard error and :func:`~threetears.evals.analysis.stats.mean_interval`, at the table's 95%), and the
     other survivor's figure cleared, so the borderline caveat is that arm's alone."""
-    held = _inputs()["stored:report_inputs/r1/input.json"]
+    held = _stored_inputs()["stored:report_inputs/r1/input.json"]
     count = len(values)
     mean = sum(values) / count
     sem = stats.clustered_standard_error(values, list(range(count)))
@@ -1087,7 +1096,7 @@ def test_a_borderline_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s
     whole planned size lifts it in 80.5% (held within 2.5 points of 80%). Sized one-sided as before (z = 1.645 +
     0.842, 256 cases to add, not 373), the fresh design lifted it in 69.1% and the pooled one in 77.4%, which both
     bounds refuse."""
-    rng = random.Random(_SEED)
+    rng = SeededDraws(_SEED)
     today = _standardized(rng, 180, 93.0, 25.0)
     held = _gate_input(today)
     caveat = next(entry for entry in implied(held) if entry.id == f"borderline:{_GATE}")
@@ -1224,7 +1233,7 @@ def test_a_gate_cleared_on_a_point_estimate_is_sized_to_the_floor_or_says_no_cas
     """A mean read from fewer cases than the floor where its interval is first stated is sized to that floor and
     launched as that many new cases; a percentile, or a mean read from that many that still states none, gains no
     interval from more cases, so its step takes no action and says so."""
-    held = _inputs()["stored:report_inputs/r1/input.json"]
+    held = _stored_inputs()["stored:report_inputs/r1/input.json"]
     tasks = []
     for task in held.tasks:
         if task.id == _GATE_TASK:
@@ -1281,7 +1290,7 @@ def test_every_case_reading_alike_states_no_size_and_offers_nothing_to_repeat() 
             "cases": 20,
         }
     )
-    step = caveat_step(entry, plan=plan_of(_inputs()["stored:report_inputs/r4/input.json"], entry))
+    step = caveat_step(entry, plan=plan_of(_stored_inputs()["stored:report_inputs/r4/input.json"], entry))
     assert (step.remedy, step.unsized, step.planned_cases) == ("add_cases", "no_spread", None)
     assert (step.action, step.calls, step.declared_look, step.spends) == (None, [], False, False)
 
@@ -1343,7 +1352,7 @@ def test_a_late_criterion_is_confirmed_in_a_new_campaign_never_by_re_running_its
 
 
 def test_three_coordinates_split_on_one_reading_raise_three_caveats_under_three_ids() -> None:
-    stored = _inputs()["stored:report_inputs/r4/input.json"]
+    stored = _stored_inputs()["stored:report_inputs/r4/input.json"]
     arm = stored.arms[-1].model_copy(
         update={"identity": ArmIdentity(served_model="split", template="split", rig="split")}
     )
@@ -1356,7 +1365,7 @@ def test_three_coordinates_split_on_one_reading_raise_three_caveats_under_three_
 
 def test_one_short_run_stated_on_two_arms_is_one_caveat_holding_both_never_one_dropped() -> None:
     """A short run stated once per arm it ran is one caveat naming both arms and the run, its reach judged on both."""
-    stored = _inputs()["stored:report_inputs/r4/input.json"]
+    stored = _stored_inputs()["stored:report_inputs/r4/input.json"]
     first, second = stored.arms[0].id, stored.arms[1].id
     runs = [ShortRun(run="run-9", arm=arm, note="lost two trials") for arm in (first, second)]
     held = stored.model_copy(
@@ -1375,7 +1384,7 @@ def test_one_short_run_stated_on_two_arms_is_one_caveat_holding_both_never_one_d
 def test_one_id_stated_on_two_aspects_is_one_caveat_holding_both_never_one_dropped() -> None:
     """Two late floors under one key, each on its own aspect, are one caveat (the id a report document names it by)
     that names both readings; and no fixture's list holds an id twice."""
-    stored = _inputs()["stored:report_inputs/r4/input.json"]
+    stored = _stored_inputs()["stored:report_inputs/r4/input.json"]
     aspect = stored.aspects[0].id
     floors = [
         LateCriterion(criterion="floor", name="twice", set_at="2026-11-01", aspect=aspect, reading=reading)
