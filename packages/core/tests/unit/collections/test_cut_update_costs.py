@@ -12,7 +12,7 @@ from typing import Any, Final
 
 import pytest
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.request_timing import note_round_trip
+from threetears.core.request_timing import note_round_trip
 from threetears.core.collections.cut_update_costs import (
     CutUpdateCosts,
     L3ReadWhileMakingError,

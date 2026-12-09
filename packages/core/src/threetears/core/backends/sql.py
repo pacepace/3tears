@@ -46,13 +46,13 @@ from threetears.interfaces.keyed.rows import DeclaredKey, KeyValues
 from threetears.observe import get_logger, slow_path
 
 import threetears.core.backends.schema_sql as schema_sql
+from threetears.core.arrow_distinct import distinct_scopes
 from threetears.core.backends.arrow_copy import (
     NO_JSON_VECTOR_DOOR,
     ArrowWriteDoorClosedError,
     arrow_copy_available,
     column_max,
     column_min,
-    distinct_scopes,
     planned_write_table,
     text_cast_type,
     write_type,
@@ -317,7 +317,7 @@ def _versions(schema: Any) -> RowEpoch | None:
 
 def _touched(declared: RowEpoch | None, values: Any, s_min: int | None, s_max: int | None) -> StampedScopes | None:
     """what a versioned write's rows touch (``stamped_send``): the distinct scopes of their scope column ``values``
-    (:func:`~threetears.core.backends.arrow_copy.distinct_scopes`, by Arrow) and their stamps. None for a write of any
+    (:func:`~threetears.core.arrow_distinct.distinct_scopes`, by Arrow) and their stamps. None for a write of any
     other table, or one that stamps nothing. Pure, for the building thread.
 
     :param declared: the table's declaration, when versioned (:func:`_versions`)

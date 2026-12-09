@@ -75,7 +75,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final
 
-from threetears.core.backends.request_timing import RequestTimings, timing_requests
+from threetears.core.request_timing import RequestTimings, timing_requests
 from threetears.core.collections.moved_keys import JobPool, KeysVerdict, MovedKeys, WaitReason, moved_keys_job
 from threetears.core.collections.moved_rows import MovedRows, cut_rows_job
 from threetears.core.frozen_state import EMPTY, frozen

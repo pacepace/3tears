@@ -21,7 +21,9 @@ from threetears.nats.errors import RequestTimeoutError
 from threetears.core.backends import nats_proxy
 from threetears.core.backends.arrow_copy import COPY_ARROW_FIELD, copy_rows_arrow
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
-from threetears.core.backends.request_timing import timing_requests
+import threetears.core.backends.request_timing as old_request_timing
+from threetears.core import request_timing
+from threetears.core.request_timing import timing_requests
 from threetears.core.exceptions import DataLayerUnavailableError
 
 _TX_ID = "019d9a00-0000-7000-8000-000000000000"
@@ -154,3 +156,13 @@ async def test_a_timing_inside_another_adds_to_both_and_none_open_keeps_nothing(
     assert outer.round_trips == 3
     assert outer.round_trip_s >= inner.round_trip_s
     assert outer.encode_s >= inner.encode_s > 0
+
+
+def test_the_old_path_reexports_the_moved_counter_as_the_same_objects() -> None:
+    """Flips if ``threetears.core.backends.request_timing`` stops re-exporting every name of the counter's new home
+    (``threetears.core.request_timing``, 0.97.0) as the very same object: code importing the old path (the hub, an
+    older consumer) would get a second counter, and a timing it opens would hear no request the handle notes."""
+    old = old_request_timing
+    assert old.__all__ == request_timing.__all__
+    for name in request_timing.__all__:
+        assert getattr(old, name) is getattr(request_timing, name), name

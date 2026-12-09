@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the request timing counter and `distinct_scopes` move out of `threetears.core.backends`
+
+Neither touches a backend, and a consumer's "no L3 in this code" gate treats all of `threetears.core.backends` as L3
+access, so both read there as L3 reads. Their new homes:
+
+- `threetears.core.request_timing` (was `threetears.core.backends.request_timing`): `RequestTimings`,
+  `timing_requests`, `note_round_trip`, `built_here`, `timed_build`, `clock`. A per-task counter the L3 handle writes
+  into; it sends nothing.
+- `threetears.core.arrow_distinct.distinct_scopes` (was `threetears.core.backends.arrow_copy.distinct_scopes`): the
+  distinct values of a column as sorted text, by Arrow. Imports without pyarrow, as before.
+
+Behaviour is unchanged. The old paths re-export every moved name as the same object, so a timing opened through
+either path counts the same requests.
+
+**Consumers (the reports product, the hub):** nothing breaks. Import from the new homes; the old paths go in a later
+release, once nothing imports them. Reports' file making must import from the new homes for its no-L3 gate to pass,
+so that reports change ships with or after the 3tears release that holds this one.
+
 ### core: `read_spans` takes a group's spans disjoint and refuses overlapping ones
 
 `keep_record.read_spans` no longer deduplicates the decisions it reads. Before, it hashed every column of every row
