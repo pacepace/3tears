@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import signal
 import subprocess
@@ -234,6 +235,14 @@ class TestPlainData:
     async def test_an_answer_that_is_an_object_is_refused(self, workers: ProcessWorkers) -> None:
         with pytest.raises(TypeError, match="answer of _an_object"):
             await workers.run(_an_object)
+
+    async def test_a_partial_job_s_object_argument_is_refused_naming_the_job_it_wraps(
+        self, workers: ProcessWorkers
+    ) -> None:
+        """Flips if a ``functools.partial`` job's refusal reads the partial's ``__qualname__`` (it has none): the
+        caller then meets an ``AttributeError`` rather than the refusal naming the function the partial wraps."""
+        with pytest.raises(TypeError, match="arguments of _pid_and"):
+            await workers.run(functools.partial(_pid_and), object())
 
 
 class TestWhereItRuns:

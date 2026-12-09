@@ -755,7 +755,7 @@ def _plain_call(job: Callable[..., Any], args: tuple[Any, ...]) -> Any:
     :raises TypeError: when the answer is not plain data
     """
     answer = job(*args)
-    require_plain(answer, what=f"the answer of {job.__qualname__}")
+    require_plain(answer, what=f"the answer of {job_name(job)}")
     return answer
 
 
@@ -880,7 +880,7 @@ class ProcessWorkers:
         :raises BrokenProcessPool: when its worker died (the pool is replaced at the next job)
         :raises Exception: what the job raised, carrying its cost (:func:`job_cost`)
         """
-        require_plain(args, what=f"the arguments of {job.__qualname__}")
+        require_plain(args, what=f"the arguments of {job_name(job)}")
         if not inline:
             [costed] = await self.run_each_costed(job, [args])
             return costed
@@ -931,7 +931,7 @@ class ProcessWorkers:
         :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
         :raises Exception: what a run raised
         """
-        sent = sum(require_plain(args, what=f"the arguments of {job.__qualname__}") for args in argument_sets)
+        sent = sum(require_plain(args, what=f"the arguments of {job_name(job)}") for args in argument_sets)
         if not argument_sets:
             return []
         self._in_flight_jobs += len(argument_sets)
@@ -980,7 +980,7 @@ class ProcessWorkers:
             self._broken = True
             # the executor's own words name no pool and no job: the caller's error says which, and where the cause is
             raise BrokenProcessPool(
-                f"a worker process of the {self._name!r} pool died running {job.__qualname__} (killed, or a crash in "
+                f"a worker process of the {self._name!r} pool died running {job_name(job)} (killed, or a crash in "
                 "native code: its stderr holds the fault's traceback); the pool is replaced at the next job"
             ) from error
 
