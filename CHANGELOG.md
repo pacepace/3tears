@@ -27,6 +27,22 @@ its own range from its listing. A pass never creates the key, nor merges over a 
 to the one read per set, it calls `check_full` under each full's claim before reading the full's rows, and
 `settle_set` once a report set after each move that wrote a full.
 
+### core: a delta-list read that lands on a writer's round reads the list's tail once more instead of `list_behind_log`
+
+The list's writer writes a round's entries, then its reach file; a reader reads the blocks, then the reach file. A
+reader whose block read came before a round and whose reach read came after it saw a reach past its entries,
+distrusted it, and walked the log from the list's old end. Once retention had let that end go, it was answered
+`list_behind_log`, final, though the round's entries were on the volume (replay 1209b: a cut's keyed read alternated
+between read and `KeyedTableFailedError` on one unchanged position, each failure right after new records).
+
+Now, when the reach names an entry past what the reader's blocks held, `delta_file_ranges_at`, `delta_list_listed`
+and `delta_list_position` read the list's tail again, once, by block number (the head, for a position), and trust the
+reach if that read reaches it. A reach still ahead after that is not trusted, as before, and every other
+`list_behind_log` stays final. No timer, no loop: one more read of the blocks from where the list ended (or one more head search), in that case only.
+
+**Consumers (the reports product):** nothing to change. A read that raced a list round now answers complete where it
+was answered `list_behind_log`; the pod's `_said_written` no longer raises `KeyedTableFailedError` for it.
+
 ### core: the request timing counter and `distinct_scopes` move out of `threetears.core.backends`
 
 Neither touches a backend, and a consumer's "no L3 in this code" gate treats all of `threetears.core.backends` as L3

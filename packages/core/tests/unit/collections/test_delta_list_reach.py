@@ -29,10 +29,13 @@ import pytest
 
 pa = pytest.importorskip("pyarrow")
 
+from threetears.core.collections import delta_list  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     DeltaListPosition,
+    _read_reach,
+    _record_reach_job,
     append_delta_list_job,
     delta_file_ranges_at,
     delta_list_entry,
@@ -440,9 +443,106 @@ async def test_a_list_an_older_fold_wrote_reads_as_before_and_an_older_reader_ne
     await folds.close()
 
 
+class _Here(ProcessWorkers):
+    """the reader's workers, every job run on the test's own thread (the pool's ``inline``, its plain-data checks kept),
+    so a step put between the job's two reads runs inside the job, exactly where the writer's can land."""
+
+    def __init__(self) -> None:
+        super().__init__(workers=1, name="test delta list reach, here")
+
+    async def run_costed(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> tuple[Any, JobCost]:
+        return await super().run_costed(job, *args, inline=True)
+
+
+def _writer_between_the_reads(monkeypatch: pytest.MonkeyPatch, write: Callable[[], None]) -> list[str]:
+    """``write`` runs once, just before the reader's first read of the writer's reach file: after its read of the
+    list's blocks, as a writer on another worker lands there. The reach is then read as the code reads it. Answers the
+    reads of the reach file, in order, each named by when it came (``after the writer``)."""
+    real = _read_reach
+    reads: list[str] = []
+
+    def between(directory: Path, incarnation: str) -> tuple[str, int] | None:
+        if not reads:
+            write()
+        reads.append("after the writer")
+        return real(directory, incarnation)
+
+    monkeypatch.setattr(delta_list, "_read_reach", between)
+    return reads
+
+
+def _quiet_list_then_a_round_between_the_reads(root: Path) -> tuple[_Log, str, Callable[[], None]]:
+    """a quiet table listed at position 1, its point recorded past it; then the writer's next round, ready to run: a
+    record of the table and the log moved on, written as the fold writes them (its entry, then its point,
+    ``DeltaFolds._advance_list`` then ``_record_reaches``). Retention has let go of the list's old end, not the new
+    record. Answers the log, the reader's token, and the round."""
+    log = _Log()
+    token = log.commit(_QUIET, f"{_QUIET}/v1-a1.arrow")
+    as_the_pool(append_delta_list_job, str(root), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
+    log.others(4)
+    as_the_pool(_record_reach_job, str(root), ((_QUIET, _INC, f"{_INC}:{log.seq}", 1),))
+    old_head = log.seq
+    late = log.commit(_QUIET, f"{_QUIET}/v2-a2.arrow")
+    log.others(2)
+    log.age_out(through=old_head)  # the list's old end (and its old point) left the log; the new record is held
+
+    def round_() -> None:
+        entry = delta_list_entry(2, log.records[int(late.rpartition(":")[2])])
+        as_the_pool(append_delta_list_job, str(root), _QUIET, _INC, f"{_INC}:0", (entry,))
+        as_the_pool(_record_reach_job, str(root), ((_QUIET, _INC, f"{_INC}:{log.seq}", 2),))
+
+    return log, token, round_
+
+
+async def test_a_reader_that_sees_the_list_before_a_round_and_its_point_after_reads_the_round_s_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a reader whose read of the list's blocks came before the writer's round and whose read of the point
+    came after it (the point names an entry this reader's blocks did not hold) is answered ``list_behind_log``, final,
+    though the round's entry is on the volume: it reads the list's tail again, once, by block number, and reads on.
+    (Replay 1209b, Cause B: a cut's keyed read alternated between read and ``list_behind_log`` on one unchanged
+    position, each failure right after new records.)"""
+    log, token, round_ = _quiet_list_then_a_round_between_the_reads(tmp_path)
+    head = f"{_INC}:{log.seq}"
+    here = _Here()
+    try:
+        reads = _writer_between_the_reads(monkeypatch, round_)
+        raced = await _range(log, tmp_path, here, _QUIET, DeltaListPosition(token, 1), head)
+        assert reads, "the reader read the point after the writer's round"
+        assert (raced.span.outcome, raced.span.reason) == ("complete", None), raced.span
+        assert [(r.token, r.position) for r in raced.span.records] == [(f"{_INC}:6", 2)]
+        assert raced.reached == DeltaListPosition(head, 2)
+        assert log.walks == [], "the list holds the table through the point: no walk"
+        # the same read with the round already on the volume: the same answer
+        again = await _range(log, tmp_path, here, _QUIET, DeltaListPosition(token, 1), head)
+        assert (again.span, again.reached) == (raced.span, raced.reached)
+    finally:
+        await here.close()
+
+
+async def test_a_token_adopted_while_a_round_lands_between_the_head_and_the_point_is_placed_from_the_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a token-only position is answered ``list_behind_log`` when the writer's round landed between the
+    reader's read of the list's newest entry and its read of the point: the head is read again, once, and the token is
+    placed from the point, with no walk."""
+    log, _, round_ = _quiet_list_then_a_round_between_the_reads(tmp_path)
+    head = f"{_INC}:{log.seq}"
+    here = _Here()
+    try:
+        reads = _writer_between_the_reads(monkeypatch, round_)
+        at = await delta_list_position(log, tmp_path, _QUIET, head, workers=here)
+        assert reads, "the reader read the point after the writer's round"
+        assert (at.position, at.reason) == (DeltaListPosition(head, 2), None)
+        assert log.walks == []
+    finally:
+        await here.close()
+
+
 async def test_a_point_ahead_of_the_list_the_reader_sees_is_not_trusted(tmp_path: Path, workers: _Counted) -> None:
-    """Flips if a reader trusts a recorded point whose list position is past every entry it could read (a block
-    written before the point but not visible to this reader yet): the range is read as if there were no point."""
+    """Flips if a reader trusts a recorded point whose list position is past every entry it could read, its one more
+    read of the list's tail included (a block written before the point but not visible to this reader yet): the range
+    is read as if there were no point, ``list_behind_log``, final."""
     log = _Log()
     token = log.commit(_QUIET, f"{_QUIET}/v1-a1.arrow")
     as_the_pool(append_delta_list_job, str(tmp_path), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
