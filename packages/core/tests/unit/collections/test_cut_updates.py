@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -36,6 +36,8 @@ from threetears.core.collections.cut_claims import (
     CutClaims,
     CutKey,
     CutOutcome,
+    CutStanding,
+    NoFile,
     Outcome,
     Recorded,
     cut_lease_key,
@@ -70,6 +72,8 @@ from threetears.core.testing.l3_tripwire import install, tripwires, uses
 from threetears.nats.kv import KvBucketLike
 
 from threetears.core.collections.shared_copy import KeyedRefusal, ruled_schema
+from threetears.core.collections import cut_updates as _cut_updates
+from threetears.core.collections.delta_list import RecordedPosition
 from threetears.core.collections.cut_updates import (
     CannotAdvanceKind,
     ComputedTables,
@@ -1966,3 +1970,502 @@ async def test_a_cut_whose_version_the_writer_refuses_says_why_on_its_result_and
     assert int(_written(s07).live["version"]) == 1
     assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
     assert not done.advanced and await _stored(positions) == dict(volume.start), "a failed cut no longer holds the set"
+
+
+# -- the set position's two rules (the owner, 2026-12-08) --------------------------------------------------------------
+#
+# The design: "The set position's two rules: design (not built)" in the reports repo's
+# ``.prawduct/artifacts/design-frontend-full-and-delta-loads.md``. Rule 1: the set's position is created only once
+# every cut of the set has a file (``settle_set``), no higher than the creating replica's own copy position (clause i).
+# Rule 2: a cut's full older than the set's position, or than its own listing (clause ii), is refused under its claim
+# (``check_full``, ``FullBelowSetError``) and the replica tries again with a newer pin. Clause iii: a lost key; a named
+# cut's claim reads the key again, and a pass never creates it nor merges over one made again lower.
+#
+# NOT BUILT: these are the bar the build must meet and they fail until it lands; they are not marked xfail. The new
+# names are looked up when a test runs (``_built``), so this module imports before they exist.
+
+
+def _built(name: str) -> Any:
+    """a name the two rules add to ``cut_updates``, looked up when the test runs: until it is built, the test fails
+    here, saying which."""
+    found = getattr(_cut_updates, name, None)
+    if found is None:
+        pytest.fail(f"not built yet: threetears.core.collections.cut_updates.{name} (the set position's two rules)")
+    return found
+
+
+def _pin(volume: _Volume) -> dict[str, str]:
+    """the copy's position at the log's head, every source table: what a replica whose copy is there holds."""
+    return dict.fromkeys(SOURCES, volume.log.head())
+
+
+async def _full_at(
+    volume: _Volume, night_parts: dict[str, pa.Table], cut: str, reached: Mapping[str, str], version: int = 0
+) -> FileSetVersion:
+    """a cut's full at ``reached`` (a replica's pin), its results rows, the other tables empty."""
+    spec = _spec(cut)
+    return await volume.writer().write_full(
+        spec, version, {RESULTS_TABLE: _cut_rows(spec, night_parts[cut])}, data_time=_T0, reached=reached
+    )
+
+
+async def _standing(volume: _Volume, cut: str) -> CutStanding:
+    """where a cut stands, as a claim reads it (``live.json`` alone)."""
+    return standing_of(await volume.writer().live_positions(_SET, cut))
+
+
+async def _checked(
+    positions: FakeKvBucket, cut: str, standing: CutStanding, reached: Mapping[str, str]
+) -> Exception | None:
+    """rule 2's check, as a replica makes it under the full's claim before reading the full's rows: None when the full
+    may be written, the refusal (``FullBelowSetError``) when not."""
+    check_full = _built("check_full")
+    refused: type[Exception] = _built("FullBelowSetError")
+    try:
+        await check_full(cast(KvBucketLike, positions), _spec(cut), standing, dict(reached))
+    except refused as error:
+        return error
+    return None
+
+
+async def _lands_unless_refused(
+    volume: _Volume,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    cut: str,
+    reached: Mapping[str, str],
+    version: int = 0,
+) -> Exception | None:
+    """a full as a replica writes it under its claim: rule 2's check first once it is built (until then the full is
+    written as the consumer writes it today, so the loss shows itself), then the full. The refusal, or None when the
+    full landed."""
+    if getattr(_cut_updates, "check_full", None) is not None:
+        refused = await _checked(positions, cut, await _standing(volume, cut), reached)
+        if refused is not None:
+            return refused
+    await _full_at(volume, night_parts, cut, reached, version)
+    return None
+
+
+async def _settle(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    cuts: Sequence[str],
+    *,
+    wanted: Mapping[str, str] | None = None,
+) -> Any:
+    """rule 1's settle (``settle_set``) over ``cuts``, as a replica runs it at the end of its fulls; ``wanted`` its
+    copy's position (the log's head by default)."""
+    settle_set = _built("settle_set")
+    at = _at(pool, lists, volume, copy)
+    if wanted is not None:
+        at = replace(at, wanted=dict(wanted))
+    with copy.store.lease(at.copy.version):
+        return await settle_set(cast(KvBucketLike, positions), volume.writer(), at, [_spec(cut) for cut in cuts])
+
+
+class _BeforeClaimRead(_CountingWriter):
+    """3tears' writer whose first read of one cut's listing runs ``before`` first: what another replica did between the
+    pass's read of the set's position and the pass's claim of the cut (the claim's first step is that read,
+    ``CutClaims._held_work``). ``before`` records what it found; it never raises into the claim."""
+
+    def __init__(self, volume: _Volume, cut: str, before: Callable[[], Awaitable[None]]) -> None:
+        super().__init__(volume.root, workers=volume.writing, handoff=volume.store)
+        self._cut = cut
+        self._before: Callable[[], Awaitable[None]] | None = before
+
+    async def live_positions(self, set_name: str, cut: str) -> FileSetPositions | None:
+        before = self._before
+        if cut == self._cut and before is not None:
+            self._before = None
+            await before()
+        return await super().live_positions(set_name, cut)
+
+
+class _ReadsListings(_CountingWriter):
+    """3tears' writer naming every cut whose listing it reads (``live_positions`` and ``live``)."""
+
+    def __init__(self, volume: _Volume) -> None:
+        super().__init__(volume.root, workers=volume.writing, handoff=volume.store)
+        self.cuts_read: list[str] = []
+
+    async def live_positions(self, set_name: str, cut: str) -> FileSetPositions | None:
+        self.cuts_read.append(cut)
+        return await super().live_positions(set_name, cut)
+
+    async def live(self, set_name: str, cut: str, *, with_times: bool = False) -> Mapping[str, Any] | None:
+        self.cuts_read.append(cut)
+        return await super().live(set_name, cut, with_times=with_times)
+
+
+def _refusal(found: Exception | None, cut: str) -> None:
+    """a full refused by rule 2: ``FullBelowSetError`` naming the cut."""
+    assert found is not None, f"{cut}'s full older than the set's position was not refused"
+    assert type(found).__name__ == "FullBelowSetError", found
+    assert getattr(found, "cut", None) == CutKey(_SET, cut), found
+
+
+async def test_a_full_older_than_the_sets_position_never_lets_its_cut_skip_the_changes_between(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds rule 1 (rule 2 where it applies). The loss found 2026-12-08: replica A at pin 20 writes S07's and S01's
+    fulls while replica B at pin 10 is still writing VA's; A's first pass derives the set's position from the cuts that
+    have a file (20, VA left out); VA's full lands at 10; VA's next pass reads from 20 and never reads VA's change in
+    (10, 20]. Flips if that loss stands: either VA's full is refused (older than a set's position) or no position is
+    made without VA, and VA's next pass writes the change. Fails today on the loss itself."""
+    cuts = ("VA", "S07", "S01")
+    pin10 = dict(volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    pin20 = _pin(volume)
+    for cut in ("S07", "S01"):
+        await _full_at(volume, night_parts, cut, pin20)
+    # replica A's first pass, VA's full still being written by B
+    await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    refused = await _lands_unless_refused(volume, positions, night_parts, "VA", pin10)
+    if refused is not None:
+        _refusal(refused, "VA")
+        assert isinstance(await _standing(volume, "VA"), NoFile), "a refused full was written"
+        return
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], (
+        "VA's full landed below the set's position and its next pass skipped the change between"
+    )
+    assert done.reached is not None and reaches(Recorded(reached=done.reached), pin20)
+
+
+async def test_no_set_position_is_made_while_a_cut_of_the_set_has_no_file(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds rule 1. Flips if a set's position is made, by a pass finding the key absent or by the settle at the end of
+    the fulls, while a cut of the set has no file; or if the cuts with a file stop meanwhile: four of five cuts have
+    their full, the unscoped one has none, one change names VA. The pass (provisional: nothing stored) writes VA's
+    change, says the unscoped cut has no file (``SetUpdate.unfiled``) and leaves the key absent; the settle makes
+    nothing and names the same cut. Fails today on the key: the pass re-derives and creates it without the cut."""
+    await _set_up(volume, night_parts, ("VA", "S07", "S01", "S02"))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
+    assert await _stored(positions) is None, "a set's position was made while one of its cuts has no file"
+    assert getattr(done, "unfiled", None) == (UNSCOPED,), "the pass did not say which cut has no file"
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "the cuts with a file stopped while one had none"
+    settled = await _settle(pool, lists, volume, copy, positions, _SET_CUTS)
+    assert not settled.created and settled.position is None
+    assert settled.unfiled == (UNSCOPED,)
+    assert await _stored(positions) is None, "the settle made a position while a cut has no file"
+
+
+async def test_a_set_pass_after_the_fulls_reads_only_the_named_cuts_listings_and_runs_no_placing_job(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds rule 1's settle. Flips if the fulls leave no set position behind (the first change's pass then reads every
+    cut's listing to re-derive it: 51 stray ``live.json`` reads a report at night size), or leave one recording no list
+    place (the first pass then runs the placing jobs, up to 3 a table, that no steady pass runs): five cuts' fulls; the
+    settle at their end makes the position, every table placed; the first change (VA) and the second (S07) each read
+    only the named cut's listing, re-derive nothing, and run the same list jobs."""
+    await _set_up(volume, night_parts)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    settled = await _settle(pool, lists, volume, copy, positions, _SET_CUTS)
+    assert settled.created and settled.unfiled == () and settled.listings_read == len(_SET_CUTS)
+    stored = await _stored(positions)
+    assert stored is not None and set(stored) == set(SOURCES)
+    for table, position in stored.items():
+        recorded = RecordedPosition.parse(position)
+        assert recorded.place is not None, f"{table}: the set's position records no list place"
+        assert recorded.token == RecordedPosition.parse(volume.start[table]).token, "not the cuts' lowest position"
+    passes: list[SetUpdate] = []
+    for cut, geo in (("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)):
+        if cut == "S07":
+            volume.commit(RESULTS_TABLE, results_delta([("S07", geo)]))
+        reading = _ReadsListings(volume)
+        done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", writer=reading)
+        assert not done.rederived and done.listings_read == 0, "the pass re-derived the set's position"
+        assert done.named == (cut,)
+        assert set(reading.cuts_read) == {cut}, f"listings read beyond the named cut: {reading.cuts_read}"
+        (update,) = done.updates
+        assert update.write is not None and update.write.wrote is Wrote.WRITTEN
+        assert update.write.costs.delta_list_cost.jobs == 0, "the named cut ran list jobs of its own"
+        assert _deltas(volume, cut) == [[(cut, geo)]]
+        passes.append(done)
+    first, second = passes
+    assert first.read_costs.delta_list_cost.jobs == second.read_costs.delta_list_cost.jobs, (
+        "the first pass after the fulls ran placing jobs a steady pass does not"
+    )
+
+
+async def test_two_fulls_in_flight_while_a_third_replica_settles_make_no_position_until_both_land(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds rule 1, race (a). Flips if a third replica makes the set's position while two others are writing fulls of
+    two cuts, or makes it from anything but the lowest cut once both land: S01 is listed at 10; replica x (pin 20)
+    holds VA and replica y (pin 10) holds S07, each checked under its claim with no position to compare. The settle
+    makes nothing while either has no file (naming them), nothing once VA alone has landed, and the lowest (10) once
+    both have; S07's change in (10, 20] is then written."""
+    cuts = ("VA", "S07", "S01")
+    pin10 = dict(volume.start)
+    await _full_at(volume, night_parts, "S01", pin10)
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    pin20 = _pin(volume)
+    held = timedelta(seconds=30), timedelta(seconds=10)
+    x = await volume.lease("pod-x").hold(cut_lease_key(CutKey(_SET, "VA")), ttl=held[0], renew_every=held[1])
+    y = await volume.lease("pod-y").hold(cut_lease_key(CutKey(_SET, "S07")), ttl=held[0], renew_every=held[1])
+    async with x, y:
+        assert await _checked(positions, "VA", NoFile(), pin20) is None, "a full was refused with no position"
+        assert await _checked(positions, "S07", NoFile(), pin10) is None, "a full was refused with no position"
+        before = await _settle(pool, lists, volume, copy, positions, cuts)
+        assert not before.created and before.unfiled == ("VA", "S07")
+        await _full_at(volume, night_parts, "VA", pin20)
+        between = await _settle(pool, lists, volume, copy, positions, cuts)
+        assert not between.created and between.unfiled == ("S07",)
+        await _full_at(volume, night_parts, "S07", pin10)
+    assert await _stored(positions) is None, "a position was made while a full was in flight"
+    after = await _settle(pool, lists, volume, copy, positions, cuts)
+    assert after.created and after.unfiled == ()
+    stored = await _stored(positions)
+    assert stored is not None
+    for table, position in stored.items():
+        assert RecordedPosition.parse(position).token == pin10[table], "the set's position is not its lowest cut's"
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    assert done.named == ("S07",)
+    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]], "S07, the oldest full, skipped its change"
+    assert _deltas(volume, "VA") == [] and _deltas(volume, "S01") == []
+
+
+async def test_a_full_claimed_before_the_position_exists_and_landing_after_it_is_never_below_it(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds rule 1's cap (clause i), race (b). VA is a state new to the set: replica y (pin 20) claims it at its first
+    data and checks it with no position to compare; S07 and S01 are listed at 30 by a newer replica; replica r, whose
+    copy is still at 10 and holds no VA yet, settles the set it knows (S07, S01). Flips if the position is made past
+    r's own pin (taken from the newer listings, 30, it would lie past VA's full, which lands at 20 after it, and VA's
+    next pass would skip its change in (20, 30])."""
+    pin10 = dict(volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    pin20 = _pin(volume)
+    assert await _checked(positions, "VA", NoFile(), pin20) is None, "a full was refused with no position"
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    pin30 = _pin(volume)
+    for cut in ("S07", "S01"):
+        await _full_at(volume, night_parts, cut, pin30)
+    settled = await _settle(pool, lists, volume, copy, positions, ("S07", "S01"), wanted=pin10)
+    assert settled.created
+    stored = await _stored(positions)
+    assert stored is not None
+    for table, position in stored.items():
+        assert not RecordedPosition.parse(position).is_past(RecordedPosition.parse(pin10[table])), (
+            "the set's position was made past the settling replica's own copy"
+        )
+    await _full_at(volume, night_parts, "VA", pin20)
+    await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07", "S01"))
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[1])]], (
+        "VA's full landed below the set's position and its next pass skipped its change"
+    )
+    assert _deltas(volume, "S07") == [] and _deltas(volume, "S01") == []
+
+
+async def test_a_full_landing_between_a_passs_read_and_its_claim_is_taken_or_refused_when_older(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds rule 2 and its clause ii, race (c). A pass reads the set's position, then a full of a cut the change names
+    lands, then the pass claims the cut. First a newer replica's full of VA at the copy's pin (a reset's): its check
+    passes, and the pass finds VA current, writes nothing for it and moves the set. Then a lagging replica's full of VA
+    at an older pin: refused (``FullBelowSetError``; older than the set's position and than VA's own listing), nothing
+    written, and the pass writes VA's next change from the set's read. Flips if the newer full is refused, the older
+    one lands, or a change of VA is written twice or skipped."""
+    cuts = ("VA", "S07")
+    await _set_up(volume, night_parts, cuts)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    pin20 = _pin(volume)
+    first = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    assert first.advanced
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    pin30 = _pin(volume)
+    landed: list[Exception | None] = []
+
+    async def newer() -> None:
+        landed.append(await _checked(positions, "VA", await _standing(volume, "VA"), pin30))
+        if landed[-1] is None:
+            await _full_at(volume, night_parts, "VA", pin30, version=2)
+
+    second = await _set_pass(
+        pool, lists, volume, copy, positions, "pod-a", cuts, writer=_BeforeClaimRead(volume, "VA", newer)
+    )
+    assert landed == [None], f"a full at the copy's position was refused: {landed}"
+    va = _by_cut(second)["VA"]
+    assert va.outcome.outcome is Outcome.CURRENT and va.write is None, "the pass wrote over the full that landed"
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+    assert second.advanced and second.reached is not None and reaches(Recorded(reached=second.reached), pin30)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
+    older: list[Exception | None] = []
+
+    async def lagging() -> None:
+        older.append(await _checked(positions, "VA", await _standing(volume, "VA"), pin20))
+        if older[-1] is None:
+            await _full_at(volume, night_parts, "VA", pin20, version=3)
+
+    third = await _set_pass(
+        pool, lists, volume, copy, positions, "pod-a", cuts, writer=_BeforeClaimRead(volume, "VA", lagging)
+    )
+    assert len(older) == 1
+    _refusal(older[0], "VA")
+    va = _by_cut(third)["VA"]
+    assert va.outcome.outcome is Outcome.ADVANCED and va.write is not None and not va.write.own_read
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[2])]]
+    assert _deltas(volume, "S07") == []
+
+
+async def test_a_set_position_lost_and_made_again_lower_is_never_merged_back_up(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds clause iii(2), race (d). While the key lives the set's position is never lowered (rule 2: no full lands
+    below it or below a cut's listing), so two passes' positions merge by the higher. The one lowering is a key lost and
+    made again from the cuts' listings (S07's, untouched since its full: the volume's start). A pass that read the lost
+    position (20) and claims VA after the key was made again must leave the new one standing, never merge its own
+    (30) back over it; VA's change is written once. Fails today on the merge."""
+    cuts = ("VA", "S07")
+    await _set_up(volume, night_parts, cuts)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    first = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    assert first.advanced
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    key = set_position_key(_SET)
+    remade = dict(volume.start)
+
+    async def lost_and_made_again() -> None:
+        await positions.delete(key=key)
+        await positions.create(key=key, value=json.dumps(remade).encode())
+
+    await _set_pass(
+        pool, lists, volume, copy, positions, "pod-b", cuts, writer=_BeforeClaimRead(volume, "VA", lost_and_made_again)
+    )
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], [("VA", _MOVED_GEO[1])]], "VA's change lost or twice"
+    assert await _stored(positions) == remade, (
+        "a pass merged the position it read before the key was lost back over the one made again from the listings"
+    )
+
+
+async def test_a_full_landing_below_a_lost_position_while_a_pass_that_read_it_is_in_flight_loses_nothing(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds clause iii(1) and (2), and rule 1 for the key made again, race (e). The set's position stands at 20 (S07's
+    listing; VA, new to the set, has no file yet); a pass reads it, VA named by its change in (20, 30]; then the key is
+    lost and a lagging replica (pin 10) lands VA's full, with no position for rule 2 to compare; then the pass claims
+    VA. Flips if the pass gives VA the set's range from 20 (skipping VA's change in (10, 20]) or writes the lost
+    position back: VA's one version holds both changes, the key stays absent, and the next pass makes it again from
+    the listings (re-derived) and moves it to the copy's position. Fails today on the skip."""
+    pin10 = dict(volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    pin20 = _pin(volume)
+    await _full_at(volume, night_parts, "S07", pin20)
+    await _hold_at(positions, pin20)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    key = set_position_key(_SET)
+    refused: list[Exception | None] = []
+
+    async def lagging_full() -> None:
+        await positions.delete(key=key)
+        refused.append(await _lands_unless_refused(volume, positions, night_parts, "VA", pin10))
+
+    await _set_pass(
+        pool,
+        lists,
+        volume,
+        copy,
+        positions,
+        "pod-a",
+        ("VA", "S07"),
+        writer=_BeforeClaimRead(volume, "VA", lagging_full),
+    )
+    assert refused == [None], f"with no position to compare, VA's full was refused: {refused}"
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]], (
+        "VA, listed below the position the pass read after the key was lost, skipped the changes between"
+    )
+    assert await _stored(positions) is None, "a pass wrote back the position it read before the key was lost"
+    again = await _set_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    assert again.rederived
+    stored = await _stored(positions)
+    assert stored is not None and reaches(Recorded(reached=stored), _pin(volume))
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0]), ("VA", _MOVED_GEO[1])]]
+
+
+async def test_a_state_new_to_a_set_with_a_position_gets_no_full_older_than_it_and_loses_nothing(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds rule 2, race (f). The set (S07, S01) stands at 30; VA's state joins it (its first data at 20). A lagging
+    replica's full of VA at 20 is refused (``FullBelowSetError``), nothing written; while VA has no file a pass naming
+    it holds the set's position; the full at the copy's pin (40) lands; VA's next change is read from VA's own listing
+    and written alone. Flips if the older full lands, the set moves past VA while it has no file, or a change of VA is
+    skipped or written twice."""
+    cuts = ("VA", "S07", "S01")
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    pin20 = _pin(volume)
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    pin30 = _pin(volume)
+    for cut in ("S07", "S01"):
+        await _full_at(volume, night_parts, cut, pin30)
+    await _hold_at(positions, pin30)
+    _refusal(await _checked(positions, "VA", NoFile(), pin20), "VA")
+    assert isinstance(await _standing(volume, "VA"), NoFile)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    pin40 = _pin(volume)
+    held = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    va = _by_cut(held)["VA"]
+    assert va.write is not None and va.write.wrote is Wrote.NO_FILE
+    assert not held.advanced and await _stored(positions) == pin30, "the set moved past VA while it had no file"
+    assert await _checked(positions, "VA", NoFile(), pin40) is None, "a full at the copy's pin was refused"
+    await _full_at(volume, night_parts, "VA", pin40)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    va = _by_cut(done)["VA"]
+    assert va.write is not None and va.write.wrote is Wrote.WRITTEN and va.write.own_read
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[2])]], "VA's change after its full was skipped or doubled"
+    assert _deltas(volume, "S07") == [] and _deltas(volume, "S01") == []
+    assert done.reached is not None and reaches(Recorded(reached=done.reached), _pin(volume))

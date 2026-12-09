@@ -79,10 +79,25 @@ hold it at the position the pass read; a table whose keys are unknown stays wher
 short reaches its stop. A position is never lowered: when the compare-and-set finds another process's position, the
 two are merged by the higher position per table (each is a true "at least" on its own), and written again.
 
-*A lost set position is re-derived* from the cuts' own listings (``FileSetWriter.live_positions``: one ``live.json``
-read a cut, no data file opened), the lowest per table, written with create-only, and counted
-(``file_set_position_rederived_total``, and :attr:`SetUpdate.rederived`). A cut stands at or past every change its
-files hold, so nothing is missed; a cut past the re-derived position skips what it has, so nothing is applied twice.
+**The set position's two rules** (the owner, 2026-12-08: the shared bookmark's data-loss hole; design "The set
+position's two rules" in reports' ``design-frontend-full-and-delta-loads.md``). Without them a slow replica's full
+lands below the set's position and that cut's next pass, served from the set's read, skips the changes between.
+
+- *Rule 1: the position is created only once every cut of the set has a file* (:func:`settle_set`, which the caller
+  runs once a set after its fulls). The key read first (one KV read); absent, one ``live.json`` a given cut. A cut with
+  no file creates nothing (:attr:`SetSettled.unfiled`, counted ``file_set_position_unsettled_total``). Otherwise, per
+  table, the lowest listing, **never past the settling replica's own copy** (``at.wanted``: a replica whose copy does not
+  hold a new state yet cannot place the position past that state's full), placed in the durable list once, and written
+  create-only.
+- *Rule 2: a full older than the set's position, or than the cut's own listing, is refused* (:func:`check_full`, run
+  under the full's claim before any row of it is read): :class:`FullBelowSetError`, nothing written; the replica tries
+  again with a newer pin on its next move.
+- *A lost key.* :func:`update_set` finding the key absent settles it from the cuts' listings, counted
+  (``file_set_position_rederived_total``, :attr:`SetUpdate.rederived`); while a cut has no file it runs provisionally
+  (:attr:`SetUpdate.unfiled`), its start the lowest listing of the cuts with a file, and stores nothing. Under each
+  named cut's claim a pass reads the key once more; absent, or below the pass's start, the cut reads its own range from
+  its listing. A pass never creates the key, nor merges its value over one found below its start (the key was lost and
+  made again from the listings).
 
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
 """
@@ -114,7 +129,7 @@ from threetears.core.collections.cut_claims import (
     standing_of,
 )
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, Making, making
-from threetears.core.collections.delta_list import RecordedPosition
+from threetears.core.collections.delta_list import RecordedPosition, delta_list_position, position_text
 from threetears.core.collections.epoch_change import EpochChangeReader
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
 from threetears.core.collections.moved_keys import (
@@ -151,12 +166,16 @@ __all__ = [
     "ComputedTables",
     "CutUpdate",
     "CutWrite",
+    "FullBelowSetError",
+    "SetSettled",
     "SetUpdate",
     "UpdatePass",
     "VersionChoice",
     "VersionChoices",
     "Wrote",
+    "check_full",
     "set_position_key",
+    "settle_set",
     "update_cut",
     "update_cuts",
     "update_set",
@@ -845,6 +864,20 @@ _REDERIVED = counter(
     "re-derived from the cuts' own listings, one live.json read a cut, no data read",
 )
 
+#: settles (:func:`settle_set`, or a pass finding the key absent) that created no position because a cut has no file
+_UNSETTLED = counter(
+    "file_set_position_unsettled_total",
+    description="file-set settles that created no set position because a cut of the set has no file yet (rule 1: the "
+    "position is created only once every cut has a file)",
+)
+
+#: fulls refused under their claim as older than the set's position or the cut's own listing (:func:`check_full`)
+_REFUSED_FULLS = counter(
+    "file_set_full_below_set_total",
+    description="file-set cuts' fulls refused before any row was read: older than the set's position or than the cut's "
+    "own listing (rule 2); the replica tries again with a newer pin",
+)
+
 
 def set_position_key(set_name: str, prefix: str = SET_POSITION_PREFIX) -> str:
     """the NATS key holding a set's position: ``<prefix>.<set segments>`` (the set's ``/`` as the key's ``.``).
@@ -871,10 +904,13 @@ class SetUpdate:
     :ivar named: the cuts the changes' keys and cleared prefixes are filed under, in the order given: the cuts claimed
     :ivar updates: each named cut's claim and pass, in :attr:`named`' order
     :ivar reached: the set's position after the pass, as the pass left its key (its own, merged with another
-        process's, or another process's); None with :attr:`start`
+        process's, or another process's); None with :attr:`start`, on a provisional pass (:attr:`unfiled`), and when
+        the key was lost while the pass ran (a pass never creates it)
     :ivar advanced: this pass moved the set's key
     :ivar read_costs: the set's one read of the changes' keys (``moved_keys``: list blocks, delta files and key rows);
         no read when the set was already at the copy's position
+    :ivar unfiled: the key was absent and these cuts have no file, in the order given: the pass ran provisionally from
+        the lowest listing of the cuts with a file and stored nothing (rule 1); empty otherwise
     """
 
     set_name: str
@@ -886,6 +922,50 @@ class SetUpdate:
     reached: CutPosition | None
     advanced: bool
     read_costs: CutUpdateCosts
+    unfiled: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SetSettled:
+    """a set's settle (:func:`settle_set`), as it ended.
+
+    :ivar set_name: the set
+    :ivar position: the set's position as its key holds it after the call; None when there is none (a cut has no file)
+    :ivar created: this call created it
+    :ivar unfiled: the given cuts with no file, in the order given: nothing created (rule 1)
+    :ivar listings_read: the cuts' listings read (one ``live.json`` a cut); 0 when the key held the position
+    :ivar placed: the tables whose position this call placed in their durable delta list to create it
+    """
+
+    set_name: str
+    position: CutPosition | None
+    created: bool
+    unfiled: tuple[str, ...]
+    listings_read: int
+    placed: int
+
+
+class FullBelowSetError(RuntimeError):
+    """a cut's full refused before any of its rows is read (:func:`check_full`): on some table the set's position, or
+    the cut's own listing, is past the position the full would reach. Written, the cut's next pass would be served from
+    the set's read and skip the changes between. Nothing is written; the replica tries again with a newer pin.
+
+    WHY not a ``ValueError``: a consumer reads a ``ValueError`` from a full's write as "another replica wrote this
+    version" (reports' ``_land``); this is a different answer.
+
+    :ivar cut: the cut
+    :ivar reached: the positions the full would reach (the replica's pin)
+    :ivar floor: per table refused, the position past the full's (the higher of the set's and the listing's)
+    """
+
+    def __init__(self, cut: CutKey, reached: CutPosition, floor: CutPosition) -> None:
+        self.cut = cut
+        self.reached: CutPosition = frozen(dict(reached))
+        self.floor: CutPosition = frozen(dict(floor))
+        super().__init__(
+            f"file set {cut.set_name}/{cut.cut}: a full reaching {dict(reached)} is older than {dict(floor)} "
+            "(the set's position or the cut's listing); not written, try again with a newer pin"
+        )
 
 
 def _order(position: str, incarnation: str) -> tuple[bool, int, bool]:
@@ -930,6 +1010,29 @@ def _own_start(listed: CutPosition, position: CutPosition) -> CutPosition | None
     return None if start == dict(position) else start
 
 
+async def _cut_start(
+    positions: KvBucketLike,
+    key: str,
+    tables: Sequence[str],
+    listed: CutPosition,
+    position: CutPosition,
+    provisional: bool,
+) -> CutPosition | None:
+    """where a named cut reads from, decided under its claim: None for the set's one read, else its own start.
+
+    On a provisional pass (the key absent, a cut with no file) the set's read serves only a cut listed exactly at its
+    start; any other reads its own range from its listing (past it, or below it: a full that landed during the pass).
+    Otherwise the key is read once more (clause iii(1)): absent, or below the pass's start (lost, and perhaps made
+    again from the listings, while a lagging full landed with nothing to compare), the cut reads its own range from its
+    listing; else :func:`_own_start`."""
+    if provisional:
+        return None if _same(listed, position) else listed
+    found, _ = await _read_position(positions, key, tables)
+    if found is None or _below(found, position):
+        return listed
+    return _own_start(listed, position)
+
+
 def _encoded(position: CutPosition) -> bytes:
     return json.dumps(dict(sorted(position.items())), separators=(",", ":")).encode()
 
@@ -949,20 +1052,208 @@ async def _read_position(
     return frozen({table: held[table] for table in tables}), revision
 
 
-async def _rederived(
-    writer: FileSetWriter, set_name: str, specs: Mapping[str, FileSetSpec], at: UpdatePass
-) -> tuple[CutPosition | None, int]:
-    """the set's position from the cuts' own listings (``live.json`` alone, a cut): per table, the lowest any cut
-    records. A cut with no file is left out (its first file is a full, made from the copy at its own time); None when
-    no cut has one."""
+def _below(found: CutPosition, start: CutPosition) -> bool:
+    """whether ``found`` stands before ``start`` on some table of ``start`` (:meth:`RecordedPosition.is_past`)."""
+    return any(table in found and _past(position, found[table]) for table, position in start.items())
+
+
+def _same(listed: CutPosition, position: CutPosition) -> bool:
+    """whether a cut's listing stands exactly at ``position`` on every table of it (neither past the other)."""
+    return not any(_past(listed[table], at) or _past(at, listed[table]) for table, at in position.items())
+
+
+@dataclass(frozen=True, slots=True)
+class _Settle:
+    """rule 1's settle as :func:`settle_set` and a pass finding the key absent both use it.
+
+    :ivar position: the set's position as its key holds it after the settle; None when none was created
+    :ivar revision: the key's revision with it; None when the key is absent
+    :ivar created: this settle created it
+    :ivar unfiled: the cuts with no file (nothing created)
+    :ivar filed: per table, the lowest listing of the cuts with a file (a provisional pass's start); None when no cut
+        has a file, or none names a table of the pass
+    :ivar made: the value this settle made (the lowest, capped, placed); None when it made none
+    :ivar listings_read: the cuts' listings read
+    :ivar placed: the tables placed to make it
+    """
+
+    position: CutPosition | None
+    revision: int | None
+    created: bool
+    unfiled: tuple[str, ...]
+    filed: CutPosition | None
+    made: CutPosition | None
+    listings_read: int
+    placed: int
+
+
+async def _placed(at: UpdatePass, position: CutPosition) -> tuple[CutPosition, int]:
+    """each table's position that is a bare token placed in the table's durable delta list once
+    (``delta_list_position``: by name, up to 3 jobs a table), so every pass read from it runs no placing job; a token
+    the list cannot place yet is kept bare (the first pass places it, as a bare one always was). How many were placed."""
+    placed: dict[str, str] = {}
+    count = 0
+    for table, text in position.items():
+        recorded = RecordedPosition.parse(text)
+        if recorded.place is None:
+            found = await delta_list_position(at.reader, at.delta_root, table, recorded.token, workers=at.list_workers)
+            if found.position is not None:
+                text = position_text(found.position)
+                count += 1
+        placed[table] = text
+    return frozen(placed), count
+
+
+async def _settle(
+    positions: KvBucketLike,
+    key: str,
+    writer: FileSetWriter,
+    at: UpdatePass,
+    set_name: str,
+    cuts: Sequence[str],
+    held: tuple[CutPosition | None, int | None],
+    *,
+    place: bool,
+) -> _Settle:
+    """rule 1: the set's position created only once every given cut has a file. ``held`` is the key as already read
+    (:func:`_read_position`); when it holds the position, nothing else is read. Otherwise one ``live.json`` a cut; with
+    a cut that has no file nothing is created (counted, logged); else, per table, the lowest listing, capped at the
+    settling replica's own copy position (``at.wanted``, clause i), placed when ``place``, and written create-only (at
+    the key's revision when it holds a value naming too few tables). A lost create returns the position found.
+
+    WHY no claim: create-only is the compare-and-set, and no listing ever goes below what was read (rule 2 with its
+    clause ii; deltas only advance), so the lowest read stays a true "at least"."""
+    position, revision = held
+    if position is not None:
+        return _Settle(position, revision, False, (), None, None, 0, 0)
+    tables = tuple(at.wanted)
     listed: list[CutPosition] = []
-    for cut in specs:
+    unfiled: list[str] = []
+    for cut in cuts:
         standing = standing_of(await writer.live_positions(set_name, cut))
         if isinstance(standing, Recorded):
             listed.append(standing.reached)
-    tables = tuple(at.wanted)
+        else:
+            unfiled.append(cut)
     lowest = _lowest(listed, tables, at.wanted)
-    return (frozen(lowest) if listed and len(lowest) == len(tables) else None), len(specs)
+    filed = frozen(lowest) if listed and len(lowest) == len(tables) else None
+    if unfiled or filed is None:
+        _UNSETTLED.inc()
+        log.warning(
+            "file set: no set position created; a cut of the set has no file yet",
+            extra={"extra_data": {"set": set_name, "key": key, "unfiled": unfiled, "listings_read": len(cuts)}},
+        )
+        return _Settle(None, revision, False, tuple(unfiled), filed, None, len(cuts), 0)
+    made = frozen(_lowest([filed, at.wanted], tables, at.wanted))
+    placed = 0
+    if place:
+        made, placed = await _placed(at, made)
+    if revision is None:
+        written = await positions.create(key=key, value=_encoded(made))
+    else:
+        written = await positions.update(key=key, value=_encoded(made), revision=revision)
+    if written is None:
+        # another process wrote the key first: its position is as true, and its revision the one to advance from
+        found, revision = await _read_position(positions, key, tables)
+        return _Settle(found, revision, False, (), filed, made, len(cuts), placed)
+    return _Settle(made, written, True, (), filed, made, len(cuts), placed)
+
+
+async def settle_set(
+    positions: KvBucketLike,
+    writer: FileSetWriter,
+    at: UpdatePass,
+    cuts: Sequence[FileSetSpec],
+    *,
+    position_prefix: str = SET_POSITION_PREFIX,
+) -> SetSettled:
+    """rule 1 of the set position (the owner, 2026-12-08): create the set's position only once every cut of the set has
+    a file. The caller runs it once a set at the end of every move that wrote a full; :func:`update_set` does the same
+    when it finds the key absent.
+
+    The key read first, by key (one KV read): when it holds the position, that is returned and nothing else is read.
+    Absent: one ``live.json`` a given cut (``FileSetWriter.live_positions``). A cut with no file creates nothing
+    (:attr:`SetSettled.unfiled`, counted ``file_set_position_unsettled_total``, logged). Every cut with a file: per
+    table, the lowest listing, never past this replica's own copy position (``at.wanted``: a replica whose copy does not
+    hold a new state yet would otherwise place the position past that state's full, checked when no position existed),
+    each bare token placed in its table's durable delta list once (so no pass read from it runs a placing job), written
+    create-only. A lost create returns the position the other process wrote. No claim is taken.
+
+    **The caller's contract.** ``cuts`` is every cut of the set, the same list it passes :func:`update_set`; a cut in
+    the list at a copy position stays in it at every later position.
+
+    :param positions: the bucket the sets' positions are kept in
+    :ptype positions: KvBucketLike
+    :param writer: the file-set writer over the volume
+    :ptype writer: FileSetWriter
+    :param at: this replica's pass: its copy position (``wanted``) caps the position; its log, delta root and list
+        workers place it
+    :ptype at: UpdatePass
+    :param cuts: every cut of the set
+    :ptype cuts: Sequence[FileSetSpec]
+    :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
+    :ptype position_prefix: str
+    :return: the position as the key holds it, whether this call created it, and which cuts have no file
+    :rtype: SetSettled
+    :raises ValueError: when the cuts are not of one set
+    :raises GenerationUnavailableError: when the epoch log cannot be read to place a position
+    :raises DeltaListMismatchError: when a durable list's blocks are not in order
+    """
+    set_name = _set_name(cuts)
+    key = set_position_key(set_name, position_prefix)
+    held = await _read_position(positions, key, tuple(at.wanted))
+    settled = await _settle(positions, key, writer, at, set_name, [spec.cut for spec in cuts], held, place=True)
+    return SetSettled(
+        set_name, settled.position, settled.created, settled.unfiled, settled.listings_read, settled.placed
+    )
+
+
+async def check_full(
+    positions: KvBucketLike,
+    spec: FileSetSpec,
+    standing: CutStanding,
+    reached: CutPosition,
+    *,
+    position_prefix: str = SET_POSITION_PREFIX,
+) -> None:
+    """rule 2 of the set position (the owner, 2026-12-08): refuse a cut's full older than the set's position or than
+    the cut's own listing (clause ii). Run under the full's claim, before any of its rows is read.
+
+    One KV read of the set's key. Per table of ``reached``, the full is older when the set's position, or the cut's
+    listing (``standing``, as the claim read it), is strictly past it (:meth:`RecordedPosition.is_past`: the token's
+    count within one incarnation; the list place never counts). With the key absent only the listing is compared.
+
+    :param positions: the bucket the sets' positions are kept in
+    :ptype positions: KvBucketLike
+    :param spec: the cut's files
+    :ptype spec: FileSetSpec
+    :param standing: where the cut's listing stands, as its claim read it (``cut_claims.standing_of``)
+    :ptype standing: CutStanding
+    :param reached: the positions the full would reach (the replica's pin)
+    :ptype reached: CutPosition
+    :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
+    :ptype position_prefix: str
+    :raises FullBelowSetError: when the full is older; nothing may be written, and the replica tries again with a newer
+        pin on its next move
+    """
+    entry = await positions.get_entry(key=set_position_key(spec.set_name, position_prefix))
+    held: Mapping[str, Any] = EMPTY if entry is None else json.loads(entry[0])
+    listed: CutPosition = standing.reached if isinstance(standing, Recorded) else EMPTY
+    floor: dict[str, str] = {}
+    for table, position in reached.items():
+        past = [
+            above for above in (held.get(table), listed.get(table)) if isinstance(above, str) and _past(above, position)
+        ]
+        if past:
+            floor[table] = max(past, key=lambda each: RecordedPosition.parse(each).count)
+    if floor:
+        cut = CutKey(spec.set_name, spec.cut)
+        _REFUSED_FULLS.inc()
+        log.warning(
+            "file set: a cut's full is older than the set's position or its own listing; refused, nothing written",
+            extra={"extra_data": {"set": spec.set_name, "cut": spec.cut, "reached": dict(reached), "floor": floor}},
+        )
+        raise FullBelowSetError(cut, reached, floor)
 
 
 def _named(moved: MovedKeys, specs: Mapping[str, FileSetSpec], rule: CutRule, every: bool) -> tuple[str, ...]:
@@ -1053,22 +1344,27 @@ async def _stored(
     start: CutPosition,
     reached: CutPosition,
     wanted: CutPosition,
-) -> tuple[CutPosition, bool]:
-    """the set's position written by compare-and-set at the revision the pass read (create-only when the key was
-    absent); on a loss, merged with the position found by the higher per table and written again, until it lands or
-    the position found already holds it. The position as the key now holds it, and whether this pass wrote it."""
+) -> tuple[CutPosition | None, bool]:
+    """the set's position written by compare-and-set at the revision the pass read; on a loss, merged with the position
+    found by the higher per table and written again, until it lands or the position found already holds it. The
+    position as the key now holds it (None when absent), and whether this pass wrote it.
+
+    Clause iii of the set position's rules: a pass never creates the key (absent, it was lost while the pass ran, and
+    the pass's value is made from the lost one: the next pass settles it from the listings), and never merges over a
+    position found below its start (the key was lost and made again from the listings: the lower one stands)."""
     value, at = dict(reached), revision
     if value == dict(start):
         return start, False
     for _ in range(_POSITION_TRIES):
         if at is None:
-            landed = await positions.create(key=key, value=_encoded(value))
-        else:
-            landed = await positions.update(key=key, value=_encoded(value), revision=at)
+            return None, False
+        landed = await positions.update(key=key, value=_encoded(value), revision=at)
         if landed is not None:
             return frozen(value), True
         found, at = await _read_position(positions, key, tuple(value))
         if found is not None:
+            if _below(found, start):
+                return found, False
             merged = _highest(value, found, wanted)
             if merged == dict(found):
                 return found, False
@@ -1087,31 +1383,35 @@ async def _start_of(
     set_name: str,
     specs: Mapping[str, FileSetSpec],
     at: UpdatePass,
-) -> tuple[CutPosition | None, int | None, bool, int]:
-    """the set's position the pass reads from and its key's revision: its key's (one KV read), or, absent, re-derived
-    from the cuts' listings and created (another process's, when it created the key first). Whether it was
-    re-derived, and the listings read."""
-    tables = tuple(at.wanted)
-    position, revision = await _read_position(positions, key, tables)
-    if position is not None:
-        return position, revision, False, 0
-    position, listings = await _rederived(writer, set_name, specs, at)
+) -> tuple[CutPosition | None, int | None, _Settle | None]:
+    """the set's position the pass reads from and its key's revision: its key's (one KV read), or, absent, settled
+    from the cuts' listings (rule 1, :func:`_settle`; another process's, when it created the key first), the settle
+    returned too. With a cut that has no file nothing is created, and the start is the lowest listing of the cuts with
+    a file: a provisional pass's.
+
+    WHY the lost key's settle places nothing (unlike :func:`settle_set`'s): it is today's re-derivation, its start the
+    listings' own text (``SetUpdate.start``), and the pass's own read places a bare token as it always did."""
+    held = await _read_position(positions, key, tuple(at.wanted))
+    if held[0] is not None:
+        return held[0], held[1], None
+    settled = await _settle(positions, key, writer, at, set_name, tuple(specs), held, place=False)
     _REDERIVED.inc()
+    position = settled.position if settled.position is not None else settled.made
+    if settled.unfiled:
+        position = settled.filed
     log.warning(
         "file set: the set's position was absent from its key; re-derived from the cuts' own listings",
-        extra={"extra_data": {"set": set_name, "key": key, "listings_read": listings, "position": position}},
+        extra={
+            "extra_data": {
+                "set": set_name,
+                "key": key,
+                "listings_read": settled.listings_read,
+                "position": position,
+                "unfiled": list(settled.unfiled),
+            }
+        },
     )
-    if position is None:
-        return None, revision, True, listings
-    if revision is None:
-        created = await positions.create(key=key, value=_encoded(position))
-    else:
-        created = await positions.update(key=key, value=_encoded(position), revision=revision)
-    if created is None:
-        # another process wrote the key first: its position is as true, and its revision the one to advance from
-        found, revision = await _read_position(positions, key, tables)
-        return (position if found is None else found), revision, True, listings
-    return position, created, True, listings
+    return position, settled.revision, settled
 
 
 async def update_set(
@@ -1132,7 +1432,10 @@ async def update_set(
     and the set's position advanced by compare-and-set to the lowest every named cut reached.
 
     The key's bucket is the caller's, declared as the repo's buckets are: memory storage, replicated (R3), no TTL.
-    Nothing else is kept: the cuts' listings stay the truth, and a lost key is re-derived from them.
+    Nothing else is kept: the cuts' listings stay the truth, and a lost key is re-derived from them (:func:`settle_set`'s
+    rule 1: while a cut has no file nothing is created and the pass runs provisionally, :attr:`SetUpdate.unfiled`).
+    Under each named cut's claim the key is read once more: absent, or below the pass's start, the cut reads its own
+    range from its listing. The pass never creates the key, nor merges over a position found below its start.
 
     **Each cut's version, the caller's** (``choices``). WHY (reports, 2026-12-08, the 13 list jobs a cut diagnosed in
     ``design-frontend-full-and-delta-loads.md``): a caller of :func:`write_cut_update` gives each cut its own
@@ -1194,8 +1497,17 @@ async def update_set(
     set_name, rule = _set_name(cuts), _rule(at)
     specs = {spec.cut: spec for spec in cuts}
     key = set_position_key(set_name, position_prefix)
-    position, revision, rederived, listings = await _start_of(positions, key, writer, set_name, specs, at)
-    nothing = SetUpdate(set_name, position, rederived, listings, (), (), position, False, _NO_COSTS)
+    tables = tuple(at.wanted)
+    position, revision, settled = await _start_of(positions, key, writer, set_name, specs, at)
+    rederived = settled is not None
+    listings = 0 if settled is None else settled.listings_read
+    unfiled = () if settled is None else settled.unfiled
+    # rule 1: the key absent and a cut with no file: the pass runs from the lowest listing of the cuts with a file and
+    # stores nothing
+    provisional = bool(unfiled)
+    nothing = SetUpdate(
+        set_name, position, rederived, listings, (), (), None if provisional else position, False, _NO_COSTS, unfiled
+    )
     if position is None or reaches(Recorded(reached=position), at.wanted):
         return nothing
     async with making(at.pool) as made:
@@ -1217,7 +1529,7 @@ async def update_set(
         async def advance(cut: CutKey, standing: CutStanding) -> CutPosition | None:
             written = CutWrite(cut, Wrote.NO_FILE, _NO_COSTS)
             if isinstance(standing, Recorded):
-                start = _own_start(standing.reached, position)
+                start = await _cut_start(positions, key, tables, standing.reached, position, provisional)
                 async with making(at.pool) as tally:
                     shared = moved if start is None else None
                     # the cut's own choice, asked inside its tally (whatever the caller runs to make it is the cut's
@@ -1238,9 +1550,12 @@ async def update_set(
         if moved.segment is not None:
             moved.segment.close()
     updates = tuple(CutUpdate(outcome, done.get(outcome.cut)) for outcome in outcomes)
-    reached, advanced = await _stored(
-        positions, key, revision, position, _held_at(position, moved, updates, at.wanted), at.wanted
-    )
+    reached: CutPosition | None = None
+    advanced = False
+    if not provisional:
+        reached, advanced = await _stored(
+            positions, key, revision, position, _held_at(position, moved, updates, at.wanted), at.wanted
+        )
     log.info(
         "file set: one read for the set",
         extra={
@@ -1250,7 +1565,8 @@ async def update_set(
                 "outcomes": [update.outcome.outcome.value for update in updates],
                 "advanced": advanced,
                 "rederived": rederived,
+                "unfiled": list(unfiled),
             }
         },
     )
-    return SetUpdate(set_name, position, rederived, listings, named, updates, reached, advanced, read_costs)
+    return SetUpdate(set_name, position, rederived, listings, named, updates, reached, advanced, read_costs, unfiled)
