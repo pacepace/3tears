@@ -23,6 +23,7 @@ accepted ``walker`` values:
 
 from __future__ import annotations
 
+import ast
 import sys
 from pathlib import Path
 
@@ -36,9 +37,12 @@ from threetears.enforcement.common import (
     apply_exemptions,
     discover_src_roots,
     emit_report,
+    iter_python_files,
     parse_exemptions_with_rationale,
+    parse_python_file,
     resolve_mode,
 )
+from threetears.enforcement.dict_state_detection.call_scope import call_scoped_classes
 
 from threetears.enforcement.dict_state_detection.config import (
     DictStateConfig,
@@ -88,7 +92,12 @@ def run_dict_state_enforcement(
     aggregated: list[Violation] = []
 
     if walker in {"detect", "all"}:
-        detection = find_dict_state_violations(src_roots, config.repo_root)
+        # the detection walks read the same workspace: each module is parsed once for all of them, and the call-scoped
+        # classes of a set of roots (a cross-module analysis, the dearest part of the run) are decided once
+        walk = _Walk()
+        detection = find_dict_state_violations(
+            src_roots, config.repo_root, modules=walk.modules(tuple(root for root in src_roots if not root.is_file()))
+        )
         detection = [
             violation for violation in detection if not is_non_serving(violation.file, config.non_serving_roots)
         ]
@@ -98,9 +107,9 @@ def run_dict_state_enforcement(
             config.known_violations,
             config.repo_root,
         )
-        if config.immutable_widened:
+        if config.immutable_widened and true_violations:
             # decision 46: an object that lives and dies inside one call is no persistent state
-            true_violations = without_call_scoped(true_violations, src_roots)
+            true_violations = without_call_scoped(true_violations, src_roots, scoped=walk.scoped(src_roots))
         aggregated.extend(true_violations)
         if config.immutable_roots:
             mutated = find_mutated_state_violations(
@@ -108,6 +117,8 @@ def run_dict_state_enforcement(
                 config.repo_root,
                 widened=config.immutable_widened,
                 non_serving=config.non_serving_roots,
+                modules=walk.modules(config.immutable_roots),
+                scoped=walk.scoped(config.immutable_roots) if config.immutable_widened else None,
             )
             changed, _tracked = filter_against_allowlist(
                 mutated, (), config.immutable_known_violations, config.repo_root
@@ -152,6 +163,45 @@ def run_dict_state_enforcement(
         return
     if filtered:
         pytest.fail(f"dict-state-detection enforcement found {len(filtered)} violation(s):\n{report}")
+
+
+class _Walk:
+    """one run's parse of the workspace: each root's modules parsed once, and the call-scoped classes of a set of
+    roots decided once, for every detection walk of the run (dropped with the run)."""
+
+    def __init__(self) -> None:
+        self._by_root: dict[Path, list[tuple[Path, ast.Module]]] = {}
+        self._scoped: dict[tuple[Path, ...], frozenset[str]] = {}
+
+    def modules(self, roots: tuple[Path, ...]) -> list[tuple[Path, ast.Module]]:
+        """every module under ``roots`` (a root that is a file is its own module), parsed, in walk order.
+
+        :param roots: the trees (directories or single modules)
+        :ptype roots: tuple[Path, ...]
+        :return: each module's path and tree; one that does not parse is left out
+        :rtype: list[tuple[Path, ast.Module]]
+        """
+        found: list[tuple[Path, ast.Module]] = []
+        for root in roots:
+            if root not in self._by_root:
+                paths = [root] if root.is_file() else list(iter_python_files(root))
+                self._by_root[root] = [
+                    (module_path, tree) for module_path in paths if (tree := parse_python_file(module_path)) is not None
+                ]
+            found.extend(self._by_root[root])
+        return found
+
+    def scoped(self, roots: tuple[Path, ...]) -> frozenset[str]:
+        """the call-scoped classes of the modules under ``roots`` (:func:`call_scoped_classes`).
+
+        :param roots: the trees a class's uses are looked for in
+        :ptype roots: tuple[Path, ...]
+        :return: their names
+        :rtype: frozenset[str]
+        """
+        if roots not in self._scoped:
+            self._scoped[roots] = call_scoped_classes(tree for _, tree in self.modules(roots))
+        return self._scoped[roots]
 
 
 def _resolve_src_roots(config: DictStateConfig) -> tuple[Path, ...]:

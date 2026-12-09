@@ -50,6 +50,7 @@ as :mod:`.call_scope` decides across all the walked trees, so no other coroutine
 from __future__ import annotations
 
 import ast
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -624,6 +625,8 @@ def find_mutated_state_violations(
     *,
     widened: bool = False,
     non_serving: tuple[Path, ...] = (),
+    modules: Sequence[tuple[Path, ast.Module]] | None = None,
+    scoped: frozenset[str] | None = None,
 ) -> list[Violation]:
     """every change in place of an object's dict or set state outside ``__init__`` under ``roots``.
 
@@ -637,29 +640,50 @@ def find_mutated_state_violations(
     :param non_serving: roots that are not serving code (:attr:`DictStateConfig.non_serving_roots`): no site under one
         is reported, though their modules still count as places a class is built or kept
     :ptype non_serving: tuple[Path, ...]
+    :param modules: the modules under ``roots`` already parsed, each root a file or a tree of them (a caller running
+        several walks over one workspace parses it once); ``None`` parses them here
+    :ptype modules: Sequence[tuple[Path, ast.Module]] | None
+    :param scoped: the call-scoped classes of those modules, already decided (:func:`call_scoped_classes` over them);
+        ``None`` decides them here when ``widened``
+    :ptype scoped: frozenset[str] | None
     :return: the violations, root-major, then file, then line
     :rtype: list[Violation]
     """
     _ = repo_root
     rules = _WIDE if widened else _NARROW
-    parsed: list[tuple[Path, ast.Module]] = []
-    for root in roots:
-        modules = [root] if root.is_file() else list(iter_python_files(root))
-        for module_path in modules:
-            tree = parse_python_file(module_path)
-            if tree is not None:
-                parsed.append((module_path, tree))
+    parsed = _parsed_modules(roots) if modules is None else modules
     violations: list[Violation] = []
     for module_path, tree in parsed:
         if not is_non_serving(module_path, non_serving):
             violations.extend(_scan_module(tree, module_path, rules))
     if not widened:
         return violations
-    scoped = call_scoped_classes(tree for _, tree in parsed)
+    if scoped is None:
+        scoped = call_scoped_classes(tree for _, tree in parsed)
     return [violation for violation in violations if not _call_scoped(violation.symbol, scoped)]
 
 
-def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) -> list[Violation]:
+def _parsed_modules(roots: tuple[Path, ...]) -> list[tuple[Path, ast.Module]]:
+    """every module under ``roots`` (a root that is a file is its own module), parsed, in walk order; a module that
+    does not parse is left out (and noted unscanned by the parser).
+
+    :param roots: the trees (directories or single modules)
+    :ptype roots: tuple[Path, ...]
+    :return: each module's path and tree
+    :rtype: list[tuple[Path, ast.Module]]
+    """
+    parsed: list[tuple[Path, ast.Module]] = []
+    for root in roots:
+        for module_path in [root] if root.is_file() else list(iter_python_files(root)):
+            tree = parse_python_file(module_path)
+            if tree is not None:
+                parsed.append((module_path, tree))
+    return parsed
+
+
+def without_call_scoped(
+    violations: list[Violation], roots: tuple[Path, ...], *, scoped: frozenset[str] | None = None
+) -> list[Violation]:
     """``violations`` less those on the state of a call-scoped class (decided across every module under ``roots``):
     an object that lives and dies inside one call is no persistent state, whatever it starts with.
 
@@ -667,18 +691,16 @@ def without_call_scoped(violations: list[Violation], roots: tuple[Path, ...]) ->
     :ptype violations: list[Violation]
     :param roots: the trees a class's uses are looked for in
     :ptype roots: tuple[Path, ...]
+    :param scoped: the call-scoped classes of the modules under ``roots``, already decided (a caller that decides them
+        once for several walks); ``None`` decides them here
+    :ptype scoped: frozenset[str] | None
     :return: the violations left
     :rtype: list[Violation]
     """
     if not violations:
         return violations
-    trees: list[ast.Module] = []
-    for root in roots:
-        for module_path in [root] if root.is_file() else list(iter_python_files(root)):
-            tree = parse_python_file(module_path)
-            if tree is not None:
-                trees.append(tree)
-    scoped = call_scoped_classes(trees)
+    if scoped is None:
+        scoped = call_scoped_classes(tree for _, tree in _parsed_modules(roots))
     return [violation for violation in violations if not _call_scoped(violation.symbol, scoped)]
 
 
