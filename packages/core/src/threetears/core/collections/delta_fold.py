@@ -1329,6 +1329,9 @@ class DeltaFolds:
         #: marker; reading the table to rebuild it read every hidden version (replay of 2026-11-03, run 2026-11-27: no
         #: full of 14 reset tables in 20 minutes, pages of 4.5 s on YugabyteDB) to answer the empty table it is
         self._empty_at: Mapping[str, str] = MappingProxyType({})
+        #: beside :attr:`_empty_at`, the table's asks (:attr:`_asked`) as its reset was applied: a reset folded from its
+        #: own file ends the recovery owed of it only when nothing was asked of the table since (:meth:`_held_whole`)
+        self._reset_asked: Mapping[str, int] = MappingProxyType({})
         #: tables whose epoch log was lost, by why: recovered by key (decision 28) before any round folds them
         self._recover: Mapping[str, _OwedRecovery] = MappingProxyType({})
         #: each table's delta files lost (missing or unreadable) that decision 29 handed to a recovery, onto the epoch
@@ -2442,6 +2445,11 @@ class DeltaFolds:
                     if command.at is not None
                     else without_entry(self._empty_at, command.table)
                 )
+                self._reset_asked = (
+                    with_entry(self._reset_asked, command.table, self._asked[command.table])
+                    if command.at is not None
+                    else without_entry(self._reset_asked, command.table)
+                )
             elif isinstance(command, _Recheck):
                 # _fresh_fulls reads the manifest and rebuilds each table it lacks: no table named, none to forget
                 self._recheck = True
@@ -2550,6 +2558,22 @@ class DeltaFolds:
         """
         told = {file for _, file, _ in self._queued} | {share[2] for share in self._pending}
         return tuple(sorted(OWN_DELTA_SAVES.in_flight | (told - covered)))
+
+    def _held_whole(self, table: str) -> None:
+        """``table`` is held whole by what the fold publishes or applies next (a rebuild's rows, or its reset's own
+        file) with nothing asked of it since: neither a rebuild nor a recovery is owed of it after, and a restored
+        record's walk start goes with the recovery (:class:`_OwedRecovery`).
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        self._fresh = without_entry(self._fresh, table)
+        self._empty_at = without_entry(self._empty_at, table)
+        self._reset_asked = without_entry(self._reset_asked, table)
+        self._recover = without_entry(self._recover, table)
+        self._lost = without_entry(self._lost, table)
 
     def _reset_from_its_file(self, table: str, at: str, current: FullManifest | None) -> bool:
         """whether this writer's own reset of ``table`` at ``at`` is held by the reset's own delta file: told to the fold
@@ -3796,8 +3820,16 @@ class DeltaFolds:
                     # the reset's own file (its clear, then its rows) is told or already folded: it is the reset, and
                     # the fold applies it as any commit, its clear replacing every part by name (_fold_state). An empty
                     # full at the reset would claim the reset's generation without the rows its transaction wrote
-                    self._fresh = without_entry(self._fresh, name)
-                    self._empty_at = without_entry(self._empty_at, name)
+                    if self._asked.get(name, 0) == self._reset_asked.get(name):
+                        # nothing asked of the table since its reset: the file holds every change asked of it, so a
+                        # recovery owed before it (a restored record's, its walk start with it) ends here, as a rebuild
+                        # ends it; one left owed would walk from that stale start past the reset
+                        self._held_whole(name)
+                    else:
+                        # a lost file asked after the reset may be past it: its recovery stays owed
+                        self._fresh = without_entry(self._fresh, name)
+                        self._empty_at = without_entry(self._empty_at, name)
+                        self._reset_asked = without_entry(self._reset_asked, name)
                     _REBUILDS.labels(table=name, why=why, outcome="from_file").inc()
                     log.info(
                         "a table this writer reset is folded from the reset's own delta file: nothing rebuilt",
@@ -3933,10 +3965,7 @@ class DeltaFolds:
             if self._asked.get(name, 0) == asked[name]:
                 # nothing asked of the table since its generation was read: the rows hold every change asked of it, its
                 # leftover and lost files' too, so neither a rebuild nor a recovery is owed after it
-                self._fresh = without_entry(self._fresh, name)
-                self._empty_at = without_entry(self._empty_at, name)
-                self._recover = without_entry(self._recover, name)
-                self._lost = without_entry(self._lost, name)
+                self._held_whole(name)
             else:
                 # a reset, or a lost file whose epoch may be past the generation read, asked while the rebuild read:
                 # owed again, never dropped by a rebuild that could not hold it
