@@ -2206,9 +2206,11 @@ class _StatesFulls(_Fulls):
     def __init__(self, db: _Db, volume: Path) -> None:
         super().__init__(db, volume)
         self.folded: list[tuple[str, frozenset[str]]] = []
+        self.bars: list[str] = []
 
-    def fold_states(self, table: str, states: frozenset[str]) -> bool:
+    def fold_states(self, table: str, states: frozenset[str], *, at: str = "") -> bool:
         self.folded.append((table, states))
+        self.bars.append(at)
         return True
 
     def confirmed(self, table: str, *, file: str, epoch: str) -> None:
@@ -2219,7 +2221,7 @@ async def test_an_ask_for_some_states_reaches_the_writers_fold_and_an_older_writ
     _volume: Path,
 ) -> None:
     """Flips if a copy's ask for some states of a table (past its held cap, 0.96.1) does not reach the writer's fold as
-    those states, is answered other than ``recovering`` once the fold folds them, or breaks a writer whose fold cannot
+    those states with the copy's bar (0.96.6), is answered other than ``recovering`` once the fold folds them, or breaks a writer whose fold cannot
     (an older writer's reads it as an ask for the table's full and answers as before; the copy asks again). Before it
     the copy had no way to ask, and the full it waited for never came (cobalt prod, 2026-12-01)."""
     db, log = _Db(), _Log()
@@ -2231,6 +2233,7 @@ async def test_an_ask_for_some_states_reaches_the_writers_fold_and_an_older_writ
     async with serving_recreates(bus, _KEY_OF, DeltaRecreator(_tables(), _L3(db), log, fulls=fulls, folds=fulls)):
         assert await ask.full_of_states(_RESULTS, frozenset({"state:VA", "state:IL"}), "inc:9") == "recovering"
     assert fulls.folded == [(_RESULTS, frozenset({"state:VA", "state:IL"}))]
+    assert fulls.bars == ["inc:9"], "the copy's bar reaches the fold (0.96.6): a round leaves out an ask a full answers"
     assert json.loads(bus.requests[-1]) == {
         "table": _RESULTS,
         "want": "full",

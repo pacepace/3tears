@@ -112,6 +112,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from threetears.core.arrow_pool import JobArrowPool
+from threetears.core.process_memory import REPORT_SECONDS, HolderSize, job_name, job_running, register_holder
 from threetears.core.processes import start_pool_worker, start_worker_server
 from threetears.core.utils.cpu_quota import arrow_io_threads, effective_cpu_count
 from threetears.interfaces.errors import sendable_error
@@ -140,20 +141,25 @@ _PLAIN_SCALARS = (bytes, str, int, float, bool, type(None))
 _PLAIN_CONTAINERS = (tuple, list, frozenset)
 
 
-def require_plain(value: Any, *, what: str) -> None:
-    """refuse a value that is not plain data (see the module docstring).
+def require_plain(value: Any, *, what: str) -> int:
+    """refuse a value that is not plain data (see the module docstring); answer the bytes of its bytes and text, found
+    in the same walk (what a job's arguments hold while it is out: :class:`ProcessWorkers`' memory-report holder).
 
     :param value: the value
     :ptype value: Any
     :param what: what it is, for the message
     :ptype what: str
-    :return: nothing
-    :rtype: None
+    :return: the length of every bytes and text in it, summed
+    :rtype: int
     :raises TypeError: when the value, or anything in it, is not plain data
     """
     pending = [value]
+    size = 0
     while pending:
         item = pending.pop()
+        if isinstance(item, (bytes, str)):
+            size += len(item)
+            continue
         if isinstance(item, _PLAIN_SCALARS) or isinstance(item, type):
             continue
         if isinstance(item, _PLAIN_CONTAINERS):
@@ -163,6 +169,7 @@ def require_plain(value: Any, *, what: str) -> None:
             f"{what} holds a {type(item).__name__}: a worker process is handed plain data (bytes, text, numbers, "
             "and tuples, lists and frozensets of them), never an object"
         )
+    return size
 
 
 class MemoryMeasure(enum.StrEnum):
@@ -678,7 +685,8 @@ def _worker_call(job: Callable[..., Any], args: tuple[Any, ...], judged: bool) -
     """
     meter = JobMeter()
     try:
-        answer = _plain_call(job, args)
+        with job_running(job_name(job)):
+            answer = _plain_call(job, args)
     except Exception as exc:  # prawduct:allow prawduct/broad-except -- sent back and raised in the serving process: itself, or its text when it cannot cross
         cost = meter.ended()
         # any job's error, whatever its type: the worker stops it here only to send it, with its cost, to the serving
@@ -699,6 +707,8 @@ def _worker_start(
     initializer: Callable[..., object] | None,
     initargs: tuple[Any, ...],
     trace_allocations: bool = False,
+    role: str = "worker",
+    report_seconds: float = REPORT_SECONDS,
 ) -> None:
     """a worker's start: :func:`~threetears.core.processes.start_pool_worker`, then allocation tracing where the pool
     asks for it (:func:`trace_job_allocations`), then the pool's own initializer.
@@ -717,10 +727,14 @@ def _worker_start(
     :ptype initargs: tuple[Any, ...]
     :param trace_allocations: trace what each job allocates (a test's pool)
     :ptype trace_allocations: bool
+    :param role: the pool's name in the worker's memory report
+    :ptype role: str
+    :param report_seconds: seconds between the worker's memory reports
+    :ptype report_seconds: float
     :return: nothing
     :rtype: None
     """
-    start_pool_worker(serving, process_name, cpu_threads, io_threads)
+    start_pool_worker(serving, process_name, cpu_threads, io_threads, role, report_seconds)
     if trace_allocations:
         trace_job_allocations()
     if initializer is not None:
@@ -768,6 +782,9 @@ class ProcessWorkers:
         start: a test's pool that bounds a job's memory, never production's (``tracemalloc``'s cost: the module
         docstring)
     :ptype trace_allocations: bool
+    :param memory_report_seconds: seconds between each worker's memory reports
+        (:func:`~threetears.core.process_memory.start_memory_report`, labelled by ``process_name``, else ``name``)
+    :ptype memory_report_seconds: float
     """
 
     def __init__(
@@ -780,6 +797,7 @@ class ProcessWorkers:
         initializer: Callable[..., object] | None = None,
         initargs: tuple[Any, ...] = (),
         trace_allocations: bool = False,
+        memory_report_seconds: float = REPORT_SECONDS,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs a worker")
@@ -791,6 +809,7 @@ class ProcessWorkers:
         self._name = name
         self._process_name = process_name
         self._private_bytes = private_bytes
+        self._memory_report_seconds = memory_report_seconds
         #: held while a thread makes, replaces or shuts the pool: never by the event loop
         self._lock = threading.Lock()
         self._pool: ProcessPoolExecutor | None = None
@@ -799,6 +818,21 @@ class ProcessWorkers:
         self._stale = False
         #: pools replaced for a worker past ``private_bytes``: a diagnostic, written under ``_lock``
         self.retired = 0
+        #: the jobs given to workers and not yet answered, and their arguments' bytes (the joined keys a pass hands
+        #: over, say), held here while they are out: kept by :meth:`run_each` on the loop, read by the process's memory
+        #: report (:meth:`_in_flight_size`). Why (local run 16, 2026-12-07): each hand-off held a table's keys in the
+        #: serving process three or four times over, and nothing measured it
+        self._in_flight_jobs = 0
+        self._in_flight_bytes = 0
+        register_holder(self, f"process_workers.{name}", ProcessWorkers._in_flight_size)
+
+    def _in_flight_size(self) -> HolderSize:
+        """the jobs out with workers: their arguments' bytes, and how many.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=self._in_flight_bytes, count=self._in_flight_jobs)
 
     @property
     def workers(self) -> int:
@@ -895,13 +929,46 @@ class ProcessWorkers:
         :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
         :raises Exception: what a run raised
         """
-        for args in argument_sets:
-            require_plain(args, what=f"the arguments of {job.__qualname__}")
+        sent = sum(require_plain(args, what=f"the arguments of {job.__qualname__}") for args in argument_sets)
         if not argument_sets:
             return []
+        self._in_flight_jobs += len(argument_sets)
+        self._in_flight_bytes += sent
+        try:
+            sent_back = await self._answers(job, argument_sets)
+        finally:
+            self._in_flight_jobs -= len(argument_sets)
+            self._in_flight_bytes -= sent
+        costed: list[tuple[Any, JobCost]] = []
+        failed: BaseException | None = None
+        for answer, raised, trace, plain, _ in sent_back:
+            cost = JobCost.of_plain(plain)
+            meter_job_cost(self._name, job, cost)
+            if raised is not None and failed is None:
+                # the worker's traceback as the cause, as the executor sets it for an error raised in a worker
+                raised.__cause__ = None if trace is None else _RemoteTraceback(trace)
+                failed = with_job_cost(raised, cost)
+            costed.append((answer, cost))
+        self._judge(job, [private for *_, private in sent_back if private is not None])
+        if failed is not None:
+            raise with_job_costs(failed, [cost for _, cost in costed])
+        return costed
+
+    async def _answers(self, job: Callable[..., Any], argument_sets: Sequence[tuple[Any, ...]]) -> list[_Sent]:
+        """:meth:`run_each_costed`'s runs submitted and answered, a dead worker's death said in the pool's words.
+
+        :param job: the job
+        :ptype job: Callable[..., Any]
+        :param argument_sets: each run's arguments, checked
+        :ptype argument_sets: Sequence[tuple[Any, ...]]
+        :return: what each run's worker sent back (:data:`_Sent`)
+        :rtype: list[_Sent]
+        :raises BrokenProcessPool: when a worker died (the pool is replaced at the next job)
+        :raises Exception: what a run raised
+        """
         futures = await asyncio.to_thread(self._submitted, job, list(argument_sets))
         try:
-            sent: list[_Sent] = list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
+            return list(await asyncio.gather(*(asyncio.wrap_future(future) for future in futures)))
         except BrokenProcessPool as error:
             if not self._broken:
                 log.warning(
@@ -914,24 +981,12 @@ class ProcessWorkers:
                 f"a worker process of the {self._name!r} pool died running {job.__qualname__} (killed, or a crash in "
                 "native code: its stderr holds the fault's traceback); the pool is replaced at the next job"
             ) from error
-        costed: list[tuple[Any, JobCost]] = []
-        failed: BaseException | None = None
-        for answer, raised, trace, plain, _ in sent:
-            cost = JobCost.of_plain(plain)
-            meter_job_cost(self._name, job, cost)
-            if raised is not None and failed is None:
-                # the worker's traceback as the cause, as the executor sets it for an error raised in a worker
-                raised.__cause__ = None if trace is None else _RemoteTraceback(trace)
-                failed = with_job_cost(raised, cost)
-            costed.append((answer, cost))
-        self._judge([private for *_, private in sent if private is not None])
-        if failed is not None:
-            raise with_job_costs(failed, [cost for _, cost in costed])
-        return costed
 
-    def _judge(self, privates: list[int]) -> None:
+    def _judge(self, job: Callable[..., Any], privates: list[int]) -> None:
         """mark the pool stale when a worker held past ``private_bytes`` after a job: replaced at the next job.
 
+        :param job: the job the runs ran, for the log
+        :ptype job: Callable[..., Any]
         :param privates: each run's worker's private bytes after it (none for a pool that judges none)
         :ptype privates: list[int]
         :return: nothing
@@ -943,7 +998,14 @@ class ProcessWorkers:
         if held > self._private_bytes and not self._stale:
             log.info(
                 "a worker process held past its private memory after a job; its pool is replaced at the next job",
-                extra={"extra_data": {"pool": self._name, "private_bytes": held, "bound": self._private_bytes}},
+                extra={
+                    "extra_data": {
+                        "pool": self._name,
+                        "job": job_name(job),
+                        "private_bytes": held,
+                        "bound": self._private_bytes,
+                    }
+                },
             )
             self._stale = True
 
@@ -981,6 +1043,8 @@ class ProcessWorkers:
                         self._initializer,
                         self._initargs,
                         self._trace_allocations,
+                        self._process_name or self._name,
+                        self._memory_report_seconds,
                     ),
                 )
                 self._broken = False

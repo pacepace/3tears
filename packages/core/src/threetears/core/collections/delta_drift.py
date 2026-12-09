@@ -9,7 +9,9 @@ default (``THREETEARS_DELTA_DRIFT_SAMPLE_SECONDS``, per deployment), ``sample_ke
 
 **Random over the full's own keys.** The keys are drawn uniformly from the full's rows (each part weighted by the rows
 its manifest entry counts), read off the volume, so picking them asks L3 nothing. Each sampled row keeps its part's
-version: the generation the full holds it at.
+version: the generation the full holds it at. A part with no whole file (``pieces-2``) is drawn from by its pieces,
+each weighted by its own rows, and only the side files a drawn row falls in are read: at most one file a sampled key,
+never the state's every piece.
 
 **At the same generation.** A key changed since its part's version would differ for no fault, so it is skipped: the
 epoch log (the NATS log the copies walk, never L3) names every key each commit of the table changed between the oldest
@@ -44,12 +46,13 @@ from threetears.observe.metrics import counter, gauge
 
 from threetears.core.collections.complete_copy import Unsettled
 from threetears.core.collections.copy_follower import FollowedTable
-from threetears.core.collections.delta_files import under_prefix
+from threetears.core.collections.delta_files import read_volume_file, under_prefix
 from threetears.core.collections.epoch_change import EpochChangeReader, key_text
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.schema_backed import rail_arrow_types
 from threetears.core.collections.volume_fulls import (
     FullPart,
+    FullPiece,
     current_full_manifest,
     fingerprint_kinds,
     read_full_part,
@@ -132,9 +135,27 @@ class _Drawn:
     digests: tuple[str, ...]
 
 
+def _drawn_from(part: FullPart) -> tuple[FullPiece | None, ...]:
+    """what a part's rows are drawn from: its whole file (None), or, for a part with none (``pieces-2``), each of its
+    pieces, whose side file holds the piece's rows in the fold's columns.
+
+    :param part: the part
+    :ptype part: FullPart
+    :return: None for the whole file, else its pieces
+    :rtype: tuple[FullPiece | None, ...]
+    """
+    return (None,) if part.file is not None else part.pieces
+
+
 def _draw(root: Path, table: FollowedTable, parts: Sequence[FullPart], count: int) -> _Drawn:
     """``count`` rows drawn uniformly from a table's parts (each weighted by the rows its manifest entry counts), read
-    off the volume: only the parts a drawn row falls in are read. Blocking: run it on a thread.
+    off the volume: only the parts a drawn row falls in are read, and of a part with no whole file (``pieces-2``) only
+    the pieces' side files a drawn row falls in. Blocking: run it on a thread.
+
+    Why by piece: a pieces-2 state has no whole file, and reading every piece of it to take a few rows would cost the
+    state's size each sample (lsf_projections: up to 663k rows a state) where the sample's own size bounds it: at most
+    one side file a sampled key (300 a table). Each piece is weighted by its own rows, which sum to its part's
+    (``FullPart`` refuses otherwise), so the draw over the table is as uniform as before.
 
     :param root: the delta files' root
     :ptype root: Path
@@ -147,15 +168,17 @@ def _draw(root: Path, table: FollowedTable, parts: Sequence[FullPart], count: in
     :return: the rows drawn
     :rtype: _Drawn
     """
-    total = sum(part.rows for part in parts)
+    # one entry a part, or a piece of a pieces-2 part: what a drawn row is read from
+    sources = [(part, piece) for part in parts for piece in _drawn_from(part)]
+    total = sum(part.rows if piece is None else piece.rows for part, piece in sources)
     picks = sorted(secrets.SystemRandom().sample(range(total), min(count, total))) if total else []
-    by_part: dict[int, list[int]] = {}
+    by_source: dict[int, list[int]] = {}
     start = 0
     index = 0
-    for at, part in enumerate(parts):
-        end = start + part.rows
+    for at, (part, piece) in enumerate(sources):
+        end = start + (part.rows if piece is None else piece.rows)
         while index < len(picks) and picks[index] < end:
-            by_part.setdefault(at, []).append(picks[index] - start)
+            by_source.setdefault(at, []).append(picks[index] - start)
             index += 1
         start = end
     types = rail_arrow_types(table.columns)
@@ -164,9 +187,14 @@ def _draw(root: Path, table: FollowedTable, parts: Sequence[FullPart], count: in
     typed: list[tuple[Any, ...]] = []
     versions: list[str] = []
     digests: list[str] = []
-    for at, rows_at in by_part.items():
-        part = parts[at]
-        drawn = read_full_part(root, part).select(list(types)).take(rows_at)
+    for at, rows_at in by_source.items():
+        part, piece = sources[at]
+        if piece is None:
+            held = read_full_part(root, part).select(list(types))
+        else:
+            # a side file is written by the writer alone: never a delta file, so no delete markers to leave out
+            held = read_volume_file(root / str(piece.side), columns=list(types))
+        drawn = held.take(rows_at)
         values = list(zip(*(drawn.column(column).to_pylist() for column in table.key), strict=True))
         keys += [tuple(key_text(value) for value in key) for key in values]
         typed += values

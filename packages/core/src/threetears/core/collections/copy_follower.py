@@ -79,7 +79,8 @@ the version of the current full's part of that state, and compares with the fing
 carries (:func:`~threetears.core.collections.volume_fulls.rows_fingerprint`, one definition both sides use): a local
 read of the copy and a worker process's hash, never L3. A state whose scope column leads the key is read by that
 prefix, and one of a table keyed without its state by its scope column: every row the copy holds of it, so an extra
-row is seen. Any other by the keys its part holds. A state the copy holds at another version is not comparable and is skipped.
+row is seen. Any other by the keys its part holds. A state the copy holds at another version is not comparable and is skipped. A state found equal to the same part
+before, that no change, reload or start has written since, is not read again (``unchanged``).
 A mismatch sets ``copy_follower_drift_parts{table,state}`` to 1 until a check finds the state equal again, and is
 logged at WARNING; every check is counted by outcome (``copy_follower_drift_checks_total``). The version a copy holds a
 state at is the newest epoch it applied of that state, from the full it loaded and each key's epochs since
@@ -98,6 +99,7 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
+import sys
 import time
 from itertools import chain
 from operator import attrgetter
@@ -107,9 +109,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iter
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from enum import StrEnum
+from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, Protocol, TYPE_CHECKING, runtime_checkable
+from typing import Annotated, Any, Final, Literal, NamedTuple, Protocol, TYPE_CHECKING, runtime_checkable
 
 from threetears.interfaces.keyed.keys import versioned_table
 from threetears.interfaces.keyed.rows import DeclaredKey, DeclaredScope, KeyColumns
@@ -117,7 +119,14 @@ from threetears.observe import PeriodicTask, contain, get_logger, retry_until_do
 from threetears.observe.metrics import counter, gauge
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange, WholeKind
-from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettled, rail_arrow_types
+from threetears.core.process_memory import ArrowHeld, HolderSize, register_holder, unregister_holders
+from threetears.core.collections.complete_copy import (
+    DEFAULT_PAGE_SIZE,
+    Unsettled,
+    committed_bounds,
+    rail_arrow_types,
+    unscoped_bound,
+)
 from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.copy_key_work import (
     HEARD_INLINE_TEXT_KEYS,
@@ -132,14 +141,20 @@ from threetears.core.collections.copy_key_work import (
     heard_job,
     heard_of,
     heard_schema,
+    heard_epochs_of,
+    heard_row_scopes_job,
     heard_scope_counts,
     heard_split,
+    heard_split_rows,
     heard_scopes_job,
     heard_scopes_of,
     held_by_full,
+    held_file_states_job,
+    held_files_job,
     held_scopes_answer,
     held_scopes_job,
     held_scopes_of,
+    holds_no_row,
     ipc_bytes,
     joined,
     joined_ipc,
@@ -148,7 +163,12 @@ from threetears.core.collections.copy_key_work import (
     as_is_answer,
     as_is_job,
     merged_answer,
+    merged_drops_and_record,
+    merged_flags,
     merged_job,
+    merged_rows_files,
+    MERGED_KEYS,
+    MERGED_SCOPES,
     newest_by_scope_job,
     newest_by_scope_of,
     page_scopes_answer,
@@ -161,6 +181,8 @@ from threetears.core.collections.copy_key_work import (
     past_floor_job,
     past_floor_of,
     past_states_job,
+    row_scope_counts,
+    scopes_by_epoch,
     stage_cut,
     staged_of,
     staged_scopes_job,
@@ -176,15 +198,17 @@ from threetears.core.collections.copy_key_work import (
     without_keys_job,
     without_keys_of,
 )
-from threetears.core.collections.copy_reads import CopyReads, PinnedCopy, QueriedReads, keyed_job
+from threetears.core.collections.copy_reads import CopyReads, PinnedCopy, QueriedReads, keyed_job, lookup_casts
 from threetears.core.collections.delta_copy_beats import CopyBeats
 from threetears.core.collections.delta_keep import HELD_ORDER, HELD_UNORDERED, KeepNewestUnits
 from threetears.core.collections.delta_files import (
     CheckedFile,
     DeltaFileUnreadableError,
+    delta_file_version,
     delta_files_root,
     key_text_table,
     read_delta_file_keys,
+    text_key_batch,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, cleanup_floor, epoch_wall_ms
@@ -192,9 +216,11 @@ from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RECORD_DROPPED,
     EpochChangeReader,
+    complete_scopes,
     names_file_after,
     read_changes,
 )
+from threetears.core.collections.copy_full_wait import RECOVERED_WHYS, FullWait, ReloadWhy, merged_wait
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.recreate_answers import RecreateOutcome, recreate_answer
 from threetears.core.collections.registry import (
@@ -203,8 +229,16 @@ from threetears.core.collections.registry import (
     ListCatchUp,
     WantedFile,
 )
+from threetears.core.collections.retry_waits import RETRY_WAITS
+from threetears.core.collections.volume_lookup import file_on_volume, files_on_volume
 from threetears.core.collections.scope_epochs import ScopeEpochs
-from threetears.core.collections.whole_reloads import LOST_FILE, LOST_LOG, WHOLE_RELOADS
+from threetears.core.collections.whole_reloads import (
+    LOST_LOG,
+    LOST_LOG_PARTS,
+    NOTES_WHOLE,
+    NOTES_WHOLE_PARTS,
+    WHOLE_RELOADS,
+)
 from threetears.core.collections.shared_copy import part_runs_job
 from threetears.core.collections.volume_fulls import (
     START_PLAN_ORDER,
@@ -216,6 +250,7 @@ from threetears.core.collections.volume_fulls import (
     StatesNotSplitError,
     VolumeFulls,
     current_full_manifest,
+    state_groups,
     take_segment,
     FINGERPRINT_CHECK_SECONDS,
     FINGERPRINT_FORMAT,
@@ -242,6 +277,7 @@ from threetears.core.declared import whole_read
 from threetears.core.keyed import KeyBatch, WholeReads, read_keyed_arrow
 from threetears.core.keyset import keyset_arrow_pages
 from threetears.core.process_workers import ProcessWorkers
+from threetears.core.shared_arrow import SharedLease
 from threetears.core.sql_fragments import quote_identifier
 from threetears.interfaces.errors import PicklesWhole
 
@@ -254,6 +290,8 @@ try:
     import numpy as np
     import pyarrow as pa
     import pyarrow.compute as pc
+
+    from threetears.core.arrow_keys import distinct_rows
 except ImportError:  # NOSILENT: the snapshot extra is optional; a follower says so when built
     pa = None
 
@@ -310,35 +348,10 @@ _NOTES_CANNOT: Final = frozenset({"notes_unavailable", "notes_not_covered", "not
 #: for the writer's recovered full (decision 28 of the delta-files design, :meth:`CopyFollower._wait_for_recovery`). A
 #: record whose file cannot name its keys (``keys_unknown``, ``notes_*``) is decision 29's, not a lost log.
 #: ``record_dropped`` WHY (owner's ruling 2026-12-04): the walk's own word for what it answered as ``record_missing``
-#: before, so the copy recovers on it exactly as it did; never a wait, as a record is never "not yet" on that walk
-_LOG_LOST: Final = frozenset({"replaced", "record_missing", RECORD_DROPPED, "record_lost", "aged_out"})
-
-#: each why a copy waits for the writer's full under (:attr:`_FullAfter.why`): a reset, a schema change, a lost epoch
-#: log, a lost delta file or one a fold swept because a full covers it, more held than the cap while a table waited for
-#: a file, a partition the copy refused
-_ReloadWhy = Literal[
-    "lost epoch log", "reset", "schema_change", "file_lost", "file_covered", "held_past_cap", "partition_refused"
-]
-
-
-def _counted_why(why: _ReloadWhy) -> str:
-    """the why a wait's whole reload is counted under (``collection_whole_reloads_total``,
-    :data:`~threetears.core.collections.whole_reloads.WHOLE_RELOADS`): a lost file and one a fold swept because a full
-    covers it are both a file that never comes. Exhaustive over :data:`_ReloadWhy`: a why it does not answer is a
-    type error (a missing return), never a lookup that fails in the follower's message handling.
-
-    :param why: what the table waits for
-    :ptype why: _ReloadWhy
-    :return: the counted why
-    :rtype: str
-    """
-    match why:
-        case "lost epoch log":
-            return LOST_LOG
-        case "file_lost" | "file_covered":
-            return LOST_FILE
-        case "reset" | "schema_change" | "held_past_cap" | "partition_refused":
-            return why
+#: before, so the copy recovers on it exactly as it did; never a wait, as a record is never "not yet" on that walk.
+#: ``restored``: a restored log's record of the table, whose bracket no pod pages (``EpochChange.restored``): the wait
+#: is for a full at or past that record (:meth:`CopyFollower._recovery_wait`)
+_LOG_LOST: Final = frozenset({"replaced", "record_missing", RECORD_DROPPED, "record_lost", "aged_out", "restored"})
 
 
 #: the most values of a key prefix's last column one partition read names
@@ -363,16 +376,22 @@ _BEHIND_SINCE = gauge(
 #: consecutive failed passes after which the follower says FAILING (it keeps trying, at the longest wait)
 FAILING_AFTER: Final = 5
 
-#: the wait before a failed pass is tried again: doubled each failure from the first, up to the second (seconds)
-RETRY_WAITS: Final = (1.0, 60.0)
-
-
 #: passes that only relabelled the copy: nothing heard or staged, the writer's stamp moved. Such a pass relabels the
 #: change the copy already holds in place and asks the backend for no apply (see ``CopyFollower._relabel``)
 _RELABELS = counter(
     "copy_follower_relabels_total",
     description="copy follower passes that only relabelled the copy with a new stamp (nothing to apply): no apply, "
     "no settle, no publish",
+)
+
+
+#: passes past the bound that held states back and staged nothing: no change, no mark, and no pass asked for until
+#: something is heard. The plan takes a state whenever it can, so this stays at zero; any count is a bug to find
+#: (local run 18, 2026-12-08: such passes repeated twice a second, an empty version each, before they were stopped)
+_BOUND_STAGED_NOTHING = counter(
+    "copy_follower_bound_passes_staged_nothing_total",
+    description="copy follower passes that held states back for the pass bound and staged nothing: nothing applied, "
+    "the follower waits for the next thing heard; stays at zero",
 )
 
 
@@ -468,6 +487,70 @@ _FULL_ASKS = counter(
 #: the writer's answers after which the copy does not ask again for the same file: it reads it, or waits for the full
 _ANSWERED: Final = frozenset({"recreated", "present", "recovering", "covered"})
 
+#: a copy's asks that the writer cut a swept state's part by run (decision 57), by table and the writer's answer:
+#: ``ranged``, ``ranging``, ``unranged``, ``no_writer``, ``failed``; ``present`` (or any other word a full's ask is
+#: answered with) from a writer older than the ask
+_RANGED_ASKS = counter(
+    "copy_follower_ranged_part_requests_total",
+    description="a copy follower's asks that the writer cut a swept state's part by run so its back fill reads only "
+    "the runs it lacks, by table and the writer's answer (present: a writer older than the ask)",
+    label_names=("table", "outcome"),
+)
+
+#: a swept state's part a copy's back fill loads whole, by table and why: ``not_supported`` (the writer is older than
+#: the ask: said once, never asked again), ``unranged`` (the writer cannot cut it), ``no_asks`` (no ask path wired),
+#: ``gave_up`` (the writer did not cut it within the hold's bound, :func:`_ranged_asks_bound`)
+_RANGED_FALLBACKS = counter(
+    "copy_follower_ranged_part_fallbacks_total",
+    description="swept states whose part a copy follower's back fill loads whole, by table and why (not_supported: an "
+    "older writer; unranged: the writer cannot cut it; no_asks: no ask path wired; gave_up: not cut within the hold's "
+    "bound); stale, never missing",
+    label_names=("table", "why"),
+)
+
+#: a copy's swept states whose runs wait for the writer to cut their part by run (decision 57), by table: set each time
+#: the waits change, 0 once none of the table waits. While any waits, the copy applies no log change (``_back_fill``)
+_RANGED_HELD = gauge(
+    "copy_follower_ranged_part_held_states",
+    description="swept states whose runs a copy follower holds out of its back fill until the writer cuts their part "
+    "by run, by table; while any is held the copy's log catch-up waits (stale, never missing), at most the hold's bound",
+    label_names=("table",),
+)
+
+#: the answers a writer that knows the ask to cut a part by run gives it (or the copy's own, for an ask that did not
+#: cross); any other answer is a writer older than the ask (decision 57)
+_RANGED_ANSWERS: Final = frozenset({"ranged", "ranging", "unranged", "no_writer", "failed"})
+
+#: no state given up on (:meth:`CopyFollower._take_ranged`'s default)
+_NO_RANGED_ASKS: Final[Mapping[tuple[str, str], tuple[int, str]]] = frozen(())
+
+
+def _ranged_asks_bound(base: float, longest: float) -> int:
+    """the asks a swept state's hold for the writer's cut takes before the copy gives up on the cut and loads the
+    state's part whole (``gave_up``, :meth:`CopyFollower._take_ranged`): the first ask, then one after each of the
+    hold's doubling waits (from ``base``, the first of ``retry_waits`` or the volume's poll interval if longer) up to
+    and including the first wait at ``longest``.
+
+    Why a bound (Pace's rule: stale is acceptable, missing never, and nothing waits for ever): the hold ended only when
+    the writer cut the part or refused, and while any state is held the copy applies no log change to any table. A
+    writer that answers ``failed`` (a 0.96.5 writer whose recreator refuses the full's ask, a forward that keeps timing
+    out), ``no_writer`` or ``ranging`` (its fold rounds keep failing) every time held the copy for ever. With the
+    shared ``RETRY_WAITS`` (1 s to 60 s) and a poll of 1 s or less: 8 asks, the waits 1+2+4+8+16+32+60 = 123 s for a
+    state held when the task starts (one held later meets the task's current wait, so at most 8 asks 60 s apart).
+
+    :param base: the first wait, seconds
+    :ptype base: float
+    :param longest: the longest wait, seconds
+    :ptype longest: float
+    :return: the asks
+    :rtype: int
+    """
+    waits = 1
+    while base * 2 ** (waits - 1) < longest:
+        waits += 1
+    return waits + 1
+
+
 #: the waits whose file, though it reads, is read only once the writer answered for it: ``key_not_in_file`` (it lacks a
 #: key its record named) and ``file_unconfirmed`` (a load's file, named unconfirmed: it may hold rows L3 never took,
 #: and is applied only as the writer confirms it from L3; ``registry.UNCONFIRMED_FILE_WAIT``)
@@ -486,6 +569,16 @@ _NO_WRITER_ANSWERS: Final = frozenset({"no_writer", "failed"})
 
 #: how often a table waiting for a delta file looks for it again, besides when the writer answers (seconds)
 FILE_POLL_SECONDS: Final = 5.0
+
+
+class _PerRow(Enum):
+    """a batch heard whose rows each name their own epoch (a run of row messages), as against one epoch for it all."""
+
+    PER_ROW = "per_row"
+
+
+#: the rows of a batch heard name their epochs (:meth:`CopyFollower._hear`)
+_PER_ROW: Final = _PerRow.PER_ROW
 
 #: the most changes a table waiting for a delta file holds, heard while it waits (a key at an epoch each), before it
 #: stops holding them and waits for the writer's next full instead (:meth:`CopyFollower._held_past_cap`). Why: every
@@ -516,13 +609,17 @@ KEPT_STAGE_ROWS: Final = 1_000_000
 #: serving process peaked at 10.0 GB, two workers at 7.6 and 6.3 GB, and the pod hit its 24 GiB limit. A load commits
 #: some 175,000 rows (replay run 20), so a follower keeping up stays one pass a change. Why the slices (start on 0.96.3,
 #: 2026-12-02): taken whole, one state's 740k keys were one pass, and the copy worker reached 1.19-1.76 GB against its
-#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: "we loaded in segments based on size not on states"
+#: 1 GiB (:data:`_COPY_PRIVATE_BYTES`); the owner's rule: loads are cut by size, not by state. Every table's keys
+#: count: a table whose state is only in its rows by the state its delta file holds for each key, a table of no scope
+#: (taken whole) against the room. Why (local start, 2026-12-06): only tables whose key names the state counted, so one
+#: pass took 1,824,868 keys of the tables keyed by race alone and staged 1.44M rows at once, the serving process at
+#: 4.96 GiB
 PASS_STAGE_KEYS: Final = 250_000
 
 #: the most rows of a per-run table (:attr:`FollowedTable.runs`) one step of a start from the volume stages and
 #: applies: the newest runs before readers are let in, then the older runs newest to oldest while the copy serves
-#: (:meth:`CopyFollower._back_fill`); a run larger than it alone is cut. Why (Pace, 2026-12-02: "we load the newest
-#: first and work back", "we can't do a full load", "we loaded in segments based on size not on states"): a start
+#: (:meth:`CopyFollower._back_fill`); a run larger than it alone is cut. Why (Pace, 2026-12-02: load the newest
+#: first and work back, never a full load, in segments by size rather than by state): a start
 #: loaded every table whole before it served (lsf_projections 9,040,089 rows on cobalt prod, 2026-12-01). Sized as
 #: :data:`PASS_STAGE_KEYS` is, for the same copy worker and its 1 GiB (:data:`_COPY_PRIVATE_BYTES`)
 START_SEGMENT_ROWS: Final = 250_000
@@ -530,12 +627,15 @@ START_SEGMENT_ROWS: Final = 250_000
 #: the suffix of the stage that holds, through an apply, the keys of scopes left out of it (:meth:`CopyFollower._leave_out`)
 _KEPT_STAGE_SUFFIX: Final = "__kept"
 
-#: changes a table waiting for a delta file holds, heard while it waits: set as each batch of them is heard (one a
-#: batch, never one a key), and at 0 once it no longer waits
+#: changes a waiting table holds, heard while it waits: those held as keys while it waits for a delta file, and
+#: those held by file name while it waits for its full (decision 58: the keys their files name, counted, never held).
+#: Set as each batch of them is heard (one a batch, never one a key), and at 0 once it holds none
 _HELD_WHILE_WAITING = gauge(
     "copy_follower_held_while_waiting_changes",
-    description="changes a copy follower's table holds, heard while it waits for a delta file (a key at an epoch "
-    "each, held in Arrow); past HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead",
+    description="changes a copy follower's table holds, heard while it waits: for a delta file (a key at an epoch "
+    "each, held in Arrow, heard since the wait began, never the backlog pending before it; past "
+    "HELD_WHILE_WAITING_CAP the table waits for the writer's next full instead), or for its "
+    "full (held by delta file name, the keys they name counted, never held)",
     label_names=("table",),
 )
 
@@ -559,14 +659,15 @@ _DRIFT_PARTS = gauge(
     label_names=("table", "state"),
 )
 
-#: the drift checks of each part, by table and outcome: ``equal``, ``drift``, ``skipped`` (the copy holds the state at
-#: another version than the part's: not comparable), ``not_current`` (the table has a change pending, staged, waiting
+#: the drift checks of each part, by table and outcome: ``equal``, ``drift``, ``unchanged`` (found equal to the same
+#: part before, and no change, reload or start has written the state since: not read again), ``skipped`` (the copy
+#: holds the state at another version than the part's: not comparable), ``not_current`` (the table has a change pending, staged, waiting
 #: or behind), ``version_unknown`` (a change of the state was applied with no epoch), ``no_fingerprint`` (an older
 #: writer's part), ``other_columns`` (the copy holds other columns)
 _DRIFT_CHECKS = counter(
     "copy_follower_drift_checks_total",
     description="a copy's checks of its states against the full's fingerprints, by table and outcome (equal, drift, "
-    "skipped: held at another version, not_current, version_unknown, no_fingerprint, other_columns)",
+    "unchanged: equal before and not written since, skipped: held at another version, not_current, version_unknown, no_fingerprint, other_columns)",
     label_names=("table", "outcome"),
 )
 
@@ -797,6 +898,68 @@ def _ipcs(tables: Sequence[Any]) -> tuple[bytes, ...]:
 #: no table's generation read: no key is held back for being newer than the stamp
 _NO_BARS: Final[Mapping[str, str | None]] = frozen()
 
+#: no change taken for some states alone (:meth:`CopyFollower._take_files_of`)
+_NO_ONLY: Final[Mapping[str, frozenset[str]]] = frozen()
+
+#: no state's committed bound: nothing is taken under a write (:func:`_finished_bounds`)
+_NO_BOUNDS: Final[Mapping[str, int]] = frozen()
+
+#: no change's write version known (:meth:`CopyFollower._whole_states`)
+_NO_CHANGE_VERSIONS: Final[Mapping[tuple[str, str], int | None]] = frozen()
+
+#: no change record read ahead of a take (:meth:`CopyFollower._take_files_of`)
+_NO_RECORDS: Final[Mapping[str, Any]] = frozen()
+
+#: no table's change records read by a pass's take (:attr:`_FinishedTake.records`, :meth:`CopyFollower._stage`)
+_NO_TABLE_RECORDS: Final[Mapping[str, Mapping[str, Any]]] = frozen()
+
+#: no table holds keys heard as keys (:meth:`CopyFollower._heard_held_states`)
+_NO_NAMED: Final[Mapping[str, frozenset[str] | None]] = frozen()
+
+
+def _split_fixed(pending: dict[str, tuple[Any, ...]], fixed: frozenset[int]) -> dict[str, tuple[Any, ...]]:
+    """the batches of finished changes a pass took (``fixed``, by identity) out of what it takes, by table: staged first,
+    with the states they finished free of the write (order B5 of design "the copy applies finished loads under a
+    write"). ``pending`` keeps the rest. Both the caller's function-local dicts; one entry a table, never one a key.
+
+    :param pending: each table's batches taken (left with the rest)
+    :ptype pending: dict[str, tuple[pyarrow.Table, ...]]
+    :param fixed: the batches of finished changes, by identity
+    :ptype fixed: frozenset[int]
+    :return: each table's batches of finished changes
+    :rtype: dict[str, tuple[pyarrow.Table, ...]]
+    """
+    first: dict[str, tuple[Any, ...]] = {}
+    if not fixed:
+        return first
+    for name in list(pending):
+        mine = tuple(batch for batch in pending[name] if id(batch) in fixed)
+        if not mine:
+            continue
+        first[name] = mine
+        rest = tuple(batch for batch in pending[name] if id(batch) not in fixed)
+        if rest:
+            pending[name] = rest
+        else:
+            del pending[name]
+    return first
+
+
+def _joined_takes(*takes: Mapping[str, tuple[Any, ...]]) -> dict[str, tuple[Any, ...]]:
+    """several of a pass's takes (:func:`_split_fixed`) as one, each table's batches in order: what a failed pass puts
+    back. Function-local to the caller; one entry a table.
+
+    :param takes: the takes
+    :ptype takes: Mapping[str, tuple[pyarrow.Table, ...]]
+    :return: the batches by table
+    :rtype: dict[str, tuple[pyarrow.Table, ...]]
+    """
+    joined_: dict[str, tuple[Any, ...]] = {}
+    for take in takes:
+        for name, batches in take.items():
+            joined_[name] = (*joined_.get(name, ()), *batches)
+    return joined_
+
 
 def _joined(batches: Sequence[Any], schema: Any) -> Any:
     """some batches as one table (their chunks, not copied); the schema's empty table when there are none.
@@ -836,6 +999,21 @@ def _no_record(table: str, epoch: str) -> str:
     return f"{table}/no record of epoch {epoch}"
 
 
+def _volume_failed(exc: OSError) -> FullAbsent:
+    """a start's look at the full that the volume failed (EIO, ESTALE: an outage, not an answer) as one more failed
+    look: no table named lacking, so the copy asks the writer for nothing over a volume blip, and looks again at the
+    volume's pace. Why not raised: the error left the start, which failed with every table it had applied this start
+    lost, so the next start applied them all again; before the lookups raised a volume error, the same look read "no
+    full yet" and waited.
+
+    :param exc: the volume's error
+    :ptype exc: OSError
+    :return: the failed look
+    :rtype: FullAbsent
+    """
+    return FullAbsent(f"the volume failed a lookup of the full ({exc!r}); looking again")
+
+
 @dataclass(frozen=True, slots=True)
 class _WaitedReach:
     """what a waited-for delta file reaches: the prefixes it clears, and its keys as text (Arrow), once each, in order.
@@ -867,6 +1045,171 @@ def _waited_reach(path: Any, table: str) -> tuple[tuple[dict[str, str], ...], An
 
 
 @dataclass(frozen=True, slots=True, eq=False)
+class _FilesJudge:
+    """what the keys of the changes a table holds by file name (decision 58) are judged against once their file is
+    read, from the fulls its waits landed: with ``by_state``, a key of a reloaded state at an epoch its part holds is
+    dropped (:meth:`CopyFollower._take_held_files`), as held keys were. An epoch a full holds whole was let go unread
+    when it landed (:meth:`CopyFollower._files_landed`).
+
+    :ivar versions: each reloaded state's version (read-only), the newest landing's over an earlier one's
+    :ivar incarnation: after a lost log, the incarnation the copy reads now; None otherwise
+    :ivar by_state: whether the keys read are judged by state (a reload of some states landed), as held keys were
+    """
+
+    versions: Mapping[str | None, str]
+    incarnation: str | None
+    by_state: bool
+
+
+def _held_by_reload(
+    epoch: str,
+    states: frozenset[str] | None,
+    floor: tuple[str, int] | None,
+    versions: Mapping[str | None, str] | None,
+    incarnation: str | None,
+) -> bool:
+    """whether a full reloaded as the copy's held changes ask already holds the change of ``epoch`` heard while the
+    table waited (decision 58): at or below the table's floor, or every state its keys name reloaded at a version that
+    holds it. One judgment an epoch, never one a key.
+
+    :param epoch: the epoch
+    :ptype epoch: str
+    :param states: the states its keys named; None when not named
+    :ptype states: frozenset[str] | None
+    :param floor: the reloaded full's floor (the table's oldest version), split; None when not judged by it
+    :ptype floor: tuple[str, int] | None
+    :param versions: each reloaded state's version; None when none is judged by state
+    :ptype versions: Mapping[str | None, str] | None
+    :param incarnation: after a lost log, the incarnation the copy reads now; None otherwise
+    :ptype incarnation: str | None
+    :return: whether it is held
+    :rtype: bool
+    """
+    if held_by_full(epoch, floor, incarnation):
+        return True
+    if versions is None or not states:
+        return False
+    return all(
+        state in versions and held_by_full(epoch, split_generation_token(versions[state]), incarnation)
+        for state in states
+    )
+
+
+def _files_settled(state: _TableState) -> _TableState:
+    """``state`` with each batch of keys heard with no epoch while it held changes by file name heard, once every
+    change it held by file name at or before the newest held when the batch was heard is heard as keys (decision 58),
+    in the order heard; and its judge let go once it holds none. As it is otherwise.
+
+    Why by the newest held then, not until none is held (2026-12-07 amendment): every change heard of a table on delta
+    files is held by file name now, so under back-to-back loads a table holds some at every pass, and a key of no epoch
+    would wait for a moment none is held.
+
+    :param state: the table's
+    :ptype state: _TableState
+    :return: the next state
+    :rtype: _TableState
+    """
+    if state.full_after is not None:
+        return state
+    if not state.after_files and (state.files_judge is None or state.files_heard):
+        return state
+    oldest = min(map(_epoch_order, state.files_heard), default=None)
+    due = 0
+    for behind, _ in state.after_files:
+        if oldest is not None and (behind is None or _epoch_order(behind) >= oldest):
+            break
+        due += 1
+    judge = None if not state.files_heard else state.files_judge
+    if not due and judge is state.files_judge:
+        return state
+    after = state.after_files
+    state = replace(state, after_files=after[due:], files_judge=judge)
+    for _, batch in after[:due]:
+        state = state.heard_after(batch, batch.num_rows)
+    return state
+
+
+def _versions_arg(versions: Mapping[str | None, str]) -> tuple[tuple[str | None, str], ...]:
+    """each state's version as the worker takes them: in order, the table's own (None) first.
+
+    :param versions: each state's version
+    :ptype versions: Mapping[str | None, str]
+    :return: the pairs
+    :rtype: tuple[tuple[str | None, str], ...]
+    """
+    return tuple(sorted(versions.items(), key=lambda item: (item[0] is not None, item[0] or "")))
+
+
+def _clears_split(table: FollowedTable, state: _TableState) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """a table's prefixes cleared, queued in order, split into those a pass names now and those that wait: a clear
+    waits while a change held by file name at an older epoch may write its states (decision 58), or while an older
+    clear of them waits; a clear or a change whose states are not known may be of any. Each clear's keys are then named
+    after every older change of its states, never ahead of an older write under it.
+
+    Why by state (2026-12-07 amendment of decision 58): every change heard is held by file name now, and a write in
+    progress holds its states' changes in their files; judged by the oldest change of any state, a clear of a state no
+    write holds would wait for the write too.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param state: its state
+    :ptype state: _TableState
+    :return: the clears named now, and those that wait, each in order
+    :rtype: tuple[tuple[tuple[str, tuple[Mapping[str, str], ...]], ...], tuple[tuple[str, tuple[Mapping[str, str], ...]], ...]]
+    """
+    if not state.files_heard:
+        return state.cleared, ()
+    held = sorted((_epoch_order(epoch), entry.states) for epoch, entry in state.files_heard.items())
+    due: list[Any] = []  # function-local: the clears named now, in order
+    behind: list[Any] = []  # function-local: those that wait, in order
+    waiting: set[str] = set()  # function-local: the states of a clear that waits
+    unknown = False
+    for item in state.cleared:
+        at = _epoch_order(item[0])
+        states = _prefix_states(table, item[1])
+        older = [named for order, named in held if order < at]
+        blocked = (
+            unknown
+            or any(named is None or states is None or bool(named & states) for named in older)
+            or (states is None and bool(waiting))
+            or (states is not None and bool(states & waiting))
+        )
+        if not blocked:
+            due.append(item)
+            continue
+        behind.append(item)
+        if states is None:
+            unknown = True
+        else:
+            waiting.update(states)
+    return tuple(due), tuple(behind)
+
+
+def _clear_due(table: FollowedTable, state: _TableState) -> bool:
+    """whether a table's prefixes cleared include one a pass names now (:func:`_clears_split`).
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param state: its state
+    :ptype state: _TableState
+    :return: whether they do
+    :rtype: bool
+    """
+    return bool(_clears_split(table, state)[0])
+
+
+def _epoch_order(epoch: str) -> tuple[str, int]:
+    """an epoch's place among a table's epochs: its incarnation and count (a token that is not one, first).
+
+    :param epoch: the epoch
+    :ptype epoch: str
+    :return: its sort key
+    :rtype: tuple[str, int]
+    """
+    return split_generation_token(epoch) or ("", -1)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class _HeardSplit:
     """one table's batches heard split by the scopes a pass holds back for its bound
     (:func:`~threetears.core.collections.copy_key_work.heard_split`), on a thread, from the owner's snapshot.
@@ -874,11 +1217,14 @@ class _HeardSplit:
     :ivar heard: the batches split (references), as the table held them
     :ivar taken: those of no scope held back
     :ivar kept: those of a scope held back
+    :ivar kept_scopes: for a table whose state is only in its rows, each kept batch with its keys' states as found
+        (:meth:`CopyFollower._heard_row_scopes`), carried so no later pass reads a file for them; empty otherwise
     """
 
     heard: tuple[Any, ...]
     taken: tuple[Any, ...]
     kept: tuple[Any, ...]
+    kept_scopes: tuple[tuple[Any, Any], ...] = ()
 
     def leads(self, batches: tuple[Any, ...]) -> bool:
         """whether ``batches`` still begin with the batches split (by identity): only what was heard since follows.
@@ -971,6 +1317,39 @@ def _scope_at(table: FollowedTable) -> tuple[str, int] | None:
     """
     at = table.scope_in_key
     return None if table.scope is None or at is None else (table.scope[1], at)
+
+
+def _write_parked(state: _TableState, held: frozenset[str] | None) -> Any:
+    """the batch a table parked behind a write (:meth:`CopyFollower._park_behind_write`) that stays parked while a
+    write holds ``held``: one still among its keys heard, every scope it was parked under still held, the table waiting
+    for no file and no full. Taken again, each of its keys would only be put back (its scope is held). Once any of
+    those scopes is released (the write committed or was abandoned) it is taken as any other batch is.
+
+    :param state: the table's state
+    :ptype state: _TableState
+    :param held: the scopes a write in progress holds now; None when the caller judges every key heard as to read
+    :ptype held: frozenset[str] | None
+    :return: the batch; None when none stays parked
+    :rtype: pyarrow.Table | None
+    """
+    parked, under = state.write_parked, state.write_parked_under
+    if held is None or parked is None or not under or not under <= held or state.waiting:
+        return None
+    return parked if any(batch is parked for batch in state.heard) else None
+
+
+def _unparked(state: _TableState, held: frozenset[str] | None) -> tuple[Any, ...]:
+    """a table's batches heard, less the one parked behind a write while it holds ``held`` (:func:`_write_parked`).
+
+    :param state: the table's state
+    :ptype state: _TableState
+    :param held: the scopes a write in progress holds now; None for every batch heard
+    :ptype held: frozenset[str] | None
+    :return: the batches, in the order heard
+    :rtype: tuple[pyarrow.Table, ...]
+    """
+    parked = _write_parked(state, held)
+    return state.heard if parked is None else tuple(batch for batch in state.heard if batch is not parked)
 
 
 def _take_of(answer: tuple[Any, Any, Any, int, bool]) -> _Take:
@@ -1180,6 +1559,100 @@ class _StagesRecords(Protocol):
         ...
 
 
+@runtime_checkable
+class _StagesMergedRows(Protocol):
+    """a copy's backend whose stage holds tables of its store by reference (``copy_stages.SharedCopyStages``): a pass's
+    merge and its pages are cut in the copy's worker and written to the store (``copy_key_work.merged_job`` with
+    ``staging``), and staged as the worker wrote them, never read here. Each call blocking: on a thread."""
+
+    def merged_rows_slot(self) -> tuple[str, str, int, int, str, bytes, int]:
+        """a slot of the store for one table's pass, as plain data (``copy_key_work.merged_slot_plain``)."""
+        ...
+
+    def merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> Mapping[str, Any]:
+        """the slot's tables, claimed and mapped: each keeps its files while it is held, the store's to let go after."""
+        ...
+
+    def discard_merged_rows(self, slot: tuple[str, str, int, int, str, bytes, int]) -> None:
+        """the slot let go unclaimed (its job failed, was abandoned, or its worker died)."""
+        ...
+
+    def merged_rows_version(self) -> SharedLease:
+        """the copy's current version leased in the slot's store, for the worker to read the copy's rows of a pass's
+        keys off it by key; the caller releases it."""
+        ...
+
+
+#: a pass's merge's room in the copy's store (:func:`_merge_room`): its slot, as plain data, and its version's lease
+_MergeRoom = tuple[tuple[str, str, int, int, str, bytes, int], SharedLease]
+
+
+def _merge_room(backend: _StagesMergedRows) -> _MergeRoom:
+    """the copy's current version leased (the one the worker reads the copy's rows of the pass's keys off) and a slot
+    reserved for the merge's stage, both of the backend's one store; the lease let go when no slot could be had.
+    Blocking (locks, a sweep): on a thread.
+
+    :param backend: the backend
+    :ptype backend: _StagesMergedRows
+    :return: the slot and the lease
+    :rtype: _MergeRoom
+    :raises LookupError: when nothing is published
+    """
+    lease = backend.merged_rows_version()
+    try:
+        return backend.merged_rows_slot(), lease
+    except BaseException:
+        lease.release()
+        raise
+
+
+def _merge_room_let_go(backend: _StagesMergedRows, room: _MergeRoom) -> None:
+    """a merge's room let go unused: its slot discarded, its version's lease released. Blocking: on a thread.
+
+    :param backend: the backend
+    :ptype backend: _StagesMergedRows
+    :param room: the slot and the lease
+    :ptype room: _MergeRoom
+    :return: nothing
+    :rtype: None
+    """
+    slot, lease = room
+    try:
+        backend.discard_merged_rows(slot)
+    finally:
+        lease.release()
+
+
+def _room_let_go_failed(done: asyncio.Future[Any]) -> None:
+    """contain what letting a merge's room go raised, so it is logged and counted.
+
+    :param done: the let-go, done
+    :ptype done: asyncio.Future[Any]
+    :return: nothing
+    :rtype: None
+    """
+    failed = None if done.cancelled() else done.exception()
+    if isinstance(failed, Exception):
+        contain(failed, log=log, what="a pass's merge room (its slot, its version's lease) could not be let go")
+
+
+def _let_go_when_taken(backend: _StagesMergedRows, taking: asyncio.Future[_MergeRoom]) -> None:
+    """a merge's room its pass stopped waiting for (cancelled): let go on a thread once taken, never left holding the
+    version or the slot.
+
+    :param backend: the backend
+    :ptype backend: _StagesMergedRows
+    :param taking: the room being taken, done
+    :ptype taking: asyncio.Future[_MergeRoom]
+    :return: nothing
+    :rtype: None
+    """
+    if taking.cancelled() or taking.exception() is not None:
+        return
+    releasing = asyncio.get_running_loop().run_in_executor(None, _merge_room_let_go, backend, taking.result())
+    releasing.add_done_callback(_room_let_go_failed)
+
+
 @dataclass(frozen=True, slots=True)
 class _FromFiles:
     """a pass's rows of one opted-in table, merged from its epochs' files onto the copy's rows (on a thread).
@@ -1209,6 +1682,84 @@ class _FromFiles:
     dropped: Any = None
     record: Any = None
     newest: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _MergedStage:
+    """a pass's stage of one opted-in table as the copy's worker cut it into the store (:class:`_StagesMergedRows`):
+    tables mapped from the store, staged by reference, and the flags the follower's bookkeeping needs.
+
+    :ivar keys: the keys staged (key columns as text), mapped from the store
+    :ivar rows: their rows, a table a file, mapped from the store
+    :ivar scopes: for a table whose scope is in its rows, each staged key with its rows' scopes (copied out of the
+        store, so the follower's bookkeeping never holds the store's files); None otherwise
+    :ivar staged: per key of the take, whether the worker staged it
+    :ivar left_out: per key of the take, whether it was left pending for a held scope
+    :ivar by_l3: per key of the take, whether it is to be read from L3 and staged here
+    :ivar as_is: the files applied as they are (:class:`_FromFiles`'s)
+    :ivar dropped: per key of the take, whether a writer's copy-only drop removed it (:class:`_FromFiles`'s), read off
+        the slot's flags; None for none
+    :ivar record: the record rows to stage (:class:`_FromFiles`'s): the slot's judged rows, mapped from the store, and
+        those of its unjudged clears found above the record; None for none
+    :ivar newest: the highest row epoch the pass's change records name (:class:`_FromFiles`'s); None when none does
+    """
+
+    keys: Any
+    rows: tuple[Any, ...]
+    scopes: Any
+    staged: Any
+    left_out: Any
+    by_l3: Any
+    as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...] = ()
+    dropped: Any = None
+    record: Any = None
+    newest: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _MergeInputs:
+    """what a pass's merge of one opted-in table starts from (``CopyFollower._merge_inputs``), for both of its routes:
+    the answer brought back (``CopyFollower._merge_from_files``) and the stage written to the store by the worker
+    (``CopyFollower._merged_in_store``).
+
+    :ivar plan: the epoch plan
+    :ivar named: each epoch's file (one an epoch, a commit, never one a key)
+    :ivar whys: each epoch naming no file, and why
+    :ivar root: the delta files' directory; None for none
+    :ivar flags: per key, whether a file applied as it is holds it; None for none
+    :ivar as_is: the files applied as they are
+    :ivar spec: the table's record of recent deletes, for a backend keeping one of it; None otherwise
+    :ivar early: whether the record's entries were read for the pass's keys before the as-is check (a copy holding the
+        row epoch); else they are read for the keys merged alone, beside the merge
+    :ivar recorded: with ``early``, the record's entries reaching the pass's keys, IPC; empty otherwise or for none
+    :ivar cleared: the record's rows of the clears of the files applied as they are that the merge never reads, IPC;
+        empty for none
+    :ivar newest: the highest row epoch the pass's change records name; None when none does
+    """
+
+    plan: _EpochPlan
+    named: Mapping[str, str]
+    whys: Mapping[str, str]
+    root: Path | None
+    flags: Any
+    as_is: tuple[tuple[str, tuple[int, int, int, int, int, bytes] | None, int], ...]
+    spec: RecordSpec | None
+    early: bool
+    recorded: bytes
+    cleared: bytes
+    newest: int | None
+
+
+def _copied(table: Any) -> Any:
+    """a table's own copy, its buffers this process's (a mapped table's let go of the store's files). Blocking: on a
+    thread.
+
+    :param table: the table
+    :ptype table: pyarrow.Table
+    :return: the copy
+    :rtype: pyarrow.Table
+    """
+    return from_ipc(ipc_bytes(table))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1400,6 +1951,27 @@ class _StatesRecreate(Protocol):
 
 
 @runtime_checkable
+class _RangedRecreate(Protocol):
+    """asks the writer to cut one state's part by run (decision 57): the copy's side of
+    :meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.ranged_part`, asked by a start's back fill
+    that met a swept state whose current part is not cut by run (:meth:`CopyFollower._replan`).
+    """
+
+    async def ranged_part(self, table: str, scope: str) -> str:
+        """ask once; never raises for an answer the copy can wait out.
+
+        :param table: the table
+        :ptype table: str
+        :param scope: the state, as a scope
+        :ptype scope: str
+        :return: ``ranged``, ``ranging``, ``unranged``, ``no_writer`` or ``failed``; any other word from a writer older
+            than the ask
+        :rtype: str
+        """
+        ...
+
+
+@runtime_checkable
 class _FullRecreate(Protocol):
     """asks the writer for a table's full the volume's current full lacks: the copy's side of
     :meth:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester.full`. A ``recreate`` that has it is
@@ -1437,7 +2009,7 @@ class _FileWait:
     :ivar scopes: the scopes (states) a commit too big to list touched, as its record names them
         (:attr:`~threetears.core.collections.registry.WantedFile.scopes`); None when the record names none, and for a
         keyed or a load's wait (their keys or prefixes say what they reach). Carried to the full the table then waits
-        for (:attr:`_FullAfter.scopes`)
+        for (:attr:`FullWait.scopes`)
     :ivar prefixes: for a load's or a clear's wait (``prefixes``), the key prefixes its record names
         (:attr:`~threetears.core.collections.registry.WantedFile.prefixes`): the states it holds (:func:`_wait_states`);
         empty when the record named none (then it holds every state, as before 0.96.1)
@@ -1454,6 +2026,11 @@ class _FileWait:
     #: for a load's unconfirmed file judged here with no writer (:meth:`CopyFollower._confirmed_here`), the head of the
     #: table's log it was judged to: walked again only once the head moves
     judged_to: str | None = None
+    #: the writer's answers in a row that ask again (``no_writer``, ``failed``), and the monotonic time before which it
+    #: is not asked again: each such answer doubles the wait from ``file_poll_seconds`` to the longest of
+    #: ``retry_waits`` (:meth:`CopyFollower._file_looked`); the file itself is still looked for at every poll
+    asks: int = 0
+    ask_after: float = 0.0
 
     def say(self) -> str:
         """the wait, for the status.
@@ -1464,33 +2041,6 @@ class _FileWait:
         asked = "not yet asked the writer" if self.answer is None else f"the writer answered {self.answer}"
         touched = f"; its commit touched {', '.join(sorted(self.scopes))}" if self.scopes else ""
         return f"{self.file} of epoch {self.epoch}: {self.why}; {asked}{touched}"
-
-
-def _states_floor(table: str, entry: FullTable, states: frozenset[str]) -> str:
-    """the oldest version of some states in a full: each one's part's, or the table's for a state with no part (it
-    holds no rows at it). A reload of those states alone catches up from here (``VolumeFulls.stage`` with ``states``).
-
-    :param table: the table, for the error
-    :ptype table: str
-    :param entry: its entry in the manifest
-    :ptype entry: FullTable
-    :param states: the states, as scopes
-    :ptype states: frozenset[str]
-    :return: the generation token
-    :rtype: str
-    :raises ValueError: when a version is not a generation token, or two are of different incarnations
-    """
-    held = {part.scope: part.version for part in entry.parts if part.scope in states}
-    versions = [*held.values(), *([entry.version] if len(held) < len(states) else [])]
-    split = []
-    for version in versions:
-        parsed = split_generation_token(version)
-        if parsed is None:
-            raise ValueError(f"{table}: a full's version must be a generation token, got {version!r}")
-        split.append((parsed, version))
-    if len({incarnation for (incarnation, _), _ in split}) != 1:
-        raise ValueError(f"{table}: a full's parts are of incarnations {sorted({i for (i, _), _ in split})}, not one")
-    return min(split)[1]
 
 
 def _wait_states(table: FollowedTable, wait: _FileWait) -> frozenset[str] | None:
@@ -1511,12 +2061,49 @@ def _wait_states(table: FollowedTable, wait: _FileWait) -> frozenset[str] | None
     """
     if wait.reach == "keys":
         return frozenset()
-    if wait.reach != "prefixes" or not wait.prefixes or table.scope is None:
+    if wait.reach != "prefixes":
+        return None
+    return _prefix_states(table, wait.prefixes)
+
+
+def _complete_states(table: FollowedTable, wait: _FileWait) -> frozenset[str] | None:
+    """every state a waited-for file's commit wrote, when known: the scopes its record names complete, or, for a load's
+    or a clear's record (which names none), the states its prefixes name (:func:`_prefix_states`); None otherwise.
+    What a wait for the full that covers the file reloads, and what ends the file's wait once those states' parts hold
+    its epoch.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param wait: the wait
+    :ptype wait: _FileWait
+    :return: the states, as scopes; or None
+    :rtype: frozenset[str] | None
+    """
+    if wait.scopes is not None or wait.reach != "prefixes":
+        return wait.scopes
+    return _prefix_states(table, wait.prefixes)
+
+
+def _prefix_states(table: FollowedTable, prefixes: Sequence[Mapping[str, str]]) -> frozenset[str] | None:
+    """the states some key prefixes of ``table`` name, each prefix naming its state column; None when one names none,
+    there are none, or the table has no scope: then they may reach every state.
+
+    A load's or a clear's prefixes are every row its change wrote, so these states are complete for it: what a wait for
+    its full reloads (:func:`_reload_states`) and what a wait for its file holds back (:func:`_wait_states`).
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param prefixes: the prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :return: the states, as scopes; or None
+    :rtype: frozenset[str] | None
+    """
+    if not prefixes or table.scope is None:
         return None
     column = table.scope[0]
-    if any(column not in prefix for prefix in wait.prefixes):
+    if any(column not in prefix for prefix in prefixes):
         return None
-    return frozenset(table.scope_of(prefix[column]) for prefix in wait.prefixes)
+    return frozenset(table.scope_of(prefix[column]) for prefix in prefixes)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1548,6 +2135,18 @@ class _FileWaitError(PicklesWhole, RuntimeError):
         self.file = file
         self.epoch = epoch
         self.why = why
+
+
+class _PartlyStaged(Exception):
+    """a table's keyed read failed while its stage was whole: the pages it finished (``staged``; None for none) are
+    kept with the table's earlier stage, and its caller raises ``cause`` as the pass's failure
+    (:meth:`CopyFollower._stage`). Raised only where every keys page staged has its rows page beside it.
+    """
+
+    def __init__(self, cause: Exception, staged: _Staged | None) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+        self.staged = staged
 
 
 @dataclass(frozen=True, slots=True)
@@ -1889,6 +2488,39 @@ class PartialStamp:
         return self.epochs.get(scope, 0)
 
 
+class _Poke(asyncio.Event):
+    """the event that asks for a pass, counting what asked from outside the pass: a key or file heard, the stamp moved,
+    a wait ended. A pass's own "the next pass takes the rest" (:meth:`due`) sets it uncounted.
+
+    Why (local run 18, 2026-12-08, ``diagnosis-copy-spins-past-bound-run18``): a pass past the bound that staged
+    nothing asked for the next pass itself, which did the same, twice a second with no end. Counted, such a pass tells
+    its own asking from anything heard while it ran, and waits when nothing was (:meth:`CopyFollower._catch_up`).
+
+    :ivar wakes: how many times anything but a pass's own bound asked
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wakes = 0
+
+    def set(self) -> None:
+        """ask for a pass: something new to read or judge.
+
+        :return: nothing
+        :rtype: None
+        """
+        self.wakes += 1
+        super().set()
+
+    def due(self) -> None:
+        """ask for a pass because this pass left part of a backlog for the next (the bound): not counted as a wake.
+
+        :return: nothing
+        :rtype: None
+        """
+        super().set()
+
+
 def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = frozenset()) -> str:
     """the status a labelled copy says: "current" only when its label is the writer's stamp itself; under a
     :class:`PartialStamp`, how many scopes it holds at an older epoch, and why.
@@ -1922,6 +2554,29 @@ def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = f
     if not why:
         why.append("a write in progress, holding none of them")
     return f"current to every scope but {len(label.held)}: {'; '.join(why)}"
+
+
+def _finished_bounds(stamp: Any, held: frozenset[str]) -> Mapping[str, int]:
+    """each state a write in progress holds whose finished loads a pass may apply under it, with its committed bound
+    (:func:`~threetears.core.collections.complete_copy.committed_bounds`): a change file of version ``V`` is finished
+    for the state when ``V`` is at most the bound. Empty at a settled stamp (nothing is held by a write) and for a
+    state no version applies to (today's rule: it waits for the commit). One entry a state, never one a key.
+
+    :param stamp: what ``settled`` answered at the pass's start
+    :ptype stamp: Any
+    :param held: the scopes the write holds
+    :ptype held: frozenset[str]
+    :return: the bounds, read-only
+    :rtype: Mapping[str, int]
+    """
+    if not isinstance(stamp, Unsettled) or not held:
+        return _NO_BOUNDS
+    table = committed_bounds(stamp)
+    scopes = table.column("scope").to_pylist()  # one a state, never one a key
+    values = table.column("bound").to_pylist()
+    return frozen(
+        {scope: int(bound) for scope, bound in zip(scopes, values, strict=True) if bound is not None and scope in held}
+    )
 
 
 def _scoped(stamp: Any) -> tuple[Mapping[str, int], frozenset[str]] | None:
@@ -1980,6 +2635,13 @@ class FollowerStatus:
     :ivar full_reach: each table in :attr:`waiting_for_full` whose wait is for lost or deleted delta files of commits
         too big to list that each named the states it touched, onto those states (decision 54 (c)); a table waiting for
         the whole table's full (a reset, a lost log, a record naming no states) is not in it
+    :ivar held_files: each table holding changes by file name (decision 58 and its 2026-12-07 amendment: every
+        change heard of a table on delta files, never held as keys), onto how many files (epochs) it holds; read from
+        the follower's state at each call
+    :ivar held_file_keys: each table holding changes by file name, onto the keys they name (counted in
+        :attr:`pending` for a table not waiting for its full): :attr:`pending` less these is what it holds as keys
+    :ivar held_keys: each table waiting for its full, onto the keys it still holds as keys (heard before the wait
+        began, or with no epoch to name a file by): what :attr:`pending` leaves out of a waiting table
     :ivar detail: a line for an operator
     """
 
@@ -1996,86 +2658,52 @@ class FollowerStatus:
     waiting_for_full: Mapping[str, str] = field(default_factory=frozen)
     waiting_for_file: Mapping[str, str] = field(default_factory=frozen)
     full_reach: Mapping[str, tuple[str, ...]] = field(default_factory=frozen)
+    held_files: Mapping[str, int] = field(default_factory=frozen)
+    held_file_keys: Mapping[str, int] = field(default_factory=frozen)
+    held_keys: Mapping[str, int] = field(default_factory=frozen)
     detail: str = ""
 
 
-@dataclass(frozen=True, slots=True)
-class _FullAfter:
-    """the full an opted-in table reset or recreated while the follower ran must be reloaded from: one that holds the
-    table at or past the reset (decisions 12 and 14 of the delta-files design: the writer rebuilds the table from L3
-    once and publishes it; a copy never reads it from L3). A full from before the reset holds the table the reset
-    replaced, so it is never taken.
+class _HeldFile(NamedTuple):
+    """one change a table holds by file name (:attr:`_TableState.files_heard`): what names it, never its keys.
 
-    :ivar why: what it waits for (:data:`_ReloadWhy`)
-    :ivar token: the reset's generation token when the record named it; else the newest generation the copy had heard
-        of the table, which the reset came after (a reset in this process is told before its advance is written);
-        None when the copy had heard none
-    :ivar inclusive: whether ``token`` is the reset's own (a full at it holds the reset table) or one it came after
-    :ivar incarnation: for a lost epoch log (decision 28), the incarnation of the log the copy reads now: a full is
-        taken only once it holds the table under it, which only the writer's recovery (or a later full) does; a full
-        of it is past a ``token`` of the lost log's incarnation. None for a reset or a schema change
-    :ivar scopes: for a wait for a full that covers lost or deleted delta files (``file_lost``, ``file_covered``), the
-        scopes (states) those files' commits touched, as their records name them: the parts of the full the change
-        reaches (decision 54 (c)). None when any one of them is not known (a record naming none, a reset, a schema
-        change, a lost log): the full is then the whole table's. For ``held_past_cap`` (0.96.1), the states the changes
-        it forgot touched, once :attr:`judge` is named
-    :ivar judge: for ``held_past_cap``, the keys heard it forgot (read-only batches, never edited): the states they
-        name join :attr:`scopes` in the copy's worker process before the full is looked for
-        (:meth:`CopyFollower._judge_held_states`), then this is None. Until then the wait holds every state
+    :ivar states: the states its keys name; None when the table's key names no state
+    :ivar keys: how many keys it named, for the gauge and the pass's bound
+    :ivar version: the write version its delta file's name carries (``delta_files.delta_file_version``, decision 53),
+        kept when the change is heard, from the file the registry tells with its keys (``on_keys_with_file``): no read
+        of the log. A change heard with no file named learns it from its record when a pass reads that record for its
+        take (:meth:`CopyFollower._take_files_of`), the one read of it option A makes. None: not known (heard by a
+        peer's broadcast or this process's own write and not yet read, an older writer's record naming no file, a file
+        of the older name). Why (order B3 of ``design-copy-applies-finished-loads-under-a-write``): a pass judges a
+        held change finished, and so applies it under a write in progress, by this version against the state's
+        committed bound (``complete_copy.committed_bounds``); a change whose version is None keeps today's rule
     """
 
-    why: _ReloadWhy
-    token: str | None
-    inclusive: bool
-    incarnation: str | None = None
-    scopes: frozenset[str] | None = None
-    judge: tuple[Any, ...] | None = None
+    states: frozenset[str] | None
+    keys: int
+    version: int | None = None
 
-    def short_of(self, table: str, manifest: FullManifest | None, states: frozenset[str] | None = None) -> str | None:
-        """why ``manifest`` cannot be reloaded from; None when it can.
 
-        A wait whose reload loads only some states (:func:`_reload_states`) is judged by those states' parts alone
-        (a state with no part by the table's version): the reload takes nothing else of the full. Why (0.96.1, cobalt
-        prod 2026-12-01): judged by the table's oldest part, a wait for the states a copy held past its cap was never
-        met: the fold moves only the parts it folds, so a state no load wrote since kept the table's oldest version
-        below the wait's bar, and lsf_county_projections waited for its full from 03:54 on, its scopes held.
+@dataclass(frozen=True, slots=True)
+class _FinishedTake:
+    """what a pass's take of finished loads' changes under a write gave (:meth:`CopyFollower._take_held_files`, orders B4
+    and B5 of design "the copy applies finished loads under a write"): one small value a pass, never one a key.
 
-        :param table: the table
-        :ptype table: str
-        :param manifest: the current manifest, None when none is published
-        :ptype manifest: FullManifest | None
-        :param states: the states the reload loads; None for the whole table
-        :ptype states: frozenset[str] | None
-        :return: why not, for the status
-        :rtype: str | None
-        :raises ValueError: when the table's versions in it are not generation tokens of one incarnation
-        """
-        if manifest is None:
-            return "no full on the volume; the writer publishes one"
-        entry = manifest.tables.get(table)
-        if entry is None:
-            return f"full {manifest.name} does not hold the table; the writer publishes one that does"
-        if self.token is None and self.incarnation is None:
-            return None
-        floor = full_table_floor(table, entry) if states is None else _states_floor(table, entry, states)
-        held = split_generation_token(floor)
-        if self.incarnation is not None and (held is None or held[0] != self.incarnation):
-            return (
-                f"full {manifest.name} holds the table at {floor}, not yet under incarnation {self.incarnation}: the "
-                f"writer's recovery of the {self.why} publishes one"
-            )
-        if self.token is None:
-            return None
-        after = split_generation_token(self.token)
-        if self.incarnation is not None and after is not None and after[0] != self.incarnation:
-            # the mark is of the lost log's incarnation: every full of the log read now holds the table past it
-            return None
-        if held is None or after is None or held[0] != after[0]:
-            # a count under one incarnation is never compared with one under another: the reset's own full is awaited
-            return f"full {manifest.name} holds the table at {floor}, of another incarnation than the {self.why} at {self.token}"
-        if held[1] > after[1] or (self.inclusive and held[1] == after[1]):
-            return None
-        return f"full {manifest.name} holds the table at {floor}, from before the {self.why} at {self.token}"
+    :ivar ready: the held states this pass took finished changes of, applied as if no write held them
+    :ivar fixed: the batches those takes added to the keys heard (by identity), and those of a table of no scope taken
+        to its committed bound: staged with the write's states they finished free (:meth:`CopyFollower._catch_up`)
+    :ivar cut: of ``ready``, the states taken in part (past the pass's room alone): kept staged until whole
+    :ivar left: the states a pass past its bound left in their files (whole states across every table,
+        :meth:`CopyFollower._bound_plan`): held back in the label, the status and what listeners are told
+    :ivar records: by table, each epoch's change record the take read (one an epoch, never one a key): the pass's
+        stage merges from them, never reading the log for them again (:meth:`CopyFollower._merge_inputs`)
+    """
+
+    ready: frozenset[str] = frozenset()
+    fixed: frozenset[int] = frozenset()
+    cut: frozenset[str] = frozenset()
+    left: frozenset[str] = frozenset()
+    records: Mapping[str, Mapping[str, Any]] = _NO_TABLE_RECORDS
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -2103,14 +2731,16 @@ class _TableState:
     :ivar cleared: for a table that opts in to delta files, the key prefixes a delta file cleared, with the epoch its
         record names, heard and not yet turned into the keys they reach
         (:meth:`CopyFollower._keys_of_cleared_prefixes`); one a clear, never a key. Always empty for any other table
-    :ivar full_after: the full the table waits for, reset or recreated while the follower ran (:class:`_FullAfter`):
+    :ivar full_after: the full the table waits for, reset or recreated while the follower ran (:class:`FullWait`):
         it is reloaded from the volume alone, never read from L3 (:meth:`CopyFollower._wait_for_reload`). What is heard
-        of it meanwhile stays in its batches, taken by no pass (:meth:`CopyFollower._take`), and is judged against the
-        full once it is reloaded (:meth:`CopyFollower._reload_from_volume`). None: it waits for none
+        of it meanwhile is held by file name (:attr:`files_heard`, decision 58; a key heard with no epoch stays in its
+        batch), taken by no pass (:meth:`CopyFollower._take`), and judged against the full once it is reloaded
+        (:meth:`CopyFollower._reload_from_volume`). None: it waits for none
     :ivar file_waits: each delta file the table waits for (decision 29), by name: nothing of the table is staged or
         applied until every one reads (its keys, partitions and prefixes stay held, in order). Empty: it waits for none
-    :ivar held_count: changes heard while the table waits for files (:data:`HELD_WHILE_WAITING_CAP`); None once it
-        holds none (its gauge at zero)
+    :ivar held_count: changes heard since the table began waiting for files and still held
+        (:data:`HELD_WHILE_WAITING_CAP`), never the backlog pending before the wait (:meth:`CopyFollower._parked`);
+        None once it holds none (its gauge at zero)
     :ivar whole_left_out: the scopes the table's staged whole read left out because a write held them (their
         partitions queued, read once the write commits), with the rows left out of each: a partition of one is never
         dropped as covered by that read (:meth:`CopyFollower._stage_partitions`), and each step that reads or keeps
@@ -2128,6 +2758,50 @@ class _TableState:
         (:meth:`CopyFollower._merge_from_files`), never asking the log for records its retention took, and the as-it-is
         check takes the range from here (``copy_key_work.as_is_routed_of``). Let go once the table is current
         (:meth:`CopyFollower._catch_up`). Empty: none
+    :ivar heard_scopes: for a table whose state is only in its rows, batches of ``heard`` (each by its identity) with
+        their keys' states as a pass past :data:`PASS_STAGE_KEYS` found them off their delta files
+        (:meth:`CopyFollower._heard_row_scopes`): an Arrow column a batch, null where not known. A later pass plans
+        from it and reads no file for them. Why (2026-12-06): read again every pass, a 1.8M-key backlog cut at 250,000
+        keys read every remaining file eight times. A pair whose batch is no longer heard is let go when the batches
+        are replaced (:meth:`heard_now`)
+    :ivar write_parked: the keys a pass put back because a write in progress holds their scope, as one batch of
+        ``heard`` (by its identity): no pass takes it again while every scope of ``write_parked_under`` is still held
+        (:func:`_write_parked`, :meth:`CopyFollower._park_behind_write`). They stay heard keys at their epochs:
+        nothing is timed, capped or forgotten. Why (2026-12-06, a load from empty,
+        ``diagnosis-serving-cold-start-memory``): every pass while a write held a scope took its keys and put them
+        back, 136.7M keys taken and 2,813 s of the follower in one load, for 1.7M keys held. None: none parked
+    :ivar write_parked_under: the write's scopes ``write_parked`` was parked under: every key of it is of one of them.
+        Empty when none is parked
+    :ivar files_heard: the changes heard while the table waits for its full, held by what names them and never by
+        their keys (decision 58 of ``docs/design-pod-delta-files.md``): each epoch heard (whose record names its delta
+        file) onto the states its keys name (None when the table's key names no state) and how many keys it named.
+        One entry an epoch, never one a key. Turned into keys from the files once the wait ends
+        (:meth:`CopyFollower._take_held_files`), a pass at a time; an epoch whose file cannot be had then stays,
+        and the table waits for the file (decision 29). Why (local run 15, 2026-12-07): kept as key batches while two LSF
+        tables waited 9-12 min for fulls, 0.85-3.8M keys heard, they took the serving process's live mmapped blocks from
+        4 MiB to 2,998 MiB and the pod was killed for memory. Every change heard while any is held joins them, so they
+        apply in epoch order, each once. Why a pass at a time once the full lands: run 15's table waited 17 min while
+        some 3.8M of its rows were written and fulls came 9-11 min apart, so the files newer than the full can name
+        millions of keys; heard at once they were the same pile, only later. Empty: none held
+    :ivar files_judge: what the keys of :attr:`files_heard` are judged against once read, from the fulls the table's
+        waits landed (:class:`_FilesJudge`); None when no full landed since it began holding by file name
+    :ivar files_confirmed: each load's file a later record applied while no wait for it stood, onto that record's
+        epoch (:meth:`CopyFollower._read_by_later_record`): a load's intent naming it heard after that (the registry
+        applying the confirm first) begins no wait. One entry a load, let go once the intent is heard or the
+        registry's mark passes the epoch (no record before it is told after that). Why (local run 15, 2026-12-07): 15
+        intents were applied after the record confirming their file, and the copy waited for a file already
+        confirmed, once 52 s, once into the 03:11 cap trip. Empty: none
+    :ivar after_files: keys heard with no epoch while the table waits for its full or holds changes by file name, each
+        batch with the newest epoch held by file name when it was heard: they name no file, and a pass reads them as
+        they are now (a key of no epoch is read by key, as before), so a batch is heard only once every change held by
+        file name at or before that epoch is, never ahead of an older one (:func:`_files_settled`). Empty: none
+    :ivar put_back: the batches of ``heard`` (by identity) a pass put back from a worker's answer
+        (:meth:`CopyFollower._put_back`): measured alone in the process's memory report, nothing else. Each is a select
+        over the answer's bytes, which keeps the whole answer alive. Let go with its batch (:meth:`heard_now`,
+        :meth:`parked_behind_write`, :meth:`covered_by_whole`), so it never keeps a batch ``heard`` let go of; one
+        joined with others into the parked batch is measured as that batch (``write_parked``). Why
+        (local run 16, 2026-12-07): the serving process's large blocks rose to 861 MiB with Arrow's pool at 1 MiB, and
+        these were a prime suspect nothing measured. Empty: none
     """
 
     heard: tuple[Any, ...] = ()
@@ -2135,7 +2809,7 @@ class _TableState:
     partitions: tuple[Mapping[str, str], ...] = ()
     whole: str | None = None
     cleared: tuple[tuple[str, tuple[Mapping[str, str], ...]], ...] = ()
-    full_after: _FullAfter | None = None
+    full_after: FullWait | None = None
     file_waits: Mapping[str, _FileWait] = field(default_factory=frozen)
     held_count: int | None = None
     whole_left_out: Mapping[str, int] = field(default_factory=frozen)
@@ -2147,6 +2821,49 @@ class _TableState:
     #: when the table applies a change, and a quiet table keeps its record (owner's ruling, 2026-12-05): no clock is
     #: read, no timer runs. None until a change names one
     newest_applied: int | None = None
+    heard_scopes: tuple[tuple[Any, Any], ...] = ()
+    write_parked: Any = None
+    write_parked_under: frozenset[str] = frozenset()
+    files_heard: Mapping[str, _HeldFile] = field(default_factory=frozen)
+    files_judge: _FilesJudge | None = None
+    after_files: tuple[tuple[str | None, Any], ...] = ()
+    files_confirmed: Mapping[str, str] = field(default_factory=frozen)
+    put_back: tuple[Any, ...] = ()
+
+    @property
+    def files_heard_keys(self) -> int:
+        """how many keys the changes held by file name (:attr:`files_heard`): what the held gauge says of them.
+
+        :return: the keys
+        :rtype: int
+        """
+        return sum(entry.keys for entry in self.files_heard.values())
+
+    def file_heard(self, epochs: Mapping[str, _HeldFile]) -> _TableState:
+        """this state with each epoch of ``epochs`` (its states, keys and version) held by file name, joined to any entry
+        of the same epoch heard before (its states unioned, an unnamed state staying unnamed; its keys added; its version
+        the one known, an epoch's record naming one file). An entry heard before whose states were looked up off its
+        file (:meth:`CopyFollower._held_file_states`) keeps them when the same epoch is heard again naming none: they
+        are its one file's, so the file is never read again for them.
+
+        :param epochs: each epoch heard: the states its keys name (None: not named), how many keys, its write version
+        :ptype epochs: Mapping[str, _HeldFile]
+        :return: the next state
+        :rtype: _TableState
+        """
+        joined: dict[str, _HeldFile] = {}  # function-local: one entry an epoch heard now
+        for epoch, entry in epochs.items():
+            had = self.files_heard.get(epoch)
+            if had is None:
+                joined[epoch] = entry
+                continue
+            if entry.states is None:
+                both = had.states
+            else:
+                both = None if had.states is None else had.states | entry.states
+            version = had.version if had.version is not None else entry.version
+            joined[epoch] = _HeldFile(both, had.keys + entry.keys, version)
+        return replace(self, files_heard=with_entries(self.files_heard, joined))
 
     @property
     def waiting(self) -> bool:
@@ -2167,10 +2884,11 @@ class _TableState:
         """
         return (
             not self.heard
+            and not self.files_heard
+            and not self.after_files
             and not self.partitions
             and self.whole is None
             and not self.cleared
-            and not self.waiting
             and self.emptied is None
         )
 
@@ -2206,11 +2924,61 @@ class _TableState:
         :return: the next state
         :rtype: _TableState
         """
-        return replace(self, heard=heard, heard_count=sum(batch.num_rows for batch in heard))
+        # the states found of a batch no longer heard are let go (one pair a batch, never one a key); function-local:
+        # the batches' identities, each batch alive in ``heard`` while it is used
+        still = {id(batch) for batch in heard}
+        scopes = tuple(pair for pair in self.heard_scopes if id(pair[0]) in still)
+        # a batch parked behind a write that is no longer heard is let go with it
+        parked = self.write_parked if id(self.write_parked) in still else None
+        return replace(
+            self,
+            heard=heard,
+            heard_count=sum(batch.num_rows for batch in heard),
+            heard_scopes=scopes,
+            write_parked=parked,
+            write_parked_under=self.write_parked_under if parked is not None else frozenset(),
+            put_back=tuple(batch for batch in self.put_back if id(batch) in still),
+        )
+
+    def parked_behind_write(self, parked: Any, under: frozenset[str], rest: tuple[Any, ...]) -> _TableState:
+        """this state with ``parked`` first among its batches heard, parked behind a write holding ``under``, and
+        ``rest`` heard after it. The keys heard are the same keys: their count stays.
+
+        :param parked: the keys put back for the write's scopes, one batch
+        :ptype parked: pyarrow.Table
+        :param under: the write's scopes they were put back for
+        :ptype under: frozenset[str]
+        :param rest: every other batch heard, in order
+        :ptype rest: tuple[pyarrow.Table, ...]
+        :return: the next state
+        :rtype: _TableState
+        """
+        heard = (parked, *rest)
+        # function-local: the batches' identities, each batch alive in ``heard`` while it is used
+        still = {id(batch) for batch in heard}
+        scopes = tuple(pair for pair in self.heard_scopes if id(pair[0]) in still)
+        put_back = tuple(batch for batch in self.put_back if id(batch) in still)
+        return replace(
+            self, heard=heard, heard_scopes=scopes, write_parked=parked, write_parked_under=under, put_back=put_back
+        )
+
+    def with_heard_scopes(self, pairs: tuple[tuple[Any, Any], ...]) -> _TableState:
+        """this state with ``pairs`` (a batch heard and its keys' states) added to :attr:`heard_scopes`, those of a
+        batch no longer heard left out.
+
+        :param pairs: each batch and its keys' states
+        :ptype pairs: tuple[tuple[pyarrow.Table, pyarrow.Array], ...]
+        :return: the next state
+        :rtype: _TableState
+        """
+        # function-local: the batches' identities, each batch alive in ``heard`` while it is used
+        still = {id(batch) for batch in self.heard}
+        kept = tuple(pair for pair in (*self.heard_scopes, *pairs) if id(pair[0]) in still)
+        return replace(self, heard_scopes=kept)
 
     def covered_by_whole(self, why: str | None) -> _TableState:
         """this state with a whole read due (``why``; the first why stays) or taken (None): either way the read covers
-        every key and partition heard before it, which are forgotten.
+        every key, change held by file name and partition heard before it, which are forgotten.
 
         :param why: a :data:`WHOLE_READ_WHYS` key; None once the read is taken
         :ptype why: str | None
@@ -2218,10 +2986,22 @@ class _TableState:
         :rtype: _TableState
         """
         whole = None if why is None else (why if self.whole is None else self.whole)
-        return replace(self, heard=(), heard_count=0, partitions=(), whole=whole)
+        return replace(
+            self,
+            heard=(),
+            heard_count=0,
+            files_heard=frozen(),
+            files_judge=None,
+            after_files=(),
+            partitions=(),
+            whole=whole,
+            write_parked=None,
+            write_parked_under=frozenset(),
+            put_back=(),
+        )
 
 
-def _held_by_full(epoch: str | None, floor: tuple[str, int] | None, after: _FullAfter) -> bool:
+def _held_by_full(epoch: str | None, floor: tuple[str, int] | None, after: FullWait) -> bool:
     """whether the full reloaded at ``floor`` already holds the change of ``epoch``
     (:func:`~threetears.core.collections.copy_key_work.held_by_full`).
 
@@ -2230,33 +3010,60 @@ def _held_by_full(epoch: str | None, floor: tuple[str, int] | None, after: _Full
     :param floor: the full's version of the table, split; None when it is not a generation token
     :ptype floor: tuple[str, int] | None
     :param after: what the table waited for: after a lost log, an epoch of the lost incarnation is held too
-    :ptype after: _FullAfter
+    :ptype after: FullWait
     :return: whether it is held
     :rtype: bool
     """
     return held_by_full(epoch, floor, after.incarnation)
 
 
+def _older_version(held: str | None, new: str) -> str | None:
+    """the older of two versions of a table's parts (generation tokens): what a reload's groups swapped in so far
+    hold at least (:attr:`FullWait.reloaded_floor`). None when ``held`` is unknown, or the two cannot be compared (not
+    tokens, or of two incarnations): no file wait is then judged held by the groups (:func:`_held_by_full`).
+
+    :param held: the oldest version of the groups swapped in before; None when not known
+    :ptype held: str | None
+    :param new: the version the group swapped in now holds its states at (its oldest)
+    :ptype new: str
+    :return: the older, or None
+    :rtype: str | None
+    """
+    if held is None:
+        return None
+    have, now = split_generation_token(held), split_generation_token(new)
+    if have is None or now is None or have[0] != now[0]:
+        return None
+    return held if have[1] <= now[1] else new
+
+
 def _reload_states(table: FollowedTable, scopes: frozenset[str] | None) -> frozenset[str] | None:
     """the states of ``table`` a reload from the full loads alone (decision 54 (c)): the scopes the lost or covered
-    files' records named complete, those of the table's own prefix; None reloads the table whole.
+    files' records named complete, those of the table's own prefix; None reloads the table whole; empty reloads nothing.
 
     None when the scopes are not known complete (``scopes`` None: a record not marked complete may name a strict
     subset), the table has no scope, none of the scopes is the table's, or its key does not name its state column:
     what the copy heard of it while it waited is keys at epochs, and a key's state must be read off the key to tell
     which held changes the reloaded states' parts already hold (:meth:`CopyFollower._past_states`).
 
+    Empty when the scopes are known complete and name no state (a record marked complete naming none: its commit wrote
+    no row and no delete marker, ``complete_scopes`` answers ``()``): nothing to reload, whatever the table. Why
+    (2026-12-03): ``states or None`` read "known to be none" as "not known", and reloaded the whole table.
+
     :param table: the table
     :ptype table: FollowedTable
-    :param scopes: the scopes the wait's records named complete (:attr:`_FullAfter.scopes`)
+    :param scopes: the scopes the wait's records named complete (:attr:`FullWait.scopes`)
     :ptype scopes: frozenset[str] | None
     :return: the states, as scopes, or None
     :rtype: frozenset[str] | None
     """
+    if scopes is not None and not scopes:
+        return frozenset()
     if scopes is None or table.scope is None or table.scope[0] not in table.key:
         return None
     prefix = table.scope[1]
     states = frozenset(scope for scope in scopes if scope.startswith(prefix))
+    # some scopes named, none the table's: which of its states they reach cannot be told, so the table whole
     return states or None
 
 
@@ -2276,7 +3083,7 @@ def _cleared_past_states(
     :ptype cleared: Sequence[tuple[str, tuple[Mapping[str, str], ...]]]
     :param versions: each reloaded state's version
     :ptype versions: Mapping[str | None, str]
-    :param incarnation: after a lost log, the incarnation the copy reads now (:attr:`_FullAfter.incarnation`); None
+    :param incarnation: after a lost log, the incarnation the copy reads now (:attr:`FullWait.incarnation`); None
         otherwise
     :ptype incarnation: str | None
     :return: the prefixes kept, by epoch; or None
@@ -2320,6 +3127,12 @@ class _KeysHeard:
     #: the keys as the batch heard (:func:`_heard_batch`), built ahead in the worker process
     #: (:meth:`CopyFollower._drained`); None until then
     batch: Any = None
+    #: the states the batch's keys name, found ahead in the worker process for a table waiting for its full whose key
+    #: names its state (:meth:`CopyFollower._drained`, decision 58); None when not found ahead
+    scopes: tuple[str, ...] | None = None
+    #: the write version of the delta file the epoch's record names (``delta_files.delta_file_version``), told with the
+    #: keys (``on_keys_with_file``); None when no file came with them or its name carries none
+    version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2555,9 +3368,56 @@ class FollowerBackend(FollowerStages, Protocol):
 
     async def apply_staged(self, changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
         """apply every change staged in one transaction, labelled with ``mark``; the rows applied. Raises
-        ``LookupError`` when the stages are gone (the worker holding them died; nothing applied): the follower then
-        reads the change again. Any other failure keeps the stages for the apply to be tried again."""
+        ``LookupError`` when stages are gone (nothing applied): the follower then reads again the change of each table
+        whose stage :meth:`staged_stages` no longer lists, and keeps the rest (``CopyFollower._stages_lost``). Any other
+        failure keeps the stages for the apply to be tried again."""
         ...
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _HolderMeasures:
+    """one :class:`~threetears.core.process_memory.ArrowHeld` a holder of the copy follower, each read on the
+    reporter's thread alone (its remembered batches its own)."""
+
+    heard: ArrowHeld = field(default_factory=ArrowHeld)
+    write_parked: ArrowHeld = field(default_factory=ArrowHeld)
+    put_back: ArrowHeld = field(default_factory=ArrowHeld)
+    light_parked: ArrowHeld = field(default_factory=ArrowHeld)
+    after_files: ArrowHeld = field(default_factory=ArrowHeld)
+    heard_scopes: ArrowHeld = field(default_factory=ArrowHeld)
+    judged: ArrowHeld = field(default_factory=ArrowHeld)
+    staged: ArrowHeld = field(default_factory=ArrowHeld)
+    left_out: ArrowHeld = field(default_factory=ArrowHeld)
+    backfill: ArrowHeld = field(default_factory=ArrowHeld)
+
+
+def _file_entry_bytes(epoch: str, entry: _HeldFile) -> int:
+    """the bytes one change held by file name keeps (:attr:`_TableState.files_heard`): its epoch's text, its entry, its
+    key count, its version, its state set and the states' texts. One entry, never a key.
+
+    :param epoch: the epoch
+    :ptype epoch: str
+    :param entry: its states, key count and version
+    :ptype entry: _HeldFile
+    :return: the bytes
+    :rtype: int
+    """
+    states = entry.states
+    named = 0 if states is None else sys.getsizeof(states) + sum(sys.getsizeof(state) for state in states)
+    version = 0 if entry.version is None else sys.getsizeof(entry.version)
+    return sys.getsizeof(epoch) + sys.getsizeof(entry) + sys.getsizeof(entry.keys) + version + named
+
+
+def _top_part(parts: Mapping[str, int]) -> str | None:
+    """the part holding most, for a holder's line; None when none holds any.
+
+    :param parts: each part's bytes or count
+    :ptype parts: Mapping[str, int]
+    :return: its name
+    :rtype: str | None
+    """
+    best = max(parts.items(), key=lambda item: (item[1], item[0]), default=None)
+    return None if best is None or not best[1] else best[0]
 
 
 class CopyFollower:
@@ -2673,7 +3533,7 @@ class CopyFollower:
         #: the loads' partitions staged and not yet applied, by table, put back to be read again if a pass fails
         self._partitions_staged: Mapping[str, tuple[Mapping[str, str], ...]] = frozen()
         self._lock = asyncio.Lock()
-        self._poked = asyncio.Event()
+        self._poked = _Poke()
         self._removers: tuple[Callable[[], None], ...] = ()
         self._status = FollowerStatus()
         #: replaced whole on add and remove
@@ -2700,6 +3560,9 @@ class CopyFollower:
         #: for a table whose record of recent deletes its stage trims, the highest row epoch the stage's changes name:
         #: its :attr:`_TableState.newest_applied` once the change applies, dropped with a forgotten stage
         self._staged_newest: Mapping[str, int] = frozen()
+        #: the delta files each table's stage names, staged by name (:meth:`_stage_as_is`), under the delta-files root:
+        #: an apply missing one forgets only the tables whose file left the volume (:meth:`_stages_lost`)
+        self._staged_files: Mapping[str, frozenset[str]] = frozen()
         #: each table's working state (:class:`_TableState`): its keys and partitions heard, its whole read due, its
         #: prefixes cleared, what it waits for, and the scopes its staged whole read left out; replaced whole, one
         #: record a table, in one assignment (:meth:`_put`)
@@ -2726,6 +3589,24 @@ class CopyFollower:
         #: unapplied (:meth:`_deferred_scopes`): the next pass stages its next slice before any other scope. Replaced
         #: whole each pass, never edited; empty when none is
         self._part_staged: frozenset[str] = frozenset()
+        #: the mark a stage carries when it was staged from finished loads' files alone under a write (order B5 of design
+        #: "the copy applies finished loads under a write", 2.4): the states whose every stage, in every table, holds
+        #: only rows of changes whose load had finished, read from the files their writes saved. Such a stage is fixed
+        #: when staged: neither a commit nor the write still holding the state moves it, so it is never left out, put
+        #: back, parked or forgotten for that (:meth:`_still`, :meth:`_forget_tables`). Replaced whole, never edited;
+        #: a state staged any other way loses it (:meth:`_staged_more`), as does one whose stage is forgotten or whose
+        #: keys go back heard (:meth:`_unmark_finished`)
+        self._finished_staged: frozenset[str] = frozenset()
+        #: the tables of no scope whose stage carries that mark (their finished changes judged by
+        #: ``complete_copy.unscoped_bound``). Replaced whole, never edited
+        self._finished_unscoped: frozenset[str] = frozenset()
+        #: of the states marked, those staged in part: a state past the pass's room alone, staged from its finished
+        #: files a slice a pass under the write and kept staged, unapplied, until a pass stages the rest (as
+        #: :attr:`_part_staged`'s, never shown across two applies). Replaced whole, never edited
+        self._finished_cut: frozenset[str] = frozenset()
+        #: the states of the changes held by file name the last take left unread for the bound (not a write's): what
+        #: the status says is left for the next pass (backlog bound). Replaced whole each take; empty when none is
+        self._files_left: frozenset[str] = frozenset()
         #: each per-run table's older runs a start from the volume left to load (``volume_fulls.START_PLAN_SCHEMA``,
         #: newest first): each pass loads one step of them (:meth:`_back_fill`) until none is left, then follows.
         #: Replaced whole, never edited; empty when none is left
@@ -2746,7 +3627,7 @@ class CopyFollower:
         self._states_asked: Mapping[str, str] = frozen()
         #: by table, the lost-log wait the writer was asked to recover it for (:meth:`_ask_for_recovery`): one ask a
         #: wait. Read-only, replaced whole, the owner's
-        self._recovery_asked: Mapping[str, _FullAfter] = frozen()
+        self._recovery_asked: Mapping[str, FullWait] = frozen()
         #: each table's mark the copy holds every key of, at or below it: what a checkpoint of the copy records. A table
         #: whose keys a write in progress holds (left pending) keeps the mark it was last current at, so a start from
         #: that checkpoint walks the log from there and hears those keys again
@@ -2789,6 +3670,18 @@ class CopyFollower:
         #: the task looking for each such table's files and asking the writer for them (it reads the volume and asks,
         #: then hands the owner what it found)
         self._file_tasks: Mapping[str, asyncio.Task[None]] = frozen()
+        #: the one ask in flight for each file of a load whose record says nothing landed (:meth:`_ask_landed_nothing`),
+        #: by file: never waited on, each let go as it ends
+        self._landed_nothing_asks: Mapping[str, asyncio.Task[None]] = frozen()
+        #: a start's back fill's missing runs of each swept state whose current part is not cut by run, by (table,
+        #: scope), each the runs' rows of the back-fill plan (Arrow), read-only and replaced whole by the owner: held
+        #: out of the plan until the writer cuts that part (decision 57). The log's catch-up waits for them as for any
+        #: run still to back fill. The one task that asks the writer and looks for the cut parts
+        #: (:meth:`_wait_for_ranged_parts`), and whether a writer answered that it does not know the ask (it is then
+        #: never asked again by this copy)
+        self._range_waits: Mapping[tuple[str, str], Any] = frozen()
+        self._range_task: asyncio.Task[None] | None = None
+        self._ranged_refused = False
         self._drift_seconds = _drift_check_seconds(drift_check_seconds)
         #: the copy's one worker process: its drift checks' fingerprints and a pass's key work (copy_key_work)
         self._workers = drift_workers if drift_workers is not None else _COPY_WORKERS
@@ -2798,6 +3691,11 @@ class CopyFollower:
         #: load, then the newest epoch applied of the state; :data:`_VERSION_UNKNOWN` once a change of it applied with
         #: no epoch. A table read whole or by partition since its load holds none (:meth:`_hold_state_versions`)
         self._state_versions: Mapping[str, Mapping[str | None, str]] = frozen()
+        #: each (table, state) the drift check last found equal to its part, and that part's version and fingerprint,
+        #: until a change, a reload or a start writes the state's rows again (:meth:`_drift_rows_written`): checked
+        #: again only then, or once the part moves. ``(version, None)`` while a check of it runs: a write meanwhile
+        #: takes it out, so the check that ends after it records nothing. The owner's, replaced whole
+        self._drift_equal: Mapping[tuple[str, str | None], tuple[str, str | None]] = frozen()
         #: for each table a start loaded from a full (its mark the full's floor), each state's part's version, until the
         #: first pass has dropped the keys heard at an epoch their state's part holds (:meth:`_past_start_parts`)
         self._start_versions: Mapping[str, Mapping[str | None, str]] = frozen()
@@ -2805,6 +3703,30 @@ class CopyFollower:
         #: covers by name hold changes the copy already has, so a load's unconfirmed file among them is waited for by
         #: nobody (:meth:`_file_wanted`, 0.96.2)
         self._loaded_entries: Mapping[str, FullTable] = frozen()
+        #: what the copy's Arrow state keeps alive, measured for the process's memory report (:meth:`_heard_size` and
+        #: the rest): one measure a holder, each read on the reporter's thread alone; and the pass line's own
+        #: (:meth:`_pending_line`), on the loop alone
+        self._measures = _HolderMeasures()
+        self._pass_measure = ArrowHeld()
+        # the follower's holders in the process's memory report (``process_memory.register_holder``), each measured
+        # from the owner's state replaced whole, on the reporter's thread. Overlapping by design: ``put_back`` and
+        # ``light_parked`` are parts of ``heard`` or of the parked batch, measured alone to name them
+        for name, measure in (
+            ("copy_follower.heard", CopyFollower._heard_size),
+            ("copy_follower.write_parked", CopyFollower._write_parked_size),
+            ("copy_follower.put_back", CopyFollower._put_back_size),
+            ("copy_follower.light_parked", CopyFollower._light_parked_size),
+            ("copy_follower.after_files", CopyFollower._after_files_size),
+            ("copy_follower.heard_scopes", CopyFollower._heard_scopes_size),
+            ("copy_follower.full_wait_judge", CopyFollower._judged_size),
+            ("copy_follower.files_heard", CopyFollower._files_heard_size),
+            ("copy_follower.table_entries", CopyFollower._entries_size),
+            ("copy_follower.staged_keys", CopyFollower._staged_size),
+            ("copy_follower.left_out", CopyFollower._left_out_size),
+            ("copy_follower.backfill", CopyFollower._backfill_size),
+            ("copy_follower.inbox", CopyFollower._inbox_size),
+        ):
+            register_holder(self, name, measure)
 
     # --- each table's state: one record a table, replaced whole ------------------------------------------------------
 
@@ -2874,6 +3796,15 @@ class CopyFollower:
         def heard(keys: Any, epoch: str | None) -> None:
             # an epoch's keys as one Arrow batch (an epoch record's rows, a delta file's): kept as they are
             self._post(_KeysHeard(table=table, keys=keys, epoch=epoch))
+
+        return heard
+
+    def _on_keys_with_file(self, table: str) -> Callable[[Any, str | None, str | None], None]:
+        def heard(keys: Any, epoch: str | None, file: str | None) -> None:
+            # as _on_keys, with the write version the record's file names (one name parsed, no log read): kept on the
+            # change held (order B3)
+            version = delta_file_version(file) if file is not None else None
+            self._post(_KeysHeard(table=table, keys=keys, epoch=epoch, version=version))
 
         return heard
 
@@ -2965,6 +3896,71 @@ class CopyFollower:
 
         return read
 
+    def _on_file_landed_nothing(self, table: str) -> Callable[[str, str], None]:
+        def landed_nothing(file: str, epoch: str) -> None:
+            self._ask_landed_nothing(table, file, epoch)
+
+        return landed_nothing
+
+    def _ask_landed_nothing(self, table: str, file: str, epoch: str) -> None:
+        """send the writer one ask for ``file``, a file whose record at ``epoch`` says nothing of its load landed, and
+        never wait on it. The copy applied the record as no change already (the registry's
+        ``_apply_unconfirmed_prefixes``): it holds nothing for it, waits for nothing, stages nothing, and the answer,
+        a failure or no answer at all changes nothing here. Never asked again: no retry, no poll. An ask for the same
+        file still in flight is not sent twice.
+
+        MIGRATE STEP of 0.96.6's rolling upgrade; remove once no 0.96.5 writer can run. Why: a 0.96.5 writer that
+        restarted (or took the lease) while the load ran left the file waiting to be confirmed at its start's walk,
+        and only a copy's ask ends that (its confirm from L3 by key tells its fold). It then listed the file open in
+        every full, never quiet-folded the table, and never marked the states it reaches current, so a copy past its
+        held cap asking for those states never got its full. A 0.96.6 writer answers from what it heard, writing the
+        file empty with no L3 read (``delta_recreate``'s ``_confirm_empty``). The ask rides the copy's one ask path
+        (``recreate``, the ``delta-files`` forward family), counted by its answer on
+        ``copy_follower_delta_file_recreate_requests_total``.
+
+        :param table: the table
+        :ptype table: str
+        :param file: the file, as the record names it
+        :ptype file: str
+        :param epoch: the record's epoch
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        asks = self._recreate
+        if asks is None or self._status.phase is FollowerPhase.STOPPED:
+            return
+        held = self._landed_nothing_asks.get(file)
+        if held is not None and not held.done():
+            return
+
+        async def ask() -> None:
+            try:
+                answer = await asks(table, file, epoch)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one ask, never sent again: the copy holds nothing for it
+                contain(
+                    exc,
+                    log=log,
+                    what="a copy follower's one ask for a file of a load that landed nothing failed; it is not sent "
+                    "again and the copy holds nothing for it",
+                )
+                answer = "failed"
+            _RECREATE_ASKS.labels(table=table, outcome=answer).inc()
+            log.info(
+                "a copy follower asked the writer once for a file of a load that landed nothing; it waits for nothing",
+                extra={"extra_data": {"table": table, "file": file, "epoch": epoch, "answer": answer}},
+            )
+
+        def ended(task: asyncio.Task[None]) -> None:
+            if self._landed_nothing_asks.get(file) is task:
+                self._landed_nothing_asks = without_entry(self._landed_nothing_asks, file)
+
+        task = asyncio.get_running_loop().create_task(ask(), name=f"copy follower one ask for {file}")
+        task.add_done_callback(ended)
+        self._landed_nothing_asks = with_entry(self._landed_nothing_asks, file, task)
+
     def _on_caught_up(self) -> None:
         self._poked.set()
 
@@ -3017,6 +4013,7 @@ class CopyFollower:
                 for at, batch in zip(ats, batches, strict=True):
                     built[at] = replace(messages[at], batch=batch)
             messages = tuple(built)
+        messages = await self._named_ahead(messages)
         runs = max(0, (len(messages) - 1) // _MESSAGES_PER_TURN)
         for run in range(runs):
             self._apply_messages(messages, run * _MESSAGES_PER_TURN, (run + 1) * _MESSAGES_PER_TURN)
@@ -3026,6 +4023,56 @@ class CopyFollower:
             # ahead of what was posted meanwhile, drained with it and no await
             self._inbox = (left, *self._inbox)
         self._drain()
+
+    async def _named_ahead(self, messages: tuple[Any, ...]) -> tuple[Any, ...]:
+        """``messages``, each keys message of a table on delta files of :data:`INLINE_KEYS` keys or more with the states
+        its keys name found in the copy's worker process (:attr:`_KeysHeard.scopes`): what the table then holds of it
+        is its epoch and those states, never its keys (decision 58, :meth:`_hear`). The hand-off is the batch's state
+        column copied into IPC on a thread, as :meth:`_heard_scopes` hands it. Why the worker: on the loop the states of
+        100,000 keys took 8.6-9.3 ms (2026-11-25, :meth:`_heard_scopes`'s measure).
+
+        :param messages: the messages taken, their key batches built
+        :ptype messages: tuple[Any, ...]
+        :return: the messages, those named carrying their states
+        :rtype: tuple[Any, ...]
+        """
+        due = [
+            at
+            for at, message in enumerate(messages)
+            if isinstance(message, _KeysHeard)
+            and message.scopes is None
+            and message.epoch is not None
+            and message.batch is not None
+            and message.batch.num_rows >= INLINE_KEYS
+            and self._named_by_file(message.table)
+        ]
+        if not due:
+            return messages
+        built = list(messages)  # function-local: the messages, the named replaced
+        for at in due:
+            message = messages[at]
+            followed = self._tables[message.table]
+            assert followed.scope is not None and followed.scope_in_key is not None  # noqa: S101 -- _named_by_file's
+            blob = await asyncio.to_thread(_column_ipc, [message.batch], followed.key[followed.scope_in_key])
+            scopes = await self._workers.run(heard_scopes_job, followed.scope[1], blob)
+            built[at] = replace(message, scopes=tuple(scopes))
+        return tuple(built)
+
+    def _named_by_file(self, table: str) -> bool:
+        """whether a keys message of ``table`` is named in the worker ahead (decision 58): it takes delta files, the
+        copy reads the epoch log, its key names its state, and it waits for its full or a file, or holds changes by
+        file name.
+
+        :param table: the table
+        :ptype table: str
+        :return: whether it does
+        :rtype: bool
+        """
+        followed = self._tables.get(table)
+        if followed is None or followed.scope_in_key is None or not self._names_files(table):
+            return False
+        # every change heard of it is held by file name (decision 58's 2026-12-07 amendment): its states named here
+        return True
 
     def _apply_messages(self, messages: tuple[Any, ...], start: int, stop: int) -> None:
         """apply ``messages[start:stop]``, taken from the inbox, in order (:meth:`_drain`). One that raises is spent,
@@ -3130,6 +4177,9 @@ class CopyFollower:
                     else message.batch
                 ),
                 held=message.held,
+                epoch=message.epoch,
+                scopes=message.scopes,
+                version=message.version,
             )
         elif isinstance(message, _PartitionHeard):
             self._partition_heard(message.table, message.partition)
@@ -3148,8 +4198,28 @@ class CopyFollower:
         else:  # pragma: no cover - every message type is listed above
             raise TypeError(f"a copy follower got a message it does not know: {type(message).__name__}")
 
-    def _hear(self, table: str, batch: Any, *, held: bool) -> None:
-        """add a batch of keys heard to a table's (the owner's): kept as it is, never edited.
+    def _hear(
+        self,
+        table: str,
+        batch: Any,
+        *,
+        held: bool,
+        epoch: str | _PerRow | None = _PER_ROW,
+        scopes: tuple[str, ...] | None = None,
+        by_file: bool = True,
+        version: int | None = None,
+    ) -> None:
+        """add a batch of keys heard to a table's (the owner's): kept as it is, never edited. Of a table on delta files
+        whose epochs' records name their files, a batch is held by its epochs and states alone, its keys let go
+        (decision 58 and its 2026-12-07 amendment, :meth:`_files_named`), and a pass reads its keys from the files a
+        pass's bound at a time (:meth:`_take_held_files`); keys heard with no epoch wait until the changes held before
+        them are heard (:attr:`_TableState.after_files`). Of any other table, and while it waits for its full, as before.
+
+        Why every change, waiting or not (local run 16, 2026-12-07): the copy fell behind back-to-back LSF loads, and
+        every key heard and not applied stayed in the serving process as Arrow batches, put back after each take and
+        parked behind each write as one joined batch: the backlog grew to some 7.8M keys at 08:40 and 11.9M at 08:55,
+        the serving process's large-block floor rose from 48 MiB to 861 MiB, and the pod was killed for memory. Held by
+        file name the backlog is one entry an epoch, however far behind the copy is.
 
         :param table: the table
         :ptype table: str
@@ -3157,15 +4227,129 @@ class CopyFollower:
         :ptype batch: pyarrow.Table
         :param held: whether it counts toward :data:`HELD_WHILE_WAITING_CAP` when the table waits for a file
         :ptype held: bool
+        :param epoch: the one epoch every key was heard at (None: none); :data:`_PER_ROW` when the batch's rows say
+        :ptype epoch: str | _PerRow | None
+        :param scopes: the states the batch's keys name, found ahead in the worker; None when not found
+        :ptype scopes: tuple[str, ...] | None
+        :param by_file: whether it may be held by file name (False: keys a cleared prefix reaches, named by no file,
+            heard only once no older change is held by file name, :meth:`_keys_of_cleared_prefixes`)
+        :ptype by_file: bool
+        :param version: the write version of the file the one epoch's record names (``epoch`` a str), kept on the
+            change held by file name; None when not known
+        :ptype version: int | None
         :return: nothing
         :rtype: None
         """
         if not batch.num_rows:
             return
         state = self._states[table]
+        if by_file and self._names_files(table):
+            named, unnamed = self._files_named(table, batch, epoch, scopes, version)
+            if unnamed is not None and (state.files_heard or state.full_after is not None):
+                # behind every change held by file name now: heard once those are (_files_settled)
+                newest = max(state.files_heard, key=_epoch_order, default=None)
+                state = replace(state, after_files=(*state.after_files, (newest, unnamed)))
+            elif unnamed is not None:
+                state = state.heard_after(unnamed, unnamed.num_rows)
+            self._put(table, state.file_heard(named) if named else state)
+            if held and state.file_waits and state.full_after is None:
+                # a wait's cap counts what was heard since the wait began, held by file name or not
+                self._held_while_waiting(table, batch.num_rows)
+            elif state.waiting:
+                self._say_held(table)
+            return
         self._put(table, state.heard_after(batch, batch.num_rows))
         if held and state.file_waits and state.full_after is None:
             self._held_while_waiting(table, batch.num_rows)
+
+    def _names_files(self, table: str) -> bool:
+        """whether what is heard of ``table`` can be held by file name (decision 58): it takes delta files, and the copy
+        reads the epoch log whose records name them.
+
+        :param table: the table
+        :ptype table: str
+        :return: whether it can
+        :rtype: bool
+        """
+        return self._changes is not None and self._tables[table].delta_files
+
+    def _files_named(
+        self,
+        table: str,
+        batch: Any,
+        epoch: str | _PerRow | None,
+        scopes: tuple[str, ...] | None,
+        version: int | None = None,
+    ) -> tuple[Mapping[str, _HeldFile], Any]:
+        """what names a batch heard while ``table`` waits for its full or holds changes by file name (decision 58):
+        each epoch it holds onto the states its keys name (None for a table whose key names no state) and how many
+        keys, one entry an epoch, never one a key; and the keys heard with no epoch, which name no file (None: none).
+
+        The states are read off the keys in the worker ahead (``scopes``, :meth:`_named_ahead`) for a keys message
+        past :data:`INLINE_KEYS`; here otherwise. Here past that bound only where the table began to wait in the drain
+        that heard it (a reset, a lost file's or a refused prefix's wait: the drain's later messages were not named
+        ahead), or for a run of row messages (each row a message the drain built on the loop already, a run at most
+        :data:`_MESSAGES_PER_TURN` messages but the drain's tail), or a waited file's keys read while it waits for its
+        full: bounded by one batch heard, never by the wait.
+
+        :param table: the table
+        :ptype table: str
+        :param batch: the keys at their epochs
+        :ptype batch: pyarrow.Table
+        :param epoch: the batch's one epoch, None for none, :data:`_PER_ROW` when its rows say
+        :ptype epoch: str | _PerRow | None
+        :param scopes: its keys' states found ahead, or None
+        :ptype scopes: tuple[str, ...] | None
+        :param version: the write version of the one epoch's file (``epoch`` a str); None when not known, and for a run
+            of row messages (a row message names no file)
+        :ptype version: int | None
+        :return: the epochs and what each names; and the keys of no epoch, or None
+        :rtype: tuple[Mapping[str, _HeldFile], pyarrow.Table | None]
+        """
+        followed = self._tables[table]
+        at = followed.scope_in_key
+        if epoch is None:
+            return frozen(), batch
+        if isinstance(epoch, str):
+            if at is None:
+                return frozen({epoch: _HeldFile(None, batch.num_rows, version)}), None
+            if scopes is None:
+                assert followed.scope is not None  # noqa: S101 -- scope_in_key's
+                scopes = heard_scopes_of(followed.scope[1], batch.column(followed.key[at]))
+            return frozen({epoch: _HeldFile(frozenset(scopes), batch.num_rows, version)}), None
+        # a run of row messages, each row at its own epoch: one entry a distinct epoch (and state), never one a key
+        epochs = batch.column(_EPOCH)
+        unnamed = batch.filter(pc.is_null(epochs)) if epochs.null_count else None
+        rows = batch.filter(pc.is_valid(epochs)) if unnamed is not None else batch
+        columns = [_EPOCH] if at is None else [_EPOCH, followed.key[at]]
+        # matched by Arrow's hash kernels (arrow_keys), never an Acero plan: a threaded plan can answer a null table
+        pairs, places = distinct_rows(rows, columns)
+        named: dict[str, _HeldFile] = {}  # function-local: one entry a distinct epoch
+        heard = pairs.column(_EPOCH).to_pylist()  # one a distinct (epoch, state), never one a key
+        counts = np.bincount(places, minlength=pairs.num_rows).tolist()
+        values = pairs.column(columns[-1]).to_pylist() if at is not None else [None] * len(heard)
+        for one, value, count in zip(heard, values, counts, strict=True):
+            states, keys, _ = named.get(one, _HeldFile(None if at is None else frozenset(), 0))
+            if states is not None:
+                states = states | {followed.scope_of(value)}
+            # a row message names no file: its version is learned when a pass reads its record (_take_files_of)
+            named[one] = _HeldFile(states, keys + int(count))
+        return frozen(named), unnamed if unnamed is not None and unnamed.num_rows else None
+
+    def _say_held(self, table: str) -> None:
+        """set ``table``'s held gauge: the changes it holds waiting for a file (:attr:`_TableState.held_count`) and the
+        keys its changes held by file name name (:attr:`_TableState.files_heard`).
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        # the changes held by file name count while the table waits for its full (they are what that wait holds); a
+        # wait for a file counts what was heard since it began (held_count), never the backlog before it
+        files = state.files_heard_keys if state.full_after is not None else 0
+        _HELD_WHILE_WAITING.labels(table=table).set((state.held_count or 0) + files)
 
     def _put_back(self, table: str, rows: Any, keys: int | None = None) -> None:
         """put keys at their epochs back pending, ahead of what was heard since (the owner's).
@@ -3182,7 +4366,9 @@ class CopyFollower:
         if rows is None or not rows.num_rows:
             return
         back = (rows.select([*self._tables[table].key, _EPOCH]),)
-        self._put(table, self._states[table].heard_ahead(back, rows.num_rows if keys is None else keys))
+        state = self._states[table].heard_ahead(back, rows.num_rows if keys is None else keys)
+        # measured alone in the memory report (_TableState.put_back): the same batch, by identity
+        self._put(table, replace(state, put_back=(*back, *state.put_back)))
 
     def _put_heard_back(self, table: str, batches: tuple[Any, ...]) -> None:
         """put batches of keys taken back pending, ahead of what was heard since (the owner's).
@@ -3218,13 +4404,69 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
-        wait = self._states[table].file_waits.get(file)
+        state = self._states[table]
+        wait = state.file_waits.get(file)
+        if wait is None and self._tables[table].delta_files:
+            # no wait stands: the intent may still be told after this record (the registry applied the confirm
+            # first); it then begins none (_file_wanted)
+            self._put(table, replace(state, files_confirmed=with_entry(state.files_confirmed, file, epoch)))
+            return
         if wait is None or wait.why != UNCONFIRMED_FILE_WAIT:
             return
         waited, applied = split_generation_token(wait.epoch), split_generation_token(epoch)
         if waited is None or applied is None or waited[0] != applied[0] or waited[1] >= applied[1]:
             return  # only a later record of the same log supersedes the intent
         self._file_read(table, file, why="a later record of the table names the file")
+
+    def _forget_confirmed(self, table: str) -> None:
+        """let go of each file :attr:`_TableState.files_confirmed` holds at an epoch the registry's mark of ``table``
+        has passed: every record before it was told, so no intent naming it is told after. Only after the drain that
+        follows a walk: an intent the walk told is heard in that drain first.
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        if not state.files_confirmed:
+            return
+        mark = split_generation_token(self._registry.generation_marks.recorded(table) or "")
+        if mark is None:
+            return
+        gone = [
+            file
+            for file, epoch in state.files_confirmed.items()
+            if (at := split_generation_token(epoch)) is not None and at[0] == mark[0] and at[1] <= mark[1]
+        ]
+        if gone:
+            self._put(table, replace(state, files_confirmed=without_entries(state.files_confirmed, gone)))
+
+    def _confirmed_before(self, table: str, file: WantedFile) -> bool:
+        """whether a load's intent wait for ``file`` is told after a later record applied its file (the registry applied
+        the confirm first): the later record applied the file alone, once, as it would have ended the wait
+        (:meth:`_read_by_later_record`); the entry is let go.
+
+        :param table: the table
+        :ptype table: str
+        :param file: what the registry said
+        :ptype file: WantedFile
+        :return: whether it was
+        :rtype: bool
+        """
+        state = self._states[table]
+        confirmed = state.files_confirmed.get(file.file)
+        if file.why != UNCONFIRMED_FILE_WAIT or confirmed is None:
+            return False
+        waited, applied = split_generation_token(file.epoch), split_generation_token(confirmed)
+        if waited is None or applied is None or waited[0] != applied[0] or waited[1] >= applied[1]:
+            return False
+        self._put(table, replace(state, files_confirmed=without_entry(state.files_confirmed, file.file)))
+        log.info(
+            "a load's intent was told after the record confirming its file: no wait begins",
+            extra={"extra_data": {"table": table, "file": file.file, "epoch": file.epoch, "confirmed_at": confirmed}},
+        )
+        return True
 
     def _held_while_waiting(self, table: str, count: int) -> None:
         """count changes heard while ``table`` waits for a delta file; past :data:`HELD_WHILE_WAITING_CAP` stop
@@ -3243,7 +4485,10 @@ class CopyFollower:
         self._put(table, replace(state, held_count=held))
         _HELD_WHILE_WAITING.labels(table=table).set(held)
         if held > HELD_WHILE_WAITING_CAP:
-            self._held_past_cap(table, held, crossed=held // HELD_WHILE_WAITING_CAP != before // HELD_WHILE_WAITING_CAP)
+            # past a multiple of the cap now and not before: a count landing on a multiple (500,000) is not past it,
+            # so its next count is the crossing (by floor division alone, 500,000 then 600,000 never said it)
+            cap = HELD_WHILE_WAITING_CAP
+            self._held_past_cap(table, held, crossed=before <= cap or (held - 1) // cap != (before - 1) // cap)
 
     def _held_past_cap(self, table: str, count: int, *, crossed: bool) -> None:
         """a table waiting for a delta file holds more changes than :data:`HELD_WHILE_WAITING_CAP`: it waits for the
@@ -3251,7 +4496,7 @@ class CopyFollower:
         and the files it waited for, which that full holds. Without fulls for the table there is nothing else to wait
         for: it keeps holding, said at WARNING once a cap's worth.
 
-        Only the states what it forgot touched are reloaded and held meanwhile (:attr:`_FullAfter.judge`), and the
+        Only the states what it forgot touched are reloaded and held meanwhile (:attr:`FullWait.judge`), and the
         writer is asked to fold them now (:meth:`_ask_for_states`). Why (0.96.1, cobalt prod 2026-12-01):
         lsf_county_projections held 539,090 changes at 03:54:39 and waited for the whole table's full at or past
         ``...:4111``, which never came: the fold folds a state only once its changes reach half its part, moves only
@@ -3288,8 +4533,17 @@ class CopyFollower:
 
     def _parked(self, table: str, keys: int) -> None:
         """a pass put back the keys of the states ``table``'s loads' waits hold (:meth:`_light_holds`), just now as its
-        newest-put-back batch: that batch is parked (taken again only beside something heard since), and the changes
-        it holds are what count toward :data:`HELD_WHILE_WAITING_CAP`, the rest having applied.
+        newest-put-back batch: that batch is parked (taken again only beside something heard since). What counts toward
+        :data:`HELD_WHILE_WAITING_CAP` is only what was heard since the wait began and is still held: the count heard
+        since (:meth:`_held_while_waiting`), or the keys put back when fewer (the rest, of other states, applied).
+
+        Why the put-back keys were the count (0.96.1, 2026-11-30): a load's wait then held only its own states, so the
+        changes heard of every other state applied, and the count heard overstated what the wait held; the keys put
+        back were what it held. That reason never needed the backlog pending before the wait: those keys were in memory
+        with or without it, and the cap bounds what a wait adds, which grows with no end only if its file never comes.
+        Counted whole, an LSF load naming every state of its table counted the table's whole backlog: in local run 15
+        (2026-12-07) all 9 cap trips came 0-22 s into a wait with 518k-1.58M counted, while at most 122k keys were heard
+        during any wait, and each asked for a full it never needed (its files were on the volume).
 
         :param table: the table
         :ptype table: str
@@ -3300,8 +4554,45 @@ class CopyFollower:
         """
         state = self._states[table]
         parked = state.heard[0] if keys and state.heard else None
-        self._put(table, replace(state, parked=parked, held_count=keys))
-        _HELD_WHILE_WAITING.labels(table=table).set(keys)
+        # what the waits hold of the changes held by file name: each entry that may name one of their states
+        light = self._wait_held.get(table, frozenset())
+        files = sum(entry.keys for entry in state.files_heard.values() if entry.states is None or entry.states & light)
+        self._put(table, replace(state, parked=parked, held_count=min(state.held_count or 0, keys + files)))
+        self._say_held(table)
+
+    def _park_behind_write(self, table: str, held: frozenset[str], put: int) -> None:
+        """a pass put back ``table``'s keys whose scope a write in progress holds (``held``: every scope the pass
+        held), just now as its ``put`` newest-put-back batches: they are parked as one batch, joined after any batch
+        parked before and untaken this pass (:func:`_write_parked`), under ``held``. No pass takes them again while the
+        write holds every scope of ``held``. The write's commit or abandon releases its scopes: the stamp's row moves
+        and pokes a pass (:meth:`_on_stamp_moved`), and that pass, the write holding fewer scopes, takes them.
+
+        Nothing is timed, capped or forgotten: they stay heard keys at their epochs (the status's ``pending`` counts
+        them), read once and applied with every later key of theirs, which the same write holds and this joins to them.
+
+        Never called for a pass that also held scopes back for the bound (its put-back keys may be theirs, and those
+        are due the next pass), nor for one that put back a key heard past the generation read before its stamp (due
+        the next pass's stamp, not a write): such a pass leaves what it put back to be taken again, as before.
+
+        :param table: the table
+        :ptype table: str
+        :param held: the write's scopes, every scope the pass held
+        :ptype held: frozenset[str]
+        :param put: how many batches the pass just put back, at the head of the table's batches heard
+        :ptype put: int
+        :return: nothing
+        :rtype: None
+        """
+        state = self._states[table]
+        if not put or state.waiting:
+            return
+        before = _write_parked(state, held)
+        new = state.heard[:put]
+        # oldest first, as they were heard; one batch: the Arrow tables' chunks joined, nothing copied
+        batches = new if before is None else (before, *new)
+        parked = batches[0] if len(batches) == 1 else joined(batches, _heard_schema(self._tables[table].key))
+        rest = tuple(batch for batch in state.heard[put:] if batch is not before)
+        self._put(table, state.parked_behind_write(parked, held, rest))
 
     def _end_held_count(self, table: str) -> None:
         """``table`` holds nothing heard while waiting for a file any more: its count and gauge are zero.
@@ -3324,7 +4615,18 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
-        self._put(table, replace(self._states[table], heard=(), heard_count=0))
+        self._put(
+            table,
+            replace(
+                self._states[table],
+                heard=(),
+                heard_count=0,
+                files_heard=frozen(),
+                files_judge=None,
+                after_files=(),
+                put_back=(),
+            ),
+        )
 
     def _read_whole(self, table: str, why: str) -> None:
         """read ``table`` again whole at the next apply; drops heard before that read are one read.
@@ -3370,7 +4672,16 @@ class CopyFollower:
                 extra={"extra_data": {"table": table, "prefix": dict(partition), "waits_for_full": waits}},
             )
             if waits:
-                self._wait_for_reload(table, "partition_refused", None, keep=True)
+                # only the states the prefix names are reloaded from the full, when it names its state column and the
+                # key holds it (_reload_states); else the whole table. Why (2026-12-03): every refused prefix
+                # reloaded the whole table from the full, though a load's prefix is every row its change wrote
+                self._wait_for_reload(
+                    table,
+                    "partition_refused",
+                    None,
+                    keep=True,
+                    scopes=_prefix_states(self._tables[table], (partition,)),
+                )
             return
         if self._states[table].full_after is not None:
             # a load into the table a reset left: read once its full is reloaded (no pass takes it meanwhile)
@@ -3477,6 +4788,8 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        if self._confirmed_before(table, file):
+            return
         if file.why == UNCONFIRMED_FILE_WAIT and self._covered_here(table, file.file):
             # the full this copy loaded the table from holds the load's change (it covers the file by name, decision
             # 53): nothing is waited for, nobody asked. Why: confirming it is the writer's only while a full does not
@@ -3488,6 +4801,16 @@ class CopyFollower:
             return
         # the states the record names its commit touched (a commit too big to list): read-only, carried to the wait
         scopes = frozenset(file.scopes) if file.scopes is not None else None
+        if scopes is not None and not scopes and not file.prefixes:
+            # its record names every state its commit wrote, and none (complete_scopes answers ()): no row and no
+            # delete marker, so the file holds nothing to apply and no full holds anything of it. Nothing is waited
+            # for or reloaded. Why (2026-12-03): read as "states not known", such a commit (0 rows) sent
+            # the table waiting for the whole table's full, every state held meanwhile
+            log.info(
+                "an epoch's delta file whose commit wrote no state is not waited for: it holds nothing to apply",
+                extra={"extra_data": {"table": table, "file": file.file, "epoch": file.epoch, "why": file.why}},
+            )
+            return
         if file.keys_unknown and self._fulls is not None and table in self._fulls.tables:
             # its keys were only in the file, so the writer recovers the table (decision 28) and publishes a full
             # holding it; the copy waits for that full, keeping what it heard, and asks the writer once
@@ -3509,7 +4832,7 @@ class CopyFollower:
     def _wait_for_reload(
         self,
         table: str,
-        why: _ReloadWhy,
+        why: ReloadWhy,
         token: str | None,
         *,
         keep: bool = False,
@@ -3525,9 +4848,9 @@ class CopyFollower:
 
         :param table: the table
         :ptype table: str
-        :param why: what it waits for (:data:`_ReloadWhy`; ``held_past_cap``: a table waiting for a file held more
+        :param why: what it waits for (:data:`ReloadWhy`; ``held_past_cap``: a table waiting for a file held more
             changes than :data:`HELD_WHILE_WAITING_CAP`, and the full at or past the newest heard holds them all)
-        :ptype why: _ReloadWhy
+        :ptype why: ReloadWhy
         :param token: the reset's generation token, when the record named it
         :ptype token: str | None
         :param keep: keep what the copy heard of the table and has not applied, to apply over the full (``file_lost``:
@@ -3536,19 +4859,19 @@ class CopyFollower:
         :ptype keep: bool
         :param bar: the newest generation heard of the table when the reset was heard (its message's); None reads it now
         :ptype bar: str | None
-        :param scopes: the scopes (states) the change the full must cover touched (:attr:`_FullAfter.scopes`); None
+        :param scopes: the scopes (states) the change the full must cover touched (:attr:`FullWait.scopes`); None
             when not known, or for a wait that replaces the table
         :ptype scopes: frozenset[str] | None
         :param name_states: (``held_past_cap``) reload only the states what the table forgets touched: those its waits,
-            partitions and prefixes name, and those its keys heard name (:attr:`_FullAfter.judge`)
+            partitions and prefixes name, and those its keys heard name (:attr:`FullWait.judge`)
         :ptype name_states: bool
         :return: nothing
         :rtype: None
         """
         after = (
-            _FullAfter(why=why, token=token, inclusive=True, scopes=scopes)
+            FullWait(why=why, token=token, inclusive=True, scopes=scopes)
             if token is not None
-            else _FullAfter(
+            else FullWait(
                 why=why,
                 token=bar if bar is not None else self._registry.generation_marks.highest_heard(table),
                 inclusive=False,
@@ -3567,37 +4890,10 @@ class CopyFollower:
                 extra={"extra_data": {"table": table, "why": why, "full_after": waiting.token if waiting else None}},
             )
             return
-        if keep and waiting is not None:
-            # the full waited for must cover every change it waits for: the scopes of each, or the whole table once
-            # any one's are not known
-            # a wait whose forgotten keys' states are not yet named reaches the whole table
-            reach = (
-                None
-                if waiting.scopes is None or scopes is None or waiting.judge is not None
-                else waiting.scopes | scopes
-            )
-            # a wait for the writer's recovery of a lost log keeps its incarnation (2026-12-05): merged without it, a
-            # file of the lost log answered recovering left a wait every full of the new log was "of another
-            # incarnation" than, so the table waited for ever; and one of the new log left no epoch of the lost log
-            # judged held by the full, so what was heard at those epochs was applied again over it. Under the
-            # incarnation, a token of the lost log is met by any full of the new one, and one of the new log still
-            # needs a full past it, so that token stays the bar whichever is merged later
-            incarnation = after.incarnation if after.incarnation is not None else waiting.incarnation
-            after = replace(after, scopes=reach, incarnation=incarnation)
-            if waiting.token is not None and after.token is not None:
-                have, new = split_generation_token(waiting.token), split_generation_token(after.token)
-                if (
-                    have is not None
-                    and new is not None
-                    and (
-                        (have[0] == new[0] and have[1] >= new[1])
-                        or (incarnation is not None and have[0] == incarnation and new[0] != incarnation)
-                    )
-                ):
-                    # the full it waits for already holds the newer epoch: the bar is never lowered. Its why is the
-                    # newest heard (a lost file the writer then answered covered waits as ``file_covered``): the status
-                    # says it ahead of every look's text (:meth:`_say_short_of_full`)
-                    after = replace(waiting, why=why, scopes=reach, judge=None)
+        if keep:
+            # one wait for the full covering both, with every reason of each and so every policy either had
+            # (merged_wait): its states, bar and incarnation joined, never lowered
+            after = merged_wait(waiting, after, keep=True)
         log.warning(
             "a followed table that opts in to delta files was reset or recreated: it is reloaded from the writer's "
             "full on the volume once published, never read from L3; the copy serves it as it held it meanwhile",
@@ -3617,10 +4913,21 @@ class CopyFollower:
             self._say_full_reach(table, after)
         else:
             named = self._named_states(table, state) if name_states else None
+            if named is not None and state.files_heard:
+                # the changes it held by file name are forgotten with its keys: their states are reloaded too, the
+                # whole table when one names none (decision 58)
+                by_file = [entry.states for entry in state.files_heard.values()]
+                named = (
+                    None
+                    if any(states is None for states in by_file)
+                    else named.union(*(states for states in by_file if states is not None))
+                )
             if named is not None:
                 # the states what is forgotten touched: those named now, and those its keys name, found in the worker
                 # before the full is looked for (_judge_held_states). The batches are references, never copied
                 after = replace(after, scopes=named, judge=state.heard or None)
+            # every reason of the wait standing joins it, so it keeps every policy that wait had (merged_wait)
+            after = merged_wait(waiting, after, keep=False)
             # what was heard of the table the reset replaced is forgotten with its whole read, partitions and prefixes
             self._put(table, replace(state.covered_by_whole(None), cleared=(), full_after=after))
             self._say_full_reach(table, after)
@@ -3629,22 +4936,22 @@ class CopyFollower:
         self._look_for_full(table, why)
 
     @staticmethod
-    def _told_again(waiting: _FullAfter | None, after: _FullAfter, *, keep: bool) -> bool:
+    def _told_again(waiting: FullWait | None, after: FullWait, *, keep: bool) -> bool:
         """whether ``after``, a wait with no token, is a reset the copy already waits for at its token: the table waits
-        for a full at a reset of the same kind, and the new wait's bar (the newest generation heard) is at or before
+        for a full at a reset of the same kind (among the reasons that joined its wait), and the new wait's bar (the newest generation heard) is at or before
         that reset, so the reset it tells is that one or an older one. A newer reset's record names its own token and
         raises the bar as before.
 
         :param waiting: the wait the table holds, None when none
-        :ptype waiting: _FullAfter | None
+        :ptype waiting: FullWait | None
         :param after: the wait asked now
-        :ptype after: _FullAfter
+        :ptype after: FullWait
         :param keep: whether the wait asked now keeps what was heard (a lost file's, never a reset's)
         :ptype keep: bool
         :return: whether the wait asked now changes nothing
         :rtype: bool
         """
-        if keep or after.inclusive or waiting is None or not waiting.inclusive or waiting.why != after.why:
+        if keep or after.inclusive or waiting is None or not waiting.inclusive or after.why not in waiting.reasons:
             return False
         if waiting.token is None or after.token is None:
             return False
@@ -3656,7 +4963,8 @@ class CopyFollower:
         L3, by the change notes or whole (decision 28 of the delta-files design: the writer recovers the table with
         one recovery delta folded into its full, and publishes it). The copy waits for a full holding the table under
         the incarnation of the log it reads now and past its mark, then reloads the table alone from it
-        (:meth:`_reload_from_volume`) and walks the log from the full's version. Unlike a reset, nothing the copy heard
+        (:meth:`_reload_from_volume`): only the parts it does not already hold as they are, those the recovery folded
+        again (:meth:`_recovered_parts_moved`), and walks the log from the full's version. Unlike a reset, nothing the copy heard
         is of a table that was replaced: what it heard and had not applied is held, and put back over the full, less
         what the full already holds. The copy keeps serving the table as it held it, and keeps following every other
         table.
@@ -3670,67 +4978,122 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
-        incarnation = token.rpartition(":")[0]
-        after = _FullAfter(
-            why="lost epoch log",
-            token=self._registry.generation_marks.recorded(table),
-            inclusive=False,
-            incarnation=incarnation,
-        )
+        after = self._recovery_wait(table, reason, token)
         log.warning(
             "the epoch log of a followed table that opts in to delta files cannot be walked from the copy's mark: it is "
             "reloaded from the writer's recovered full on the volume once published, never read from L3; the copy "
             "serves it as it held it meanwhile",
             extra={"extra_data": {"table": table, "reason": reason, "read": token, "full_after": after.token}},
         )
-        self._count_reload(table, after.why)
+        # counted once its reload lands, as what it reloaded (_count_recovered): only then is it known
         # a stage is put back as the keys it held, which are held with the rest of what was heard
         self._forget_tables_now([table])
         self._put(table, replace(self._states[table], whole=None, full_after=after))
         self._say_full_reach(table, after)
         self._look_for_full(table, after.why)
 
-    def _count_reload(self, table: str, why: _ReloadWhy) -> None:
+    def _recovery_wait(self, table: str, reason: str, token: str) -> FullWait:
+        """the full a table whose log the copy cannot walk (``reason``) waits for: under the incarnation of the log it
+        reads now, past its mark; for a restored log's record (``restored``), at or past that record's epoch.
+
+        Why the record's epoch for ``restored`` and not the mark: the mark stops just before the record, so a full past
+        the mark but before the record would be taken, its version adopted, and the next walk would meet the record
+        again. A full at or past it holds every row the record brackets; the walk from its version starts after it.
+        The why is the lost log's, so the copy asks the writer for its recovery once a wait (``asks_recovery``).
+
+        :param table: the table
+        :ptype table: str
+        :param reason: the registry's behind reason, one of :data:`_LOG_LOST`
+        :ptype reason: str
+        :param token: the table's generation as read now, under the log the copy reads
+        :ptype token: str
+        :return: the wait
+        :rtype: FullWait
+        """
+        restored = self._registry.restored_epoch(table) if reason == "restored" else None
+        if restored is not None:
+            return FullWait(
+                why="lost epoch log", token=restored, inclusive=True, incarnation=restored.rpartition(":")[0]
+            )
+        return FullWait(
+            why="lost epoch log",
+            token=self._registry.generation_marks.recorded(table),
+            inclusive=False,
+            incarnation=token.rpartition(":")[0],
+        )
+
+    def _count_recovered(self, table: str, entry: FullTable, moved: frozenset[str] | None, after: FullWait) -> None:
+        """count a lost log's reload once it landed, as what it reloaded (``collection_whole_reloads_total``): ``lost_log``
+        when it reloaded every part of the recovered full, ``lost_log_parts`` when only some (their number said at
+        WARNING), nothing when none (the copy held every part as it is). Why (2026-12-03): counted as the wait
+        began, every such reload said ``lost_log``, though it reloaded only the parts the recovery moved, or none.
+
+        :param table: the table
+        :ptype table: str
+        :param entry: the recovered full's entry of the table
+        :ptype entry: FullTable
+        :param moved: the states reloaded (:meth:`_recovered_parts_moved`); None for every one
+        :ptype moved: frozenset[str] | None
+        :param after: the wait it ended: counted once under each of its reasons in
+            :data:`~threetears.core.collections.copy_full_wait.RECOVERED_WHYS` (a full past a whole-table note counts
+            ``notes_whole`` and ``notes_whole_parts`` the same way), so a reload both waited for is seen
+            under both
+        :ptype after: FullWait
+        :return: nothing
+        :rtype: None
+        """
+        parts = len(entry.parts) if moved is None else sum(1 for part in entry.parts if part.scope in moved)
+        if not parts and moved is not None:
+            return
+        for why in sorted(after.reasons & RECOVERED_WHYS):
+            whole, some = (NOTES_WHOLE, NOTES_WHOLE_PARTS) if why == "notes_whole" else (LOST_LOG, LOST_LOG_PARTS)
+            if parts == len(entry.parts):
+                WHOLE_RELOADS.count(whole, table=table)
+            else:
+                WHOLE_RELOADS.count(some, detail={"parts": parts, "of": len(entry.parts)}, table=table)
+
+    def _count_reload(self, table: str, why: ReloadWhy) -> None:
         """count the whole reload a wait for ``table``'s full makes (``collection_whole_reloads_total``), said at
         WARNING for a recovery (Pace, 2026-11-26: a recovery reload is never silent, and a replay fails on one).
 
-        Counted as the wait begins, so a reload still waiting when a replay ends is seen. One count a reload: a why
+        Counted as the wait begins, so a reload still waiting when a replay ends is seen; a lost log's is counted only
+        once it lands, as what it reloaded (:meth:`_count_recovered`). One count a reload: a why
         joining a wait already counted under the same why (a second lost file, a second reset) is the same reload; one
         of another kind (a lost file while a reset waits) counts too. Before the wait is recorded
         (:attr:`_TableState.full_after`).
 
         :param table: the table
         :ptype table: str
-        :param why: what it waits for (:attr:`_FullAfter.why`)
-        :ptype why: _ReloadWhy
+        :param why: what it waits for (:attr:`FullWait.why`)
+        :ptype why: ReloadWhy
         :return: nothing
         :rtype: None
         """
-        counted = _counted_why(why)
+        counted = FullWait(why=why, token=None, inclusive=False).counted
         waiting = self._states[table].full_after
-        if waiting is None or _counted_why(waiting.why) != counted:
-            WHOLE_RELOADS.count(counted, table=table)
+        for label in sorted(counted if waiting is None else counted - waiting.counted):
+            WHOLE_RELOADS.count(label, table=table)
 
-    def _set_full_after(self, table: str, after: _FullAfter | None) -> None:
+    def _set_full_after(self, table: str, after: FullWait | None) -> None:
         """record the full ``table`` waits for (None: it waits no more), and say in the status which states it reaches.
 
         :param table: the table
         :ptype table: str
         :param after: the full it waits for, or None
-        :ptype after: _FullAfter | None
+        :ptype after: FullWait | None
         :return: nothing
         :rtype: None
         """
         self._put(table, replace(self._states[table], full_after=after))
         self._say_full_reach(table, after)
 
-    def _say_full_reach(self, table: str, after: _FullAfter | None) -> None:
+    def _say_full_reach(self, table: str, after: FullWait | None) -> None:
         """say in the status which states the full ``table`` waits for reaches (None: it waits for none).
 
         :param table: the table
         :ptype table: str
         :param after: the full it waits for, or None
-        :ptype after: _FullAfter | None
+        :ptype after: FullWait | None
         :return: nothing
         :rtype: None
         """
@@ -3768,8 +5131,9 @@ class CopyFollower:
     def _recovers_from_volume(self, table: str, reason: str, token: str | None) -> bool:
         """whether ``table``, whose log the registry cannot walk (``reason``), waits for a full rather than counting
         behind: a table that opts in to delta files and starts from the volume does (:meth:`_wait_for_recovery`), once
-        a generation names the log it reads now; one already waiting goes on waiting, for a full of the log it reads
-        now (:meth:`_wait_under_log_read_now`).
+        a generation names the log it reads now; one already waiting goes on waiting, unless its wait needs a full of
+        an incarnation the log is no longer under (:meth:`~threetears.core.collections.copy_full_wait.FullWait.ended_by_lost_log`):
+        the lost log's wait replaces it.
 
         :param table: the table
         :ptype table: str
@@ -3782,64 +5146,20 @@ class CopyFollower:
         """
         if self._fulls is None or table not in self._fulls.tables:
             return False
-        if self._states[table].full_after is not None:
-            if token is not None:
-                self._wait_under_log_read_now(table, reason, token)
+        waiting = self._states[table].full_after
+        if waiting is not None and not waiting.ended_by_lost_log(token):
+            if reason == "restored" and token is not None:
+                # a wait standing (a lost log's, before the restore was labelled) may end at a full before the restored
+                # record, whose version, adopted, walks into the record again: its bar is raised to the record's
+                # (never lowered: merged_wait), and the writer is asked again, once
+                merged = merged_wait(waiting, self._recovery_wait(table, reason, token), keep=True)
+                if merged != waiting:
+                    self._set_full_after(table, merged)
             return True
         if token is None:
             return False  # no generation names the log read now: nothing to wait for yet; behind, as before
         self._wait_for_recovery(table, reason, token)
         return True
-
-    def _wait_under_log_read_now(self, table: str, reason: str, token: str) -> None:
-        """a table already waiting for a full whose log is now read under another incarnation than its wait's bar
-        (``token``'s): the wait becomes the writer's recovery of a lost log under the incarnation read now, for the
-        whole table, keeping what it heard (:meth:`_wait_for_recovery`). A wait already under that incarnation, or one
-        any full meets (no bar), stays as it is.
-
-        WHY (2026-12-05): a table waiting after a missing record (or a reset, a lost file, any wait) held a bar of the
-        log it read then. Once that log was replaced, every full the writer publishes is under the new incarnation, and
-        a bar of the old one is never met by it: "not yet under incarnation" a lost log's wait, "of another incarnation"
-        any other's. The table waited for ever and served its old rows. Under the incarnation read now, a bar of the
-        old log is met by any full of the new one, which holds the table past everything the old log held. The reach
-        is the whole table: the records of the lost log the copy never walked may have touched any state, so a wait
-        for some states' parts would leave the rest of what it missed unapplied.
-
-        :param table: the table
-        :ptype table: str
-        :param reason: the registry's behind reason, one of :data:`_LOG_LOST`
-        :ptype reason: str
-        :param token: the table's generation as read now
-        :ptype token: str
-        :return: nothing
-        :rtype: None
-        """
-        waiting = self._states[table].full_after
-        if waiting is None:
-            return
-        bar = split_generation_token(waiting.token) if waiting.token is not None else None
-        held = waiting.incarnation if waiting.incarnation is not None else (bar[0] if bar is not None else None)
-        incarnation = token.rpartition(":")[0]
-        if held is None or held == incarnation:
-            return
-        after = replace(waiting, why="lost epoch log", incarnation=incarnation, scopes=None, judge=None)
-        log.warning(
-            "a followed table waiting for a full has its epoch log read under another incarnation: it waits for the "
-            "writer's recovered full under the incarnation read now, never read from L3",
-            extra={
-                "extra_data": {
-                    "table": table,
-                    "reason": reason,
-                    "read": token,
-                    "was": waiting.why,
-                    "incarnation_was": held,
-                    "full_after": after.token,
-                }
-            },
-        )
-        self._count_reload(table, after.why)
-        self._set_full_after(table, after)
-        self._look_for_full(table, after.why)
 
     async def _caught_up_from_list(self, table: str, token: str, reason: str) -> tuple[bool, str | None]:
         """catch an aged-out table up from the durable list of its records
@@ -3908,6 +5228,67 @@ class CopyFollower:
         ):
             self._put(table, replace(state, listed=frozen()))
 
+    def _waits_out_whole_notes(self, table: str, token: str | None) -> bool:
+        """whether ``table``, behind with change notes that name a whole-table write (``notes_whole``), waits for a
+        full rather than counting behind: a table that starts from the volume does (:meth:`_wait_for_whole_notes`),
+        once a generation was read; one already waiting goes on waiting. Any other stays behind, as before.
+
+        :param table: the table
+        :ptype table: str
+        :param token: the table's generation as read this pass, None when its store holds none
+        :ptype token: str | None
+        :return: whether it waits for a full
+        :rtype: bool
+        """
+        if self._fulls is None or table not in self._fulls.tables:
+            return False
+        if self._states[table].full_after is not None:
+            return True
+        if token is None:
+            return False
+        self._wait_for_whole_notes(table, token)
+        return True
+
+    def _wait_for_whole_notes(self, table: str, token: str) -> None:
+        """the copy is behind on an opted-in table, and the change notes since it was last current name a whole-table
+        write whose reach they cannot say (``notes_whole``): every commit up to ``token``, the generation
+        it read this pass, may have changed what is unknown. Never read from L3: the copy waits for a full holding the
+        table at or past ``token`` (``inclusive``), asks the writer to fold every state of it to there
+        (:meth:`_ask_for_states`), and reloads the table alone from it (:meth:`_reload_from_volume`): only the parts it
+        does not already hold as they are (:meth:`_recovered_parts_moved`), its mark the full's, from which the next
+        catch-up walks the log and ends the behind. What it heard and had not applied is held, and put back over the
+        full, less what the full already holds. The copy keeps serving the table as it held it, and keeps following
+        every other table.
+
+        Why: the copy's mark does not move while behind, so every pass got the same answer and only a restart or a
+        reload ever ended it. Why ``token`` and not the copy's mark (as a lost log's wait): a full past the mark but
+        before the whole note would be taken, its version adopted, and the walk would meet the same hole again.
+
+        Why no incarnation (:attr:`FullWait.incarnation`): with one, a change heard of a newer incarnation while it
+        waits would be judged held by a full of this one and dropped; a lost log replaces this wait instead
+        (:meth:`~threetears.core.collections.copy_full_wait.FullWait.ended_by_lost_log`).
+
+        :param table: the table
+        :ptype table: str
+        :param token: the table's generation as read this pass
+        :ptype token: str
+        :return: nothing
+        :rtype: None
+        """
+        after = FullWait(why="notes_whole", token=token, inclusive=True)
+        log.warning(
+            "a followed table that opts in to delta files is behind, and its change notes name a whole-table write: it "
+            "is reloaded from the writer's full at or past the generation read, never from L3; the copy serves it as "
+            "it held it meanwhile",
+            extra={"extra_data": {"table": table, "full_after": token}},
+        )
+        # counted once its reload lands, as what it reloaded (_count_recovered); a stage is put back as the keys it
+        # held, which are held with the rest of what was heard
+        self._forget_tables_now([table])
+        self._put(table, replace(self._states[table], whole=None, full_after=after))
+        self._say_full_reach(table, after)
+        self._look_for_full(table, after.why)
+
     async def _reload_when_published(self, table: str) -> None:
         """look for a full holding ``table`` at or past its reset every ``poll_seconds`` until one is published, then
         hand it to the owner to reload the table from it; the status says why each look found none. Nothing reads L3
@@ -3921,8 +5302,12 @@ class CopyFollower:
         fulls = self._fulls
         if fulls is None:
             return  # only a follower starting from the volume waits for a full
+        #: failed looks in a row: each waits longer before the next (doubling from the first of ``retry_waits`` to the
+        #: longest); a look that finds no full yet keeps the volume's own pace
+        failed = 0
 
         async def looked() -> bool:
+            nonlocal failed
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
             try:
@@ -3947,17 +5332,25 @@ class CopyFollower:
                 if not done:
                     await self._ask_for_states(table)
                     await self._ask_for_recovery(table)
+                failed = 0
                 return done
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - one failed look leaves the copy as it was; the next looks again
                 contain(exc, log=log, what="a copy follower could not reload a waiting table from the volume's full")
-                short = f"the reload failed ({type(exc).__name__}: {exc}); looking again"
+                failed += 1
+                first, longest = self._retry_waits
+                pause = min(longest, max(first, fulls.poll_seconds) * 2 ** (failed - 1))
+                short = f"the reload failed ({type(exc).__name__}: {exc}); looking again in {pause:g} s"
             async with self._lock:
                 await self._drained()
                 if self._states[table].full_after is None:
                     return True
                 self._say_short_of_full(table, short)
+            # Why (2026-12-03): a reload that failed (a volume error, a part missing, a failed swap) was
+            # tried again every poll_seconds (1 s) with no backoff, each try staging the table or its states from the
+            # volume again
+            await asyncio.sleep(pause)
             return False
 
         # the platform's never-give-up loop (threetears.observe), at the volume's own pace: a look every poll_seconds
@@ -4024,10 +5417,18 @@ class CopyFollower:
             contain(exc, log=log, what="a copy could not say it is done with a full; its next beat says so")
 
     async def _reload_from_volume(self, table: str, fulls: VolumeFulls, manifest: FullManifest | None) -> bool:
-        """reload ``table`` alone from ``manifest`` in its own change: its parts staged beside the copy and applied in
-        place of the table the reset replaced, its mark taken as the full's oldest version (the next pass walks the log
-        from there, applying each later epoch from its file), and what was heard of it while it waited judged against
-        the full: only the changes the full does not hold are kept, to be applied over it.
+        """reload ``table`` alone from ``manifest``: its parts staged beside the copy and applied in place of the table
+        the reset replaced, its mark taken as the full's oldest version (the next pass walks the log from there,
+        applying each later epoch from its file), and what was heard of it while it waited judged against the full:
+        only the changes the full does not hold are kept, to be applied over it.
+
+        **A reload of some states goes in groups**, not in one change: each group's parts hold at most
+        :data:`START_SEGMENT_ROWS` rows (a state larger alone is a group of its own), each state whole in one group.
+        Between groups the wait stands, narrowed to the states left, so a state not yet reloaded is served as the copy
+        held it (stale, never missing). Why (2026-12-05): 51 states, 5.7 M rows, as one change killed the 5 GiB apply
+        worker. The next group goes on only under the wait the last group's swap put: a message that swap's drain took
+        may replace it (a reset), and the groups left were staged from a full judged against the old wait. A replaced
+        wait is left for the next look to judge with its own full.
 
         **Staged outside the pass lock; only the swap holds it** (decision 52 of ``docs/design-pod-delta-files.md``). The
         parts are read off the volume and staged (:func:`_reload_stage`), and a backend that prepares a change
@@ -4037,8 +5438,10 @@ class CopyFollower:
         with no reload between, a median 9.4 s and up to 45 s with one; big reloads held it a median 12.6 s, up to
         25 s). The table is safe to stage beside the passes: while it waits for its full
         (:attr:`_TableState.full_after`) no pass takes anything of it (:meth:`_take`), so what is heard of it meanwhile
-        stays held in order, and no pass's sweep drops the reload's stage (:meth:`_stage`). The lock is taken again only
-        to judge and swap.
+        stays held (by file name, decision 58), and no pass's sweep drops the reload's stage (:meth:`_stage`). The lock
+        is taken again only to judge and swap. Once the wait ends, the changes held by file name that the full holds are
+        let go unread, and the rest are read back as keys from their files a pass's bound at a time
+        (:meth:`_files_landed`, :meth:`_take_held_files`).
 
         Every message that arrived while the full staged is judged before the swap: a second reset raises the bar,
         so this full is no longer the one awaited and its stages are dropped, never applied (decision 37: a stale
@@ -4064,89 +5467,158 @@ class CopyFollower:
             # the states a covered or lost file's commit wrote, named complete, or those a wait past the held cap
             # forgot: only their parts are loaded (decision 54 (c)), and only they are judged; None: the table whole
             states = _reload_states(self._tables[table], after.scopes)
+            if states is not None and not states:
+                # its states are known, and none: nothing to reload, nothing read off the volume; what it held by file
+                # name (decision 58) stays held, its files read a pass at a time (_take_held_files)
+                self._reloaded_nothing(table)
+                return True
             short = after.short_of(table, manifest, states)
             if short is not None:
                 self._say_short_of_full(table, short)
                 return False
+            # a lost log's recovered full: only the parts the copy does not already hold as they are are loaded;
+            # None: every part
+            # a full past a whole-table note likewise
+            entry = manifest.tables[table] if after.reloads_moved_parts and manifest is not None else None
+            moved = self._recovered_parts_moved(table, entry) if entry is not None and states is None else None
+            if moved is not None:
+                states = moved
             await self._forget_tables([])  # the stage the reset forgot, among any others
+        if entry is not None and moved is not None and not moved:
+            # every part of the recovered full is one the copy holds as it is: nothing is read off the volume
+            assert manifest is not None  # noqa: S101 -- entry is the manifest's
+            async with self._lock:
+                _, done = await self._swap_in_full(
+                    table,
+                    StagedFull(manifest=manifest.name, versions={}, marks={}, changes=[], rows=0),
+                    after,
+                    entry=entry,
+                    states=moved,
+                )
+            self._poked.set()
+            return done
         one = VolumeFulls(fulls.root, [fulls.tables[table]], poll_seconds=fulls.poll_seconds)
-        # outside the lock: the parts read off the volume and staged, and the backend's heavy work done
-        try:
+        # a reload of some states is staged and applied a group at a time, each group's parts holding at most
+        # START_SEGMENT_ROWS rows by the manifest (a state larger alone is a group of its own), each state whole in one
+        # group: a state not yet reloaded keeps what the copy holds, stale but never missing, and the wait, narrowed to
+        # the states left after each group, stands until the last lands (_swap_in_states). A group that fails leaves the
+        # wait as it stands, so the next look reloads only the states left. Why (2026-12-05, run 3 of a reports pod back
+        # filling lsf_projections from a real warehouse): past its held cap a copy reloaded 51 states, 5,706,290 rows, as
+        # one change; its apply worker passed 5.0 GiB of private memory and died twice (ApplyWorkerDied), and the pod ran
+        # out of memory. The same reload had peaked at 1.8 GB private at 0.85 M rows and 3.35 GB at 1.5 M (1.5-1.8 KB a
+        # row of the change), so a group of START_SEGMENT_ROWS holds some 0.4-0.5 GB. A state over the bound is still
+        # one change of its own size: cutting it by run is not done here (a state applied in pieces would be served
+        # partly reloaded)
+        groups: tuple[frozenset[str] | None, ...] = (states,)
+        if entry is None and states is not None and manifest is not None and table in manifest.tables:
+            groups = state_groups(manifest.tables[table], states, START_SEGMENT_ROWS)
+        done = False
+        for states in groups:
+            # outside the lock: the parts read off the volume and staged, and the backend's heavy work done
             try:
-                # a table staged whole is staged as the recovery it is: its apply empties the table under that
-                # declaration (DuckDBBackend.apply_staged), the one this reload's call is declared under (looked)
-                found = await one.stage(
-                    self._backend,
-                    manifest=manifest,
-                    stage_name=_reload_stage,
-                    states=states,
-                    reads=self._copy,
-                    whole_kind="recovery",
-                )
-            except StatesNotSplitError as exc:
-                # NOSILENT: a full whose parts are not split by state is loaded whole, as before, said in the log
-                log.warning(
-                    "a copy's table waiting for a covered or lost delta file is reloaded whole: its full is not split "
-                    "by state",
-                    extra={"extra_data": {"table": table, "states": len(states or ()), "why": str(exc)}},
-                )
+                try:
+                    # a table staged whole is staged as the recovery it is: its apply empties the table under
+                    # that declaration (DuckDBBackend.apply_staged), the one this reload's call is declared under
+                    # (looked)
+                    found = await one.stage(
+                        self._backend,
+                        manifest=manifest,
+                        stage_name=_reload_stage,
+                        states=states,
+                        reads=self._copy,
+                        whole_kind="recovery",
+                    )
+                except StatesNotSplitError as exc:
+                    # NOSILENT: a full whose parts are not split by state is loaded whole, as before, said in the
+                    # log
+                    log.warning(
+                        "a copy's table waiting for a covered or lost delta file is reloaded whole: its full is not "
+                        "split by state",
+                        extra={"extra_data": {"table": table, "states": len(states or ()), "why": str(exc)}},
+                    )
+                    async with self._lock:
+                        await self._drained()
+                        waiting = self._states[table].full_after
+                        if waiting is not after:
+                            return waiting is None
+                        after = replace(after, scopes=None)
+                        self._set_full_after(table, after)
+                    states = moved = None
+                    found = await one.stage(
+                        self._backend, manifest=manifest, stage_name=_reload_stage, whole_kind="recovery"
+                    )
+            except FileNotFoundError as exc:
+                # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
                 async with self._lock:
-                    await self._drained()
-                    waiting = self._states[table].full_after
-                    if waiting is not after:
-                        return waiting is None
-                    after = replace(after, scopes=None)
-                    self._set_full_after(table, after)
-                states = None
-                found = await one.stage(
-                    self._backend, manifest=manifest, stage_name=_reload_stage, whole_kind="recovery"
+                    self._say_short_of_full(
+                        table, f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                    )
+                return False
+            if isinstance(found, FullAbsent):
+                async with self._lock:
+                    self._say_short_of_full(table, found.reason)
+                return False
+            swapped = False
+            standing: FullWait | None = None  # the wait the next group is judged against; None: no next group
+            try:
+                if isinstance(self._backend, PreparesStaged):
+                    await self._backend.prepare_staged(found.changes)
+                async with self._lock:
+                    if entry is not None:
+                        # a lost log's recovery: the table's mark and every state's version are the full's, as a
+                        # whole reload's, whether every part was loaded or only those the copy did not hold
+                        swapped, done = await self._swap_in_full(table, found, after, entry=entry, states=moved)
+                        if swapped:
+                            self._count_recovered(table, entry, moved, after)
+                    elif states is None:
+                        swapped, done = await self._swap_in_full(table, found, after)
+                    else:
+                        swapped, done, put = await self._swap_in_states(table, found, after, states)
+                        # the next group goes on only under the wait this swap put: a message its drain took may have
+                        # replaced it (a reset, a keeping wait past the full), and the groups left are staged from a
+                        # full judged against the old one. That wait is left for the next look to judge with its own
+                        # full (the poke below)
+                        standing = put if self._states[table].full_after is put else None
+            finally:
+                if not swapped:
+                    # a stale full (reset again meanwhile), or a failed prepare or swap: its stages are never
+                    # applied, the keys a reload of some states staged as well as its rows
+                    await asyncio.to_thread(
+                        self._backend.drop_stage,
+                        *(stage for change in found.changes for stage in (change.rows, change.keys) if stage),
+                    )
+            if swapped and table in self._backfill:
+                # the reload loaded the table (or these states) whole from a newer full: nothing of it is left to back
+                # fill
+                plan = self._backfill[table]
+                rest = (
+                    plan.slice(0, 0)
+                    if states is None
+                    else plan.filter(
+                        pc.invert(pc.is_in(plan.column("scope"), value_set=pa.array(sorted(states), pa.string())))
+                    )
                 )
-        except FileNotFoundError as exc:
-            # NOSILENT: a newer full swept a part this one names; said in the status, looked for again
-            async with self._lock:
-                self._say_short_of_full(
-                    table, f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                others = [(name, held) for name, held in self._backfill.items() if name != table]
+                self._backfill = frozen([*others, (table, rest)] if rest.num_rows else others)
+            if swapped:
+                # and nothing of it is left waiting for the writer to cut a part (decision 57)
+                self._set_range_waits(
+                    frozen(
+                        (key, lost)
+                        for key, lost in self._range_waits.items()
+                        if key[0] != table or (states is not None and key[1] not in states)
+                    )
                 )
-            return False
-        if isinstance(found, FullAbsent):
-            async with self._lock:
-                self._say_short_of_full(table, found.reason)
-            return False
-        swapped = False
-        try:
-            if isinstance(self._backend, PreparesStaged):
-                await self._backend.prepare_staged(found.changes)
-            async with self._lock:
-                if states is None:
-                    swapped, done = await self._swap_in_full(table, found, after)
-                else:
-                    swapped, done = await self._swap_in_states(table, found, after, states)
-        finally:
-            if not swapped:
-                # a stale full (reset again meanwhile), or a failed prepare or swap: its stages are never applied,
-                # the keys a reload of some states staged as well as its rows
-                await asyncio.to_thread(
-                    self._backend.drop_stage,
-                    *(stage for change in found.changes for stage in (change.rows, change.keys) if stage),
-                )
-        if swapped and table in self._backfill:
-            # the reload loaded the table (or these states) whole from a newer full: nothing of it is left to back fill
-            plan = self._backfill[table]
-            rest = (
-                plan.slice(0, 0)
-                if states is None
-                else plan.filter(
-                    pc.invert(pc.is_in(plan.column("scope"), value_set=pa.array(sorted(states), pa.string())))
-                )
-            )
-            others = [(name, held) for name, held in self._backfill.items() if name != table]
-            self._backfill = frozen([*others, (table, rest)] if rest.num_rows else others)
+            if not swapped or standing is None:
+                break
+            # the next group is judged against the wait the last put, narrowed to the states left
+            after = standing
         self._poked.set()
         return done
 
     async def _judge_held_states(self, table: str) -> None:
         """name, in the copy's worker process, the states the keys a wait past the held cap forgot touch
-        (:attr:`_FullAfter.judge`), and add them to the states it reloads: until then it holds every state. A wait
+        (:attr:`FullWait.judge`), and add them to the states it reloads: until then it holds every state. A wait
         ended or replaced meanwhile is left as it is (a stale result is discarded, decision 37).
 
         Why the worker: the forgotten keys number past :data:`HELD_WHILE_WAITING_CAP` (539,090 in cobalt prod,
@@ -4182,6 +5654,10 @@ class CopyFollower:
         (:meth:`_held_past_cap`). Asked at every look until the full is reloaded; a writer older than 0.96.1 answers as
         for a full it holds, and the copy asks again. Never L3.
 
+        A wait past a whole-table note (``notes_whole``, :meth:`_wait_for_whole_notes`) asks the same for every state,
+        at the generation it waits for: the fold marks a part current only once it is asked or quiet, so the full at or
+        past that generation may otherwise never come.
+
         :param table: the table
         :ptype table: str
         :return: nothing
@@ -4189,7 +5665,7 @@ class CopyFollower:
         """
         asks = self._recreate
         after = self._states[table].full_after
-        if not isinstance(asks, _StatesRecreate) or after is None or after.why != "held_past_cap":
+        if not isinstance(asks, _StatesRecreate) or after is None or not after.asks_states:
             return
         if after.judge is not None or after.token is None:
             return  # its states are named first (_judge_held_states)
@@ -4197,15 +5673,27 @@ class CopyFollower:
         # writer is asked to fold every state of it now. Why (0.96.2, cobalt prod 2026-12-01 09:23): such a wait asked
         # for nothing, the writer's loads had nothing new to write, its fold never published the table, and the copy
         # waited with every scope held: every report answered empty for over ten minutes
-        states = _reload_states(self._tables[table], after.scopes) or frozenset({EVERY_STATE})
+        reach = _reload_states(self._tables[table], after.scopes)
+        if reach is not None and not reach:
+            return  # its states are known, and none: no full is waited for (_reloaded_nothing), nothing asked
+        states = frozenset({EVERY_STATE}) if reach is None else reach
         answer = await asks.full_of_states(table, states, after.token)
         _FULL_ASKS.labels(table=table, outcome=recreate_answer(answer).outcome.value).inc()
         # read and replaced after the ask, with no await between: the writer's last answer, logged only when it changes
         if answer != self._states_asked.get(table):
             self._states_asked = with_entry(self._states_asked, table, answer)
             log.warning(
-                "a copy waiting for the full of the states it held past its cap asked the writer to fold them",
-                extra={"extra_data": {"table": table, "states": len(states), "at": after.token, "answer": answer}},
+                "a copy waiting for the full of some states of a table (held past its cap, or past a whole-table note "
+                "in its change notes) asked the writer to fold them",
+                extra={
+                    "extra_data": {
+                        "table": table,
+                        "why": after.why,
+                        "states": len(states),
+                        "at": after.token,
+                        "answer": answer,
+                    }
+                },
             )
 
     async def _ask_for_recovery(self, table: str) -> None:
@@ -4226,7 +5714,7 @@ class CopyFollower:
         """
         asks = self._recreate
         after = self._states[table].full_after
-        if not isinstance(asks, _FullRecreate) or after is None or after.why != "lost epoch log":
+        if not isinstance(asks, _FullRecreate) or after is None or not after.asks_recovery:
             return
         if self._recovery_asked.get(table) == after:
             return
@@ -4239,7 +5727,7 @@ class CopyFollower:
             extra={"extra_data": {"table": table, "full_after": after.token, "answer": answer}},
         )
 
-    async def _past_floor(self, table: FollowedTable, batches: Sequence[Any], floor: str, after: _FullAfter) -> Any:
+    async def _past_floor(self, table: FollowedTable, batches: Sequence[Any], floor: str, after: FullWait) -> Any:
         """the keys heard of a table while it waited, at the epochs the full it reloaded from does not hold: applied
         again over the full, an older change would undo a newer one the full holds (a row changed twice, the second in
         a record the copy never read). A key heard with no epoch is kept
@@ -4256,7 +5744,7 @@ class CopyFollower:
         :param floor: the full's version of the table (its oldest)
         :ptype floor: str
         :param after: what the table waited for
-        :ptype after: _FullAfter
+        :ptype after: FullWait
         :return: the keys at the epochs it does not hold, one batch
         :rtype: pyarrow.Table
         """
@@ -4289,7 +5777,7 @@ class CopyFollower:
         :ptype batches: Sequence[pyarrow.Table]
         :param versions: each reloaded state's version (scope -> its part's, :attr:`StagedFull.versions`)
         :ptype versions: Mapping[str | None, str]
-        :param incarnation: after a lost log, the incarnation the copy reads now (:attr:`_FullAfter.incarnation`); None
+        :param incarnation: after a lost log, the incarnation the copy reads now (:attr:`FullWait.incarnation`); None
             otherwise
         :ptype incarnation: str | None
         :return: the keys kept, one batch
@@ -4307,6 +5795,1138 @@ class CopyFollower:
                 incarnation,
             )
         )
+
+    def _files_landed(
+        self,
+        state: _TableState,
+        *,
+        floor: tuple[str, int] | None,
+        versions: Mapping[str | None, str] | None,
+        incarnation: str | None,
+        by_state: bool,
+    ) -> _TableState:
+        """``state`` once its table's wait for a full lands, as to the changes it holds by file name (decision 58): an
+        epoch the full holds (:func:`_held_by_reload`) is let go unread, one judgment an epoch, never a key, nothing
+        read; every other stays held by name, its file read a pass at a time (:meth:`_take_held_files`), its keys judged
+        then by the states reloaded (``by_state``). Once none is held, the keys heard with no epoch meanwhile are heard.
+        Nothing here grows with the keys held: the landing is one pass over the epochs.
+
+        :param state: the table's, the wait ended
+        :ptype state: _TableState
+        :param floor: the full's floor, split; None when not judged by it
+        :ptype floor: tuple[str, int] | None
+        :param versions: each reloaded state's version; None when none was reloaded
+        :ptype versions: Mapping[str | None, str] | None
+        :param incarnation: after a lost log, the incarnation the copy reads now; None otherwise
+        :ptype incarnation: str | None
+        :param by_state: whether the keys read later are judged by ``versions`` (a reload of some states)
+        :ptype by_state: bool
+        :return: the next state
+        :rtype: _TableState
+        """
+        held = [
+            epoch
+            for epoch, entry in state.files_heard.items()
+            if _held_by_reload(epoch, entry.states, floor, versions, incarnation)
+        ]
+        files = without_entries(state.files_heard, held) if held else state.files_heard
+        judge = state.files_judge
+        if files and by_state and versions:
+            # a later landing's versions over an earlier one's: each is a part the copy holds now
+            had = judge.versions if judge is not None else frozen()
+            judge = _FilesJudge(versions=with_entries(had, versions), incarnation=incarnation, by_state=True)
+        elif files and judge is not None:
+            judge = replace(judge, incarnation=incarnation)
+        return _files_settled(replace(state, files_heard=files, files_judge=judge))
+
+    async def _take_held_files(
+        self,
+        held: frozenset[str],
+        *,
+        writing: bool,
+        bars: Mapping[str, str | None] = _NO_BARS,
+        bounds: Mapping[str, int] = _NO_BOUNDS,
+        before: Mapping[str, frozenset[str]] | None = None,
+        unscoped: int | None = None,
+    ) -> _FinishedTake:
+        """as the owner (under the pass lock), turn the changes the tables hold by file name (decision 58 and its
+        2026-12-07 amendment: every change heard of a table on delta files) into keys heard, a pass's bound at a time.
+        When every change held fits within :data:`PASS_STAGE_KEYS` with the keys heard already, each is taken, whole
+        files, as before, and no state of one is looked up. When they do not, the pass takes whole states across every
+        table (:meth:`_bound_plan`): every change held of each state it takes, in every table, and none of any other,
+        which stays held by name, its states held back in the copy's label until a later pass takes it; a state past
+        the bound alone is taken alone when nothing else is, and the pass stages it a slice at a time as any scope past
+        the bound (:meth:`_deferred_scopes`). Each file's keys are read off the volume and judged in the copy's worker
+        process (:func:`~threetears.core.collections.copy_key_work.held_files_job`) and handed back as Arrow IPC.
+
+        A state a write in progress holds (``held``), or a load's wait holds (:meth:`_light_holds`), is left in its
+        files: its keys are never read to be put back, and the file stays held by name for those states alone until
+        the write or the wait ends (:meth:`_files_due`). When that is is not changed: as before, a held state applies
+        once the write commits or the wait reads.
+
+        Except a finished load's (order B4 of design "the copy applies finished loads under a write"): first, a state a
+        write in progress holds is taken in every change of it whose load has finished (:meth:`_finished_plan`), across
+        every table at once, and the pass then applies it as a state no write holds (the states answered). Only its
+        finished changes are read, from the files their writes saved; the running load's stay in their files.
+
+        Order B5 of the same design: a state past the pass's room alone is taken a slice of its finished changes a pass
+        and kept staged until whole (:meth:`_finished_plan`), and a table of no scope is taken in its finished changes
+        up to ``unscoped`` (:meth:`_finished_unscoped_due`), its keys staged with no state held. The batches these
+        takes add to the keys heard are staged with the states they finished free of the write (:meth:`_catch_up`),
+        and their stages are marked so (:attr:`_finished_staged`).
+
+        Why here, after the stamp is read: which states a write holds is known only then. Why left in the file (local
+        run 16, 2026-12-07): read and put back, the keys of every state an LSF load held were taken each pass, handed
+        back as reply bytes and parked behind the write as one joined batch, some 7.8-11.9M keys in the serving process
+        at the end. Why a pass at a time: run 15's table waited 17 min while some 3.8M of its rows were written, so the
+        changes held can name millions of keys; heard at once they were the same pile, only later.
+
+        :param held: the scopes the write in progress holds (empty at a settled stamp, or the scopes a commit withheld)
+        :ptype held: frozenset[str]
+        :param writing: whether a write is in progress
+        :ptype writing: bool
+        :param bars: each table's generation as read before the pass's stamp: a change past it waits for the next pass
+        :ptype bars: Mapping[str, str | None]
+        :param bounds: each held state's committed bound at the pass's stamp (:func:`_finished_bounds`); empty takes
+            nothing of a held state
+        :ptype bounds: Mapping[str, int]
+        :param before: each table's epochs held by file name before the pass's stamp was read: only those are judged
+            finished; None for none
+        :ptype before: Mapping[str, frozenset[str]] | None
+        :param unscoped: the committed bound of a table of no scope at the pass's stamp
+            (``complete_copy.unscoped_bound``); None takes nothing of one under a write
+        :ptype unscoped: int | None
+        :return: the held states this pass takes finished changes of (applied as if no write held them), the batches
+            those takes added to the keys heard (by identity), the states taken in part, and the states the take left
+            held by name for the bound (none when everything fitted): the pass holds them back as it holds back a state
+            past the bound
+        :rtype: _FinishedTake
+        """
+        # the keys heard already count against the bound: a pass's keys from files are what room they leave
+        room = PASS_STAGE_KEYS - sum(
+            batch.num_rows for state in self._states.values() if not state.waiting for batch in _unparked(state, held)
+        )
+        took = room < PASS_STAGE_KEYS
+        fixed: list[int] = []  # function-local: the batches of finished changes this take adds, by identity
+        # function-local: by table, each epoch's change record the take read, handed to the pass's stage; one an epoch
+        taken_records: dict[str, dict[str, Any]] = {}
+        ready: frozenset[str] = frozenset()
+        cut: frozenset[str] = frozenset()
+        if writing and bounds and before is not None:
+            # the states the keys heard as keys name, judged in the worker before the plan (no drain between)
+            ready, plan, cut = self._finished_plan(
+                held, bounds, before, bars, room, await self._heard_held_states(held)
+            )
+            spoiled: set[str] = set()  # function-local: the states a change of which stayed in its file, one a state
+            for name, chosen in plan.items():
+                only = {epoch: states - spoiled for epoch, states in chosen}  # function-local: one an epoch taken
+                reads = [(epoch, frozenset[str]()) for epoch, states in only.items() if states]
+                if not reads:
+                    continue
+                heard, batch, read = await self._take_files_of(name, reads, frozen(only))
+                taken_records.setdefault(name, {}).update(read)
+                if batch is not None:
+                    fixed.append(id(batch))
+                took = True
+                room -= heard
+                # a state a change of which stayed in its file (rewritten from L3, an older writer's, or not had) is
+                # not finished this pass: in every table, as one state applies whole or not at all
+                after = self._states[name].files_heard
+                for epoch, states in only.items():
+                    entry = after.get(epoch)
+                    if entry is not None and states:
+                        spoiled.update(states if entry.states is None else states & entry.states)
+            ready = ready - spoiled
+            cut = cut & ready
+        if writing and unscoped is not None and before is not None:
+            for name in sorted(self._tables):
+                whole_due = self._finished_unscoped_due(name, unscoped, before, bars)
+                if not whole_due:
+                    continue
+                # whole files while they fit the room left; the first of the pass alone past it (as below)
+                whole_fit: list[str] = []  # function-local: one an epoch taken
+                keys = 0
+                for epoch, count in whole_due:
+                    if (whole_fit or took) and keys + count > room:
+                        self._poked.due()
+                        break
+                    whole_fit.append(epoch)
+                    keys += count
+                if not whole_fit:
+                    continue
+                # taken whole, but only from a file its write saved: the worker leaves one rewritten from L3 (and every
+                # later one) in its file (held_files_job, a table of no scope taken alone)
+                heard, batch, read = await self._take_files_of(
+                    name,
+                    [(epoch, frozenset[str]()) for epoch in whole_fit],
+                    frozen(dict.fromkeys(whole_fit, frozenset[str]())),
+                )
+                taken_records.setdefault(name, {}).update(read)
+                if batch is not None:
+                    fixed.append(id(batch))
+                took = True
+                room -= heard
+        # tables in name order: each table's epochs are its own log's, never compared across tables
+        names = sorted(name for name, state in self._states.items() if state.files_heard)
+        wanted = sum(
+            count
+            for name in names
+            for _, _, count in self._files_due(name, self._states[name], held, writing=writing, bar=bars.get(name))
+            or ()
+        )
+        # Past the room, whole states across every table, never files. Why (2026-12-07): taking files oldest first,
+        # table by table, until the room was used, one IL load's 3 keys in a table keyed by state applied while its 3
+        # keys in a table keyed by race stayed in their file, and the copy was labelled current to that load: readers
+        # (the reports' compare, which reads a state's live and geography rows once its epoch is reached) read one
+        # load in one table and not the other. Taken whole, a state is in every table at the same load, or in none
+        planned: dict[str, frozenset[str]] | None = None
+        part: frozenset[str] = frozenset()
+        records: dict[str, dict[str, Any]] = {}  # function-local: the records the lookup read, by table and epoch
+        if wanted > room:
+            planned, part, records = await self._bound_plan(held, writing=writing, bars=bars, room=room, alone=not took)
+        left: set[str] = set()  # function-local: the states of the changes the plan leaves held, one a state
+        for name in names:
+            state = self._states.get(name)
+            due = (
+                self._files_due(name, state, held, writing=writing, bar=bars.get(name))
+                if state is not None and state.files_heard
+                else None
+            )
+            if not due:
+                continue
+            fit: list[tuple[str, frozenset[str]]] = []  # function-local: one an epoch taken, a pass's bound at most
+            if planned is not None:
+                # the changes of the states the plan takes, each file whole, in the table's own epoch order
+                picked = planned.get(name, frozenset())
+                fit = [(epoch, leave) for epoch, leave, _ in due if epoch in picked]
+                for epoch, leave, _ in due:
+                    named = state.files_heard[epoch].states if state is not None else None
+                    if epoch not in picked and named is not None:
+                        left.update(named - leave)
+            else:
+                # everything held fits: whole files while they fit the room left (what arrives meanwhile may not)
+                keys = 0
+                for epoch, leave, count in due:
+                    if (fit or took) and keys + count > room:
+                        break
+                    fit.append((epoch, leave))
+                    keys += count
+            if len(fit) < len(due):
+                # past the bound: the next pass takes the rest, poked so it comes at once
+                self._poked.due()
+            if not fit:
+                continue
+            heard, _, read = await self._take_files_of(name, fit, ahead=records.get(name, _NO_RECORDS))
+            taken_records.setdefault(name, {}).update(read)
+            took = True
+            room -= heard
+        # the states of what is left held by file name of a table no wait holds, but a write's: left for the bound
+        self._files_left = (
+            frozenset(
+                chain.from_iterable(
+                    entry[0]
+                    for state in self._states.values()
+                    if not state.waiting
+                    for entry in state.files_heard.values()
+                    if entry[0] is not None
+                )
+            )
+            - held
+        )
+        # a state taken in part applies (its label held back by the changes left, _waiting_scopes); every other state
+        # left in a file is held back by the pass, its keys heard staying heard
+        return _FinishedTake(
+            ready=ready,
+            fixed=frozenset(fixed),
+            cut=cut,
+            left=frozenset(left) - held - part,
+            records=frozen({name: frozen(read) for name, read in taken_records.items()}),
+        )
+
+    async def _heard_held_states(self, held: frozenset[str]) -> Mapping[str, frozenset[str] | None]:
+        """each table of a state that holds keys heard as keys (not parked behind the write), with the held states those
+        keys name: what keeps a held state's finished changes out (:meth:`_unfinishable`). None for a table some of
+        whose keys name no state known (a key whose state is only in its row, its row's state not yet found).
+
+        Judged in the copy's worker process over each table's batches heard, a distinct scope a state, never one a key
+        (``heard_scopes_job``); under :data:`INLINE_KEYS` keys in all, here. A key whose state is in its row is judged by
+        the state found of its batch before (:attr:`_TableState.heard_scopes`), counted on a thread as the pass's bound
+        counts them (:meth:`_deferred_scopes`). Why (order B5 of design
+        "the copy applies finished loads under a write"): order B4 kept every held state's finished changes out while
+        any table held a key heard as a key, of any state: a backlog of states no write holds, waiting for the pass's
+        bound, then kept every finished load out for as long as the backlog lasted. A key of a state no write holds
+        never makes a held state's rows L3's.
+
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :return: by table, the held states named, read-only; a table holding none is not named
+        :rtype: Mapping[str, frozenset[str] | None]
+        """
+        found: dict[str, frozenset[str] | None] = {}  # function-local: one a table, never one a key
+        for name, state in self._states.items():
+            table = self._tables[name]
+            if table.scope is None or state.whole is not None or state.full_after is not None:
+                continue
+            batches = tuple(batch for batch in _unparked(state, held) if batch.num_rows)
+            if not batches:
+                continue
+            if table.scope_in_key is not None:
+                column = table.key[table.scope_in_key]
+                if sum(batch.num_rows for batch in batches) < INLINE_KEYS:
+                    named: tuple[str, ...] = ()
+                    for batch in batches:
+                        named += heard_scopes_of(table.scope[1], batch.column(column))
+                else:
+                    blob = await asyncio.to_thread(_column_ipc, batches, column)
+                    named = await self._workers.run(heard_scopes_job, table.scope[1], blob)
+                found[name] = frozenset(named) & held
+                continue
+            # function-local, read-only: the states found of each batch before, by its identity
+            known = {id(pair[0]): pair[1] for pair in state.heard_scopes}
+            if any(id(batch) not in known for batch in batches):
+                found[name] = None
+                continue
+            # one count a state, never one a key, on a thread as the pass's bound counts them (_deferred_scopes)
+            by_row, unknown = await asyncio.to_thread(row_scope_counts, tuple(known[id(batch)] for batch in batches))
+            found[name] = None if unknown else frozenset(scope for scope, _ in by_row) & held
+        return frozen(found)
+
+    def _unfinishable(
+        self, held: frozenset[str], named: Mapping[str, frozenset[str] | None] = _NO_NAMED
+    ) -> frozenset[str] | None:
+        """the held states whose finished changes a pass may not take under the write (:meth:`_finished_plan`): those
+        the copy holds anything of but changes held by file name and stages of finished changes, whose rows it would
+        read from L3 or that is older than those changes; None for every state (a table holds something of states not
+        known).
+
+        Each judged by what names it, never by reading a key here: the scopes a parked batch was parked under, a
+        partition's or a cleared prefix's state, a stage's scopes (less those marked finished, :attr:`_finished_staged`),
+        the states keys heard as keys name (``named``, :meth:`_heard_held_states`); keys heard of a table ``named`` does
+        not judge, a whole read, a wait for a full, or a table not on delta files holding a partition, a clear or a
+        stage, may name any state. Why (design "the copy applies finished loads under a write", 2.2): a held state is
+        applied only from files its finished writes saved; any other source of its rows is L3's, where the running
+        write's rows are committed part way. Stale, never mixed: such a state keeps today's rule this pass.
+
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :param named: by table, the held states its keys heard as keys name; None for a table's states not known
+        :ptype named: Mapping[str, frozenset[str] | None]
+        :return: the states, or None for every one
+        :rtype: frozenset[str] | None
+        """
+        out: set[str] = set()  # function-local: one a state
+        for name, state in self._states.items():
+            table = self._tables[name]
+            if table.scope is None:
+                # a table of no state holds no state's rows: its own finished changes are judged alone
+                # (:meth:`_finished_unscoped_due`)
+                continue
+            if state.whole is not None or state.full_after is not None or (state.file_waits and state.heard):
+                # a whole read, or keys a wait holds back while other tables apply theirs: no state is whole this pass
+                return None
+            parked = _write_parked(state, held)
+            heard = any(batch is not parked and batch.num_rows for batch in state.heard)
+            if state.after_files:
+                return None
+            if not self._names_files(name) and (state.partitions or state.cleared or name in self._staged):
+                return None
+            if heard:
+                states = named.get(name)
+                if states is None:
+                    return None
+                out.update(states)
+            if parked is not None:
+                out.update(state.write_parked_under)
+            column = table.scope[0]
+            for part in state.partitions:
+                if column not in part:
+                    return None
+                out.add(table.scope_of(part[column]))
+            for _, prefixes in state.cleared:
+                cleared = _prefix_states(table, prefixes)
+                if cleared is None:
+                    return None
+                out.update(cleared)
+            if state.file_waits:
+                for entry in state.files_heard.values():
+                    if entry.states is None:
+                        return None
+                    out.update(entry.states)
+            staged = self._staged_scopes.get(name)
+            if name in self._staged and staged is None:
+                return None
+            if staged:
+                if None in staged:
+                    return None
+                # a stage of a state's finished changes (a slice of a state past the bound, kept) is no other source
+                fixed = self._fixed_scopes(name)
+                out.update(scope for scope in staged if scope is not None and scope not in fixed)
+            light = self._light_holds(name) if state.file_waits else None
+            if light:
+                out.update(light)
+        return frozenset(out)
+
+    def _finished_plan(
+        self,
+        held: frozenset[str],
+        bounds: Mapping[str, int],
+        before: Mapping[str, frozenset[str]],
+        bars: Mapping[str, str | None],
+        room: int,
+        named: Mapping[str, frozenset[str] | None] = _NO_NAMED,
+    ) -> tuple[frozenset[str], dict[str, list[tuple[str, frozenset[str]]]], frozenset[str]]:
+        """which held states a pass takes the finished changes of under the write, and, by table, each change it reads
+        for them (oldest first) with the states it is read for: order B4 of design "the copy applies finished loads
+        under a write" (2.3), and the states of them it takes in part (order B5).
+
+        A change held by file name is finished for state S when it was held before the pass's stamp was read
+        (``before``), it is no later than its table's generation read before the stamp, and its write's version is
+        known and at most S's committed bound (``bounds``,
+        :func:`~threetears.core.collections.complete_copy.committed_bounds`). S is taken only when every change of it
+        held, in every table, is either finished or of a version past its bound (a write still running, or one its
+        bound cannot yet tell finished), and in each table no finished change of it comes after one past its bound:
+        then the changes taken are exactly the writes of S up to its bound, the same point in every table, and S is
+        never shown one table at a load and another before it. Any other change of S (one of no version known, heard
+        after the stamp, or past the generation read) keeps S out this pass, as today. A change of states not known
+        counts for every state; one of them not judged keeps every state out.
+
+        A state is taken whole, all its finished changes in every table in this pass, while the states taken fit
+        ``room``, oldest first; one that does not waits for a later pass. A state larger than :data:`PASS_STAGE_KEYS`
+        alone (order B5), when no other state is taken first, is cut: its finished changes are taken while they fit the
+        room, table by table in each table's own order (at least one), the rest left in their files for the next pass,
+        and the state is kept staged, unapplied, until a pass takes the rest (:attr:`_finished_cut`); a state staged in
+        part already goes first, cut again while its rest does not fit. A state the copy holds anything else of
+        (:meth:`_unfinishable`; never its own stage of finished changes) is not taken. A change's keys are counted as
+        its share of the states it names (its keys over its states).
+
+        Why only changes held before the stamp was read (B1's correction): a write that began before another lane's
+        commit has a lower version than that commit; one that first touches a state after the stamp was read is not
+        in that stamp, so the bound alone would pass its half-written file. Why judged by version across tables and
+        not by epoch: each table's epochs are its own log's, never comparable across tables; versions are one counter.
+
+        Serving-process work: one compare a change and state named, metadata only, never a key. Function-local.
+
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :param bounds: each held state's committed bound
+        :ptype bounds: Mapping[str, int]
+        :param before: each table's epochs held by file name when the stamp was read
+        :ptype before: Mapping[str, frozenset[str]]
+        :param bars: each table's generation read before the stamp
+        :ptype bars: Mapping[str, str | None]
+        :param room: the keys the pass may still take
+        :ptype room: int
+        :param named: by table, the held states its keys heard as keys name (:meth:`_heard_held_states`)
+        :ptype named: Mapping[str, frozenset[str] | None]
+        :return: the states taken, by table each change read and the states it is read for, and the states taken in
+            part
+        :rtype: tuple[frozenset[str], dict[str, list[tuple[str, frozenset[str]]]], frozenset[str]]
+        """
+        blocked = self._unfinishable(held, named)
+        if blocked is None:
+            return frozenset(), {}, frozenset()
+        candidates = {scope: bound for scope, bound in bounds.items() if scope in held and scope not in blocked}
+        if not candidates:
+            return frozenset(), {}, frozenset()
+        names = frozenset(candidates)
+        out: set[str] = set()  # function-local: the states kept out this pass, one a state
+        # function-local: each state's finished changes, (table, epoch, its keys' share), and its oldest version
+        carries: dict[str, list[tuple[str, str, float]]] = {}
+        oldest: dict[str, int] = {}
+        for name, state in self._states.items():
+            if not state.files_heard or self._tables[name].scope is None:
+                continue
+            seen = before.get(name, frozenset())
+            bar = bars.get(name)
+            top = _epoch_order(bar) if bar is not None else None
+            above: set[str] = set()  # function-local: the states a change past its bound was seen of in this table
+            for epoch in sorted(state.files_heard, key=_epoch_order):
+                entry = state.files_heard[epoch]
+                version = entry.version
+                judged = version is not None and epoch in seen and (top is None or _epoch_order(epoch) <= top)
+                if entry.states is None and (version is None or not judged):
+                    # it may hold any state and cannot be judged: every state keeps today's rule this pass
+                    return frozenset(), {}, frozenset()
+                of = names if entry.states is None else entry.states & names
+                share = float(entry.keys) if entry.states is None else entry.keys / max(len(entry.states), 1)
+                for scope in of:
+                    if version is None or not judged:
+                        out.add(scope)
+                    elif version > candidates[scope]:
+                        above.add(scope)
+                    elif scope in above:
+                        # a finished change after one past the bound, in the table's own order: kept out, never ahead
+                        out.add(scope)
+                    else:
+                        carries.setdefault(scope, []).append((name, epoch, share))
+                        oldest[scope] = min(oldest.get(scope, version), version)
+        chosen: dict[str, dict[str, set[str]]] = {}  # function-local: by table, each epoch read and its states
+        used = 0.0
+        ready: set[str] = set()
+        cut: set[str] = set()  # function-local: the states taken in part, one a state
+        continuing = self._finished_cut
+        # a state staged in part already first (its rest before any other), then oldest version first
+        for scope in sorted(set(carries) - out, key=lambda one: (one not in continuing, oldest[one], one)):
+            cost = sum(share for _, _, share in carries[scope])
+            if used + cost > room:
+                if not ready and room > 0 and (scope in continuing or cost > PASS_STAGE_KEYS):
+                    # past the room alone: a slice of its finished changes now, table by table in each table's order,
+                    # the rest left in their files; kept staged until whole (order B5, as _deferred_scopes cuts a
+                    # state's keys heard: the same bound, PASS_STAGE_KEYS, never raised)
+                    sliced = 0.0
+                    count = 0
+                    for name, epoch, share in carries[scope]:
+                        if count and sliced + share > room:
+                            break
+                        sliced += share
+                        count += 1
+                        chosen.setdefault(name, {}).setdefault(epoch, set()).add(scope)
+                    used += sliced
+                    ready.add(scope)
+                    if count < len(carries[scope]):
+                        cut.add(scope)
+                    # the room is spent: the next pass, poked so it comes at once
+                    self._poked.due()
+                    break
+                if cost <= PASS_STAGE_KEYS:
+                    # it fits a pass alone: the next, poked so it comes at once
+                    self._poked.due()
+                continue
+            used += cost
+            ready.add(scope)
+            for name, epoch, _ in carries[scope]:
+                chosen.setdefault(name, {}).setdefault(epoch, set()).add(scope)
+        plan = {
+            name: sorted(
+                ((epoch, frozenset(states)) for epoch, states in epochs.items()), key=lambda one: _epoch_order(one[0])
+            )
+            for name, epochs in chosen.items()
+        }
+        return frozenset(ready), plan, frozenset(cut)
+
+    def _finished_unscoped_due(
+        self, name: str, bound: int, before: Mapping[str, frozenset[str]], bars: Mapping[str, str | None]
+    ) -> list[tuple[str, int]]:
+        """the changes of a table of no scope a pass may take under a write in progress, oldest first, each with its
+        keys: those whose load has finished, judged by the table's committed bound (``complete_copy.unscoped_bound``,
+        order B5 of design "the copy applies finished loads under a write"), up to the first that is not.
+
+        A change is finished when it was held by file name before the pass's stamp was read (``before``), it is no
+        later than the table's generation read before the stamp, and its write's version is known and at most
+        ``bound``. Empty for a table that holds anything else (keys heard as keys, a partition, a clear, a wait, a
+        whole read, a stage not of finished changes), and for one not on delta files: its rows would be L3's, where the
+        running write's rows are committed part way. A table of no scope is one state: a prefix of its finished changes
+        in its own order is a state of it some commit left. Metadata only, one compare a change, never a key.
+
+        :param name: the table
+        :ptype name: str
+        :param bound: the committed bound
+        :ptype bound: int
+        :param before: each table's epochs held by file name when the stamp was read
+        :ptype before: Mapping[str, frozenset[str]]
+        :param bars: each table's generation read before the stamp
+        :ptype bars: Mapping[str, str | None]
+        :return: each epoch and its keys
+        :rtype: list[tuple[str, int]]
+        """
+        table = self._tables[name]
+        state = self._states[name]
+        if (
+            table.scope is not None
+            or not table.delta_files
+            or not state.files_heard
+            or state.waiting
+            or state.whole is not None
+            or state.heard
+            or state.partitions
+            or state.cleared
+            or state.after_files
+            or (name in self._staged and None not in self._fixed_scopes(name))
+        ):
+            return []
+        seen = before.get(name, frozenset())
+        bar = bars.get(name)
+        top = _epoch_order(bar) if bar is not None else None
+        due: list[tuple[str, int]] = []  # function-local: one a change, never one a key
+        for epoch in sorted(state.files_heard, key=_epoch_order):
+            entry = state.files_heard[epoch]
+            version = entry.version
+            if version is None or epoch not in seen or (top is not None and _epoch_order(epoch) > top):
+                break
+            if version > bound:
+                break
+            due.append((epoch, entry.keys))
+        return due
+
+    def _whole_states(
+        self,
+        carries: Mapping[str, Sequence[tuple[str, str, float]]],
+        oldest: Mapping[str, int],
+        room: float,
+        *,
+        whole_files: bool = False,
+        alone: bool = False,
+        versions: Mapping[tuple[str, str], int | None] = _NO_CHANGE_VERSIONS,
+    ) -> tuple[set[str], dict[str, dict[str, set[str]]], set[str]]:
+        """the states a pass takes whole, every change of each in every table, while they fit ``room``: the one rule
+        both a finished load's take under a write (:meth:`_finished_plan`) and a settled backlog past the bound
+        (:meth:`_bound_plan`) choose by. Oldest write version first (a state of none known after every state of one,
+        then by name); one that does not fit waits for a later pass, poked when it fits a pass alone.
+
+        Why by version and never by epoch: each table's epochs are its own log's, never comparable across tables;
+        versions are one counter. Serving-process work: one look a change and state named, never a key. Function-local.
+
+        :param carries: each state's changes: the table, the epoch, and its keys counted against the room (a share of
+            the change's keys, or every key of it with ``whole_files``)
+        :ptype carries: Mapping[str, Sequence[tuple[str, str, float]]]
+        :param oldest: each state's oldest write version known among its changes; a state left out has none known
+        :ptype oldest: Mapping[str, int]
+        :param room: the keys the pass may still take
+        :ptype room: float
+        :param whole_files: whether each change is read whole, whatever states are taken of it: its keys then count
+            once, against the first state taken that names it, and a state whose every change is taken already is
+            taken too
+        :ptype whole_files: bool
+        :param alone: whether the first state, when it does not fit, is taken alone (nothing else is taken), its
+            oldest changes only (:meth:`_oldest_part`)
+        :ptype alone: bool
+        :param versions: with ``alone``, each change's write version (None: not known), by table and epoch
+        :ptype versions: Mapping[tuple[str, str], int | None]
+        :return: the states taken, by table each epoch read and the states it is read for, and the state taken in part
+            (its oldest changes alone; empty when none is)
+        :rtype: tuple[set[str], dict[str, dict[str, set[str]]], set[str]]
+        """
+        chosen: dict[str, dict[str, set[str]]] = {}  # function-local: by table, each epoch read and its states
+        counted: set[tuple[str, str]] = set()  # function-local: the changes counted already, one a change
+        used = 0.0
+        ready: set[str] = set()
+        part: set[str] = set()  # function-local: the state taken in part, at most one
+        for scope in sorted(carries, key=lambda one: (one not in oldest, oldest.get(one, 0), one)):
+            owed = [(name, epoch, cost) for name, epoch, cost in carries[scope] if (name, epoch) not in counted]
+            cost = sum(keys for _, _, keys in owed)
+            changes = carries[scope]
+            if used + cost > room and alone and not ready:
+                # past the room alone: its oldest changes, at one load in every table
+                changes = self._oldest_part(owed, room - used, versions)
+                cost = sum(keys for _, _, keys in changes)
+                if len(changes) < len(owed):
+                    part.add(scope)
+            elif used + cost > room and not (whole_files and not owed):
+                if cost <= PASS_STAGE_KEYS:
+                    # it fits a pass alone: the next, poked so it comes at once
+                    self._poked.due()
+                continue
+            used += cost
+            ready.add(scope)
+            if whole_files:
+                counted.update((name, epoch) for name, epoch, _ in changes)
+            for name, epoch, _ in changes:
+                chosen.setdefault(name, {}).setdefault(epoch, set()).add(scope)
+        return ready, chosen, part
+
+    @staticmethod
+    def _oldest_part(
+        changes: Sequence[tuple[str, str, float]], room: float, versions: Mapping[tuple[str, str], int | None]
+    ) -> list[tuple[str, str, float]]:
+        """the oldest changes of a state past a pass's room alone, while they fit it (the oldest load always): each
+        load whole, in every table at once, by write version, so every table holds the state at the same load after
+        the pass. A state of one table is taken by its own epoch order when a version is not known. When versions are
+        not known and the state is in several tables, every change of it: they cannot be put in one order across tables
+        (each table's epochs are its own log's), and the pass stages it a slice at a time and applies it once, whole
+        (:meth:`_deferred_scopes`).
+
+        Why a part and not the whole state: a state held over many changes can name millions of keys (local run 15: some
+        3.8M of one table's rows written while it waited); taken whole they were heard at once, the pile decision 58's
+        amendment removed. Function-local, one look a change.
+
+        :param changes: the state's changes not yet counted: table, epoch, keys
+        :ptype changes: Sequence[tuple[str, str, float]]
+        :param room: the keys the pass may still take
+        :ptype room: float
+        :param versions: each change's write version, None when not known
+        :ptype versions: Mapping[tuple[str, str], int | None]
+        :return: the changes taken
+        :rtype: list[tuple[str, str, float]]
+        """
+        known = [versions.get((name, epoch)) for name, epoch, _ in changes]
+        if all(version is not None for version in known):
+            # function-local: the changes of each load (one version), oldest first
+            loads: dict[int, list[tuple[str, str, float]]] = {}
+            for change, version in zip(changes, known, strict=True):
+                assert version is not None  # noqa: S101 -- all known, above
+                loads.setdefault(version, []).append(change)
+            groups = [loads[version] for version in sorted(loads)]
+        elif len({name for name, _, _ in changes}) == 1:
+            groups = [[change] for change in sorted(changes, key=lambda change: _epoch_order(change[1]))]
+        else:
+            return list(changes)
+        taken: list[tuple[str, str, float]] = []
+        used = 0.0
+        for group in groups:
+            keys = sum(cost for _, _, cost in group)
+            if taken and used + keys > room:
+                break
+            taken.extend(group)
+            used += keys
+        return taken
+
+    async def _bound_plan(
+        self,
+        held: frozenset[str],
+        *,
+        writing: bool,
+        bars: Mapping[str, str | None],
+        room: int,
+        alone: bool,
+    ) -> tuple[dict[str, frozenset[str]], frozenset[str], dict[str, dict[str, Any]]]:
+        """which changes held by file name a pass takes when they do not all fit its bound: by table, the epochs.
+        Whole states across every table (:meth:`_whole_states`), each change read whole, its keys counted against the
+        room once: every change held of a state taken, in every table, and none of a state not taken. A change of
+        several states brings each with it; one of them that still has a change held elsewhere is held back by the pass
+        (:meth:`_take_held_files`' third answer), its keys staying heard. First, each change whose states are not
+        known is looked up (:meth:`_held_file_states`). Taken whatever their states: one whose states stay unknown (its
+        record or file not had: the take's read waits for it, decision 29, as before), and a table of no scope's, whole
+        files in its epoch order while they fit (the first alone when nothing else is), as before.
+
+        Why each change whole and never split by state: a change of a table keyed without its state split by state is
+        read again for its rows' states each pass that takes a part of it; whole, its keys are read once, and a pass
+        past the bound splits the keys heard by state as it always has (:meth:`_deferred_scopes`).
+
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :param writing: whether a write is in progress
+        :ptype writing: bool
+        :param bars: each table's generation read before the stamp
+        :ptype bars: Mapping[str, str | None]
+        :param room: the keys the pass may still take
+        :ptype room: int
+        :param alone: whether nothing is taken yet (no key heard): a first state past the room is then taken alone
+        :ptype alone: bool
+        :return: by table, the epochs taken; and the state taken in part, its oldest loads alone, which the pass applies
+            (each table at the same load of it) while its label holds it back until its last change is taken; and the
+            records the lookup read, by table and epoch (:meth:`_held_file_states`)
+        :rtype: tuple[dict[str, frozenset[str]], frozenset[str], dict[str, dict[str, EpochChange | None]]]
+        """
+        read = await self._held_file_states(held, writing=writing, bars=bars)
+        # function-local: each state's changes (table, epoch, keys) and its oldest version; the changes taken whatever
+        carries: dict[str, list[tuple[str, str, float]]] = {}
+        oldest: dict[str, int] = {}
+        taken: dict[str, set[str]] = {}
+        unscoped: list[tuple[str, str, int]] = []  # function-local: a table of no scope's changes, in its epoch order
+        versions: dict[tuple[str, str], int | None] = {}  # function-local: each change's write version, one a change
+        used = 0
+        for name in sorted(self._states):
+            state = self._states[name]
+            due = self._files_due(name, state, held, writing=writing, bar=bars.get(name)) if state.files_heard else None
+            if not due:
+                continue
+            table = self._tables[name]
+            for epoch, leave, count in due:
+                if table.scope is None:
+                    unscoped.append((name, epoch, count))
+                    continue
+                entry = state.files_heard[epoch]
+                named = entry.states - leave if entry.states is not None else frozenset()
+                if not named:
+                    taken.setdefault(name, set()).add(epoch)
+                    used += count
+                    continue
+                versions[(name, epoch)] = entry.version
+                for scope in named:
+                    carries.setdefault(scope, []).append((name, epoch, float(count)))
+                    if entry.version is not None:
+                        oldest[scope] = min(oldest.get(scope, entry.version), entry.version)
+        for name, epoch, count in unscoped:
+            if (used or not alone) and used + count > room:
+                break
+            taken.setdefault(name, set()).add(epoch)
+            used += count
+        _, chosen, part = self._whole_states(
+            carries, oldest, room - used, whole_files=True, alone=alone and not used, versions=versions
+        )
+        if not chosen and not taken and carries:
+            # Nothing fitted the room the keys heard left, and nothing else is taken: the oldest state is taken alone,
+            # its oldest load in every table. Why (local run 18, 2026-12-08, diagnosis-copy-spins-past-bound-run18):
+            # the keys heard can all be of states that also hold a change in a file. Those states are left for the
+            # bound here, and the pass's split (_deferred_scopes) never takes a left state's keys heard, so nothing
+            # was taken: 337,116 keys read and put back, 51 states held back, an empty change published twice a
+            # second for as long as the run lasted. A state taken here is whole (its keys heard and its file), so the
+            # split may take it; the stage stays bounded there
+            _, chosen, part = self._whole_states(
+                carries, oldest, room - used, whole_files=True, alone=True, versions=versions
+            )
+        for name, epochs in chosen.items():
+            taken.setdefault(name, set()).update(epochs)
+        return {name: frozenset(epochs) for name, epochs in taken.items()}, frozenset(part), read
+
+    async def _held_file_states(
+        self, held: frozenset[str], *, writing: bool, bars: Mapping[str, str | None]
+    ) -> dict[str, dict[str, Any]]:
+        """as the owner, look up the states of each change a pass may take that a table keyed without its state holds
+        by file name and names no state of: from its record when the record names every state its commit wrote
+        (:func:`~threetears.core.collections.epoch_change.complete_scopes`), else from its file's state column alone,
+        read in the copy's worker process
+        (:func:`~threetears.core.collections.copy_key_work.held_file_states_job`). Each change's states are kept on
+        its entry (:class:`_HeldFile`), one set a change and never its keys, so no later pass looks it up again. A
+        change whose record or file is not had keeps none (the take's read waits for it, decision 29).
+
+        Only when a pass's changes held do not all fit its bound (:meth:`_bound_plan`): one that fits is taken whole
+        and nothing of it is looked up. Why the states and never the keys: holding the keys of every change heard took
+        a serving process from 4 MiB to 2,998 MiB (decision 58's amendment, local run 15).
+
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :param writing: whether a write is in progress
+        :ptype writing: bool
+        :param bars: each table's generation read before the stamp
+        :ptype bars: Mapping[str, str | None]
+        :return: by table, the records read, by epoch: every change the pass may take of a table looked up, read in one
+            read of the log, which the take reads its files by and does not read again (function-local to the pass)
+        :rtype: dict[str, dict[str, EpochChange | None]]
+        """
+        root = delta_files_root()
+        read: dict[str, dict[str, Any]] = {}  # function-local: by table, each epoch's record, one an epoch
+        if self._changes is None:
+            return read
+        for name in sorted(self._states):
+            table = self._tables[name]
+            state = self._states[name]
+            if table.scope is None or table.scope_in_key is not None or not state.files_heard:
+                continue
+            due = self._files_due(name, state, held, writing=writing, bar=bars.get(name)) or []
+            if all(state.files_heard[epoch].states is not None for epoch, _, _ in due):
+                continue
+            # every change the pass may take of the table, in one read of the log: the take reads its files by these
+            every = [epoch for epoch, _, _ in due]
+            read[name] = dict(zip(every, await read_changes(self._changes, name, every), strict=True))
+            epochs = [epoch for epoch in every if state.files_heard[epoch].states is None]
+            records = [read[name][epoch] for epoch in epochs]
+            # function-local: each epoch's states found and its version, one an epoch, never one a key
+            found: dict[str, tuple[frozenset[str], int | None]] = {}
+            files: list[tuple[str, str, int | None]] = []  # function-local: each file to read, its epoch and version
+            for epoch, record in zip(epochs, records, strict=True):
+                if record is None or record.delta_file is None:
+                    continue
+                version = delta_file_version(record.delta_file)
+                complete = complete_scopes(record.scopes)
+                if complete is not None:
+                    found[epoch] = (frozenset(complete), version)
+                else:
+                    files.append((epoch, record.delta_file, version))
+            if files and root is not None:
+                answers = await self._workers.run(
+                    held_file_states_job,
+                    name,
+                    str(root),
+                    tuple(file for _, file, _ in files),
+                    table.scope[0],
+                    table.scope[1],
+                )
+                for (epoch, _, version), states in zip(files, answers, strict=True):
+                    if states is not None:
+                        found[epoch] = (frozenset(states), version)
+            # the entries as they are now, after the reads: one still held and still naming no state takes its states
+            state = self._states[name]
+            named: dict[str, _HeldFile] = {}  # function-local: one an epoch looked up
+            for epoch, (states, version) in found.items():
+                entry = state.files_heard.get(epoch)
+                if entry is not None and entry.states is None:
+                    named[epoch] = _HeldFile(
+                        states, entry.keys, entry.version if entry.version is not None else version
+                    )
+            if named:
+                self._put(name, replace(state, files_heard=with_entries(state.files_heard, named)))
+        return read
+
+    def _files_due(
+        self, name: str, state: _TableState, held: frozenset[str], *, writing: bool, bar: str | None
+    ) -> list[tuple[str, frozenset[str], int]] | None:
+        """the epochs a pass may take of the changes ``name`` holds by file name (:meth:`_take_held_files`), oldest
+        first, each with the states left in its file and its keys; None when it cannot be taken now (it waits, a whole read covers it, or it has no scope while a write is in
+        progress, as :meth:`_take` leaves such a table whole).
+
+        Left in a file, its states stay held by its name: each a write in progress holds (``held``) or a load's wait
+        holds (:meth:`_light_holds`), and each a prefix cleared at an older epoch names while the clear waits for an
+        older change (:func:`_clears_split`). An epoch every state of which is left is not read at all. One whose states are not known
+        is read, its keys left by their rows' states in the worker; past a clear that may reach it, it and every later
+        one wait. A change past ``bar`` (the generation read before the stamp, so the stamp may not hold its commit)
+        and every later one wait for the next pass, poked.
+
+        :param name: the table
+        :ptype name: str
+        :param state: its state
+        :ptype state: _TableState
+        :param held: the scopes the write in progress holds
+        :ptype held: frozenset[str]
+        :param writing: whether a write is in progress
+        :ptype writing: bool
+        :param bar: the table's generation read before the stamp; None for none
+        :ptype bar: str | None
+        :return: each epoch, the states left in its file, and the keys it names; or None
+        :rtype: list[tuple[str, frozenset[str], int]] | None
+        """
+        if state.full_after is not None or state.whole is not None:
+            return None
+        table = self._tables[name]
+        light = self._light_holds(name) if state.file_waits else frozenset()
+        if light is None or (writing and table.scope is None):
+            return None
+        # read beside what is heard, staged or kept of it: one take merges them all, each key at its newest epoch
+        # (:func:`_taken`), as keys heard always were; what is left in a file is of a state none of those apply now
+        leave = (held | light) if table.scope is not None else frozenset()
+        # the clears and the changes in epoch order, a clear before a change of its own epoch's turn as _clears_split
+        # judges them (strictly older): a clear waits while a change older than it of its states stays held this
+        # pass (left in its file, or of states not known), or an older clear of them waits; a change waits for the
+        # states of a clear that waits. A clear whose older changes this pass reads is named this pass, after the
+        # take, and merged with what is read beside it, each key at its newest epoch, as before
+        events = sorted(
+            [(_epoch_order(epoch), 0, epoch) for epoch in state.files_heard]
+            + [(_epoch_order(epoch), 1, at) for at, (epoch, _) in enumerate(state.cleared)],
+            key=lambda event: (event[0], -event[1]),
+        )
+        top = _epoch_order(bar) if bar is not None else None
+        stays: set[str] = set()  # function-local: the states a change held this pass may still write (one a state)
+        waits: set[str] = set()  # function-local: the states of a clear that waits
+        stays_any = False  # a change held this pass may still write a state not known
+        waits_any = False  # a clear that waits may reach a state not known
+        due: list[tuple[str, frozenset[str], int]] = []  # function-local: one an epoch heard, never one a key
+        for order, kind, which in events:
+            if kind == 1:
+                named = _prefix_states(table, state.cleared[int(which)][1])
+                if named is None:
+                    waits_any = waits_any or stays_any or bool(stays) or bool(waits)
+                elif stays_any or waits_any or named & (stays | waits):
+                    waits.update(named)
+                continue
+            epoch = str(which)
+            states, count, _ = state.files_heard[epoch]
+            if top is not None and order > top:
+                self._poked.set()
+                break
+            if waits_any or (states is None and waits):
+                # behind a clear that waits and may reach it: it and every later change wait
+                break
+            if states is None:
+                # read, its keys left by their rows' states; what it may still write is then not known
+                stays_any = stays_any or bool(leave)
+                due.append((epoch, leave, count))
+                continue
+            left = leave | (frozenset(waits) & states)
+            if states and table.scope is not None and states <= left:
+                stays.update(states)
+                continue
+            stays.update(states & left)
+            due.append((epoch, left & states, count))
+        return due
+
+    async def _take_files_of(
+        self,
+        name: str,
+        due: Sequence[tuple[str, frozenset[str]]],
+        only: Mapping[str, frozenset[str]] = _NO_ONLY,
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
+    ) -> tuple[int, Any, Mapping[str, Any]]:
+        """one table's part of :meth:`_take_held_files`: ``due``'s files read, oldest first, each less the states left
+        in it, which stay held by its name.
+
+        :param name: the table
+        :ptype name: str
+        :param due: each epoch taken and the states left in its file
+        :ptype due: Sequence[tuple[str, frozenset[str]]]
+        :param only: of a finished load's change taken under a write, by epoch, the states it is taken for alone: every
+            other state stays in its file, and so do these unless its write saved the file
+            (:func:`~threetears.core.collections.copy_key_work.held_files_job`)
+        :ptype only: Mapping[str, frozenset[str]]
+        :return: the keys heard, the batch of them added to the table's keys heard (None for none), and each epoch's
+            change record read for the take (for the pass's stage: the log read once a table, :meth:`_merge_inputs`)
+        :rtype: tuple[int, pyarrow.Table | None, Mapping[str, EpochChange]]
+        :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
+        """
+        state = self._states[name]
+        assert self._changes is not None  # noqa: S101 -- nothing is held by file name without the log (_names_files)
+        followed = self._tables[name]
+        epochs = [epoch for epoch, _ in due]
+        # the records this pass's lookup of states read already are not read again (one read of the log a table)
+        asked = [epoch for epoch in epochs if epoch not in ahead]
+        fresh = dict(zip(asked, await read_changes(self._changes, name, asked), strict=True)) if asked else {}
+        records = tuple(ahead[epoch] if epoch in ahead else fresh[epoch] for epoch in epochs)
+        # function-local: each file read, its epoch, the states left, and those taken alone (None: every one not left)
+        files: list[tuple[str, str, tuple[str, ...], tuple[str, ...] | None]] = []
+        unread: list[str] = []  # function-local: the epochs whose record says every state is left
+        # function-local: by position with ``files``, the keys each one's record names (IPC), None for one that lists
+        # none: the worker judges each file by them, as the writer does, since the keys heard are the file's now
+        listed: list[bytes | None] = []
+        named: dict[str, _HeldFile] = {}  # function-local: an epoch's states, its record's
+        # function-local: each epoch's write version, as its entry holds it or its record's file names it (the record
+        # read here for the take, option A's one read: no other). One an epoch taken, never one a key
+        versions: dict[str, int] = {}
+        legacy: Any = None
+        stop: tuple[str, str, str, frozenset[str] | None] | None = None  # the epoch not had: file, why, its states
+        # function-local: each epoch whose change holds rows of one state alone, known, and that state
+        single: dict[str, str] = {}
+        behind = False  # the take stopped at a record naming no file with epochs of ``due`` after it untried
+        for place, ((epoch, leave), record) in enumerate(zip(due, records, strict=True)):
+            held = state.files_heard[epoch]
+            states = held.states
+            if states is not None and len(states) == 1:
+                single[epoch] = next(iter(states))
+            version = held.version
+            if version is None and record is not None and record.delta_file is not None:
+                version = delta_file_version(record.delta_file)
+            if version is not None:
+                versions[epoch] = version
+            if record is not None and record.delta_file is None and record.rows:
+                # an older writer's record naming no file: its keys are its rows, as the registry tells them; taken
+                # alone, so its keys are heard in order with the files'
+                if not files:
+                    legacy = (epoch, text_key_batch([row.ids for row in record.rows]))
+                behind = place + (legacy is not None) < len(due)
+                break
+            if record is None or record.delta_file is None:
+                # never read from L3: no record names a file, so the writer recovers the table (as a pass's wait)
+                stop = (epoch, _no_record(name, epoch), "record_missing", states)
+                break
+            alone = only.get(epoch)
+            if record.scopes is not None:
+                states = frozenset(record.scopes)
+                if held.states is None:
+                    named[epoch] = _HeldFile(states, held.keys, version)
+                leave = leave & states
+                if (
+                    followed.scope is not None
+                    and states
+                    and (states <= leave or (alone is not None and not states & alone))
+                ):
+                    # every state its record names is left: it stays held by name, unread
+                    unread.append(epoch)
+                    continue
+            files.append(
+                (record.delta_file, epoch, tuple(sorted(leave)), None if alone is None else tuple(sorted(alone)))
+            )
+            # the record's own keys, already decoded as the log answered it; bounded by a record's size cap (a commit
+            # too big to list names none, keys_unknown), one batch a record, never kept past this read
+            listed.append(
+                ipc_bytes(text_key_batch([row.ids for row in record.rows]))
+                if record.rows and not record.keys_unknown
+                else None
+            )
+            # a wait names the states its record names (a commit too big to list, decision 31), never its keys'
+            stop = (epoch, record.delta_file, "file_missing", None if record.scopes is None else states)
+        taken: list[str] = []  # function-local: the epochs heard as keys, every state of them
+        partly: dict[str, _HeldFile] = {}  # function-local: those read less states left
+        heard: Any = None
+        if legacy is not None:
+            [heard] = await self._heard_batches(followed, [(legacy[1], legacy[0])])
+            taken.append(legacy[0])
+            stop = None
+        elif files:
+            root = delta_files_root()
+            read, why = 0, "file_missing"
+            if root is not None:
+                judge = state.files_judge
+                by_state = judge is not None and judge.by_state and followed.scope is not None
+                scope = followed.scope
+                at = followed.scope_in_key
+                leaves = scope is not None and any(leave or alone is not None for _, _, leave, alone in files)
+                blob, read, answer, left = await self._workers.run(
+                    held_files_job,
+                    name,
+                    tuple(followed.key),
+                    frozenset(followed.instant_keys),
+                    str(root),
+                    tuple(files),
+                    tuple(followed.scope) if by_state and followed.scope is not None else None,
+                    _versions_arg(judge.versions) if by_state and judge is not None else None,
+                    judge.incarnation if judge is not None else None,
+                    (scope[0], followed.key[at] if at is not None else None, scope[1])
+                    if leaves and scope is not None
+                    else None,
+                    tuple(listed),
+                )
+                heard = from_ipc(blob)
+                why = answer or why
+                for (_, epoch, _, _), (states_left, keys_left) in zip(files[:read], left, strict=True):
+                    if keys_left:
+                        # a table of no scope keeps its entry naming no state (a file left whole, order B5)
+                        partly[epoch] = _HeldFile(
+                            frozenset(states_left) if followed.scope is not None else state.files_heard[epoch].states,
+                            keys_left,
+                            versions.get(epoch),
+                        )
+                    else:
+                        taken.append(epoch)
+            if read < len(files):
+                file, epoch, _, _ = files[read]
+                record = records[epochs.index(epoch)]
+                stop = (epoch, file, why, None if record is None or record.scopes is None else frozenset(record.scopes))
+            elif stop is not None and stop[2] != "record_missing":
+                stop = None
+        # of a table keyed without its state, each key's state when every file read holds one state alone, known: a
+        # pass that stages a state past its bound a slice at a time then never reads those files again for it
+        scopes: Any = None
+        if (
+            heard is not None
+            and heard.num_rows
+            and legacy is None
+            and followed.scope is not None
+            and followed.scope_in_key is None
+            and all(epoch in single for _, epoch, _, _ in files)
+        ):
+            scopes = await asyncio.to_thread(scopes_by_epoch, heard, tuple(single.items()))
+        # what arrived while the files were read: a whole read covers them; a reset sends the table waiting again,
+        # and what was read is heard all the same (older than anything heard since, judged by the full that lands)
+        await self._drained()
+        state = self._states[name]
+        if state.whole is not None:
+            return 0, None, _NO_RECORDS
+        kept = without_entries(state.files_heard, [epoch for epoch in taken if epoch in state.files_heard])
+        # an epoch read less the states left keeps only those, with their keys; one named by its record now, its states
+        renamed = {epoch: entry for epoch, entry in (*named.items(), *partly.items()) if epoch in kept}
+        # an entry still held that was heard with no file named (a broadcast, a run of row messages) keeps the version
+        # its record's file names, read now: judged on the entry as it is after the read, never as it was before it
+        for epoch, version in versions.items():
+            entry = renamed.get(epoch, kept.get(epoch))
+            if entry is not None and entry.version is None:
+                renamed[epoch] = entry._replace(version=version)
+        if renamed:
+            kept = with_entries(kept, renamed)
+        state = replace(state, files_heard=kept)
+        if heard is not None and heard.num_rows:
+            state = state.heard_after(heard, heard.num_rows)
+            if scopes is not None:
+                state = state.with_heard_scopes(((heard, scopes),))
+        self._put(name, _files_settled(state))
+        if stop is not None and stop[0] in kept and state.full_after is None:
+            epoch, file, why, states = stop
+            self._wait_for_file(name, file, epoch, why, reach="keys", watch=why != "record_missing", scopes=states)
+        if behind and stop is None and taken:
+            # the take stopped at a record naming no file (one a table a pass) after taking changes, with changes of
+            # the table after it: the next pass takes the rest, poked as the bound's is. Why (reports pod tests,
+            # 2026-12-08, diagnosis-schema-change-settle-reads-more): nothing asked, and a copy with two or more such
+            # records stayed a change short until something outside woke it. Only when this take removed a change:
+            # with nothing heard, changes held only shrink, so this never loops; a take that removed none (a file
+            # waited for) asks for nothing (local run 18, diagnosis-copy-spins-past-bound-run18)
+            self._poked.due()
+        self._say_held(name)
+        count = 0 if heard is None else heard.num_rows
+        added = heard if heard is not None and heard.num_rows else None
+        (log.info if stop is not None or state.full_after is not None or state.files_judge is not None else log.debug)(
+            "a copy's table heard a pass's share of the changes it held by file name",
+            extra={
+                "extra_data": {
+                    "table": name,
+                    "files": len(taken) + len(partly),
+                    "keys": count,
+                    "files_left": len(kept),
+                    "states_left_in_files": len(partly) + len(unread),
+                    "waits": None if stop is None else stop[2],
+                    "finished_under_write": len(only),
+                }
+            },
+        )
+        in_hand = frozen({epoch: record for epoch, record in zip(epochs, records, strict=True) if record is not None})
+        return count, added, in_hand
 
     async def _past_start_parts(self) -> None:
         """as the owner (under the pass lock), on the first pass after a start loaded the full: of each table whose key
@@ -4327,6 +6947,16 @@ class CopyFollower:
             if followed is None or followed.scope_in_key is None:
                 continue
             state = self._states[name]
+            if state.full_after is None and state.files_heard:
+                # the changes held by file name: an epoch every state of which its part holds is let go unread, and
+                # the keys read later of a state at an epoch its part holds are dropped (_FilesJudge), one judgment an
+                # epoch here, never a key (decision 58's 2026-12-07 amendment)
+                past = _cleared_past_states(followed, state.cleared, versions, None)
+                if past is not None:
+                    state = self._files_landed(
+                        replace(state, cleared=past), floor=None, versions=versions, incarnation=None, by_state=True
+                    )
+                    self._put(name, state)
             if state.full_after is not None or not state.heard:
                 continue
             cleared = _cleared_past_states(followed, state.cleared, versions, None)
@@ -4353,7 +6983,69 @@ class CopyFollower:
                 },
             )
 
-    async def _swap_in_full(self, table: str, found: StagedFull, after: _FullAfter) -> tuple[bool, bool]:
+    def _recovered_parts_moved(self, table: str, entry: FullTable) -> frozenset[str] | None:
+        """the states of ``table`` a lost log's recovered full (decision 28) holds otherwise than the copy does: those
+        its reload loads; empty when every part is one the copy holds as it is; None to reload the whole table.
+
+        A part the recovery does not reach keeps its file and fingerprint, its version carried to the recovery's
+        (``delta_fold.recovery_round``), and every fold rewrites the part of each state it folds: a part whose file and
+        fingerprint are those of the part the copy loaded the table from (:attr:`_loaded_entries`) is a state no
+        change has reached since, so the copy holds it as the full does. Any doubt reloads it: a state of no such part
+        on either side, a state the copy applied a change of since (its version not the loaded part's, or unknown),
+        a key of no known state, a table still back filling its start, or one not loaded whole from a full since a
+        read from L3 (no versions). A table whose full is not split by state (a part of no state) reloads whole if its
+        one part moved. The copy ends as a whole reload would leave it, the parts it already held read off no volume.
+
+        Why (2026-12-03): a copy whose epoch log was lost (``replaced``, ``record_missing``, ``record_lost``,
+        ``aged_out``) reloaded the whole table from the recovered full, though the recovery folds only the states its
+        leftover delta files reach.
+
+        :param table: the table
+        :ptype table: str
+        :param entry: the recovered full's entry of the table
+        :ptype entry: FullTable
+        :return: the states to load, as scopes; or None for the whole table
+        :rtype: frozenset[str] | None
+        """
+        loaded = self._loaded_entries.get(table)
+        versions = self._state_versions.get(table)
+        if (
+            loaded is None
+            or versions is None
+            or table in self._backfill
+            or any(waited == table for waited, _ in self._range_waits)
+        ):
+            return None
+        before = {part.scope: part for part in loaded.parts}
+        now = {part.scope: part for part in entry.parts}
+        if versions.get(None) != loaded.version:
+            return None  # a change of a key of no known state applied since the load
+        moved: set[str | None] = set()
+        for scope in before.keys() | now.keys() | (versions.keys() - {None}):
+            was, part = before.get(scope), now.get(scope)
+            if (
+                was is None
+                or part is None
+                or part.file != was.file
+                or part.fingerprint != was.fingerprint
+                or versions.get(scope) != was.version
+            ):
+                moved.add(scope)
+        if not moved:
+            return frozenset()
+        if self._tables[table].scope is None or None in before or None in now:
+            return None
+        return frozenset(scope for scope in moved if scope is not None)
+
+    async def _swap_in_full(
+        self,
+        table: str,
+        found: StagedFull,
+        after: FullWait,
+        *,
+        entry: FullTable | None = None,
+        states: frozenset[str] | None = None,
+    ) -> tuple[bool, bool]:
         """as the owner (under the pass lock), make the full staged for ``table`` current, unless a reset heard since
         it was looked for replaced the bar it was judged against (:meth:`_reload_from_volume`).
 
@@ -4362,7 +7054,14 @@ class CopyFollower:
         :param found: the full staged
         :ptype found: StagedFull
         :param after: the wait the full was judged against
-        :ptype after: _FullAfter
+        :ptype after: FullWait
+        :param entry: a lost log's recovered full's entry of the table (:meth:`_recovered_parts_moved`): the table's
+            mark and every state's version are taken from it, though ``found`` staged only ``states`` (none: nothing
+            staged, nothing applied); every other part is one the copy holds as it is. None: ``found`` is the whole
+            table's
+        :ptype entry: FullTable | None
+        :param states: with ``entry``, the states staged; None for every one
+        :ptype states: frozenset[str] | None
         :return: whether the full was applied, and whether the table no longer waits for a full
         :rtype: tuple[bool, bool]
         """
@@ -4370,7 +7069,7 @@ class CopyFollower:
         await self._drained()
         if self._states[table].full_after is not after:
             return self._stale_full(table, found)
-        floor = found.marks[table]
+        floor = found.marks[table] if entry is None else full_table_floor(table, entry)
         # what was heard of the table while it waited, the changes heard while the full staged among them: the owner's
         # alone while the lock is held (nothing drains but the owner), so the snapshot is still the table's head below
         snapshot = self._states[table].heard
@@ -4379,17 +7078,37 @@ class CopyFollower:
         await self._drained()
         if self._states[table].full_after is not after:
             return self._stale_full(table, found)
-        self._mark += 1
-        mark = self._mark
-        rows = await self._apply_staged(found.changes, mark=mark)
+        # what the changes it held by file name (decision 58) are judged by: an epoch the full holds (by its floor, or
+        # by each state's part) is let go unread at the put below; nothing is read here
+        if entry is None:
+            judged: Mapping[str | None, str] = found.versions[table]
+        else:
+            judged = frozen([(None, entry.version), *((part.scope, part.version) for part in entry.parts)])
+        # nothing staged (a lost log's recovered full whose every part the copy holds): nothing applied, the copy
+        # labelled again at the change it holds
+        if found.changes or self._applied_mark is None:
+            self._mark += 1
+            mark = self._mark
+            rows = await self._apply_staged(found.changes, mark=mark)
+        else:
+            rows, mark = 0, self._applied_mark
         # the reload's own bookkeeping, before anything that arrived during the apply is judged
         self._applied_mark = mark
         self._registry.generation_marks.adopt_generation(table, floor)
         self._current_marks = with_entry(self._current_marks, table, floor)
-        self._state_versions = with_entry(self._state_versions, table, frozen(found.versions[table]))
-        if table in found.entries:
-            # the table whole from this full: what it covers by name is in the copy
-            self._loaded_entries = with_entry(self._loaded_entries, table, found.entries[table])
+        if entry is None:
+            self._state_versions = with_entry(self._state_versions, table, frozen(found.versions[table]))
+            self._drift_rows_written(table, None)
+            if table in found.entries:
+                # the table whole from this full: what it covers by name is in the copy
+                self._loaded_entries = with_entry(self._loaded_entries, table, found.entries[table])
+        else:
+            # every state as the full holds it: the parts staged loaded, every other one the copy held as it is
+            versions: dict[str | None, str] = {None: entry.version}
+            versions.update((part.scope, part.version) for part in entry.parts)
+            self._state_versions = with_entry(self._state_versions, table, frozen(versions))
+            self._drift_rows_written(table, None if states is None else frozenset(states))
+            self._loaded_entries = with_entry(self._loaded_entries, table, entry)
         label = self._status.stamp
         self._stamp(mark, label, self._current_marks)
         # one record: what was heard while it waited, past the full, with what was heard since the snapshot after it,
@@ -4399,7 +7118,15 @@ class CopyFollower:
         since = state.heard[len(snapshot) :]
         cleared = tuple((epoch, prefixes) for epoch, prefixes in state.cleared if not _held_by_full(epoch, held, after))
         heard = (kept, *since) if kept.num_rows else since
-        self._put(table, replace(state, cleared=cleared, full_after=None).heard_now(heard))
+        landed = self._files_landed(
+            replace(state, cleared=cleared, full_after=None).heard_now(heard),
+            floor=held,
+            versions=judged,
+            incarnation=after.incarnation,
+            by_state=False,
+        )
+        self._put(table, landed)
+        self._say_held(table)
         self._say_full_reach(table, None)
         for name, wait in tuple(state.file_waits.items()):
             if _held_by_full(wait.epoch, held, after):
@@ -4417,6 +7144,7 @@ class CopyFollower:
                     "rows": found.rows,
                     "mark": floor,
                     "heard_while_waiting": kept.num_rows,
+                    "states_loaded": None if entry is None or states is None else len(states),
                 }
             },
         )
@@ -4428,8 +7156,8 @@ class CopyFollower:
         return True, self._states[table].full_after is None
 
     async def _swap_in_states(
-        self, table: str, found: StagedFull, after: _FullAfter, states: frozenset[str]
-    ) -> tuple[bool, bool]:
+        self, table: str, found: StagedFull, after: FullWait, states: frozenset[str]
+    ) -> tuple[bool, bool, FullWait | None]:
         """as the owner (under the pass lock), make the full's parts of ``states`` staged for ``table`` current, and
         leave every other state as the copy holds it (decision 54 (c)): the wait was for covered or lost delta files
         whose records named complete every state their commits wrote, so these parts hold all of their changes.
@@ -4440,27 +7168,35 @@ class CopyFollower:
         cover end (:meth:`_file_read`), so the next pass applies the rest. A prefix heard cleared whose state cannot be
         told sends the table waiting for the whole table's full instead (nothing applied).
 
+        ``states`` may be one group of the states the wait reloads (:meth:`_reload_from_volume`): while states are left,
+        the wait stands, narrowed to them (its :attr:`FullWait.scopes`), with the states swapped in so far and their
+        parts' oldest version (:attr:`FullWait.reloaded`, :attr:`FullWait.reloaded_floor`), so no pass takes the table
+        and the next group (or, past a failure, the next look) reloads only the states left. A file wait ends once every
+        state its commit wrote is among those swapped in under the wait, at a version holding its epoch.
+
         :param table: the table
         :ptype table: str
         :param found: the states staged (:meth:`VolumeFulls.stage` with ``states``)
         :ptype found: StagedFull
         :param after: the wait the full was judged against
-        :ptype after: _FullAfter
+        :ptype after: FullWait
         :param states: the states staged
         :ptype states: frozenset[str]
-        :return: whether the parts were applied, and whether the table no longer waits for a full
-        :rtype: tuple[bool, bool]
+        :return: whether the parts were applied, whether the table no longer waits for a full, and the wait this swap
+            put for the states left (None: none left, or nothing applied). The drain that ends the swap may replace it,
+            so the next group goes on only while it is the one standing (:meth:`_reload_from_volume`)
+        :rtype: tuple[bool, bool, FullWait | None]
         """
         await self._drained()
         if self._states[table].full_after is not after:
-            return self._stale_full(table, found)
+            return (*self._stale_full(table, found), None)
         followed = self._tables[table]
         versions = found.versions[table]
         snapshot = self._states[table].heard
         kept = await self._past_states(followed, snapshot, versions, after.incarnation)
         await self._drained()
         if self._states[table].full_after is not after:
-            return self._stale_full(table, found)
+            return (*self._stale_full(table, found), None)
         cleared = _cleared_past_states(followed, self._states[table].cleared, versions, after.incarnation)
         if cleared is None:
             log.warning(
@@ -4470,7 +7206,14 @@ class CopyFollower:
             )
             self._set_full_after(table, replace(after, scopes=None))
             self._say_short_of_full(table, "a prefix heard cleared names no state: the whole table's full is loaded")
-            return False, False
+            return False, False, None
+        left = (_reload_states(followed, after.scopes) or frozenset()) - states
+        # the last group: the changes it held by file name (decision 58) are judged by every state this wait reloaded,
+        # each at its part's version (those of earlier groups as the copy holds them now); nothing read here
+        before = self._state_versions.get(table) or frozen()
+        judged = frozen(
+            [*((scope, version) for scope, version in before.items() if scope in after.reloaded), *versions.items()]
+        )
         self._mark += 1
         mark = self._mark
         rows = await self._apply_staged(found.changes, mark=mark)
@@ -4479,21 +7222,41 @@ class CopyFollower:
         if held is not None:
             # each reloaded state is at its part's version; every other state at the version it was
             self._state_versions = with_entry(self._state_versions, table, with_entries(held, versions))
+        self._drift_rows_written(table, frozenset(states))
         label = self._status.stamp
         self._stamp(mark, label, self._current_marks)
-        # one record: what was heard, less what the parts hold, the prefixes heard cleared past them, and no full
+        # the states swapped in under this wait so far, and the oldest version of their parts
+        reloaded = after.reloaded | states
+        oldest = found.marks[table] if not after.reloaded else _older_version(after.reloaded_floor, found.marks[table])
+        # the wait stands, narrowed to the states left, until the last group lands; else no full is waited for
+        standing = (
+            replace(
+                after,
+                scopes=(after.scopes or frozenset()) - states,
+                reloaded=reloaded,
+                reloaded_floor=oldest,
+            )
+            if left
+            else None
+        )
+        # one record: what was heard, less what the parts hold, the prefixes heard cleared past them, and the wait
         state = self._states[table]
         since = state.heard[len(snapshot) :]
         heard = (kept, *since) if kept.num_rows else since
-        self._put(table, replace(state, cleared=cleared, full_after=None).heard_now(heard))
-        self._say_full_reach(table, None)
-        floor = split_generation_token(found.marks[table])
+        put = replace(state, cleared=cleared, full_after=standing).heard_now(heard)
+        if standing is None:
+            put = self._files_landed(put, floor=None, versions=judged, incarnation=after.incarnation, by_state=True)
+        self._put(table, put)
+        self._say_held(table)
+        self._say_full_reach(table, standing)
+        floor = split_generation_token(oldest) if oldest is not None else None
         for name, wait in tuple(state.file_waits.items()):
             # a wait ends only when the parts hold its epoch and it named every state its commit wrote among them
-            reach = _reload_states(followed, wait.scopes)
-            if reach is not None and reach <= states and _held_by_full(wait.epoch, floor, after):
+            reach = _reload_states(followed, _complete_states(followed, wait))
+            if reach is not None and reach <= reloaded and _held_by_full(wait.epoch, floor, after):
                 self._file_read(table, name, why=f"the full's parts of its states hold epoch {wait.epoch}")
-        self._say_waiting_for_full(table, None)
+        if standing is None:
+            self._say_waiting_for_full(table, None)
         self._rows_since_mark += rows
         self._status.applied += 1
         log.info(
@@ -4504,6 +7267,7 @@ class CopyFollower:
                     "why": after.why,
                     "manifest": found.manifest,
                     "states": len(states),
+                    "states_left": len(left),
                     "rows": found.rows,
                     "mark": found.marks[table],
                     "heard_while_waiting": kept.num_rows,
@@ -4514,7 +7278,29 @@ class CopyFollower:
             for listener in tuple(self._listeners):
                 listener(label)
         await self._drained()
-        return True, self._states[table].full_after is None
+        return True, self._states[table].full_after is None, standing
+
+    def _reloaded_nothing(self, table: str) -> None:
+        """as the owner (under the pass lock), end ``table``'s wait for a full whose states are known and none
+        (:func:`_reload_states` empty): nothing is read off the volume or applied, and the table's mark does not move.
+        What it heard while it waited applies from its files as before. Why (2026-12-03): such a wait
+        reloaded the whole table. What it held by file name stays held, nothing judged held (decision 58).
+
+        :param table: the table
+        :ptype table: str
+        :return: nothing
+        :rtype: None
+        """
+        state = replace(self._states[table], full_after=None)
+        self._put(table, self._files_landed(state, floor=None, versions=None, incarnation=None, by_state=False))
+        self._say_held(table)
+        self._say_full_reach(table, None)
+        self._say_waiting_for_full(table, None)
+        log.info(
+            "a table's wait for a full whose states are known and none ended: nothing reloaded",
+            extra={"extra_data": {"table": table}},
+        )
+        self._poked.set()
 
     def _stale_full(self, table: str, found: StagedFull) -> tuple[bool, bool]:
         """a full staged for ``table`` that a reset heard since replaced: never applied (its stage is dropped by
@@ -4623,7 +7409,7 @@ class CopyFollower:
 
     def _say_short_of_full(self, table: str, short: str) -> None:
         """say in the status that ``table`` still waits for a full, and why the last look found none, after what it
-        waits for (its :attr:`_FullAfter.why`: ``reset``, ``file_covered``, ``file_lost``, ...).
+        waits for (its :attr:`FullWait.why`: ``reset``, ``file_covered``, ``file_lost``, ...).
 
         Why the wait's own why leads every look's text: the status is a level, read at any moment, not an edge. The
         look replaced the wait's why with its own (``no full on the volume``) one poll after the wait began, so an
@@ -4700,7 +7486,13 @@ class CopyFollower:
                         reach, why = await self._look_for(table, wait)
                     answer = wait.answer
                     judged_to = wait.judged_to
-                    if reach is None and self._recreate is not None and wait.answer not in _ANSWERED:
+                    asked = (
+                        reach is None
+                        and self._recreate is not None
+                        and wait.answer not in _ANSWERED
+                        and time.monotonic() >= wait.ask_after
+                    )
+                    if asked:
                         answer = await self._ask(table, wait)
                     if reach is None and wait.why == UNCONFIRMED_FILE_WAIT and answer in _NO_WRITER_ANSWERS:
                         # no writer confirms it: judged here, from the full loaded and the log, never L3
@@ -4709,7 +7501,9 @@ class CopyFollower:
                             answer = _SUPERSEDED
                     async with self._lock:
                         await self._drained()
-                        answered = self._file_looked(table, wait, reach, why, answer, judged_to) or answered
+                        answered = (
+                            self._file_looked(table, wait, reach, why, answer, judged_to, asked_now=asked) or answered
+                        )
                 if not answered:
                     return False
 
@@ -4724,6 +7518,8 @@ class CopyFollower:
         why: str,
         answer: str | None,
         judged_to: str | None = None,
+        *,
+        asked_now: bool = False,
     ) -> bool:
         """what a look at a waited-for file found, judged by the owner: discarded when the wait was ended or replaced
         meanwhile (a reset's full replaced the table), else the file's reach heard and the wait ended, or the wait
@@ -4741,6 +7537,8 @@ class CopyFollower:
         :ptype answer: str | None
         :param judged_to: the head of the log a load's unconfirmed file was judged to here, if it was
         :ptype judged_to: str | None
+        :param asked_now: whether this look asked the writer (``answer`` is its answer)
+        :ptype asked_now: bool
         :return: whether the writer answered this look so that the files are read again at once
         :rtype: bool
         """
@@ -4758,6 +7556,12 @@ class CopyFollower:
             return False
         asked = answer != wait.answer
         new = replace(wait, why=why, answer=answer, judged_to=judged_to if judged_to is not None else wait.judged_to)
+        if asked_now and answer in _NO_WRITER_ANSWERS:
+            # asked again only after a wait doubling with each such answer in a row. Why (2026-12-03): with no
+            # writer, or a writer whose recreation failed (its read of the file's keys from L3, done again on each
+            # ask), every copy asked again at every file poll (5 s), for as long as the wait lasted
+            pause = min(max(self._file_poll_seconds, self._retry_waits[1]), self._file_poll_seconds * 2**wait.asks)
+            new = replace(new, asks=wait.asks + 1, ask_after=time.monotonic() + pause)
         answered = asked and new.watch and answer in _ANSWERED
         recovering = new.watch or new.why == "record_missing"
         covered = answer == "covered"
@@ -4773,8 +7577,15 @@ class CopyFollower:
             # deletes took it): the file never comes, a full at or past its epoch holds its change. Never L3
             new = replace(new, watch=False)
             self._put(table, replace(self._states[table], file_waits=with_entry(waits, wait.file, new)))
+            # the states the full reloads: those the record names complete, or a load's or a clear's, the states its
+            # prefixes name (every row its change wrote). Why (2026-12-03): a load's or a clear's record
+            # names no scopes, so its covered or lost file reloaded the whole table from the full
             self._wait_for_reload(
-                table, "file_covered" if covered else "file_lost", wait.epoch, keep=True, scopes=wait.scopes
+                table,
+                "file_covered" if covered else "file_lost",
+                wait.epoch,
+                keep=True,
+                scopes=_complete_states(self._tables[table], wait),
             )
         else:
             self._put(table, replace(self._states[table], file_waits=with_entry(waits, wait.file, new)))
@@ -4913,8 +7724,8 @@ class CopyFollower:
             return
         if reach.prefixes:
             self._clear_heard(table, wait.epoch, reach.prefixes)
-        # the file's own keys: what the wait was for, never counted as held past it
-        self._hear(table, reach.heard, held=False)
+        # the file's own keys: what the wait was for, never counted as held past it; the file's version kept with them
+        self._hear(table, reach.heard, held=False, epoch=wait.epoch, version=delta_file_version(wait.file))
 
     def _file_read(self, table: str, name: str, *, why: str) -> None:
         """a waited-for file reads (its reach heard first, :meth:`_hear_file`), or a full now holds its epoch: it is no
@@ -4935,9 +7746,13 @@ class CopyFollower:
             return
         waits = without_entry(state.file_waits, name)
         # what the table holds back changed: the keys parked for the waits are judged again (_take)
-        self._put(table, replace(state, file_waits=waits, parked=None))
+        state = replace(state, file_waits=waits, parked=None)
+        # an epoch held by file name whose file a pass could not have (decision 58) stays held: the next pass reads
+        # its file (:meth:`_take_held_files`), or a full that holds it let it go when it landed
+        self._put(table, state)
         if not waits:
             self._end_held_count(table)
+        self._say_held(table)
         self._say_file_waits(table)
         log.warning(
             "a copy follower's table no longer waits for a delta file; its held changes apply",
@@ -4990,6 +7805,8 @@ class CopyFollower:
                 on_file_wanted=self._on_file_wanted(name) if self._tables[name].delta_files else None,
                 on_keys=self._on_keys(name),
                 on_file_read=self._on_file_read(name) if self._tables[name].delta_files else None,
+                on_file_landed_nothing=(self._on_file_landed_nothing(name) if self._tables[name].delta_files else None),
+                on_keys_with_file=self._on_keys_with_file(name) if self._tables[name].delta_files else None,
             )
             self._removers = (*self._removers, remover)
         if self._stamp_table is not None:
@@ -5040,7 +7857,16 @@ class CopyFollower:
             self._beating = asyncio.create_task(self._keep_beating(self._beats), name="copy beat")
         self.register()
         if self._fulls is not None:
-            whole = await self._start_from_volume(self._fulls)
+            # a start from the volume is never whole (_start_from_volume): settles deferred BEFORE its first apply, as
+            # the back fill's are. WHY (cobalt prod 2026-12-03, a reports pod 13.5 min to start): deferred only after
+            # the start, six whole newest-first steps at 64-68 s each re-derived 46 states' pages, never served, that
+            # the whole settle after the start derives again. The follower's due flag is set once the start ends (a
+            # start that failed part way too: its applies derived nothing), so only a pass after it asks that settle.
+            due = isinstance(self._backend, _SettlesWhole) and self._backend.defer_settles_until_whole()
+            try:
+                whole = await self._start_from_volume(self._fulls)
+            finally:
+                self._whole_settle = due
         elif self._checkpoints is None:
             await self.warm()
             whole = False
@@ -5073,7 +7899,7 @@ class CopyFollower:
         stale time a quieter replica's recovery removed the busy copy's beat and its pins under a live reload (a scratch
         repro, interval 0.2 s and stale 1 s with a change every 0.05 s: 1 put in 2 s, the pin gone at 2.5 s), and the
         busy copy itself never ran the recovery. Puts stay one an interval when quiet, and one an interval plus one a
-        change of marks when marks are said (``marks=False``: one an interval, whatever the changes).
+        change of marks when put after each change (``marks=False``: one an interval, whatever the changes).
 
         :param beats: the copy's beat
         :ptype beats: CopyBeats
@@ -5119,6 +7945,7 @@ class CopyFollower:
             return False
         followed_missing = {name: why for name, why in staged.missing.items() if name in self._tables}
         self._mark += 1
+        self._drift_equal = frozen()
         await self._apply_staged(staged.changes, mark=self._mark)
         self._applied_mark = self._mark
         # the loaded tables' marks alone: a table still to be read whole has no mark a checkpoint may record
@@ -5185,6 +8012,7 @@ class CopyFollower:
         async with self._lock:
             await self._drained()
             self._mark += 1
+            self._drift_rows_written(change.table, None)
             await self._apply_staged([change], mark=self._mark)
 
     async def _load_full(self, full: StagedFull, staged: Any) -> bool:
@@ -5214,6 +8042,7 @@ class CopyFollower:
         self._stamp(self._mark, None, marks)
         self._current_marks = frozen(marks)
         self._state_versions = frozen({name: frozen(held) for name, held in full.versions.items()})
+        self._drift_equal = frozen()
         # a table a checkpoint moved past the full is at its checkpoint's mark, not the full's parts
         self._start_versions = frozen(
             {name: frozen(held) for name, held in full.versions.items() if marks.get(name) == full.marks.get(name)}
@@ -5246,7 +8075,8 @@ class CopyFollower:
         status says the follower is waiting for the full, and it looks again every ``poll_seconds``. A copy never reads
         an opted-in table whole from L3 (decision 14 of the delta-files design: the writer rebuilds the full from L3
         once). A part the manifest names that is gone (a newer full was published and the old one swept) is looked
-        for again the same way.
+        for again the same way, and so is a look the volume fails with an error of its own (:func:`_volume_failed`):
+        the tables already applied this start are kept, never applied again.
 
         :param fulls: the volume's fulls
         :ptype fulls: VolumeFulls
@@ -5271,31 +8101,45 @@ class CopyFollower:
             nonlocal staged, said, heard
             if self._status.phase is FollowerPhase.STOPPED:
                 return True
-            # pinned in the copy's beat for the look: the writer sweeps no part of it while the start reads it
-            manifest = await self._taken_full(fulls.root)
-
-            def done(table: str, backfill: Any) -> None:
-                if manifest is not None:
-                    loaded[table] = manifest.tables[table]
-                if backfill is not None:
-                    backfills[table] = backfill
-
+            found: StagedFull | FullAbsent
             try:
-                # a table at a time, each applied before the next is staged (_apply_from_full): never the whole full;
-                # a per-run table newest first, in steps of START_SEGMENT_ROWS, its older runs left to _back_fill
-                found = await fulls.stage(
-                    self._backend,
-                    manifest=manifest,
-                    apply_each=self._apply_from_full,
-                    loaded=frozen(loaded),
-                    part_runs=self._part_runs,
-                    segment_rows=START_SEGMENT_ROWS,
-                    on_loaded=done,
-                )
-            except FileNotFoundError as exc:
-                found = FullAbsent(f"a part of the current full is not on the volume ({exc.filename}); looking again")
-            finally:
-                await self._let_full_go(manifest)
+                # pinned in the copy's beat for the look: the writer sweeps no part of it while the start reads it
+                manifest = await self._taken_full(fulls.root)
+            except OSError as exc:
+                if exc.errno is None:
+                    raise
+                manifest, found = None, _volume_failed(exc)
+            else:
+
+                def done(table: str, backfill: Any) -> None:
+                    if manifest is not None:
+                        loaded[table] = manifest.tables[table]
+                    if backfill is not None:
+                        backfills[table] = backfill
+
+                try:
+                    # a table at a time, each applied before the next is staged (_apply_from_full): never the whole
+                    # full; a per-run table newest first, in steps of START_SEGMENT_ROWS, its older runs left to
+                    # _back_fill
+                    found = await fulls.stage(
+                        self._backend,
+                        manifest=manifest,
+                        apply_each=self._apply_from_full,
+                        loaded=frozen(loaded),
+                        part_runs=self._part_runs,
+                        segment_rows=START_SEGMENT_ROWS,
+                        on_loaded=done,
+                    )
+                except FileNotFoundError as exc:
+                    found = FullAbsent(
+                        f"a part of the current full is not on the volume ({exc.filename}); looking again"
+                    )
+                except OSError as exc:
+                    if exc.errno is None:
+                        raise
+                    found = _volume_failed(exc)
+                finally:
+                    await self._let_full_go(manifest)
             if isinstance(found, StagedFull):
                 staged = replace(found, backfill=frozen(backfills))
                 return True
@@ -5365,6 +8209,17 @@ class CopyFollower:
         assert fulls is not None  # noqa: S101 -- a back fill is left only by a start from the volume
         async with self._lock:
             await self._drained()
+            if not self._backfill:
+                # only runs waiting for the writer to cut their parts are left: the waiting task pokes once it plans
+                # them (:meth:`_take_ranged`); a pass meanwhile does nothing, never a busy loop
+                self._poked.clear()
+                waiting = sum(int(lost.num_rows) for lost in self._range_waits.values())
+                self._say(
+                    FollowerPhase.FOLLOWING,
+                    f"back filling older runs: {waiting} runs of {len(self._range_waits)} states wait for the writer "
+                    "to cut their parts by run",
+                )
+                return False
             # the table whose next run is newest: one Python object a table, never a run
             name = max(sorted(self._backfill), key=lambda table: self._backfill[table].column("at")[0].as_py())
             plan = self._backfill[name]
@@ -5378,6 +8233,7 @@ class CopyFollower:
                 return False
             try:
                 self._mark += 1
+                self._drift_rows_written(change.table, None)
                 await self._apply_staged([change], mark=self._mark)
             except BaseException:
                 await asyncio.to_thread(self._backend.drop_stage, *(stage for stage in (change.rows,) if stage))
@@ -5406,8 +8262,12 @@ class CopyFollower:
     async def _replan(self, name: str, exc: FileNotFoundError) -> None:
         """a back fill's plan of ``name`` with each part no longer on the volume planned again from the current full's
         part of its state: the runs still to load of it, as that part holds them (a run the writer let go since is
-        gone there too). A state the current full holds no part of loads nothing more; the log's catch-up holds what
-        the writer does.
+        gone there too). A part cut in run-range pieces is planned by the pieces holding a missing run, from the
+        manifest alone (:meth:`_pieces_for_runs`). A part not cut by run is never loaded whole while the writer can cut
+        it: its missing runs wait for the writer to cut it (decision 57, :meth:`_hold_for_range`); with no ask path, or
+        a writer older than the ask, it is planned as a start plans it (:meth:`_whole_part_runs`: whole when its runs
+        are not ranges of it). A state the current full holds no part of loads nothing more; the log's catch-up holds
+        what the writer does.
 
         :param name: the table
         :ptype name: str
@@ -5415,37 +8275,390 @@ class CopyFollower:
         :ptype exc: FileNotFoundError
         :return: nothing
         :rtype: None
+        :raises OSError: when the volume fails a part's lookup with anything but "not there": nothing is replanned
         """
         fulls = self._fulls
         assert fulls is not None  # noqa: S101 -- as _back_fill
         plan = self._backfill[name]
         files = pc.unique(plan.column("file")).to_pylist()  # one a part (a state), never a run
-        gone = [file for file in files if not await asyncio.to_thread((fulls.root / file).is_file)]
+        # gone only by the volume's answer (volume_lookup): a volume error raises, the plan is kept whole, and the pass
+        # fails into its doubling wait (run). Why: Path.is_file answers False on any OSError, so during a volume outage
+        # a part still on the volume was planned again from the current full
+        present = set(await asyncio.to_thread(files_on_volume, fulls.root, files))
+        gone = [file for file in files if file not in present]
         manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
         entry = None if manifest is None else manifest.tables.get(name)
         kept = [plan.filter(pc.invert(pc.is_in(plan.column("file"), value_set=pa.array(gone, pa.string()))))]
+        waiting = 0
         for file in gone:
             lost = plan.filter(pc.equal(plan.column("file"), file))
             scope = lost.column("scope")[0].as_py()
             part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
-            found = None if part is None else await fulls.part_plan(fulls.tables[name], part, self._part_runs)
-            if found is None:
-                log.error(
-                    "a copy's back fill met a part a newer full swept, and the current full holds no part of its state "
-                    "it can take runs from; its older runs are not back filled",
-                    extra={"extra_data": {"table": name, "scope": scope, "file": file, "runs": lost.num_rows}},
-                )
+            if part is not None and part.cut_by_run:
+                kept.append(await self._pieces_for_runs(fulls, name, part, lost))
                 continue
-            runs = pc.is_in(found.column("run"), value_set=pc.unique(lost.column("run")))
-            taken = found.filter(runs)
-            kept.append(taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_))))
+            if part is not None and scope is not None and self._asks_ranged() is not None:
+                # WHY (decision 57): loaded whole here, 100% of the state's rows; the writer cuts it once for every copy
+                self._hold_for_range(name, scope, lost)
+                waiting += lost.num_rows
+                continue
+            if part is not None:
+                _RANGED_FALLBACKS.labels(table=name, why=self._ranged_fallback_why()).inc()
+            found = await self._whole_part_runs(fulls, name, entry, part, lost)
+            if found is not None:
+                kept.append(found)
         replanned = pa.concat_tables(kept).sort_by(START_PLAN_ORDER)
         others = [(table, held) for table, held in self._backfill.items() if table != name]
         self._backfill = frozen([*others, (name, replanned)] if replanned.num_rows else others)
         log.warning(
             "a copy's back fill met a part a newer full swept; its runs still to load are planned from the current full",
-            extra={"extra_data": {"table": name, "gone": gone, "missing": exc.filename, "runs": replanned.num_rows}},
+            extra={
+                "extra_data": {
+                    "table": name,
+                    "gone": gone,
+                    "missing": exc.filename,
+                    "runs": replanned.num_rows,
+                    "waiting_for_the_writer": waiting,
+                }
+            },
         )
+
+    def _asks_ranged(self) -> _RangedRecreate | None:
+        """the ask path that can ask the writer to cut a part by run; None when none is wired or a writer said it does
+        not know the ask (decision 57).
+
+        :return: the asks, or None
+        :rtype: _RangedRecreate | None
+        """
+        asks = self._recreate
+        return asks if isinstance(asks, _RangedRecreate) and not self._ranged_refused else None
+
+    def _ranged_fallback_why(self) -> str:
+        """why a swept state's part not cut by run is loaded whole: ``not_supported`` or ``no_asks``.
+
+        :return: the why
+        :rtype: str
+        """
+        return "not_supported" if self._ranged_refused else "no_asks"
+
+    async def _pieces_for_runs(self, fulls: VolumeFulls, name: str, part: FullPart, lost: Any) -> Any:
+        """the back fill's plan of the pieces of ``part`` (cut by run, :attr:`FullPart.cut_by_run`) whose run range
+        holds a run of ``lost``: from the manifest alone, nothing read to plan it (a stat a piece). A piece is never cut
+        (it is the copy's part as a whole), so a piece holding a missing run loads whole, its runs already served
+        loaded over the copy again, which takes nothing away (the full's rows, at or past those served).
+
+        A run ``lost`` names by a piece of an older part (its ``part`` set: the run is that piece's highest, its lowest
+        unknown) takes every piece at or below it: more rows, never fewer. Why by range: a plan of a part's pieces
+        names each by its highest run alone, and taking those whose highest run was still to load dropped a piece whose
+        highest run was not, though it held runs that were.
+
+        :param fulls: the volume's fulls
+        :ptype fulls: VolumeFulls
+        :param name: the table
+        :ptype name: str
+        :param part: the current full's part of the state
+        :ptype part: FullPart
+        :param lost: the state's runs still to load (``volume_fulls.START_PLAN_SCHEMA``)
+        :ptype lost: pyarrow.Table
+        :return: the pieces' plan, none of it newest
+        :rtype: pyarrow.Table
+        :raises FileNotFoundError: when a piece is not on the volume
+        """
+        plan = await fulls.part_plan(fulls.tables[name], part, self._part_runs)
+        assert plan is not None  # noqa: S101 -- a part cut by run always plans by its pieces
+        firsts = np.array([piece.first for piece in part.pieces], np.int64)  # one a piece, never one a run
+        lasts = np.array([piece.last for piece in part.pieces], np.int64)
+        runs = lost.column("run").to_numpy()
+        by_piece = lost.column("part").is_valid().to_numpy(zero_copy_only=False)
+        each = np.unique(runs[~by_piece])
+        if (each < 0).any():
+            hit = np.ones(len(firsts), np.bool_)  # a range of a whole part: every run
+        elif len(each):
+            at = np.searchsorted(each, firsts, side="left")
+            hit = (at < len(each)) & (each[np.minimum(at, len(each) - 1)] <= lasts)
+        else:
+            hit = np.zeros(len(firsts), np.bool_)
+        if by_piece.any():
+            hit |= firsts <= int(runs[by_piece].max())
+        taken = plan.filter(pa.array(hit))
+        return taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_)))
+
+    async def _whole_part_runs(
+        self, fulls: VolumeFulls, name: str, entry: FullTable | None, part: FullPart | None, lost: Any
+    ) -> Any | None:
+        """the back fill's plan of a swept state's runs still to load, from the current full's part of it planned as a
+        start plans a part (``VolumeFulls.start_plan``): a part whose runs are not ranges of it (an older writer's
+        order) as one range of all its rows (run -1, said at WARNING), its rows every run's. Why: planned by its runs
+        alone it answered None, and the state's runs still to load were dropped with an ERROR, missing from the copy
+        until a restart or a reload. Its rows are the current full's, at or past those the back fill loaded, and the
+        newest runs it holds again are rows the copy already serves: loading them over the copy takes nothing away.
+        Taken only when the writer cannot cut the part (decision 57: no ask path, or a writer older than the ask).
+
+        :param fulls: the volume's fulls
+        :ptype fulls: VolumeFulls
+        :param name: the table
+        :ptype name: str
+        :param entry: the current full's entry of the table; None when it holds none
+        :ptype entry: FullTable | None
+        :param part: the current full's part of the state; None when it holds none
+        :ptype part: FullPart | None
+        :param lost: the state's runs still to load (``volume_fulls.START_PLAN_SCHEMA``)
+        :ptype lost: pyarrow.Table
+        :return: the plan, none of it newest; None when the current full holds no part of the state: no older run of
+            it is owed (said at WARNING, the why at the line)
+        :rtype: pyarrow.Table | None
+        :raises FileNotFoundError: when the part is not on the volume
+        """
+        scope = lost.column("scope")[0].as_py()
+        found = (
+            None
+            if part is None or entry is None
+            else await fulls.start_plan(
+                fulls.tables[name], FullTable(version=entry.version, parts=(part,)), self._part_runs
+            )
+        )
+        if found is None:
+            # WHY nothing is owed, so nothing is missing (2026-12-03, traced through delta_fold): every manifest a
+            # writer publishes carries every table of the one before (``dict(current.tables)`` in each publisher), and
+            # a fold round always leaves a part for a state it folds (empty when its rows were deleted). A state has
+            # NO part only when L3 held no row of it the keep rule keeps at the newer full's version: a rebuild from L3
+            # (``_parts_of_rows``), a recovery that replaced the state (decision 31), or a reset published empty. So
+            # every run ``lost`` names was deleted (or reset) after the full the copy started from. The copy's log
+            # catch-up starts at that full's marks, after this back fill (never a gap: a lost epoch leaves the copy
+            # behind until the log is put back), and applies each of those changes: a delete of a row the copy never
+            # loaded takes nothing, and every row written since comes through the log. Loading the older runs would
+            # only load rows the log then deletes. Tested: test_copy_start_newest_first, a state a newer full holds no
+            # part of, at the hold's bound.
+            log.warning(
+                "a copy's back fill met a part a newer full swept, and the current full holds no row of its state: "
+                "L3 held none at that full's version (deleted, reset, or rebuilt without it), so no older run of it "
+                "is owed; the log's catch-up from the start's full applies every change since",
+                extra={"extra_data": {"table": name, "scope": scope, "runs": lost.num_rows}},
+            )
+            return None
+        runs = pc.or_(
+            pc.is_in(found.column("run"), value_set=pc.unique(lost.column("run"))),
+            pc.equal(found.column("run"), pa.scalar(-1, pa.int64())),
+        )
+        taken = found.filter(runs)
+        return taken.set_column(8, taken.schema.field("newest"), pa.array(np.zeros(taken.num_rows, np.bool_)))
+
+    def _hold_for_range(self, name: str, scope: str, lost: Any) -> None:
+        """hold a swept state's runs still to load out of the back fill until the writer cuts its part by run (decision
+        57), and start the one task that asks the writer and looks for the cut part. The owner's.
+
+        :param name: the table
+        :ptype name: str
+        :param scope: the state
+        :ptype scope: str
+        :param lost: its runs still to load (``volume_fulls.START_PLAN_SCHEMA``)
+        :ptype lost: pyarrow.Table
+        :return: nothing
+        :rtype: None
+        """
+        held = self._range_waits.get((name, scope))
+        self._set_range_waits(
+            with_entry(self._range_waits, (name, scope), lost if held is None else pa.concat_tables([held, lost]))
+        )
+        task = self._range_task
+        if task is None or task.done():
+            self._range_task = asyncio.get_running_loop().create_task(
+                self._wait_for_ranged_parts(), name="copy follower asks the writer to cut parts by run"
+            )
+
+    async def _wait_for_ranged_parts(self) -> None:
+        """the one task for every state whose runs wait for the writer to cut its part by run (decision 57): ask the
+        writer once for each, take what is cut (:meth:`_take_ranged`), then wait, doubling from the first to the
+        longest of ``retry_waits`` (the shared ``RETRY_WAITS``), look again, and ask again for what is still not cut:
+        once per wait, never at once, never per commit or per pass. A writer older than the ask stops the asks at its
+        first answer (one ask, never again), and every waiting state is then planned as before.
+
+        Why one task, not one a state: its asks go one after another, so a writer older than the ask is asked exactly
+        once by this copy however many states wait.
+
+        **Bounded, a state at a time** (:func:`_ranged_asks_bound`): a state asked that many times and still not cut
+        is given up on and planned whole, as for an older writer (``gave_up``), said once at WARNING; the other states
+        keep their own count. Counted in asks, never by a clock: each state's asks so far, function-local here.
+
+        :return: nothing
+        :rtype: None
+        """
+        fulls = self._fulls
+        assert fulls is not None  # noqa: S101 -- held only by a start from the volume
+        first, longest = self._retry_waits
+        base = max(first, fulls.poll_seconds)
+        bound = _ranged_asks_bound(base, longest)
+        # function-local: each waiting state's asks and the writer's last answer; a state planned is dropped from it
+        asked: dict[tuple[str, str], tuple[int, str]] = {}
+        waits = 0
+        while self._range_waits and self._status.phase is not FollowerPhase.STOPPED:
+            try:
+                answers = await self._ask_for_ranges()
+                for key, answer in answers.items():
+                    asked[key] = (asked.get(key, (0, ""))[0] + 1, answer)
+                await self._take_ranged(
+                    answers, gave_up=frozen((key, each) for key, each in asked.items() if each[0] >= bound)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one failed look keeps every wait; the next looks after its wait
+                contain(exc, log=log, what="a copy follower could not plan the runs waiting for the writer's cut parts")
+            asked = {key: each for key, each in asked.items() if key in self._range_waits}
+            if not self._range_waits:
+                return
+            await asyncio.sleep(min(longest, base * 2**waits))
+            waits += 1
+            try:
+                await self._take_ranged({})
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - as above
+                contain(exc, log=log, what="a copy follower could not plan the runs waiting for the writer's cut parts")
+
+    async def _ask_for_ranges(self) -> Mapping[tuple[str, str], str]:
+        """ask the writer once for each waiting state, in order, stopping at a writer older than the ask.
+
+        :return: each state asked and the writer's answer (read-only)
+        :rtype: Mapping[tuple[str, str], str]
+        """
+        answers: dict[tuple[str, str], str] = {}  # function-local: one a waiting state
+        for table, scope in sorted(self._range_waits):
+            asks = self._asks_ranged()
+            if asks is None:
+                break
+            try:
+                answer = (await asks.ranged_part(table, scope)).partition(":")[0]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the ask is asked again after the wait
+                contain(exc, log=log, what="a copy follower's ask that the writer cut a part by run failed")
+                answer = "failed"
+            _RANGED_ASKS.labels(table=table, outcome=answer).inc()
+            answers[(table, scope)] = answer
+            if answer not in _RANGED_ANSWERS:
+                break  # a writer older than the ask: no other state is asked
+        return frozen(answers)
+
+    async def _take_ranged(
+        self,
+        answers: Mapping[tuple[str, str], str],
+        *,
+        gave_up: Mapping[tuple[str, str], tuple[int, str]] = _NO_RANGED_ASKS,
+    ) -> None:
+        """as the owner, plan each waiting state whose part the current full holds cut by run (its pieces holding a
+        missing run, :meth:`_pieces_for_runs`) into the back fill, and each the writer cannot cut (``unranged``), a
+        writer older than the ask was asked for (any other answer), or the hold gave up on (``gave_up``) as a start
+        plans it (:meth:`_whole_part_runs`, whole when not ranged); the rest keep waiting. Pokes a pass when any moved.
+        The states given up on are said in one WARNING: each one's runs, asks and the writer's last answer.
+
+        :param answers: the writer's answers this round of asks, by state
+        :ptype answers: Mapping[tuple[str, str], str]
+        :param gave_up: the states asked as many times as the hold's bound (:func:`_ranged_asks_bound`) and the
+            writer's last answer, by state: planned whole unless cut meanwhile (read-only)
+        :ptype gave_up: Mapping[tuple[str, str], tuple[int, str]]
+        :return: nothing
+        :rtype: None
+        :raises OSError: when the volume fails the manifest's read: every wait is kept
+        """
+        fulls = self._fulls
+        assert fulls is not None  # noqa: S101 -- as _wait_for_ranged_parts
+        async with self._lock:
+            await self._drained()
+            if not self._range_waits:
+                return
+            if any(answer not in _RANGED_ANSWERS for answer in answers.values()) and not self._ranged_refused:
+                self._ranged_refused = True
+                log.warning(
+                    "the writer does not know the ask to cut a part by run (an older writer): it is not asked again by "
+                    "this copy, and each waiting state's part is planned as before, whole when not ranged by run",
+                    extra={"extra_data": {"answers": dict(answers), "waiting": len(self._range_waits)}},
+                )
+            manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
+            moved: list[tuple[tuple[str, str], Any]] = []  # function-local: one a waiting state
+            given: list[dict[str, Any]] = []  # function-local: one a state given up on, for its one WARNING
+            for (table, scope), lost in sorted(self._range_waits.items(), key=lambda item: item[0]):
+                entry = None if manifest is None else manifest.tables.get(table)
+                part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
+                answer = answers.get((table, scope))
+                bounded = gave_up.get((table, scope))
+                try:
+                    if part is not None and part.cut_by_run:
+                        found = await self._pieces_for_runs(fulls, table, part, lost)
+                    elif self._ranged_refused or answer == "unranged" or part is None or bounded is not None:
+                        why = (
+                            "unranged"
+                            if answer == "unranged"
+                            else "gave_up"
+                            if bounded is not None and not self._ranged_refused
+                            else self._ranged_fallback_why()
+                        )
+                        found = await self._whole_part_runs(fulls, table, entry, part, lost)
+                        if part is not None:
+                            _RANGED_FALLBACKS.labels(table=table, why=why).inc()
+                        if why == "gave_up" and bounded is not None:
+                            given.append(
+                                {
+                                    "table": table,
+                                    "scope": scope,
+                                    "runs": int(lost.num_rows),
+                                    "asks": bounded[0],
+                                    "last_answer": bounded[1],
+                                    # what happened to it: its part loaded whole, or nothing, the current full holding
+                                    # no row of it (no older run owed, _whole_part_runs says why)
+                                    "planned": "whole" if found is not None else "nothing_owed",
+                                }
+                            )
+                    else:
+                        continue  # not cut yet: looked again after the wait
+                except FileNotFoundError:
+                    continue  # NOSILENT: a newer full swept it meanwhile; the next look reads the newer manifest
+                moved.append(((table, scope), found))
+            if given:
+                log.warning(
+                    "the writer did not cut swept states' parts by run within the hold's bound: each state's "
+                    "'planned' says what happened to it: 'whole', its part loaded whole as for an older writer (stale, "
+                    "never missing); 'nothing_owed', the current full holds no row of it, so no older run is owed. "
+                    "The copy's log catch-up waits no longer for them",
+                    extra={"extra_data": {"states": given, "waiting": len(self._range_waits) - len(given)}},
+                )
+            if not moved:
+                return
+            plans = dict(self._backfill)  # function-local: each table's plan, merged then frozen whole
+            for (table, scope), found in moved:
+                if found is not None and found.num_rows:
+                    held = plans.get(table)
+                    plans[table] = (found if held is None else pa.concat_tables([held, found])).sort_by(
+                        START_PLAN_ORDER
+                    )
+                log.info(
+                    "a copy's back fill planned a swept state's runs waiting for the writer's cut part",
+                    extra={
+                        "extra_data": {
+                            "table": table,
+                            "scope": scope,
+                            "runs": int(self._range_waits[(table, scope)].num_rows),
+                            "rows": 0 if found is None else int(pc.sum(found.column("length")).as_py() or 0),
+                        }
+                    },
+                )
+            self._backfill = frozen(plans)
+            planned = frozenset(key for key, _ in moved)
+            self._set_range_waits(frozen((key, lost) for key, lost in self._range_waits.items() if key not in planned))
+        self._poked.set()
+
+    def _set_range_waits(self, waits: Mapping[tuple[str, str], Any]) -> None:
+        """replace the states waiting for the writer's cut whole, and set each table's gauge of them
+        (:data:`_RANGED_HELD`). The owner's.
+
+        :param waits: the waiting states' runs, by (table, scope) (read-only)
+        :ptype waits: Mapping[tuple[str, str], Any]
+        :return: nothing
+        :rtype: None
+        """
+        tables = {table for table, _ in self._range_waits} | {table for table, _ in waits}  # function-local
+        self._range_waits = waits
+        for table in sorted(tables):
+            _RANGED_HELD.labels(table=table).set(sum(1 for held, _ in waits if held == table))
 
     @staticmethod
     async def _ask_full(asks: _FullRecreate, table: str) -> str:
@@ -5518,7 +8731,7 @@ class CopyFollower:
         try:
             # a start's older runs first, a step a pass, while the copy serves: the log's changes after the full apply
             # once every run the full holds is in the copy (_back_fill's why)
-            done = await self._back_fill() if self._backfill else await self._catch_up()
+            done = await self._back_fill() if self._backfill or self._range_waits else await self._catch_up()
             if done and self._whole_settle:
                 await self._settled_whole()
         except asyncio.CancelledError, KeyboardInterrupt:
@@ -5604,10 +8817,13 @@ class CopyFollower:
         every scope it staged: a pass the stamp moved under keeps its stages, and the next pass reads only the keys
         heard since (a key named again leaves the stage and is read again); a scope the stamp moved under is left out
         of the change and its keys kept staged the same way (:meth:`_leave_out`). A stage holding a scope a write has since
-        taken is forgotten (its keys read again once the write commits). A pass whose apply fails keeps every stage
-        and tries only the apply again -- unless the backend says the stages are gone (``LookupError``: the worker
-        holding them died): then every stage is forgotten and its keys, partitions and whole reads are put back, so the
-        next pass reads the change again (never more than the change).
+        taken is forgotten (its keys read again once the write commits) -- but a stage of finished loads' changes, read
+        from the files their writes saved, is fixed when staged and never is (order B5, :attr:`_finished_staged`). A
+        pass whose apply fails keeps every stage
+        and tries only the apply again -- unless the backend says stages are gone (``LookupError``: a stage it no longer
+        holds) or a file a stage names left the volume: then only the tables whose stage is gone are forgotten, their
+        keys, partitions and whole reads put back, so the next pass reads their change again (never more than the
+        change); every other table keeps its stage (:meth:`_stages_lost`).
 
         The pass is the owner of the copy's working state (decision 37): it drains the messages heard so far before
         it takes the keys, and again right before the apply, so a reset (or anything else) heard while it read is
@@ -5623,6 +8839,8 @@ class CopyFollower:
             if self._keeping:
                 # a pass that failed after leaving scopes out (:meth:`_leave_out`): their keys are read again
                 self._let_kept_go()
+            # the finished marks name only what is staged now (order B5)
+            self._prune_finished()
             await self._drained()
             # taken before any generation is read: every epoch at or below a mark read after it is in the copy's reach
             now = datetime.now(UTC)
@@ -5637,6 +8855,7 @@ class CopyFollower:
                 await self._registry.catch_up_generation(name, token, changes=self._changes)
                 # what the catch-up told, applied before the table is judged (a recovery keeps what was heard)
                 await self._drained()
+                self._forget_confirmed(name)
                 reason = self._registry.behind_reason(name)
                 from_list = False
                 if reason == "aged_out" and token is not None:
@@ -5654,15 +8873,27 @@ class CopyFollower:
                     and token is not None
                     and name in self._current_at
                 ):
-                    # never a warm: the keys the change notes name since the table was last current are read instead
+                    # never a warm: the keys the change notes name since the table was last current are read instead.
+                    # A restored record (``restored``) reaches here only for a copy that does not start from the volume
+                    # (no writer's full to wait for): it reads from its own last-current point, by key, sized by what it
+                    # missed, never the record's bracket from the restore's floor
                     resolved = await self._registry.resolve_behind_from_notes(name, self._current_at[name], token)
                     await self._drained()
                     reason = resolved if resolved is not None else self._registry.behind_reason(name)
+                    if reason == "notes_whole" and self._waits_out_whole_notes(name, token):
+                        # a whole-table note: the table waits for a full at or past the generation read, and holds no
+                        # other table back
+                        continue
                 if reason is not None:
                     # the registry's reason (BEHIND_REASONS): the status and collection_epoch_behind_total say the same
                     behind[name] = reason
                 else:
                     self._current_at = with_entry(self._current_at, name, now)
+            # what asked for a pass up to here was this pass's own catch-up, its messages drained above with no await
+            # since; and what the copy holds back now. A pass that makes no progress waits for anything asked after
+            # this (a key, a file, the stamp), unless it changed what is held back itself (_held_shape)
+            wakes = self._poked.wakes
+            shape = self._held_shape()
             self._status.behind = frozen(behind)
             if behind:
                 self._say(FollowerPhase.BEHIND, f"behind on {sorted(behind)}; serving the copy at {self._status.stamp}")
@@ -5674,6 +8905,9 @@ class CopyFollower:
             # stamp holds (a write's scopes settle in its own commit). Read first, a record committed after it reached
             # the pass, was read, then left out when the stamp moved, and read again: two L3 reads of one changed row
             # (reports' test_one_changed_row_reaches_the_other_replica_by_its_key_alone, 3 runs in 13, 2026-11-25)
+            # the changes held by file name before the stamp is read: only these may be judged finished under a write
+            # (complete_copy.committed_bounds holds only for them). One frozenset of epochs a table, never of keys
+            before = frozen({name: frozenset(state.files_heard) for name, state in self._states.items()})
             first = await self._settled()
             scoped = _scoped(first)
             writing = isinstance(first, Unsettled)
@@ -5681,30 +8915,59 @@ class CopyFollower:
                 self._say(FollowerPhase.WAITING, f"a write is in progress: {first.reason}")
                 return False
             held = scoped[1] if scoped is not None else frozenset()
+            # the oldest changes held by file name (decision 58), a pass's bound of keys, read and judged in the worker:
+            # after the stamp, so the states a write holds are left in their files, never read to be put back -- but
+            # for a held state's finished loads, read from their own files and applied under the write (orders B4, B5)
+            finished = await self._take_held_files(
+                held,
+                writing=writing,
+                bars=bars,
+                bounds=_finished_bounds(first, held),
+                before=before,
+                unscoped=unscoped_bound(first) if isinstance(first, Unsettled) else None,
+            )
+            ready = finished.ready
+            # a state staged in part from its finished changes stays so while the write holds it and this pass did not
+            # take its rest; one no write holds is applied by the older rules (order B5)
+            self._finished_cut = finished.cut | ((self._finished_cut - ready) & held)
             # a stage holding a scope the write now holds (or a table of no scope, while any write is) is read again;
-            # a keyed stage loses only that scope's keys, once this pass has read (_still)
+            # a keyed stage loses only that scope's keys, once this pass has read (_still). A stage of finished changes
+            # is fixed: never (order B5)
             await self._forget_tables(
                 [
                     name
                     for name, scopes in self._staged_scopes.items()
-                    if self._held_back(scopes, held, writing=writing) and (None in scopes or not self._splittable(name))
+                    if self._held_back(scopes - self._fixed_scopes(name), held, writing=writing)
+                    and (None in scopes or not self._splittable(name))
                 ]
             )
             # the scopes waiting tables' keys heard name, found in the worker; it ends with a drain and no await after
             known = await self._heard_scopes(first)
             label = self._label(first, held, known=known)
-            if self._nothing_to_read() and not self._staged and label == self._status.stamp:
-                self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+            # keys parked behind a write that still holds their scopes are not this pass's to read (_write_parked)
+            if self._nothing_to_read(held) and not self._staged and label == self._status.stamp:
+                self._say(FollowerPhase.FOLLOWING, _current_said(label, held, self._files_left))
                 return True
-            if self._nothing_to_read() and not self._staged and self._applied_mark in self._stamps:
+            if self._nothing_to_read(held) and not self._staged and self._applied_mark in self._stamps:
                 return await self._relabel(first, label, held=held)
             # a backlog past the pass's bound is taken a few whole scopes at a time, the rest held (PASS_STAGE_KEYS);
             # a scope past it alone is staged a slice a pass and applied once whole (only under a stamp naming scopes,
             # which can leave it out of the change)
-            deferral = await self._deferred_scopes(held, cut=scoped is not None)
-            deferred = deferral.scopes
-            part = deferral.cut
+            deferral = await self._deferred_scopes(
+                held - ready, cut=scoped is not None, writing=writing, fixed=ready, left=finished.left
+            )
+            # a state the take left in a file for the bound is held back as one past the bound is, in every table: its
+            # keys heard stay heard, and the label keeps it at the epoch the copy holds it at, so no table shows a
+            # load of it another table has not applied
+            deferred = deferral.scopes | finished.left
+            # a state staged in part from its finished changes is left out of the change and kept, as one cut here is
+            part = deferral.cut | self._finished_cut
             self._part_staged = part
+            # the states this pass stages a new slice of: only these make the next pass due at once (a state staged in
+            # part whose rest this pass could not take waits for what releases it, never a pass poked again and again)
+            slicing = deferral.cut | finished.cut
+            # the write's own scopes: what is parked behind it is judged by these alone, never the backlog bound's
+            writes = held
             if deferred:
                 held = held | deferred
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
@@ -5720,28 +8983,52 @@ class CopyFollower:
             self._wait_held = frozen(
                 {name: states for name in self._tables if (states := self._light_holds(name)) is not None}
             )
-            pending, whole, partitions = self._take(held, writing=writing, splits=deferral.splits)
+            # what the take leaves pending: every state the write holds (order B5). The batches of finished changes this
+            # pass took (by identity) are staged first, with the states they finished free of the write; everything
+            # else, anything of those states reached since included, is staged with every held state held, as today.
+            # So a state reached by anything else meanwhile keeps its finished keys staged and its other keys pending:
+            # what it shows is a prefix of its loads, never a running load's row (B4 parked its finished keys too)
+            ready = ready - deferred - deferral.cut
+            pending, whole, partitions = self._take(
+                held, writing=writing, splits=deferral.splits, writes=writes, fixed=finished.fixed
+            )
+            first_round = _split_fixed(pending, finished.fixed)
             # each phase's seconds and what it moved, said on the pass's line (why: replay run 20's passes took 50-70 s,
             # 23-47 s staging and 20-36 s applying, and the logs could not say where)
             staging = time.monotonic()
             taken = {
-                "keys": sum(batch.num_rows for batches in pending.values() for batch in batches),
+                "keys": sum(
+                    batch.num_rows for batches in (*pending.values(), *first_round.values()) for batch in batches
+                ),
                 "whole": len(whole),
                 "partitions": sum(len(parts) for parts in partitions.values()),
                 "staged_before": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
             }
             try:
-                await self._stage(pending, whole, held, bars)
+                # a pass that held scopes back for the bound parks nothing: the keys it puts back may be theirs
+                await self._stage(
+                    first_round,
+                    {},
+                    held - ready,
+                    bars,
+                    park=None if deferred else writes - ready,
+                    finished=ready,
+                    records=finished.records,
+                )
+                await self._stage(
+                    pending, whole, held, bars, park=None if deferred else writes, records=finished.records
+                )
                 await self._stage_partitions(partitions, held)
             except LookupError as exc:
-                # the worker holding the stages died while this pass staged: what it had not staged is put back, and
-                # every stage (this pass's and earlier ones') is forgotten, to be read again
-                await self._unstaged(pending, whole, partitions)
-                self._stages_lost()
+                # stages were lost while this pass staged: what it had not staged is put back, and the stage of each
+                # table the backend no longer holds is forgotten, to be read again; the rest keep theirs
+                await self._unstaged(_joined_takes(first_round, pending), whole, partitions)
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"the stages were lost while staging: {exc}") from exc
             except BaseException:
-                # the table being read when it failed is read again; every table staged before it keeps its stage
-                await self._unstaged(pending, whole, partitions)
+                # the table being read when it failed is read again, unless its read kept its stage whole (_stage):
+                # then it keeps the pages it finished; every table staged before it keeps its stage
+                await self._unstaged(_joined_takes(first_round, pending), whole, partitions)
                 raise
             staged_at = time.monotonic()
             second = await self._settled()
@@ -5759,6 +9046,7 @@ class CopyFollower:
                             "partitions_waiting": self._partitions_waiting(),
                             "held": sorted(held),
                             "taken": taken,
+                            "pending": self._pending_line(),
                             "seconds": {
                                 "before_stage": round(staging - began, 3),
                                 "stage": round(staged_at - staging, 3),
@@ -5768,14 +9056,14 @@ class CopyFollower:
                     },
                 )
                 self._say(FollowerPhase.WAITING, "the stamp moved while the change was read; the next pass tops it up")
-                if part:
+                if slicing:
                     # a state staged in part: its next slice is due at once
                     self._poked.set()
                 return False
             try:
                 await self._leave_out()
             except LookupError as exc:
-                self._stages_lost()
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"the stages were lost leaving scopes out of the change: {exc}") from exc
             left_at = time.monotonic()
             if self._keeping and not self._staged:
@@ -5803,7 +9091,8 @@ class CopyFollower:
                         FollowerPhase.FOLLOWING,
                         f"{len(part | deferred)} left for the next pass (backlog bound); nothing applied this pass",
                     )
-                    self._poked.set()
+                    if slicing:
+                        self._poked.set()
                     return False
                 self._say(FollowerPhase.WAITING, "the stamp moved under every scope staged; the next pass tops it up")
                 return False
@@ -5818,6 +9107,29 @@ class CopyFollower:
                 self._say(FollowerPhase.WAITING, "every stage of the pass was forgotten; the next pass reads again")
                 return False
             label = self._label(first, held, left=self._left_scopes, known=known)
+            if (
+                not self._staged
+                and not any(self._partitions_staged.values())
+                and not part
+                and self._applied_mark in self._stamps
+            ):
+                # nothing staged and nothing cut: nothing reaches the backend, no mark, no version
+                if deferred:
+                    # States held back for the bound and nothing staged: this pass made no progress, and the next,
+                    # with nothing new heard, would do the same. It waits for what is heard: a key or a file (_post),
+                    # the writer's stamp moving (_on_stamp_moved). Why (local run 18, 2026-12-08,
+                    # diagnosis-copy-spins-past-bound-run18): published and poked again, such a pass repeated twice a
+                    # second with no end, an empty version each time. The plan takes a state whenever it can, so this
+                    # should never be reached: it warns and counts when it is
+                    self._stalled_at_bound(deferred, taken)
+                    if self._poked.wakes == wakes and self._held_shape() == shape:
+                        # nothing heard since, and this pass changed nothing the next would plan from: only its own
+                        # "the next pass takes the rest" asked, and the next pass would be this one again
+                        self._poked.clear()
+                    writes_held = held - deferred
+                    return await self._applied_nothing(label, writes_held, taken, began, bound=deferred)
+                # every key taken named a scope a write holds and went back pending
+                return await self._applied_nothing(label, held, taken, began)
             self._mark += 1
             mark = self._mark
             # what this apply touches, for the checkpoint's incremental parts: a table read whole is every scope
@@ -5844,13 +9156,13 @@ class CopyFollower:
                         touching.cancel()
                     raise
             except LookupError as exc:
-                self._stages_lost()
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"the stages were lost applying the change: {exc}") from exc
             except FileNotFoundError as exc:
-                # a delta file staged by name (_stage_as_is) left the volume before the apply read it: every stage is
-                # forgotten and the change read again, where a missing file is the wait it is (decision 29); kept,
-                # the apply would fail on it every pass
-                self._stages_lost()
+                # a delta file staged by name (_stage_as_is) left the volume before the apply read it: the stage of each
+                # table whose file is gone is forgotten and its change read again, where a missing file is the wait it
+                # is (decision 29); kept, the apply would fail on it every pass. Every other table keeps its stage
+                await self._stages_lost(exc)
                 raise _StagesLostError(f"a file staged by name left the volume before the apply: {exc}") from exc
             applied_at = time.monotonic()
             log.info(
@@ -5863,6 +9175,7 @@ class CopyFollower:
                         "taken": taken,
                         "staged_keys": sum(batch.num_rows for pairs in self._staged_heard.values() for batch in pairs),
                         "kept_keys": {name: held.pairs.num_rows for name, held in sorted(self._keeping.items())},
+                        "pending": self._pending_line(),
                         "seconds": {
                             "before_stage": round(staging - began, 3),
                             "stage": round(staged_at - staging, 3),
@@ -5893,13 +9206,8 @@ class CopyFollower:
                         }
                     },
                 )
-            # a table is current at the marks taken for this pass only when nothing of it is left to read: no key left
-            # pending (a scope the write holds, a table of no scope while any write is), no whole read, no partition
-            # a table whose left-out keys stay staged (:meth:`_leave_out`) is not
-            current = [name for name in self._tables if self._states[name].current and name not in self._keeping]
-            self._current_marks = with_entries(
-                self._current_marks, {name: self._staging_marks.get(name) for name in current}
-            )
+            # each table current at the marks taken for this pass (:meth:`_marks_current`)
+            self._current_marks = self._marks_current(self._staging_marks)
             self._stamp(mark, label, self._current_marks)
             # why each table read whole was: the situation a checkpoint writing it whole again is in
             whole_whys = {name: why for name, why in self._staged_whole.items() if name in touched}
@@ -5915,11 +9223,14 @@ class CopyFollower:
             self._partitions_staged = frozen()
             # the left-out keys, kept aside through the apply, are each table's stage again for the next pass
             await self._keep_left_out()
+            self._staged_files = frozen(
+                {name: files for name, files in self._staged_files.items() if name in self._staged}
+            )
             self._rows_since_mark += rows
             self._status.stamp = label
             self._status.applied += 1
             self._status.last_apply_seconds = time.monotonic() - began
-            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, deferred | part))
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held, deferred | part | self._files_left))
             if deferred or part:
                 # the scopes held back for the bound, and a state staged in part: the next pass takes them, at once
                 log.info(
@@ -5933,7 +9244,8 @@ class CopyFollower:
                         }
                     },
                 )
-                self._poked.set()
+                if deferred or slicing:
+                    self._poked.set()
             for listener in tuple(self._listeners):
                 listener(label)
             # the copy is labelled and the pass's state let go: the wait for the keys made distinct holds nothing
@@ -5944,38 +9256,47 @@ class CopyFollower:
             return True
 
     def _clears_queued(self) -> bool:
-        """whether a cleared prefix of a table not waiting is queued, its keys not yet named.
+        """whether a cleared prefix of a table not waiting is queued, its keys not yet named: one behind a change held
+        by file name waits for it (:meth:`_keys_of_cleared_prefixes`), so it is not queued for this pass.
 
         :return: whether one is
         :rtype: bool
         """
-        return any(state.cleared and not state.waiting for state in self._states.values())
+        return any(
+            state.cleared and not state.waiting and _clear_due(self._tables[name], state)
+            for name, state in self._states.items()
+        )
 
-    def _nothing_to_read(self) -> bool:
+    def _nothing_to_read(self, held: frozenset[str] | None = None) -> bool:
         """whether nothing heard is left for a pass to read: a table waiting for a delta file or its full holds what was
-        heard of it, which is not a pass's to apply.
+        heard of it, which is not a pass's to apply; nor are keys parked behind a write while it holds ``held``
+        (:func:`_write_parked`).
 
+        :param held: the scopes a write in progress holds now; None judges every key heard as to read
+        :ptype held: frozenset[str] | None
         :return: whether nothing is
         :rtype: bool
         """
-        return not any(self._to_read(name, state) for name, state in self._states.items())
+        return not any(self._to_read(name, state, held) for name, state in self._states.items())
 
-    def _to_read(self, name: str, state: _TableState) -> bool:
-        """whether a pass has something of a table to read: anything heard of a table not waiting; of one whose loads'
-        waits hold only their own states (:meth:`_light_holds`), a batch heard since its parked one, a partition, or a
-        prefix of another state cleared.
+    def _to_read(self, name: str, state: _TableState, held: frozenset[str] | None = None) -> bool:
+        """whether a pass has something of a table to read: anything heard of a table not waiting, less a batch parked
+        behind a write while it holds ``held``; of one whose loads' waits hold only their own states
+        (:meth:`_light_holds`), a batch heard since its parked one, a partition, or a prefix of another state cleared.
 
         :param name: the table
         :ptype name: str
         :param state: its state
         :ptype state: _TableState
+        :param held: the scopes a write in progress holds now; None for every key heard
+        :ptype held: frozenset[str] | None
         :return: whether it has
         :rtype: bool
         """
         if state.whole is not None:
             return True
         if not state.waiting:
-            return bool(state.heard or state.partitions or state.cleared or state.emptied is not None)
+            return bool(_unparked(state, held) or state.partitions or state.cleared or state.emptied is not None)
         light = self._light_holds(name)
         if light is None:
             return False
@@ -6037,8 +9358,8 @@ class CopyFollower:
         pod's backend no worker round trip, no settle of an empty change, no publish of unchanged rows.
 
         Why in place: a reader learns its stamp from the mark its state holds (:meth:`current`), so the new
-        label goes on the mark the copy holds now, with each table's mark now (every table is current: nothing is left
-        pending). A reader that opened before still reads the same rows; it reads them under the label it read first.
+        label goes on the mark the copy holds now, with each table's mark now where nothing of it is left to read, as an
+        apply judges it (:meth:`_marks_current`). A reader that opened before still reads the same rows; it reads them under the label it read first.
         Everything a labelling pass did besides the apply is kept: the stamp read again and the pass taken only when it
         held still (as :meth:`_still` judges a pass with nothing staged), the listeners told (a reader's epochs moved),
         the checkpoint counted (no rows; it may be due by time or a left-out table).
@@ -6065,21 +9386,186 @@ class CopyFollower:
         if not await self._still(first, second):
             self._say(FollowerPhase.WAITING, "the stamp moved while the change was read; the next pass tops it up")
             return False
-        assert self._applied_mark is not None  # noqa: S101 -- narrowed by the caller (a mark in self._stamps)
-        # a table waiting for a delta file keeps the mark it was last current at: its held changes are not in the copy
-        self._current_marks = with_entries(
+        self._relabelled(label, held, self._marks_current(marks))
+        return True
+
+    def _marks_current(self, marks: Mapping[str, str | None]) -> Mapping[str, str | None]:
+        """each table's mark the copy is current at once a pass labels it: ``marks`` for a table with nothing of it left
+        to read (no key left pending -- a scope the write holds, a table of no scope while any write is -- no whole
+        read, no partition, no prefix cleared, no wait for a delta file or a full), unless its left-out keys stay
+        staged (:meth:`_leave_out`); every other table keeps the mark it was last current at. The one rule of an apply
+        and of a relabel: a reader (a checkpoint) is never told a table is current while rows of it are held or
+        pending.
+
+        :param marks: the marks taken with the pass's keys
+        :ptype marks: Mapping[str, str | None]
+        :return: the marks, every table's
+        :rtype: Mapping[str, str | None]
+        """
+        return with_entries(
             self._current_marks,
-            {name: marks.get(name) for name in self._tables if not self._states[name].waiting},
+            {
+                name: marks.get(name)
+                for name in self._tables
+                if self._states[name].current and name not in self._keeping
+            },
         )
+
+    def _relabelled(
+        self,
+        label: Any,
+        held: frozenset[str],
+        current: Mapping[str, str | None],
+        bound: frozenset[str] = frozenset(),
+    ) -> None:
+        """label the change the copy holds with ``label`` and ``current`` in place (:meth:`_relabel`): no apply, no
+        publish; the listeners told once.
+
+        :param label: the stamp the copy is labelled with
+        :ptype label: Any
+        :param held: the scopes the write holds
+        :ptype held: frozenset[str]
+        :param current: each table's mark the copy is current at (:meth:`_marks_current`)
+        :ptype current: Mapping[str, str | None]
+        :param bound: the scopes the pass held back for its bound, said as left for the next pass, never as a write's
+        :ptype bound: frozenset[str]
+        :return: nothing
+        :rtype: None
+        """
+        assert self._applied_mark is not None  # noqa: S101 -- narrowed by the callers (a mark in self._stamps)
+        self._current_marks = current
         # one assignment: a reader on another thread reads the old entry or the new, never half of one
         self._stamp(self._applied_mark, label, self._current_marks)
         self._status.stamp = label
         self._status.relabelled += 1
         _RELABELS.inc()
-        self._say(FollowerPhase.FOLLOWING, _current_said(label, held))
+        self._say(FollowerPhase.FOLLOWING, _current_said(label, held | bound, self._files_left | bound))
         for listener in tuple(self._listeners):
             listener(label)
         self._checkpoint_when_due(0, {}, {}, {})
+
+    def _held_shape(self) -> tuple[int, int, frozenset[str]]:
+        """what the copy holds back, as a pass plans from it: the changes held by file name, the keys heard, and the
+        tables waiting for a file or a full. One count a table summed, never one a key.
+
+        Why (local run 18, 2026-12-08, ``diagnosis-copy-spins-past-bound-run18``): a pass past the bound that staged
+        nothing waits for what is heard next, but only when it changed none of these. One that did (a state's change
+        read from its file into keys heard, a table set waiting for a file its take found missing) plans differently
+        next time, so the next pass runs at once: a table that began waiting has its changes left out of the next
+        plan, and the state behind it is taken. Never a loop: with nothing heard, changes held only shrink, waits only
+        begin, and keys put back keep their count from one pass to the next.
+
+        :return: the changes held by file name, the keys heard, and the tables waiting
+        :rtype: tuple[int, int, frozenset[str]]
+        """
+        return (
+            sum(len(state.files_heard) for state in self._states.values()),
+            sum(state.heard_count for state in self._states.values()),
+            frozenset(name for name, state in self._states.items() if state.file_waits or state.full_after is not None),
+        )
+
+    def _stalled_at_bound(self, deferred: frozenset[str], taken: Mapping[str, int]) -> None:
+        """say, loudly, that a pass past the bound held states back and staged nothing, and count it
+        (``copy_follower_bound_passes_staged_nothing_total``).
+
+        :param deferred: the states held back for the bound
+        :ptype deferred: frozenset[str]
+        :param taken: what the pass took (its line's ``taken``)
+        :ptype taken: Mapping[str, int]
+        :return: nothing
+        :rtype: None
+        """
+        _BOUND_STAGED_NOTHING.inc()
+        log.warning(
+            "copy follower pass past its bound staged nothing while it held states back; it applies nothing and waits "
+            "for what is heard next",
+            extra={
+                "extra_data": {
+                    "states": len(deferred),
+                    "keys_heard": sum(state.heard_count for state in self._states.values()),
+                    "file_keys": sum(
+                        entry.keys for state in self._states.values() for entry in state.files_heard.values()
+                    ),
+                    "taken": dict(taken),
+                    "bound": PASS_STAGE_KEYS,
+                }
+            },
+        )
+
+    async def _applied_nothing(
+        self,
+        label: Any,
+        held: frozenset[str],
+        taken: Mapping[str, int],
+        began: float,
+        *,
+        bound: frozenset[str] = frozenset(),
+    ) -> bool:
+        """a pass that staged nothing after all: every key it took named a scope a write holds, and went back pending
+        (:meth:`_stage`). Nothing reaches the backend: no apply, no settle, no publish of a version that writes no row.
+        With the label and each table's current mark as they were, the copy is left as it is and no listener told; with
+        either moved (a scope's epoch advanced with no row for this copy), the change the copy holds is relabelled in
+        place (:meth:`_relabelled`), its marks judged as an apply judges them (:meth:`_marks_current`).
+
+        Why (from-empty load, 2026-12-06): while a write holds scopes every message pokes a pass (median gap 1.0 s);
+        each took every pending key, put them all back, and still applied an empty change: 855 of them, 342 s of apply,
+        each a version published, and about 770 passes of reports' default views (830 s) that recomputed nothing. The
+        label moved in 16 of 750.
+
+        What the empty apply did besides, kept here: the pass's stage bookkeeping let go (all empty but the carry of
+        kept stages, ended as an apply ends it, :meth:`_keep_left_out`), the follower's phase said, the checkpoint
+        asked whether one is due, and the messages heard meanwhile drained. Not kept, as nothing was applied: a new
+        mark, ``status().applied``, ``last_apply_seconds``, and the line of a pass applied (its own INFO line here, with
+        the keys pending: :meth:`_pending_line`).
+
+        :param label: the stamp this pass would label the copy with (:meth:`_label`)
+        :ptype label: Any
+        :param held: the scopes the write holds
+        :ptype held: frozenset[str]
+        :param taken: what the pass took (its line's ``taken``)
+        :ptype taken: Mapping[str, int]
+        :param began: when the pass began (monotonic)
+        :ptype began: float
+        :param bound: the scopes the pass held back for its bound (none staged): said as left for the next pass, never
+            as a write's
+        :ptype bound: frozenset[str]
+        :return: True: the copy is labelled with this pass's stamp
+        :rtype: bool
+        """
+        self._staged = frozen()
+        self._staged_heard = frozen()
+        self._staged_scope_rows = frozen()
+        self._staged_touched = frozen()
+        self._staged_whole = frozen()
+        self._let_go_of_left_out()
+        self._staged_scopes = frozen()
+        self._partitions_staged = frozen()
+        await self._keep_left_out()
+        self._staged_files = frozen()
+        current = self._marks_current(self._staging_marks)
+        moved = label != self._status.stamp or dict(current) != dict(self._current_marks)
+        # at INFO with the keys pending (local run 16, 2026-12-07: the copy applied nothing for its last 14 minutes,
+        # and at DEBUG nothing said why or what it held)
+        log.info(
+            "copy follower pass applied nothing: every key it took names a scope a write holds",
+            extra={
+                "extra_data": {
+                    "taken": dict(taken),
+                    "pending": self._pending_line(),
+                    "held": len(held),
+                    "bound": len(bound),
+                    "relabelled": moved,
+                    "seconds": round(time.monotonic() - began, 3),
+                }
+            },
+        )
+        if moved:
+            self._relabelled(label, held, current, bound)
+        else:
+            self._say(FollowerPhase.FOLLOWING, _current_said(label, held | bound, self._files_left | bound))
+            self._checkpoint_when_due(0, {}, {}, {})
+        # what arrived during the pass, judged now (a reset sends its table waiting for its full)
+        await self._drained()
         return True
 
     async def _apply_staged(self, changes: Sequence[StagedChange], *, mark: int | None = None) -> int:
@@ -6366,12 +9852,25 @@ class CopyFollower:
         :rtype: frozenset[str]
         """
         scopes: set[str] = set()
-        for name in sorted(self._waiting_tables()):
+        waiting = self._waiting_tables()
+        for name, state in self._states.items():
+            # the states of the changes a table holds by file name (decision 58), waiting or not, as its held keys'
+            # states: one an epoch. Until each is heard as keys and applied its states stay at the epoch the copy holds
+            if state.files_heard and name not in waiting and self._tables[name].scope is not None:
+                scopes.update(
+                    chain.from_iterable(
+                        entry.states for entry in state.files_heard.values() if entry.states is not None
+                    )
+                )
+        for name in sorted(waiting):
             table = self._tables[name]
             if table.scope is None:
                 continue
             state = self._states[name]
             scopes.update(self._held_states(name))
+            scopes.update(
+                chain.from_iterable(entry.states for entry in state.files_heard.values() if entry.states is not None)
+            )
             at = table.scope_in_key
             column = table.scope[0]
             # a batch parked for a load's wait names only the states the wait holds (_take)
@@ -6487,7 +9986,15 @@ class CopyFollower:
             and not self._partitions_staged.get(name)
         )
 
-    async def _deferred_scopes(self, held: frozenset[str], *, cut: bool = True) -> _Deferral:
+    async def _deferred_scopes(
+        self,
+        held: frozenset[str],
+        *,
+        cut: bool = True,
+        writing: bool = False,
+        fixed: frozenset[str] = frozenset(),
+        left: frozenset[str] = frozenset(),
+    ) -> _Deferral:
         """the scopes this pass holds back so it stages at most :data:`PASS_STAGE_KEYS` keys newly heard: whole scopes,
         in order, taken while they fit, every other one held as a write in progress's scope is (its keys stay heard,
         its label at the epoch the copy holds it at), for the next pass. A scope already staged is always taken with
@@ -6507,49 +10014,105 @@ class CopyFollower:
         carried up to :data:`KEPT_STAGE_ROWS`, four times the bound: counted, it left no room, and every scope not
         staged already was held back every pass, so one long LSF write stalled every other state's AP updates.
 
-        Counted from the keys heard of each table whose key names its state, one count a scope, on a thread (Arrow,
-        :func:`~threetears.core.collections.copy_key_work.heard_scope_counts`); a table of no scope, or one whose
-        state is only in its rows, is taken as before. Why: :data:`PASS_STAGE_KEYS`.
+        Every table's keys heard count, one count a scope, on a thread (Arrow,
+        :func:`~threetears.core.collections.copy_key_work.heard_scope_counts`):
+
+        - a table whose key names its state: by that key column, as before;
+        - a table whose state is only in its rows: each key heard by the state its epoch's delta file holds for it, the
+          files' key and state columns read in the copy's worker process (:meth:`_heard_row_scopes`); its keys of a
+          scope held back stay heard, as a keyed table's do. A key whose state is not known that way (an epoch naming
+          no file, a file missing or unreadable, a row that left the state out, a table not on delta files) counts
+          against the bound and is always taken, as before; its row's state is judged as it is read, and a key of a
+          scope held back (or a write's) is left pending then (:meth:`_stage_keyed`), so the label never moves past a
+          key not applied;
+        - a table of no scope (one state, named by no scope a label can hold): counts against the bound and is always
+          taken whole, as before (left whole while a write is in progress, :meth:`_take`, so then it does not count).
+
+        The keys always taken count first; the scopes share what room they leave, the first scope still taken (whole,
+        or a slice of the room left). Why every table (2026-12-06, a local start, ``diagnosis-serving-cold-start-memory``):
+        only tables whose key names the state were counted, so the reports' tables keyed by race alone were passed over,
+        and one pass took 1,824,868 keys against the bound of 250,000 and staged 1.44M rows at once; the serving process
+        reached 4.96 GiB. Why the files: a key heard names no state, and the state is only in its row; the file the pass
+        reads the row from holds it, so its key and state columns are read beside the rest (no L3 read, nothing kept
+        across passes), the cost a pass past the bound pays for the bound.
 
         With the scopes, each such table (waiting for no file) has its batches heard split on a thread into those this
-        pass takes and those it holds back (:func:`~threetears.core.collections.copy_key_work.heard_split`), so the
-        pass sends only its own scopes' keys to be taken (:meth:`_take`). Why: :class:`_Deferral`.
+        pass takes and those it holds back (:func:`~threetears.core.collections.copy_key_work.heard_split`,
+        :func:`~threetears.core.collections.copy_key_work.heard_split_rows`), so the pass sends only its own scopes'
+        keys to be taken (:meth:`_take`). Why: :class:`_Deferral`.
 
         :param held: the scopes a write in progress holds
         :ptype held: frozenset[str]
         :param cut: whether a scope larger than the bound may be cut (a stamp naming scopes, which can leave one out of
             a change); otherwise it is taken whole, as before 0.96.4
         :ptype cut: bool
+        :param writing: whether a write is in progress (a table of no scope is then not taken, :meth:`_take`)
+        :ptype writing: bool
+        :param fixed: the held states whose finished changes this pass took under the write (order B5): already bound
+            by the take (:meth:`_finished_plan`, a state past the bound taken a slice), so never held back or cut here,
+            their keys counted first. Held back, their keys would stay heard past the pass that took them, and the
+            next pass could no longer tell them finished
+        :ptype fixed: frozenset[str]
+        :param left: the states the pass's take left in their files for the bound (:meth:`_take_held_files`): held
+            back by the pass whatever this judges, so never taken, cut or counted here
+        :ptype left: frozenset[str]
         :return: the scopes held back, each table's batches split by them, and the scope cut
         :rtype: _Deferral
         """
         columns: list[tuple[str, Any]] = []  # function-local: a batch's state column each, references
         # function-local: each table's batches heard as counted (the owner's snapshot, references), to split by scope
         heard: dict[str, tuple[Any, ...]] = {}
+        # function-local: the same, of each table whose state is only in its rows
+        rowed: dict[str, tuple[Any, ...]] = {}
+        # the keys heard this pass takes whatever their scope: a table of no scope's
+        always = 0
         for name, table in self._tables.items():
             state = self._states[name]
-            if table.scope is None or table.scope_in_key is None or state.full_after is not None:
+            if state.full_after is not None or state.whole is not None:
                 continue
-            if state.whole is not None or (state.file_waits and self._light_holds(name) is None):
+            if state.file_waits and self._light_holds(name) is None:
+                continue
+            # keys parked behind a write that still holds their scopes are not this pass's (_take leaves them, by the
+            # same judgment): they count once a pass takes them
+            batches = _unparked(state, held)
+            if table.scope is None:
+                if not writing:
+                    always += sum(batch.num_rows for batch in batches)
+                continue
+            if table.scope_in_key is None:
+                if batches:
+                    rowed[name] = batches
                 continue
             column = table.key[table.scope_in_key]
-            columns.extend((table.scope[1], batch.column(column)) for batch in state.heard)
-            if not state.file_waits and state.heard:
-                heard[name] = state.heard
-        if sum(len(column) for _, column in columns) <= PASS_STAGE_KEYS:
+            columns.extend((table.scope[1], batch.column(column)) for batch in batches)
+            if not state.file_waits and batches:
+                heard[name] = batches
+        newly = sum(len(column) for _, column in columns) + sum(
+            batch.num_rows for batches in rowed.values() for batch in batches
+        )
+        if newly + always <= PASS_STAGE_KEYS and not left:
             return _NO_DEFERRAL
-        counts = await asyncio.to_thread(heard_scope_counts, columns)
+        keyed = await asyncio.to_thread(heard_scope_counts, columns)
+        row_scopes = await self._heard_row_scopes(rowed)
+        by_row, unknown = await asyncio.to_thread(row_scope_counts, tuple(row_scopes.values()))
+        always += unknown
+        # function-local: one entry a scope (a state), never one a key
+        merged: dict[str, int] = dict(keyed)
+        for scope, keys in by_row:
+            merged[scope] = merged.get(scope, 0) + keys
+        counts = sorted(merged.items())
         already = frozenset(scope for scopes in self._staged_scopes.values() for scope in scopes if scope is not None)
         # the scope a pass before staged a slice of, still staged: its next slice first, counted against the bound
         part = self._part_staged & already
-        room = PASS_STAGE_KEYS
-        took = False
+        room = max(PASS_STAGE_KEYS - always - sum(keys for scope, keys in counts if scope in fixed), 0)
+        # the finished states' keys are this pass's first: a scope past the room left is held back, never sliced to none
+        took = any(scope in fixed for scope, _ in counts)
         sliced: str | None = None
         sliced_room = 0
         deferred: set[str] = set()  # function-local: one a scope
         # one entry a scope (a state), never one a key: the part-staged scope first, then by scope as counted
         for scope, keys in sorted(counts, key=lambda counted: counted[0] not in part):
-            if scope in held or (scope in already and scope not in part):
+            if scope in held or scope in fixed or scope in left or (scope in already and scope not in part):
                 continue
             if keys <= room or (not took and not cut):
                 room -= keys
@@ -6561,9 +10124,13 @@ class CopyFollower:
                 took = True
             else:
                 deferred.add(scope)
-        if not deferred and sliced is None:
+        # the states the take left in their files keep their keys heard here too, split off untaken as a scope held
+        # back is. Why (local run 18, 2026-12-08, diagnosis-copy-spins-past-bound-run18): skipped above but not split
+        # off, their keys of a table whose state is only in its rows were taken, their rows read and put back, every
+        # pass the backlog lasted (337,116 keys a pass)
+        scopes = frozenset(deferred) | (left & frozenset(merged))
+        if not scopes and sliced is None:
             return _NO_DEFERRAL
-        scopes = frozenset(deferred)
         splits: dict[str, _HeardSplit] = {}  # function-local: one a table, frozen when returned
         for name, batches in heard.items():
             table = self._tables[name]
@@ -6574,19 +10141,108 @@ class CopyFollower:
             # the slice's room is shared by every table naming the scope, in table order
             sliced_room -= of_cut
             splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept)
+        for name, batches in rowed.items():
+            taken, kept, kept_scopes, of_cut = await asyncio.to_thread(
+                heard_split_rows, batches, row_scopes[name], scopes, sliced, sliced_room
+            )
+            sliced_room -= of_cut
+            splits[name] = _HeardSplit(heard=batches, taken=taken, kept=kept, kept_scopes=kept_scopes)
         return _Deferral(
             scopes=scopes, splits=frozen(splits), cut=frozenset((sliced,)) if sliced is not None else frozenset()
         )
 
+    async def _heard_row_scopes(self, rowed: Mapping[str, tuple[Any, ...]]) -> dict[str, Any]:
+        """each key heard's scope, of each table whose state is only in its rows: the state its epoch's delta file holds
+        for it (:func:`~threetears.core.collections.copy_key_work.heard_row_scopes_of`), the epochs' records read in
+        one read of the log (by epoch, :func:`read_changes`) and the files' key and state columns in the copy's worker
+        process; null where not known (a table not on delta files: all of it).
+
+        Found once a batch heard: each batch's answer is kept with it on the table's state
+        (:attr:`_TableState.heard_scopes`, the record replaced whole), so a later pass plans from it and reads a file
+        only for the batches heard since. Read again every pass, a 1,800,000-key backlog cut into passes of 250,000
+        read every named file's key and state columns 8 times over (2026-12-06). A batch put back by the stage is a
+        new batch: it is looked up once, the first pass that meets it.
+
+        :param rowed: each such table's batches heard (the owner's snapshot)
+        :ptype rowed: Mapping[str, tuple[pyarrow.Table, ...]]
+        :return: by table, each key heard's scope in the order heard, a null where not known: function-local to the
+            caller
+        :rtype: dict[str, pyarrow.Array | pyarrow.ChunkedArray]
+        """
+        found: dict[str, Any] = {}  # function-local: one a table, the caller's
+        root = delta_files_root()
+        for name, batches in rowed.items():
+            table = self._tables[name]
+            # function-local: one a batch (never one a key), by the identity of a batch alive in ``batches``: the
+            # states the table's state record already holds for it
+            known = {id(pair[0]): pair[1] for pair in self._states[name].heard_scopes}
+            new = tuple(batch for batch in batches if id(batch) not in known)
+            answers = await self._row_scopes_of(table, new, root) if new else pa.nulls(0, pa.string())
+            offsets = np.cumsum([0, *(batch.num_rows for batch in new)])
+            pairs = tuple((batch, answers.slice(int(offsets[at]), batch.num_rows)) for at, batch in enumerate(new))
+            if pairs:
+                self._put(name, self._states[name].with_heard_scopes(pairs))
+            known.update((id(batch), scopes) for batch, scopes in pairs)
+            found[name] = pa.chunked_array([known[id(batch)] for batch in batches], pa.string())
+        return found
+
+    async def _row_scopes_of(self, table: FollowedTable, batches: tuple[Any, ...], root: Path | None) -> Any:
+        """each key of ``batches`` (a table whose state is only in its rows) and its scope, read once
+        (:meth:`_heard_row_scopes`): the epochs' records in one read of the log, the named files' key and state
+        columns in the copy's worker process; null where not known.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param batches: the batches heard not looked up before
+        :ptype batches: tuple[pyarrow.Table, ...]
+        :param root: the delta files' root, None when there are none
+        :ptype root: pathlib.Path | None
+        :return: each key's scope in the order of ``batches``
+        :rtype: pyarrow.Array
+        """
+        count = sum(batch.num_rows for batch in batches)
+        epochs = (
+            await asyncio.to_thread(heard_epochs_of, batches)
+            if table.delta_files and self._changes is not None and root is not None
+            else ()
+        )
+        records = await read_changes(self._changes, table.name, epochs) if epochs and self._changes is not None else ()
+        named = tuple(
+            (epoch, record.delta_file)
+            for epoch, record in zip(epochs, records, strict=True)
+            if record is not None and record.delta_file is not None
+        )
+        if not named or table.scope is None:
+            return pa.nulls(count, pa.string())
+        blob = await asyncio.to_thread(joined_ipc, batches, _heard_schema(table.key))
+        answer = await self._workers.run(
+            heard_row_scopes_job,
+            table.name,
+            tuple(table.key),
+            frozenset(table.instant_keys),
+            tuple(table.scope),
+            blob,
+            named,
+            str(root),
+        )
+        return from_ipc(answer).column(_SCOPE).combine_chunks()
+
     def _take(
-        self, held: frozenset[str], *, writing: bool, splits: Mapping[str, _HeardSplit] = _NO_SPLITS
+        self,
+        held: frozenset[str],
+        *,
+        writing: bool,
+        splits: Mapping[str, _HeardSplit] = _NO_SPLITS,
+        writes: frozenset[str] | None = None,
+        fixed: frozenset[int] = frozenset(),
     ) -> tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]:
         """take what was heard for this pass (the owner's snapshot), leaving pending what a write in progress holds.
 
         Each table's batches heard are taken whole, as references (nothing copied): the pass splits them on a thread
         (:func:`_taken`), and puts back as one new batch the keys of a scope the write holds whose key names it. A
         key whose scope only its row names is taken, and left after its row is read (:meth:`_stage_keyed`). A table of
-        no scope is left whole while any write is in progress. A table to read whole is taken only at a settled stamp,
+        no scope is left whole while any write is in progress, but for the batches of its finished changes this pass
+        took to its committed bound (``fixed``, order B5). A table to read whole is taken only at a settled stamp,
         or on the first start (nothing to keep: its held scopes are read once the write commits). A table waiting for
         a delta file or for its full is never taken: what was heard of it is held, in order, until it reads or is
         reloaded.
@@ -6598,6 +10254,12 @@ class CopyFollower:
         :param splits: each table's batches heard split by the scopes this pass holds back (:meth:`_deferred_scopes`):
             the held-back ones stay heard, untaken, while the table's batches still begin with those split
         :ptype splits: Mapping[str, _HeardSplit]
+        :param writes: the scopes the write itself holds (``held`` less those held back for the bound): a batch parked
+            behind a write stays heard, untaken, while it holds every scope the batch was parked under
+            (:func:`_write_parked`); None parks nothing
+        :ptype writes: frozenset[str] | None
+        :param fixed: the batches of finished changes this pass took (:attr:`_FinishedTake.fixed`), by identity
+        :ptype fixed: frozenset[int]
         :return: each table's batches taken, the tables read whole and why, and the partitions taken
         :rtype: tuple[dict[str, tuple[Any, ...]], dict[str, str], dict[str, list[Mapping[str, str]]]]
         """
@@ -6606,6 +10268,11 @@ class CopyFollower:
         whole: dict[str, str] = {}
         for name, table in self._tables.items():
             if writing and table.scope is None:
+                state = self._states[name]
+                mine = tuple(batch for batch in state.heard if id(batch) in fixed)
+                if mine and not state.waiting and state.whole is None:
+                    pending[name] = mine
+                    self._put(name, state.heard_now(tuple(batch for batch in state.heard if id(batch) not in fixed)))
                 continue
             state = self._states[name]
             if state.full_after is not None:
@@ -6628,13 +10295,19 @@ class CopyFollower:
             # a table whose loads' waits hold only their own states: those states' keys stay held, as a write in
             # progress's scopes do (_stage), and every other state's are taken; a batch parked for those states alone
             # is taken again only beside something heard since
-            batches = state.heard
+            # keys parked behind a write stay heard, untaken, while it holds every scope they were parked under:
+            # taken, each would only be put back (never a waiting table's: _write_parked)
+            parked = _write_parked(state, writes)
+            batches = _unparked(state, writes)
             kept: tuple[Any, ...] = ()
+            kept_scopes: tuple[tuple[Any, Any], ...] = ()
             split = splits.get(name)
             if light is None and split is not None and split.leads(batches):
                 # the scopes held back for the bound stay heard as they were, never sent to be taken; what was heard
-                # since the split is taken whole (its held-back keys left pending as a write's are)
+                # since the split is taken whole (its held-back keys left pending as a write's are). A batch held back
+                # keeps its keys' states as found (_heard_row_scopes): no later pass reads a file for them
                 kept = split.kept
+                kept_scopes = split.kept_scopes
                 batches = (*split.taken, *batches[len(split.heard) :])
             if batches and not (light is not None and all(batch is state.parked for batch in batches)):
                 pending[name] = batches
@@ -6656,7 +10329,9 @@ class CopyFollower:
             if batches or go:
                 # what this pass takes leaves the table's state in one replacement
                 left = tuple(p for p in parts if p not in go) if go else parts
-                taken = state.heard_now(kept) if batches else state
+                if parked is not None:
+                    kept = (parked, *kept)
+                taken = state.heard_now(kept).with_heard_scopes(kept_scopes) if batches else state
                 self._put(name, replace(taken, partitions=left))
         return pending, whole, partitions
 
@@ -6672,20 +10347,34 @@ class CopyFollower:
         epoch (:meth:`_leave_out`); a keyed stage every key of is such is kept whole, in place, none of it applied.
         Those of a scope a write now holds (or a commit withheld) go back pending, read again once the write commits,
         as a stage holding a scope a write took always is (:meth:`_catch_up`); a keyed stage every key of is such is
-        forgotten whole. A stage that cannot be split by key (a whole read's, a partition's) is judged as a whole. A table of no scope needs the whole record unmoved and no write in progress: otherwise nothing is
-        applied, and a write holding it forgets its stage (its keys read again once the write commits).
+        forgotten whole.
+
+        A stage of finished loads' changes (order B5 of design "the copy applies finished loads under a write", 2.4:
+        :meth:`_fixed_scopes`, staged from the files those loads' writes saved, each change's version at most its
+        state's committed bound at the stamp it was staged at) is fixed when staged: a commit or a write begun since
+        cannot change its rows, and a commit is never undone. So it is never left out, put back or forgotten because
+        its scope moved or a write still holds it; it is applied, unless its state is staged in part (``bound``,
+        :attr:`_finished_cut`), when it is kept staged beside the copy like any state staged in part.
+
+        A stage read from L3 that cannot be split by key (a partition's) or a table of no scope (unless its stage is of
+        finished changes) is judged as a whole: when the stamp did not hold still for it, it alone is forgotten, its
+        keys and partitions read again (never more than its change), its scopes left out of the label, and the pass
+        applies every other table (design 2.4). A whole read's stage keeps the older rule (read again, it would be a
+        whole read again): nothing is applied, and a write holding it forgets its stage.
 
         Why per scope: a pass that read for minutes while an LSF load committed a state every ~13 s found some staged
         scope moved on every pass, and kept every stage for the next; the pages froze for the rest of the night
-        (reports' burst replay, 2026-11-23: 21 passes in a row kept their stages, none applied after 10:42).
+        (reports' burst replay, 2026-11-23: 21 passes in a row kept their stages, none applied after 10:42). Why a
+        stage alone (order B5): local run 16 (2026-12-07) lost 27 passes of 200-250k keys each, 16-61 s of staging
+        apiece, to a pass judged whole for one table's stage while back-to-back loads moved the stamp.
 
         :param first: what ``settled`` answered before the pass read
         :ptype first: Any
         :param second: what it answered after
         :ptype second: Any
         :param bound: the scope this pass staged a slice of, past :data:`PASS_STAGE_KEYS` alone
-            (:meth:`_deferred_scopes`): left out of the change as a scope that only moved is, its keys kept staged
-            beside the copy, so the state applies once, whole. Never a write's: its keys are never put back pending
+            (:meth:`_deferred_scopes`, :meth:`_finished_plan`): left out of the change as a scope that only moved is,
+            its keys kept staged beside the copy, so the state applies once, whole. Never put back pending
         :ptype bound: frozenset[str]
         :return: whether to apply
         :rtype: bool
@@ -6703,7 +10392,7 @@ class CopyFollower:
         whole_moved = bool(moved) or (unsettled != isinstance(first, Unsettled))
         # held_b at a settled stamp: the scopes a commit withheld, never applied until a later commit moves them; a
         # state staged in part (bound) is left out as one that only moved is, its slices kept staged
-        blocked = moved | held_b | bound
+        stopped = frozenset(moved) | held_b
         forget: list[str] = []
         every_left: set[str] = set()
         left: set[str] = set()
@@ -6711,22 +10400,38 @@ class CopyFollower:
         returning: dict[str, Any] = {}
         whole_rule = False
         for name, scopes in list(self._staged_scopes.items()):
+            fixed = self._fixed_scopes(name)
             if None in scopes:
-                whole_rule = whole_rule or unsettled or whole_moved
+                if None in fixed or not (unsettled or whole_moved):
+                    continue
+                if name in self._staged_whole:
+                    whole_rule = True
+                    continue
+                # an L3 stage of a table of no scope (or keys of no known state): it alone is read again
+                forget.append(name)
+                left.update(scope for scope in scopes if scope is not None)
                 continue
-            hit = frozenset(scope for scope in scopes if scope in blocked)
+            hit = frozenset(
+                scope
+                for scope in scopes
+                if scope is not None and ((scope in stopped and scope not in fixed) or scope in bound)
+            )
             if not hit:
                 continue
             if not self._splittable(name):
                 # a whole read's or a partition's stage is never split: the stamp is judged for it as a whole
-                whole_rule = True
+                if name in self._staged_whole:
+                    whole_rule = True
+                    continue
+                forget.append(name)
+                left.update(scope for scope in scopes if scope is not None)
                 continue
-            left.update(scope for scope in hit if scope is not None)
+            left.update(hit)
             rows, pairs = self._staged_scope_rows[name], self._staged_heard.get(name, ())
-            # a scope a write holds now (or a commit withheld): its keys go back pending, as ever; one that only moved
-            # keeps its keys staged (:meth:`_leave_out`)
-            taken = frozenset(scope for scope in hit if scope is not None and scope in held_b)
-            moved_only = frozenset(scope for scope in hit if scope is not None and scope not in held_b)
+            # a scope a write holds now (or a commit withheld): its keys go back pending, as ever; one that only moved,
+            # or a finished state staged in part, keeps its keys staged (:meth:`_leave_out`)
+            taken = frozenset(scope for scope in hit if scope in held_b and scope not in fixed)
+            moved_only = hit - taken
             if taken:
                 keys, every = await self._leaving_keys(self._tables[name], rows, pairs, taken)
                 if every:
@@ -6742,16 +10447,22 @@ class CopyFollower:
                     leaving[name] = keys
         if whole_rule:
             # nothing applies this pass: a stage holding a scope a write took is forgotten (its keys read again once
-            # the write commits); one whose scope only moved is kept, its keys heard again topping it up
+            # the write commits); one whose scope only moved is kept, its keys heard again topping it up. A stage of
+            # finished changes is neither
             if unsettled or held_b:
                 self._forget_tables_now(
                     [
                         name
                         for name, scopes in self._staged_scopes.items()
-                        if self._held_back(scopes, held_b, writing=unsettled)
+                        if self._held_back(scopes - self._fixed_scopes(name), held_b, writing=unsettled)
                     ]
                 )
             return False
+        if forget:
+            log.info(
+                "copy follower left some tables' stages out of a change: the stamp moved under them while it was read",
+                extra={"extra_data": {"forgotten": sorted(forget), "left_scopes": len(left)}},
+            )
         self._forget_tables_now(forget)
         self._leaving = frozen(leaving)
         self._returning = frozen(returning)
@@ -6945,6 +10656,8 @@ class CopyFollower:
             table, self._staged_heard.get(name, ()), self._staged_scope_rows.get(name, ()), keys
         )
         self._put_back(name, kept.back, keys.num_rows)
+        # their states' keys are heard again: not staged from finished changes alone any more (order B5)
+        self._unmark_finished(frozenset(kept.back_scope_set))
         self._staged_heard = with_entry(self._staged_heard, name, (kept.pairs,))
         self._staged_scope_rows = with_entry(self._staged_scope_rows, name, (kept.scopes,))
         self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(kept.scope_set))
@@ -6980,6 +10693,10 @@ class CopyFollower:
         :rtype: None
         """
         going = [name for name in self._keeping if names is None or name in names]
+        # their keys go back heard: a state of them is no longer staged from finished changes alone (order B5)
+        self._unmark_finished(
+            frozenset(chain.from_iterable(self._keeping[name].scope_set for name in going)), frozenset(going)
+        )
         for name in going:
             held = self._keeping[name]
             self._keeping = without_entry(self._keeping, name)
@@ -7137,6 +10854,20 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        partitioned = {name for name, partitions in self._partitions_staged.items() if partitions}
+        for name in self._staged:
+            # the states the apply wrote: a keyed stage's, by the states its keys' rows are of; a whole read's or a
+            # partition's, or a key of no known state, every state of the table
+            newest = versions.get(name)
+            if (
+                newest is None
+                or name in self._staged_whole
+                or name in partitioned
+                or (None in newest and self._tables[name].scope is not None)
+            ):
+                self._drift_rows_written(name, None)
+            else:
+                self._drift_rows_written(name, frozenset(newest))
         self._state_versions = without_entries(
             self._state_versions,
             (*self._staged_whole, *(name for name, partitions in self._partitions_staged.items() if partitions)),
@@ -7157,6 +10888,21 @@ class CopyFollower:
                 ),
             )
 
+    def _drift_rows_written(self, table: str, states: frozenset[str | None] | None) -> None:
+        """the copy's rows of these states of ``table`` (None: every state) were written: the drift check reads them
+        again at its next look (:attr:`_drift_equal`).
+
+        :param table: the table
+        :ptype table: str
+        :param states: the states written, as scopes; None for every one
+        :ptype states: frozenset[str | None] | None
+        :return: nothing
+        :rtype: None
+        """
+        gone = [key for key in self._drift_equal if key[0] == table and (states is None or key[1] in states)]
+        if gone:
+            self._drift_equal = without_entries(self._drift_equal, gone)
+
     def _forget_tables_now(self, names: Sequence[str]) -> None:
         """put back what these tables' stages hold, to be read again; their stages are dropped by the next pass.
 
@@ -7165,6 +10911,10 @@ class CopyFollower:
         :return: nothing
         :rtype: None
         """
+        # a state whose stage of finished changes is forgotten in one table is no longer whole in any (order B5)
+        self._unmark_finished(
+            frozenset(chain.from_iterable(self._staged_scopes.get(name, ()) for name in names)), frozenset(names)
+        )
         self._let_kept_go(frozenset(names))
         self._kept_carry = without_entries(self._kept_carry, names)
         for name in names:
@@ -7172,6 +10922,7 @@ class CopyFollower:
             self._staged_scopes = without_entry(self._staged_scopes, name)
             self._staged_scope_rows = without_entry(self._staged_scope_rows, name)
             self._staged_touched = without_entry(self._staged_touched, name)
+            self._staged_files = without_entry(self._staged_files, name)
             # its keys at their epochs go back heard (each key is staged again from its files), its partitions go
             # back queued, and a whole read staged is due again: the table's state in one replacement
             back = self._staged_heard.get(name, ())
@@ -7194,15 +10945,91 @@ class CopyFollower:
             self._staged_emptied = without_entry(self._staged_emptied, name)
             self._dropping = self._dropping | {f"{STAGE_PREFIX}{name}__rows", f"{STAGE_PREFIX}{name}__keys"}
 
-    def _stages_lost(self) -> None:
-        """the backend lost every stage (the worker holding them died): forget them all, putting back what each held
-        to be read again; the next pass drops whatever names are left and reads the change again.
+    async def _stages_lost(self, exc: BaseException) -> None:
+        """the backend lost stages (``LookupError``), or a delta file a stage names left the volume
+        (``FileNotFoundError``): forget only the tables whose stage is gone -- a stage of its change, or of its keys
+        kept aside, the backend no longer holds (``staged_stages``: the names, never a row), or a file its stage names
+        no longer on the volume -- putting back what each held to be read again by key. Every other table keeps its
+        stage, and the next pass tops it up as after any pass. When nothing names what was lost, every stage is
+        forgotten, as before: kept, a stage the backend cannot apply fails every pass (the copy froze on its last
+        version until a restart while its status said running, 0.9x, 2026-11-13).
 
+        Why (2026-12-03): every table's stage was forgotten, kept stages of up to
+        :data:`KEPT_STAGE_ROWS` rows a table among them, and read again from files and L3. A backend whose apply
+        worker holds the stages (the in-process copy's staging tables when it ran in a worker) loses them all, and
+        says so here by holding none; the shared copy (``copy_stages.SharedCopyStages``) holds them in the serving
+        process, so a dead or replaced apply worker loses none (``copy_lane``: the change is given once more to a fresh
+        worker; a second death is ``ApplyWorkerDied``, a failed apply that keeps every stage).
+
+        :param exc: what the backend raised
+        :ptype exc: BaseException
         :return: nothing
         :rtype: None
         """
-        self._let_kept_go()
-        self._forget_tables_now(sorted(self._staged))
+        held = frozenset(await asyncio.to_thread(self._backend.staged_stages))
+        lost = {
+            name
+            for name, change in self._staged.items()
+            if any(stage is not None and stage not in held for stage in (change.keys, change.rows))
+        }
+        kept_lost = {
+            name
+            for name, keeping in self._keeping.items()
+            if any(
+                stage not in held
+                for stage in (
+                    [aside for _, aside in keeping.copies]
+                    if keeping.copies
+                    else [stage for stage in (keeping.change.keys, keeping.change.rows) if stage is not None]
+                )
+            )
+        }
+        if isinstance(exc, FileNotFoundError):
+            lost |= await self._tables_of_gone_files()
+        if not lost and not kept_lost:
+            # NOSILENT: what was lost is not named by any stage or file: every stage is forgotten, as before
+            log.warning(
+                "copy follower lost stages it cannot name: every table's stage is forgotten and its change read again",
+                extra={"extra_data": {"error": f"{type(exc).__name__}: {exc}", "staged": sorted(self._staged)}},
+            )
+            self._let_kept_go()
+            self._forget_tables_now(sorted(self._staged))
+            return
+        log.warning(
+            "copy follower lost some tables' stages: only theirs are forgotten and read again",
+            extra={
+                "extra_data": {
+                    "lost": sorted(lost),
+                    "kept_lost": sorted(kept_lost),
+                    "kept": sorted(set(self._staged) - lost),
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            },
+        )
+        self._let_kept_go(frozenset(kept_lost))
+        self._forget_tables_now(sorted(lost))
+
+    async def _tables_of_gone_files(self) -> set[str]:
+        """the tables whose stage names a delta file no longer on the volume (:attr:`_staged_files`), each file looked
+        for by its name on a thread.
+
+        :return: the tables
+        :rtype: set[str]
+        :raises OSError: when the volume fails a file's lookup with anything but "not there": no stage is forgotten
+        """
+        root = delta_files_root()
+        if root is None:
+            return set()
+        gone: set[str] = set()
+        for name, files in self._staged_files.items():
+            for file in sorted(files):
+                # gone only by the volume's answer (volume_lookup): a volume error raises, every stage is kept, and
+                # the pass fails into its doubling wait. Why: Path.is_file answers False on any OSError, so during a
+                # volume outage a stage whose file was still there was forgotten and its change read again
+                if not await asyncio.to_thread(file_on_volume, root / file):
+                    gone.add(name)
+                    break
+        return gone
 
     async def _forget_tables(self, names: Sequence[str]) -> None:
         """:meth:`_forget_tables_now`, and drop the stages of every table forgotten so far.
@@ -7223,7 +11050,10 @@ class CopyFollower:
         whole: Mapping[str, str],
         partitions: Mapping[str, list[Mapping[str, str]]],
     ) -> None:
-        """after a pass failed while it read: put back what it had not staged, and forget the table it was reading.
+        """after a pass failed while it read: put back what it had not staged, and forget the table it was reading
+        when its stage could not be kept. A keyed read that failed with its stage whole kept it (:meth:`_stage`, the
+        pages it finished with its earlier passes'), and is no longer reading: its keys put back here are read again
+        only where not staged (:func:`_taken`).
 
         :param pending: each table's batches not yet staged (each table's entry leaves once its stage is complete)
         :ptype pending: Mapping[str, tuple[Any, ...]]
@@ -7252,9 +11082,14 @@ class CopyFollower:
         whole: dict[str, str],
         held: frozenset[str],
         bars: Mapping[str, str | None] = _NO_BARS,
+        *,
+        park: frozenset[str] | None = None,
+        finished: frozenset[str] | None = None,
+        records: Mapping[str, Mapping[str, Any]] = _NO_TABLE_RECORDS,
     ) -> None:
         """stage each table's change beside the copy, a page at a time, onto what earlier passes staged. Each table's
-        entry leaves ``pending`` or ``whole`` once its stage is complete.
+        entry leaves ``pending`` or ``whole`` once its stage is complete. ``records``: by table, the change records this
+        pass's take read already (:attr:`_FinishedTake.records`), so the merge never reads them from the log again.
 
         :param pending: the batches taken, by table
         :ptype pending: dict[str, tuple[Any, ...]]
@@ -7262,6 +11097,14 @@ class CopyFollower:
         :ptype whole: dict[str, str]
         :param held: the scopes a write in progress holds
         :ptype held: frozenset[str]
+        :param bars: each table's generation as read before the pass's stamp
+        :ptype bars: Mapping[str, str | None]
+        :param park: the write's scopes, when they are every scope this pass holds: the keys it puts back for them are
+            parked behind the write (:meth:`_park_behind_write`); None parks nothing
+        :ptype park: frozenset[str] | None
+        :param finished: the states ``pending`` holds finished loads' keys of alone, read from the files their writes
+            saved (order B5, :meth:`_staged_more`): their stages carry the finished mark; None for keys of any source
+        :ptype finished: frozenset[str] | None
         :return: nothing
         :rtype: None
         """
@@ -7341,6 +11184,8 @@ class CopyFollower:
                 )
                 self._staged_whole = with_entry(self._staged_whole, name, why)
                 self._staged_scopes = with_entry(self._staged_scopes, name, frozenset(scopes))
+                # rows read from L3: a state of them staged elsewhere from finished changes is no longer that alone
+                self._unmark_finished(frozenset(scopes))
                 del whole[name]
                 self._reading = None
                 continue
@@ -7355,8 +11200,23 @@ class CopyFollower:
                 staged_before = self._staged_heard.get(name, ())
                 # a table whose loads' waits hold only their own states holds them as a write's scopes (_take)
                 table_held = held | self._wait_held.get(name, frozenset())
-                take = await self._taken_now(table, batches, staged_before, table_held, bars.get(name))
-                staged = await self._stage_keyed(table, take, keys_stage, rows_stage, table_held)
+                try:
+                    take = await self._taken_now(table, batches, staged_before, table_held, bars.get(name))
+                except LookupError:
+                    raise
+                except Exception as exc:
+                    # nothing of this pass staged: the table's earlier stage is whole and kept (below)
+                    raise _PartlyStaged(exc, None) from exc
+                staged = await self._stage_keyed(
+                    table, take, keys_stage, rows_stage, table_held, ahead=records.get(name, _NO_RECORDS)
+                )
+            except _PartlyStaged as part:
+                # the table keeps its stage, earlier passes' and the pages this one finished; every key taken goes back
+                # pending (_unstaged), and the next pass reads only those not staged (_taken). The pass fails as it did
+                if part.staged is not None and part.staged.pairs.num_rows:
+                    self._staged_more(table, part.staged, keys_stage, rows_stage)
+                self._reading = None
+                raise part.cause from part.cause.__cause__  # as it was raised, its own cause kept
             except _FileWaitError as wait:
                 # nothing of the table is applied while it waits: its keys are put back, its stage (this pass's pages
                 # and any earlier pass's) forgotten, every one of them held with its epochs until the file reads
@@ -7377,31 +11237,128 @@ class CopyFollower:
                 # commit: poked now, since the commit may have nothing more to tell this copy
                 self._poked.set()
             self._put_back(name, staged.late, staged.late_keys)
+            if park and name not in self._wait_held and not take.later:
+                # how many batches this pass just put back, at the head of the table's batches heard (_put_back)
+                put = int(take.left is not None and take.left.num_rows > 0) + int(
+                    staged.late is not None and staged.late.num_rows > 0
+                )
+                self._park_behind_write(name, park, put)
             if staged.pairs.num_rows:
-                was = self._staged.get(name)
-                self._staged = with_entry(
-                    self._staged,
-                    name,
-                    StagedChange(
-                        table=name,
-                        key=table.key,
-                        keys=keys_stage,
-                        rows=rows_stage,
-                        whole=was is not None and was.whole,
-                        whole_kind=None if was is None else was.whole_kind,
-                    ),
-                )
-                self._staged_heard = with_entry(
-                    self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs)
-                )
-                self._staged_scope_rows = with_entry(
-                    self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
-                )
-                self._staged_scopes = with_entry(
-                    self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)
-                )
+                self._staged_more(table, staged, keys_stage, rows_stage, finished)
             del pending[name]
             self._reading = None
+
+    def _staged_more(
+        self,
+        table: FollowedTable,
+        staged: _Staged,
+        keys_stage: str,
+        rows_stage: str,
+        finished: frozenset[str] | None = None,
+    ) -> None:
+        """a table's keyed stage this pass, added to what earlier passes staged of it: its change, its keys at their
+        epochs and their scopes (the owner's, on the loop).
+
+        With ``finished``, the keys were staged from the files of finished loads alone (order B5 of design "the copy
+        applies finished loads under a write", :meth:`_catch_up`): the states of them in ``finished`` carry the mark
+        (:attr:`_finished_staged`), and a table of no scope carries it whole (:attr:`_finished_unscoped`). Every other
+        state staged here, and a table of no scope staged any other way, loses it: its stage holds rows of another
+        source now.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param staged: what this pass staged of it
+        :ptype staged: _Staged
+        :param keys_stage: the keys' stage
+        :ptype keys_stage: str
+        :param rows_stage: the rows' stage
+        :ptype rows_stage: str
+        :param finished: the states staged from finished loads' files alone; None for a stage of any other source
+        :ptype finished: frozenset[str] | None
+        :return: nothing
+        :rtype: None
+        """
+        name = table.name
+        was = self._staged.get(name)
+        self._staged = with_entry(
+            self._staged,
+            name,
+            StagedChange(
+                table=name,
+                key=table.key,
+                keys=keys_stage,
+                rows=rows_stage,
+                whole=was is not None and was.whole,
+                whole_kind=None if was is None else was.whole_kind,
+            ),
+        )
+        self._staged_heard = with_entry(self._staged_heard, name, (*self._staged_heard.get(name, ()), staged.pairs))
+        self._staged_scope_rows = with_entry(
+            self._staged_scope_rows, name, (*self._staged_scope_rows.get(name, ()), staged.scopes)
+        )
+        self._staged_scopes = with_entry(
+            self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(staged.scope_set)
+        )
+        scopes = frozenset(scope for scope in staged.scope_set if scope is not None)
+        if table.scope is None:
+            if finished is None:
+                self._unmark_finished(frozenset(), frozenset((name,)))
+            elif staged.scope_set:
+                self._finished_unscoped = self._finished_unscoped | {name}
+            return
+        marked = scopes & finished if finished is not None else frozenset()
+        self._unmark_finished(scopes - marked)
+        self._finished_staged = self._finished_staged | marked
+
+    def _fixed_scopes(self, name: str) -> frozenset[str | None]:
+        """the scopes of ``name``'s stage that carry the finished mark (order B5): staged from finished loads' files
+        alone, fixed when staged (:meth:`_still`). None among them for a table of no scope staged so. Empty for a stage
+        that cannot be split (a whole read's, a partition's): its rows are L3's.
+
+        :param name: the table
+        :ptype name: str
+        :return: the scopes, one a state
+        :rtype: frozenset[str | None]
+        """
+        scopes = self._staged_scopes.get(name, frozenset())
+        if not scopes or name in self._staged_whole or self._partitions_staged.get(name):
+            return frozenset()
+        if self._tables[name].scope is None:
+            return frozenset((None,)) if name in self._finished_unscoped else frozenset()
+        return frozenset(scope for scope in scopes if scope is not None and scope in self._finished_staged)
+
+    def _unmark_finished(self, scopes: AbstractSet[str | None], tables: AbstractSet[str] = frozenset()) -> None:
+        """these states (in every table) and these tables of no scope no longer carry the finished mark: a stage of
+        them was forgotten, or holds rows of another source, or their keys went back heard. Each state's mark holds
+        only while every stage of it, in every table, is of finished changes alone, so one table's stage is never
+        applied ahead of another's (one state, one load, across its tables). Replaced whole.
+
+        :param scopes: the states
+        :ptype scopes: AbstractSet[str | None]
+        :param tables: the tables (their mark of no scope)
+        :ptype tables: AbstractSet[str]
+        :return: nothing
+        :rtype: None
+        """
+        named = frozenset(scope for scope in scopes if scope is not None)
+        if named & self._finished_staged:
+            self._finished_staged = self._finished_staged - named
+        if named & self._finished_cut:
+            self._finished_cut = self._finished_cut - named
+        if tables & self._finished_unscoped:
+            self._finished_unscoped = self._finished_unscoped - tables
+
+    def _prune_finished(self) -> None:
+        """let go of the finished marks of states and tables no stage holds any more (applied, or never staged):
+        the marks name only what is staged now. Replaced whole.
+
+        :return: nothing
+        :rtype: None
+        """
+        staged = frozenset(chain.from_iterable(self._staged_scopes.values()))
+        self._finished_staged = self._finished_staged & staged
+        self._finished_cut = self._finished_cut & self._finished_staged
+        self._finished_unscoped = self._finished_unscoped & frozenset(self._staged_scopes)
 
     @staticmethod
     def _copy_columns(table: FollowedTable) -> tuple[str, ...]:
@@ -7473,6 +11430,14 @@ class CopyFollower:
             if not queued or (name in waiting and light is None):
                 # a table waiting for a delta file or its full keeps its prefixes queued, in order, until it reads
                 continue
+            behind: tuple[tuple[str, tuple[Mapping[str, str], ...]], ...] = ()
+            if state.files_heard:
+                # a prefix cleared at an epoch past a change held by file name that may write its states waits until
+                # that change is heard as keys (:meth:`_take_held_files` stops each state at its oldest prefix queued),
+                # so the clear is never named ahead of an older write under it (decision 58); the rest are named now
+                queued, behind = _clears_split(self._tables[name], state)
+                if not queued:
+                    continue
             kept: tuple[tuple[str, tuple[Mapping[str, str], ...]], ...] = ()
             if light is not None:
                 # a load's wait holds its own states' prefixes queued, in order, until its file reads; every other
@@ -7480,7 +11445,9 @@ class CopyFollower:
                 queued, kept = self._split_cleared(name, queued, light)
                 if not queued:
                     continue
-            self._put(name, replace(state, cleared=kept))
+            # the clears left queued, in epoch order (a load's own and those behind a change held by file name)
+            left = tuple(sorted((*kept, *behind), key=lambda item: _epoch_order(item[0])))
+            self._put(name, replace(state, cleared=left))
             if state.whole is not None:
                 continue  # the whole read to come covers it
             table = self._tables[name]
@@ -7491,7 +11458,9 @@ class CopyFollower:
                     reached.append(await self._copy_rows_of_prefixes(table, columns, lead, batch))
                 known = (*self._states[name].heard, *self._staged_heard.get(name, ()))
                 # a cleared prefix reaches a whole state's keys: matched, made distinct and spelled in the worker process
-                self._hear(name, await self._cleared_reach(table, reached, known, prefixes, epoch), held=False)
+                self._hear(
+                    name, await self._cleared_reach(table, reached, known, prefixes, epoch), held=False, by_file=False
+                )
 
     def _split_cleared(
         self,
@@ -7534,6 +11503,8 @@ class CopyFollower:
         keys_stage: str,
         rows_stage: str,
         held: frozenset[str],
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
     ) -> _Staged:
         """stage some keys' rows, read from L3 by key a page at a time -- or, for a table that opts in to delta files,
         merged from their epochs' files onto the copy's rows (:meth:`_merge_from_files`), L3 read only for a key whose
@@ -7555,11 +11526,22 @@ class CopyFollower:
         :rtype: _Staged
         :raises _FileWaitError: when a key's epoch file is missing or unreadable (the caller holds the table)
         """
+        if table.delta_files and isinstance(self._backend, _StagesMergedRows):
+            # the merge's rows and its pages stay in the store, cut in the copy's worker (:meth:`_stage_merged`)
+            return await self._stage_merged(table, take, keys_stage, rows_stage, held, ahead=ahead)
         at = table.scope_in_key
         held_scopes = _scope_array(held) if held else None
         #: for a table that opts in to delta files: every key's row merged from its epochs' files, once this pass
         fallbacks: dict[str, dict[str, Any]] = {}
-        from_files = await self._merge_from_files(table, take, fallbacks) if table.delta_files else None
+        try:
+            from_files = (
+                await self._merge_from_files(table, take, fallbacks, ahead=ahead) if table.delta_files else None
+            )
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            # nothing of this pass staged yet: the table's earlier stage is whole and kept (_stage)
+            raise _PartlyStaged(exc, None) from exc
         count = take.keys.num_rows
         # function-local: which keys this pass staged and which it left for a held scope, one flag a key (numpy); the
         # stage's bookkeeping is cut from the take by them once, in the worker (:meth:`_staged_now`). A page's table a page
@@ -7567,47 +11549,78 @@ class CopyFollower:
         staged = np.zeros(count, dtype=bool)
         left_out = np.zeros(count, dtype=bool)
         row_scopes: list[Any] = []
-        for start in range(0, count, self._page_size):
-            page = take.keys.slice(start, self._page_size)
-            positions = np.arange(start, start + page.num_rows, dtype=np.int64)
-            keep: Any = None
-            mine: Any = None
-            if table.scope is not None and at is None:
-                # the scope is in the row only: first the copy's own rows (a local read), so a key whose row is of a
-                # scope a write holds waits for it without an L3 read, and is read once, after the write commits
-                mine, keep = await self._held_scopes(table, page, held_scopes)
-            chunk = page if keep is None else page.filter(pa.array(keep))
-            chunk_positions = positions if keep is None else positions[keep]
-            if keep is not None:
-                left_out[positions[~keep]] = True
-            if not chunk.num_rows:
-                continue
-            if from_files is not None:
-                rows = await self._rows_of_page(table, from_files, start, page.num_rows, keep, chunk)
-            else:
-                rows = await self._rows_from_l3(table, chunk)
-            if table.scope is not None and at is None:
-                # the row L3 holds now beside the one the copy holds (a delete's, a move's): a key whose new row is of
-                # a held scope (a row new to the copy, or moved into it) waits too. On a thread: on the loop this held
-                # it 12.2 s in one page (distinct_keys, the local burst replay of 2026-11-25)
-                scopes, stays, rows_stay = await self._page_scopes(table, chunk, rows, mine, held_scopes)
-                row_scopes.append(scopes)
-                if stays is not None:
-                    left_out[chunk_positions[~stays]] = True
-                    chunk_positions = chunk_positions[stays]
-                    # the filters copy the page's rows kept: on the thread the stage writes them from, past the bound
-                    chunk, rows = await self._kept(chunk, stays, rows, rows_stay)
-            if not chunk.num_rows:
-                continue
-            await asyncio.to_thread(
-                self._backend.stage_keys, keys_stage, table.name, table.key, chunk, rows_stage=rows_stage
+        # function-local: whether a keys page is staged without its rows page yet, and the pages of row scopes done
+        torn = False
+        scoped_done = 0
+        try:
+            for start in range(0, count, self._page_size):
+                scoped_done = len(row_scopes)
+                page = take.keys.slice(start, self._page_size)
+                positions = np.arange(start, start + page.num_rows, dtype=np.int64)
+                keep: Any = None
+                mine: Any = None
+                if table.scope is not None and at is None:
+                    # the scope is in the row only: first the copy's own rows (a local read), so a key whose row is of
+                    # a scope a write holds waits for it without an L3 read, and is read once, after the write commits
+                    mine, keep = await self._held_scopes(table, page, held_scopes)
+                chunk = page if keep is None else page.filter(pa.array(keep))
+                chunk_positions = positions if keep is None else positions[keep]
+                if keep is not None:
+                    left_out[positions[~keep]] = True
+                if not chunk.num_rows:
+                    continue
+                if from_files is not None:
+                    rows = await self._rows_of_page(table, from_files, start, page.num_rows, keep, chunk)
+                else:
+                    rows = await self._rows_from_l3(table, chunk)
+                if table.scope is not None and at is None:
+                    # the row L3 holds now beside the one the copy holds (a delete's, a move's): a key whose new row is
+                    # of a held scope (a row new to the copy, or moved into it) waits too. On a thread: on the loop this
+                    # held it 12.2 s in one page (distinct_keys, the local burst replay of 2026-11-25)
+                    scopes, stays, rows_stay = await self._page_scopes(table, chunk, rows, mine, held_scopes)
+                    row_scopes.append(scopes)
+                    if stays is not None:
+                        left_out[chunk_positions[~stays]] = True
+                        chunk_positions = chunk_positions[stays]
+                        # the filters copy the page's rows kept: on the thread the stage writes them from, past the
+                        # bound
+                        chunk, rows = await self._kept(chunk, stays, rows, rows_stay)
+                if not chunk.num_rows:
+                    continue
+                torn = True
+                await asyncio.to_thread(
+                    self._backend.stage_keys, keys_stage, table.name, table.key, chunk, rows_stage=rows_stage
+                )
+                await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
+                if from_files is not None and from_files.dropped is not None:
+                    await self._stage_drops(table, rows_stage, chunk, from_files.dropped[chunk_positions])
+                torn = False
+                staged[chunk_positions] = True
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            if torn or (from_files is not None and from_files.as_is):
+                # a keys page staged without its rows (it would delete its keys' rows), or keys whose rows come from
+                # files staged after the pages (_stage_as_is): the stage is not whole, so the table is read again
+                raise
+            # every page finished has its keys and rows staged: kept, with the table's earlier stage, and the next pass
+            # reads only the keys not staged (a key heard again at an epoch staged is not read again, :func:`_taken`).
+            # Why (2026-12-03): a pass failing mid-read (an L3 timeout, a file error) dropped the table's
+            # whole stage, earlier passes' included, and the next pass read every key of it again. The keys left out
+            # for a held scope are not kept apart: every key taken goes back pending (_unstaged), those staged skipped
+            part = (
+                await self._staged_now(table, take, staged, np.zeros(count, dtype=bool), row_scopes[:scoped_done])
+                if staged.any()
+                else None
             )
-            await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
-            if from_files is not None and from_files.dropped is not None:
-                await self._stage_drops(table, rows_stage, chunk, from_files.dropped[chunk_positions])
-            staged[chunk_positions] = True
+            raise _PartlyStaged(exc, part) from exc
         if from_files is not None and from_files.as_is:
             await asyncio.to_thread(self._stage_as_is, table, rows_stage, from_files.as_is)
+            self._staged_files = with_entry(
+                self._staged_files,
+                table.name,
+                self._staged_files.get(table.name, frozenset()) | frozenset(file for file, _, _ in from_files.as_is),
+            )
         if from_files is not None and from_files.record is not None:
             # in the same change as the table's rows: a record entry and the delete it names publish together
             backend = self._backend
@@ -7727,6 +11740,298 @@ class CopyFollower:
             path = root / name
             size = path.stat().st_size if checked is None else checked.size
             backend.stage_delta_file(rows_stage, table.name, path, rows=count, nbytes=size, checked=checked)
+
+    async def _stage_merged(
+        self,
+        table: FollowedTable,
+        take: _Take,
+        keys_stage: str,
+        rows_stage: str,
+        held: frozenset[str],
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
+    ) -> _Staged:
+        """:meth:`_stage_keyed` of a table that opts in to delta files, over a backend whose stage holds its store's
+        tables (:class:`_StagesMergedRows`): the merge, and each page's held scopes, filters and cut, run in the copy's
+        worker (``copy_key_work.merged_job`` with ``staging``), which writes the stage's keys and rows into the store;
+        here they are staged by reference, never read. A key read from L3 instead (an older writer's epoch, a key no
+        epoch orders) is read and staged here a page at a time, as before.
+
+        Why (cobalt prod 2026-12-06, ``diagnosis-serving-cold-start-memory-2026-12-06``): the merge's answer was every
+        merged row of the table as one pickled ``bytes`` in this process, then each page of 999 keys was scoped,
+        filtered (a copy) and staged on the event loop, the pages held until the apply joined them (590 ms on the
+        loop). One pass staged 1.44M rows: this process rose 2.9 to 4.96 GiB for three minutes, with 19 loop stalls.
+        Now it holds the store's tables mapped (their pages the store's, counted by its bound) and a byte a key of
+        flags; the pass's rows never pass through its own memory.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param take: the pass's keys at their epochs
+        :ptype take: _Take
+        :param keys_stage: the keys' stage
+        :ptype keys_stage: str
+        :param rows_stage: the rows' stage
+        :ptype rows_stage: str
+        :param held: the scopes a write in progress holds
+        :ptype held: frozenset[str]
+        :return: what was staged, and what was left pending
+        :rtype: _Staged
+        :raises _FileWaitError: when a key's epoch file is missing or unreadable (the caller holds the table)
+        """
+        row_scoped = table.scope is not None and table.scope_in_key is None
+        held_scopes = _scope_array(held) if held else None
+        # function-local: the keys read from L3 this pass, by why
+        fallbacks: dict[str, dict[str, Any]] = {}
+        try:
+            merged = await self._merged_in_store(table, take, fallbacks, held, row_scoped, ahead=ahead)
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            # nothing of this pass staged yet: the table's earlier stage is whole and kept (_stage)
+            raise _PartlyStaged(exc, None) from exc
+        count = take.keys.num_rows
+        # function-local, as _stage_keyed's: which keys this pass staged and which it left for a held scope
+        staged = np.zeros(count, dtype=bool)
+        left_out = np.array(merged.left_out, dtype=bool)
+        row_scopes: list[Any] = [merged.scopes] if row_scoped else []
+        torn = False
+        scoped_done = 0
+        try:
+            if merged.keys.num_rows:
+                torn = True
+                await asyncio.to_thread(self._stage_merged_pages, table, keys_stage, rows_stage, merged)
+                if merged.dropped is not None:
+                    # the staged keys are the take's staged ones in order: their drops, after their rows
+                    await self._stage_drops(table, rows_stage, merged.keys, merged.dropped[merged.staged])
+                torn = False
+                staged |= merged.staged
+            # the keys read from L3 by key instead (a fallback, counted): a page at a time, as _stage_keyed reads them
+            for start in range(0, count, self._page_size):
+                page_l3 = merged.by_l3[start : start + self._page_size]
+                if not page_l3.any():
+                    continue
+                scoped_done = len(row_scopes)
+                chunk_positions = start + np.flatnonzero(page_l3)
+                chunk = take.keys.take(pa.array(chunk_positions))
+                rows = await self._rows_from_l3(table, chunk)
+                if row_scoped:
+                    # the worker kept these keys on the copy's same rows (the copy changes only by this follower's
+                    # applies, never during its pass): their held rows' scopes, for the new rows' judgment
+                    mine, _ = await self._held_scopes(table, chunk, held_scopes)
+                    scopes, stays, rows_stay = await self._page_scopes(table, chunk, rows, mine, held_scopes)
+                    row_scopes.append(scopes)
+                    if stays is not None:
+                        left_out[chunk_positions[~stays]] = True
+                        chunk_positions = chunk_positions[stays]
+                        chunk, rows = await self._kept(chunk, stays, rows, rows_stay)
+                if not chunk.num_rows:
+                    continue
+                torn = True
+                await asyncio.to_thread(
+                    self._backend.stage_keys, keys_stage, table.name, table.key, chunk, rows_stage=rows_stage
+                )
+                await asyncio.to_thread(self._backend.stage_rows, rows_stage, table.name, rows, table.key)
+                torn = False
+                staged[chunk_positions] = True
+            scoped_done = len(row_scopes)
+        except _FileWaitError, LookupError:
+            raise
+        except Exception as exc:
+            if torn or merged.as_is:
+                # as _stage_keyed: a keys page without its rows, or files staged after the pages: read again
+                raise
+            part = (
+                await self._staged_now(table, take, staged, np.zeros(count, dtype=bool), row_scopes[:scoped_done])
+                if staged.any()
+                else None
+            )
+            raise _PartlyStaged(exc, part) from exc
+        if merged.as_is:
+            await asyncio.to_thread(self._stage_as_is, table, rows_stage, merged.as_is)
+            self._staged_files = with_entry(
+                self._staged_files,
+                table.name,
+                self._staged_files.get(table.name, frozenset()) | frozenset(file for file, _, _ in merged.as_is),
+            )
+        if merged.record is not None:
+            # in the same change as the table's rows: a record entry and the delete it names publish together
+            backend = self._backend
+            assert isinstance(backend, _StagesRecords)  # noqa: S101 -- the merge builds a record only for such a backend
+            await asyncio.to_thread(backend.stage_record, rows_stage, table.name, merged.record)
+        if merged.newest is not None and (staged.any() or merged.as_is):
+            await self._stage_trim(table, rows_stage, merged.newest)
+        if fallbacks:
+            self._fell_back(table, fallbacks)
+        return await self._staged_now(table, take, staged, left_out, row_scopes)
+
+    def _stage_merged_pages(self, table: FollowedTable, keys_stage: str, rows_stage: str, merged: _MergedStage) -> None:
+        """the worker's stage staged by reference: its keys (a keys page in each stage, as each page's keys were) and
+        its rows, a page a file. Blocking: on a thread.
+
+        A keys page then a rows page for every key at once is the change a keys page and a rows page a page made: a
+        pass's keys are distinct, so no page's keys undo another page's rows.
+        """
+        self._backend.stage_keys(keys_stage, table.name, table.key, merged.keys, rows_stage=rows_stage)
+        for rows in merged.rows:
+            self._backend.stage_rows(rows_stage, table.name, rows, table.key)
+
+    async def _merged_in_store(
+        self,
+        table: FollowedTable,
+        take: _Take,
+        fallbacks: dict[str, dict[str, Any]],
+        held: frozenset[str],
+        row_scoped: bool,
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
+    ) -> _MergedStage:
+        """a pass's merge of a table that opts in to delta files, and its pages cut, in the copy's worker, written into
+        a slot of the backend's store (``copy_key_work.merged_job`` with ``staging``) and claimed here mapped. The
+        slot is let go unclaimed whenever the job does not answer (it failed, its worker died, the pass was
+        cancelled) or answers a wait: nothing of it is left in the store.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param take: the pass's keys at their epochs
+        :ptype take: _Take
+        :param fallbacks: the keys read from L3 this pass, by why: their count and the files named; filled here
+        :ptype fallbacks: dict[str, dict[str, Any]]
+        :param held: the scopes a write in progress holds
+        :ptype held: frozenset[str]
+        :param row_scoped: whether the table's scope is in its rows alone
+        :ptype row_scoped: bool
+        :return: the stage
+        :rtype: _MergedStage
+        :raises _FileWaitError: when an epoch's file is missing or unreadable
+        """
+        backend = self._backend
+        assert isinstance(backend, _StagesMergedRows)  # noqa: S101 -- _stage_keyed's condition
+        inputs = await self._merge_inputs(table, take, ahead=ahead)
+        plan, named, whys, root, flags, as_is = (
+            inputs.plan,
+            inputs.named,
+            inputs.whys,
+            inputs.root,
+            inputs.flags,
+            inputs.as_is,
+        )
+        spec, recorded, cleared = inputs.spec, inputs.recorded, inputs.cleared
+        count = take.keys.num_rows
+        if flags is not None and bool(flags.all()):
+            # every key's row is a file's, applied as it is (never a table whose scope is in its rows, _as_is): its
+            # keys staged as they were taken (a selection, no copy), no merge
+            return _MergedStage(
+                keys=take.keys.select(list(table.key)),
+                rows=(),
+                scopes=None,
+                staged=np.ones(count, dtype=bool),
+                left_out=np.zeros(count, dtype=bool),
+                by_l3=np.zeros(count, dtype=bool),
+                as_is=as_is,
+                # no merge runs: the clears of the files applied as they are are each judged by one keyed lookup of
+                # their own record key, as the merge's unprobed clears are
+                record=await self._judged(table, spec, None, from_ipc(cleared) if cleared else None),
+                newest=inputs.newest,
+            )
+        if not inputs.early:
+            # the record's entries of the keys merged, read by key in a query worker (_recorded), as _merge_from_files
+            # reads them beside the held rows
+            merging = take.keys if flags is None else take.keys.filter(pa.array(~flags))
+            recorded = await self._recorded(table, spec, merging)
+        # the copy's rows of the pass's keys (each held row, and for a table whose scope is in its rows the key and
+        # scope columns of every key's rows) are read by the worker, by key, off the version leased here
+        # (copy_key_work.merged_job's held_at): only the keys, the version's name, its store and the rows' rail schema
+        # cross. Why (a whole load, 2026-12-06): read here (_held_arrow, _copy_rows_of_keys) and copied to IPC for the
+        # job, they crossed this process twice, and on a warm copy a load is mostly updates, so they are as many as
+        # the merged rows: this process held 3.1-3.9 GiB private, 2-2.7 GiB of it in blocks of 64 MiB or more
+        types = self._reads[table.name].types
+        keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(
+            _merge_ipc, take.keys, pa.schema(list(types.items())).empty_table(), plan
+        )
+        taking = asyncio.ensure_future(asyncio.to_thread(_merge_room, backend))
+        try:
+            slot, lease = await asyncio.shield(taking)
+        except asyncio.CancelledError:
+            taking.add_done_callback(lambda done: _let_go_when_taken(backend, done))
+            raise
+        tables: Mapping[str, Any] = frozen()
+        try:
+            try:
+                wait, _rows, _at, _from_l3, fell_back, _applied, _dropped, _kept, _unjudged = await self._workers.run(
+                    merged_job,
+                    table.name,
+                    tuple(table.key),
+                    frozenset(table.instant_keys),
+                    keys_ipc,
+                    held_ipc,
+                    plan_bytes,
+                    tuple(sorted(named.items())),
+                    tuple(sorted(whys.items())),
+                    None if root is None else str(root),
+                    b"" if flags is None else np.asarray(flags, dtype=bool).tobytes(),
+                    None if spec is None else spec.plain(),
+                    recorded,
+                    cleared,
+                    (
+                        slot,
+                        self._page_size,
+                        (table.scope[0], table.scope[1]) if row_scoped and table.scope is not None else None,
+                        b"",
+                        tuple(sorted(held)) if held else None,
+                    ),
+                    (
+                        slot[0],
+                        lease.version.name,
+                        lookup_casts(table, table.key),
+                        self._copy_columns(table) if row_scoped else (),
+                        # a table this change empties for a reset holds no row before it (_held_arrow's rule,
+                        # copy_key_work.holds_no_row): the worker reads none of the leased version's old rows
+                        table.name in self._staged_emptied,
+                    ),
+                )
+            finally:
+                # the job answered, failed, its worker died, or the pass no longer awaits it (cancelled): the version
+                # goes (shielded, so a second cancel cannot keep it). A worker still reading holds the version's read
+                # lock itself; one not yet reading finds it gone and fails, which nobody awaits
+                await asyncio.shield(asyncio.to_thread(lease.release))
+            if wait is None:
+                tables = await asyncio.to_thread(backend.merged_rows, slot)
+        except BaseException:
+            # the job failed, its worker died or the pass was cancelled: the slot goes, whatever it holds (shielded,
+            # so a second cancel cannot leave it)
+            await asyncio.shield(asyncio.to_thread(backend.discard_merged_rows, slot))
+            raise
+        if wait is not None:
+            await asyncio.to_thread(backend.discard_merged_rows, slot)
+            name, epoch, why, error = wait
+            if why == "file_unreadable":
+                log.warning(
+                    "an epoch's delta file is on the volume and cannot be read",
+                    extra={"extra_data": {"table": table.name, "epoch": epoch, "file": name, "error": error}},
+                )
+            # never read around (decision 29): the table waits for the writer to recreate it, counted and logged
+            raise _FileWaitError(table.name, name, epoch, why)
+        for why, keys_read, files in fell_back:
+            fell = fallbacks.setdefault(why, {"keys": 0, "files": set()})
+            fell["keys"] += keys_read
+            fell["files"] |= set(files)
+        staged, left_out, by_l3 = await asyncio.to_thread(merged_flags, tables)
+        # the merge's drops and record rows, written to the slot by the worker beside the stage (owner's ruling on the
+        # fold of v0.96.6, 2026-12-08): the drops a byte a key, the record's rows mapped from the store
+        dropped, kept, unjudged = await asyncio.to_thread(merged_drops_and_record, tables)
+        scopes = await asyncio.to_thread(_copied, tables[MERGED_SCOPES]) if row_scoped else None
+        return _MergedStage(
+            keys=tables[MERGED_KEYS],
+            rows=tuple(merged_rows_files(tables)),
+            scopes=scopes,
+            staged=staged,
+            left_out=left_out,
+            by_l3=by_l3,
+            as_is=as_is,
+            dropped=dropped if dropped.any() else None,
+            record=await self._judged(table, spec, kept, unjudged),
+            newest=inputs.newest,
+        )
 
     async def _staged_now(
         self, table: FollowedTable, take: _Take, staged: Any, left_out: Any, row_scopes: Sequence[Any]
@@ -8011,7 +12316,12 @@ class CopyFollower:
         return rows[0]
 
     async def _merge_from_files(
-        self, table: FollowedTable, take: _Take, fallbacks: dict[str, dict[str, Any]]
+        self,
+        table: FollowedTable,
+        take: _Take,
+        fallbacks: dict[str, dict[str, Any]],
+        *,
+        ahead: Mapping[str, Any] = _NO_RECORDS,
     ) -> _FromFiles:
         """every key's row of a table that opts in to delta files, from its epochs' files: the row the copy holds, with
         every change of it in each epoch it was heard at applied in order, as L3 merged them
@@ -8047,68 +12357,10 @@ class CopyFollower:
         :raises _FileWaitError: when an epoch's file is missing or unreadable
         :raises GenerationUnavailableError: when the log cannot be read (the pass fails and is tried again)
         """
-        plan = await self._epoch_plan(take)
-        named: dict[str, str] = {}
-        whys: dict[str, str] = {}
-        # each epoch's range of row stamps as its record or list entry says it (s_min, s_max; None for a writer's from
-        # before the field), for the as-it-is check's range rule (fast-path order 2, 2026-12-05): one an epoch
-        ranges: dict[str, tuple[int | None, int | None]] = {}
-        # the epochs a catch-up from the durable list applied take their file from it, never the log, which aged past
-        # their records (owner's ruling 2026-12-04); the plan orders them with the rest, oldest token first: the list's
-        # order, which is the log's
-        listed = self._states[table.name].listed
-        for epoch in plan.order:
-            if epoch in listed:
-                file, keys_only, low, high = listed[epoch]
-                ranges[epoch] = (low, high)
-                if keys_only:
-                    whys[epoch] = "keys_only_file"
-                else:
-                    named[epoch] = file
-        asked = tuple(epoch for epoch in plan.order if epoch not in listed)
-        # every other epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one
-        # load's pass, 23-47 s of its staging (replay run 20, 2026-11-29)
-        records = (
-            (None,) * len(asked)
-            if self._changes is None or not asked
-            else await read_changes(self._changes, table.name, asked)
-        )
-        for epoch, record in zip(asked, records, strict=True):
-            if record is None:
-                # never read from L3 (decision 29): no record names a file, so the writer recovers the table
-                raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")
-            ranges[epoch] = (record.s_min, record.s_max)
-            if record.delta_file is None:
-                whys[epoch] = "no_file_named"
-            elif record.delta_file_keys_only:
-                # a keys-only file (lost-write recovery's, a log restore's) names keys without their rows: each key's
-                # current row is read from L3 by key in the pages staging reads (_rows_of_page: found is upserted,
-                # absent deleted), never the file's null columns merged. A key named that did not change reads back as
-                # the row the copy holds. Never the file read here: the worker's row reader refuses it
-                whys[epoch] = "keys_only_file"
-            else:
-                named[epoch] = record.delta_file
-        root = delta_files_root()
-        # the highest row epoch the pass's commits stamped, one a commit (never one a key): the record's window
-        # (:meth:`_stage_trim`). An epoch a catch-up took from the durable list has no record read, so names none
-        newest = max(
-            (record.s_max for record in records if record is not None and record.s_max is not None), default=None
-        )
-        # the table's record of recent deletes, for a backend keeping one of it; its new rows built where the merge runs
-        backend = self._backend
-        spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
-        # Why read before the as-is check (record build order step 4, 2026-12-05): for a copy holding the row epoch the
-        # as-is check routes a whole file holding a key the record floors above its row to the merge, so it needs the
-        # entries first. Read ONCE for the pass's keys, by key, and handed to both jobs: the merge never reads it again.
-        # No probe is added: such a copy merges every key while the range rule is off (as_is_routed_of's guard), so the
-        # keys merged were the pass's keys already. A copy holding no epoch keeps today's read, after the check, for the
-        # keys merged alone (the check applies its files whatever the record says, and records nothing)
-        early = spec is not None and EPOCH_COLUMN in self._reads[table.name].types
-        recorded = await self._recorded(table, spec, take.keys) if early else b""
-        # the files applied as they are, and the keys they hold: no held row read for them, and no merge
-        flags, as_is, cleared = await self._as_is(
-            table, take, plan, named, whys, root, ranges, spec if early else None, recorded
-        )
+        inputs = await self._merge_inputs(table, take, ahead=ahead)
+        plan, named, whys, root = inputs.plan, inputs.named, inputs.whys, inputs.root
+        flags, as_is, spec, early = inputs.flags, inputs.as_is, inputs.spec, inputs.early
+        recorded, cleared, newest = inputs.recorded, inputs.cleared, inputs.newest
         if flags is not None and bool(flags.all()):
             empty = pa.schema(list(self._reads[table.name].types.items())).empty_table()
             return _FromFiles(
@@ -8171,6 +12423,106 @@ class CopyFollower:
             as_is=as_is,
             dropped=dropped if dropped is not None and dropped.any() else None,
             record=await self._judged(table, spec, kept, unjudged),
+            newest=newest,
+        )
+
+    async def _merge_inputs(
+        self, table: FollowedTable, take: _Take, *, ahead: Mapping[str, Any] = _NO_RECORDS
+    ) -> _MergeInputs:
+        """what a pass's merge of a table that opts in to delta files starts from, for both of its routes
+        (:meth:`_merge_from_files`, :meth:`_merged_in_store`): the epoch plan, each epoch's file (or why it names
+        none), the files' directory, the files applied as they are with the keys they hold, the table's record of
+        recent deletes with its entries read for the pass, the clears' record rows of the files the merge never reads,
+        and the newest row epoch the pass's records name.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param take: the pass's keys at their epochs
+        :ptype take: _Take
+        :param ahead: each epoch's change record this pass's take read already (:meth:`_take_files_of`): not read again
+        :ptype ahead: Mapping[str, EpochChange]
+        :return: the inputs
+        :rtype: _MergeInputs
+        :raises _FileWaitError: when an epoch's record is gone
+        """
+        plan = await self._epoch_plan(take)
+        # function-local: each epoch's file, or why it names none (one an epoch, a commit, never one a key)
+        named: dict[str, str] = {}
+        whys: dict[str, str] = {}
+        # each epoch's range of row stamps as its record or list entry says it (s_min, s_max; None for a writer's from
+        # before the field), for the as-it-is check's range rule (fast-path order 2, 2026-12-05): one an epoch
+        ranges: dict[str, tuple[int | None, int | None]] = {}
+        # the epochs a catch-up from the durable list applied take their file from it, never the log, which aged past
+        # their records (owner's ruling 2026-12-04); the plan orders them with the rest, oldest token first: the list's
+        # order, which is the log's
+        listed = self._states[table.name].listed
+        for epoch in plan.order:
+            if epoch in listed:
+                file, keys_only, low, high = listed[epoch]
+                ranges[epoch] = (low, high)
+                if keys_only:
+                    whys[epoch] = "keys_only_file"
+                else:
+                    named[epoch] = file
+        # every other epoch's record in one read of the log (a key): one read an epoch was 560 round trips for one
+        # load's pass, 23-47 s of its staging (replay run 20, 2026-11-29)
+        # the records the pass's take read already are not read again (why: the take of changes held by file name
+        # reads their records to find their files, and the merge read every one again, two reads of the log a pass)
+        asked = [epoch for epoch in plan.order if epoch not in listed and epoch not in ahead]
+        fresh = (
+            dict(zip(asked, await read_changes(self._changes, table.name, asked), strict=True))
+            if asked and self._changes is not None
+            else {}
+        )
+        recorded_epochs = tuple(epoch for epoch in plan.order if epoch not in listed)
+        records = tuple(ahead[epoch] if epoch in ahead else fresh.get(epoch) for epoch in recorded_epochs)
+        for epoch, record in zip(recorded_epochs, records, strict=True):
+            if record is None:
+                # never read from L3 (decision 29): no record names a file, so the writer recovers the table
+                raise _FileWaitError(table.name, _no_record(table.name, epoch), epoch, "record_missing")
+            ranges[epoch] = (record.s_min, record.s_max)
+            if record.delta_file is None:
+                whys[epoch] = "no_file_named"
+            elif record.delta_file_keys_only:
+                # a keys-only file (lost-write recovery's, a log restore's) names keys without their rows: each key's
+                # current row is read from L3 by key in the pages staging reads (_rows_of_page: found is upserted,
+                # absent deleted), never the file's null columns merged. A key named that did not change reads back as
+                # the row the copy holds. Never the file read here: the worker's row reader refuses it
+                whys[epoch] = "keys_only_file"
+            else:
+                named[epoch] = record.delta_file
+        root = delta_files_root()
+        # the highest row epoch the pass's commits stamped, one a commit (never one a key): the record's window
+        # (:meth:`_stage_trim`). An epoch a catch-up took from the durable list has no record read, so names none
+        newest = max(
+            (record.s_max for record in records if record is not None and record.s_max is not None), default=None
+        )
+        # the table's record of recent deletes, for a backend keeping one of it; its new rows built where the merge runs
+        backend = self._backend
+        spec = backend.record_spec(table.name) if isinstance(backend, _StagesRecords) else None
+        # Why read before the as-is check (record build order step 4, 2026-12-05): for a copy holding the row epoch the
+        # as-is check routes a whole file holding a key the record floors above its row to the merge, so it needs the
+        # entries first. Read ONCE for the pass's keys, by key, and handed to both jobs: the merge never reads it again.
+        # No probe is added: such a copy merges every key while the range rule is off (as_is_routed_of's guard), so the
+        # keys merged were the pass's keys already. A copy holding no epoch keeps today's read, after the check, for the
+        # keys merged alone (the check applies its files whatever the record says, and records nothing)
+        early = spec is not None and EPOCH_COLUMN in self._reads[table.name].types
+        recorded = await self._recorded(table, spec, take.keys) if early else b""
+        # the files applied as they are, and the keys they hold: no held row read for them, and no merge
+        flags, as_is, cleared = await self._as_is(
+            table, take, plan, named, whys, root, ranges, spec if early else None, recorded
+        )
+        return _MergeInputs(
+            plan=plan,
+            named=named,
+            whys=whys,
+            root=root,
+            flags=flags,
+            as_is=as_is,
+            spec=spec,
+            early=early,
+            recorded=recorded,
+            cleared=cleared,
             newest=newest,
         )
 
@@ -8331,9 +12683,10 @@ class CopyFollower:
         """
         types = self._reads[table.name].types
         schema = pa.schema(list(types.items()))
-        if not keys.num_rows or table.name in self._staged_emptied:
+        if holds_no_row(keys.num_rows, table.name in self._staged_emptied):
             # a table this change empties for a reset (_emptied_heard) holds no row before it: its keys merge onto
-            # nothing, as L3 inserted them after the reset's marker
+            # nothing, as L3 inserted them after the reset's marker (the worker's read of the staged route asks the
+            # same, copy_key_work.holds_no_row)
             return schema.empty_table()
         mine = await self._copy.rows_of_keys(table, table.key, keys, [column.name for column in table.columns])
         return await asyncio.to_thread(rail_typed, mine, types, schema)
@@ -8574,6 +12927,8 @@ class CopyFollower:
             self._staged_scopes = with_entry(
                 self._staged_scopes, name, self._staged_scopes.get(name, frozenset()) | frozenset(scopes)
             )
+            # rows read from L3: a state of them staged elsewhere from finished changes is no longer that alone
+            self._unmark_finished(frozenset(scopes))
             if replaced:
                 self._staged_touched = with_entry(
                     self._staged_touched, name, (*self._staged_touched.get(name, ()), *replaced)
@@ -8887,7 +13242,7 @@ class CopyFollower:
         :return: each part's outcome, by (table, state)
         :rtype: dict[tuple[str, str | None], str]
         """
-        if self._fulls is None or self._backfill:
+        if self._fulls is None or self._backfill or self._range_waits:
             # a start's back fill still loading older runs: no state of a per-run table is its part's whole yet
             return {}
         manifest = await asyncio.to_thread(current_full_manifest, self._fulls.root)
@@ -8950,6 +13305,12 @@ class CopyFollower:
                 return "version_unknown"
             if held != part.version:
                 return "skipped"
+            checked = (table.name, part.scope)
+            if self._drift_equal.get(checked) == (part.version, part.fingerprint):
+                # Why (2026-12-03): every check read every state of the copy and hashed it, on each replica
+                # every period, though a state no change wrote since it was found equal to the same part cannot differ
+                return "unchanged"
+            self._drift_equal = with_entry(self._drift_equal, checked, (part.version, None))
             # the state pinned as the lock holds it (no apply moves it), and read and fingerprinted after, the lock let
             # go: a job over the pinned state (a query worker over a shared copy, its rows never crossing)
             pinned = await self._copy.current()
@@ -8960,8 +13321,12 @@ class CopyFollower:
             await pinned.close()
         state = part.scope if part.scope is not None else ""
         if mine == part.fingerprint:
+            if self._drift_equal.get(checked) == (part.version, None):
+                # nothing wrote the state while it was read: not read again until something does
+                self._drift_equal = with_entry(self._drift_equal, checked, (part.version, part.fingerprint))
             _DRIFT_PARTS.labels(table=table.name, state=state).set(0)
             return "equal"
+        self._drift_equal = without_entry(self._drift_equal, checked)
         _DRIFT_PARTS.labels(table=table.name, state=state).set(1)
         log.warning(
             "a copy's rows of a state differ from the full's at the same version",
@@ -9050,8 +13415,8 @@ class CopyFollower:
     async def run(self) -> None:
         """apply each change as it is heard, until cancelled: a pass whenever the registry hears a key, catches up, or
         :meth:`poke` is called (the writer's stamp moved). Never on a timer while passes succeed; after a failed pass,
-        the next is tried after a wait doubling from the first of ``retry_waits`` to the longest (or sooner when
-        poked), FAILING in the status after :data:`FAILING_AFTER` in a row, until one succeeds. Beside it, the drift
+        the next is tried after a wait doubling from the first of ``retry_waits`` to the longest (a poke does not
+        shorten it), FAILING in the status after :data:`FAILING_AFTER` in a row, until one succeeds. Beside it, the drift
         check every ``drift_check_seconds`` (:meth:`check_drift`), ended with it.
 
         :return: nothing
@@ -9086,14 +13451,13 @@ class CopyFollower:
         """
         while True:
             if self._status.failures:
-                # a failed pass is tried again after a wait (doubling to the longest), or sooner when poked: the keys
-                # it left pending are never left waiting for a change that may not come
+                # a failed pass is tried again after a wait (doubling to the longest), poked or not: the keys it left
+                # pending are never left waiting for a change that may not come, and what is heard meanwhile joins
+                # that pass. Why (2026-12-03): a poke ended the wait, and every key heard pokes, so under a
+                # steady flow of changes a failing pass (L3 down, a file error) was tried again at once, pass after
+                # pass, with no backoff at all
                 first, longest = self._retry_waits
-                wait = min(longest, first * 2 ** (self._status.failures - 1))
-                try:
-                    await asyncio.wait_for(self._poked.wait(), timeout=wait)
-                except TimeoutError:  # NOSILENT: the wait ran out with no poke: that is the retry's cue, not a failure
-                    pass
+                await asyncio.sleep(min(longest, first * 2 ** (self._status.failures - 1)))
             else:
                 await self._poked.wait()
             try:
@@ -9154,6 +13518,16 @@ class CopyFollower:
         for task in self._file_tasks.values():
             task.cancel()
         self._file_tasks = frozen()
+        for task in self._landed_nothing_asks.values():
+            task.cancel()
+        self._landed_nothing_asks = frozen()
+        if self._range_task is not None:
+            self._range_task.cancel()
+            self._range_task = None
+        # a stopped copy holds no state for the writer's cut: its gauge reads 0, never the count at the stop
+        self._set_range_waits(frozen())
+        # a stopped copy's holders are not reported (its state may outlive the stop until the follower is let go)
+        unregister_holders(self)
         self._status.phase = FollowerPhase.STOPPED
 
     # --- reading ---------------------------------------------------------------------------------
@@ -9216,6 +13590,241 @@ class CopyFollower:
         rows, self._rows_since_mark = self._rows_since_mark, 0
         return rows
 
+    # --- what it holds, for the process's memory report -------------------------------------------------------------
+
+    def _heard_size(self) -> HolderSize:
+        """the keys heard and not applied (:attr:`_TableState.heard`), less those parked behind a write (their own
+        holder): bytes kept alive, keys, and the table holding most. Read on the reporter's thread, of the states
+        replaced whole; one lookup a batch, never a walk per key.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.heard.measure_by(
+            (name, tuple(batch for batch in state.heard if batch is not state.write_parked))
+            for name, state in states.items()
+            if state.heard
+        )
+        keys = sum(
+            state.heard_count - (state.write_parked.num_rows if state.write_parked is not None else 0)
+            for state in states.values()
+        )
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _write_parked_size(self) -> HolderSize:
+        """the keys parked behind a write in progress (:attr:`_TableState.write_parked`, one joined batch a table).
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.write_parked.measure_by(
+            (name, (state.write_parked,)) for name, state in states.items() if state.write_parked is not None
+        )
+        keys = sum(state.write_parked.num_rows for state in states.values() if state.write_parked is not None)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _put_back_size(self) -> HolderSize:
+        """the batches a pass put back from a worker's answer (:attr:`_TableState.put_back`): a part of ``heard``, or
+        of the parked batch, measured alone; each keeps the whole answer alive.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.put_back.measure_by(
+            (name, state.put_back) for name, state in states.items() if state.put_back
+        )
+        keys = sum(batch.num_rows for state in states.values() for batch in state.put_back)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _light_parked_size(self) -> HolderSize:
+        """the batch a pass put back of the states a load's waits hold (:attr:`_TableState.parked`): a part of
+        ``heard``, measured alone.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.light_parked.measure_by(
+            (name, (state.parked,)) for name, state in states.items() if state.parked is not None
+        )
+        keys = sum(state.parked.num_rows for state in states.values() if state.parked is not None)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _after_files_size(self) -> HolderSize:
+        """keys heard with no epoch while changes are held by file name (:attr:`_TableState.after_files`).
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.after_files.measure_by(
+            (name, tuple(batch for _, batch in state.after_files))
+            for name, state in states.items()
+            if state.after_files
+        )
+        keys = sum(batch.num_rows for state in states.values() for _, batch in state.after_files)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _heard_scopes_size(self) -> HolderSize:
+        """the states found of batches heard (:attr:`_TableState.heard_scopes`), an Arrow column a batch.
+
+        :return: its size; its count the batches
+        :rtype: HolderSize
+        """
+        states = self._states
+        found = self._measures.heard_scopes.measure_by(
+            (name, tuple(scopes for _, scopes in state.heard_scopes))
+            for name, state in states.items()
+            if state.heard_scopes
+        )
+        pairs = sum(len(state.heard_scopes) for state in states.values())
+        return HolderSize(nbytes=sum(found.values()), count=pairs, top=_top_part(found))
+
+    def _judged_size(self) -> HolderSize:
+        """the keys a wait past the held cap forgot, kept to judge the full against (:attr:`FullWait.judge`).
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        states = self._states
+        judged = tuple(
+            (name, state.full_after.judge)
+            for name, state in states.items()
+            if state.full_after is not None and state.full_after.judge
+        )
+        found = self._measures.judged.measure_by(judged)
+        keys = sum(batch.num_rows for _, batches in judged for batch in batches)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _files_heard_size(self) -> HolderSize:
+        """the changes held by file name (:attr:`_TableState.files_heard`, every change heard of a table on delta files
+        since decision 58's 2026-12-07 amendment): one small Python entry an epoch (its text, its states, its key
+        count), never one a key. Its bytes are the entries' own, summed an entry at a time (``sys.getsizeof``, the
+        state names counted once each per entry); the count is the entries; the top is the table holding most bytes.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        found = {
+            name: sum(_file_entry_bytes(epoch, entry) for epoch, entry in state.files_heard.items())
+            for name, state in self._states.items()
+            if state.files_heard
+        }
+        count = sum(len(state.files_heard) for state in self._states.values())
+        return HolderSize(nbytes=sum(found.values()), count=count, top=_top_part(found))
+
+    def _entries_size(self) -> HolderSize:
+        """the per-table entries of one a file, a wait, a partition or a prefix cleared: the files confirmed
+        (:attr:`_TableState.files_confirmed`), the files waited for, the partitions queued and the prefixes cleared;
+        small Python entries, counted.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        counts = {
+            name: len(state.files_confirmed) + len(state.file_waits) + len(state.partitions) + len(state.cleared)
+            for name, state in self._states.items()
+        }
+        return HolderSize(nbytes=None, count=sum(counts.values()), top=_top_part(counts))
+
+    def _staged_size(self) -> HolderSize:
+        """a pass's keyed stage kept beside the copy until its apply: the keys staged at their epochs, with their
+        scopes, and the keys each partition stage replaces.
+
+        :return: its size; its count the keys staged
+        :rtype: HolderSize
+        """
+        heard, scope_rows, touched = self._staged_heard, self._staged_scope_rows, self._staged_touched
+        found = self._measures.staged.measure_by(
+            (name, (*heard.get(name, ()), *scope_rows.get(name, ()), *touched.get(name, ())))
+            for name in {*heard, *scope_rows, *touched}
+        )
+        keys = sum(batch.num_rows for batches in heard.values() for batch in batches)
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _left_out_size(self) -> HolderSize:
+        """the keys a stage left out of the change in hand (:meth:`_still`, :meth:`_leave_out`), and those kept staged
+        for the next change (:attr:`_keeping`).
+
+        :return: its size; its count the keys kept staged
+        :rtype: HolderSize
+        """
+        leaving, returning, keeping = self._leaving, self._returning, self._keeping
+        found = self._measures.left_out.measure_by(
+            (
+                name,
+                (
+                    leaving.get(name),
+                    returning.get(name),
+                    *((keeping[name].pairs, keeping[name].scopes) if name in keeping else ()),
+                ),
+            )
+            for name in {*leaving, *returning, *keeping}
+        )
+        keys = sum(kept.pairs.num_rows for kept in keeping.values())
+        return HolderSize(nbytes=sum(found.values()), count=keys, top=_top_part(found))
+
+    def _backfill_size(self) -> HolderSize:
+        """a start's back fill still to load (:attr:`_backfill`) and the runs held for the writer's cut
+        (:attr:`_range_waits`): Arrow plans.
+
+        :return: its size; its count the plans' rows
+        :rtype: HolderSize
+        """
+        backfill, ranges = self._backfill, self._range_waits
+        found = self._measures.backfill.measure_by(
+            (
+                *((name, (plan,)) for name, plan in backfill.items()),
+                *((name, (runs,)) for (name, _), runs in ranges.items()),
+            )
+        )
+        rows = sum(plan.num_rows for plan in backfill.values()) + sum(runs.num_rows for runs in ranges.values())
+        return HolderSize(nbytes=sum(found.values()), count=rows, top=_top_part(found))
+
+    def _inbox_size(self) -> HolderSize:
+        """the messages heard and not yet drained (:attr:`_inbox`): counted by its chunks (about log2 of them), never
+        walked; their keys' bytes are measured once drained, as ``heard``.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=None, count=sum(len(chunk) for chunk in self._inbox))
+
+    def _pending_line(self) -> dict[str, dict[str, Any]]:
+        """each table's keys heard and not applied, for a pass's line: the keys, the bytes kept alive behind them (each
+        root buffer once), those parked behind a write, and the changes still held by file name (entries and the keys
+        they name). On the loop, by its own measure: one lookup a batch seen
+        before, the roots of a batch heard since (one step a buffer, never one a key).
+
+        :return: by table, those holding any (function-local, read-only after)
+        :rtype: dict[str, dict[str, Any]]
+        """
+        states = self._states
+        held = {name: state for name, state in states.items() if state.heard or state.files_heard}
+        found = self._pass_measure.measure_by((name, state.heard) for name, state in held.items() if state.heard)
+        line: dict[str, dict[str, Any]] = {}
+        for name in sorted(held):
+            state = held[name]
+            entry: dict[str, Any] = {"keys": state.heard_count, "mib": round(found.get(name, 0) / (1 << 20), 1)}
+            if state.write_parked is not None:
+                entry["parked_keys"] = state.write_parked.num_rows
+            if state.files_heard:
+                # the changes still to read from their files (decision 58's 2026-12-07 amendment): entries, not keys
+                entry["files"] = len(state.files_heard)
+                entry["file_keys"] = state.files_heard_keys
+                # the write versions they hold (order B3): the oldest and newest known, and how many hold none (heard
+                # with no file named and not yet read, an older writer's). One look an entry, never a key
+                known = [held.version for held in state.files_heard.values() if held.version is not None]
+                if known:
+                    entry["file_versions"] = [min(known), max(known)]
+                if len(known) < len(state.files_heard):
+                    entry["files_no_version"] = len(state.files_heard) - len(known)
+            line[name] = entry
+        return line
+
     def status(self) -> FollowerStatus:
         """what the follower is doing, with each table's pending keys counted now.
 
@@ -9225,9 +13834,24 @@ class CopyFollower:
         # a read of the owner's counts: a table waiting for its full holds what it heard for the full, not pending.
         # One read of the states: each table's count and wait come from the same record
         states = self._states
+        # the changes held by file name count too, by the keys they name (decision 58's 2026-12-07 amendment)
         self._status.pending = {
-            name: state.heard_count for name, state in states.items() if state.heard_count and state.full_after is None
+            name: state.heard_count + state.files_heard_keys
+            for name, state in states.items()
+            if (state.heard_count or state.files_heard) and state.full_after is None
         }
+        # the changes a table holds by file name, counted (decision 58): the pile a wait for a full holds, by files
+        self._status.held_files = frozen(
+            (name, len(state.files_heard)) for name, state in states.items() if state.files_heard
+        )
+        self._status.held_file_keys = frozen(
+            (name, state.files_heard_keys) for name, state in states.items() if state.files_heard
+        )
+        self._status.held_keys = frozen(
+            (name, state.heard_count)
+            for name, state in states.items()
+            if state.heard_count and state.full_after is not None
+        )
         return self._status
 
     def _say(self, phase: FollowerPhase, detail: str) -> None:

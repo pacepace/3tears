@@ -117,6 +117,7 @@ from threetears.core.collections.l2_order import (
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import CoreConfig
 from threetears.core.entities.base import BaseEntity, derive_addressing_id
+from threetears.core.frozen_state import EMPTY, hashed_map, with_entry
 from threetears.core.exceptions import (
     L2LostError,
     ChangeLogKeyRefusedError,
@@ -986,8 +987,8 @@ class BaseCollection(ABC, Generic[EntityT]):
 
     #: this process's L1 for the table, as the registry bound it; ``None`` when it caches nowhere
     _l1: Any
-    #: called with a row's key whenever the row changes in, or leaves, this collection's L1
-    _l1_change_listeners: list[Callable[[Any], None]]
+    #: called with a row's key whenever the row changes in, or leaves, this collection's L1; replaced whole
+    _l1_change_listeners: tuple[Callable[[Any], None], ...]
 
     def __init__(
         self,
@@ -1022,7 +1023,7 @@ class BaseCollection(ABC, Generic[EntityT]):
         self._flush_tables = frozenset(t.strip() for t in config.collection_flush_tables.split(",") if t.strip())
         # Resolve L1 and L3 from registry
         self._l1 = registry.get_l1_backend(self.table_name) if type(self).caches_in_l1 else None
-        self._l1_change_listeners = []
+        self._l1_change_listeners = ()
         self.l3_pool = registry.get_l3_pool(self.table_name)
         # the generation this pod last saw its table's markers under; a read that sees another
         # drops every marker recorded under an older one
@@ -3176,12 +3177,15 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: a call that removes the listener
         :rtype: Callable[[], None]
         """
-        listeners = self.__dict__.setdefault("_l1_change_listeners", [])
-        listeners.append(listener)
+        # replaced whole, never changed in place: a change being heard walks the tuple it read, whatever is added or
+        # removed meanwhile (an instance a harness assembled without running __init__ starts with none)
+        self.__dict__["_l1_change_listeners"] = (*self.__dict__.get("_l1_change_listeners", ()), listener)
 
         def remove() -> None:
-            if listener in listeners:
-                listeners.remove(listener)
+            held: tuple[Callable[[Any], None], ...] = self.__dict__.get("_l1_change_listeners", ())
+            if listener in held:
+                at = held.index(listener)
+                self.__dict__["_l1_change_listeners"] = held[:at] + held[at + 1 :]
 
         return remove
 
@@ -4070,10 +4074,22 @@ class BaseCollection(ABC, Generic[EntityT]):
             return len(keys)
         self.__dict__["_l1_drops_in_flight"] = self._l1_drops_running + 1
         task = loop.create_task(self._drop_l1_table_on_a_thread(l1))
-        drops: set[asyncio.Task[int]] = self.__dict__.setdefault("_l1_drop_tasks", set())
-        drops.add(task)
-        task.add_done_callback(drops.discard)
+        # replaced whole, never changed in place: table_drops_settled gathers the snapshot it read
+        held: frozenset[asyncio.Task[int]] = self.__dict__.get("_l1_drop_tasks", frozenset())
+        self.__dict__["_l1_drop_tasks"] = held | frozenset((task,))
+        task.add_done_callback(self._forget_l1_drop)
         return None
+
+    def _forget_l1_drop(self, task: asyncio.Task[int]) -> None:
+        """a finished table drop leaves the running ones (:meth:`drop_cached_table`'s done callback).
+
+        :param task: the drop that finished
+        :ptype task: asyncio.Task[int]
+        :return: nothing
+        :rtype: None
+        """
+        held: frozenset[asyncio.Task[int]] = self.__dict__.get("_l1_drop_tasks", frozenset())
+        self.__dict__["_l1_drop_tasks"] = held - frozenset((task,))
 
     async def drop_cached_prefixes(self, prefixes: Sequence[Mapping[str, str]]) -> int:
         """drop from this process's caches every row under each of ``prefixes``, and no other: the keyed form of
@@ -4122,12 +4138,17 @@ class BaseCollection(ABC, Generic[EntityT]):
         if not positioned:
             return 0
         seq = self._next_l2_drop()
-        # each prefix's shape (its key positions) onto its values, each onto the drop that distrusted it last
-        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.setdefault(
-            "_l2_distrusted_prefixes", {}
+        # each prefix's shape (its key positions) onto its values, each onto the drop that distrusted it last; replaced
+        # whole, never changed in place, so a read checking it mid-change sees one snapshot. A shape's values grow
+        # with the prefixes dropped since the table's last drop, so each is a HashedMap: a prefix added costs log n
+        distrusted: Mapping[tuple[int, ...], Mapping[tuple[str, ...], int]] = self.__dict__.get(
+            "_l2_distrusted_prefixes", EMPTY
         )
         for at in positioned:
-            distrusted.setdefault(tuple(index for index, _ in at), {})[tuple(value for _, value in at)] = seq
+            shape = tuple(index for index, _ in at)
+            values = with_entry(distrusted.get(shape, hashed_map()), tuple(value for _, value in at), seq)
+            distrusted = with_entry(distrusted, shape, values)
+        self.__dict__["_l2_distrusted_prefixes"] = distrusted
         l1 = self._l1_holding_table()
         if l1 is None:
             return 0
@@ -4210,7 +4231,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: each shape, onto its prefixes' count; empty when none is distrusted
         :rtype: dict[tuple[int, ...], int]
         """
-        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.get("_l2_distrusted_prefixes", {})
+        distrusted: Mapping[tuple[int, ...], Mapping[tuple[str, ...], int]] = self.__dict__.get(
+            "_l2_distrusted_prefixes", EMPTY
+        )
         return {shape: len(values) for shape, values in distrusted.items()}
 
     def _dropped_prefix_at(self, key: tuple[str, ...]) -> int:
@@ -4222,7 +4245,9 @@ class BaseCollection(ABC, Generic[EntityT]):
         :return: that drop's sequence; 0 when none holds it
         :rtype: int
         """
-        distrusted: dict[tuple[int, ...], dict[tuple[str, ...], int]] = self.__dict__.get("_l2_distrusted_prefixes", {})
+        distrusted: Mapping[tuple[int, ...], Mapping[tuple[str, ...], int]] = self.__dict__.get(
+            "_l2_distrusted_prefixes", EMPTY
+        )
         latest = 0
         for shape, values in distrusted.items():
             if shape[-1] < len(key):

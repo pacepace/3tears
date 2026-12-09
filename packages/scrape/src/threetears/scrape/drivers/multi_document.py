@@ -78,14 +78,17 @@ opinion on how or where the caller durably persists the set between calls).
 from __future__ import annotations
 
 import time
-from typing import Any
-from urllib.parse import urljoin
+from concurrent.futures.process import BrokenProcessPool
+from typing import Any, Final
 
 import httpx
-from bs4 import BeautifulSoup
+import pyarrow as pa
+import pyarrow.compute as pc
 from threetears.core.egress import EgressDriver
+from threetears.core.process_workers import ProcessWorkers
 from threetears.observe import contain, get_logger
 
+from ..link_discovery import discover_links_labeled, labeled_links_ipc, links_table
 from .._private_hosts import refuse_private_hosts
 from ..driver import NavStep, RenderedPage, ScrapeDriver, egress_name
 from ..extraction import NOTICE_DOCUMENT_CLASS
@@ -108,6 +111,11 @@ _DEFAULT_USER_AGENT = (
 #: if a real target ever needs otherwise.
 _DEFAULT_MAX_DOCUMENTS = 20
 
+#: the worker a listing's links are found in (:mod:`threetears.scrape.link_discovery`, whose docstring holds the
+#: measured why): made at its first listing. Always there, never inline for a small listing: the stall it ended was a
+#: two-link listing's (the parser's first use in the process), and one render pays one round trip
+_LINK_WORKERS: Final = ProcessWorkers(workers=1, name="multi-document link discovery", process_name="3t-scrape-links")
+
 
 class MultiDocumentDriverError(PicklesWhole, Exception):
     """Raised when listing discovery fails outright (not a single document's own fetch failure).
@@ -119,48 +127,6 @@ class MultiDocumentDriverError(PicklesWhole, Exception):
         self.code = code
         self.message = message
         super().__init__(f"{code}: {message}")
-
-
-def discover_links_labeled(
-    html: str, base_url: str, link_selector: str, *, attribute: str = "href"
-) -> list[tuple[str, str]]:
-    """Resolve every ``link_selector`` match's link attribute to ``(absolute_url, element_text)``.
-
-    The label-carrying sibling of :func:`discover_links`: the identical selector walk, but each entry
-    also carries the element's **visible text** (whitespace-collapsed to a single line; ``""`` when the
-    element has no text, e.g. an image-only link). A listing's anchor text is often the only
-    human-readable name a linked document has ("November 2024 schedule"), and it is discarded the moment
-    the page is re-parsed -- so a caller that wants it (per-document provenance, a labeled inventory) must
-    capture it on the same walk that resolves the URL. Ordering, de-duplication, host policy, and pattern
-    filtering remain the caller's, exactly as for :func:`discover_links`.
-
-    ``attribute`` names where each match keeps its link. It is ``href`` for anchors; a page that lists its
-    documents another way names that attribute instead, such as a dropdown whose ``<option value>`` is
-    each document's path or id (``link_selector="#raceSelect option"``, ``attribute="value"``). A match
-    without the attribute, or with it empty, is skipped, as an anchor without ``href`` is. The value is
-    resolved against ``base_url`` like an href; a caller that needs the raw value (to fill a URL template
-    of its own) passes ``base_url=""``, which resolves nothing.
-
-    :param html: the listing page's HTML
-    :ptype html: str
-    :param base_url: the URL to resolve relative values against (usually the listing's own URL)
-    :ptype base_url: str
-    :param link_selector: a CSS selector for the elements to follow
-    :ptype link_selector: str
-    :param attribute: the attribute of each match that holds its link
-    :ptype attribute: str
-    :return: ``(resolved_absolute_url, element_text)`` for every match carrying the attribute, in
-        document order
-    :rtype: list[tuple[str, str]]
-    """
-    soup = BeautifulSoup(html, "html.parser")
-    labeled: list[tuple[str, str]] = []
-    for tag in soup.select(link_selector):
-        href = tag.get(attribute)
-        if href:
-            label = " ".join(tag.get_text().split())
-            labeled.append((urljoin(base_url, str(href)), label))
-    return labeled
 
 
 def discover_links(html: str, base_url: str, link_selector: str) -> list[str]:
@@ -189,11 +155,6 @@ def discover_links(html: str, base_url: str, link_selector: str) -> list[str]:
     return [url for url, _label in discover_links_labeled(html, base_url, link_selector)]
 
 
-#: Backwards-compatible private alias -- the function was internal (``_discover_links_html``) before it
-#: was promoted to public :func:`discover_links`; kept so any in-tree reference keeps resolving.
-_discover_links_html = discover_links
-
-
 def _discover_links_json(data: Any, results_path: str, fragment_field: str) -> list[str]:
     """Resolve every record's *fragment_field* value to a document URL, reusing ``ApiDriver``'s own path walker."""
     try:
@@ -201,6 +162,36 @@ def _discover_links_json(data: Any, results_path: str, fragment_field: str) -> l
     except ApiDriverError as exc:
         raise MultiDocumentDriverError(exc.code, exc.message) from exc
     return [str(record[fragment_field]) for record in records if isinstance(record, dict) and fragment_field in record]
+
+
+async def _discover_links_in_worker(
+    response: httpx.Response, link_selector: str, workers: ProcessWorkers
+) -> pa.StringArray:
+    """The listing's document URLs, found in the link worker (*workers*); the loop only waits.
+
+    The body crosses as its bytes and the codec ``response.text`` would decode it with; the links come back as one
+    Arrow table (columns ``url`` and ``label``). No fallback to the loop: a worker that dies
+    fails this listing, and the pool is replaced at the next.
+
+    :param response: the listing's response
+    :ptype response: httpx.Response
+    :param link_selector: a CSS selector for the anchors to follow
+    :ptype link_selector: str
+    :param workers: the worker processes the links are found in
+    :ptype workers: ProcessWorkers
+    :return: every matched href resolved to an absolute URL, in document order
+    :rtype: pa.StringArray
+    :raises MultiDocumentDriverError: ``discovery_failed`` when the worker died
+    """
+    final_url = str(response.url)
+    try:
+        stream: bytes = await workers.run(
+            labeled_links_ipc, response.content, response.encoding or "utf-8", final_url, link_selector, "href"
+        )
+    except BrokenProcessPool as exc:
+        raise MultiDocumentDriverError("discovery_failed", f"finding the links of {final_url}: {exc}") from exc
+    urls: pa.StringArray = links_table(stream).column("url").combine_chunks()
+    return urls
 
 
 class MultiDocumentDriver(ScrapeDriver):
@@ -213,6 +204,7 @@ class MultiDocumentDriver(ScrapeDriver):
         client: httpx.AsyncClient | None = None,
         max_documents: int = _DEFAULT_MAX_DOCUMENTS,
         egress: EgressDriver | None = None,
+        link_workers: ProcessWorkers | None = None,
     ) -> None:
         """
         :param document_driver: fetches and parses one document URL into a
@@ -235,11 +227,15 @@ class MultiDocumentDriver(ScrapeDriver):
             unless a split is intended, and see :meth:`egress` for what this
             class reports when they disagree.
         :ptype egress: EgressDriver | None
+        :param link_workers: the worker processes an HTML listing's links are found in; None shares the process's
+            one (:data:`_LINK_WORKERS`). Never the event loop: a pool that fails fails the listing
+        :ptype link_workers: ProcessWorkers | None
         """
         self._document_driver = document_driver
         self._client = client
         self._max_documents = max_documents
         self._egress = egress
+        self._link_workers = _LINK_WORKERS if link_workers is None else link_workers
         self._warn_on_internal_split()
 
     @property
@@ -397,14 +393,14 @@ class MultiDocumentDriver(ScrapeDriver):
 
         if html_mode:
             assert link_selector is not None  # narrowed by html_mode above
-            document_urls = discover_links(response.text, str(response.url), link_selector)
+            document_urls = await _discover_links_in_worker(response, link_selector, self._link_workers)
         else:
             assert results_path is not None and fragment_field is not None  # narrowed by json_mode above
             try:
                 data = response.json()
             except ValueError as exc:
                 raise MultiDocumentDriverError("invalid_json", f"response from {url} is not valid JSON: {exc}") from exc
-            document_urls = _discover_links_json(data, results_path, fragment_field)
+            document_urls = pa.array(_discover_links_json(data, results_path, fragment_field), pa.string())
 
         # Applied before the max_documents cap (see this method's own
         # docstring): filtering to unseen URLs first, then capping, so a
@@ -412,12 +408,15 @@ class MultiDocumentDriver(ScrapeDriver):
         # already-seen documents crowd out genuinely new ones just past the
         # cap. seen_urls=None keeps this driver's pre-2026-07-16 behavior
         # (every discovered document (re-)fetched) byte-for-byte unchanged.
-        candidate_urls = (
-            [u for u in document_urls if u not in seen_urls][: self._max_documents]
-            if seen_urls is not None
-            else document_urls[: self._max_documents]
-        )
-        skipped_seen = len(document_urls[: self._max_documents]) - len(candidate_urls) if seen_urls is not None else 0
+        # In Arrow: only the (at most max_documents) URLs fetched become Python strings, never the whole listing.
+        first = document_urls.slice(0, self._max_documents)
+        if seen_urls is not None:
+            seen = pa.array(list(seen_urls), pa.string())
+            candidate_urls = document_urls.filter(pc.invert(pc.is_in(document_urls, value_set=seen)))
+            candidate_urls = candidate_urls.slice(0, self._max_documents)
+        else:
+            candidate_urls = first
+        skipped_seen = len(first) - len(candidate_urls) if seen_urls is not None else 0
         if skipped_seen:
             log.debug(
                 "multi-document: skipped %d already-seen document(s)",
@@ -427,7 +426,7 @@ class MultiDocumentDriver(ScrapeDriver):
 
         bodies: list[str] = []
         page_faults: list[str] = []
-        for doc_url in candidate_urls:
+        for doc_url in candidate_urls.to_pylist():
             try:
                 # Forwarded for the same reason the network-capture wrapper forwards it: a
                 # wrapper that silently withholds a credential its inner driver might use

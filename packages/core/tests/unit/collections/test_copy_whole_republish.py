@@ -1,5 +1,5 @@
 """A whole-table republish never holds two whole copies of the table in shared memory, and every state switches whole
-(0.96.2, Pace 2026-12-01: "yes as long as the state data isn't partial").
+(0.96.2, Pace 2026-12-01: approved, provided no state is ever served partial).
 
 The contract this pins (``shared_copy.SharedCopyBackend._land_by_state``):
 

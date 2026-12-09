@@ -103,14 +103,13 @@ from typing import Any, Final, Protocol, runtime_checkable
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-
 from threetears.core.arrow_keys import key_codes
 from threetears.core.backends.arrow_reply import l3_fetch_arrow
 from threetears.core.backends.broker_generation import cleanup_deleting
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.schema_sql import key_array_type
 from threetears.core.collections.cleanup_progress import CLEANUP_PROGRESS_TABLE
-from threetears.core.collections.epoch_change import EpochChange
+from threetears.core.collections.epoch_change import LOG_ANCHOR_TABLE, EpochChange
 from threetears.core.collections.owed_holds import OWED_FILES_TABLE, OwedHold, oldest_owed_hold
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
@@ -124,7 +123,13 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.collections.scope_epochs import WHOLE, EpochSnapshot, ScopeEpochs
 from threetears.core.collections.stamped_cleanup import StampedSweep, clear_stamped_gone
 from threetears.core.collections.tenant_moves import clear_moves
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN, cleanup_floor, epoch_wall_ms
+from threetears.core.ddl.row_epoch import (
+    EPOCH_COLUMN,
+    GONE_COLUMN,
+    cleanup_floor,
+    epoch_wall_ms,
+    primary_key_index_name,
+)
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.keyed import Fragment, KeyBatch, Sort, delete_before, delete_keyed, keyset_rows, read_keyed_arrow
 from threetears.core.sql_fragments import quote_identifier
@@ -306,7 +311,9 @@ class _ChangeLogFeed:
     from L3 to learn whether a load is on: the records are the load.
 
     Cleanup's own deletes are no load: their records say so (``EpochChange.cleanup_floor``, from the delete's
-    ``CLEANUP_FLOOR_FIELD``) and are skipped, so cleanup does not pause itself after every batch it sends.
+    ``CLEANUP_FLOOR_FIELD``) and are skipped, so cleanup does not pause itself after every batch it sends. Nor is the
+    log keeper's anchor (``EpochChange.table`` :data:`~threetears.core.collections.epoch_change.LOG_ANCHOR_TABLE`), a
+    record of no table anyone writes, appended every quiet-pass interval and at each keeper lease claim.
 
     :param on_record: subscribes a listener to the records this process hears (called on the loop with the record,
         an ``EpochChange``, which the gate reads only for whether it is cleanup's own), answering a call that removes it
@@ -347,14 +354,19 @@ class _ChangeLogFeed:
 
     def _heard(self, *record: Any) -> None:
         """a record heard: stir the gate at once (cleanup stops before its next batch) and re-arm the quiet timer;
-        nothing for a record of cleanup's own delete.
+        nothing for a record of cleanup's own delete or the log keeper's anchor.
 
         :param record: the record
         :ptype record: Any
         :return: nothing
         :rtype: None
         """
-        if record and all(isinstance(each, EpochChange) and each.cleanup_floor is not None for each in record):
+        # WHY the anchor too: heard as a load it would pause cleanup for quiet_after at every anchor, for no write at
+        # all
+        if record and all(
+            isinstance(each, EpochChange) and (each.cleanup_floor is not None or each.table == LOG_ANCHOR_TABLE)
+            for each in record
+        ):
             return
         self._stir()
         if self._timer is not None:
@@ -1090,6 +1102,15 @@ class QuietCleanup:
             where=[Fragment(f't."{EPOCH_COLUMN}" < $1', (floor,))],
             # the versions themselves, as stored: a shared read would answer each key's newest live version alone
             with_gone=True,
+            # WHY named (run 19, 2026-12-08): the key columns and the epoch are every column this read asks for, and
+            # the (scope, epoch, key...) index holds them all, so YugabyteDB 2026.1 read the page's keys through it,
+            # an index-only scan, over the primary key. The keys are no prefix of it (the scope hashed first), so it
+            # read it whole: latest_results_candidates_by_id, 340,977 rows, a page of 500 keys of scope AL, took 27 s
+            # idle (Storage Index Rows Scanned 340,977), past the 5 s statement limit, and every pass after failed at
+            # the same statement. By its primary key the same read took 17 ms (500 rows). PostgreSQL's primary key
+            # holds the key and the epoch too, and its planner reads by it unhinted; the hint is a comment there
+            # (test_quiet_cleanup_plans_live: the version read by the primary key at real size, both engines)
+            index=primary_key_index_name(schema.name),
         )
         versions = pa.concat_tables(held) if held else pa.schema(list(types.items())).empty_table()
         doomed = await asyncio.to_thread(_removable, candidates, versions, key, reset)

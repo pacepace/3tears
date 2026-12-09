@@ -58,7 +58,9 @@ __all__ = [
     "L3Backend",
     "L3PoolLike",
     "L3Reader",
+    "LoadAnswer",
     "LoadFile",
+    "LoadOutcome",
     "LoadResult",
     "LoadingStore",
     "OrderedDurableStore",
@@ -446,6 +448,8 @@ class ArrowWritePlan:
     :ivar update_columns: the columns an upsert's ``DO UPDATE`` sets (the bulk upsert's ``SET`` list); empty for
         ``DO NOTHING``, a copy or a delete
     :ivar sort_by: the columns the rows are ordered by before they are sent (a copy's key); empty keeps their order
+    :ivar text_cast: the jsonb and vector columns sent, each with its type tag (``"jsonb"``, ``"vector"``): each an
+        Arrow ``string`` holding the text today's ``INSERT`` binds, cast by the hub (``write_arrow_json_vector``)
     """
 
     kind: Literal["upsert", "copy", "delete", "append"]
@@ -453,6 +457,7 @@ class ArrowWritePlan:
     conflict_columns: tuple[str, ...] = ()
     update_columns: tuple[str, ...] = ()
     sort_by: tuple[str, ...] = ()
+    text_cast: tuple[tuple[str, str], ...] = ()
 
 
 @runtime_checkable
@@ -489,6 +494,23 @@ class ArrowWritingStore(Protocol):
         :ptype conn: Any
         :return: the plan, or None
         :rtype: ArrowWritePlan | None
+        """
+        ...
+
+    def counts_slow_write(self, table: str, columns: Sequence[str], *, copy: bool, conn: Any) -> bool:
+        """whether rows of these columns written as Python values on ``conn`` (the bulk upsert, or with ``copy`` the
+        bulk copy) take a slow path the write counts itself, so a caller falling back to it counts none of its own.
+
+        :param table: the table; its schema must be registered
+        :ptype table: str
+        :param columns: the rows' columns
+        :ptype columns: Sequence[str]
+        :param copy: the rows go as a copy, not an upsert
+        :ptype copy: bool
+        :param conn: the caller's connection, its transaction open
+        :ptype conn: Any
+        :return: whether it does
+        :rtype: bool
         """
         ...
 
@@ -715,6 +737,124 @@ class LoadResult:
 
     row_count: int
     files: tuple[FileLoad, ...]
+
+
+@dataclass(frozen=True)
+class LoadOutcome:
+    """Exactly what of a stopped load request is in the table, what is not, and what is unknown: the broker's one cut.
+
+    A load runs its files in order, each file's rows in key order in transactions, and stops at the first failure, so
+    files ``0 .. whole_files - 1`` landed whole; of ``stopped_file``, its first ``stopped_file_rows`` rows landed, the
+    next ``rows_in_doubt`` were in the one transaction whose COMMIT was sent and failed (in the table or not, unknown),
+    and the rest did not; from ``not_started_from`` on, no file was begun. Only ``rows_in_doubt`` is unknown.
+
+    The hub's ``L3LoadOutcome``, field for field: its stopped load's reply carries it (``outcome``), and its epoch record
+    beside the unconfirmed file (``EpochChange.unconfirmed_outcome``). Both are added fields: a reply or record without
+    it is read as before, its outcome unknown (2026-12-03: a load that stopped with 0 rows
+    committed was read back from L3 by key on every replica, or by the writer, as if any row might have landed).
+
+    :ivar rows_committed: rows known in the table, every file's
+    :ivar whole_files: the leading files that landed whole
+    :ivar stopped_file: the file the load stopped in, begun and not landed whole; None when it stopped before one
+    :ivar stopped_file_rows: of ``stopped_file``, its leading rows in key order known in the table
+    :ivar rows_in_doubt: of ``stopped_file``, the rows of the transaction whose COMMIT failed: unknown
+    :ivar not_started_from: the first file never begun
+    """
+
+    rows_committed: int
+    whole_files: int
+    stopped_file: int | None
+    stopped_file_rows: int
+    rows_in_doubt: int
+    not_started_from: int
+
+    @property
+    def nothing_landed(self) -> bool:
+        """whether the request is KNOWN to have left no row in the table: none committed and no COMMIT in doubt.
+
+        :return: whether nothing landed
+        :rtype: bool
+        """
+        return self.rows_committed == 0 and self.rows_in_doubt == 0
+
+    @classmethod
+    def from_wire(cls, value: object) -> LoadOutcome | None:
+        """the outcome a reply or a record carries, read defensively: None (the outcome unknown, today's reading) for
+        a field absent, or one that is not a mapping of counts as the hub writes it. Never raises: an outcome the
+        reader cannot trust is read as no outcome, so the request is treated as if any row might have landed.
+
+        :param value: the field as decoded from JSON, or None
+        :ptype value: object
+        :return: the outcome, or None when it is absent or malformed
+        :rtype: LoadOutcome | None
+        """
+        if not isinstance(value, Mapping):
+            return None
+
+        def count(name: str) -> int | None:
+            field = value.get(name)
+            if isinstance(field, bool) or not isinstance(field, int) or field < 0:
+                return None
+            return field
+
+        counts = {
+            name: count(name)
+            for name in ("rows_committed", "whole_files", "stopped_file_rows", "rows_in_doubt", "not_started_from")
+        }
+        stopped = value.get("stopped_file")
+        if stopped is not None and count("stopped_file") is None:
+            return None
+        if any(field is None for field in counts.values()):
+            return None
+        return cls(
+            rows_committed=counts["rows_committed"] or 0,
+            whole_files=counts["whole_files"] or 0,
+            stopped_file=stopped,
+            stopped_file_rows=counts["stopped_file_rows"] or 0,
+            rows_in_doubt=counts["rows_in_doubt"] or 0,
+            not_started_from=counts["not_started_from"] or 0,
+        )
+
+    def to_wire(self) -> dict[str, int | None]:
+        """the outcome as a record or a reply names it (the hub's ``L3LoadOutcome`` dump).
+
+        :return: field -> its count
+        :rtype: dict[str, int | None]
+        """
+        return {
+            "rows_committed": self.rows_committed,
+            "whole_files": self.whole_files,
+            "stopped_file": self.stopped_file,
+            "stopped_file_rows": self.stopped_file_rows,
+            "rows_in_doubt": self.rows_in_doubt,
+            "not_started_from": self.not_started_from,
+        }
+
+
+@dataclass(frozen=True)
+class LoadAnswer:
+    """The broker's answer to one ``l3.load_files`` request, success or failure, as a pod collects it
+    (``broker_generation.collecting_load_answers``).
+
+    :ivar rows: the rows the answer says the broker committed, every file's
+    :ivar files: each file's committed rows, in request order; None when the answer named none (a refusal before any
+        file, or a broker before per-file counts)
+    :ivar outcome: exactly what landed, what did not and what is unknown, for a stopped load whose broker names it;
+        None when it names none (the outcome unknown: any row may have landed)
+    """
+
+    rows: int
+    files: tuple[int, ...] | None = None
+    outcome: LoadOutcome | None = None
+
+    @property
+    def nothing_landed(self) -> bool:
+        """whether the answer says, beyond doubt, that the request left no row in the table.
+
+        :return: whether nothing landed
+        :rtype: bool
+        """
+        return self.outcome is not None and self.outcome.nothing_landed and self.rows == 0
 
 
 #: the rows a reload (``SchemaBackedCollection.load_files(reload=True)``) writes to a table from which the table is

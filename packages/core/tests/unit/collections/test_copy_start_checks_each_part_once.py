@@ -130,7 +130,7 @@ def test_a_start_hashes_each_part_once_and_reverifies_a_part_replaced_between_st
     part replaced on disk since (a new file at its path, or its bytes rewritten in place with their write time put
     back), without verifying it in full."""
     part = write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK", "1"), "inc:1", key=_KEY)
-    path = tmp_path / part.file
+    path = tmp_path / part.whole_file
     hashed = _hashes(monkeypatch)
     plain, runs = as_the_pool(part_runs_job, str(path), part.rows, _KEY, "run_id", "at")
     assert plain is not None and runs is not None
@@ -144,7 +144,7 @@ def test_a_start_hashes_each_part_once_and_reverifies_a_part_replaced_between_st
 
     # replaced between steps: a new file renamed onto its path (a writer's rename, a new inode)
     other = write_full_part(tmp_path, _TABLE.name, "state:AK", _rows("AK", "2"), "inc:2", key=_KEY)
-    os.replace(tmp_path / other.file, path)
+    os.replace(tmp_path / other.whole_file, path)
     read = _step(path, part.rows, [0], [_RUN_ROWS], checked)
     assert len(hashed) == 2, "a part replaced on disk since its plan verified it is verified again"
     assert read.column("estimate").to_pylist() == ["2"] * _RUN_ROWS, "the step reads the file on disk now"

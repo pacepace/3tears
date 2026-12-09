@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -425,7 +426,10 @@ def _params_on_the_wire(request: bytes) -> int:
 
 
 async def test_a_page_of_bytes_heavy_rows_fits_the_bus_statement_by_statement() -> None:
-    proxy, sent = _recording_proxy()
+    # the statements alone: on the rail a write handed no transaction is sent in one of the store's own, its begin and
+    # commit beside them (this bus announces no Arrow write door, so the INSERT is what goes)
+    sent: list[bytes] = []
+    proxy, _requests = _recording_proxy(statements=sent)
     store = SqlL3Backend(proxy)
     store.register_schema("shapes", SHAPES)
     # 4 MiB of shape: the page must split, and a split by any size smaller than the wire's
@@ -439,12 +443,15 @@ async def test_a_page_of_bytes_heavy_rows_fits_the_bus_statement_by_statement() 
     )
     assert written == 256
     assert len(sent) > 1
-    assert max(_params_on_the_wire(request) for request in sent) <= SchemaBackedCollection.BULK_MAX_BYTES
+    # measured on a thread: re-encoding 4 MiB of hex held the loop 0.273 s in one turn (the stall guard's limit is
+    # 0.250 s; pool run of 2026-12-04)
+    on_the_wire = await asyncio.to_thread(lambda: [_params_on_the_wire(request) for request in sent])
+    assert max(on_the_wire) <= SchemaBackedCollection.BULK_MAX_BYTES
     assert max(len(request) for request in sent) < NATS_DEFAULT_MAX_PAYLOAD
     # sized by the wire and not by something larger: every statement but the last is full to
     # within one row of the bound
     one_row = transport_params_bytes(["0000", rows[0]["shape"]])
-    assert min(_params_on_the_wire(request) for request in sent[:-1]) > SchemaBackedCollection.BULK_MAX_BYTES - one_row
+    assert min(on_the_wire[:-1]) > SchemaBackedCollection.BULK_MAX_BYTES - one_row
 
 
 #: a table of many jsonb columns: each costs a statement ``$N::jsonb`` in its text, per row, beside

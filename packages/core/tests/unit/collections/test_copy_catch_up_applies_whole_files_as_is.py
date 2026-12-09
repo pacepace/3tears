@@ -12,7 +12,7 @@ budget``), for files that held new runs and whole replaced offices.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -185,11 +185,32 @@ class _Night:
         self.truth[RESULTS] = held.filter(pc.invert(gone))
 
 
+def _night_of(volume: Path, *steps: Callable[[_Night], None]) -> _Night:
+    """the night's full, then its steps committed in order. Blocking, so a test builds it on a thread: each step builds
+    its rows, writes and hashes its files and replaces the truth's rows, CPU that on the event loop held one turn past
+    the loop stall guard's limit on a busy runner (0.703 s, ``_Night._replaced``, brooks-5950x 2026-12-03)."""
+    night = _Night(volume)
+    for step in steps:
+        step(night)
+    return night
+
+
+def _against_truth(held: dict[str, Any], night: _Night) -> dict[str, tuple[int, int, bool]]:
+    """per table: the rows the copy holds, the rows L3 holds, and whether they are the same rows. Blocking (the truth
+    sorted and compared), so a test checks on a thread (``_night_of``'s why)."""
+    checked: dict[str, tuple[int, int, bool]] = {}
+    for table in (LSF, RESULTS):
+        truth = _sorted(night.truth[table], table)
+        checked[table] = (held[table].num_rows, truth.num_rows, held[table].equals(truth))
+    return checked
+
+
 async def _caught_up(night: _Night) -> tuple[dict[str, Any], list[str], int]:
     """a copy started from the night's full and caught up with its files: each table's rows, the worker jobs its
     catch-up ran, and L3's statements."""
-    l3 = UnreadL3()
-    shared = SharedCopy(list(TABLES), rules=dict(RULES))
+    # made on a thread (their DuckDB and the store's first version): synchronous setup stays off the loop
+    l3 = await asyncio.to_thread(UnreadL3)
+    shared = await asyncio.to_thread(SharedCopy, list(TABLES), rules=dict(RULES))
     registry = CollectionRegistry()
     for table in TABLES:
         registry.follow_generation(table.name)
@@ -244,34 +265,34 @@ async def test_whole_files_are_applied_as_they_are_with_no_held_read_and_no_merg
     """Flips if a catch-up of delta files whose rows are whole (new runs, offices loaded again with every column)
     reads the copy's held rows and merges them by key (``merged_job``) instead of applying each file as it is, or if
     the copy then holds other rows than L3 does."""
-    night = await asyncio.to_thread(_Night, _volume)
-    night.new_runs()
-    night.offices_again()
+    night = await asyncio.to_thread(_night_of, _volume, _Night.new_runs, _Night.offices_again)
     held, jobs, statements = await _caught_up(night)
     assert statements == 0
-    assert "as_is_job" in jobs
+    assert "as_is_job" in jobs, jobs
     assert "merged_job" not in jobs, f"a whole file was merged by key: {jobs}"
-    for table in (LSF, RESULTS):
-        assert held[table].equals(_sorted(night.truth[table], table)), f"{table}: the copy holds other rows than L3"
+    for table, (rows, truth, same) in (await asyncio.to_thread(_against_truth, held, night)).items():
+        assert same, f"{table}: the copy holds other rows than L3 ({rows} rows, L3 {truth})"
 
 
 async def test_edits_still_merge_and_a_cleared_prefix_still_deletes_beside_whole_files(_volume: Path) -> None:
     """Flips if, beside whole files applied as they are, a file that writes some columns, a file of deletes, or a
     load that clears a run and holds fewer of its rows leaves the copy other than L3: a column not written lost, a
     deleted key kept, a cleared key kept."""
-    night = await asyncio.to_thread(_Night, _volume)
-    night.new_runs()
-    night.offices_again()
-    night.run_reloaded_smaller()
-    night.votes_edited()
-    night.some_deleted()
+    night = await asyncio.to_thread(
+        _night_of,
+        _volume,
+        _Night.new_runs,
+        _Night.offices_again,
+        _Night.run_reloaded_smaller,
+        _Night.votes_edited,
+        _Night.some_deleted,
+    )
     held, jobs, statements = await _caught_up(night)
     assert statements == 0
     assert "as_is_job" in jobs and "merged_job" in jobs, jobs
-    for table in (LSF, RESULTS):
-        truth = _sorted(night.truth[table], table)
-        assert held[table].num_rows == truth.num_rows, f"{table}: {held[table].num_rows} rows, L3 {truth.num_rows}"
-        assert held[table].equals(truth), f"{table}: the copy holds other rows than L3"
+    for table, (rows, truth, same) in (await asyncio.to_thread(_against_truth, held, night)).items():
+        assert rows == truth, f"{table}: {rows} rows, L3 {truth}"
+        assert same, f"{table}: the copy holds other rows than L3"
 
 
 class _SweptOnceStaged:
@@ -308,12 +329,17 @@ async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_
     sees a state's new run partly applied, or the copy ends holding other rows than L3."""
     # the wait for the lost file looks again at once, not every few seconds
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01)
-    night = await asyncio.to_thread(_Night, _volume)
-    before = _sorted(night.truth[LSF], LSF)
-    night.new_runs()
-    after = _sorted(night.truth[LSF], LSF)
-    l3 = UnreadL3()
-    shared = SharedCopy(list(TABLES), rules=dict(RULES))
+
+    def night_of() -> tuple[_Night, Any, Any]:
+        """the night with each state's new run, and LSF's rows before and after it (``_night_of``'s why)."""
+        night = _Night(_volume)
+        before = _sorted(night.truth[LSF], LSF)
+        night.new_runs()
+        return night, before, _sorted(night.truth[LSF], LSF)
+
+    night, before, after = await asyncio.to_thread(night_of)
+    l3 = await asyncio.to_thread(UnreadL3)
+    shared = await asyncio.to_thread(SharedCopy, list(TABLES), rules=dict(RULES))
     swept = _SweptOnceStaged(shared.copy)
     monkeypatch.setattr(shared.copy, "stage_delta_file", swept.stage_delta_file)
     registry = CollectionRegistry()
@@ -381,11 +407,21 @@ async def test_a_file_staged_by_name_that_leaves_the_volume_before_the_apply_is_
     assert lost and all("staged by name left the volume" in line for line in lost), lost
     assert swept.asked, "the writer was never asked for the lost file"
     assert l3.statements == 0
-    old, new = by_state(before), by_state(after)
-    for version in seen:
-        for state, rows in by_state(version).items():
-            assert rows.equals(old[state]) or rows.equals(new[state]), f"{state}: a new run served partly applied"
-    assert seen[-1].equals(after), "the copy holds other rows than L3"
+
+    def partly_applied() -> list[tuple[int, str]]:
+        """each version seen (by its pass) and state whose LSF rows are neither the old run's nor the new one's."""
+        old, new = by_state(before), by_state(after)
+        return [
+            (at, state)
+            for at, version in enumerate(seen)
+            for state, rows in by_state(version).items()
+            if not (rows.equals(old[state]) or rows.equals(new[state]))
+        ]
+
+    # checked on a thread: the versions split by state and compared, CPU kept off the loop (_night_of's why)
+    torn = await asyncio.to_thread(partly_applied)
+    assert not torn, f"a new run served partly applied (pass, state): {torn}"
+    assert await asyncio.to_thread(seen[-1].equals, after), "the copy holds other rows than L3"
 
 
 def test_a_copy_holding_the_row_epoch_merges_every_whole_file_rather_than_apply_it_as_it_is(_volume: Path) -> None:

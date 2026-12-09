@@ -232,14 +232,14 @@ class TestARestorePutsEachTenantBack:
 
 class TestAnUnheardWriteOfATableTheWriterDoesNotDeclare:
     """the hub rewrites a pod's table in SQL (``announce_unheard_writes``) and imports none of the pod's classes: the
-    table's declared tenancy is handed in (``tenancies=``), so the record goes under the key the owner reads."""
+    table's declared tenancy is handed in (``tenancy=``), so the record goes under the key the owner reads."""
 
     async def test_a_by_schema_tables_record_goes_under_its_schema_and_its_pod_sees_it(self) -> None:
         table = "tenancy_test_rewritten_by_schema"
         bus = FakeNatsClient()
         source = EpochGenerationSource(bus)
         await source.start_log()
-        tokens = await announce_unheard_writes(source, [table], schema="ns_owner", tenancies={table: TENANT_BY_SCHEMA})
+        tokens = await announce_unheard_writes(source, [table], schema="ns_owner", tenancy={table: TENANT_BY_SCHEMA})
         log = bus.change_log(EPOCH_CHANGES_BUCKET)
         keys = [entry.key for entry in await log.records_after(f"*.{table}.e", 0, 100)]
         assert keys == [epoch_change_key(table, schema_tenant("ns_owner"))], "never _all, where its owner never reads"
@@ -266,7 +266,7 @@ class TestAnUnheardWriteOfATableTheWriterDoesNotDeclare:
         await source.start_log()
         undeclared = "tenancy_test_rewritten_undeclared"
         await announce_unheard_writes(source, [undeclared, _OWN_TABLE], schema="agent_a")
-        await announce_unheard_writes(source, [undeclared], schema="agent_a", tenancies={})
+        await announce_unheard_writes(source, [undeclared], schema="agent_a", tenancy={})
         log = bus.change_log(EPOCH_CHANGES_BUCKET)
         assert [entry.key for entry in await log.records_after(f"*.{undeclared}.e", 0, 100)] == [
             epoch_change_key(undeclared, None),

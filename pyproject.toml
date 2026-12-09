@@ -335,6 +335,12 @@ ignore = ["N818", "N811"]
 # module is the one owner of that name. paired entry in tests/enforcement/_underscore_exemptions.txt.
 "packages/core/src/threetears/core/utils/_asyncpg_internals.py" = ["SLF001"]
 
+# concurrent.futures has no public view of an executor's worker processes, and its kill_workers shuts the executor
+# down without waiting as well: a shared Arrow pool whose worker died kills the rest (ProcessPoolExecutor._processes)
+# before its one waiting shutdown, so the wait joins only dead processes. this module is the one owner of that name.
+# paired entry in tests/enforcement/_underscore_exemptions.txt.
+"packages/core/src/threetears/core/_process_pool_internals.py" = ["SLF001"]
+
 # Python has no public way to read another thread's current frame; the loop-stall guard's watcher samples the loop
 # thread's stack through ``sys._current_frames``. this module is the one owner of that name. paired entry in
 # tests/enforcement/_underscore_exemptions.txt.
@@ -660,6 +666,9 @@ module = [
     "threetears.core.collections.copy_rail",
     # and a copied table's parts, split by its scope column in Arrow, and its locator (an Arrow table)
     "threetears.core.collections.copy_parts",
+    "threetears.core.collections.full_newest",
+    "threetears.core.collections.full_pieces",
+    "threetears.core.collections.run_pieces",
     # and the copy's apply in its worker process: a change's parts rewritten in Arrow, published as shared Arrow
     "threetears.core.collections.shared_copy",
     # and a keyed read of a copy's parts in key order, by binary search over their key columns
@@ -692,6 +701,7 @@ module = [
     "threetears.core.collections.writer_drops",
     # and a table's delta files (Arrow IPC) and the rail's Arrow types its columns are typed by
     "threetears.core.collections.delta_files",
+    "threetears.core.collections.delta_keep",
     # and a batched invalidation's keys, packed and read as Arrow text columns
     "threetears.core.collections.invalidation_rows",
     # and a recreate's check of a file's keys against its record's, matched in Arrow
@@ -715,6 +725,12 @@ module = [
     "threetears.core.keyed.changed",
     # and a key batch's columns bound in Arrow (each column one literal text, written in Arrow's kernels)
     "threetears.core.keyed.binding",
+    # and the prefix-bounded reads' answers joined into one Arrow table, their bounds typed by its Arrow types
+    "threetears.core.keyed.prefix_bounds",
+    # and the kept-rows record: its runs, decisions, cover rows, groups and spans as Arrow tables
+    "threetears.core.collections.keep_record",
+    # and the kept-rows fill: a state's pages reduced to runs and decided as Arrow in worker processes
+    "threetears.core.collections.keep_fill",
     "threetears.datasources.export_read",
     "threetears.datasources.partitioned_export",
     # and a datasource read's rows as Arrow (its catalogue types, its pages joined)
@@ -723,15 +739,14 @@ module = [
     "threetears.datasources.reply_arrow",
     # and Arrow's memory pool in a serving process (the system allocator, release_unused)
     "threetears.core.arrow_pool",
+    # and a process's memory report, which reads Arrow's default pool's bytes where pyarrow is installed
+    "threetears.core.process_memory",
     # and the CPU-quota helper, which sizes pyarrow's thread pools
     "threetears.core.utils.cpu_quota",
     # and the shared-memory Arrow store, which writes and maps Arrow IPC files
     "threetears.core.shared_arrow",
     # and its tally of the files its directories hold, one Arrow batch a directory
     "threetears.core.held_files",
-    # and a restore's keyed notes folded in a worker process (Arrow's CSV reader and compute)
-    "threetears.core.change_note_fold",
-    "threetears.core.change_note_fold_job",
     # and Arrow rows matched by a key in Arrow's hash kernels (never Acero)
     "threetears.core.arrow_keys",
     # and a few values or rows read out of Arrow as Python, capped (pyarrow named for the type checker alone)
@@ -760,9 +775,15 @@ module = [
     "packages.core.tests.integration.test_reload_analyzed_live",
     "packages.core.tests.unit.backends.test_arrow_copy",
     "packages.core.tests.unit.backends.test_stamp_wire",
+    "packages.core.tests.unit.backends.test_upsert_many_door",
+    "packages.core.tests.unit.backends.test_json_vector_door",
+    "packages.core.tests.unit.backends.test_jsonb_one_form",
+    "packages.core.tests.unit.backends.test_vector_text_float4",
+    "packages.core.tests.unit.backends.test_gone_markers_by_copy",
     "packages.core.tests.unit.backends.test_load_files",
     "packages.core.tests.unit.collections.test_bulk_write_off_loop",
     "packages.core.tests.unit.collections.copy_hooks",
+    "packages.core.tests.unit.collections.pass_bound_world",
     "packages.core.tests.unit.collections.test_copy_parts",
     "packages.core.tests.unit.collections.test_shared_copy",
     "packages.core.tests.unit.collections.test_keyed_parts",
@@ -777,6 +798,8 @@ module = [
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_copy_tier_bound",
     "packages.core.tests.unit.collections.test_copy_apply_peak",
+    "packages.core.tests.unit.collections.test_copy_apply_rewrite_peak",
+    "packages.core.tests.unit.collections.test_copy_write_figures",
     "packages.core.tests.unit.collections.test_copy_column_tokens",
     "packages.core.tests.unit.collections.test_copy_lane",
     "packages.core.tests.unit.collections.test_copy_reload",
@@ -808,6 +831,17 @@ module = [
     "packages.core.tests.arrow_door_support",
     "packages.core.tests.fold_round_support",
     "packages.core.tests.unit.collections.test_volume_fulls",
+    "packages.core.tests.unit.collections.test_full_pieces",
+    "packages.core.tests.unit.collections.test_run_pieces",
+    "packages.core.tests.unit.collections.test_full_newest",
+    "packages.core.tests.unit.collections.test_copy_part_run_list",
+    "packages.core.tests.unit.collections.test_full_pieces_bands",
+    "packages.core.tests.unit.collections.test_copy_follower_finished_under_write",
+    "packages.core.tests.unit.collections.test_copy_lookup_by_part",
+    "packages.core.tests.unit.collections.test_copy_routes_keys_by_run_index",
+    "packages.core.tests.unit.collections.test_copy_follower_fixed_stages",
+    "packages.core.tests.unit.shared_arrow.test_shared_arrow_parts_by_name",
+    "packages.core.tests.unit.collections.test_volume_full_piece_writer",
     "packages.core.tests.unit.shared_arrow.jobs",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_claim_cost",
@@ -815,6 +849,7 @@ module = [
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_eviction",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_handoff",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_held_files",
+    "packages.core.tests.unit.shared_arrow.test_shared_arrow_kept_state",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_layout",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_let_go_loop",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_loop",
@@ -822,13 +857,19 @@ module = [
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_pieces",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_publish_cost",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_status",
+    "packages.core.tests.unit.shared_arrow.test_shared_arrow_worker_heap",
     "packages.core.tests.unit.test_arrow_keys",
     "packages.core.tests.unit.test_few_values",
     "packages.core.tests.unit.test_keyed_changed",
     "packages.core.tests.unit.test_keyed_helpers",
     "packages.core.tests.unit.test_keyed_binding",
+    # and copy_keyed_batch's tests, whose key columns arrive as Arrow
+    "packages.core.tests.unit.test_keyed_copy_batch",
     "packages.core.tests.integration.test_keyed_binding_live",
     "packages.core.tests.integration.test_keyed_helpers_live",
+    "packages.core.tests.unit.test_keyed_prefix_bounds",
+    "packages.core.tests.unit.test_keyed_prefix_pages",
+    "packages.core.tests.integration.test_keyed_prefix_bounds_live",
     "packages.core.tests.unit.test_keyed_null_safe",
     "packages.core.tests.integration.test_keyed_null_safe_live",
     "packages.datasources.tests.integration.test_warehouse_arrow_types_live",
@@ -854,6 +895,10 @@ module = [
     "packages.geo.tests.unit.test_collection",
     "packages.geo.tests.unit.test_features",
     "packages.geo.tests.integration.test_tile_three_tier",
+    # scrape: a listing's links found in a worker process and answered as one Arrow table (Arrow IPC across)
+    "threetears.scrape.link_discovery",
+    "threetears.scrape.drivers.multi_document",
+    "packages.scrape.tests.test_link_discovery_worker",
 ]
 disable_error_code = ["import-untyped"]
 

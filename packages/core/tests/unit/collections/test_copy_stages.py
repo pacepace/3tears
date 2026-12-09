@@ -612,7 +612,9 @@ async def test_a_follower_on_the_worker_backend_applies_changes_deletes_a_whole_
         assert shared.rows(_TABLE) == l3.held()
         assert l3.statements == 1  # the change's keys, never the table
         assert writer.stamp == lock.version
-        found = await shared.queries.lookup(_TABLE, _keys(("VA", 3), ("TX", 500), ("VA", 4)), _KEY)
+        found = await shared.queries.lookup(
+            _TABLE, _keys(("VA", 3), ("TX", 500), ("VA", 4)), _KEY, scope="state", run=None, locator=None
+        )
         try:
             assert sorted(zip(*(found.table.column(c).to_pylist() for c in ("state", "geo_id", "votes")))) == [
                 ("TX", 500, 7),

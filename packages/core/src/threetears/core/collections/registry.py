@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequenc
 from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import uuid7
 
@@ -17,6 +17,7 @@ from threetears.nats import KV_KEY_SCOPE_GRAMMAR, Subjects
 from threetears.nats.errors import PublishError
 from threetears.core.keyed import WholeReads
 from threetears.core.collections.delta_files import (
+    OWN_DELTA_SAVES,
     DeltaFileUnreadableError,
     DeltaKeys,
     delta_files_root,
@@ -53,8 +54,10 @@ from threetears.core.collections.generation import (
 from threetears.core.backends.protocol import DurableStore
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.cache.l1_sizes import L1_SIZES
+from threetears.core.ddl.row_epoch import epoch_wall_ms, restore_floor
 from threetears.core.collections.scan_cache import ScanCache
 from threetears.core.exceptions import GenerationUnavailableError, InvalidL2ScopeError, L2ScopeNotConfiguredError
+from threetears.core.process_memory import HolderSize, register_holder
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge
 
@@ -102,6 +105,15 @@ def _unconfirmed_files_waited() -> Any:
         "collection_unconfirmed_delta_files_waited_total",
         description="a failed load request's epochs, naming their file unconfirmed, that copies here wait for the writer "
         "to confirm from L3 (ruling C of 2026-11-23); nothing is read from L3 by the copy",
+        label_names=("table",),
+    )
+
+
+def _unconfirmed_files_landed_nothing() -> Any:
+    return counter(
+        "collection_unconfirmed_delta_files_landed_nothing_total",
+        description="a failed load request's epochs, naming their file unconfirmed, whose outcome says nothing of the "
+        "load landed: applied as no change, with no wait and no ask of the writer",
         label_names=("table",),
     )
 
@@ -217,8 +229,17 @@ BEHIND_REASONS: Final[dict[str, str]] = {
     ),
     "notes_whole": (
         "the change notes since the table was last current name a whole-table write (a reset, a file load, a large "
-        "copy) whose reach they cannot say; ends when the change-note keeper's restore of the log is labelled, "
-        "otherwise at a restart. Never a read of the table"
+        "copy) whose reach they cannot say; said once a stretch of notes (a later pass answers it with no notes "
+        "read). Every commit up to the generation the follower read is what is unknown, so a full holding the "
+        "table at or past that generation brings it current; ends when the follower reloads the table from such a "
+        "full, when the change-note keeper's restore of the log is labelled, otherwise at a restart. Never a read "
+        "of the table"
+    ),
+    "restored": (
+        "a restored change log's record of the table (EpochChange.restored): keys unknown, its bracket everything "
+        "written since the restore's floor, which no pod pages. A copy of a table that opts in to delta files keeps "
+        "serving what it holds and reloads the table from the writer's full at or past the record, asking the writer "
+        "for it once; ends when that reload lands. Never a read of L3"
     ),
 }
 
@@ -247,6 +268,10 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
         "whole_record": "an epoch record naming the whole table with no key prefix and no reason: a migration a hub "
         "older than 0.96.4 announced mid-roll (from 0.96.4 an announcement records a reset)",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
+        "restored": (
+            "a restored change log's record of the table (EpochChange.restored): its keys are not paged, so the "
+            "table's cached rows are dropped once and read by key when next asked for; never a reset"
+        ),
     },
     expected={"reset", "local"},
 )
@@ -286,10 +311,28 @@ def _as_l3_backend(l3_pool: L3PoolLike | None) -> L3Backend | DurableStore | Non
 #: the rows of a page applied between yields to the event loop
 _NOTED_ROWS_PER_YIELD: Final = 500
 
-#: why the notes could not name an epoch's keys, as a reader answers it -> the reason this registry is behind
-#: how far a follower's clock may run ahead of the database's: a notes bracket from it starts this much earlier
+#: how far a follower's clock may run ahead of the database's: a notes bracket from it ends this much later
 _NOTES_CLOCK_SKEW: Final = timedelta(seconds=60)
 
+
+def _notes_floor(since: datetime) -> datetime:
+    """where a notes bracket from a follower's point ``since`` starts: the restore's margin M before it
+    (:func:`~threetears.core.ddl.row_epoch.restore_floor`), never only a clock skew.
+
+    WHY M and not 60 s: a row is stamped when written, not when committed. A transaction may run 5 minutes (W) and its
+    record land up to 4m55s after its commit (A), so a commit that lands after the follower's point can name rows
+    stamped up to M = W + A + S = 10 minutes before it; a bracket from ``since - 60 s`` missed them. The restore reads
+    back by the same M for the same reason, so both are one rule. Reading too far back only re-evicts keys.
+
+    :param since: the follower's point, timezone-aware
+    :ptype since: datetime
+    :return: the bracket's start, UTC
+    :rtype: datetime
+    """
+    return datetime.fromtimestamp(epoch_wall_ms(restore_floor(int(since.timestamp() * 1000))) / 1000, UTC)
+
+
+#: why the notes could not name an epoch's keys, as a reader answers it -> the reason this registry is behind
 _NOTES_BEHIND: Final[dict[str, str]] = {"not_covered": "notes_not_covered", "notes_unavailable": "notes_unavailable"}
 
 
@@ -531,12 +574,23 @@ class DerivedCacheRegistration:
         row a key, its key columns' values as text in key order, named ``k0``, ``k1``, ...; the epoch is the one each
         row message would have carried. A copy keeps it as it is: never a Python object a key (decision 35). ``None``
         is told each key by ``on_row``
+    :ivar on_keys_with_file: called, in place of :attr:`on_keys` (which a cache that takes key batches still sets),
+        with the same batch and epoch and the delta file the epoch's record names: None when the keys came with no
+        record naming one (a peer's broadcast, a page of the change notes, this process's own write, an older writer's
+        record). A copy keeps the file's write version (``delta_files.delta_file_version``) on the change it holds,
+        with no read of the log (order B3 of ``design-copy-applies-finished-loads-under-a-write``). ``None``: told by
+        :attr:`on_keys`, as a cache built before it is
     :ivar on_file_read: called with the file and the epoch when the registry applies an epoch from its delta file (a
         load's, a clear's or a commit too big to list), before anything of it is told: a copy waiting for that file
         under an earlier epoch (a load's intent record, named unconfirmed) ends that wait there, as the writer's
         ``superseded`` would, so the changes the later record brings are never held behind a file it applies itself
         (0.96.4, cobalt prod 2026-12-02: lsf_feed_why's wait for an intent's file counted its own later record's keys,
         and the back fill's next two loads', past the held cap, and reloaded 46 states whole). ``None`` is told nothing
+    :ivar on_file_landed_nothing: called with the file and the epoch when a record names its file unconfirmed and says
+        nothing of its load landed (:meth:`CollectionRegistry._apply_unconfirmed_prefixes`), after ``on_file_read``: a
+        copy applies nothing for it and sends the writer one ask it never waits on (0.96.6's rolling upgrade, the
+        migrate step: a 0.96.5 writer that restarted while the load ran holds the file waiting to be confirmed until a
+        copy asks). ``None`` is told nothing
     """
 
     on_row: Callable[[CacheInvalidationMessage], None]
@@ -549,6 +603,30 @@ class DerivedCacheRegistration:
     on_file_wanted: Callable[[WantedFile], None] | None = None
     on_keys: Callable[[Any, str | None], None] | None = None
     on_file_read: Callable[[str, str], None] | None = None
+    on_file_landed_nothing: Callable[[str, str], None] | None = None
+    on_keys_with_file: Callable[[Any, str | None, str | None], None] | None = None
+
+
+def _tell_key_batch(registration: DerivedCacheRegistration, keys: Any, epoch: str | None, file: str | None) -> None:
+    """tell a cache that takes key batches an epoch's keys as one Arrow batch: with the record's delta file when it
+    takes it (:attr:`DerivedCacheRegistration.on_keys_with_file`), else as before
+    (:attr:`DerivedCacheRegistration.on_keys`).
+
+    :param registration: the cache
+    :ptype registration: DerivedCacheRegistration
+    :param keys: the keys, one row a key (``k0``, ``k1``, ...)
+    :ptype keys: pyarrow.Table
+    :param epoch: the epoch, or None
+    :ptype epoch: str | None
+    :param file: the delta file the epoch's record names, as it names it; None when none came with the keys
+    :ptype file: str | None
+    :return: nothing
+    :rtype: None
+    """
+    if registration.on_keys_with_file is not None:
+        registration.on_keys_with_file(keys, epoch, file)
+    elif registration.on_keys is not None:
+        registration.on_keys(keys, epoch)
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,9 +646,11 @@ class WantedFile:
     :ivar scopes: for a commit too big to list, the scopes (states, ``state:CA``) its record names it wrote, when the
         record marks them complete (:func:`~threetears.core.collections.epoch_change.complete_scopes`, read off its
         delta file's rows), sorted and each once: a copy whose file the current full covers loads only these states'
-        parts of it (decision 54 (c)). ``None`` when the record names none or does not mark them complete (too many
-        scopes, an older writer, a table declaring no state scope) or names its rows or prefixes instead (a keyed
-        record's keys are heard at the epoch; a load's or a clear's prefixes are told beside this)
+        parts of it (decision 54 (c)). Empty when the record marks them complete and names none (a commit that wrote
+        no row): nothing to reload. ``None`` only when not known: the record names none or does not mark them complete
+        (too many scopes, an older writer, a table declaring no state scope), which a copy reads as the whole table, or
+        names its rows or prefixes instead (a keyed record's keys are heard at the epoch; a load's or a clear's
+        prefixes are told beside this)
     :ivar prefixes: for a load's or a clear's record, the key prefixes it names (each read-only): what the file
         reaches, so a copy holds only the states they name while it waits, never every state (0.96.1: a load's intent
         record held all 1,261 scopes of the reports site through back-to-back LSF loads, cobalt prod 2026-12-01).
@@ -654,6 +734,14 @@ class CollectionRegistry:
         # table -> why this registry is behind on it: an epoch whose change it could not apply. It keeps
         # serving what it holds, its derived caches included, and says so (log, counter, gauge).
         self._behind: Mapping[str, str] = frozen()
+        # table -> the ``since`` whose change notes held a whole-table note (resolve_behind_from_notes): a pass asking
+        # from the same ``since`` again is answered ``notes_whole`` with no notes read. A read-only snapshot replaced
+        # whole; an entry leaves when the table is caught up
+        self._notes_whole_since: Mapping[str, datetime] = frozen()
+        # table -> the epoch of the newest restored record (EpochChange.restored) its caches here were dropped for: a
+        # walk meeting it again while a copy waits for the writer's full drops nothing again, and the copy's wait is
+        # for a full at or past it (restored_epoch). A read-only snapshot replaced whole; one entry a table at most
+        self._restored_at: Mapping[str, str] = frozen()
         # names the keys of an epoch whose writer named too many rows to record, from the change notes: the bus's
         # l3.noted_keys door, taken from an L3 transport that has one (:meth:`configure`), or set
         self._noted_keys: NotedKeysReader | None = None
@@ -677,6 +765,18 @@ class CollectionRegistry:
         # subscription bookkeeping correct.
         self._nats_client: TypedSubscriber | None = None
         self._invalidation_subscription: SubscriptionHandle | None = None
+        # the advances heard and waiting past each followed table's mark, counted in the process's memory report: the
+        # one per-change structure the registry keeps between catch-ups (a walk's records are a pass's locals)
+        register_holder(self, "registry.heard_advances", CollectionRegistry._advances_size)
+
+    def _advances_size(self) -> HolderSize:
+        """the advances heard past each followed table's mark and still waiting
+        (:meth:`~threetears.core.collections.generation.GenerationMarks.waiting_advances`): small entries, counted.
+
+        :return: its size
+        :rtype: HolderSize
+        """
+        return HolderSize(nbytes=None, count=self._generation_marks.waiting_advances())
 
     def configure(
         self,
@@ -970,6 +1070,17 @@ class CollectionRegistry:
         :rtype: str | None
         """
         return self._behind.get(table_name)
+
+    def restored_epoch(self, table_name: str) -> str | None:
+        """the epoch of the newest restored record (``EpochChange.restored``) of ``table_name`` this registry heard: a
+        copy behind on it (``restored``) waits for the writer's full at or past it.
+
+        :param table_name: the table
+        :ptype table_name: str
+        :return: the epoch, or ``None`` when none was heard
+        :rtype: str | None
+        """
+        return self._restored_at.get(table_name)
 
     def set_l3_schema(self, schema: str | None) -> None:
         """name the schema this registry's L3 writes land in, so an agent-schema table's records name their schema.
@@ -1345,6 +1456,18 @@ class CollectionRegistry:
                 _epochs_applied().labels(table=table_name).inc()
                 continue
             if change.token in superseded and not marks.heard_in_full(table_name, change.token):
+                if hole is None:
+                    reached = change.token
+                marks.applied(table_name, change.token)
+                applied_any = True
+                _epochs_applied().labels(table=table_name).inc()
+                continue
+            if change.restored and not marks.heard_in_full(table_name, change.token) and self._restore_unpaged(change):
+                # a restored log's record: its bracket is never paged (EpochChange.restored)
+                why = self._apply_restored(change)
+                if why is not None:
+                    hole = hole or (change.token, why)
+                    continue
                 if hole is None:
                     reached = change.token
                 marks.applied(table_name, change.token)
@@ -1830,7 +1953,8 @@ class CollectionRegistry:
             # a cache that takes key batches (a copy) is told the record's keys once, as Arrow
             keys = text_key_batch([row.ids for row in change.rows])
             for registration in batched:
-                registration.on_keys(keys, change.token)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                # with the record's file: a copy keeps its write version on the change, no log read (order B3)
+                _tell_key_batch(registration, keys, change.token, change.delta_file)
         others = len(self._derived_caches.get(change.table, ())) > len(batched)
         if change.rows and not others:
             # no cache here needs a row message (the copy, told the batch, is the table's only one, or none is): the
@@ -1875,14 +1999,55 @@ class CollectionRegistry:
         The wait is told as :data:`UNCONFIRMED_FILE_WAIT`: a file that reads is read again only once the writer has
         answered for it, so the copy never applies the request's own file.
 
+        A record whose outcome says nothing of the load landed (:attr:`~threetears.core.collections.epoch_change.
+        EpochChange.load_outcome`: none committed, no COMMIT in doubt) changed no row:
+        nothing is applied, nothing dropped and nothing waited for; the volume is not read. A copy still waiting for
+        the same file under the load's intent record is told it is read here (``on_file_read``), so that wait ends
+        too. Why: every copy held the load's states and asked the writer every few seconds until it confirmed the
+        file, for a load that wrote nothing (cobalt prod 2026-12-03). Each copy is then told the record
+        (``on_file_landed_nothing``) and sends the writer one ask it never waits on, for a 0.96.5 writer holding the
+        file waiting to be confirmed (0.96.6's rolling upgrade, the migrate step). The process that saved the file and
+        kept it for this record (``OWN_DELTA_SAVES``) hands it to its fold's deletes here, at the record's epoch: no
+        record of 0.96.6 needs its rows, nothing else would ever delete it, and a copy older than
+        0.96.6 still waiting for it keeps it until it is past the epoch (decision 54), never the bare orphan sweep.
+        The record is kept for this process's fold too (``OWN_DELTA_SAVES.records_landed_nothing``): a writer restarted
+        while the load still ran left the file waiting to be confirmed, which an ask may never reach (``DeltaFolds``).
+        An outcome absent, not read whole, naming rows committed or a COMMIT in doubt: as above.
+
         :param change: a whole-table record of key prefixes naming its file unconfirmed
         :ptype change: EpochChange
-        :return: ``True`` once applied from the confirmed file, or once each copy waiting for files is told to wait;
-            ``False`` when no copy here waits for files, for this process's own caches to drop the prefixes
+        :return: ``True`` once applied from the confirmed file, once each copy waiting for files is told to wait, or
+            when nothing landed; ``False`` when no copy here waits for files, for this process's own caches to drop the
+            prefixes
         :rtype: bool
         :raises OSError: when the volume itself fails the read (an errno): the pass fails and is tried again
         """
         assert change.delta_file is not None and change.prefixes  # noqa: S101 -- the caller's condition
+        outcome = change.load_outcome
+        if outcome is not None and outcome.nothing_landed:
+            self._tell_file_read(change)
+            # the process that saved the file kept it for this record alone: its fold's to delete once every copy is
+            # past this epoch; and a writer restarted while the load ran lets go of the file its walk left waiting
+            held = OWN_DELTA_SAVES.record_landed_nothing(change.delta_file, epoch=change.token)
+            _unconfirmed_files_landed_nothing().labels(table=change.table).inc()
+            log.warning(
+                "a failed load request's epoch says nothing of it landed: nothing is applied and nothing waits for "
+                "the writer",
+                extra={
+                    "extra_data": {
+                        "table": change.table,
+                        "epoch": change.token,
+                        "file": change.delta_file,
+                        "held": held,
+                    }
+                },
+            )
+            # MIGRATE STEP (0.96.6 rolling upgrade; remove once no 0.96.5 writer can run): each copy sends the writer
+            # one ask for the file, never waited on
+            for registration in self._derived_caches.get(change.table, ()):
+                if registration.on_file_landed_nothing is not None:
+                    registration.on_file_landed_nothing(change.delta_file, change.token)
+            return True
         reach = await self._file_reach(change)
         if not isinstance(reach, str) and reach.confirmed:
             return await self._apply_file_prefixes(change, known=reach)
@@ -1945,7 +2110,7 @@ class CollectionRegistry:
             reason=f"epoch {change.token} loaded or cleared key prefixes, applied from its delta file",
             cleared=([dict(prefix) for prefix in reach.prefixes], change.token),
         )
-        await self._tell_keys(change.table, change.token, reach)
+        await self._tell_keys(change.table, change.token, reach, change.delta_file)
         log.info(
             "a load's or a clear's epoch applied from its delta file",
             extra={
@@ -2058,7 +2223,7 @@ class CollectionRegistry:
             )
             return False
         self._tell_file_read(change)
-        await self._tell_keys(change.table, change.token, reach)
+        await self._tell_keys(change.table, change.token, reach, change.delta_file)
         return True
 
     def _tell_file_read(self, change: EpochChange) -> None:
@@ -2085,7 +2250,7 @@ class CollectionRegistry:
         """
         return [registration for registration in self._derived_caches.get(table_name, ()) if registration.on_keys]
 
-    async def _tell_keys(self, table_name: str, token: str, reach: DeltaKeys) -> None:
+    async def _tell_keys(self, table_name: str, token: str, reach: DeltaKeys, file: str | None) -> None:
         """apply each key a delta file names, as its row message stamped with the epoch would be applied: a cache that
         takes key batches (a copy, ``on_keys``) is told them once, as the file's Arrow; every other one, and this
         process's own caches of the table, a row message a key, as before.
@@ -2100,6 +2265,8 @@ class CollectionRegistry:
         :ptype token: str
         :param reach: what the file names
         :ptype reach: DeltaKeys
+        :param file: the file, as the epoch's record names it
+        :ptype file: str | None
         :return: nothing
         :rtype: None
         """
@@ -2108,7 +2275,7 @@ class CollectionRegistry:
         if batched:
             positional = keys.rename_columns([f"k{at}" for at in range(keys.num_columns)])
             for registration in batched:
-                registration.on_keys(positional, token)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                _tell_key_batch(registration, positional, token, file)
         others = len(self._derived_caches.get(table_name, ())) > len(batched)
         if not others:
             # no cache here needs a row message: the scans the table's rows feed still drop, as a row's would, through
@@ -2236,8 +2403,9 @@ class CollectionRegistry:
             keys_unknown=keys_unknown,
             # the states a commit too big to list wrote, only when its record says they are every one
             # (complete_scopes): what a copy loads from the full covering the file, never the whole table (decision 54
-            # (c)); a record not marked complete may name a strict subset, so it names none here and the copy reloads
-            # the table whole. A tuple, so every copy told it holds it as is
+            # (c)); a record not marked complete may name a strict subset, so it names none here (None) and the copy
+            # reloads the table whole; one marked complete naming no state is empty: nothing to reload.
+            # A tuple, so every copy told it holds it as is
             scopes=complete_scopes(change.scopes),
             # a load's or a clear's reach, so a copy holds only the states it names (read-only, as told); with the
             # prefixes the file drops from the copy only (EpochChange.copy_prefixes): their states wait on it too
@@ -2255,6 +2423,64 @@ class CollectionRegistry:
             wanted=wanted,
         )
         return True
+
+    def _restore_unpaged(self, change: EpochChange) -> bool:
+        """whether a restored record (``EpochChange.restored``) is applied with its bracket unpaged: unless a copy of
+        the table here takes keys but waits for no file (a copy of a table that does not opt in to delta files).
+
+        Why that copy keeps today's paging: dropping it is a whole read of the table from L3 (its ``on_table_dropped``),
+        and it has no writer's full to wait for. Reports opts every table its pods copy into delta files, so the shape
+        is unused today; the bracket is paged for it as before, never read whole.
+
+        :param change: a restored record
+        :ptype change: EpochChange
+        :return: whether it is applied unpaged (:meth:`_apply_restored`)
+        :rtype: bool
+        """
+        return all(registration.on_file_wanted is not None for registration in self._key_batch_takers(change.table))
+
+    def _apply_restored(self, change: EpochChange) -> str | None:
+        """apply a restored log's record without paging its bracket: no index page, no L3 read.
+
+        The bracket is everything the table had written since the restore's floor: paged, it was bracket-sized L3
+        work on every pod for one fault. Instead, once a record: the table's cached scans and rows here drop (each read
+        again by key when next asked, as after a reset, though no reset callback is told and no writer owes anything),
+        and every cache derived from it that takes no keys is told the table dropped. A copy of a table that opts in to
+        delta files keeps serving what it holds: the registry is behind on the table (``restored``) and the copy takes
+        the writer's full at or past the record (``CopyFollower._wait_for_recovery``, :meth:`restored_epoch`), from
+        whose version its next walk starts, past the record. A walk meeting the same record again while the copy waits
+        drops nothing again.
+
+        :param change: a restored record, :meth:`_restore_unpaged`
+        :ptype change: EpochChange
+        :return: ``None`` once applied (no copy here); else ``restored``, the :data:`BEHIND_REASONS` key
+        :rtype: str | None
+        """
+        table_name = change.table
+        derived = tuple(self._derived_caches.get(table_name, ()))
+        if self._restored_at.get(table_name) != change.token:
+            self._restored_at = with_entry(self._restored_at, table_name, change.token)
+            WHOLE_TABLE_DROPS.count("restored", table=table_name)
+            self.drop_local_scans(table_name)
+            collection = self._collections.get(table_name)
+            rows = collection.drop_cached_table() if collection is not None else 0
+            for registration in derived:
+                if registration.on_keys is None:
+                    registration.on_table_dropped()
+            log.warning(
+                "a restored change log's record of a table: its keys are not paged; the table's cached rows here drop "
+                "and are read by key when next asked for, and a copy of it reloads from the writer's full at or past "
+                "the record",
+                extra={
+                    "extra_data": {
+                        "table": table_name,
+                        "epoch": change.token,
+                        "l1_rows": rows,
+                        "copies": sum(1 for registration in derived if registration.on_keys is not None),
+                    }
+                },
+            )
+        return "restored" if any(registration.on_keys is not None for registration in derived) else None
 
     async def _apply_noted_keys(self, change: EpochChange) -> str | None:
         """apply a keys-unknown epoch's rows as the change notes name them, each as its row message would be.
@@ -2302,8 +2528,8 @@ class CollectionRegistry:
         if batched and page.keys:
             keys = page.key_batch()
             for registration in batched:
-                # the notes name no epoch a key: the keys are heard as a row message names them, with none
-                registration.on_keys(keys, None)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                # the notes name no epoch a key: the keys are heard as a row message names them, with none (no file)
+                _tell_key_batch(registration, keys, None, None)
         others = len(self._derived_caches.get(table_name, ())) > len(batched)
         if not others:
             # no cache here needs a row message: the scans drop, and this process's collection of the table (when it
@@ -2331,10 +2557,21 @@ class CollectionRegistry:
         name since ``since`` is applied as its row message would be, and ``token`` becomes its mark.
 
         For a follower that knows when it last held the table current (``since``, on its own clock; the bracket
-        widens by :data:`_NOTES_CLOCK_SKEW` each way): every commit after its mark wrote notes in it, and every commit
+        starts the restore's margin before it, :func:`_notes_floor`, and ends :data:`_NOTES_CLOCK_SKEW` past now):
+        every commit after its mark wrote notes in it, and every commit
         up to ``token`` (read before the notes) is among them. Keys another commit wrote in the bracket are read again
         harmlessly. A whole-table note in it (a reset, a file load, a large copy) names no reach: the table stays
         behind (``notes_whole``) and is never read whole for it.
+
+        ``notes_whole`` is what every commit up to ``token`` may have changed, unknown: a full holding the table at or
+        past ``token`` (every commit up to it folded, under its incarnation) holds each of them, so a follower that
+        starts from the delta-files volume brings the table current by reloading it alone from such a full and
+        adopting the full's version as its mark (the reload a lost log takes); its next catch-up walks the log from
+        there and ends the behind. Said once a ``since``: the follower's mark does not move while behind, so every
+        later pass asked from the same ``since`` and read a bracket that only grew, holding the same whole note, and
+        got the same answer. Now such a pass is answered ``notes_whole`` with no notes
+        read and no key told again (the first answer told each key before the whole note; any after it were never
+        told either way); a new ``since``, or the table caught up, reads them again.
 
         :param table_name: a table this registry is behind on
         :ptype table_name: str
@@ -2348,13 +2585,29 @@ class CollectionRegistry:
         reader = self._noted_keys
         if reader is None:
             return "notes_unavailable"
-        bracket = (since - _NOTES_CLOCK_SKEW, datetime.now(tz=since.tzinfo) + _NOTES_CLOCK_SKEW)
+        if self._notes_whole_since.get(table_name) == since:
+            return "notes_whole"  # the same stretch of notes, only grown: the same whole note (docstring)
+        bracket = (_notes_floor(since), datetime.now(tz=since.tzinfo) + _NOTES_CLOCK_SKEW)
         keys = 0
         async with aclosing(_noted_pages(reader, table_name, bracket)) as pages:
             async for page in pages:
                 if isinstance(page, str):
                     return page
                 if page.whole_table:
+                    self._notes_whole_since = with_entry(self._notes_whole_since, table_name, since)
+                    log.warning(
+                        "the change notes since a table was last current name a whole-table write: it stays behind "
+                        "until it is reloaded from a full at or past the generation read; later passes from the same "
+                        "point read no notes",
+                        extra={
+                            "extra_data": {
+                                "table": table_name,
+                                "since": since.isoformat(),
+                                "token": token,
+                                "keys_told": keys,
+                            }
+                        },
+                    )
                     return "notes_whole"
                 await self._tell_noted_page(table_name, page)
                 keys += len(page.keys)
@@ -2459,6 +2712,8 @@ class CollectionRegistry:
         :return: nothing
         :rtype: None
         """
+        if table_name in self._notes_whole_since:
+            self._notes_whole_since = without_entry(self._notes_whole_since, table_name)
         if table_name in self._behind:
             self._behind = without_entry(self._behind, table_name)
             _tables_behind().set(len(self._behind))
@@ -2662,6 +2917,8 @@ class CollectionRegistry:
         on_file_wanted: Callable[[WantedFile], None] | None = None,
         on_keys: Callable[[Any, str | None], None] | None = None,
         on_file_read: Callable[[str, str], None] | None = None,
+        on_file_landed_nothing: Callable[[str, str], None] | None = None,
+        on_keys_with_file: Callable[[Any, str | None, str | None], None] | None = None,
     ) -> Callable[[], None]:
         """tell a cache derived from ``table_name`` about each row that changes, and when to drop it all.
 
@@ -2716,6 +2973,13 @@ class CollectionRegistry:
         :param on_file_read: told the file and the epoch when an epoch is applied from its delta file, before anything
             of it (:class:`DerivedCacheRegistration`); ``None`` is told nothing
         :ptype on_file_read: Callable[[str, str], None] | None
+        :param on_file_landed_nothing: told the file and the epoch of a record saying nothing of its load landed, after
+            ``on_file_read`` (:class:`DerivedCacheRegistration`); ``None`` is told nothing
+        :ptype on_file_landed_nothing: Callable[[str, str], None] | None
+        :param on_keys_with_file: told, in place of ``on_keys`` (still set, to take key batches), the same batch and
+            epoch and the delta file the epoch's record names, None when none came with them
+            (:class:`DerivedCacheRegistration`); ``None`` is told by ``on_keys``
+        :ptype on_keys_with_file: Callable[[pyarrow.Table, str | None, str | None], None] | None
         :return: a call that removes the registration
         :rtype: Callable[[], None]
         """
@@ -2730,6 +2994,8 @@ class CollectionRegistry:
             on_file_wanted=on_file_wanted,
             on_keys=on_keys,
             on_file_read=on_file_read,
+            on_file_landed_nothing=on_file_landed_nothing,
+            on_keys_with_file=on_keys_with_file,
         )
         self._derived_caches = with_entry(
             self._derived_caches, table_name, (*self._derived_caches.get(table_name, ()), registration)
@@ -2826,7 +3092,8 @@ class CollectionRegistry:
         :rtype: Iterator[None]
         """
         for registration in self._key_batch_takers(table_name):
-            registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
+            # a local write's keys come with no record: no file named
+            _tell_key_batch(registration, keys, generation, None)
         token = _KEYS_TOLD.set(_KEYS_TOLD.get() | {(self._origin_id, table_name)})
         try:
             yield
@@ -2996,7 +3263,8 @@ class CollectionRegistry:
         if batched:
             keys = key_batch(rows)
             for registration in batched:
-                registration.on_keys(keys, generation)  # type: ignore[misc]  # narrowed by _key_batch_takers
+                # a broadcast names no file: the record is not read for it (the copy learns it at its take)
+                _tell_key_batch(registration, keys, generation, None)
         takes_rows = any(registration.on_keys is None for registration in self._derived_caches.get(table, ()))
         if not takes_rows:
             # nothing here applies a row one at a time (the copy, told the batch, is the table's only cache, or none

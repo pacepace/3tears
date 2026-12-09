@@ -36,7 +36,7 @@ import logging
 import threading
 import tracemalloc
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -66,6 +66,7 @@ from threetears.core.collections.copy_parts import PartRule  # noqa: E402
 from threetears.core.testing.published_copy import PublishedCopy  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, read_delta_file_keys, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
+import threetears.core.collections.delta_recreate as delta_recreate  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
     EVERY_STATE_NAMED,
     RESET_REASON,
@@ -82,7 +83,14 @@ from threetears.core.backends.broker_generation import (  # noqa: E402
     record_reply_generations,
 )
 from threetears.core.collections.base import NO_L2  # noqa: E402
-from threetears.core.backends.protocol import DurableStore, FileLoad, LoadFile, LoadResult  # noqa: E402
+from threetears.core.backends.protocol import (  # noqa: E402
+    DurableStore,
+    FileLoad,
+    LoadAnswer,
+    LoadFile,
+    LoadOutcome,
+    LoadResult,
+)
 from threetears.core.collections import WRITE_GENERATION  # noqa: E402
 from threetears.core.collections.caller_transaction import CallerTransaction  # noqa: E402
 from threetears.core.collections.delta_files import LoadDelta, read_volume_file  # noqa: E402
@@ -105,10 +113,13 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     publish_full_manifest,
 )
 from threetears.core.collections.registry import WantedFile  # noqa: E402
+from threetears.core.collections.invalidation_rows import invalidation_batches  # noqa: E402
+from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.config import DefaultCoreConfig  # noqa: E402
 from packages.core.tests.copy_workers_support import COPY_WORKERS as _WORKERS  # noqa: E402
 from packages.core.tests.unit.collections.keys_only_files import keys_only_file  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.process_memory import MemoryReporter  # noqa: E402
 from threetears.core.entities.base import BaseEntity  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE as _TEST_L1_TABLE  # noqa: E402
 
@@ -307,10 +318,11 @@ class _Log:
         unconfirmed_delta_file: str | None = None,
         unconfirmed_writer: str | None = None,
         copy_prefixes: Sequence[Mapping[str, str]] | None = None,
+        unconfirmed_outcome: Mapping[str, Any] | None = None,
     ) -> str:
         """the writer's own advance (a load, a key-prefix delete), recorded as its broker would: its reach and its file,
-        a failed load request's named unconfirmed, a load's intent beside its loading writer's beat key, and the key
-        prefixes a load's last request dropped from the copy only."""
+        a failed load request's named unconfirmed (beside its outcome when the hub names it), a load's intent beside
+        its loading writer's beat key, and the key prefixes a load's last request dropped from the copy only."""
         token = await self.advance(table_name)
         self.records[token] = EpochChange(
             table=table_name,
@@ -323,6 +335,7 @@ class _Log:
             delta_file_unconfirmed=unconfirmed_delta_file is not None,
             unconfirmed_writer=unconfirmed_writer,
             copy_prefixes=[dict(prefix) for prefix in copy_prefixes] if copy_prefixes else None,
+            unconfirmed_outcome=dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None,
         )
         return token
 
@@ -380,8 +393,9 @@ def _world(
     page_size: int = 50,
     workers: ProcessWorkers | None = None,
     stamped: bool = False,
+    log: _Log | None = None,
 ) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
-    l3, log, lock = _L3(stamped=stamped), _Log(), _Scopes()
+    l3, log, lock = _L3(stamped=stamped), _Log() if log is None else log, _Scopes()
     backend = DuckDBBackend()
     _OPENED.append(backend.reset)
     backend.initialize(_metadata(stamped=stamped))
@@ -1814,7 +1828,7 @@ async def test_a_load_from_files_hands_each_committed_request_its_file_and_gener
     manifest = current_full_manifest(_volume)
     assert manifest is not None
     (part,) = [part for part in manifest.tables[_TABLE].parts if part.scope == "state:VA"]
-    folded = read_volume_file(_volume / part.file)
+    folded = read_volume_file(_volume / part.whole_file)
     assert sorted(folded.column("geo_id").to_pylist()) == [100, 101, 102]
 
 
@@ -2245,7 +2259,7 @@ class _PodSource:
 class _UnansweredStore(_Store):
     """a pod's load request the broker answers as told (the rows it committed, then a failure), or never (cancelled)."""
 
-    def __init__(self, l3: _L3, volume: Path, answer: int | None) -> None:
+    def __init__(self, l3: _L3, volume: Path, answer: int | LoadAnswer | None) -> None:
         super().__init__(l3, volume)
         self.answer = answer
 
@@ -2254,13 +2268,46 @@ class _UnansweredStore(_Store):
         self.loads.append((named, named is not None and (self.volume / named).is_file()))
         if self.answer is None:
             raise asyncio.CancelledError
-        note_load_answer(self.answer)
+        if isinstance(self.answer, LoadAnswer):
+            note_load_answer(self.answer.rows, files=self.answer.files, outcome=self.answer.outcome)
+        else:
+            note_load_answer(self.answer)
         raise RuntimeError("the broker answered the load failed")
 
 
-@pytest.mark.parametrize(("answer", "kept"), [(None, False), (0, False), (7, True)])
+def _stopped(*, stopped_file: int | None, rows_in_doubt: int = 0) -> LoadAnswer:
+    """a stopped request's answer, 0 rows committed, from a hub that names its outcome."""
+    return LoadAnswer(
+        rows=0,
+        files=(0,),
+        outcome=LoadOutcome(
+            rows_committed=0,
+            whole_files=0,
+            stopped_file=stopped_file,
+            stopped_file_rows=0,
+            rows_in_doubt=rows_in_doubt,
+            not_started_from=0 if stopped_file is None else stopped_file + 1,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "kept"),
+    [
+        (None, False),
+        (0, False),
+        (7, True),
+        # 0 committed, a COMMIT in doubt: the hub's record names the file, so it is kept
+        (_stopped(stopped_file=0, rows_in_doubt=1), True),
+        # 0 committed, a file begun: its intent may name the file, so it is kept
+        (_stopped(stopped_file=0), True),
+        # no file begun: nothing ran, no record names it
+        (_stopped(stopped_file=None), False),
+    ],
+    ids=["unanswered", "none", "committed", "commit_in_doubt", "file_begun", "nothing_ran"],
+)
 async def test_a_pods_failed_load_request_writes_no_record_of_its_own(
-    _volume: Path, answer: int | None, kept: bool
+    _volume: Path, answer: int | LoadAnswer | None, kept: bool
 ) -> None:
     """Flips if a pod writes its own record for a failed load request of an opted-in table: one naming no file sent
     every copy to L3 for the load's prefixes, even for a cancel that committed nothing. The broker owns the record (it
@@ -2288,6 +2335,92 @@ async def test_a_pods_failed_load_request_writes_no_record_of_its_own(
     assert (name in delta_files.OWN_DELTA_SAVES.orphans) is not kept
     assert name not in delta_files.OWN_DELTA_SAVES.in_flight
     delta_files.OWN_DELTA_SAVES.swept([name])
+
+
+class _StoppedRecordStore(_UnansweredStore):
+    """a pod's load request the hub stops with nothing landed, its record (naming the file unconfirmed) heard by this
+    process's registry before the reply when ``heard_first``."""
+
+    def __init__(self, l3: _L3, volume: Path, registry: CollectionRegistry, *, heard_first: bool) -> None:
+        super().__init__(l3, volume, _stopped(stopped_file=0))
+        self.registry = registry
+        self.heard_first = heard_first
+
+    async def load_files(self, table: str, files: Sequence[LoadFile], **kwargs: Any) -> LoadResult:
+        named = named_delta_files().get(table)
+        if self.heard_first and named is not None:
+            await self.registry.apply_epoch_change(_stopped_record(named, _STOPPED_OUTCOME))
+        return await super().load_files(table, files, **kwargs)
+
+
+#: the record's outcome of a load stopped in its first file's first transaction (``_NOTHING_LANDED``'s)
+_STOPPED_OUTCOME: dict[str, int | None] = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+def _stopped_record(file: str, outcome: Mapping[str, int | None] | None) -> EpochChange:
+    """the hub's record of a stopped load request, naming its file unconfirmed beside ``outcome``."""
+    return EpochChange(
+        table=_TABLE,
+        token="inc:2",
+        whole_table=True,
+        prefixes=[{"state": "VA"}],
+        delta_file=file,
+        delta_file_unconfirmed=True,
+        unconfirmed_outcome=None if outcome is None else dict(outcome),
+    )
+
+
+@pytest.mark.parametrize("record", ["heard_first", "heard_after", "no_outcome"])
+async def test_a_pods_kept_file_of_a_load_that_landed_nothing_is_swept_once_its_record_says_so(
+    _volume: Path, record: str
+) -> None:
+    """Flips if a pod keeps for ever the delta file of a load request that stopped with nothing landed (a file begun, 0
+    committed, none in doubt: such a file leaked for ever). Kept for the hub's record that names it unconfirmed, it was
+    never confirmed (no copy asks for a record saying nothing landed), never folded, so never deleted. Once that record
+    says nothing landed, heard before or after the reply, the file is the fold's to delete once every copy is past that
+    record (0.96.6: never the bare orphan sweep, which took it from under a copy older than 0.96.6 still waiting to read
+    it). A record that says no outcome (a hub whose 3tears records none) keeps it, for the writer's confirm."""
+    registry = CollectionRegistry()
+    registry.set_generation_source(_PodSource())
+    results = _Results(registry, DefaultCoreConfig(), None)
+    store = _StoppedRecordStore(_L3(), _volume, registry, heard_first=record == "heard_first")
+    results.l3_pool = store
+    file, rows = _export(store, "https://bucket/va-0.parquet", [_row("VA", 100, 1, "new", _LATER)])
+    with pytest.raises(RuntimeError):
+        await results.load_files(
+            [file],
+            columns=[name for name in _NAMES if name != "state"],
+            constants={"state": "VA"},
+            delta=LoadDelta(rows=[rows]),
+        )
+    ((name, saved),) = store.loads
+    assert name is not None and saved
+    if record != "heard_first":
+        assert name not in delta_files.OWN_DELTA_SAVES.orphans, "kept for its record until it is heard"
+        await registry.apply_epoch_change(_stopped_record(name, None if record == "no_outcome" else _STOPPED_OUTCOME))
+    orphan = record != "no_outcome"
+    # 0.96.6: the fold's to delete once every copy is past the record (a copy older than 0.96.6 may still read it),
+    # never the bare orphan sweep's (test_delta_fold's ..._deleted_only_once_every_copy_is_past_its_record)
+    assert name not in delta_files.OWN_DELTA_SAVES.orphans
+    assert ((name, "inc:2") in delta_files.OWN_DELTA_SAVES.landed_nothing) is orphan
+    swept = delta_files.sweep_orphan_delta_files(
+        _volume, orphans=delta_files.OWN_DELTA_SAVES.orphans, named=(), retention="delete"
+    )
+    delta_files.OWN_DELTA_SAVES.swept(swept)
+    assert (_volume / name).exists(), "the bare orphan sweep never takes it"
+    assert ((name, "inc:2") in delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])) is orphan
+    # another process's record of the same shape touches no file this process does not hold
+    assert not delta_files.OWN_DELTA_SAVES.record_landed_nothing(f"{_TABLE}/another.arrow")
+    if not orphan:  # this process's state left as it was found
+        assert delta_files.OWN_DELTA_SAVES.record_landed_nothing(name)
+        delta_files.OWN_DELTA_SAVES.swept([name])
 
 
 def _refused() -> float:
@@ -2394,7 +2527,7 @@ async def test_a_fold_told_a_confirmed_file_holds_its_rows(_volume: Path) -> Non
     manifest = current_full_manifest(_volume)
     assert manifest is not None
     (part,) = [part for part in manifest.tables[_TABLE].parts if part.scope == "state:VA"]
-    assert sorted(read_volume_file(_volume / part.file).column("geo_id").to_pylist()) == [99, 100]
+    assert sorted(read_volume_file(_volume / part.whole_file).column("geo_id").to_pylist()) == [99, 100]
 
 
 # --- a load's intent record, written before its first commit (Pace's ruling of 2026-11-23) ------------------------------
@@ -2781,3 +2914,722 @@ async def test_a_copy_holding_the_row_epoch_takes_each_applied_file_rows_epoch_t
     }
     assert l3.statements == 0
     follower.stop()
+
+
+# --- a stopped load known to have landed nothing (2026-12-03) -----------------------------------
+
+#: the hub's outcome of a load that stopped in its first file's first transaction: nothing committed, nothing in doubt
+_NOTHING_LANDED = {
+    "rows_committed": 0,
+    "whole_files": 0,
+    "stopped_file": 0,
+    "stopped_file_rows": 0,
+    "rows_in_doubt": 0,
+    "not_started_from": 1,
+}
+
+
+def _waited() -> float:
+    return REGISTRY.get_sample_value("collection_unconfirmed_delta_files_waited_total", {"table": _TABLE}) or 0.0
+
+
+@pytest.mark.parametrize("file_kept", [True, False], ids=["file_on_volume", "file_swept"])
+async def test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, file_kept: bool
+) -> None:
+    """Flips if the writer confirms a stopped load whose record says nothing landed (0 committed, no COMMIT in doubt) by
+    reading the request's keys from L3 (cobalt prod 2026-12-03: every key of the request read back for 0 rows), if a
+    swept file sends the table to a recovery by key, or if the copy applies the request's own rows (L3 never took them).
+    The copy applies nothing and waits for nothing (before 0.96.6, every copy held the load's states and asked the
+    writer every few seconds), sending one ask it never waits on (0.96.6's migrate step for a 0.96.5 writer); the
+    writer writes the file again empty and confirmed, reading nothing from L3, and hands it to its fold's deletes at the
+    record's epoch, never to its folding (told to the fold it raced the sweep, and folded it shares
+    no state, so nothing ever deleted it) and never to the bare orphan sweep (a copy built before the rule, asking
+    too, reads it after the answer)."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    answers, folds = list[str](), _Confirmed()
+    world, writer_l3, recreator = _intent_world(None, answers, folds)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    held = _copy(backend)
+    file = _load_file(_volume, "stopped", [_row("VA", 100, 1, "new", _LATER), _row("VA", 101, 2, "new", _LATER)])
+    if not file_kept:
+        (_volume / file).unlink()
+    stopped = await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    lock.commit("state:VA")
+    waited = _waited()
+
+    assert await follower.catch_up(), "current at once: nothing of the request landed"
+    assert not follower.status().waiting_for_file, "nothing waited for"
+    await asyncio.sleep(0.05)  # a few of the copy's poll intervals
+    # 0.96.6: one ask, never waited on (the migrate step for a 0.96.5 writer), answered by the empty confirm
+    assert answers == ["recreated"], "one ask, never sent again"
+    assert _waited() == waited
+
+    assert writer_l3.statements == 0, "the writer read nothing from L3: nothing of the request landed"
+    assert l3.statements == 0, "a copy never reads a failed load request's rows from L3"
+    assert _copy(backend) == held and await _same_now(backend, l3), "nothing of the request's file applied"
+    # a copy built before the rule still asks: the writer confirms it empty, reading nothing from L3
+    answers.append(await recreator[0].recreate(_TABLE, file, stopped))
+    assert writer_l3.statements == 0
+    assert read_delta_file_keys(_volume / file).confirmed
+    assert read_delta_file(_volume / file).changes == []
+    # 0.96.6: confirmed empty by the copy's one ask already, so the later ask finds it so
+    assert answers[-1] == "present" and folds.told == [], "the fold is never told: the file holds nothing"
+    # 0.96.6: the fold's to delete once every copy is past the record, never the bare orphan sweep's
+    assert file not in delta_files.OWN_DELTA_SAVES.orphans
+    assert (file, stopped) in delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
+
+
+class _CountedLog:
+    """the epoch log as the writer reads it: each read of a record or a walk counted."""
+
+    def __init__(self, log: _Log) -> None:
+        self.log = log
+        self.reads = 0
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        self.reads += 1
+        return await self.log.change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.reads += 1
+        return await self.log.changes_after(table_name, after, upto)
+
+
+async def test_every_copys_one_ask_for_a_load_that_landed_nothing_costs_the_writer_no_l3_and_no_log_read(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if each copy's one ask for a stopped load whose record says nothing landed (0.96.6: every copy sends one,
+    the migrate step for a 0.96.5 writer) costs the writer a read of L3 or of the epoch log, or writes the file more
+    than once. The writer's own registry heard the record, so it answers from that: the first ask writes the file empty
+    and confirmed, every later one reads only its keys and is answered ``present``."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    writes: list[str] = []
+    real_write = delta_files.write_delta_file
+
+    def counted_write(root: Path, delta: TableDelta, write_id: str, **kwargs: Any) -> str:
+        writes.append(write_id)
+        return real_write(root, delta, write_id, **kwargs)
+
+    monkeypatch.setattr(delta_recreate, "write_delta_file", counted_write)
+    recreator: list[DeltaRecreator] = []
+    answers: list[str] = []
+
+    async def recreate(table: str, file: str, epoch: str) -> str:
+        answer = await recreator[0].recreate(table, file, epoch)
+        answers.append(answer)
+        return answer
+
+    world = _world(recreate=recreate)
+    l3, log, lock, _backend, follower = world
+    writer_l3, counted = _writer_l3(l3), _CountedLog(log)
+    followed = FollowedTable(name=_TABLE, key=_KEY, columns=_COLUMNS, scope=("state", "state:"), delta_files=True)
+    recreator.append(DeltaRecreator([followed], writer_l3, counted, page_size=50))
+    await _warmed(world)
+    file = _load_file(_volume, "every_copy", [_row("VA", 100, 1, "new", _LATER)])
+    stopped = await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    lock.commit("state:VA")
+
+    assert await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: bool(answers)), timeout=5)
+    # every other copy's one ask, some meeting, some after
+    await asyncio.gather(*(recreate(_TABLE, file, stopped) for _ in range(5)))
+    for _ in range(3):
+        await recreate(_TABLE, file, stopped)
+
+    assert answers == ["recreated"] + ["present"] * 8
+    assert counted.reads == 0, "answered from the record the writer's registry heard, never the log read again"
+    assert writer_l3.statements == 0 and l3.statements == 0
+    assert writes == [Path(file).stem], "written empty once"
+    assert read_delta_file(_volume / file).changes == []
+    delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
+    follower.stop()
+
+
+async def test_a_stopped_load_that_landed_nothing_ends_the_wait_for_its_intent_with_no_ask(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a copy already waiting for a load's intent record (the hub alive, loading) keeps waiting, or asks the
+    writer to confirm the file from L3, once the hub's own record says the load stopped with nothing landed
+    (cobalt prod 2026-12-03): the record ends the intent's wait as a later record naming the file does, and changes
+    no row; the copy applies none of the request's rows and reads nothing from L3. Its one ask for the stop (0.96.6's
+    migrate step) is never waited on, and the writer confirms the file empty with no L3 read."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    beats, answers, folds = _Beats(_HUB), list[str](), _Confirmed()
+    world, writer_l3, _ = _intent_world(beats, answers, folds)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    held = _copy(backend)
+    file = _load_file(_volume, "intent_nothing", [_row("VA", 100, 1, "new", _LATER)])
+    await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_writer=_HUB
+    )
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=5)
+    waited = _waited()
+    await log.advance_with_change(
+        _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_outcome=_NOTHING_LANDED
+    )
+    lock.commit("state:VA")
+
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    assert await follower.catch_up()
+
+    assert _waited() == waited, "the stopped record is never waited for"
+    # 0.96.6: the stop's one ask, never waited on, is answered by the empty confirm: nothing read, nothing folded
+    await asyncio.wait_for(_until(lambda: "recreated" in answers), timeout=5)
+    assert answers.count("recreated") == 1 and read_delta_file(_volume / file).changes == [], "confirmed empty"
+    assert folds.told == [] and writer_l3.statements == 0 and l3.statements == 0
+    delta_files.OWN_DELTA_SAVES.take_landed_nothing([_TABLE])
+    assert _copy(backend) == held and await _same_now(backend, l3), "nothing of the request's file applied"
+
+
+@pytest.mark.parametrize(
+    ("scopes", "told"),
+    [([EVERY_STATE_NAMED], ()), ([EVERY_STATE_NAMED, "state:VA"], ("state:VA",)), (["state:VA"], None), (None, None)],
+    ids=["complete_none", "complete_va", "not_complete", "unnamed"],
+)
+async def test_a_lost_file_of_a_commit_marked_complete_naming_no_state_tells_the_copy_no_state_to_reload(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, scopes: list[str] | None, told: tuple[str, ...] | None
+) -> None:
+    """Flips if a copy told of a lost file whose record marks its states complete and names none (a commit that wrote
+    no row) is told None, which it reloads as the whole table, instead of no state; or if a record not
+    known complete stops being told None."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    registry, wanted = _told_wanted()
+    world = _world(notes=_Notes(), registry=registry)
+    _l3, log, lock, _backend, follower = world
+    await _warmed(world)
+    lost = f"{_TABLE}/lost-scopes.arrow"
+    log.too_large(lost, scopes=scopes)
+    lock.commit("state:VA")
+
+    await follower.catch_up()
+
+    assert [(file.file, file.scopes) for file in wanted] == [(lost, told)]
+    follower.stop()
+
+
+@pytest.mark.parametrize("landed", ["nothing", "in_doubt", "no_outcome"])
+async def test_a_process_with_no_copy_drops_nothing_for_a_stopped_load_that_landed_nothing(
+    monkeypatch: pytest.MonkeyPatch, landed: str
+) -> None:
+    """Flips if a process with no copy (the hub, another pod) drops a stopped load's key prefixes from its
+    caches when the record says nothing of the load landed, so each key under them is read through from L3 again for a
+    load that changed no row; or if it stops dropping them for an outcome naming a COMMIT in doubt, or for none."""
+    registry = CollectionRegistry()
+    dropped: list[Sequence[Mapping[str, str]]] = []
+
+    async def drop_partitions(table: str, prefixes: Sequence[Mapping[str, str]], *, reason: str) -> None:
+        dropped.append(prefixes)
+
+    monkeypatch.setattr(registry, "drop_partitions", drop_partitions)
+    outcome = {"nothing": _NOTHING_LANDED, "in_doubt": {**_NOTHING_LANDED, "rows_in_doubt": 2}, "no_outcome": None}
+    await registry.apply_epoch_change(
+        EpochChange(
+            table=_TABLE,
+            token="inc:2",
+            whole_table=True,
+            prefixes=[{"state": "VA"}],
+            delta_file=f"{_TABLE}/stopped.arrow",
+            delta_file_unconfirmed=True,
+            unconfirmed_outcome=outcome[landed],
+        )
+    )
+    assert dropped == ([] if landed == "nothing" else [[{"state": "VA"}]])
+
+
+async def test_a_stopped_load_with_a_commit_in_doubt_is_still_confirmed_from_l3(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if an outcome naming rows in doubt (a COMMIT sent and failed, its rows in L3 or not) is confirmed without
+    reading L3: a row that landed would be missed by every copy."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    answers, folds = list[str](), _Confirmed()
+    world, writer_l3, _ = _intent_world(None, answers, folds)
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    sent = [_row("VA", 100, 1, "new", _LATER), _row("VA", 101, 2, "new", _LATER)]
+    file = _load_file(_volume, "doubt", sent)
+    l3.insert(sent)  # the COMMIT in doubt did land
+    await log.advance_with_change(
+        _TABLE,
+        None,
+        prefixes=[{"state": "VA"}],
+        unconfirmed_delta_file=file,
+        unconfirmed_outcome={**_NOTHING_LANDED, "rows_in_doubt": 2},
+    )
+    lock.commit("state:VA")
+
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    assert await follower.catch_up()
+
+    assert writer_l3.statements == 1, "the writer read the request's keys from L3 by key, once"
+    assert await _same_now(backend, l3), "the copy holds the rows that landed"
+
+
+# --- a restored change log's record (EpochChange.restored) where no writer's full can answer it ----------------------
+
+
+class _BracketsAsked(_Notes):
+    """:class:`_Notes`, keeping each bracket it was asked for."""
+
+    def __init__(self, keys: Sequence[tuple[str, ...]] = ()) -> None:
+        super().__init__(keys)
+        self.brackets: list[tuple[datetime, datetime]] = []
+
+    async def noted_keys(self, table: str, **kwargs: Any) -> NotedKeysPage:
+        self.brackets.append(kwargs["noted_between"])
+        return await super().noted_keys(table, **kwargs)
+
+
+#: the restored record's bracket start: the restore's floor, long before the copy's own point
+_RESTORE_FLOOR = datetime(2026, 11, 4, 1, 0, tzinfo=UTC)
+
+
+def _restored_record(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]) -> str:
+    """a restored log's record of the table, as a copy carried over to it walks it: a row written in L3 since the
+    restore's floor, the record keys unknown with the restore's bracket, no file, no scopes; its epoch."""
+    l3, log, _lock, _backend, _follower = world
+    l3.insert([_row("VA", 50, 500)])
+    log.count += 1
+    token = f"inc:{log.count}"
+    log.records[token] = EpochChange(
+        table=_TABLE, token=token, keys_unknown=True, noted_between=(_RESTORE_FLOOR, _LATER), restored=True
+    )
+    return token
+
+
+async def test_a_copy_of_a_table_not_in_delta_files_still_pages_a_restored_records_bracket() -> None:
+    """Flips if a copy of a table that does not opt in to delta files stops paging a restored record's bracket. It has
+    no writer's full to wait for, and dropping it would read the table whole from L3, so its paging stays as it was:
+    the bracket's keys read by key, the copy current. Reports opts every table its pods copy into delta files."""
+    notes = _BracketsAsked([("VA", "50")])
+    world = _world(delta_files=False, notes=notes)
+    await _warmed(world)
+    l3, _log, _lock, backend, follower = world
+    _restored_record(world)
+    assert await follower.catch_up()
+    assert notes.brackets == [(_RESTORE_FLOOR, _LATER)], "the restored record's bracket was not paged as before"
+    assert follower.status().behind == {}
+    assert await _same_now(backend, l3)
+
+
+async def test_a_delta_file_copy_not_started_from_the_volume_reads_a_restored_record_from_its_own_point() -> None:
+    """Flips if a copy of an opted-in table that does not start from the volume (no writer's full to wait for) pages a
+    restored record's bracket from the restore's floor, or stays behind on it: it reads the change notes from its own
+    last-current point (less the restore's margin), by key, and is current."""
+    notes = _BracketsAsked([("VA", "50")])
+    world = _world(notes=notes)
+    # the copy's last-current point is the clock a warm-up pass read, so it lies between these two reads; a bracket
+    # start within (latest - 11 min, earliest - 9 min] is therefore within (point - 11 min, point - 9 min]
+    earliest = datetime.now(UTC)
+    await _warmed(world)
+    latest = datetime.now(UTC)
+    l3, _log, _lock, backend, follower = world
+    _restored_record(world)
+    assert await follower.catch_up()
+    assert len(notes.brackets) == 1
+    since, _until = notes.brackets[0]
+    assert since > _RESTORE_FLOOR, "the restored record's bracket was paged from the restore's floor"
+    assert latest - timedelta(minutes=11) < since <= earliest - timedelta(minutes=9)
+    assert follower.status().behind == {}
+    assert await _same_now(backend, l3)
+
+
+# --- every change heard is held by file name; a write's states stay in their files (decision 58, 2026-12-07) ---------
+
+#: keys a commit of the held-by-file tests changes: the diagnosis's 100,000 a load (local run 16, 2026-12-07)
+_HELD_ROWS = 100_000
+
+
+def _commit_votes(world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower], volume: Path, n: int) -> str:
+    """the writer's commit ``n``: VA's ``_HELD_ROWS`` keys' votes set to ``n``, its file saved and L3 written before the
+    record, keys unknown (too many to list), as a bulk load's. Its file's name. A test's own setup, run on a thread."""
+    l3, log, _lock, _backend, _follower = world
+    rows = pa.table(
+        {
+            "state": pa.array(["VA"] * _HELD_ROWS, pa.string()),
+            "geo_id": pa.array(range(_HELD_ROWS), pa.int64()),
+            "votes": pa.repeat(pa.scalar(n, pa.int64()), _HELD_ROWS),
+            "note": pa.nulls(_HELD_ROWS, pa.string()),
+            "date_created": pa.nulls(_HELD_ROWS, pa.string()),
+        }
+    )
+    name = _save_arrow(volume, f"held{n}", rows, ["state", "geo_id", "votes"])
+    l3.db.execute(f"UPDATE {_TABLE} SET votes = ? WHERE state = 'VA' AND geo_id < ?", [n, _HELD_ROWS])  # noqa: S608
+    log.too_large(name, scopes=["state:VA"])
+    return name
+
+
+async def _held_world(volume: Path) -> tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower]:
+    """a copy current at L3's ``_HELD_ROWS`` rows of VA and none of IL."""
+    world = _world()
+    l3, log, _lock, _backend, follower = world
+    await asyncio.to_thread(_born, l3, log, [("VA", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    l3.statements = 0
+    return world
+
+
+#: the copy follower's holders of keys heard as Arrow (the process's memory report): heard, put back, parked behind a
+#: write, parked for a load's wait, and heard with no epoch behind the changes held by file name
+_KEY_HOLDERS = (
+    "copy_follower.heard",
+    "copy_follower.put_back",
+    "copy_follower.write_parked",
+    "copy_follower.light_parked",
+    "copy_follower.after_files",
+)
+
+
+def _report_holders() -> dict[str, Any]:
+    reporter = MemoryReporter("serving", read=lambda path: "", heap=lambda: None)
+    return dict(reporter.report().holders)
+
+
+async def _holders() -> dict[str, Any]:
+    """the process's holders as its memory report reads them now, off the loop as the reporter's thread does (no
+    /proc here: the holders alone)."""
+    return await asyncio.to_thread(_report_holders)
+
+
+async def _held_bytes(since: Mapping[str, Any]) -> int:
+    """the bytes the process's copy followers keep alive as keys heard, past what they held at ``since`` (an earlier
+    test's follower, never stopped, keeps what it held), as the memory report measures them."""
+    now = await _holders()
+    return sum(_bytes_of(now, name) - _bytes_of(since, name) for name in _KEY_HOLDERS)
+
+
+def _bytes_of(holders: Mapping[str, Any], name: str) -> int:
+    size = holders.get(name)
+    return 0 if size is None else size.nbytes or 0
+
+
+async def _until_current(follower: CopyFollower, passes: int = 40) -> None:
+    """catch up until nothing of the table is pending, the passes a backlog past the bound takes."""
+    for _ in range(passes):
+        await follower.catch_up()
+        await asyncio.sleep(0.02)  # a file waited for is looked for every poll
+        if not follower.status().pending and not follower.status().waiting_for_file:
+            return
+    raise AssertionError(f"still pending after {passes} passes: {follower.status()}")
+
+
+async def test_a_write_holding_every_state_keeps_the_changes_heard_in_their_files_and_no_key_in_memory(
+    _volume: Path,
+) -> None:
+    """Flips if a copy holds the keys it hears while a write in progress holds every state (local run 16, 2026-12-07:
+    the copy fell behind back-to-back LSF loads, each holding all 560 scopes, and every key heard and not applied stayed
+    in the serving process, put back after each take and parked behind each write, some 7.8M keys at 08:40 and 11.9M at
+    08:55; its large-block floor rose from 48 MiB to 861 MiB and the pod was killed for memory). Twenty commits of
+    100,000 keys heard over twenty passes under the write: the bytes held as keys stay what they were after the first,
+    the changes are held as one entry a commit, and none is read. Once the write ends the copy reads them a pass's bound
+    at a time and equals L3, with no L3 statement."""
+    since = await _holders()
+    world = await _held_world(_volume)
+    l3, log, lock, backend, follower = world
+    lock.held = frozenset({"state:VA", "state:IL"})
+    jobs = len(_WORKERS.jobs)
+    held: list[int] = []
+    for n in range(20):
+        await asyncio.to_thread(_commit_votes, world, _volume, 100 + n)
+        await follower.catch_up()
+        held.append(await _held_bytes(since))
+    assert held == [held[0]] * 20, f"the bytes held as keys grew with the commits heard: {held}"
+    assert held[0] == 0, f"a key was held while the write held its state: {held[0]} bytes"
+    assert follower.status().pending == {_TABLE: 20 * _HELD_ROWS}
+    assert follower.status().held_files == {_TABLE: 20}
+    assert "held_files_job" not in _WORKERS.jobs[jobs:], "a file of a held state was read to be put back"
+    assert all(row[2] == row[1] for row in _copy(backend) if row[0] == "VA"), "a held state was applied"
+    lock.held = None
+    lock.commit("state:VA")
+    await _until_current(follower)
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+    assert follower.status().held_files == {}
+
+
+async def test_changes_held_in_their_files_apply_in_epoch_order_once_the_write_ends(_volume: Path) -> None:
+    """Flips if the changes a write held in their files apply out of epoch order once it ends, or are held as keys
+    meanwhile: the first sets a key's votes, the second its note alone, so applying only the newest, or the two in the
+    wrong order, leaves a value L3 does not hold."""
+    since = await _holders()
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    lock.held = frozenset({"state:VA"})
+    first = _save(_volume, "w1", ("rows", [_row("VA", 1, 40, None, _LATER)], ["state", "geo_id", "votes"]))
+    l3.update(("VA", 1), votes=40)
+    log.commit([("VA", 1)], delta_file=first)
+    await follower.catch_up()
+    second = _save(_volume, "w2", ("rows", [_row("VA", 1, 0, "late", _LATER)], ["state", "geo_id", "note"]))
+    l3.update(("VA", 1), note="late")
+    log.commit([("VA", 1)], delta_file=second)
+    await follower.catch_up()
+    assert await _held_bytes(since) == 0, "a key of a held state was held as a key"
+    assert follower.status().held_files == {_TABLE: 2}
+    lock.held = None
+    lock.commit("state:VA")
+    assert await follower.catch_up()
+    with backend.read_snapshot() as cursor:
+        assert cursor.execute(
+            f"SELECT votes, note FROM {_TABLE} WHERE state = 'VA' AND geo_id = 1"  # noqa: S608
+        ).fetchone() == (40, "late")
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
+async def test_a_change_held_in_a_gone_file_stops_the_take_and_waits_for_the_file(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a change held by file name whose file is gone once the write ends is read around, read from L3, or
+    applied ahead of: the take stops at it, nothing newer of the table applies, and the table waits for the file
+    (decision 29); once the file is back every change applies in order, with no L3 statement."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    since = await _holders()
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    before = [row for row in _copy(backend) if row[0] == "VA"]
+    lock.held = frozenset({"state:VA"})
+    gone_rows = [_row("VA", 1, 41, None, _LATER)]
+    gone = _save(_volume, "w1", ("rows", gone_rows, ["state", "geo_id", "votes"]))
+    l3.update(("VA", 1), votes=41)
+    log.commit([("VA", 1)], delta_file=gone)
+    later = _save(_volume, "w2", ("rows", [_row("VA", 2, 42, None, _LATER)], ["state", "geo_id", "votes"]))
+    l3.update(("VA", 2), votes=42)
+    log.commit([("VA", 2)], delta_file=later)
+    await follower.catch_up()
+    assert await _held_bytes(since) == 0, "a key of a held state was held as a key"
+    (_volume / gone).unlink()
+    lock.held = None
+    lock.commit("state:VA")
+    await follower.catch_up()
+    assert gone in follower.status().waiting_for_file[_TABLE]
+    assert [row for row in _copy(backend) if row[0] == "VA"] == before, "a change was applied past a gone file"
+    assert _save(_volume, "w1", ("rows", gone_rows, ["state", "geo_id", "votes"])) == gone
+    await _until_current(follower)
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
+def _held_gauge() -> float:
+    return REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _TABLE}) or 0.0
+
+
+async def test_the_held_cap_trips_on_keys_heard_in_a_wait_and_never_on_the_backlog_held_by_file_name(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the changes held by file name count toward HELD_WHILE_WAITING_CAP before a wait began, if keys heard
+    in a wait stop counting toward it, or if any of them is held as a key: 600,000 keys held in their files under a
+    write, then a wait for IL's gone file begins (it holds the whole table) and 100,000 keys are heard: the cap counts
+    100,000 and does not trip; 500,000 more: it counts 600,000, past the cap (no full to wait for here: it says so and
+    keeps holding). No key is held as a key throughout."""
+    since = await _holders()
+    world = await _held_world(_volume)
+    l3, log, lock, backend, follower = world
+    lock.held = frozenset({"state:VA"})
+    for n in range(6):
+        await asyncio.to_thread(_commit_votes, world, _volume, 200 + n)
+        await follower.catch_up()
+    assert follower.status().pending == {_TABLE: 600_000}
+    gone = _save(_volume, "il", ("rows", [_row("IL", 1, 1, None, _LATER)], ["state", "geo_id", "votes"]))
+    (_volume / gone).unlink()
+    log.commit([("IL", 1)], delta_file=gone)
+    await follower.catch_up()
+    assert gone in follower.status().waiting_for_file[_TABLE]
+    caplog.set_level(logging.WARNING, logger=copy_follower.__name__)
+    await asyncio.to_thread(_commit_votes, world, _volume, 300)
+    await follower.catch_up()
+    assert _held_gauge() == 100_000, "the backlog held before the wait counted toward the cap"
+    assert not [r for r in caplog.records if "past its cap" in r.getMessage()]
+    assert await _held_bytes(since) == 0
+    for n in range(5):
+        await asyncio.to_thread(_commit_votes, world, _volume, 301 + n)
+        await follower.catch_up()
+        assert await _held_bytes(since) == 0, "a key heard in the wait was held as a key"
+    assert _held_gauge() == 600_000 > copy_follower.HELD_WHILE_WAITING_CAP, "keys heard in a wait stopped counting"
+    assert [r for r in caplog.records if "past its cap" in r.getMessage()], "the cap's trip was not said"
+    assert l3.statements == 0
+
+
+# --- the version on every change held (order B3 of design-copy-applies-finished-loads-under-a-write) -------------------
+
+
+class _ReadCountedLog(_Log):
+    """the log, counting every read of it: each record read by epoch (``change``) and each walk (``changes_after``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.change_reads = 0
+        self.walks = 0
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        self.change_reads += 1
+        return await super().change(table_name, token)
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.walks += 1
+        return await super().changes_after(table_name, after, upto)
+
+
+def _counted_world(
+    registry: CollectionRegistry | None = None,
+) -> tuple[tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower], _ReadCountedLog]:
+    """:func:`_world`, its log counting its reads; and that log."""
+    log = _ReadCountedLog()
+    return _world(registry=registry, log=log), log
+
+
+def _write(version: int, label: str) -> str:
+    """a write id naming its write's version, as a writer of decision 53 names its file."""
+    return delta_files.versioned_write_id(version, f"b3{label}")
+
+
+def _pass_pending(caplog: pytest.LogCaptureFixture) -> dict[str, Any]:
+    """the table's entry of what the last pass line says is left pending."""
+    lines = [record for record in caplog.records if isinstance(getattr(record, "extra_data", None), dict)]
+    pending = [record.extra_data["pending"] for record in lines if "pending" in record.extra_data]  # type: ignore[attr-defined]
+    assert pending, "no pass said what it left pending"
+    return dict(pending[-1].get(_TABLE, {}))
+
+
+async def _pass_beside(
+    world: tuple[_L3, _Log, _Scopes, DuckDBBackend, CopyFollower],
+    volume: Path,
+    caplog: pytest.LogCaptureFixture,
+    version: int,
+) -> dict[str, Any]:
+    """a commit of IL, a state no write holds, and the passes that apply it beside what is held: the pass line says
+    what is left pending (a pass that applies nothing says nothing of it)."""
+    l3, log, _lock, _backend, follower = world
+    il = _save(volume, _write(version, "il"), ("rows", [_row("IL", 3, 90, None, _LATER)], ["state", "geo_id", "votes"]))
+    l3.update(("IL", 3), votes=90)
+    log.commit([("IL", 3)], delta_file=il)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=copy_follower.__name__):
+        await follower.catch_up()
+        await follower.catch_up()
+    return _pass_pending(caplog)
+
+
+async def test_each_change_held_carries_its_writes_version_with_no_extra_read_of_the_log(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a change a copy holds by file name does not carry the write version its file's name names (order B3:
+    a pass judges a held change finished by it), or if knowing it costs a read of the log: three commits under a write
+    holding their state are held, the pass says the versions they hold (oldest and newest) and none without one, and
+    the log is read exactly as often as for the same commits with files of the older name (no version), with no record
+    read by epoch while the write holds them. Once the write ends they apply as before, with no L3 statement."""
+    counts: dict[str, tuple[int, int]] = {}
+    for kind in ("versioned", "older"):
+        world, log = _counted_world()
+        l3, _, lock, backend, follower = world
+        await _warmed(world)
+        lock.held = frozenset({"state:VA"})
+        log.change_reads, log.walks = 0, 0
+        for at, version in enumerate((41, 43, 47)):
+            write = _write(version, f"{kind}{at}") if kind == "versioned" else f"{kind}{at}"
+            file = _save(
+                _volume, write, ("rows", [_row("VA", at, 100 + at, None, _LATER)], ["state", "geo_id", "votes"])
+            )
+            l3.update(("VA", at), votes=100 + at)
+            log.commit([("VA", at)], delta_file=file)
+            await follower.catch_up()
+        pending = await _pass_beside(world, _volume, caplog, 49)
+        counts[kind] = (log.change_reads, log.walks)
+        assert follower.status().held_files == {_TABLE: 3}
+        if kind == "versioned":
+            assert pending.get("file_versions") == [41, 47], f"the changes held lost their versions: {pending}"
+            assert "files_no_version" not in pending
+        else:
+            assert "file_versions" not in pending, "a file of the older name was given a version"
+            assert pending.get("files_no_version") == 3
+        lock.held = None
+        lock.commit("state:VA")
+        await _until_current(follower)
+        assert await _same_now(backend, l3)
+        assert l3.statements == 0
+    # the same reads as the files of the older name: no read for a version, none of a change the write holds. (5, 4)
+    # since a pass hands the records its take read to its merge (one read of the log a pass); (6, 4) before, when the
+    # merge read the same records again
+    assert counts["versioned"] == counts["older"] == (5, 4), f"knowing the versions read the log more: {counts}"
+
+
+async def test_an_older_writers_record_naming_no_file_is_held_with_no_version_and_still_applies(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a record naming no file (a writer before delta files, mid-roll) is given a version, made up from
+    anything (its epoch, a read), or stops applying: held under the write with no version, said so by the pass, and
+    applied once the write ends, the copy then equal to L3."""
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    lock.held = frozenset({"state:VA"})
+    l3.update(("VA", 1), votes=77)
+    log.commit([("VA", 1)])
+    await follower.catch_up()
+    pending = await _pass_beside(world, _volume, caplog, 81)
+    assert follower.status().held_files == {_TABLE: 1}
+    assert pending.get("files_no_version") == 1 and "file_versions" not in pending
+    lock.held = None
+    lock.commit("state:VA")
+    await _until_current(follower)
+    assert await _same_now(backend, l3)
+
+
+async def test_a_change_heard_by_broadcast_learns_its_version_from_the_record_its_take_reads(
+    _volume: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a change heard with no file named (a peer's broadcast: the registry reads no record for it) never
+    carries its version, or learns it by a read of its own: the pass that reads its record to take it (option A's one
+    read) keeps the version on what it leaves held. Its keys name VA and IL; a write holds VA: IL is taken, VA stays
+    held, with the version its record's file names, and the log is read no more than before (the walk's read and the
+    take's)."""
+    bus = FakeNatsClient()
+    registry = CollectionRegistry()
+    world, log = _counted_world(registry)
+    l3, _, lock, backend, follower = world
+    await _warmed(world)
+    await registry.start_invalidation_listener(bus)
+    try:
+        lock.held = frozenset({"state:VA"})
+        rows = [_row("VA", 2, 52, None, _LATER), _row("IL", 2, 62, None, _LATER)]
+        file = _save(_volume, _write(52, "bc"), ("rows", rows, ["state", "geo_id", "votes"]))
+        l3.update(("VA", 2), votes=52)
+        l3.update(("IL", 2), votes=62)
+        token = log.commit([("VA", 2), ("IL", 2)], delta_file=file)
+        sender = CollectionRegistry()
+        await sender.publish_invalidations(
+            bus, _TABLE, invalidation_batches([("VA", "2"), ("IL", "2")]), generation=token, bump_rows=2
+        )
+        log.change_reads = 0
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=copy_follower.__name__):
+            await follower.catch_up()
+            await follower.catch_up()
+        pending = _pass_pending(caplog)
+        assert follower.status().held_files == {_TABLE: 1}
+        assert pending.get("file_versions") == [52, 52], f"the change left held did not learn its version: {pending}"
+        # the take reads the record once and hands it to the merge, which read it again before a pass kept its
+        # records in hand (2 then): no read for the version, none of its own
+        assert log.change_reads == 1, f"the version was read apart from the take's one read: {log.change_reads}"
+        with backend.read_snapshot() as cursor:
+            assert cursor.execute(
+                f"SELECT votes FROM {_TABLE} WHERE state = 'IL' AND geo_id = 2"  # noqa: S608
+            ).fetchone() == (62,)
+        lock.held = None
+        lock.commit("state:VA")
+        await _until_current(follower)
+        assert await _same_now(backend, l3)
+    finally:
+        await registry.stop_invalidation_listener()

@@ -104,6 +104,7 @@ __all__ = [
     "KeyTooWide",
     "declared_key",
     "any_rows",
+    "copy_keyed_batch",
     "key_batch_for",
     "read_joined",
     "read_keyed",
@@ -605,6 +606,7 @@ async def read_keyed_arrow(
     columns: Sequence[str | Selected] | None = None,
     where: Sequence[Fragment] = (),
     with_gone: bool = False,
+    index: str | None = None,
 ) -> list[Any]:
     """:func:`read_keyed`, each statement's answer one Arrow table: the same statements, the rows never Python
     objects (the rail's proxy parses its reply off the interpreter lock).
@@ -632,9 +634,14 @@ async def read_keyed_arrow(
         version and gone marker, a stamped one's gone rows too. Quiet-time cleanup alone, which reads the versions it
         removes (:mod:`~threetears.core.collections.quiet_cleanup`); every other read sees live rows alone
     :ptype with_gone: bool
+    :param index: the index the table is read by, named to YugabyteDB's planner beside the join hint
+        (:func:`~threetears.interfaces.keyed.keys.index_scan_hint`; PostgreSQL reads it as a comment); None leaves it
+        the planner's choice. With ``with_gone`` alone (a versioned table's newest versions carry no hint): quiet
+        cleanup's read of a page's versions by the primary key
+    :ptype index: str | None
     :return: one ``pyarrow.Table`` a statement, in the order read
     :rtype: list[pyarrow.Table]
-    :raises ValueError: as :func:`read_keyed`
+    :raises ValueError: as :func:`read_keyed`, or for an ``index`` named on a versioned table's newest versions
     :raises KeyTooWide: when one key alone reaches ``row_cap``
     """
     binder = binder_for(conn, keys)
@@ -650,6 +657,7 @@ async def read_keyed_arrow(
         tuple(where) if with_gone else live_only(conn, table, where),
         binder,
         newest,
+        index,
     )
     natively = binds_native_arrays(conn)
     # asked only where it changes the statement, as read_keyed asks it
@@ -691,6 +699,86 @@ async def read_keyed_arrow(
         if sizing is not None:
             sizing.read(len(chunk[0]), versions)
     return tables
+
+
+async def copy_keyed_batch(
+    conn: Any,
+    table: str,
+    *,
+    keys: KeyBatch,
+    columns: Sequence[str | Selected],
+    by: Mapping[str, Any] | None = None,
+    where: Sequence[Fragment] = (),
+    force_quote: Sequence[str] = (),
+    batch: int | None = None,
+    with_gone: bool = False,
+) -> bytes:
+    """the rows of ``table`` the keys name (within ``by``) as PostgreSQL ``COPY`` CSV text (no header), ``batch`` keys
+    a statement: :func:`read_keyed`'s statements, each run as a ``COPY`` and its text joined, never a row decoded here.
+
+    The keyed sibling of :func:`~threetears.core.keyed.copy_keyed` (which copies the rows one ``by`` prefix names), for
+    a pass that holds its keys as Arrow columns (tens of thousands of ids) and parses the answer where it judges it
+    (``pyarrow.csv`` in a worker process). A key column arriving as an Arrow array is bound in Arrow
+    (:mod:`threetears.core.keyed.binding`): ONE text a column a statement, its distinct keys found by Arrow's kernels
+    (in a worker process past :data:`~threetears.core.keyed.binding._INLINE_DISTINCT_KEYS` keys), never a Python object
+    a key. A plain column binds as :func:`read_keyed` binds it. A ``NULL`` is an unquoted empty field; ``force_quote``
+    columns are quoted always. The text is each statement's in turn, rows in no promised order. asyncpg only
+    (``copy_from_query``).
+
+    WHY not ``copy_keyed(by={"id": AnyOf(arrow_ids)})``: a set filter binds its values as one list
+    (``by_conditions``: ``list(values)``), so an Arrow array there is a Python object a key, never chunked, and not a
+    value asyncpg encodes.
+
+    :param conn: an asyncpg connection or pool
+    :ptype conn: Any
+    :param table: the table, a TRUSTED identifier
+    :ptype table: str
+    :param keys: the keys, a leading part of the table's key (or of an index declared for the caller's read)
+    :ptype keys: KeyBatch
+    :param columns: the columns, TRUSTED identifiers, or :class:`~threetears.core.keyed.Selected` expressions under
+        their names (a time as its UTC text)
+    :ptype columns: Sequence[str | Selected]
+    :param by: columns pinned beside the keys (a tenant, a status), each a value or an
+        :class:`~threetears.core.keyed.AnyOf`
+    :ptype by: Mapping[str, Any] | None
+    :param where: filters beside the key, as :func:`read_keyed` takes them
+    :ptype where: Sequence[Fragment]
+    :param force_quote: the columns (by their names) always quoted
+    :ptype force_quote: Sequence[str]
+    :param batch: the most keys a statement names; None: :func:`key_batch_for` the connection
+    :ptype batch: int | None
+    :param with_gone: read the table as stored, as ``copy_keyed(with_gone=True)`` does; every other read sees live
+        rows alone (a stamped table's live guard beside ``where``)
+    :ptype with_gone: bool
+    :return: the text, a line per row; empty for no keys (no statement sent)
+    :rtype: bytes
+    :raises ValueError: when no column is named, ``batch`` is under one, a key does not match the columns, or the
+        table is versioned and read live (its newest versions are read by :func:`read_keyed_arrow`, which sizes each
+        batch by the versions it read)
+    """
+    newest = None if with_gone else newest_of(conn, table)
+    if newest is not None:
+        raise ValueError(
+            f"{table} is versioned: a keyed COPY reads rows as stored; read its newest versions with read_keyed_arrow"
+        )
+    binder = binder_for(conn, keys)
+    statement = keyed_read_statement(
+        table, columns, keys, by or {}, None, tuple(where) if with_gone else live_only(conn, table, where), binder
+    )
+    natively = binds_native_arrays(conn)
+    # asked only where it changes the statement (a batch of several key columns: its bounds, PostgreSQL's alone)
+    yugabyte = len(keys.columns) > 1 and not keys.as_list and await reads_yugabyte(conn)
+    texts: list[bytes] = []
+
+    async def sink(text: bytes) -> None:
+        texts.append(text)
+
+    options: dict[str, Any] = {"force_quote": list(force_quote)} if force_quote else {}
+    asked = key_batch_for(conn) if batch is None else batch
+    for chunk in await key_chunks_off_loop(keys, asked, binder):
+        sql, params = statement.render(chunk, natively, yugabyte)
+        await conn.copy_from_query(sql, *params, output=sink, format="csv", **options)
+    return b"".join(texts)
 
 
 async def read_joined(

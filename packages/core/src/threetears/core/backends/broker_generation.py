@@ -71,8 +71,13 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, Final, Protocol, TypedDict, runtime_checkable
 
+from threetears.core.backends.protocol import LoadAnswer, LoadOutcome
 from threetears.core.ddl.row_epoch import UntouchedScopesError
-from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationNotCommittedError,
+    GenerationUnavailableError,
+)
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.observe import BuildOnce, get_logger
 
@@ -419,19 +424,21 @@ def named_unconfirmed_delta_files() -> dict[str, str]:
 
 
 #: where an ``l3.load_files`` request made in this context notes the broker's answer: the rows the broker says it
-#: committed, success or failure (:func:`collecting_load_answers`); None when nothing collects them
-_LOAD_ANSWERS: ContextVar[list[int] | None] = ContextVar("threetears_load_answers", default=None)
+#: committed, each file's, and the stopped load's outcome, success or failure (:func:`collecting_load_answers`); None
+#: when nothing collects them
+_LOAD_ANSWERS: ContextVar[list[LoadAnswer] | None] = ContextVar("threetears_load_answers", default=None)
 
 
 @contextmanager
-def collecting_load_answers(into: list[int]) -> Iterator[None]:
-    """collect into ``into`` the rows the broker answered it committed, for each ``l3.load_files`` request made inside
-    this block, success or failure (:func:`note_load_answer`). How a pod tells a request the broker answered (it owns
-    the request's epoch record: one naming the file unconfirmed when rows committed, none when none did) from one that
-    had no answer (a cancel, a lost reply). ``into`` is the caller's own, local to the one request.
+def collecting_load_answers(into: list[LoadAnswer]) -> Iterator[None]:
+    """collect into ``into`` the broker's answer to each ``l3.load_files`` request made inside this block, success or
+    failure (:func:`note_load_answer`). How a pod tells a request the broker answered (it owns the request's epoch
+    record: one naming the file unconfirmed when rows committed or may have, none when none did) from one that had no
+    answer (a cancel, a lost reply), and, from a broker that names it, exactly what of a stopped request landed. ``into``
+    is the caller's own, local to the one request.
 
-    :param into: the rows each answer named, appended as answers arrive
-    :ptype into: list[int]
+    :param into: each answer, appended as answers arrive
+    :ptype into: list[LoadAnswer]
     :return: a context in which answers are collected
     :rtype: Iterator[None]
     """
@@ -442,17 +449,21 @@ def collecting_load_answers(into: list[int]) -> Iterator[None]:
         _LOAD_ANSWERS.reset(token)
 
 
-def note_load_answer(rows: int) -> None:
+def note_load_answer(rows: int, *, files: tuple[int, ...] | None = None, outcome: LoadOutcome | None = None) -> None:
     """note the broker's answer to an ``l3.load_files`` request, where this context collects them; nothing otherwise.
 
     :param rows: the rows the answer says the broker committed
     :ptype rows: int
+    :param files: each file's committed rows, in request order; None when the answer named none
+    :ptype files: tuple[int, ...] | None
+    :param outcome: a stopped load's outcome, from a broker that names it; None when it names none
+    :ptype outcome: LoadOutcome | None
     :return: nothing
     :rtype: None
     """
     into = _LOAD_ANSWERS.get()
     if into is not None:
-        into.append(rows)
+        into.append(LoadAnswer(rows=rows, files=files, outcome=outcome))
 
 
 #: the scopes the commit being made in this context touched (:func:`naming_commit_scopes`)
@@ -1197,9 +1208,10 @@ def _take_committed_generation(table_name: str) -> str | None:
         the table's class switched on yet)
     :rtype: str | None
     :raises GenerationNotCommittedError: when the task's last commit landed nothing
-    :raises GenerationUnavailableError: when the broker reported it could not advance the table, or
-        named generations and none for it, or nothing this task committed wrote anything; or when
-        the commit's token was already handed to an advance
+    :raises CommittedEpochHeldError: when the broker reported the write committed and it could not advance the
+        table: the hub's ledger holds that advance
+    :raises GenerationUnavailableError: when the broker named generations and none for it, or nothing this task
+        committed wrote anything; or when the commit's token was already handed to an advance
     """
     held = _COMMITTED.get()
     if held is not None:
@@ -1215,7 +1227,16 @@ def _take_committed_generation(table_name: str) -> str | None:
             return token
         failure = held.failed.get(table_name)
         if failure is not None:
-            raise GenerationUnavailableError(failure)
+            # the reply was a success naming the table failed, which the hub stamps only on a commit that landed
+            # (proxy _GenerationReplyFields.stamp), and the hub's own advance_recording handed that failed advance to
+            # the HUB's ledger, whose backstop lands it. Said by the type, so a caller does not read a write that
+            # landed as one that failed and send it again (a load's delete failed every minute on exactly this, its
+            # rows long in L3). The pod holds nothing: it cannot write the epoch bucket, so no entry of its own
+            raise CommittedEpochHeldError(
+                f"{failure} (the write committed; the hub holds its epoch advance of {table_name!r} for retry)",
+                table=table_name,
+                entry=None,
+            )
         if held.not_committed is not None:
             raise GenerationNotCommittedError(
                 f"no write generation for {table_name!r}: {held.not_committed}, so nothing it wrote landed"
@@ -1355,7 +1376,8 @@ class BrokerGenerationSource:
             carried no generations field at all, because the broker advanced nothing
         :rtype: str | None
         :raises GenerationNotCommittedError: when the task's last commit landed nothing
-        :raises GenerationUnavailableError: when the broker reported it could not advance the
-            table, or named generations and none for it
+        :raises CommittedEpochHeldError: when the broker reported the write committed and it could not advance the
+            table: the hub's ledger holds that advance
+        :raises GenerationUnavailableError: when the broker named generations and none for it
         """
         return _take_committed_generation(table_name)

@@ -23,6 +23,7 @@ from pydantic import SecretStr
 from threetears.datasources.drivers.sql_fragments import build_filter
 from threetears.datasources.export import DEFAULT_ROLE, ExportConfig, ExportRefusedError, redshift_unload_statement
 from threetears.datasources.export_read import ExportNotDeletedError, IncompleteExportError, export_select
+from threetears.datasources import partitioned_export
 from threetears.datasources.partitioned_export import export_partitions
 from threetears.datasources.query_client import (
     DatasourceExportRequest,
@@ -56,16 +57,16 @@ class _Store:
         yield self.objects[key]
 
 
-def _export(parts: dict[str, list[list[dict[str, Any]]]]) -> dict[str, bytes]:
+def _export(parts: dict[str, list[list[dict[str, Any]]]], prefix: str = _PREFIX) -> dict[str, bytes]:
     """a partitioned export: each part's files in its own directory, with a verbose manifest."""
     objects: dict[str, bytes] = {}
     entries = []
     for state, files in parts.items():
         for index, rows in enumerate(files):
-            key = f"{_PREFIX}join_state_code={state}/000{index}_part_00.parquet"
+            key = f"{prefix}join_state_code={state}/000{index}_part_00.parquet"
             objects[key] = _parquet(rows)
             entries.append({"url": f"s3://{_BUCKET}/{key}", "meta": {"record_count": len(rows)}})
-    objects[f"{_PREFIX}manifest"] = json.dumps({"entries": entries}).encode()
+    objects[f"{prefix}manifest"] = json.dumps({"entries": entries}).encode()
     return objects
 
 
@@ -86,16 +87,21 @@ class _Client:
 
     result_fields: dict[str, Any] = {}
     delete_fails: bool = False
+    #: the rows each export after the first writes (an export of the parts that moved), in order
+    later_rows: list[int] = []
 
     async def export(
         self, datasource_name: str, select: str, *, destination: str, partition_by: str | None = None
     ) -> Any:
+        exported = sum(1 for kind, _ in self.asked if kind == "export")
         self.asked.append(("export", (select, destination, partition_by)))
+        # the hub writes each export under its own destination
+        prefix = f"exports/reports-warehouse/{destination}/"
         fields = {
-            "row_count": self._row_count,
+            "row_count": self._row_count if not exported else self.later_rows[exported - 1],
             "bucket": _BUCKET,
-            "object_prefix": _PREFIX,
-            "manifest_path": f"{_PREFIX}manifest",
+            "object_prefix": prefix,
+            "manifest_path": f"{prefix}manifest",
         }
         return DatasourceExportResult(**{**fields, **self.result_fields})
 
@@ -154,14 +160,100 @@ async def test_parts_asked_for_are_exported_alone_and_one_now_empty_comes_back_e
     assert client.asked[0][1]["where_in"] == {"join_state_code": ["TX", "WY"]}
 
 
+@pytest.fixture
+def waits(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """the waits asked before a moved part is exported again, by the export that found it moved; none slept."""
+    asked: list[int] = []
+
+    async def wait(attempt: int) -> None:
+        asked.append(attempt)
+
+    monkeypatch.setattr(partitioned_export, "before_reading_again", wait)
+    return asked
+
+
 @pytest.mark.asyncio
-async def test_a_part_that_moved_during_the_export_is_refused_before_any_part_is_handed_back() -> None:
-    client = _Client([{"DE": _fp(2), "TX": _fp(3)}, {"DE": _fp(2), "TX": _fp(3, "moved")}], row_count=5)
+async def test_a_part_that_moved_during_every_export_is_refused_before_any_part_is_handed_back(
+    waits: list[int],
+) -> None:
+    client = _Client(
+        [
+            {"DE": _fp(2), "TX": _fp(3)},
+            {"DE": _fp(2), "TX": _fp(3, "moved")},
+            {"TX": _fp(3, "moved again")},
+            {"TX": _fp(3, "moved a third time")},
+        ],
+        row_count=5,
+    )
+    client.later_rows = [0, 0]
     store = _Store(_export({"TX": [_rows("TX", 3)], "DE": [_rows("DE", 2)]}))
 
     with pytest.raises(IncompleteExportError, match="changed while they were exported"):
         await _read(client, store)
-    assert client.deleted == [_DESTINATION], "a refused export outlived its load"
+    # the first export and two of TX alone, every one deleted
+    assert client.deleted == [_DESTINATION, f"{_DESTINATION}-again2", f"{_DESTINATION}-again3"], (
+        "a refused export outlived its load"
+    )
+    assert waits == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_part_that_moved_during_the_export_is_exported_again_alone_and_the_rest_kept(
+    waits: list[int],
+) -> None:
+    """Flips if one moved part refuses the whole export, or has the parts that held still exported again."""
+    client = _Client(
+        [
+            {"DE": _fp(2), "TX": _fp(3)},
+            {"DE": _fp(2), "TX": _fp(4, "moved")},
+            {"TX": _fp(4, "moved")},
+        ],
+        row_count=5,
+    )
+    client.later_rows = [4]
+    objects = _export({"TX": [_rows("TX", 3)], "DE": [_rows("DE", 2)]})
+    objects.update(_export({"TX": [_rows("TX", 4)]}, prefix=f"exports/reports-warehouse/{_DESTINATION}-again2/"))
+
+    read = await _read(client, _Store(objects))
+
+    assert [(part, len(rows)) for part, rows in read] == [("DE", 2), ("TX", 4)]
+    exported = [args for kind, args in client.asked if kind == "export"]
+    assert len(exported) == 2
+    assert exported[1][0].endswith("WHERE join_state_code IN ('TX')"), "the re-export was not of the moved part alone"
+    assert exported[1][1] == f"{_DESTINATION}-again2"
+    assert client.deleted == [_DESTINATION, f"{_DESTINATION}-again2"]
+    assert waits == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_fails_still_has_every_later_export_deleted_and_is_the_failure_raised(
+    waits: list[int],
+) -> None:
+    """Flips if one failed delete leaves a later export in the bucket, or a later failure hides the first."""
+
+    class _EveryDeleteFails(_Client):
+        async def delete_export(self, datasource_name: str, *, destination: str) -> int:
+            self.deleted.append(destination)
+            raise RuntimeError(f"the bucket refused the delete of {destination}")
+
+    client = _EveryDeleteFails(
+        [
+            {"DE": _fp(2), "TX": _fp(3)},
+            {"DE": _fp(2), "TX": _fp(4, "moved")},
+            {"TX": _fp(4, "moved")},
+        ],
+        row_count=5,
+    )
+    client.later_rows = [4]
+    objects = _export({"TX": [_rows("TX", 3)], "DE": [_rows("DE", 2)]})
+    objects.update(_export({"TX": [_rows("TX", 4)]}, prefix=f"exports/reports-warehouse/{_DESTINATION}-again2/"))
+
+    with pytest.raises(ExportNotDeletedError) as raised:
+        await _read(client, _Store(objects))
+
+    assert client.deleted == [_DESTINATION, f"{_DESTINATION}-again2"], "a later export outlived a failed delete"
+    assert str(raised.value).endswith(f"the delete of {_DESTINATION}"), "a later failure hid the first"
+    assert waits == [1]
 
 
 @pytest.mark.asyncio

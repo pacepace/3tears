@@ -21,7 +21,7 @@ from threetears.core.collections.copy_parts import (
 from threetears.core.shared_arrow import (
     Parts,
     SharedArrowStore,
-    TableParts,
+    TablePartFiles,
     VersionFile,
     parts_apart,
     table_parts,
@@ -74,18 +74,18 @@ def test_parts_apart_names_only_what_a_change_rewrote(store: SharedArrowStore) -
     assert sorted(dropped.parts) == ["NC", "VA"]
     # the same version against itself: nothing apart
     same_now, same_before = parts_apart(now, now)
-    assert same_now == TableParts() and same_before == TableParts()
+    assert same_now == TablePartFiles() and same_before == TablePartFiles()
 
 
 def test_parts_apart_of_a_table_written_whole_and_of_none() -> None:
-    old = TableParts(whole=VersionFile(Path("/s/parts/a/marks.arrow"), 10))
-    new = TableParts(whole=VersionFile(Path("/s/parts/b/marks.arrow"), 12))
+    old = TablePartFiles(whole=VersionFile(Path("/s/parts/a/marks.arrow"), 10))
+    new = TablePartFiles(whole=VersionFile(Path("/s/parts/b/marks.arrow"), 12))
     added, dropped = parts_apart(new, old)
     assert added.whole == new.whole and dropped.whole == old.whole
-    assert parts_apart(new, new) == (TableParts(), TableParts())
+    assert parts_apart(new, new) == (TablePartFiles(), TablePartFiles())
     # a table the older version lacked is all added; none on either side, nothing apart
-    assert parts_apart(new, None) == (TableParts(whole=new.whole), TableParts())
-    assert parts_apart(None, None) == (TableParts(), TableParts())
+    assert parts_apart(new, None) == (TablePartFiles(whole=new.whole), TablePartFiles())
+    assert parts_apart(None, None) == (TablePartFiles(), TablePartFiles())
 
 
 def test_names_that_are_not_a_tables_file_are_left_out() -> None:

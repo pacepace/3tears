@@ -59,6 +59,7 @@ __all__ = [
     "checked_prefixes",
     "decimal_texts",
     "distinct_keys",
+    "distinct_rows",
     "greatest_at_keys",
     "greatest_rows",
     "key_codes",
@@ -68,6 +69,7 @@ __all__ = [
     "prefix_rows",
     "prefix_table_schema",
     "prefix_widths",
+    "repeats_a_key",
     "rows_at_keys",
     "rows_at_prefixes",
     "rows_named",
@@ -256,6 +258,50 @@ def last_rows(rows: pa.Table, key: Sequence[str]) -> np.ndarray:
     _, first_reversed = np.unique(codes[::-1], return_index=True)
     kept: np.ndarray = np.sort(rows.num_rows - 1 - first_reversed).astype(np.int64, copy=False)
     return kept
+
+
+def repeats_a_key(rows: pa.Table, key: Sequence[str]) -> bool:
+    """whether two of ``rows`` hold the same key: a write's check that it names each key once, made on the key's codes
+    (:func:`key_codes`), never a Python value a row. A null is a value of its own, two nulls the same key, as a Python
+    set of the keys judged it.
+
+    :param rows: the rows
+    :ptype rows: pa.Table
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :return: whether a key repeats
+    :rtype: bool
+    """
+    if rows.num_rows < 2:
+        return False
+    (codes,) = key_codes([rows], key)
+    return bool(int(np.unique(codes).size) != int(rows.num_rows))
+
+
+def distinct_rows(rows: pa.Table, columns: Sequence[str]) -> tuple[pa.Table, np.ndarray]:
+    """each distinct combination of ``columns``' values ``rows`` hold, once, in the order each first appears, and each
+    row's place among them: what a caller turns into Python once a distinct value (a write's scopes, say) and lays out
+    a row at a time by place, never a Python value a row. A null is a value of its own (:func:`key_codes`).
+
+    :param rows: the rows
+    :ptype rows: pa.Table
+    :param columns: the columns, at least one
+    :ptype columns: Sequence[str]
+    :return: the distinct combinations (``columns``' columns), and each row's place among them, a row's at its row
+        number
+    :rtype: tuple[pa.Table, np.ndarray]
+    """
+    selected = rows.select(list(columns))
+    if not rows.num_rows:
+        return selected, np.empty(0, dtype=np.int64)
+    (codes,) = key_codes([rows], columns)
+    _, first, inverse = np.unique(codes, return_index=True, return_inverse=True)
+    # np.unique orders them by code: renumbered in the order each first appears
+    order = np.argsort(first, kind="stable")
+    rank = np.empty(order.size, dtype=np.int64)
+    rank[order] = np.arange(order.size, dtype=np.int64)
+    places: np.ndarray = rank[np.asarray(inverse).reshape(-1)]
+    return selected.take(pa.array(first[order])), places
 
 
 def greatest_rows(rows: pa.Table, key: Sequence[str], values: pa.Array | pa.ChunkedArray) -> np.ndarray:

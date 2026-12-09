@@ -314,7 +314,8 @@ The unit suite is two testament suites, `default` and `loop_timing` (the event l
 tests, one batch a runner: `testament run --suite loop_timing`); the areas divide both.
 A test belongs in `loop_timing` when its verdict rests on this host's time: a `HostTicker`, a loop turn bound by
 `turn_holds()`, a loop hold bound by `cpu_gaps_while()`, a best-of-N by `best_seconds()`, a CPU bound by `best_cpu_seconds()` on a real clock, the process tree's CPU by
-`best_tree_cpu_interleaved()` on a real clock, or a hand-timed ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
+`best_tree_cpu_interleaved()` on a real clock, a loop-lateness baseline by `bare_loop_lateness_beside()`, or a hand-timed
+ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
 of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
 (`tests/timing_suite.py`).
 

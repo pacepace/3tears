@@ -17,7 +17,7 @@ and the flags as numpy ``bool`` bytes. Each ``*_job`` is the worker's entry; its
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, NamedTuple
@@ -31,12 +31,18 @@ from threetears.core.collections.delta_files import (
     HeldDeltaRows,
     joined_key_texts,
     key_text_table,
+    keys_lacking,
+    read_delta_file_key_scopes,
+    read_delta_file_keys,
+    read_delta_file_states,
     read_delta_table,
     read_delta_table_checked,
 )
+from threetears.core.collections.copy_rail import rail_typed
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, epoch_wall_ms
 from threetears.core.frozen_state import EMPTY
+from threetears.core.shared_arrow import PiecedSlot, read_version
 from threetears.core.utils.cpu_quota import bound_native_threads
 
 try:
@@ -50,8 +56,10 @@ try:
         PREFIX_WIDTH,
         canonical_texts,
         distinct_keys,
+        last_rows,
         greatest_at_keys,
         key_codes,
+        rows_found,
         rows_named,
         stored_instants,
     )
@@ -66,11 +74,17 @@ __all__ = [
     "record_fill",
     "record_probes",
     "record_rows",
+    "held_files_job",
+    "held_file_states_job",
+    "scopes_by_epoch",
     "as_is_answer",
     "as_is_job",
     "HEARD_INLINE_TEXT_KEYS",
     "heard_scope_counts",
+    "heard_epochs_of",
+    "heard_row_scopes_job",
     "heard_split",
+    "heard_split_rows",
     "INLINE_KEYS",
     "cleared_reach_job",
     "cleared_reach_of",
@@ -93,7 +107,15 @@ __all__ = [
     "leaving_keys_job",
     "leaving_keys_of",
     "merged_answer",
+    "merged_drops_and_record",
+    "merged_flags",
     "merged_job",
+    "merged_rows_files",
+    "merged_slot_of",
+    "merged_slot_plain",
+    "MERGED_KEYS",
+    "MERGED_PIECE_BYTES",
+    "MERGED_SCOPES",
     "newest_by_scope_job",
     "newest_by_scope_of",
     "page_scopes_answer",
@@ -106,6 +128,7 @@ __all__ = [
     "past_floor_job",
     "past_floor_of",
     "past_states_job",
+    "row_scope_counts",
     "stage_cut",
     "staged_of",
     "staged_scopes_job",
@@ -1829,6 +1852,8 @@ def merged_job(
     record: _PlainRecord | None = None,
     recorded: bytes = b"",
     beside: bytes = b"",
+    staging: _Staging | None = None,
+    held_at: _HeldAt | None = None,
 ) -> tuple[
     tuple[str, str, str, str] | None,
     bytes,
@@ -1843,6 +1868,28 @@ def merged_job(
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
 
+    With ``staging`` (a backend whose stage can hold the store's tables, ``copy_stages.SharedCopyStages``), the pass's
+    stage is cut here too, a page at a time (:func:`_staged_pages_of`), and written into the store's slot
+    (:func:`merged_slot_plain`): the answer then holds no row, key or flag (its rows, positions, flags, drops and
+    record rows empty), and the serving process claims the slot and stages its tables by reference. The merge's other
+    outputs go into the slot with the stage (:func:`_write_staged`): the keys a copy-only drop removed as a column of
+    its flags, the record's rows judged and the clears' rows unjudged as tables of their own
+    (:func:`merged_drops_and_record`), so they reach the follower by reference too (owner's ruling on the fold of
+    v0.96.6, 2026-12-08: the worker's route, carrying every output of the record and drops).
+
+    With ``held_at`` too, the copy's rows of the pass's keys are read here, by key, off the version of the copy's store
+    the serving process leased for the pass (:func:`_held_in_version`): ``held`` then carries only their rail schema,
+    and ``staging``'s rows of the keys are empty. Why (a whole load, 2026-12-06): those rows crossed the serving
+    process twice (read, then copied to IPC for this job); on a warm copy a load is mostly updates, so they are as
+    many as the merged rows, and the serving process held 3.1-3.9 GiB private, 2-2.7 GiB of it in blocks of 64 MiB or
+    more.
+
+    Why (cobalt prod 2026-12-06, a whole load, ``diagnosis-serving-cold-start-memory-2026-12-06``): the answer was every
+    merged row of the table as one pickled ``bytes``, read zero-copy over those bytes in the serving process, then cut
+    a page of 999 keys at a time on its event loop (scopes, a filter copy, the stage). One pass staged 1.44M rows: the
+    serving process rose 2.9 to 4.96 GiB for three minutes, with 19 event-loop stalls, and the stage's join at the
+    apply held the loop 590 ms.
+
     :param table: the table
     :ptype table: str
     :param key: its key columns
@@ -1851,7 +1898,7 @@ def merged_job(
     :ptype instants: frozenset[str]
     :param keys: the pass's keys, IPC
     :ptype keys: bytes
-    :param held: the rows the copy holds of them, IPC
+    :param held: the rows the copy holds of them, IPC; with ``held_at``, no row, their rail schema alone
     :ptype held: bytes
     :param plan: the epoch plan as :func:`epoch_plan_job` answered it
     :ptype plan: tuple[tuple[str, ...], bytes, bytes, bytes]
@@ -1861,7 +1908,8 @@ def merged_job(
     :ptype whys: tuple[tuple[str, str], ...]
     :param root: the delta files' directory; None for none
     :ptype root: str | None
-    :param excluded: per key, whether a file applied as it is holds it, bool bytes; empty for none
+    :param excluded: per key, whether a file applied as it is holds it (:func:`as_is_job`'s flags), bool bytes; empty
+        for none
     :ptype excluded: bytes
     :param record: the table's record of recent deletes, plain (:meth:`RecordSpec.plain`: a worker process is handed
         plain data alone); None keeps none
@@ -1872,31 +1920,71 @@ def merged_job(
     :param beside: the record's rows of the clears of the files applied as they are that this merge never reads
         (``as_is_job``'s fourth item), IPC; empty for none
     :ptype beside: bytes
+    :param staging: the slot (:func:`merged_slot_plain`), the keys of a page, the scope column and its prefix for a
+        table whose scope is in its rows alone (else None), the copy's rows of the keys for it (key and scope columns,
+        IPC; else empty), and the scopes a write in progress holds (None for none); None answers the rows
+    :ptype staging: tuple | None
+    :param held_at: the copy's store and the version leased for the pass, each key column's SQL type a keyed read
+        compares by value, the columns of the copy's rows of the keys ``staging`` needs, and whether the change
+        empties the table for a reset (:data:`_HeldAt`, :func:`holds_no_row`); None when ``held`` and ``staging``
+        carry those rows
+    :ptype held_at: tuple | None
     :return: the wait or None; the rows, IPC; their positions, int64 bytes; the keys read from L3, bool bytes; the
         fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows judged, IPC,
         empty for none; the record's rows of clears leading none of the keys merged, unjudged, IPC, empty for none
-        (each empty on a wait)
+        (each empty on a wait; the rows, positions, flags, drops and record rows empty with ``staging``, written to
+        the slot instead)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
         tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes, bytes, bytes]
     """
     _one_cpu()
+    taken = from_ipc(keys)
+    skipped = _unflags(excluded)
+    held_rows = from_ipc(held)
+    mine: Any = None
+    if held_at is not None:
+        scoped = staging is not None and staging[2] is not None
+        held_rows, mine = _held_in_version(held_at, table, key, taken, skipped, held_rows.schema, scoped)
+    elif staging is not None and staging[2] is not None:
+        mine = from_ipc(staging[3])
     wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = _merged_of(
         table,
         key,
         instants,
-        from_ipc(keys),
-        from_ipc(held),
+        taken,
+        held_rows,
         epoch_plan_answer(plan),
         named,
         whys,
         root,
-        _unflags(excluded),
+        skipped,
         None if record is None else RecordSpec.of_plain(record),
         from_ipc(recorded) if recorded else None,
         from_ipc(beside) if beside else None,
     )
+    del held_rows
     if wait is not None:
         return wait, b"", b"", b"", (), 0, b"", b"", b""
+    if staging is not None:
+        # the stage is cut here and written to the store: the answer holds no row, key or flag of it
+        slot, page_size, scope, _mine, held_scopes = staging
+        among = None if held_scopes is None else pa.array(held_scopes, pa.string())
+        pages = _staged_pages_of(
+            key,
+            instants,
+            scope,
+            page_size,
+            taken,
+            rows,
+            at,
+            from_l3,
+            mine if scope is not None else None,
+            among,
+        )
+        # the drops and the record's rows go into the slot with the stage, never into the answer (owner's ruling,
+        # 2026-12-08)
+        _write_staged(merged_slot_of(slot), key, pages, dropped=dropped, kept=kept, unjudged=unjudged)
+        return None, b"", b"", b"", fell_back, applied, b"", b"", b""
     return (
         None,
         ipc_bytes(rows),
@@ -1908,6 +1996,382 @@ def merged_job(
         b"" if kept is None else ipc_bytes(kept),
         b"" if unjudged is None else ipc_bytes(unjudged),
     )
+
+
+#: a pass's merged rows the worker writes to the store (:func:`merged_job` with ``staging``) are cut into files of
+#: about this many bytes, each a rows page of the stage: a piece of the slot holds a file whole
+#: (``SharedArrowStore.reserve_pieces``), so no file needs the room of a whole table's pass
+_MERGED_FILE_BYTES: Final = 64 << 20
+
+#: the bytes each piece of a merged slot is reserved at: two files' worth, so a file a page past the cut fits
+MERGED_PIECE_BYTES: Final = 2 * _MERGED_FILE_BYTES
+
+#: the tables of a merged slot beside its rows files: the keys staged, the flags (a row a key of the take) and, for a
+#: table whose scope is in its rows, each staged key with its rows' scopes
+MERGED_KEYS: Final = "keys"
+_MERGED_FLAGS: Final = "flags"
+MERGED_SCOPES: Final = "scopes"
+#: each rows file's name: this prefix and its place, in order
+_MERGED_ROWS_PREFIX: Final = "rows-"
+
+#: the flags' columns, per key of the take: staged; left pending for a held scope; kept for the serving process to
+#: read from L3 by key and stage (the worker reads no L3)
+_STAGED: Final = "staged"
+_LEFT_OUT: Final = "left_out"
+_BY_L3: Final = "by_l3"
+#: the flags' column, per key of the take, of the keys a writer's copy-only drop removed (``HeldDeltaRows.dropped``)
+_DROPPED: Final = "dropped"
+
+#: the tables of a merged slot for a table the copy keeps a record of recent deletes of: the record's rows the merge
+#: judged, and the rows of the clears leading none of the keys merged, unjudged (:func:`_merged_of`); each written only
+#: when the merge built some
+_MERGED_RECORD: Final = "record"
+_MERGED_UNJUDGED: Final = "record_unjudged"
+
+#: a merged slot as plain data (:func:`merged_slot_plain`)
+_PlainSlot = tuple[str, str, int, int, str, bytes, int]
+
+#: :func:`merged_job`'s ``staging``: the slot, a page's keys, the scope column and prefix of a table whose scope is in
+#: its rows (else None), the copy's rows of the keys for it (IPC, else empty), the scopes a write holds (None for none)
+_Staging = tuple[_PlainSlot, int, tuple[str, str] | None, bytes, tuple[str, ...] | None]
+
+#: :func:`merged_job`'s ``held_at``: the copy's store directory, the version the serving process leased for the pass,
+#: each key column a keyed read compares by value with its SQL type (``copy_reads.lookup_casts``), the columns of
+#: the copy's rows of the keys ``staging`` needs for a table whose scope is in its rows (its key and scope columns),
+#: and whether the change being staged empties the table for a reset (:func:`holds_no_row`)
+_HeldAt = tuple[str, str, tuple[tuple[str, str], ...], tuple[str, ...], bool]
+
+
+def holds_no_row(asked: int, emptied: bool) -> bool:
+    """whether the copy holds no row of a merge's keys, so none is read: none was asked, or the change being staged
+    empties the table for a reset (``CopyFollower._emptied_heard``, its ``_staged_emptied``). Both routes of a merge
+    ask it, the serving process's read (``CopyFollower._held_arrow``) and the worker's (:func:`_held_in_version`).
+
+    Why: a table this change empties for a reset holds no row before it, whatever the copy's current version still
+    holds; its keys merge onto nothing, as L3 inserted them after the reset's marker. Merged onto the old rows, a reset
+    would keep the columns and ``date_created`` of rows it removed.
+
+    :param asked: how many keys the merge reads held rows of
+    :ptype asked: int
+    :param emptied: whether the change being staged empties the table for a reset
+    :ptype emptied: bool
+    :return: whether no held row is read
+    :rtype: bool
+    """
+    return not asked or emptied
+
+
+def _held_in_version(
+    held_at: _HeldAt, table: str, key: Sequence[str], keys: Any, excluded: Any, schema: Any, scoped: bool
+) -> tuple[Any, Any]:
+    """the copy's rows of a pass's keys, read here by key off the version the serving process leased for the pass, as
+    its reads by key answered them: the rows of the keys not ``excluded``, typed as the rail answers them
+    (``CopyFollower._held_arrow``), and for a table whose scope is in its rows the key and scope columns of every key's
+    rows (``CopyFollower._copy_rows_of_keys``). Both are one version's, mapped once
+    (:func:`~threetears.core.shared_arrow.read_version`), and found by Arrow's hash kernels as a lookup in a query worker
+    finds them (:func:`~threetears.core.arrow_keys.rows_found`, each key column compared as the lookup compares it): a
+    read by key, never a scan of the copy by SQL, and never a row in the serving process.
+
+    The serving process holds the version's lease until this job is over (or no longer awaited); this worker holds the
+    version's read lock while it reads, so it is never retired under the read.
+
+    :param held_at: the store, the version, the key columns compared by value, the scoped read's columns, and whether
+        the change empties the table for a reset (no held row read then; the scoped rows are read all the same)
+    :ptype held_at: tuple[str, str, tuple[tuple[str, str], ...], tuple[str, ...], bool]
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param keys: the pass's keys, key columns as text
+    :ptype keys: pyarrow.Table
+    :param excluded: per key, applied as it is (its held row not read); None for none
+    :ptype excluded: numpy.ndarray | None
+    :param schema: the held rows' rail schema
+    :ptype schema: pyarrow.Schema
+    :param scoped: whether to read the key and scope columns of every key's rows too
+    :ptype scoped: bool
+    :return: the held rows, rail-typed; the scoped rows, or None
+    :rtype: tuple[pyarrow.Table, pyarrow.Table | None]
+    :raises LookupError: when the version is gone, or holds no such table
+    """
+    root, version, compared, columns, emptied = held_at
+    casts = dict(compared)
+    asked = keys if excluded is None else keys.filter(pa.array(~excluded))
+    with read_version(root, version) as mapped:
+        rows = mapped.tables.get(table)
+        if rows is None:
+            raise LookupError(f"the copy's version {version} holds no table {table!r}")
+        # a table the change empties for a reset holds no row before it (holds_no_row): the leased version's old rows
+        # are never merged onto
+        held = (
+            schema.empty_table()
+            if holds_no_row(asked.num_rows, emptied)
+            else rail_typed(
+                rows_found(rows, asked, key, casts), dict(zip(schema.names, schema.types, strict=True)), schema
+            )
+        )
+        mine = rows_found(rows, keys, key, casts).select(list(columns)) if scoped else None
+    return held, mine
+
+
+def merged_slot_plain(slot: PiecedSlot) -> _PlainSlot:
+    """a merged slot as plain data, what crosses to the copy's worker (``process_workers`` hands nothing else).
+
+    :param slot: the slot (``SharedArrowStore.reserve_pieces``)
+    :ptype slot: PiecedSlot
+    :return: its fields
+    :rtype: tuple[str, str, int, int, str, bytes, int]
+    """
+    return (slot.root, slot.slot_id, slot.piece_bytes, slot.first_bytes, slot.address, slot.authkey, slot.grow_to)
+
+
+def merged_slot_of(plain: _PlainSlot) -> PiecedSlot:
+    """:func:`merged_slot_plain`'s slot again, in the worker.
+
+    :param plain: its fields
+    :ptype plain: tuple[str, str, int, int, str, bytes, int]
+    :return: the slot
+    :rtype: PiecedSlot
+    """
+    root, slot_id, piece_bytes, first_bytes, address, authkey, grow_to = plain
+    return PiecedSlot(
+        root=root,
+        slot_id=slot_id,
+        piece_bytes=piece_bytes,
+        first_bytes=first_bytes,
+        address=address,
+        authkey=authkey,
+        grow_to=grow_to,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _StagedPages:
+    """a pass's stage of one table, cut a page at a time from its merge (:func:`_staged_pages_of`).
+
+    :ivar keys: each page's keys staged, in order (key columns as text)
+    :ivar rows: each page's rows staged, in order
+    :ivar scopes: for a table whose scope is in its rows, each page's keys with their rows' scopes; empty otherwise
+    :ivar staged: per key of the take, whether it was staged
+    :ivar left_out: per key of the take, whether it was left pending for a held scope
+    :ivar by_l3: per key of the take, whether it is left to the serving process to read from L3 and stage
+    """
+
+    keys: tuple[Any, ...]
+    rows: tuple[Any, ...]
+    scopes: tuple[Any, ...]
+    staged: Any
+    left_out: Any
+    by_l3: Any
+
+
+def _staged_pages_of(
+    key: Sequence[str],
+    instants: Collection[str],
+    scope: tuple[str, str] | None,
+    page_size: int,
+    keys: Any,
+    merged: Any,
+    at: Any,
+    from_l3: Any,
+    mine: Any,
+    held_scopes: Any,
+) -> _StagedPages:
+    """a pass's stage of one table that opts in to delta files, cut from its merge a page of keys at a time as the
+    serving process's page loop cuts it (``CopyFollower._stage_keyed``): for a table whose scope is in its rows, a key
+    whose held row (:func:`held_scopes_of`) or new row (:func:`page_scopes_of`) is of a scope a write holds is left
+    out; every other key staged, its merged rows with it. A key read from L3 instead is left to the serving process
+    (``by_l3``), which reads it by key and stages it as before.
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param scope: the scope column and its prefix, for a table whose scope is in its rows alone; None otherwise
+    :ptype scope: tuple[str, str] | None
+    :param page_size: the keys of a page
+    :ptype page_size: int
+    :param keys: the pass's keys, key columns as text
+    :ptype keys: pyarrow.Table
+    :param merged: the merge's rows, in key position order (:func:`_merged_of`)
+    :ptype merged: pyarrow.Table
+    :param at: each row's key's position, ascending
+    :ptype at: numpy.ndarray
+    :param from_l3: per key, whether it is read from L3 instead
+    :ptype from_l3: numpy.ndarray
+    :param mine: with ``scope``, the copy's rows of the keys (key and scope columns as the copy holds them); None
+        otherwise
+    :ptype mine: pyarrow.Table | None
+    :param held_scopes: the scopes a write in progress holds; None for none
+    :ptype held_scopes: pyarrow.Array | None
+    :return: the stage
+    :rtype: _StagedPages
+    """
+    count = keys.num_rows
+    staged = np.zeros(count, dtype=bool)
+    left_out = np.zeros(count, dtype=bool)
+    by_l3 = np.zeros(count, dtype=bool)
+    # function-local: the pages staged, in order (slices and filters of the take and the merge, never a row object)
+    key_pages: list[Any] = []
+    row_pages: list[Any] = []
+    scope_pages: list[Any] = []
+    held_at: Any = None
+    if scope is not None:
+        # the copy's rows of each page, as the serving process read them a page at a time: its rows of the pass's keys
+        # in key position order, a page's rows one run of them
+        found_at = HeldDeltaRows(key, keys, {}, instants=instants).positions_of(mine.select(list(key)))
+        order = np.argsort(found_at, kind="stable")
+        mine, held_at = mine.take(pa.array(order)), found_at[order]
+    for start in range(0, count, page_size):
+        page = keys.slice(start, page_size)
+        positions = np.arange(start, start + page.num_rows, dtype=np.int64)
+        keep: Any = None
+        mine_page: Any = None
+        if scope is not None:
+            low, high = (int(edge) for edge in np.searchsorted(held_at, [start, start + page.num_rows]))
+            mine_page, keep = held_scopes_of(key, instants, scope, page, mine.slice(low, high - low), held_scopes)
+        chunk = page if keep is None else page.filter(pa.array(keep))
+        chunk_positions = positions if keep is None else positions[keep]
+        if keep is not None:
+            left_out[positions[~keep]] = True
+        if not chunk.num_rows:
+            continue
+        low, high = (int(edge) for edge in np.searchsorted(at, [start, start + page.num_rows]))
+        rows = merged.slice(low, high - low)
+        page_l3 = from_l3[start : start + page.num_rows]
+        if keep is not None:
+            rows = rows.filter(pa.array(keep[at[low:high] - start]))
+            page_l3 = page_l3[keep]
+        if page_l3.any():
+            by_l3[chunk_positions[page_l3]] = True
+            chunk, chunk_positions = chunk.filter(pa.array(~page_l3)), chunk_positions[~page_l3]
+        if scope is not None:
+            found = rows.select([*key, scope[0]])
+            scopes, stays, rows_stay = page_scopes_of(key, instants, scope, chunk, found, mine_page, held_scopes)
+            scope_pages.append(scopes)
+            if stays is not None:
+                left_out[chunk_positions[~stays]] = True
+                chunk_positions = chunk_positions[stays]
+                chunk, rows = chunk.filter(pa.array(stays)), rows.filter(pa.array(rows_stay))
+        if not chunk.num_rows:
+            continue
+        key_pages.append(chunk)
+        row_pages.append(rows)
+        staged[chunk_positions] = True
+    return _StagedPages(
+        keys=tuple(key_pages),
+        rows=tuple(row_pages),
+        scopes=tuple(scope_pages),
+        staged=staged,
+        left_out=left_out,
+        by_l3=by_l3,
+    )
+
+
+def _write_staged(
+    slot: PiecedSlot,
+    key: Sequence[str],
+    pages: _StagedPages,
+    *,
+    dropped: Any = None,
+    kept: Any = None,
+    unjudged: Any = None,
+) -> None:
+    """a pass's stage written into its slot, a step a file so the slot grows a piece at a time: its rows in files of
+    about :data:`_MERGED_FILE_BYTES` (none when no row is staged), then its keys, its flags (with the keys a copy-only
+    drop removed) and its scopes (each written, empty or not), and the record's rows judged and unjudged (each written
+    only when there are some).
+
+    :param slot: the slot
+    :ptype slot: PiecedSlot
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param pages: the stage
+    :ptype pages: _StagedPages
+    :param dropped: per key of the take, whether a copy-only drop removed it; None for none
+    :ptype dropped: numpy.ndarray | None
+    :param kept: the record's rows the merge judged; None for none
+    :ptype kept: pyarrow.Table | None
+    :param unjudged: the record's rows of clears leading none of the keys merged; None for none
+    :ptype unjudged: pyarrow.Table | None
+    :return: nothing
+    :rtype: None
+    """
+    key_schema = pa.schema([(column, pa.string()) for column in key])
+    scope_schema = pa.schema([*key_schema, (_SCOPE, pa.string())])
+    drops = np.zeros(len(pages.staged), dtype=bool) if dropped is None else np.asarray(dropped, dtype=bool)
+    flags = pa.table({_STAGED: pages.staged, _LEFT_OUT: pages.left_out, _BY_L3: pages.by_l3, _DROPPED: drops})
+    # function-local: the record's tables the merge built, by name
+    record = {
+        name: table
+        for name, table in ((_MERGED_RECORD, kept), (_MERGED_UNJUDGED, unjudged))
+        if table is not None and table.num_rows
+    }
+    with slot.writing() as step:
+        # function-local: the pages of the file being cut
+        held: list[Any] = []
+        size = 0
+        files = 0
+        for rows in pages.rows:
+            if not rows.num_rows:
+                continue
+            held.append(rows)
+            size += rows.nbytes
+            if size >= _MERGED_FILE_BYTES:
+                step({f"{_MERGED_ROWS_PREFIX}{files:05d}": pa.concat_tables(held)})
+                held, size, files = [], 0, files + 1
+        if held:
+            step({f"{_MERGED_ROWS_PREFIX}{files:05d}": pa.concat_tables(held)})
+        step(
+            {
+                MERGED_KEYS: joined(pages.keys, key_schema),
+                _MERGED_FLAGS: flags,
+                MERGED_SCOPES: joined(pages.scopes, scope_schema),
+                **record,
+            }
+        )
+
+
+def merged_rows_files(tables: Mapping[str, Any]) -> list[Any]:
+    """a claimed merged slot's rows files, in order (:func:`_write_staged`).
+
+    :param tables: the slot's tables
+    :ptype tables: Mapping[str, pyarrow.Table]
+    :return: the rows files' tables
+    :rtype: list[pyarrow.Table]
+    """
+    return [tables[name] for name in sorted(tables) if name.startswith(_MERGED_ROWS_PREFIX)]
+
+
+def merged_flags(tables: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """a claimed merged slot's flags as numpy, per key of the take: staged, left pending for a held scope, left to the
+    serving process to read from L3. A copy (Arrow's booleans are bits): a byte a key.
+
+    :param tables: the slot's tables
+    :ptype tables: Mapping[str, pyarrow.Table]
+    :return: the flags
+    :rtype: tuple[numpy.ndarray, numpy.ndarray, numpy.ndarray]
+    """
+    flags = tables[_MERGED_FLAGS]
+    staged, left_out, by_l3 = (
+        np.asarray(flags.column(name).to_numpy(zero_copy_only=False), dtype=bool)
+        for name in (_STAGED, _LEFT_OUT, _BY_L3)
+    )
+    return staged, left_out, by_l3
+
+
+def merged_drops_and_record(tables: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    """a claimed merged slot's other outputs of the merge (:func:`_write_staged`): per key of the take whether a
+    copy-only drop removed it, as numpy (a copy, a byte a key); the record's rows judged and unjudged, each a table
+    mapped from the store (staged by reference), or None for none.
+
+    :param tables: the slot's tables
+    :ptype tables: Mapping[str, pyarrow.Table]
+    :return: the drops, the record's rows judged, the record's rows unjudged
+    :rtype: tuple[numpy.ndarray, pyarrow.Table | None, pyarrow.Table | None]
+    """
+    dropped = np.asarray(tables[_MERGED_FLAGS].column(_DROPPED).to_numpy(zero_copy_only=False), dtype=bool)
+    return dropped, tables.get(_MERGED_RECORD), tables.get(_MERGED_UNJUDGED)
 
 
 def merged_answer(
@@ -2391,6 +2855,318 @@ def past_states_job(
     return ipc_bytes(_past_states_of(key, scope, from_ipc(heard), versions, incarnation))
 
 
+def _left_in_file(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    root: str,
+    file: str,
+    epoch: str,
+    batch: Any,
+    leave: Collection[str],
+    scope: tuple[str, str | None, str] | None,
+    only: Collection[str] | None = None,
+) -> tuple[Any, tuple[str, ...], int]:
+    """one file's keys read for a pass, less those of a state the pass leaves in the file (a write in progress holds
+    it, a load's wait holds it, or an older change of it is not read yet): those stay held by the file's name, never as
+    keys (decision 58, its 2026-12-07 amendment). A key whose state is not known (its row left the state out) is
+    taken, as before: its row's state is judged as it is read. With ``only``, every state but those is left instead
+    (a finished load's file taken under a write for the states it finished, :func:`_held_files_of`).
+
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param root: the delta files' directory
+    :ptype root: str
+    :param file: the file, under ``root``
+    :ptype file: str
+    :param epoch: its epoch
+    :ptype epoch: str
+    :param batch: its keys heard at ``epoch``
+    :ptype batch: pyarrow.Table
+    :param leave: the states left in the file, as scopes
+    :ptype leave: Collection[str]
+    :param scope: the state column, the key column naming it (None: only the row names it) and the scopes' prefix
+    :ptype scope: tuple[str, str | None, str] | None
+    :param only: the states taken, every other left; None to leave ``leave``
+    :ptype only: Collection[str] | None
+    :return: the keys taken, the states left (one a state, never one a key) and how many keys were left
+    :rtype: tuple[pyarrow.Table, tuple[str, ...], int]
+    """
+    if (not leave and only is None) or scope is None or not batch.num_rows:
+        return batch, (), 0
+    column, at, prefix = scope
+    if at is not None:
+        scopes = _scope_texts(prefix, batch.column(at))
+    else:
+        scopes = heard_row_scopes_of(table, key, instants, (column, prefix), batch, ((epoch, file),), root)
+    if only is not None:
+        # a key of no known state is taken, as above: its row's state is judged as the pass reads it
+        left = pc.fill_null(pc.invert(pc.is_in(scopes, value_set=pa.array(sorted(only), pa.string()))), False)
+    else:
+        left = pc.fill_null(pc.is_in(scopes, value_set=pa.array(sorted(leave), pa.string())), False)
+    count = pc.sum(left).as_py() or 0
+    if not count:
+        return batch, (), 0
+    named = tuple(sorted(str(one) for one in pc.unique(scopes.filter(left)).to_pylist()))  # one a state, never a key
+    return batch.filter(pc.invert(left)), named, int(count)
+
+
+def _held_files_of(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    root: str,
+    files: Sequence[tuple[str, str, Collection[str], Collection[str] | None]],
+    scope: tuple[str, str] | None,
+    versions: Sequence[tuple[str | None, str]] | None,
+    incarnation: str | None,
+    states: tuple[str, str | None, str] | None = None,
+    listed: Sequence[bytes | None] = (),
+) -> tuple[Any, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
+    """the keys of some delta files a copy holds by name (decision 58 of ``docs/design-pod-delta-files.md``, every
+    change heard of a table on delta files since its 2026-12-07 amendment), as the batch heard: each file's keys read
+    off the volume (validated, its key columns only), at its epoch, in the order given (epoch order), stopping at the
+    first file that cannot be had, so no later change is heard ahead of it. Each file's keys of a state it is given to
+    leave are left in it (:func:`_left_in_file`): the copy keeps holding them by the file's name. With ``versions``, the
+    keys of a reloaded state at an epoch its part holds are dropped (:func:`_past_states_of`), as held keys were.
+
+    A file given states to take alone (its fourth item, not None) is a finished load's, taken under a write in progress
+    for the states that load finished (``CopyFollower._take_held_files``): only those states' keys are taken, and only
+    from a file its write saved (:attr:`~threetears.core.collections.delta_files.DeltaKeys.origin` ``"write"``). A
+    file rewritten from L3 (``"l3"``: its rows are L3's now, which may hold the running write's half-written rows) or
+    of an older writer (None: not known) leaves every state, and every later file of this read leaves those states too,
+    so no change of a state is taken ahead of an older one of it. Why (design "the copy applies finished loads under a
+    write", 2.2): only a file the write itself saved is fixed at its commit.
+
+    A file of a table of no scope given no states to take alone (its fourth item empty, order B5 of the same design: a
+    finished change taken to the table's committed bound) is taken whole when its write saved it; otherwise it, and
+    every later file of this read, is left whole in its file: its keys are not taken (each file's left count is all of
+    its keys, naming no state), so the table keeps it held by name until no write is in progress.
+
+    :param table: the table whose files they must be
+    :ptype table: str
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: each file, under ``root``, its epoch, the states to leave in it, and the states to take alone (None:
+        every state not left), oldest first
+    :ptype files: Sequence[tuple[str, str, Collection[str], Collection[str] | None]]
+    :param scope: the state column and its scopes' prefix, when the keys are judged by state; else None
+    :ptype scope: tuple[str, str] | None
+    :param versions: each reloaded state's version, when judged by state; else None
+    :ptype versions: Sequence[tuple[str | None, str]] | None
+    :param incarnation: after a lost log, the incarnation the copy reads now; None otherwise
+    :ptype incarnation: str | None
+    :param states: the state column, the key column naming it (None: only the row names it) and the scopes' prefix,
+        when a file has states to leave; else None
+    :ptype states: tuple[str, str | None, str] | None
+    :param listed: by position with ``files``, the keys its epoch's record names (IPC, :func:`~threetears.core
+        .collections.delta_files.text_key_batch`'s shape), or None for a record that lists none; a file past its end
+        is judged by nothing
+    :ptype listed: Sequence[bytes | None]
+    :return: the keys heard, how many files were read (a prefix of ``files``), why the next could not be
+        (``file_missing``, ``file_unreadable``, ``key_not_in_file``) or None when every one was, and each file read's
+        states left in it and their keys (one entry a file)
+    :rtype: tuple[pyarrow.Table, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]
+    """
+    batches: list[Any] = []  # function-local: one batch a file
+    left: list[tuple[tuple[str, ...], int]] = []  # function-local: one a file
+    spoiled: set[str] = set()  # function-local: the states a rewritten file stopped, one a state
+    stopped = False  # a table of no scope taken alone: a file not its write's stops every later one
+    why: str | None = None
+    for at, (file, epoch, leave, only) in enumerate(files):
+        try:
+            reach = read_delta_file_keys(Path(root) / file, table=table)
+        except FileNotFoundError:
+            why = "file_missing"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
+            break
+        except DeltaFileUnreadableError:
+            why = "file_unreadable"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
+            break
+        record = listed[at] if at < len(listed) else None
+        if record is not None and _short_of_record(key, instants, reach, from_ipc(record)):
+            # the keys come from the file now, not from the record: a file that lost a key its record names would
+            # otherwise be applied without it and the copy would differ from L3 for good. It waits and asks the writer,
+            # which recreates the file from the record (decision 29); nothing is read from L3 here
+            why = "key_not_in_file"  # NOSILENT: returned; the copy waits for the writer to recreate it (decision 29)
+            break
+        taken: Collection[str] | None = None
+        if only is not None and not only:
+            stopped = stopped or reach.origin != "write"
+            if stopped:
+                keys = heard_of(key, instants, reach.keys, epoch)
+                batches.append(keys.slice(0, 0))
+                left.append(((), keys.num_rows))
+                continue
+        elif only is not None:
+            if reach.origin != "write":
+                spoiled.update(only)
+            taken = frozenset(only) - spoiled
+        batch, named, count = _left_in_file(
+            table, key, instants, root, file, epoch, heard_of(key, instants, reach.keys, epoch), leave, states, taken
+        )
+        batches.append(batch)
+        left.append((named, count))
+    heard = joined(batches, heard_schema(key))
+    if scope is not None and versions is not None and heard.num_rows:
+        heard = _past_states_of(key, scope, heard, versions, incarnation)
+    return heard, len(batches), why, tuple(left)
+
+
+def _short_of_record(key: Sequence[str], instants: Collection[str], reach: Any, record: Any) -> bool:
+    """whether a delta file lacks a key its epoch's record names (no change of it, no prefix clearing it), judged by
+    the rule the writer answers a request by (:func:`~threetears.core.collections.delta_files.keys_lacking`).
+
+    :param key: the table's key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param reach: what the file reaches
+    :ptype reach: DeltaKeys
+    :param record: the record's keys, by position (``k0``, ``k1``, ...), as text
+    :ptype record: pyarrow.Table
+    :return: whether it lacks one
+    :rtype: bool
+    """
+    named = heard_of(key, instants, record, None)
+    held = heard_of(key, instants, reach.keys, None)
+    return keys_lacking(named, held, reach.prefixes, key, instants) > 0
+
+
+def held_files_job(
+    table: str,
+    key: tuple[str, ...],
+    instants: frozenset[str],
+    root: str,
+    files: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...] | None], ...],
+    scope: tuple[str, str] | None,
+    versions: tuple[tuple[str | None, str], ...] | None,
+    incarnation: str | None,
+    states: tuple[str, str | None, str] | None = None,
+    listed: tuple[bytes | None, ...] = (),
+) -> tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]:
+    """:func:`_held_files_of`: the worker's job, the keys handed back as IPC.
+
+    :param table: the table
+    :ptype table: str
+    :param key: the table's key columns
+    :ptype key: tuple[str, ...]
+    :param instants: its timestamp key columns
+    :ptype instants: frozenset[str]
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: each file, its epoch, the states to leave in it, and the states to take alone (None: every state not
+        left; :func:`_held_files_of`), oldest first
+    :ptype files: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...] | None], ...]
+    :param scope: the state column and its prefix when judged by state; else None
+    :ptype scope: tuple[str, str] | None
+    :param versions: each reloaded state's version when judged by state; else None
+    :ptype versions: tuple[tuple[str | None, str], ...] | None
+    :param incarnation: after a lost log, the incarnation read now; None otherwise
+    :ptype incarnation: str | None
+    :param states: the state column, the key column naming it (None: the row's) and the prefix; None when none is left
+    :ptype states: tuple[str, str | None, str] | None
+    :param listed: by position with ``files``, the keys its record names (IPC) or None (:func:`_held_files_of`)
+    :ptype listed: tuple[bytes | None, ...]
+    :return: the keys heard (IPC), the files read, why the next could not be, and each file's states left and keys
+    :rtype: tuple[bytes, int, str | None, tuple[tuple[tuple[str, ...], int], ...]]
+    """
+    _one_cpu()
+    heard, read, why, left = _held_files_of(
+        table, key, instants, root, files, scope, versions, incarnation, states, listed
+    )
+    return ipc_bytes(heard), read, why, left
+
+
+def _held_file_states_of(
+    table: str, root: str, files: Sequence[str], column: str, prefix: str
+) -> tuple[tuple[str, ...] | None, ...]:
+    """the states each of some delta files a copy holds by name holds rows of, for a table keyed without its state:
+    each file's state column alone read off the volume
+    (:func:`~threetears.core.collections.delta_files.read_delta_file_states`), its distinct values made scopes. One
+    set of states a file, never a key: what the copy keeps of the change (``copy_follower.CopyFollower
+    ._take_held_files``). None for a file not known that way: missing or unreadable (the pass's own read of it waits
+    for it, decision 29), or a row that left its state out.
+
+    :param table: the table whose files they must be
+    :ptype table: str
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: the files, under ``root``
+    :ptype files: Sequence[str]
+    :param column: the state column
+    :ptype column: str
+    :param prefix: the scopes' prefix
+    :ptype prefix: str
+    :return: each file's states as scopes, sorted, or None, in the order given
+    :rtype: tuple[tuple[str, ...] | None, ...]
+    """
+    found: list[tuple[str, ...] | None] = []  # function-local: one a file
+    for file in files:
+        try:
+            values = read_delta_file_states(Path(root) / file, table=table, column=column)
+        except FileNotFoundError, DeltaFileUnreadableError:
+            # NOSILENT: returned as not known; the pass takes the change as before, and its read waits for the file
+            found.append(None)
+            continue
+        if values.null_count:
+            # a row that left its state out: a state not known
+            found.append(None)
+            continue
+        found.append(tuple(str(scope) for scope in _distinct_scopes(_scope_texts(prefix, values))))
+    return tuple(found)
+
+
+def held_file_states_job(
+    table: str, root: str, files: tuple[str, ...], column: str, prefix: str
+) -> tuple[tuple[str, ...] | None, ...]:
+    """:func:`_held_file_states_of`: the worker's job. The files are read here, off the volume.
+
+    :param table: the table
+    :ptype table: str
+    :param root: the delta files' directory
+    :ptype root: str
+    :param files: the files, under ``root``
+    :ptype files: tuple[str, ...]
+    :param column: the state column
+    :ptype column: str
+    :param prefix: the scopes' prefix
+    :ptype prefix: str
+    :return: each file's states, or None
+    :rtype: tuple[tuple[str, ...] | None, ...]
+    """
+    _one_cpu()
+    return _held_file_states_of(table, root, files, column, prefix)
+
+
+def scopes_by_epoch(heard: Any, named: Sequence[tuple[str, str]]) -> Any:
+    """each key heard's scope, for keys whose every epoch's change holds rows of one state alone: that state, looked up
+    by the key's epoch; null for a key of any other epoch. Arrow throughout, one value an epoch given, never a Python
+    object a key, so a thread runs it with the interpreter lock mostly released.
+
+    Why: a pass that takes a state past its bound alone stages it a slice at a time, by its keys' states
+    (``copy_follower.CopyFollower._deferred_scopes``); found here from what the copy already knows of each change, its
+    files are not read a second time for them.
+
+    :param heard: the keys heard (``__epoch``)
+    :ptype heard: pyarrow.Table
+    :param named: each epoch and the one state its change holds rows of
+    :ptype named: Sequence[tuple[str, str]]
+    :return: each key's scope, in the order heard
+    :rtype: pyarrow.Array
+    """
+    epochs = pa.array([epoch for epoch, _ in named], pa.string())
+    scopes = pa.array([scope for _, scope in named], pa.string())
+    return scopes.take(pc.index_in(heard.column(_EPOCH).combine_chunks(), value_set=epochs))
+
+
 def heard_scopes_of(prefix: str, column: Any) -> tuple[str, ...]:
     """the distinct scopes the keys heard of a table name in their key (its state column's values), sorted.
 
@@ -2461,19 +3237,81 @@ def heard_split(
     :return: the batches to take, those held back, each in the order heard, and how many of ``cut``'s keys were taken
     :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], int]
     """
+    take, keep, _, took = _split_by_scopes(
+        ((batch, _scope_texts(prefix, batch.column(column))) for batch in batches if batch.num_rows),
+        deferred,
+        cut,
+        room,
+    )
+    return take, keep, took
+
+
+def heard_split_rows(
+    batches: Sequence[Any], scopes: Any, deferred: Collection[str], cut: str | None = None, room: int = 0
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[tuple[Any, Any], ...], int]:
+    """:func:`heard_split` for a table whose key does not name its state: each key heard's scope given beside the
+    batches (:func:`heard_row_scopes_of`), one a key heard in the order heard; a key whose scope is not known (null) is
+    always taken, never held back nor counted in ``cut``'s slice.
+
+    :param batches: the batches heard (key columns as text, ``__epoch``)
+    :ptype batches: Sequence[pyarrow.Table]
+    :param scopes: each key heard's scope, across the batches in order; null where not known
+    :ptype scopes: pyarrow.Array | pyarrow.ChunkedArray
+    :param deferred: the scopes held back
+    :ptype deferred: Collection[str]
+    :param cut: the scope taken in a slice; None for none
+    :ptype cut: str | None
+    :param room: how many of ``cut``'s keys heard to take
+    :ptype room: int
+    :return: as :func:`heard_split`, and with the batches held back each one and its keys' scopes (cut with it), so
+        they go back heard carrying them
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], tuple[tuple[pyarrow.Table, pyarrow.Array],
+        ...], int]
+    """
+    offsets = np.cumsum([0, *(batch.num_rows for batch in batches)])
+    return _split_by_scopes(
+        (
+            (batch, scopes.slice(int(start), batch.num_rows))
+            for batch, start in zip(batches, offsets[:-1], strict=True)
+            if batch.num_rows
+        ),
+        deferred,
+        cut,
+        room,
+    )
+
+
+def _split_by_scopes(
+    pairs: Iterable[tuple[Any, Any]], deferred: Collection[str], cut: str | None, room: int
+) -> tuple[tuple[Any, ...], tuple[Any, ...], tuple[tuple[Any, Any], ...], int]:
+    """batches heard split by their keys' scopes (:func:`heard_split`): each batch beside its keys' scopes, one batch's
+    scopes made at a time; each batch held back is also answered beside its own keys' scopes.
+
+    :param pairs: each batch heard (not empty) and its keys' scopes, a null where not known
+    :ptype pairs: Iterable[tuple[pyarrow.Table, pyarrow.Array | pyarrow.ChunkedArray]]
+    :param deferred: the scopes held back
+    :ptype deferred: Collection[str]
+    :param cut: the scope taken in a slice; None for none
+    :ptype cut: str | None
+    :param room: how many of ``cut``'s keys heard to take
+    :ptype room: int
+    :return: the batches taken, those held back, those held back each with its keys' scopes, and how many of
+        ``cut``'s keys were taken
+    :rtype: tuple[tuple[pyarrow.Table, ...], tuple[pyarrow.Table, ...], tuple[tuple[pyarrow.Table, pyarrow.Array],
+        ...], int]
+    """
     held_back = pa.array(sorted(deferred), pa.string())
     sliced = pa.array([cut] if cut is not None else [], pa.string())
     left = room
     took = 0
     take: list[Any] = []  # function-local: references to the batches
     keep: list[Any] = []  # function-local: references to the batches
-    for batch in batches:
-        if not batch.num_rows:
-            continue
-        scopes = _scope_texts(prefix, batch.column(column))
-        mask = pc.is_in(scopes, value_set=held_back)
+    kept_scopes: list[tuple[Any, Any]] = []  # function-local: one a batch held back
+    for batch, scopes in pairs:
+        # a key whose scope is not known (null) is neither held back nor of the cut
+        mask = pc.fill_null(pc.is_in(scopes, value_set=held_back), False)
         if cut is not None:
-            of_cut = pc.is_in(scopes, value_set=sliced)
+            of_cut = pc.fill_null(pc.is_in(scopes, value_set=sliced), False)
             # the cut scope's keys past the room left are held back: a running count of its keys in this batch
             counted = pc.cumulative_sum(pc.cast(of_cut, pa.int64()))
             past = pc.and_(of_cut, pc.greater(counted, left))
@@ -2486,10 +3324,12 @@ def heard_split(
             take.append(batch)
         elif kept == batch.num_rows:
             keep.append(batch)
+            kept_scopes.append((batch, scopes))
         else:
             take.append(batch.filter(pc.invert(mask)))
             keep.append(batch.filter(mask))
-    return tuple(take), tuple(keep), took
+            kept_scopes.append((keep[-1], scopes.filter(mask)))
+    return tuple(take), tuple(keep), tuple(kept_scopes), took
 
 
 def heard_scopes_job(prefix: str, column: bytes) -> tuple[str, ...]:
@@ -2936,3 +3776,149 @@ def _unprobed(spec: RecordSpec, page: pa.Table, keys: pa.Table) -> tuple[pa.Tabl
     if not met.any():
         return None, page
     return page.filter(pa.array(met)), page.filter(pa.array(~met))
+
+
+def heard_epochs_of(batches: Sequence[Any]) -> tuple[str, ...]:
+    """the distinct epochs some batches heard name, sorted: one a commit, never one a key. Arrow (``unique``), so a
+    thread runs it with the interpreter lock mostly released.
+
+    :param batches: the batches heard (``__epoch``)
+    :ptype batches: Sequence[pyarrow.Table]
+    :return: the epochs
+    :rtype: tuple[str, ...]
+    """
+    columns = [batch.column(_EPOCH) for batch in batches if batch.num_rows]
+    if not columns:
+        return ()
+    distinct = pc.unique(pc.drop_null(pa.chunked_array([chunk for column in columns for chunk in column.chunks])))
+    return tuple(sorted(str(epoch) for epoch in distinct.to_pylist()))  # one a distinct epoch, never one a key
+
+
+def heard_row_scopes_of(
+    table: str,
+    key: Sequence[str],
+    instants: Collection[str],
+    scope: tuple[str, str],
+    heard: Any,
+    named: Sequence[tuple[str, str]],
+    root: str | None,
+) -> Any:
+    """each key heard's scope, for a table that opts in to delta files and whose key does not name its state: the
+    state its epoch's file holds for it (its last row of the key there, a delete marker's state included, decision 27),
+    read off the volume a file at a time, the file's key and state columns alone
+    (:func:`~threetears.core.collections.delta_files.read_delta_file_key_scopes`). Null where not known: an epoch naming
+    no file, a file missing or unreadable (the pass's own read of it waits for it), a row that left the state column
+    out. Arrow and numpy, never a Python object a key.
+
+    Why: a pass bounds the keys it stages by whole states (``copy_follower.PASS_STAGE_KEYS``); such a table's keys were
+    left out of the bound, and one pass staged 1,824,868 keys of them at once (2026-12-06, the serving process at
+    4.96 GiB).
+
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: Sequence[str]
+    :param instants: its timestamp key columns
+    :ptype instants: Collection[str]
+    :param scope: its scope column and the scope's prefix
+    :ptype scope: tuple[str, str]
+    :param heard: the keys heard, key columns as text and ``__epoch``, in the order heard
+    :ptype heard: pyarrow.Table
+    :param named: each epoch whose record names a file, and the file
+    :ptype named: Sequence[tuple[str, str]]
+    :param root: the delta files' directory; None when no volume is mounted
+    :ptype root: str | None
+    :return: each key heard's scope (``prefix`` and the state), in the order heard; null where not known
+    :rtype: pyarrow.Array
+    """
+    count = heard.num_rows
+    if root is None or not named or not count:
+        return pa.nulls(count, pa.string())
+    column, prefix = scope
+    # function-local and read-only: each file's epochs (a commit of several records names one file), one a file
+    of_file: dict[str, list[str]] = {}
+    for epoch, name in named:
+        of_file.setdefault(name, []).append(epoch)
+    epochs = heard.column(_EPOCH)
+    found_at: list[Any] = []  # function-local: each file's keys heard, by position
+    found: list[Any] = []  # function-local: their scopes, one array a file
+    for name, epochs_of in sorted(of_file.items()):
+        mask = pc.fill_null(pc.is_in(epochs, value_set=pa.array(epochs_of, pa.string())), False)
+        at = np.flatnonzero(np.asarray(mask.to_numpy(zero_copy_only=False), dtype=bool))
+        if not len(at):
+            continue
+        try:
+            rows = read_delta_file_key_scopes(Path(root) / name, table=table, column=column)
+        except FileNotFoundError, DeltaFileUnreadableError:
+            # NOSILENT: its keys' scopes are not known, so they are taken; the pass's own read of the file waits for
+            # it, counted and logged at WARNING (copy_follower._merge_from_files)
+            continue
+        rows = rows.take(pa.array(last_rows(rows, key)))
+        file_codes, heard_codes = key_codes([key_text_table(rows, key, instants), heard.take(pa.array(at))], key)
+        places = pc.index_in(pa.array(heard_codes), value_set=pa.array(file_codes))
+        values = rows.column(column).combine_chunks().take(places)
+        found.append(pc.if_else(pc.is_valid(values), _scope_texts(prefix, values), pa.scalar(None, pa.string())))
+        found_at.append(at)
+    if not found:
+        return pa.nulls(count, pa.string())
+    index = np.full(count, -1, dtype=np.int64)
+    index[np.concatenate(found_at)] = np.arange(sum(len(at) for at in found_at), dtype=np.int64)
+    scopes = pa.chunked_array(found, pa.string()).combine_chunks()
+    return scopes.take(pa.array(index, mask=index < 0))
+
+
+def heard_row_scopes_job(
+    table: str,
+    key: tuple[str, ...],
+    instants: frozenset[str],
+    scope: tuple[str, str],
+    heard: bytes,
+    named: tuple[tuple[str, str], ...],
+    root: str | None,
+) -> bytes:
+    """:func:`heard_row_scopes_of`: the worker's job. The files are read here, off the volume.
+
+    :param table: the table
+    :ptype table: str
+    :param key: its key columns
+    :ptype key: tuple[str, ...]
+    :param instants: its timestamp key columns
+    :ptype instants: frozenset[str]
+    :param scope: its scope column and the scope's prefix
+    :ptype scope: tuple[str, str]
+    :param heard: the keys heard, IPC
+    :ptype heard: bytes
+    :param named: each epoch naming a file, and the file
+    :ptype named: tuple[tuple[str, str], ...]
+    :param root: the delta files' directory; None for none
+    :ptype root: str | None
+    :return: each key heard's scope, a table of the one column ``__scope``, IPC
+    :rtype: bytes
+    """
+    _one_cpu()
+    scopes = heard_row_scopes_of(table, key, instants, scope, from_ipc(heard), named, root)
+    return ipc_bytes(pa.table({_SCOPE: scopes}))
+
+
+def row_scope_counts(scopes: Sequence[Any]) -> tuple[tuple[tuple[str, int], ...], int]:
+    """how many keys heard each scope names, over some tables' keys whose scopes were found beside them
+    (:func:`heard_row_scopes_of`), and how many name none known: one count a scope, never one a key.
+
+    :param scopes: each table's keys' scopes, a null where not known
+    :ptype scopes: Sequence[pyarrow.Array | pyarrow.ChunkedArray]
+    :return: each scope and its keys, sorted by scope; and the keys of no scope known
+    :rtype: tuple[tuple[tuple[str, int], ...], int]
+    """
+    counted: Counter[str] = Counter()  # function-local: one entry a scope
+    unknown = 0
+    for column in scopes:
+        unknown += column.null_count
+        if len(column) == column.null_count:
+            continue
+        found = pc.value_counts(column)
+        for scope, count in zip(
+            found.field("values").to_pylist(), found.field("counts").to_pylist(), strict=True
+        ):  # one a distinct scope, never one a key
+            if scope is not None:
+                counted[str(scope)] += int(count)
+    return tuple(sorted(counted.items())), unknown

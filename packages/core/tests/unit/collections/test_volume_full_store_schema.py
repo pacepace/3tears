@@ -1,7 +1,7 @@
 """The writer writes each state's part in exactly the columns the copy holds (``delta_fold.FoldedTable.store``): the
 L3 bookkeeping columns left out, NUMERIC text cast to the copy's decimal, the copy's own computed columns computed by
 the very hook the copy runs (``FoldedTable.computed``). The copy then takes each such file as its part, byte for byte
-(Pace, 2026-12-02: "the writer writes exactly the columns the pod holds"). Why: the reports wiring test saw
+(Pace, 2026-12-02: the writer writes the very columns the pod holds). Why: the reports wiring test saw
 ``parts_adopted`` 0 for every table, the fold's file never equalling the copy's schema.
 
 The contract this pins (``volume_fulls.write_full_part``'s ``stored``, ``delta_fold._as_stored``,
@@ -279,7 +279,7 @@ def test_the_folds_file_and_fingerprint_stay_the_folds_columns(tmp_path: Path) -
     rows = _snapshots("TX")
     stored = _written(tmp_path, "TX", rows)
     plain = _written(tmp_path, "TX", rows, None)
-    assert read_volume_file(tmp_path / stored.file).schema.names == _FOLD.names
+    assert read_volume_file(tmp_path / stored.whole_file).schema.names == _FOLD.names
     assert stored.fingerprint == plain.fingerprint
     kinds = tuple((column.name, column.column_type) for column in _L3)
     assert other_columns_parts(FullTable(version="inc:4", parts=(stored,)), kinds) == ()
@@ -291,7 +291,7 @@ def test_an_older_consumer_writes_and_reads_as_before(tmp_path: Path) -> None:
     but the one store-layout file it always wrote."""
     part = _written(tmp_path, "TX", _snapshots("TX"), None)
     assert part.layout == STORE_LAYOUT and not part.pieces
-    assert read_volume_file(tmp_path / part.file).schema.names == _FOLD.names
+    assert read_volume_file(tmp_path / part.whole_file).schema.names == _FOLD.names
     older = _FOLDED.plain()
     assert Folding.of(older[:8]).store is None and Folding.of(older[:8]).stored is None
     assert Folding.of(older).store == STORED_SCHEMA
