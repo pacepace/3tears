@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import pickle
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -470,3 +471,19 @@ class TestThePoolTheHelperBuilds:
         """Flips if a zero or negative limit (every wait failing at once) is accepted."""
         with pytest.raises(ValueError, match="acquire_timeout"):
             await pools("acq_bad_limit", acquire_timeout=limit)
+
+
+def test_an_acquire_timeout_crosses_a_process_whole() -> None:
+    """the busy refusal comes back pickled as itself: its type, text and the pool's facts."""
+    refused = PoolAcquireTimeoutError(pool_name="l3", max_size=4, in_use=4, waited_seconds=2.5, limit_seconds=2.0)
+    back = pickle.loads(pickle.dumps(refused))
+    assert type(back) is PoolAcquireTimeoutError
+    assert isinstance(back, TimeoutError) and isinstance(back, ResourceBusyError)
+    assert str(back) == str(refused)
+    assert (back.pool_name, back.max_size, back.in_use, back.waited_seconds, back.limit_seconds) == (
+        "l3",
+        4,
+        4,
+        2.5,
+        2.0,
+    )

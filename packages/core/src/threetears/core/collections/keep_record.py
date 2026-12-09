@@ -76,6 +76,7 @@ from threetears.core.keyed import KeyBatch, KeyColumns
 from threetears.core.keyed.prefix_bounds import read_prefix_heads_arrow, read_prefix_ranges_arrow
 from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.tenancy import TENANT_BY_SCHEMA
+from threetears.interfaces.errors import PicklesWhole
 
 #: the exported surface: what a product or another module calls. COVER_SCHEMA, the cover reads' answer, is not
 #: exported: no caller outside this module names it.
@@ -258,7 +259,7 @@ class KeepRecord:
     fill_command: str
 
 
-class KeptRecordMissingError(RuntimeError):
+class KeptRecordMissingError(PicklesWhole, RuntimeError):
     """a state holds rows in L3 but its kept-rows record cannot be trusted, so the rebuild will not read it."""
 
     def __init__(self, table: str, state: str, why: str, command: str) -> None:

@@ -55,6 +55,7 @@ from typing import Any, Final
 import asyncpg
 
 from threetears.core.config import DEFAULT_POOL_ACQUIRE_TIMEOUT_SECONDS
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe.failures import ResourceBusyError
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, histogram
@@ -105,7 +106,7 @@ _TERMINATED_ON_RELEASE = counter(
 )
 
 
-class PoolAcquireTimeoutError(TimeoutError, ResourceBusyError):
+class PoolAcquireTimeoutError(PicklesWhole, TimeoutError, ResourceBusyError):
     """no connection of a platform pool came free within the wait's limit; nothing ran.
 
     A :class:`TimeoutError`, so a caller that answers a timed-out ``acquire`` with "pool busy" (the

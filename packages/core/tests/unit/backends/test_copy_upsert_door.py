@@ -9,6 +9,7 @@ Each test drives the proxy's own request path against a broker that keeps every 
 from __future__ import annotations
 
 import json
+import pickle
 import uuid
 from datetime import timedelta
 from typing import Any
@@ -170,3 +171,12 @@ async def test_a_held_key_through_the_door_raises_the_asyncpg_error_the_insert_r
                 else:
                     await conn.execute("INSERT INTO runs (run_id, state, votes) VALUES ($1, $2, $3)", "r1", "NC", 1)
         assert raised.value.constraint_name == "runs_pkey"
+
+
+def test_a_closed_door_crosses_a_process_whole() -> None:
+    """the refusal a worker raises comes back pickled as itself: its type, text, reason and budget."""
+    refused = ArrowWriteDoorClosedError("no door", reason="no_door", past_budget=True)
+    back = pickle.loads(pickle.dumps(refused))
+    assert type(back) is ArrowWriteDoorClosedError
+    assert str(back) == "no door"
+    assert (back.reason, back.past_budget) == ("no_door", True)

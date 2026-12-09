@@ -2138,7 +2138,7 @@ class _FileWaitError(PicklesWhole, RuntimeError):
         self.why = why
 
 
-class _PartlyStaged(Exception):
+class _PartlyStaged(PicklesWhole, Exception):
     """a table's keyed read failed while its stage was whole: the pages it finished (``staged``; None for none) are
     kept with the table's earlier stage, and its caller raises ``cause`` as the pass's failure
     (:meth:`CopyFollower._stage`). Raised only where every keys page staged has its rows page beside it.
