@@ -173,7 +173,8 @@ async def test_the_backstop_announces_a_dead_writer_s_rows_from_the_tables_own_v
     by_table: dict[str, list[dict[str, Any]]] = {}
     for record in source.records:
         by_table.setdefault(record["table"], []).append(record)
-    [keyed, whole] = by_table[VERSIONED]
+    # the run deleted first, the rows after it: a copy clearing it never removes a row written again
+    [whole, keyed] = by_table[VERSIONED]
     assert keyed["rows"] == [(("CA", "r1", "ann"), _TENANT), (("CA", "r1", "bob"), _TENANT)], keyed
     assert not keyed["keys_unknown"]
     assert whole["rows"] is None and whole["prefixes"] == [{SCOPE: "CA", "run_id": "run7"}], whole

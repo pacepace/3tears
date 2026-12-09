@@ -6,8 +6,9 @@ rows stamped since X (``table_restore``, ``epoch_reads``). The ring's notes carr
 invalidation column, and a ``TRUNCATE`` left a whole-table note naming the reset. These tests hold the rebuilt reads to
 that:
 
-- a table declaring two invalidation columns (its tenant column and another) comes back with both, from the restore
-  and from the backstop's read, a row a write moved in place again with the values it left;
+- a table declaring two invalidation columns (its tenant column and another) comes back with both, from the epoch-range
+  read a restore's keys-unknown record is resolved by and from the backstop's, a row a write moved in place again with
+  the values it left;
 - a reset after X (``SqlL3Backend.truncate``) leaves its reset marker, and the restore, the backstop and a keys-unknown
   page hear the table cleared whole, as a reset.
 
@@ -27,15 +28,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import duckdb
-
 from threetears.core.backends.sql import SqlL3Backend
-from threetears.core.change_note_fold import RestoreFolder
-from threetears.core.collections.epoch_change import RESET_REASON
+from threetears.core.collections.epoch_change import RESET_REASON, read_epoch_change_body
 from threetears.core.collections.epoch_reads import epoch_keys_page, epoch_range, range_rows
 from threetears.core.collections.lost_writes import announce_window
 from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
-from threetears.core.collections.table_restore import TableChanges, restored_tables
+from threetears.core.collections.table_restore import ChangedTableRecords, restored_tables
 from threetears.core.ddl.row_epoch import ROW_STAMPED, row_versions
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE
 from threetears.core.ddl.tenant_moves import TENANT_MOVES_TABLE
@@ -226,24 +225,20 @@ class _Conn:
 
 
 async def _restored(db: _Db, floor: int) -> list[NotedChange]:
-    """what a restore from X = ``floor`` appends: every table's changes, folded in the restore's worker."""
+    """what a restore from X = ``floor`` appends: each table's resets, deleted runs and one keys-unknown record."""
     tables = await restored_tables(db)
-    folder = RestoreFolder()
-    folder.start()
-    try:
-        return [change async for change in TableChanges(db, tables, floor, folder, None)]
-    finally:
-        await folder.close()
-        await folder.closed()
+    return [change async for change in ChangedTableRecords(db, tables, floor, datetime.now(UTC), None)]
 
 
-def _records(changes: list[NotedChange]) -> list[tuple[str, str | None, tuple[str, ...], dict[str, Any] | None]]:
-    """each restored row: its table, the tenant its record goes under, its key and its invalidation columns."""
-    found = []
-    for change in changes:
-        for body in change.bodies:
-            for row in json.loads(body)["rows"]:
-                found.append((change.table, change.tenant, tuple(row["ids"]), row.get("columns")))
+async def _records(
+    db: _Db, floor: int, ceiling: int
+) -> list[tuple[str, str | None, tuple[str, ...], dict[str, Any] | None]]:
+    """each row a restore's keys-unknown record of its table is resolved to (the epoch range from X a follower reads):
+    its table, the tenant it is heard under, its key and its invalidation columns."""
+    found: list[tuple[str, str | None, tuple[str, ...], dict[str, Any] | None]] = []
+    for table in await restored_tables(db):
+        async for rows in range_rows(db, table, floor, ceiling, page=10):
+            found.extend((table.table, row.tenant, row.keys, row.columns) for row in rows)
     return sorted(found, key=repr)
 
 
@@ -296,7 +291,13 @@ async def test_a_table_declaring_two_invalidation_columns_comes_back_carrying_bo
     db.stamped("r3", "c1", "gov", floor - 5)  # before X: no record names it
     db.version("VA", "r9", "c2", "ag", floor + 9)
 
-    restored = _records(await _restored(db, floor))
+    _, ceiling = epoch_range((since, until))
+    summaries = await _restored(db, floor)
+    assert sorted((change.table, change.tenant) for change in summaries) == sorted(
+        [(STAMPED, None), (VERSIONED, None)]
+    ), "one record a table changed since X, keys unknown, under every tenant of a column tenancy"
+    assert all(not change.rows and not change.whole_table for change in summaries), summaries
+    restored = await _records(db, floor, ceiling)
 
     c0, c1, c2 = value_tenant("c0"), value_tenant("c1"), value_tenant("c2")
     assert restored == sorted(
@@ -309,7 +310,6 @@ async def test_a_table_declaring_two_invalidation_columns_comes_back_carrying_bo
         key=repr,
     ), restored
 
-    _, ceiling = epoch_range((since, until))
     tables = {table.table: table for table in await restored_tables(db)}
     backstop = [row async for rows in range_rows(db, tables[STAMPED], floor, ceiling, page=10) for row in rows]
     assert sorted((row.tenant, row.keys, sorted((row.columns or {}).items())) for row in backstop) == sorted(
@@ -356,7 +356,7 @@ async def test_a_reset_after_x_is_heard_whole_by_the_restore_and_the_backstop() 
     resets = sorted((change.table, change.tenant) for change in restored if change.whole_table)
     assert resets == [(VERSIONED, None), (STAMPED, None)], restored
     assert {change.reason for change in restored if change.whole_table} == {RESET_REASON}, restored
-    assert not _records(restored), "an emptied table has no row left to name"
+    assert [change for change in restored if not change.whole_table] == [], "an emptied table has no row left to name"
 
     tables = {table.table: table for table in await restored_tables(db)}
     for name in (STAMPED, VERSIONED):
@@ -391,7 +391,11 @@ async def test_a_reset_after_x_is_heard_whole_by_the_restore_and_the_backstop() 
 async def test_every_restored_change_names_the_relation_it_was_read_from() -> None:
     """Flips if a change the keeper's restore streams names no relation (``NotedChange.declared``), or another than
     the one it was read from: the owners' gate (``owners_write_owed``) is asked by it, so a declaring owner's table
-    would be restored naming no owed file, or two owners' tables of one name could not be told apart."""
+    would be restored naming no owed file, or two owners' tables of one name could not be told apart. The one kind
+    that names none is the keys-unknown record (``ChangedTableRecords._unknown``): by the owner's ruling of 2026-12-08
+    it is never offered to owners and is written as 0.96.6 writes it, one restored keys-unknown body and no
+    ``declared``, so an opted-in owner's copies take the writer's full once after a log loss. That kind is held to
+    exactly that form, one a table written since X."""
     db = _Db(_schemas())
     _, _, floor = _bracket()
     db.stamped("r1", "c1", "gov", floor + 5)
@@ -399,7 +403,17 @@ async def test_every_restored_change_names_the_relation_it_was_read_from() -> No
     tables = {(table.schema, table.table): table for table in await restored_tables(db)}
     restored = await _restored(db, floor)
     assert {change.table for change in restored} == {STAMPED, VERSIONED}, restored
-    assert all(change.declared == tables[(SCHEMA, change.table)] for change in restored), restored
+    bodies = [[read_epoch_change_body(body, change.table, "restore") for body in change.bodies] for change in restored]
+    unknown = [
+        (change, read) for change, read in zip(restored, bodies, strict=True) if any(r.keys_unknown for r in read)
+    ]
+    others = [change for change, read in zip(restored, bodies, strict=True) if not any(r.keys_unknown for r in read)]
+    assert sorted(change.table for change, _ in unknown) == sorted([STAMPED, VERSIONED]), restored
+    assert all(
+        change.declared is None and len(read) == 1 and read[0].keys_unknown and read[0].restored
+        for change, read in unknown
+    ), unknown
+    assert all(change.declared == tables[(SCHEMA, change.table)] for change in others), others
 
     await SqlL3Backend(db).truncate(f"{SCHEMA}.{STAMPED}", reason=RESET_REASON)
     resets = [change for change in await _restored(db, floor) if change.whole_table]

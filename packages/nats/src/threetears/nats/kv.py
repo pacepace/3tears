@@ -80,11 +80,13 @@ from threetears.nats._stream_listing import stream_subjects
 from threetears.nats._kv_markers import KV_OPERATION_HEADER, is_kv_removal
 from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.errors import (
+    ChangeLogUpdateRefusedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
     KvError,
     KvFullError,
     KvReadRefusedError,
+    KvRollupRefusedError,
     KvStoreExhaustedError,
     KvValueTooLargeError,
     NatsClientError,
@@ -4247,6 +4249,13 @@ _CHANGE_LOG_HISTORY: Final = 1_000_000_000
 #: the per-call deadline of a change log operation
 _CHANGE_LOG_OP_TIMEOUT_SECONDS: Final = 5.0
 
+#: the server's description of a write whose rollup header the stream does not permit. nats-server v2.12.6 answers
+#: it, as ``JSStreamRollupFailedErrF``, for a stream with ``allow_rollup_hdrs`` off or ``deny_purge`` on, and stores
+#: nothing (``stream.go:5837-5841`` single, ``jetstream_batching.go:320-324`` clustered). Matched by description, as
+#: :data:`_MAX_BYTES_EXCEEDED` is, because the code (10111) is the generic "rollup failed" one;
+#: ``test_change_log_rollup_live.py`` pins the code and the description against a real server.
+_ROLLUP_NOT_PERMITTED: Final = "rollup not permitted"
+
 
 class NatsChangeLog:
     """an append-only log of keyed records over one JetStream stream, whose sequence numbers each record.
@@ -4320,8 +4329,18 @@ class NatsChangeLog:
         first_seq: int | None = None,
         continues: tuple[str, int | None] | None = None,
         restoring: str | None = None,
+        anchor: tuple[str, bytes] | None = None,
     ) -> ChangeLogState:
         """create the log when absent, and say what it holds; a live log is kept as it is.
+
+        With ``anchor`` (a key and its record) the log is created open only to that key's subject, the record is
+        appended, and only then is the log opened to every key: no other record can be the log's first, whoever was
+        waiting to append (a writer's publish to any other key meanwhile finds no stream and is refused as absent, and a
+        consumer filtered on any other key is refused). WHY: a reset's rollup that removed a record landed before the
+        anchor would move the log's first sequence past a follower carried to the log's start. If opening fails after
+        the record is in, the log stays open only to that key (FACT: it holds the anchor, every other append is refused
+        as absent): the next ``declare`` with an anchor finds it so and finishes it, appending the record first if it is
+        not there.
 
         :param max_age: how long a record is kept
         :ptype max_age: timedelta
@@ -4341,20 +4360,26 @@ class NatsChangeLog:
         :param restoring: for a restore not yet finished, the lost log's incarnation; it continues nothing
             until :meth:`label_restored`
         :ptype restoring: str | None
+        :param anchor: the log's first record, ``(key, value)``; ``None`` opens the log to every key at once
+        :ptype anchor: tuple[str, bytes] | None
         :return: what it holds
         :rtype: ChangeLogState
-        :raises KvError: when it can be neither created nor read
+        :raises KvError: when it can be neither created nor read, or (with ``anchor``) not opened
         """
-        live = await self.state()
-        if live is not None:
+        info = await self._stream_info()
+        if info is not None:
+            live = self._state_of(info)
+            if anchor is not None:
+                await self._open_after(anchor, live.incarnation, info)
             return live
         js = self._client.jetstream_context()
+        every_key = f"$KV.{self._bucket}.>"
 
         def config(count: int) -> StreamConfig:
             """the stream's configuration on ``count`` replicas."""
             return StreamConfig(
                 name=self._stream,
-                subjects=[f"$KV.{self._bucket}.>"],
+                subjects=[every_key if anchor is None else self._subject(anchor[0])],
                 storage=StorageType.MEMORY,
                 num_replicas=count,
                 max_age=max_age.total_seconds(),
@@ -4399,7 +4424,54 @@ class NatsChangeLog:
         state = await self.state()
         if state is None:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was created", bucket=self._bucket)
+        if anchor is not None:
+            await self._open_after(anchor, state.incarnation, await self._stream_info())
+            opened = await self.state()
+            if opened is None:
+                raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was opened", bucket=self._bucket)
+            return opened
         return state
+
+    async def _open_after(self, anchor: tuple[str, bytes], incarnation: str, info: Any) -> None:
+        """open a log :meth:`declare` created open only to the anchor's subject: append the anchor where its key holds
+        no record, then open the log to every key. A log already open is left as it is (one read).
+
+        :param anchor: the anchor's key and record
+        :ptype anchor: tuple[str, bytes]
+        :param incarnation: the log's incarnation, naming the anchor's append (one record per log inside the dedup
+            window, however many declares finish it)
+        :ptype incarnation: str
+        :param info: the stream's info as just read; ``None`` when it vanished
+        :ptype info: Any
+        :return: None
+        :rtype: None
+        :raises KvError: when the log cannot be read, the anchor appended or the log opened
+        """
+        if info is None:
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
+        js = self._client.jetstream_context()
+        every_key = f"$KV.{self._bucket}.>"
+        held = info.config
+        if every_key in (held.subjects or []):
+            return
+        key, value = anchor
+        if await self.last(key) is None:
+            await self.append(key, value, msg_id=f"anchor-{incarnation}")
+        opened = dataclasses.replace(held, subjects=[every_key])
+        sent = time.monotonic()
+        try:
+            await self._call(lambda: js.update_stream(opened), "change log open")
+        except APIError as exc:
+            raise KvError(f"change log {self._stream} holds its anchor but could not be opened: {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise self._update_failed(
+                "its opening to every key",
+                "The log holds its anchor and stays closed to every writer: each append is refused as absent, so "
+                "every writer's epoch is held, never published. The keeper's next pass declares the log again and "
+                "retries the opening",
+                exc,
+                sent,
+            ) from exc
 
     async def state(self) -> ChangeLogState | None:
         """what the log holds, or ``None`` when the broker holds no such stream.
@@ -4408,14 +4480,33 @@ class NatsChangeLog:
         :rtype: ChangeLogState | None
         :raises KvError: when the stream cannot be read
         """
+        info = await self._stream_info()
+        return None if info is None else self._state_of(info)
+
+    async def _stream_info(self) -> Any:
+        """the stream's info, or ``None`` when the broker holds no such stream: one ``STREAM.INFO``.
+
+        :return: the info
+        :rtype: Any
+        :raises KvError: when the stream cannot be read
+        """
         js = self._client.jetstream_context()
         try:
-            info = await self._call(lambda: js.stream_info(self._stream), "change log info")
+            return await self._call(lambda: js.stream_info(self._stream), "change log info")
         except NatsNotFoundError:
             # NOSILENT: an absent log is an answer, not a failure
             return None
         except _BOUNDED_CALL_FAILURES as exc:
             raise KvError(f"change log {self._stream} could not be read: {exc}") from exc
+
+    def _state_of(self, info: Any) -> ChangeLogState:
+        """what a stream's info says the log holds.
+
+        :param info: the info
+        :ptype info: Any
+        :return: the state
+        :rtype: ChangeLogState
+        """
         metadata = info.config.metadata or {}
         incarnation = metadata.get(CHANGE_LOG_INCARNATION_METADATA) or f"created-{info.created}"
         max_bytes = info.config.max_bytes
@@ -4433,6 +4524,7 @@ class NatsChangeLog:
             max_age=timedelta(seconds=float(info.config.max_age)) if info.config.max_age else None,
             restoring=str(restoring) if restoring else None,
             cleanup_floor=published_cleanup_floor(metadata.get(CHANGE_LOG_CLEANUP_FLOOR_METADATA), str(incarnation)),
+            open_to_writers=f"$KV.{self._bucket}.>" in (info.config.subjects or []),
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
@@ -4511,8 +4603,14 @@ class NatsChangeLog:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was {what}", bucket=self._bucket)
         return state
 
-    async def append(self, key: str, value: bytes, *, msg_id: str) -> int:
+    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int:
         """append one record under ``key``, and say the sequence the stream gave it.
+
+        With ``supersedes`` the publish carries ``Nats-Rollup: sub``: the server stores this record, then drops
+        every older record under ``key`` (and no other key's). It stores first and purges after
+        (nats-server v2.12.6 ``stream.go:6158-6199``), so a log at its bound refuses it like any append
+        (``memstore.go:224``, discard new): a rollup never frees a full log. When the oldest record of the whole
+        log is among those dropped, the log's ``first_seq`` moves to the next record it holds.
 
         :param key: the key
         :ptype key: str
@@ -4520,26 +4618,39 @@ class NatsChangeLog:
         :ptype value: bytes
         :param msg_id: the append's identity: an append retried with it inside the dedup window records once
         :ptype msg_id: str
+        :param supersedes: whether this record replaces every older record under ``key``; only the log's
+            owner permits it (:meth:`raise_bound` with ``rollups``)
+        :ptype supersedes: bool
         :return: the record's sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the broker holds no such stream; nothing is created
         :raises KvFullError: when the log is at its bound
+        :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups; nothing is recorded
         :raises KvError: when the append failed otherwise, or its outcome is unknown
         """
         js = self._client.jetstream_context()
+        headers = {"Nats-Msg-Id": msg_id}
+        if supersedes:
+            headers[Header.ROLLUP] = "sub"
         try:
             ack = await publish_bounded(
                 js,
                 self._subject(key),
                 value,
                 timeout=_CHANGE_LOG_OP_TIMEOUT_SECONDS,
-                headers={"Nats-Msg-Id": msg_id},
+                headers=headers,
             )
         except NatsNoStreamResponseError as exc:
             raise KvBucketNotFoundError(
                 f"change log {self._stream} is absent; the append was not recorded", bucket=self._bucket
             ) from exc
         except APIError as exc:
+            if supersedes and _ROLLUP_NOT_PERMITTED in api_description(exc).lower():
+                rollup_refused = KvRollupRefusedError(
+                    f"change log {self._stream} refused a superseding append: {exc}", bucket=self._bucket
+                )
+                rollup_refused.server_error_code = api_err_code(exc)
+                raise rollup_refused from exc
             refusal = _refusal_for_its_room_or_size(exc)
             if refusal is not None:
                 raise refusal(f"change log {self._stream} refused an append: {exc}", bucket=self._bucket) from exc
@@ -4549,6 +4660,85 @@ class NatsChangeLog:
         except _BOUNDED_CALL_FAILURES as exc:
             raise KvError(f"change log {self._stream} append failed: {exc}") from exc
         return int(ack.seq)
+
+    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]:
+        """the owner's in-place update of a live log: raise its bound to ``max_bytes``, and permit rollups.
+
+        Raises the stream's ``max_bytes`` when the live bound is lower, and never lowers it (an unbounded log is
+        left unbounded). With ``rollups`` turns ``allow_rollup_hdrs`` on, which JetStream accepts on a live stream;
+        it never turns it off. Every other setting is sent back exactly as the server reports it. Only the log's
+        owner calls it: a stream update is a management verb no pod is granted. Idempotent: a log already there is
+        not updated.
+
+        :param max_bytes: the bound the log should hold at least
+        :ptype max_bytes: int
+        :param rollups: whether to permit ``supersedes`` appends (:meth:`append`)
+        :ptype rollups: bool
+        :return: each setting changed, as ``{field: (before, after)}``; empty when nothing changed
+        :rtype: dict[str, tuple[Any, Any]]
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the stream cannot be read or updated
+        """
+        info = await self._stream_info()
+        if info is None:
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket)
+        js = self._client.jetstream_context()
+        held = info.config
+        changes: dict[str, tuple[Any, Any]] = {}
+        live_bound = held.max_bytes
+        # unset, zero and -1 all mean unbounded, which no bound raises
+        if live_bound is not None and 0 < live_bound < max_bytes:
+            changes["max_bytes"] = (live_bound, max_bytes)
+        if rollups and not held.allow_rollup_hdrs:
+            changes["allow_rollup_hdrs"] = (bool(held.allow_rollup_hdrs), True)
+        if not changes:
+            return changes
+        updated = dataclasses.replace(held, **{field: after for field, (_before, after) in changes.items()})
+        sent = time.monotonic()
+        try:
+            await self._call(lambda: js.update_stream(updated), "change log update")
+        except APIError as exc:
+            raise KvError(f"change log {self._stream} could not be updated ({sorted(changes)}): {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise self._update_failed(
+                f"its update of {sorted(changes)}",
+                "The log keeps its bound and takes no rollups (a reset is appended plainly); the keeper tries the "
+                "update again after its next anchor",
+                exc,
+                sent,
+            ) from exc
+        return changes
+
+    def _update_failed(self, what: str, state: str, exc: BaseException, sent: float) -> KvError:
+        """the error for an in-place update of the log's stream that went unanswered.
+
+        A permissions violation answers the refused request with nothing, exactly as an unreachable broker does; the
+        violation reaches only the connection's error callback, which records its subject
+        (:meth:`threetears.nats.NatsClient.publish_refused_since`). Where it names this stream's ``STREAM.UPDATE``
+        since the update was sent, the owner's grant is the cause, said as such; otherwise the update failed.
+
+        :param what: the update, for the message
+        :ptype what: str
+        :param state: the state the log is left in, and when it is tried again
+        :ptype state: str
+        :param exc: what the call raised
+        :ptype exc: BaseException
+        :param sent: the ``time.monotonic()`` reading the update was sent at
+        :ptype sent: float
+        :return: the error to raise
+        :rtype: KvError
+        """
+        subject = f"$JS.API.STREAM.UPDATE.{self._stream}"
+        refused = self._client.publish_refused_since(f"STREAM.UPDATE.{self._stream}", sent)
+        if refused is None:
+            return KvError(f"change log {self._stream}: {what} failed: {exc}. {state}.")
+        return ChangeLogUpdateRefusedError(
+            f"change log {self._stream}: the server refused {what} ({refused!r}): the log's owner (the process "
+            f"running its keeper, the hub) lacks stream update on the change-log stream. Grant it {subject}; a "
+            f"JsResource.kv(..., scope=None) grant carries it, with STREAM.CREATE and STREAM.INFO. {state}.",
+            bucket=self._bucket,
+            stream=self._stream,
+        )
 
     def _entry(self, raw: Any) -> ChangeLogEntry:
         """the entry one nats-py stream message is.

@@ -391,16 +391,18 @@ class Subjects:
     # ------------------------------------------------------------------
 
     @classmethod
-    def agent_register(cls) -> Subject:
+    def agent_register(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for agent pod self-registration.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.agents.register``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.agents.register", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.agents.register", kind="point")
 
     @classmethod
-    def agent_deregister(cls) -> Subject:
+    def agent_deregister(cls, *, namespace: str | None = None) -> Subject:
         """fire-and-forget subject an agent pod publishes on graceful shutdown.
 
         lets a cleanly-stopping pod remove its endpoint from the router catalog
@@ -408,13 +410,15 @@ class Subjects:
         backstop that only catches ungraceful kills). every router replica
         subscribes WITHOUT a queue group so each replica's catalog drops the pod.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.agents.deregister``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.agents.deregister", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.agents.deregister", kind="point")
 
     @classmethod
-    def agent_heartbeat(cls, agent_id: str | UUID, pod_id: str | UUID) -> Subject:
+    def agent_heartbeat(cls, agent_id: str | UUID, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """publish subject for one agent pod's heartbeat.
 
         The ``agent_id`` leads the subject as the AUTHENTICATED segment
@@ -427,25 +431,31 @@ class Subjects:
         :ptype agent_id: str | UUID
         :param pod_id: agent pod identifier
         :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.agents.heartbeat.{agent_id}.{pod_id}``
         :rtype: Subject
         """
         return Subject(
-            path=f"{_ns()}.agents.heartbeat.{sanitize_subject_segment(agent_id)}.{sanitize_subject_segment(pod_id)}",
+            path=f"{_ns_or(namespace)}.agents.heartbeat.{sanitize_subject_segment(agent_id)}.{sanitize_subject_segment(pod_id)}",
             kind="point",
         )
 
     @classmethod
-    def agent_heartbeat_wildcard(cls) -> Subject:
+    def agent_heartbeat_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """wildcard subscribe pattern for all agent-pod heartbeats.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.agents.heartbeat.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.agents.heartbeat.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.agents.heartbeat.>", kind="pattern")
 
     @classmethod
-    def agent_reregister_request(cls, agent_id: str | UUID, pod_id: str | UUID) -> Subject:
+    def agent_reregister_request(
+        cls, agent_id: str | UUID, pod_id: str | UUID, *, namespace: str | None = None
+    ) -> Subject:
         """router -> agent pod nudge to re-register after deregistration.
 
         Published by :class:`AgentHeartbeatMonitor.handle_heartbeat` when a
@@ -467,11 +477,13 @@ class Subjects:
         :ptype agent_id: str | UUID
         :param pod_id: target agent pod identifier
         :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.agents.reregister_request.{agent_id}.{pod_id}``
         :rtype: Subject
         """
         return Subject(
-            path=f"{_ns()}.agents.reregister_request.{sanitize_subject_segment(agent_id)}.{sanitize_subject_segment(pod_id)}",
+            path=f"{_ns_or(namespace)}.agents.reregister_request.{sanitize_subject_segment(agent_id)}.{sanitize_subject_segment(pod_id)}",
             kind="point",
         )
 
@@ -496,18 +508,20 @@ class Subjects:
         return Subject(path=f"{_ns()}.agents.route.>", kind="pattern")
 
     @classmethod
-    def agent_internal(cls, agent_id: str | UUID, pod_id: str | UUID) -> Subject:
+    def agent_internal(cls, agent_id: str | UUID, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """direct agent-pod inbox subject for routed traffic.
 
         :param agent_id: target agent identifier
         :ptype agent_id: str | UUID
         :param pod_id: target pod identifier
         :ptype pod_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.agents.internal.{agent_id}.{pod_id}``
         :rtype: Subject
         """
         return Subject(
-            path=f"{_ns()}.agents.internal.{sanitize_subject_segment(agent_id)}.{sanitize_subject_segment(pod_id)}",
+            path=f"{_ns_or(namespace)}.agents.internal.{sanitize_subject_segment(agent_id)}.{sanitize_subject_segment(pod_id)}",
             kind="point",
         )
 
@@ -546,7 +560,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.agents.turn.>", kind="pattern")
 
     @classmethod
-    def agent_turn_deadletter(cls) -> Subject:
+    def agent_turn_deadletter(cls, *, namespace: str | None = None) -> Subject:
         """dead-letter subject for turns the router exhausted (resilience-task-07).
 
         a turn that stays undeliverable after the bounded redelivery budget is
@@ -555,10 +569,12 @@ class Subjects:
         in the ``{ns}-agents-turn`` stream (which is declared over this subject too)
         with no consumer draining it: inspectable, not lost, not looping.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.agents.turn-deadletter``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.agents.turn-deadletter", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.agents.turn-deadletter", kind="point")
 
     @classmethod
     def agent_complete(cls, correlation_id: str | UUID) -> Subject:
@@ -632,7 +648,7 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.tools.heartbeat.{_routing_token(pod_id)}", kind="point")
 
     @classmethod
-    def tools_heartbeat_wildcard(cls) -> Subject:
+    def tools_heartbeat_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """wildcard subscribe pattern for all tool-pod heartbeats.
 
         the ``>`` tail spans both single-token Tool Pod heartbeats
@@ -641,13 +657,15 @@ class Subjects:
         registry / health monitor sees every pod's heartbeat regardless of
         pod-id shape.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.heartbeat.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.heartbeat.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.heartbeat.>", kind="pattern")
 
     @classmethod
-    def tools_heartbeat_agent_subtree(cls, agent_id: str | UUID) -> Subject:
+    def tools_heartbeat_agent_subtree(cls, agent_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """publish-grant pattern for an agent pod's OWN in-process tool heartbeats.
 
         the agent serves its in-process tools (workspace / knowledge_drafts /
@@ -660,10 +678,14 @@ class Subjects:
 
         :param agent_id: the authenticated agent identity to scope the subtree on
         :ptype agent_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.heartbeat.{agent_id}.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.heartbeat.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
+        return Subject(
+            path=f"{_ns_or(namespace)}.tools.heartbeat.{sanitize_subject_segment(agent_id)}.>", kind="pattern"
+        )
 
     @classmethod
     def tools_discover(cls, *, namespace: str | None = None) -> Subject:
@@ -678,13 +700,15 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.tools.discover", kind="point")
 
     @classmethod
-    def tools_call(cls) -> Subject:
+    def tools_call(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for agent -> registry tool invocation.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.call``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.call", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.tools.call", kind="point")
 
     @classmethod
     def tools_internal(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
@@ -710,7 +734,7 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.tools.internal.{_routing_token(pod_id)}", kind="point")
 
     @classmethod
-    def tools_internal_wildcard(cls) -> Subject:
+    def tools_internal_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """registry-side forward-grant pattern spanning EVERY tool pod's internal subject.
 
         the registry proxy forwards each agent call to the target pod's
@@ -719,13 +743,15 @@ class Subjects:
         (``tools.internal.{agent_id}.{instance}``). granted ONLY to the trusted
         registry router (never a pod), which legitimately reaches every pod.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.internal.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.internal.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.internal.>", kind="pattern")
 
     @classmethod
-    def tools_internal_agent_subtree(cls, agent_id: str | UUID) -> Subject:
+    def tools_internal_agent_subtree(cls, agent_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """subscribe-grant pattern for an agent pod's OWN in-process tool calls.
 
         the agent's in-process tool server subscribes
@@ -738,10 +764,14 @@ class Subjects:
 
         :param agent_id: the authenticated agent identity to scope the subtree on
         :ptype agent_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.internal.{agent_id}.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.internal.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
+        return Subject(
+            path=f"{_ns_or(namespace)}.tools.internal.{sanitize_subject_segment(agent_id)}.>", kind="pattern"
+        )
 
     @classmethod
     def tools_probe(cls, pod_id: str | UUID, *, namespace: str | None = None) -> Subject:
@@ -762,7 +792,7 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.tools.probe.{_routing_token(pod_id)}", kind="point")
 
     @classmethod
-    def tools_probe_wildcard(cls) -> Subject:
+    def tools_probe_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """registry-side probe-grant pattern spanning EVERY tool pod's probe subject.
 
         the registry probes each registered pod's ``tools.probe.{pod_id}``
@@ -770,13 +800,15 @@ class Subjects:
         both single-token Tool Pods and two-token agent in-process pods. granted
         ONLY to the trusted registry router.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.probe.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.probe.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.probe.>", kind="pattern")
 
     @classmethod
-    def tools_probe_agent_subtree(cls, agent_id: str | UUID) -> Subject:
+    def tools_probe_agent_subtree(cls, agent_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """subscribe-grant pattern for the registry's probe of an agent's OWN in-process pod.
 
         mirrors :meth:`tools_internal_agent_subtree`: the agent's in-process
@@ -786,10 +818,12 @@ class Subjects:
 
         :param agent_id: the authenticated agent identity to scope the subtree on
         :ptype agent_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.probe.{agent_id}.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.probe.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.probe.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
 
     @classmethod
     def agent_inprocess_pod_id(cls, agent_id: UUID, instance_id: str | UUID) -> str:
@@ -962,7 +996,7 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.tools.result.{_routing_token(pod_id)}.>", kind="pattern")
 
     @classmethod
-    def tools_result_agent_subtree(cls, agent_id: str | UUID) -> Subject:
+    def tools_result_agent_subtree(cls, agent_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """standing publish-grant pattern for an agent pod's OWN in-process tool results.
 
         mirrors :meth:`tools_internal_agent_subtree`: an agent serving tools
@@ -973,10 +1007,12 @@ class Subjects:
 
         :param agent_id: the authenticated agent identity to scope the subtree on
         :ptype agent_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.result.{agent_id}.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.result.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.result.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
 
     @classmethod
     def tools_result_wildcard(cls) -> Subject:
@@ -1017,7 +1053,7 @@ class Subjects:
         )
 
     @classmethod
-    def tools_reply_agent_subtree(cls, agent_id: str | UUID) -> Subject:
+    def tools_reply_agent_subtree(cls, agent_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """the tool-reply family belonging to ONE agent.
 
         the ownership prefix the registry validates a caller-supplied delivery subject against, built
@@ -1027,13 +1063,15 @@ class Subjects:
 
         :param agent_id: the authenticated agent identity to scope on
         :ptype agent_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.reply.{agent_id}.*``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.reply.{sanitize_subject_segment(agent_id)}.*", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.reply.{sanitize_subject_segment(agent_id)}.*", kind="pattern")
 
     @classmethod
-    def tools_reply_wildcard(cls) -> Subject:
+    def tools_reply_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """registry-side publish-grant pattern spanning EVERY agent's reply subject.
 
         the mirror of :meth:`tools_internal_wildcard`: one registry connection
@@ -1046,10 +1084,12 @@ class Subjects:
 
         also the second subject the results stream is declared over.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.reply.*.*``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.reply.*.*", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.reply.*.*", kind="pattern")
 
     # ------------------------------------------------------------------
     # tool call updates: progress and log entries while a call runs
@@ -1102,7 +1142,7 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.tools.progress.{_routing_token(pod_id)}.>", kind="pattern")
 
     @classmethod
-    def tools_progress_agent_subtree(cls, agent_id: str | UUID) -> Subject:
+    def tools_progress_agent_subtree(cls, agent_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """standing publish-grant pattern for an agent pod's OWN in-process tool updates.
 
         mirrors :meth:`tools_result_agent_subtree`: the in-process server runs under the ``{agent_id}.{instance}``
@@ -1110,22 +1150,28 @@ class Subjects:
 
         :param agent_id: the authenticated agent identity
         :ptype agent_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.progress.{agent_id}.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.progress.{sanitize_subject_segment(agent_id)}.>", kind="pattern")
+        return Subject(
+            path=f"{_ns_or(namespace)}.tools.progress.{sanitize_subject_segment(agent_id)}.>", kind="pattern"
+        )
 
     @classmethod
-    def tools_progress_wildcard(cls) -> Subject:
+    def tools_progress_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """pattern spanning EVERY pod's updates: the registry's subscribe grant.
 
         the registry subscribes one exact subject per forwarded call that asked for updates; the grant is the
         family because one registry connection fronts every pod.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.progress.>``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.progress.>", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.progress.>", kind="pattern")
 
     @classmethod
     def tools_updates(cls, caller_id: str | UUID, call_id: str | UUID) -> Subject:
@@ -1144,28 +1190,34 @@ class Subjects:
         )
 
     @classmethod
-    def tools_updates_caller_subtree(cls, caller_id: str | UUID) -> Subject:
+    def tools_updates_caller_subtree(cls, caller_id: str | UUID, *, namespace: str | None = None) -> Subject:
         """the updates family belonging to ONE caller: its subscribe grant, and the prefix the registry checks.
 
         a single ``*`` tail, as :meth:`tools_reply_agent_subtree` has.
 
         :param caller_id: the calling principal's authenticated identity
         :ptype caller_id: str | UUID
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.updates.{caller_id}.*``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.updates.{sanitize_subject_segment(caller_id)}.*", kind="pattern")
+        return Subject(
+            path=f"{_ns_or(namespace)}.tools.updates.{sanitize_subject_segment(caller_id)}.*", kind="pattern"
+        )
 
     @classmethod
-    def tools_updates_wildcard(cls) -> Subject:
+    def tools_updates_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """registry-side publish-grant pattern spanning EVERY caller's updates.
 
         the containment is the registry's: it relays only to a subject naming the call's verified caller.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.tools.updates.*.*``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.tools.updates.*.*", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.tools.updates.*.*", kind="pattern")
 
     # ------------------------------------------------------------------
     # a tool pod's own events: what it tells a consumer outside any call
@@ -1237,31 +1289,37 @@ class Subjects:
     # ------------------------------------------------------------------
 
     @classmethod
-    def gateway_completion(cls) -> Subject:
+    def gateway_completion(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for completion request to AI gateway.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.gateway.completion``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.gateway.completion", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.gateway.completion", kind="point")
 
     @classmethod
-    def gateway_embedding(cls) -> Subject:
+    def gateway_embedding(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for embedding request to AI gateway.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.gateway.embedding``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.gateway.embedding", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.gateway.embedding", kind="point")
 
     @classmethod
-    def gateway_health(cls) -> Subject:
+    def gateway_health(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for gateway health check.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.gateway.health``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.gateway.health", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.gateway.health", kind="point")
 
     @classmethod
     def gateway_stream(cls, agent_id: str | UUID, correlation_id: str | UUID) -> Subject:
@@ -1289,13 +1347,15 @@ class Subjects:
     # ------------------------------------------------------------------
 
     @classmethod
-    def hub_handshake(cls) -> Subject:
+    def hub_handshake(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for agent / tool-pod handshake with hub.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.handshake``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.handshake", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.handshake", kind="point")
 
     @classmethod
     def hub_jwks(cls, *, namespace: str | None = None) -> Subject:
@@ -1313,35 +1373,41 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.hub.jwks", kind="point")
 
     @classmethod
-    def hub_secrets_request(cls) -> Subject:
+    def hub_secrets_request(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for encrypted secret delivery from hub.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.secrets.request``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.secrets.request", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.secrets.request", kind="point")
 
     @classmethod
-    def hub_user_resolve(cls) -> Subject:
+    def hub_user_resolve(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for user identity lookup against hub.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.user.resolve``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.user.resolve", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.user.resolve", kind="point")
 
     @classmethod
-    def hub_object_commit(cls) -> Subject:
+    def hub_object_commit(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for committing a produced object to the hub catalog.
 
         The agent sends its produced-object handle here (Path-2); the hub verifies
         the agent's session, derives the owning customer server-side, asserts the
         object key is under that tenant, and writes the ``objects`` row.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.object.commit``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.object.commit", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.object.commit", kind="point")
 
     @classmethod
     def hub_object_resolve(cls, *, namespace: str | None = None) -> Subject:
@@ -1361,7 +1427,7 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.hub.object.resolve", kind="point")
 
     @classmethod
-    def hub_memory_namespace_ensure(cls) -> Subject:
+    def hub_memory_namespace_ensure(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for materializing an agent's memory namespace row.
 
         The AGENT asks the hub to resolve-or-create the ``memory``-type row in
@@ -1373,10 +1439,12 @@ class Subjects:
         because the caller cannot proceed without the resolved namespace: an
         authorization decision is made against it on the very next statement.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.memory.namespace.ensure``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.memory.namespace.ensure", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.memory.namespace.ensure", kind="point")
 
     @classmethod
     def hub_engagement_scope(cls, *, namespace: str | None = None) -> Subject:
@@ -1399,7 +1467,7 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.hub.engagement.scope", kind="point")
 
     @classmethod
-    def hub_audit_anonymize(cls) -> Subject:
+    def hub_audit_anonymize(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for anonymizing the audit rows an agent published.
 
         An AGENT pod erasing a person asks the hub to anonymize the platform audit rows
@@ -1411,13 +1479,15 @@ class Subjects:
         Under ``hub.`` and never under ``audit.``: the durable audit stream captures
         ``{ns}.audit.>``, so a request there would be persisted and consumed as an event.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.audit.anonymize``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.audit.anonymize", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.audit.anonymize", kind="point")
 
     @classmethod
-    def hub_geo_layers_reloaded(cls) -> Subject:
+    def hub_geo_layers_reloaded(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for a tool pod reporting reloaded geography shapes.
 
         A tool pod that registered platform geography layers (``geo:`` in its
@@ -1427,13 +1497,15 @@ class Subjects:
         owns the provider namespace each layer is registered under, and moves each
         layer's tile version to the reported generation, so clients fetch new tiles.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.geo.layers.reloaded``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.geo.layers.reloaded", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.geo.layers.reloaded", kind="point")
 
     @classmethod
-    def hub_object_store_declare(cls) -> Subject:
+    def hub_object_store_declare(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for a tool pod asking the hub to declare its own Object Store.
 
         A pod holds no stream-management verb, so it cannot create the Object Store bucket and the
@@ -1442,13 +1514,15 @@ class Subjects:
         hub ``identity_token``; the hub verifies it and declares both, composed under the VERIFIED
         pod's scope -- the request names no bucket.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.object_store.declare``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.object_store.declare", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.object_store.declare", kind="point")
 
     @classmethod
-    def hub_object_store_retire(cls) -> Subject:
+    def hub_object_store_retire(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for a tool pod asking the hub to delete objects it no longer serves.
 
         Deleting an object purges stream subjects, a management verb only the hub holds. The pod
@@ -1456,13 +1530,15 @@ class Subjects:
         forwards its ``identity_token``; the hub deletes them from the VERIFIED pod's own bucket
         only, and sweeps chunks a failed write left behind.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.object_store.retire``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.object_store.retire", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.object_store.retire", kind="point")
 
     @classmethod
-    def hub_collection_keys_purge(cls) -> Subject:
+    def hub_collection_keys_purge(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for a tool pod asking the hub to purge keys it retired from the collections bucket.
 
         A KV delete leaves a marker message, and on the shared ``{ns}-collections`` bucket nothing
@@ -1472,13 +1548,15 @@ class Subjects:
         ``identity_token``; the hub composes each subject under the VERIFIED pod's scope, so the
         request buys reach and never authority.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.collection_keys.purge``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.collection_keys.purge", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.collection_keys.purge", kind="point")
 
     @classmethod
-    def hub_cache_index_moved(cls) -> Subject:
+    def hub_cache_index_moved(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for a tool pod telling the hub that a customer's cached index moved.
 
         A pod that serves an index a CDN caches (a report's newest version, named per customer) moves it
@@ -1487,13 +1565,15 @@ class Subjects:
         forwards its ``identity_token``; the hub verifies it and purges only what the verified pod
         serves, so the request buys reach and never authority.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.cache.index.moved``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.cache.index.moved", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.cache.index.moved", kind="point")
 
     @classmethod
-    def hub_owed_file_written(cls) -> Subject:
+    def hub_owed_file_written(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for a tool pod telling the hub it wrote an owed delta file.
 
         A bracket's owed ``keys`` file holds its table's quiet-time cleanup until its owner writes it
@@ -1502,13 +1582,15 @@ class Subjects:
         the VERIFIED pod's own schema. The pod forwards its ``identity_token``; the request names no
         schema, so it buys reach and never authority.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.owed.file.written``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.owed.file.written", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.owed.file.written", kind="point")
 
     @classmethod
-    def hub_channel_engagement_default_resolve(cls) -> Subject:
+    def hub_channel_engagement_default_resolve(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for resolving a channel's default engagement.
 
         A consuming AGENT RUNTIME asks the hub, at the tool-call stamp seam,
@@ -1521,13 +1603,15 @@ class Subjects:
         channel's default over the hub's authenticated admin HTTP surface, so
         an agent reads the binding it can never write.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.channel.engagement.default.resolve``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.channel.engagement.default.resolve", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.channel.engagement.default.resolve", kind="point")
 
     @classmethod
-    def hub_approval_record(cls) -> Subject:
+    def hub_approval_record(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for recording a pending human-approval marker.
 
         A consuming AGENT records a conversation request with the hub: an
@@ -1540,13 +1624,15 @@ class Subjects:
         broker, and audits it. Mirrors the auth path of
         :meth:`hub_engagement_scope`.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.approval.record``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.approval.record", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.approval.record", kind="point")
 
     @classmethod
-    def hub_approval_resolve(cls) -> Subject:
+    def hub_approval_resolve(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for resolving an operator reply against a pending approval.
 
         The channel router (sandboxed, NATS-only) forwards an inbound reply for a
@@ -1559,10 +1645,12 @@ class Subjects:
         returns the resume value to inject onto the agent's resume rail. Keeps DB
         + ACL + audit HUB-side, out of the adapter sandbox.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.approval.resolve``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.approval.resolve", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.approval.resolve", kind="point")
 
     @classmethod
     def hub_request_withdraw(cls) -> Subject:
@@ -1596,7 +1684,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.hub.request.events", kind="point")
 
     @classmethod
-    def hub_channel_installs(cls) -> Subject:
+    def hub_channel_installs(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for a channel adapter to fetch its installs.
 
         the adapter is sandboxed (NATS-only, no DB credentials), so it
@@ -1604,13 +1692,15 @@ class Subjects:
         (bot token refs + the agent each routes to) instead of reading
         ``channel_configs`` directly.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.channel.installs``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.channel.installs", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.channel.installs", kind="point")
 
     @classmethod
-    def channels_deliver(cls, channel_type: str) -> Subject:
+    def channels_deliver(cls, channel_type: str, *, namespace: str | None = None) -> Subject:
         """durable JetStream subject for an agent answer awaiting channel delivery.
 
         the agent publishes a finished answer here (with the channel routing
@@ -1622,11 +1712,13 @@ class Subjects:
 
         :param channel_type: channel family (e.g. ``slack``, ``discord``)
         :ptype channel_type: str
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.channels.deliver.{channel_type}``
         :rtype: Subject
         """
         return Subject(
-            path=f"{_ns()}.channels.deliver.{sanitize_subject_segment(channel_type)}",
+            path=f"{_ns_or(namespace)}.channels.deliver.{sanitize_subject_segment(channel_type)}",
             kind="point",
         )
 
@@ -1643,16 +1735,18 @@ class Subjects:
         return Subject(path=f"{_ns()}.channels.deliver.*", kind="pattern")
 
     @classmethod
-    def hub_usage_track(cls) -> Subject:
+    def hub_usage_track(cls, *, namespace: str | None = None) -> Subject:
         """publish subject for usage-tracking events posted to hub.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.usage.track``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.usage.track", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.usage.track", kind="point")
 
     @classmethod
-    def hub_endpoint_usage_track(cls) -> Subject:
+    def hub_endpoint_usage_track(cls, *, namespace: str | None = None) -> Subject:
         """publish subject for per-tool-call endpoint usage events posted to hub.
 
         distinct from :meth:`hub_usage_track` (the gateway model-usage stream) so
@@ -1660,10 +1754,12 @@ class Subjects:
         emitter (gu-task-16) publishes here and the hub ``EndpointUsageConsumer``
         subscribes.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.hub.usage.endpoint``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.hub.usage.endpoint", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.hub.usage.endpoint", kind="point")
 
     @classmethod
     def hub_stream(cls, agent_id: str | UUID, correlation_id: str | UUID) -> Subject:
@@ -1713,19 +1809,21 @@ class Subjects:
         return Subject(path=f"{ns}.audit.{event_type}", kind="point")
 
     @classmethod
-    def audit_wildcard(cls, *, area: str | None = None) -> Subject:
+    def audit_wildcard(cls, *, area: str | None = None, namespace: str | None = None) -> Subject:
         """wildcard subscribe pattern for audit events.
 
         :param area: optional sub-area filter; when ``None`` matches every audit event
         :ptype area: str | None
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.audit.>`` or ``{ns}.audit.{area}.>``
         :rtype: Subject
         """
         result: Subject
         if area is None:
-            result = Subject(path=f"{_ns()}.audit.>", kind="pattern")
+            result = Subject(path=f"{_ns_or(namespace)}.audit.>", kind="pattern")
         else:
-            result = Subject(path=f"{_ns()}.audit.{area}.>", kind="pattern")
+            result = Subject(path=f"{_ns_or(namespace)}.audit.{area}.>", kind="pattern")
         return result
 
     @classmethod
@@ -1831,7 +1929,7 @@ class Subjects:
     # ------------------------------------------------------------------
 
     @classmethod
-    def workspaces_create(cls) -> Subject:
+    def workspaces_create(cls, *, namespace: str | None = None) -> Subject:
         """publish subject for workspace-create namespace emission.
 
         every successful agent-side ``threetears.workspace.create``
@@ -1849,10 +1947,12 @@ class Subjects:
         :class:`HubNamespaceCollection` and is the SOLE writer of
         platform-scoped catalog rows. mirrors :meth:`tools_register`.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.workspaces.create``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.workspaces.create", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.workspaces.create", kind="point")
 
     # ------------------------------------------------------------------
     # op-log (durable write-path WAL)
@@ -2020,7 +2120,7 @@ class Subjects:
         )
 
     @classmethod
-    def forward_scoped_wildcard(cls, family: str) -> Subject:
+    def forward_scoped_wildcard(cls, family: str, *, namespace: str | None = None) -> Subject:
         """grant pattern spanning every owner-routed key in ONE forward family.
 
         the shape :mod:`threetears.nats.subject_permissions` mints for a
@@ -2037,13 +2137,15 @@ class Subjects:
         :param family: raw family value (hashed here, exactly as
             :meth:`forward_scoped` hashes it)
         :ptype family: str
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.forward.{sha256hex(family)}.*``
         :rtype: Subject
         :raises ValueError: if family is empty
         """
         if not family:
             raise ValueError("family must be non-empty")
-        return Subject(path=f"{_ns()}.forward.{_digest_token(family)}.*", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.forward.{_digest_token(family)}.*", kind="pattern")
 
     @classmethod
     def tool_provider_node(cls, owned_node: str) -> str:
@@ -2119,7 +2221,7 @@ class Subjects:
         return f"hitl-pipe-{cls.tool_provider_node(owned_node)}"
 
     @classmethod
-    def forward_scoped_any_family(cls) -> Subject:
+    def forward_scoped_any_family(cls, *, namespace: str | None = None) -> Subject:
         """grant pattern spanning EVERY family's owner-routed keys, and no unscoped key.
 
         the shape a principal that fronts every family needs: a caller which cannot know at
@@ -2135,10 +2237,12 @@ class Subjects:
         subjects they authorize; a hand-written literal drifts from the builder silently, and
         drifts in the test at the same moment it drifts in the grant.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject pattern ``{ns}.forward.*.*``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.forward.*.*", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.forward.*.*", kind="pattern")
 
     @classmethod
     def hitl_forward_family(cls, owned_node: str) -> str:
@@ -2248,10 +2352,7 @@ class Subjects:
 
     @classmethod
     def pipe_pod_wildcard(
-        cls,
-        owned_node: str,
-        pod_id: str | UUID,
-        direction: PipeDirection,
+        cls, owned_node: str, pod_id: str | UUID, direction: PipeDirection, *, namespace: str | None = None
     ) -> Subject:
         """grant pattern for ONE pod's streams of ONE tool, in one direction.
 
@@ -2273,18 +2374,20 @@ class Subjects:
         :ptype pod_id: str | UUID
         :param direction: ``down`` (owner publishes) or ``up`` (owner subscribes)
         :ptype direction: PipeDirection
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.pipe.{sha256hex(node)}.{pod_id}.*.{direction}``
         :rtype: Subject
         :raises ValueError: if owned_node is empty or is the bare ``tools`` prefix
         """
         node = cls.tool_provider_node(owned_node)
         return Subject(
-            path=f"{_ns()}.pipe.{_digest_token(node)}.{sanitize_subject_segment(pod_id)}.*.{direction}",
+            path=f"{_ns_or(namespace)}.pipe.{_digest_token(node)}.{sanitize_subject_segment(pod_id)}.*.{direction}",
             kind="pattern",
         )
 
     @classmethod
-    def pipe_any_pod_wildcard(cls, direction: PipeDirection) -> Subject:
+    def pipe_any_pod_wildcard(cls, direction: PipeDirection, *, namespace: str | None = None) -> Subject:
         """grant pattern spanning EVERY pod's streams, in one direction.
 
         the shape a principal that fronts every tool needs, for the reason
@@ -2296,16 +2399,18 @@ class Subjects:
 
         :param direction: ``up`` (caller publishes) or ``down`` (caller subscribes)
         :ptype direction: PipeDirection
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.pipe.*.*.*.{direction}``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.pipe.*.*.*.{direction}", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.pipe.*.*.*.{direction}", kind="pattern")
 
     # knowledge (correction-harvest drafts)
     # ------------------------------------------------------------------
 
     @classmethod
-    def knowledge_draft(cls) -> Subject:
+    def knowledge_draft(cls, *, namespace: str | None = None) -> Subject:
         """publish subject for correction-harvest draft events + commands.
 
         every agent-side correction harvest (knowledge-task-06) publishes
@@ -2324,10 +2429,12 @@ class Subjects:
         owns the write. the deterministic ``draft_id`` keying makes the
         upsert idempotent under at-least-once delivery.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.knowledge.draft``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.knowledge.draft", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.knowledge.draft", kind="point")
 
     # ------------------------------------------------------------------
     # l3 broker
@@ -2459,8 +2566,7 @@ class Subjects:
 
     @classmethod
     def acl_invalidate(
-        cls,
-        kind: Literal["membership", "assignment", "role"],
+        cls, kind: Literal["membership", "assignment", "role"], *, namespace: str | None = None
     ) -> Subject:
         """the retired ACL cache invalidation subjects; nothing publishes them.
 
@@ -2470,23 +2576,27 @@ class Subjects:
 
         :param kind: which ACL surface it named
         :ptype kind: Literal["membership", "assignment", "role"]
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.acl.{kind}.invalidate``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.acl.{kind}.invalidate", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.acl.{kind}.invalidate", kind="point")
 
     # ------------------------------------------------------------------
     # namespace
     # ------------------------------------------------------------------
 
     @classmethod
-    def namespace_discover(cls) -> Subject:
+    def namespace_discover(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for agent -> hub namespace catalog discovery.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.namespace.discover``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.namespace.discover", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.namespace.discover", kind="point")
 
     # ------------------------------------------------------------------
     # datasource
@@ -2507,7 +2617,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.datasource.{sanitize_subject_segment(name)}.query", kind="point")
 
     @classmethod
-    def datasource_query_wildcard(cls) -> Subject:
+    def datasource_query_wildcard(cls, *, namespace: str | None = None) -> Subject:
         """pattern spanning every datasource's query subject.
 
         the hub subscribes it once and reads the datasource off the matched
@@ -2518,10 +2628,12 @@ class Subjects:
         and never authority -- the hub verifies the forwarded token and
         evaluates the pod's grant on each datasource's namespace.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.datasource.*.query``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.datasource.*.query", kind="pattern")
+        return Subject(path=f"{_ns_or(namespace)}.datasource.*.query", kind="pattern")
 
     # ------------------------------------------------------------------
     # cache invalidation
@@ -2591,7 +2703,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.capabilities.epoch", kind="point")
 
     @classmethod
-    def gateway_catalog_epoch(cls) -> Subject:
+    def gateway_catalog_epoch(cls, *, namespace: str | None = None) -> Subject:
         """publish + subscribe subject for 3tears-gateway catalog epoch.
 
         bumped by hub admin endpoints that mutate ``gateway_models``,
@@ -2600,11 +2712,13 @@ class Subjects:
         rather than waiting for the next ``cache_ttl_seconds`` tick.
         intended call site: 3tears-bound process (hub or gateway).
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.gateway.catalog.epoch`` (3tears-bound:
             ``3tears.gateway.catalog.epoch``)
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.gateway.catalog.epoch", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.gateway.catalog.epoch", kind="point")
 
     @classmethod
     def datasource_tile_epoch(cls, datasource_id: str | UUID, layer: str) -> Subject:
@@ -2670,7 +2784,7 @@ class Subjects:
         return Subject(path=f"{_ns()}.collections.{table_name}.epoch", kind="point")
 
     @classmethod
-    def mcp_rbac_epoch(cls) -> Subject:
+    def mcp_rbac_epoch(cls, *, namespace: str | None = None) -> Subject:
         """publish + subscribe subject for MCP per-tool RBAC epoch.
 
         bumped by MCP admin endpoints that grant or revoke per-tool
@@ -2679,11 +2793,13 @@ class Subjects:
         check, so a revoked grant cannot ride a stale cache forward.
         intended call site: 3tears-bound MCP-host process.
 
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.mcp.rbac.epoch`` (3tears-bound:
             ``3tears.mcp.rbac.epoch``)
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.mcp.rbac.epoch", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.mcp.rbac.epoch", kind="point")
 
     @classmethod
     def identity_epoch(cls) -> Subject:
@@ -2722,7 +2838,7 @@ class Subjects:
     # ------------------------------------------------------------------
 
     @classmethod
-    def deadletter(cls, original_path: str) -> Subject:
+    def deadletter(cls, original_path: str, *, namespace: str | None = None) -> Subject:
         """publish subject for deadlettering a failed callback's message.
 
         produced by :class:`NatsClient` when a subscribe callback raises
@@ -2730,7 +2846,9 @@ class Subjects:
 
         :param original_path: dotted path of subject the failed message arrived on
         :ptype original_path: str
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
         :return: subject ``{ns}.deadletter.{original_path}``
         :rtype: Subject
         """
-        return Subject(path=f"{_ns()}.deadletter.{original_path}", kind="point")
+        return Subject(path=f"{_ns_or(namespace)}.deadletter.{original_path}", kind="point")

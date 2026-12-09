@@ -49,6 +49,7 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     delta_file_ranges,
     delta_range_keys,
+    epoch_change_body,
     read_epoch_change_body,
 )
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, TableSchema
@@ -313,7 +314,67 @@ async def test_a_window_that_cannot_be_announced_keeps_the_key_for_the_next_pass
     failed = await holder.recover_pass()
     assert failed.failed == ("writer",) and failed.recovered == ()
     source.failing = False
+    clock.at += 5  # past the first wait (one beat): a failed window is tried again after it, never at once
     assert (await holder.recover_pass()).recovered == ("writer",)
+
+
+class _TwoTablesPool(_Pool):
+    """the database: both tables declared, each holding a row written as the dead writer's window began."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {STAMPED: RUNS, VERSIONED: RESULTS}
+        self.version("CA", "run1", "c1", int(_START * 1000) << 15)
+
+
+class _OneTableFailing(_Source):
+    """a recording source whose advances of ``failing_table`` fail while it is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failing_table: str | None = None
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+    ) -> str:
+        if table_name == self.failing_table:
+            raise GenerationUnavailableError("the epoch bucket is away")
+        return await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+
+
+async def test_a_window_announced_in_part_waits_then_announces_only_the_tables_that_failed() -> None:
+    """Flips if a dead writer's window that failed for one table is announced again at the very next pass (no wait),
+    or if a later try announces again a table that already advanced (each such advance costs every follower
+    a re-read of the window's keys, a run deleted in it a whole reload by every copy), or if the wait never ends."""
+    nats, pool, source = FakeNatsClient(), _TwoTablesPool(), _OneTableFailing()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    source.failing_table = STAMPED
+
+    first = await holder.recover_pass()
+    assert first.failed == ("writer",)
+    assert [record[0] for record in source.records] == [VERSIONED]
+
+    source.failing_table = None
+    clock.at += 1  # the next pass, inside the first wait (one beat)
+    early = await holder.recover_pass()
+    assert [record[0] for record in source.records] == [VERSIONED], "tried again at once, before its wait"
+    assert early.waiting == ("writer",) and early.recovered == ()
+
+    clock.at += 5
+    done = await holder.recover_pass()
+    assert done.recovered == ("writer",)
+    assert [record[0] for record in source.records] == [VERSIONED, STAMPED], "a table that advanced was announced again"
 
 
 async def test_a_replica_that_finds_the_recovery_lease_held_does_nothing() -> None:
@@ -563,7 +624,9 @@ async def test_a_window_of_an_owner_that_writes_no_owed_files_is_recorded_as_tod
     assert gate is None or len(gate.asked) == 1, "the gate is awaited once for the one relation"
     records = await _recorded(source, VERSIONED)
     assert records and all(record.delta_file is None and record.delta_file_owed is None for record in records)
-    assert [record.whole_table for record in records] == [False, True], "rows then the run, as recorded today"
+    assert [record.whole_table for record in records] == [True, False], (
+        "the run deleted is recorded first, then the rows (the merged order)"
+    )
 
 
 async def test_a_window_of_an_owner_that_writes_owed_files_names_one_each_advance_clears_first_and_reloads_nothing() -> (
@@ -592,6 +655,26 @@ async def test_a_window_of_an_owner_that_writes_owed_files_names_one_each_advanc
         str(record.delta_file).startswith(f"{VERSIONED}/") for record in (run, rows)
     )
     assert _lost_writes_reloads(VERSIONED) == before, "an owed file is no reload"
+
+
+async def test_a_dead_writer_s_run_deleted_for_an_owner_of_owed_files_names_its_owed_file_and_its_dates() -> None:
+    """Flips if a dead writer's run deleted, recorded for an owner that writes owed files, loses its delete epochs, its
+    owed file, or reads back malformed beside both (owner's ruling 2026-12-08: both stand on one record): every reader
+    would then stop on it, or a copy could not tell it from an older writer's load."""
+    source = await _logged()
+    await announce_window(
+        _RowsAndRunPool(),
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: relation.table == VERSIONED),
+    )
+    run, _rows = await _recorded(source, VERSIONED)
+    assert run.whole_table and run.prefixes and run.reason is None
+    assert run.delta_file_owed == "keys" and run.delta_file_unconfirmed and run.delta_file is not None
+    assert run.run_deleted_at == [int(_START * 1000) << 15], "the prefix's delete epoch, beside the owed file"
 
 
 async def test_a_window_of_too_many_rows_owes_a_keys_file_of_its_bracket_never_keys_unknown_alone() -> None:
@@ -1180,3 +1263,243 @@ async def test_a_column_tables_rowless_change_under_a_customer_s_key_names_no_ow
     assert run.delta_file is None and run.delta_file_owed is None
     assert _rows_of([rows]) == [([["CA", "r1", "c1"]], None)]
     assert await _by_key(bus, None) == [], "nothing under the owner's key: the window held no row of no tenant"
+
+
+class _RunDeletedThenRewrittenPool(_Pool):
+    """the database: the versioned table alone declared; in the dead writer's window one of its runs deleted twice
+    (two run markers, the newer the one L3 hides by), then one of its rows written again under it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {VERSIONED: RESULTS}
+        self.run_marker("CA", "run9", int(_START * 1000) << 15)
+        self.run_marker("CA", "run9", (int(_START * 1000) << 15) + 7)
+        self.version("CA", "run9", "c1", (int(_START * 1000) << 15) + 9)
+
+
+class _DatedSource(_Source):
+    """a recording source that records a whole change's prefixes and each prefix's delete epoch."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.whole: list[tuple[int, list[dict[str, str]] | None, list[int] | None]] = []
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+        run_deleted_at: Sequence[int] | None = None,
+    ) -> str:
+        token = await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+        if rows is None and not keys_unknown:
+            self.whole.append(
+                (
+                    len(self.records) - 1,
+                    None if prefixes is None else [dict(prefix) for prefix in prefixes],
+                    None if run_deleted_at is None else list(run_deleted_at),
+                )
+            )
+        return token
+
+
+async def test_a_dead_writer_s_run_deleted_is_recorded_dated_and_before_the_rows_written_again() -> None:
+    """Flips if a run deleted in a dead writer's window is recorded without each prefix's delete epoch (a copy of a
+    table that opts in to delta files cannot tell it from an older writer's load, so it reloads what the prefixes name
+    from the writer's next full), with an epoch other than the newest marker's (the one L3 hides rows by), or after
+    the window's rows (a copy clearing the prefix at the record's epoch would then remove a row the window wrote again
+    under it)."""
+    nats, pool, source = FakeNatsClient(), _RunDeletedThenRewrittenPool(), _DatedSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    assert (await holder.recover_pass()).recovered == ("writer",)
+
+    assert len(source.whole) == 1, "the run deleted is recorded whole, once"
+    at, prefixes, deleted_at = source.whole[0]
+    assert prefixes is not None and len(prefixes) == 1
+    assert deleted_at == [(int(_START * 1000) << 15) + 7], "each prefix's newest delete epoch"
+    rows = [index for index, (_, named, _) in enumerate(source.records) if named]
+    assert rows and all(at < index for index in rows), "the run deleted is recorded before the rows written again"
+
+
+#: the record bound a recording source holds each record to (``epoch_change._EPOCH_CHANGE_MAX_RECORD_BYTES``)
+_RECORD_BOUND = 256 * 1024
+
+#: the runs a whole load deleted (2026-12-05: ``lsf_county_projections``, whose one record of them was 392,639 bytes)
+_LOAD_RUNS = 3734
+
+
+class _ManyRunsDeletedPool(_Pool):
+    """the database: the versioned table alone declared, a whole load's runs deleted (one run marker each) in the dead
+    writer's window, each run's id shaped like a model run's (``test_restored_reach._deleted_runs``)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.declared = {VERSIONED: RESULTS}
+        states = ("PA", "GA", "AZ", "MI", "WI", "NV", "NC")
+        for run in range(_LOAD_RUNS):
+            state = states[run % len(states)]
+            self.run_marker(
+                state,
+                f"2026-11-03-G-{state}-{run % 40:02d}-{run:08x}-5d1c-7a4e-9b2f-{run * 7919:012x}",
+                (int(_START * 1000) << 15) + run,
+            )
+
+
+class _BoundSource(_Source):
+    """a recording source that stores each whole change's record as the epoch log does (``epoch_change_body``, which
+    refuses one past the record bound), and fails its whole advance numbered ``fail_at`` (from 0) once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stored: list[tuple[list[dict[str, str]], list[int] | None, int]] = []
+        self.fail_at: int | None = None
+        self._tried = 0
+
+    async def advance_with_change(
+        self,
+        table_name: str,
+        rows: Sequence[ChangedRow] | None,
+        *,
+        keys_unknown: bool = False,
+        tenant: str | None = None,
+        prefixes: Sequence[Any] | None = None,
+        reason: str | None = None,
+        run_deleted_at: Sequence[int] | None = None,
+    ) -> str:
+        if rows is None and not keys_unknown and prefixes:
+            tried, self._tried = self._tried, self._tried + 1
+            if tried == self.fail_at:
+                raise GenerationUnavailableError("the epoch bucket is away")
+            body = epoch_change_body(table_name, None, prefixes=prefixes, reason=reason, run_deleted_at=run_deleted_at)
+            self.stored.append(
+                (
+                    [dict(prefix) for prefix in prefixes],
+                    None if run_deleted_at is None else list(run_deleted_at),
+                    len(body),
+                )
+            )
+        return await super().advance_with_change(table_name, rows, keys_unknown=keys_unknown)
+
+
+@pytest.fixture
+def many_runs_deleted() -> _ManyRunsDeletedPool:
+    """the pool, built off the event loop: 3,734 markers inserted one by one hold a loop turn for seconds."""
+    return _ManyRunsDeletedPool()
+
+
+def _named(stored: Sequence[tuple[list[dict[str, str]], list[int] | None, int]]) -> list[tuple[str, int]]:
+    """each prefix the stored records name, as its run and delete epoch, in the order named."""
+    return [
+        (prefix["run_id"], epoch)
+        for prefixes, epochs, _ in stored
+        for prefix, epoch in zip(prefixes, epochs or [], strict=True)
+    ]
+
+
+def _deleted() -> list[tuple[str, int]]:
+    """every run :class:`_ManyRunsDeletedPool` deleted, as its run and delete epoch, in the order the change names
+    them (the run markers' key order: its scope, then its run, the run's id naming its state first)."""
+    states = ("PA", "GA", "AZ", "MI", "WI", "NV", "NC")
+    return sorted(
+        (
+            f"2026-11-03-G-{states[run % 7]}-{run % 40:02d}-{run:08x}-5d1c-7a4e-9b2f-{run * 7919:012x}",
+            (int(_START * 1000) << 15) + run,
+        )
+        for run in range(_LOAD_RUNS)
+    )
+
+
+async def test_a_dead_writer_s_3734_runs_deleted_are_recorded_as_several_records_each_within_the_bound(
+    many_runs_deleted: _ManyRunsDeletedPool,
+) -> None:
+    """Flips if a dead writer's window holding a whole load's runs deleted is recorded as ONE whole-table record of
+    every prefix (past the 262,144-byte bound: the advance raises on every try and the window is never repaired), or
+    if the split drops a prefix, names one twice, loses its delete epoch, or counts the one change as several
+    reloads."""
+    nats, pool, source = FakeNatsClient(), many_runs_deleted, _BoundSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    before = _lost_writes_reloads(VERSIONED)
+
+    done = await holder.recover_pass()
+
+    assert done.recovered == ("writer",) and done.failed == (), "the window is repaired"
+    assert len(source.stored) > 1, "the prefixes are split across records"
+    assert all(size <= _RECORD_BOUND for _, _, size in source.stored), [size for _, _, size in source.stored]
+    named = _named(source.stored)
+    assert named == _deleted(), "every prefix once, in the change's order, each with its own delete epoch"
+    assert _lost_writes_reloads(VERSIONED) == before + 1, "one change deleted, one reload counted"
+
+
+async def test_a_split_run_deleted_cut_short_after_its_first_record_is_named_whole_by_the_next_try(
+    many_runs_deleted: _ManyRunsDeletedPool,
+) -> None:
+    """Flips if a dead writer's window whose split run deleted failed after its first record landed is taken as
+    repaired (its key deleted with the later prefixes never named: every follower keeps rows L3 deleted), or if the
+    next try does not name every prefix (naming the first run's again is harmless: a follower drops it twice)."""
+    nats, pool, source = FakeNatsClient(), many_runs_deleted, _BoundSource()
+    clock = _Clock()
+    writer = _backstop(nats, "writer", _Clock(), source, pool, WriteLedger(clock=clock))
+    holder = _backstop(nats, "holder", clock, source, pool, WriteLedger(clock=clock))
+    await writer.beat()
+    clock.at += _STALE + 1
+    source.fail_at = 1
+
+    first = await holder.recover_pass()
+    assert first.failed == ("writer",) and first.recovered == (), "a window cut short is not repaired"
+    assert len(source.stored) == 1, "the first record landed, the second failed"
+    bucket = await KVLease(nats, pod_id="reader").bucket()
+    assert await bucket.get(key=writer.key) is not None, "the dead writer's key is kept for the next try"
+    landed = len(source.stored)
+
+    clock.at += 5  # past the first wait (one beat)
+    again = await holder.recover_pass()
+
+    assert again.recovered == ("writer",), "the next try repairs the window"
+    redone = _named(source.stored[landed:])
+    assert redone == _deleted(), "every prefix named by the redo, once, in order"
+    assert all(size <= _RECORD_BOUND for _, _, size in source.stored)
+    assert await bucket.get(key=writer.key) is None, "the key is deleted once every record landed"
+
+
+async def test_a_split_run_deleted_of_an_owner_of_owed_files_names_one_owed_file_and_its_own_dates_each_run(
+    many_runs_deleted: _ManyRunsDeletedPool,
+) -> None:
+    """Flips if a split run deleted, recorded for an owner that writes owed files, shares one owed file across its
+    records (the owner writes each file from its own record's prefixes alone), names a run with no owed file, or
+    loses a run's own delete epochs beside it (owner's ruling 2026-12-08)."""
+    source = await _logged()
+    await announce_window(
+        many_runs_deleted,
+        generation_source=source,
+        notes_schema="platform",
+        since=_at(_START - 1),
+        until=_at(_START + 1),
+        why="recovery",
+        owners_write_owed=_Gate(lambda relation: relation.table == VERSIONED),
+    )
+    runs = [record for record in await _recorded(source, VERSIONED) if record.whole_table]
+    assert len(runs) > 1, "the prefixes are split across records"
+    assert all(record.delta_file_owed == "keys" and record.delta_file_unconfirmed for record in runs)
+    assert len({record.delta_file for record in runs}) == len(runs), "one owed file a record"
+    assert all(
+        record.prefixes and record.run_deleted_at and len(record.run_deleted_at) == len(record.prefixes)
+        for record in runs
+    ), "each run its own delete epochs, one a prefix"
+    named = [
+        (prefix["run_id"], epoch)
+        for record in runs
+        for prefix, epoch in zip(record.prefixes or [], record.run_deleted_at or [], strict=True)
+    ]
+    assert named == _deleted(), "every prefix once, in the change's order, each with its own delete epoch"

@@ -73,6 +73,7 @@ from threetears.core.collections.copy_parts import (
     parts_of_keys,
     shape_mismatch,
     tier_of,
+    tier_scope,
 )
 from threetears.core.frozen_state import EMPTY
 from threetears.interfaces.errors import PicklesWhole
@@ -147,11 +148,13 @@ class KeyedRows:
         with a null (a part's key holds none). **Safe to treat as a delete**: a held key's row is in the part its rule
         names and nowhere else, so a key not found there is not in the table
     :ivar counts: what the read cost
+    :ivar searched: the parts searched, by name, in name order
     """
 
     rows: pa.Table
     absent: pa.Table
     counts: KeyedCounts
+    searched: tuple[str, ...] = ()
 
 
 def _mapped(path: Path) -> pa.Table:
@@ -348,7 +351,9 @@ def _misfit(rule: PartRule, part: str, rows: pa.Table, packs: pa.Table | None) -
                 f"pack {part!r}'s first row holding {rule.scope_column} {text!r}, which the packs index puts elsewhere"
             )
         return None
-    if (part if tier is None else tier[0]) != named:
+    # a marked per-run name that dropped its range (a long scope's) names its scope all the same
+    unranged = tier_scope(part) if tier is None else None
+    if (tier[0] if tier is not None else unranged if unranged is not None else part) != named:
         return f"part {part!r}'s first row holding {rule.scope_column} {text!r}, which names part {named!r}"
     if tier is not None and rule.run_column is not None:
         run = int(pc.cast(pa.array([_first_value(rows, rule.run_column).as_py()]), pa.int64())[0].as_py())
@@ -378,6 +383,7 @@ def keyed_rows(
     located: Sequence[pa.Table] | None = None,
     packs: pa.Table | None = None,
     casts: Mapping[str, str] = EMPTY,
+    runs: Mapping[str, pa.Table] | None = None,
 ) -> KeyedRows:
     """the rows of a copied table whose key ``keys`` names, read from the parts holding those keys alone, each
     searched by key (``arrow_keys.rows_at_keys``) and only the found rows taken, of ``columns`` alone.
@@ -387,7 +393,7 @@ def keyed_rows(
     hold the key's run (``copy_parts.tier_of``). A key whose part the table does not hold, or whose run no tier
     holds, or with a null in it, is absent, its part never mapped. An asked key named twice finds its row once.
 
-    :param parts: the table's parts: part name -> its file (``shared_arrow.TableParts.parts``' paths); hold the
+    :param parts: the table's parts: part name -> its file (``shared_arrow.TablePartFiles.parts``' paths); hold the
         version while they are read
     :ptype parts: Mapping[str, Path]
     :param rule: the table's rule (its key, scope column, locator, run column)
@@ -406,6 +412,10 @@ def keyed_rows(
     :param casts: each key column's SQL type, for a column held as text compared by value (as
         ``arrow_keys.rows_found`` takes it)
     :ptype casts: Mapping[str, str]
+    :param runs: the run lists the table's per-run parts carry in their footers, by part name, decoded with the
+        version's mapping (``shared_arrow.TableParts.runs``): given, a per-run scope's parts are chosen by them
+        (:func:`_wanted`), never by the range in their names; None chooses by name ranges
+    :ptype runs: Mapping[str, pa.Table] | None
     :return: the rows, the absent keys, and what the read cost
     :rtype: KeyedRows
     :raises KeyError: for a key column ``keys`` lacks, or a column asked that the table does not hold
@@ -435,7 +445,9 @@ def keyed_rows(
         names, located_compared = by_value.names, by_value.compared
     else:
         names = parts_of_keys(rule, named)
-    wanted, unheld = _wanted(rule, parts, _routed(_one_array(names), packs), named, searched, indexed=through_locator)
+    wanted, unheld = _wanted(
+        rule, parts, _routed(_one_array(names), packs), named, searched, indexed=through_locator, runs=runs
+    )
     sampled = _sampled(rule, parts, packs, unheld=unheld and not wanted)
     found: list[pa.Table] = []
     compared = 0
@@ -444,12 +456,18 @@ def keyed_rows(
         held_rows = _proven(rule, parts, part, packs)
         hit: KeysAt = rows_at_keys(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
         compared += hit.compared
-        at[rows] = hit.at
+        # a key may be searched in more than one part (a run held in two parts, chosen by run lists): found in one
+        at[rows] = np.maximum(at[rows], hit.at)
         if len(hit.rows):
             found.append(rows_taken(held_rows, hit.rows, answered))
     taken = _joined(found, schema, answered)
     absent = asked.take(pa.array(np.flatnonzero(at < 0), pa.int64()))
-    return KeyedRows(taken, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled))
+    return KeyedRows(
+        taken,
+        absent,
+        KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled),
+        tuple(sorted(wanted)),
+    )
 
 
 def _answered(rule: PartRule, parts: Mapping[str, Path], schema: pa.Schema, columns: Sequence[str] | None) -> list[str]:
@@ -490,7 +508,14 @@ def _one_array(values: pa.Array | pa.ChunkedArray) -> pa.Array:
 
 
 def _wanted(
-    rule: PartRule, parts: Mapping[str, Path], names: pa.Array, named: pa.Table, searched: np.ndarray, *, indexed: bool
+    rule: PartRule,
+    parts: Mapping[str, Path],
+    names: pa.Array,
+    named: pa.Table,
+    searched: np.ndarray,
+    *,
+    indexed: bool,
+    runs: Mapping[str, pa.Table] | None = None,
 ) -> tuple[dict[str, np.ndarray], bool]:
     """each held part an asked row's part name names, with the asked rows (their numbers among all asked) it is
     searched for, and whether some asked row's part is not held. A scope cut by run names its tier whose runs hold the
@@ -504,15 +529,47 @@ def _wanted(
     :param indexed: whether ``names`` came from the version's own index (its locator): a name it does not hold is then
         a misshapen table, never an absent row
     :ptype indexed: bool
+    :param runs: the per-run parts' run lists by part name (:func:`keyed_rows`); given, a scope cut by run names
+        every per-run part of the scope (``copy_parts.tier_scope``: its name ranged or not) whose run list holds the
+        asked run, a key searched in each (one run may lie in two parts, ``design-copy-writes-only-what-changed.md``
+        2.2), and a part carrying no list (written before the lists) for every asked key of its scope; without the run
+        column asked, every per-run part of the scope
+    :ptype runs: Mapping[str, pa.Table] | None
     :raises MisshapenTableError: for an index (a locator, a packs index) naming a part the table does not hold
     """
-    tiers = _tiers(parts) if rule.run_column is not None else {}
+    listed = runs is not None and rule.run_column is not None
+    tiers = _tiers(parts) if rule.run_column is not None and not listed else {}
+    by_scope = _per_run_parts(parts) if listed else {}
     wanted: dict[str, np.ndarray] = {}
     unheld = False
     for name in pc.unique(names.drop_null()).to_pylist():
         picked = _picked(names, str(name))
         if name in parts:
             wanted[str(name)] = searched[picked]
+            continue
+        if listed and runs is not None and rule.run_column is not None and str(name) in by_scope:
+            own = by_scope[str(name)]
+            if rule.run_column not in named.column_names:
+                for part in own:
+                    wanted[part] = searched[picked]
+                continue
+            asked_runs = pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64())
+            for part in own:
+                held_runs = runs.get(part)
+                mine = (
+                    picked
+                    if held_runs is None
+                    else picked[
+                        np.asarray(
+                            pc.is_in(asked_runs, value_set=held_runs.column("run").combine_chunks()).to_numpy(
+                                zero_copy_only=False
+                            ),
+                            dtype=bool,
+                        )
+                    ]
+                )
+                if len(mine):
+                    wanted[part] = searched[mine]
             continue
         held = tiers.get(str(name))
         if held is None or rule.run_column is None:
@@ -526,17 +583,28 @@ def _wanted(
             for tier_name in tier_names:
                 wanted[tier_name] = searched[picked]
             continue
-        runs = np.asarray(
+        key_runs = np.asarray(
             pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64()).to_numpy(
                 zero_copy_only=False
             ),
             dtype=np.int64,
         )
-        tier = np.searchsorted(firsts, runs, side="right") - 1
-        inside = (tier >= 0) & (runs <= lasts[np.clip(tier, 0, None)])
+        tier = np.searchsorted(firsts, key_runs, side="right") - 1
+        inside = (tier >= 0) & (key_runs <= lasts[np.clip(tier, 0, None)])
         for index in np.unique(tier[inside]):
             wanted[tier_names[int(index)]] = searched[picked[inside & (tier == index)]]
     return wanted, unheld
+
+
+def _per_run_parts(parts: Mapping[str, Path]) -> dict[str, list[str]]:
+    """each scope's per-run parts (``copy_parts.tier_scope``: a name ranged, marked, or marked without its range), in
+    name order. A Python object a part."""
+    found: dict[str, list[str]] = {}
+    for part in sorted(parts):
+        scope = tier_scope(part)
+        if scope is not None:
+            found.setdefault(scope, []).append(part)
+    return found
 
 
 def _sampled(rule: PartRule, parts: Mapping[str, Path], packs: pa.Table | None, *, unheld: bool) -> int:
@@ -588,12 +656,14 @@ class PrefixRows:
         every part that could hold the group (named by the rule over a table proven in its shape) searched without
         finding it, or none held, or a prefix with a null
     :ivar counts: what the read cost (:class:`KeyedCounts`: ``taken`` the groups' rows)
+    :ivar searched: the parts searched, by name, in name order
     """
 
     rows: pa.Table
     runs: pa.Table
     absent: pa.Table
     counts: KeyedCounts
+    searched: tuple[str, ...] = ()
 
 
 #: the columns of :attr:`PrefixRows.runs`
@@ -610,6 +680,7 @@ def keyed_prefix_rows(
     located: Sequence[pa.Table] | None = None,
     packs: pa.Table | None = None,
     casts: Mapping[str, str] = EMPTY,
+    runs: Mapping[str, pa.Table] | None = None,
 ) -> PrefixRows:
     """every row of a copied table whose key starts with an asked prefix (values for the key's first ``k`` columns,
     ``k`` from one to the whole key): each group read from the parts that can hold it alone, each searched at both
@@ -650,6 +721,8 @@ def keyed_prefix_rows(
     :ptype packs: pa.Table | None
     :param casts: as :func:`keyed_rows`
     :ptype casts: Mapping[str, str]
+    :param runs: as :func:`keyed_rows`: a per-run scope's parts chosen by their run lists
+    :ptype runs: Mapping[str, pa.Table] | None
     :return: the groups' rows, which prefix each run answers, the prefixes matching nothing, and what the read cost
     :rtype: PrefixRows
     :raises arrow_keys.KeyPrefixError: for a prefix that is no leading slice of the key, or a value that does not
@@ -679,7 +752,7 @@ def keyed_prefix_rows(
         else:
             names = parts_of_keys(rule, named)
         wanted, unheld = _wanted(
-            rule, parts, _routed(_one_array(names), packs), named, searched, indexed=through_locator
+            rule, parts, _routed(_one_array(names), packs), named, searched, indexed=through_locator, runs=runs
         )
     sampled = _sampled(rule, parts, packs, unheld=unheld and not wanted)
     matched = np.zeros(asked.num_rows, dtype=bool)
@@ -693,11 +766,11 @@ def keyed_prefix_rows(
         hit: PrefixesAt = rows_at_prefixes(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
         compared += hit.compared
         matched[rows[hit.stop > hit.start]] = True
-        runs = hit.runs
-        if len(runs):
+        hit_runs = hit.runs
+        if len(hit_runs):
             found.append(prefix_rows(held_rows, hit, answered))
-            prefix_ids.append(rows[runs])
-            lengths.append(hit.stop[runs] - hit.start[runs])
+            prefix_ids.append(rows[hit_runs])
+            lengths.append(hit.stop[hit_runs] - hit.start[hit_runs])
     taken = _joined(found, schema, answered)
     sizes = np.concatenate(lengths) if lengths else np.zeros(0, dtype=np.int64)
     offsets = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64) if len(sizes) else sizes
@@ -711,5 +784,9 @@ def keyed_prefix_rows(
     )
     absent = asked.take(pa.array(np.flatnonzero(~matched), pa.int64()))
     return PrefixRows(
-        taken, runs_table, absent, KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled)
+        taken,
+        runs_table,
+        absent,
+        KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled),
+        tuple(sorted(wanted)),
     )

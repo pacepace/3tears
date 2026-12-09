@@ -26,7 +26,7 @@ each key once, the file says so (:data:`ORDERED_METADATA`): the fold names such 
 and a copy loads that part as it is, never sorting it. A file written zstd and in the order written (before 0.96.2)
 still reads, applies and loads: Arrow's reader decodes either, and order is never assumed without the metadata. Why
 (cobalt prod 2026-12-01): a reused delta was the one part of a full still zstd and unordered, decoded and sorted at
-every start, and every copy decoded every nightly change; Pace: "I don't care at all about EFS space in this regard".
+every start, and every copy decoded every nightly change; Pace ruled EFS space no concern here.
 
 **Which columns each write set** (decision 19). L3 merges an upsert of a row it already holds: the ``DO UPDATE``
 sets only the columns its statement names (:func:`~threetears.core.backends.schema_sql.upsert_set_columns`), so a
@@ -125,6 +125,7 @@ from threetears.core.collections.epoch_change import key_text
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN
 from threetears.core.frozen_state import frozen, with_chunk, with_entry
 from threetears.observe import get_logger
+from threetears.observe.metrics import counter
 
 try:
     import numpy as np
@@ -174,12 +175,15 @@ __all__ = [
     "in_key_order",
     "is_keys_only",
     "joined_key_texts",
+    "keys_lacking",
     "key_text_table",
     "one_batch",
     "packed_entity_keys",
     "part_rows_of",
     "part_epochs_unknown",
+    "read_delta_file_key_scopes",
     "read_delta_file_keys",
+    "read_delta_file_states",
     "read_delta_key_rows",
     "read_delta_table",
     "read_delta_table_checked",
@@ -323,6 +327,21 @@ _RECREATED_PARTIAL_METADATA: Final = b"threetears.delta.recreated_partial"
 #: field of its own (``keys_delta_file``), never ``delta_file``: an older reader ignores the field and reads the record
 #: as before (keys unknown, or the whole table), so it never opens the file either. The format's version stays
 _KEYS_ONLY_METADATA: Final = b"threetears.delta.keys_only"
+#: the file's schema metadata: how it was made, :data:`_ORIGIN_WRITE` or :data:`_ORIGIN_L3`; on every file written
+#: (:func:`build_file_table`). Why: a file a write saved holds only that write's rows, but one the writer wrote
+#: from L3 (recreated by key for a lost or unreadable file, or confirmed for a failed load request) holds the rows as L3
+#: holds them when it was read, which may include a load still running. The copy applies finished loads under a
+#: running write only from a write's own files (the decision "the copy applies finished loads under a write"); a file
+#: from L3 keeps the older rule, applied once its states are not pending. A file without it (an older writer's) reads
+#: None (:attr:`DeltaKeys.origin`) and keeps the older rule too. A reader built before it ignores it: the reads check
+#: only format, table and write (:func:`_checked_metadata`), as with :data:`_CONFIRMED_METADATA`, so the format's
+#: version stays
+_ORIGIN_METADATA: Final = b"threetears.delta.origin"
+#: the value of :data:`_ORIGIN_METADATA` on a file a write saved, its rows the write's own
+_ORIGIN_WRITE: Final = b"write"
+#: the value of :data:`_ORIGIN_METADATA` on a file the writer wrote from L3 (``delta_recreate``: recreated by key, or
+#: confirmed for a failed load request, empty or not)
+_ORIGIN_L3: Final = b"l3"
 #: this format's version: rows and delete markers in one table, as :data:`_DELETED_COLUMN` tells them apart, each
 #: row naming the columns its write set (:data:`_WRITTEN_COLUMN`), the key prefixes it clears first
 #: (:data:`_PREFIXES_METADATA`), the IPC bytes closed by their checksum (:data:`_CHECKSUM_MARK`). Uncompressed and in
@@ -609,6 +628,8 @@ class TableDelta:
         marker's), or None where none was named (:data:`_PREFIX_EPOCHS_METADATA`)
     :ivar copy_prefix_epochs: beside :attr:`copy_prefixes`, one a prefix, the copy-only clears' stamp, their commit's
         highest row epoch, given as the file is saved (:meth:`stamp_copy_clears`), or None until then
+    :ivar from_l3: its rows were read from L3 by the writer (``delta_recreate``), not written by a transaction: its
+        file says so (:data:`_ORIGIN_METADATA`), so a copy never applies it as a finished write's own rows
     """
 
     name: str
@@ -626,6 +647,7 @@ class TableDelta:
     stamps: bool = False
     prefix_epochs: tuple[int | None, ...] = ()
     copy_prefix_epochs: tuple[int | None, ...] = ()
+    from_l3: bool = False
 
     @property
     def stamped(self) -> bool:
@@ -1014,6 +1036,7 @@ class TableDelta:
             # stamp (stamped); the rebuild builds its delta stamping only where it knows each one exactly
             # (delta_recreate), so a recreated or confirmed file claims none it cannot vouch for
             prefix_epochs=self.stamped_epochs(),
+            from_l3=self.from_l3,
         )
 
     def stamped_epochs(self) -> tuple[int, ...] | None:
@@ -1199,6 +1222,7 @@ def build_file_table(
     copy_prefixes: Sequence[Mapping[str, str]] = (),
     copy_prefix_scopes: Sequence[str | None] = (),
     prefix_epochs: Sequence[int] | None = None,
+    from_l3: bool = False,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -1244,6 +1268,9 @@ def build_file_table(
         each clear's stamp, ``prefixes`` then ``copy_prefixes``: written (:data:`_PREFIX_EPOCHS_METADATA`) with the
         file's word that it is stamped (:data:`_STAMPED_METADATA`). None for a file that claims no stamps
     :ptype prefix_epochs: Sequence[int] | None
+    :param from_l3: mark the file made from L3, not saved by a write (:data:`_ORIGIN_METADATA`); ``confirmed`` implies
+        it, since a confirmed file's rows are read from L3
+    :ptype from_l3: bool
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
@@ -1327,6 +1354,7 @@ def build_file_table(
         _WRITTEN_METADATA: json.dumps([list(named) for named in sets]).encode(),
         _PREFIXES_METADATA: json.dumps(list(prefixes)).encode(),
         _FORMAT_METADATA: _DELTA_FORMAT,
+        _ORIGIN_METADATA: _ORIGIN_L3 if from_l3 or confirmed else _ORIGIN_WRITE,
     }
     if scoped:
         metadata[_PREFIX_SCOPES_METADATA] = json.dumps({"column": scope_column, "values": list(prefix_scopes)}).encode()
@@ -1619,6 +1647,9 @@ class DeltaKeys:
         load's drops, and the writer confirming it took every prefix here for an ordinary clear and read L3 under
         each; a failed request's drops never apply, so the confirm leaves these out
         (``DeltaRecreator._confirmed_delta``)
+    :ivar origin: how the file was made (:data:`_ORIGIN_METADATA`): ``"write"`` saved by a write, its rows the write's
+        own; ``"l3"`` written by the writer from L3; None for a file without the key (an older writer's): read as
+        ``"l3"`` is, never as a write's own rows
     """
 
     key: tuple[str, ...]
@@ -1628,6 +1659,7 @@ class DeltaKeys:
     confirmed: bool = False
     keys_only: bool = False
     copy_only: tuple[int, ...] = ()
+    origin: Literal["write", "l3"] | None = None
 
 
 @contextmanager
@@ -2321,6 +2353,11 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
         # the copy-only clears among them, by position: the metadata already decoded, a few a file
         copy_only = _copy_only_positions(metadata, len(prefixes))
+        said_origin = metadata.get(_ORIGIN_METADATA)
+        # any other value (none, an older writer's file) reads None: the older rule, never a write's own rows
+        origin: Literal["write", "l3"] | None = (
+            "write" if said_origin == _ORIGIN_WRITE else "l3" if said_origin == _ORIGIN_L3 else None
+        )
     return DeltaKeys(
         key=key,
         keys=_first_written(texts, key),
@@ -2329,6 +2366,7 @@ def read_delta_file_keys(path: Path, *, table: str | None = None) -> DeltaKeys:
         confirmed=confirmed,
         keys_only=is_keys_only(metadata),
         copy_only=tuple(copy_only),
+        origin=origin,
     )
 
 
@@ -2540,6 +2578,87 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
     )
 
 
+def read_delta_file_key_scopes(path: Path, *, table: str | None, column: str) -> Any:
+    """a delta file's key columns and one more column of each of its rows and delete markers, in the file's order: for
+    a table keyed without its state, the state column (a delete marker carries its row's state there, decision 27), as
+    the file holds it. Those columns alone are read, validated in full, as :func:`read_delta_file_keys` reads the keys.
+    Blocking: run it in a worker.
+
+    Why: a copy's pass bounds the keys it stages by whole states
+    (:data:`~threetears.core.collections.copy_follower.PASS_STAGE_KEYS`), and the state of a key heard of a table keyed
+    without it is only in its row (2026-12-06: such tables were left out of the bound, and one pass staged 1,824,868
+    keys, seven times it).
+
+    :param path: the file
+    :ptype path: Path
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :param column: the column read beside the key
+    :ptype column: str
+    :return: the key columns as the file types them, and ``column``, one row a row of the file
+    :rtype: pyarrow.Table
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is not a delta file of this format and of ``table``, holds no such
+        column, or its columns do not decode
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)[0]
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        metadata = schema.metadata or {}
+        _checked_metadata(path, metadata, table)
+        key = tuple(json.loads(metadata[_KEY_METADATA]))
+        names = [*key, column] if column not in key else list(key)
+        at = [schema.get_field_index(name) for name in names]
+        if -1 in at:
+            raise KeyError(f"the file holds no column {column!r}")
+        options = pa_ipc.IpcReadOptions(included_fields=at)
+        read = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
+        read.validate(full=True)
+    return read
+
+
+def read_delta_file_states(path: Path, *, table: str | None, column: str) -> Any:
+    """one column of a delta file, its state column, over every row and delete marker (a marker carries its row's
+    state there, decision 27), as the file holds it: that column alone is read, validated in full, never a key column.
+    Blocking: run it in a worker.
+
+    Why: a copy's pass past its bound takes whole states across every table, and a change it holds by file name of a
+    table keyed without its state names no state until its file is looked at. The states are all the copy keeps of the
+    file, one set a change, never its keys (``copy_follower.CopyFollower._take_held_files``).
+
+    :param path: the file
+    :ptype path: Path
+    :param table: the table whose file it must be; None checks none
+    :ptype table: str | None
+    :param column: the state column
+    :ptype column: str
+    :return: the column's values, one a row or delete marker of the file
+    :rtype: pyarrow.ChunkedArray
+    :raises FileNotFoundError: when it is not there
+    :raises DeltaFileUnreadableError: when it is not a delta file of this format and of ``table``, holds no such
+        column, or the column does not decode
+    :raises OSError: when the volume cannot read it (an errno)
+    :raises ImportError: without pyarrow
+    """
+    if not _PYARROW:
+        raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    with _decoding(path):
+        body = _checked_ipc(path)[0]
+        schema = pa_ipc.open_file(pa.BufferReader(body)).schema
+        _checked_metadata(path, schema.metadata or {}, table)
+        at = schema.get_field_index(column)
+        if at == -1:
+            raise KeyError(f"the file holds no column {column!r}")
+        options = pa_ipc.IpcReadOptions(included_fields=[at])
+        read = pa_ipc.open_file(pa.BufferReader(body), options=options).read_all()
+        read.validate(full=True)
+    return read.column(0)
+
+
 def key_text_table(rows: Any, key: Sequence[str], instants: Collection[str] = ()) -> Any:
     """the key columns of ``rows``, each as text in ``key_text``'s spelling (a change record's, a row message's), named
     as the key's columns, in key order: what a copy holds a key heard as.
@@ -2571,6 +2690,46 @@ def joined_key_texts(rows: Any, key: Sequence[str]) -> Any:
     columns = [rows.column(column).combine_chunks() for column in key]
     joined = _key_texts(columns)
     return joined.combine_chunks() if isinstance(joined, pa.ChunkedArray) else joined
+
+
+def keys_lacking(named: Any, held: Any, prefixes: Any, key: Sequence[str], instants: Collection[str] = ()) -> int:
+    """how many of the keys a change record names its delta file holds no change of, nor clears a prefix of: matched
+    in Arrow, never a key made Python. The one rule the writer answers a copy's request by and the copy judges a file
+    by, so the two never disagree on a file (a copy that judged a file short the writer called whole would ask for
+    ever).
+
+    The file's cleared prefixes come in either of the two forms its readers hold, told apart by type: a typed Arrow
+    table (:func:`file_prefixes`, the writer's ``DeltaTable.prefixes``; None for none) is matched by
+    :func:`_under_prefix_table`, a hash lookup a width; a sequence of text dicts (the copy's) by :func:`_under_texts`.
+    Both answer the same keys for the same prefixes, so either side counts alike.
+
+    :param named: the record's keys, each key column as text in its canonical spelling (:func:`key_text_table` with
+        ``instants``), named as the key's columns
+    :ptype named: pyarrow.Table
+    :param held: the file's keys, spelled the same way
+    :ptype held: pyarrow.Table
+    :param prefixes: the key prefixes the file clears: typed (:func:`file_prefixes`), or None for none; or as text
+        dicts, as a delta file names them
+    :ptype prefixes: pyarrow.Table | None | Sequence[Mapping[str, str]]
+    :param key: the key columns, in key order
+    :ptype key: Sequence[str]
+    :param instants: the key columns of a ``timestamptz`` column
+    :ptype instants: Collection[str]
+    :return: how many keys it lacks
+    :rtype: int
+    """
+    if not named.num_rows:
+        return 0
+    found = pc.is_in(joined_key_texts(named, key), value_set=joined_key_texts(held, key))
+    lacking = np.asarray(pc.invert(found).to_numpy(zero_copy_only=False), dtype=bool)
+    if not lacking.any():
+        return 0
+    columns = {column: named.column(column) for column in key}
+    if prefixes is None or isinstance(prefixes, pa.Table):
+        under = _under_prefix_table(columns, len(lacking), prefixes, instants)
+    else:
+        under = _under_texts(columns, len(lacking), prefixes, instants)
+    return int((lacking & ~under).sum())
 
 
 def text_key_batch(keys: Sequence[Sequence[str]]) -> Any:
@@ -3712,6 +3871,59 @@ def _load_delta_rows(given: Sequence[Any], counts: Sequence[int], constants: Map
     return pa.concat_tables(tables, promote_options="default") if tables else pa.table({})
 
 
+#: the most orphans this process holds for a sweep: each is a commit that failed, and a writer's fold sweeps them at
+#: its next round, so only a process that saves files and folds none ever reaches it
+_OWN_ORPHANS_HELD: Final = 10_000
+
+#: which of this process's capped holds a name was let go from (:class:`_OwnDeltaSaves`), oldest first past its bound,
+#: and what that costs: ``orphans`` (no sweep removes the file: it stays on the volume), ``awaiting_record`` (the
+#: record that would hand the file to the fold no longer finds it: it stays on the volume), ``landed_nothing`` (no fold
+#: takes it to doom: it stays on the volume), ``records_landed_nothing`` (a fold holding the file waiting to be
+#: confirmed no longer finds the record that lets it go: every full lists it open until the log's retention passes the
+#: table's floor and a recovery runs)
+_OwnHold = Literal["orphans", "awaiting_record", "records_landed_nothing", "landed_nothing"]
+
+#: names let go from this process's capped holds past their bound, by hold (:data:`_OwnHold`): each is a file left on
+#: the volume, or, for ``records_landed_nothing``, a file a restarted writer may hold open; every one logged
+_OWN_LET_GO = counter(
+    "delta_files_own_saves_let_go_total",
+    description="names this process let go from a capped hold of its delta file saves, past the hold's bound, by "
+    "hold: orphans, awaiting_record and landed_nothing leave the file on the volume; records_landed_nothing may leave "
+    "a file a restarted writer holds waiting to be confirmed open in every full until a recovery",
+    label_names=("held",),
+)
+
+
+def _let_go(held: _OwnHold, names: Sequence[str], bound: int) -> None:
+    """log and count the names let go from one of :class:`_OwnDeltaSaves`' capped holds: one WARNING a let-go, its
+    names counted, never silent.
+
+    :param held: the hold
+    :ptype held: str
+    :param names: the names let go, oldest first
+    :ptype names: Sequence[str]
+    :param bound: the hold's bound
+    :ptype bound: int
+    :return: nothing
+    :rtype: None
+    """
+    if not names:
+        return
+    _OWN_LET_GO.labels(held=held).inc(len(names))
+    log.warning(
+        {
+            "orphans": "orphan delta files no sweep reached are let go; their files stay on the volume",
+            "awaiting_record": "kept delta files of loads that landed nothing are let go before their records were "
+            "heard; their files stay on the volume",
+            "records_landed_nothing": "records saying a load landed nothing are let go before a fold read them: a "
+            "restarted writer holding such a file waiting to be confirmed keeps it open until a recovery",
+            "landed_nothing": "delta files of loads that landed nothing no fold took are let go; their files stay on "
+            "the volume",
+        }[held],
+        extra={"extra_data": {"held": held, "files": list(names[:20]), "count": len(names), "bound": bound}},
+    )
+
+
 class _OwnDeltaSaves:
     """the delta files this process saved before a commit, from the save until the commit settles, and those whose
     commit did not land: the only files the orphan sweep removes (:func:`sweep_orphan_delta_files`).
@@ -3724,13 +3936,38 @@ class _OwnDeltaSaves:
 
     Called on the event loop only (each save and each commit's end), so no lock. Bounded: a name leaves when its
     commit lands, or once the sweep has removed it; an orphan the sweep never reaches (a process that folds nothing)
-    is let go past :data:`_OWN_ORPHANS_HELD`, its file left as any file of a crash is.
+    is let go past :data:`_OWN_ORPHANS_HELD`, its file left as any file of a crash is. Every let-go of each capped hold
+    is logged and counted (:data:`_OWN_LET_GO`, by hold), never silent.
+
+    :param held: the bound of each capped hold (:data:`_OWN_ORPHANS_HELD`); a test hands in a small one
+    :ptype held: int
+
+    A file of a load that landed nothing, kept for its record or written empty as the writer's confirm, is never an
+    orphan: it is held for the fold (:meth:`take_landed_nothing`), which deletes it by decision 54's rule, once every
+    copy is past its record's epoch. Bounded the same way: taken by the fold at its next drain, the oldest past
+    :data:`_OWN_ORPHANS_HELD` let go (its file left on the volume).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, held: int = _OWN_ORPHANS_HELD) -> None:
+        #: the bound of each capped hold
+        self._held = held
         #: read-only snapshots, each change a new one: never a set another call changes in place
         self._in_flight: frozenset[str] = frozenset()
         self._orphans: tuple[str, ...] = ()
+        #: failed load requests' files kept only for a record that names them unconfirmed, whose broker answered that
+        #: nothing of the request landed (:meth:`settled`'s ``nothing_landed``), oldest first: an orphan once that
+        #: record says so too (:meth:`record_landed_nothing`)
+        self._awaiting_record: tuple[str, ...] = ()
+        #: files whose record said nothing landed while their request was still in flight here
+        self._heard_nothing: frozenset[str] = frozenset()
+        #: each (file, epoch) of a record heard here that names the file unconfirmed and says nothing of its load
+        #: landed, oldest first, the newest :data:`_OWN_ORPHANS_HELD` kept: what this process's fold lets go of
+        #: (:attr:`records_landed_nothing`), whoever saved the file
+        self._records_landed_nothing: tuple[tuple[str, str], ...] = ()
+        #: each (file, epoch) of a load that landed nothing whose file this process kept for its record or wrote empty
+        #: as the writer's confirm, oldest first, the newest :data:`_OWN_ORPHANS_HELD` kept: never the orphan sweep's,
+        #: its fold's to delete once every copy is past the epoch (:meth:`take_landed_nothing`, decision 54)
+        self._landed_nothing: tuple[tuple[str, str], ...] = ()
 
     def saving(self, tables: Collection[str], write_id: str) -> list[str]:
         """note the files a write is about to save, one a table: in flight until its commit settles.
@@ -3747,31 +3984,144 @@ class _OwnDeltaSaves:
         self._in_flight = self._in_flight | frozenset(names)
         return names
 
-    def settled(self, names: Collection[str], *, landed: bool) -> None:
+    def settled(self, names: Collection[str], *, landed: bool, nothing_landed: bool = False) -> None:
         """the commit of ``names`` ended: landed, they are named by its records and leave; not, they are orphans.
 
         A commit whose outcome is unknown (its reply lost) is settled as not landed, as the sweep always took it: a
         record naming a file swept so is the lost-file path's (decision 29), which recreates it. A fold that keeps its
         delta files (:data:`DeltaRetention` ``"keep"``) sweeps only the temporary file, so such a record finds its file.
 
+        A failed load request's file kept for its broker's record (``landed`` True) whose broker answered that nothing
+        of it landed (``nothing_landed``: none committed, no COMMIT in doubt) is kept until that record says the same
+        (:meth:`record_landed_nothing`), then is its fold's to delete once every copy is past the record's epoch; so
+        too once settled when the record was heard first. Never an orphan: a copy older than 0.96.6 still waits for
+        that file and reads it once the writer answers. Why (2026-12-03): kept for a record that
+        may name it, such a file was never confirmed (a copy asks for such a record once, never waiting), never
+        folded, so never deleted. A record that does not say it (a hub whose 3tears records no outcome) leaves the
+        file kept, for the writer's confirm from it.
+
         :param names: the files
         :ptype names: Collection[str]
-        :param landed: whether the commit landed
+        :param landed: whether the commit landed (or, failed, whether a record names the file, so it is kept)
         :ptype landed: bool
+        :param nothing_landed: whether its broker answered that nothing of it landed
+        :ptype nothing_landed: bool
         :return: nothing
         :rtype: None
         """
-        self._in_flight = self._in_flight - frozenset(names)
+        gone = frozenset(names)
+        self._in_flight = self._in_flight - gone
+        heard = self._heard_nothing & gone
+        self._heard_nothing = self._heard_nothing - gone
+        if landed and nothing_landed:
+            awaiting = [name for name in names if name not in heard and name not in self._awaiting_record]
+            held = (*self._awaiting_record, *awaiting)
+            let_go = held[: max(0, len(held) - self._held)]
+            self._awaiting_record = held[len(let_go) :]
+            _let_go("awaiting_record", let_go, self._held)
+            # heard first: the fold's already (record_landed_nothing), never the orphan sweep's
+            return
         if landed:
             return
+        # a file whose record said nothing landed while it was in flight is the fold's (record_landed_nothing): a copy
+        # older than 0.96.6 may still wait for it, so the bare orphan sweep never takes it
+        self.orphaned([name for name in names if name not in heard])
+
+    def record_landed_nothing(self, name: str, *, epoch: str | None = None) -> bool:
+        """a record naming ``name`` unconfirmed says nothing of its load landed (none committed, no COMMIT in doubt):
+        a file this process kept for that record (:meth:`settled`'s ``nothing_landed``), or one still in flight, is
+        its fold's now, to delete once every copy's position is past ``epoch`` (:meth:`take_landed_nothing`; decision
+        54's rule, as for any covered file). Never the orphan sweep's: that deletes with no regard for copies, and a
+        copy older than 0.96.6 still waits for this file, asks the writer, and reads it once answered; a file swept
+        between the answer and its read left that copy holding the load's states until it restarted. No newer record
+        needs its rows: a copy of 0.96.6 applies nothing for such a record, and the writer's confirm of it writes the
+        file empty, reading nothing of it. Any other file (another process's, or one this process does not hold) is
+        left alone. Called on the event loop.
+
+        With ``epoch`` (the record's), the record is kept for this process's fold too
+        (:attr:`records_landed_nothing`), whoever saved the file: a writer restarted while the load still ran left the
+        file waiting to be confirmed (its walk read the load's intent record as the newest), and a copy only sends one
+        ask for such a record, which may reach another writer, so nothing else would ever let it go. With none, a file
+        held is let go and stays on the volume: no epoch says when every copy is past it (decision 54: when in doubt,
+        keep).
+
+        :param name: the file, under the root
+        :ptype name: str
+        :param epoch: the record's epoch; None keeps no record for the fold and hands it no file
+        :ptype epoch: str | None
+        :return: whether this process held the file for the record (kept, or in flight)
+        :rtype: bool
+        """
+        if epoch is not None and (name, epoch) not in self._records_landed_nothing:
+            heard = (*self._records_landed_nothing, (name, epoch))
+            evicted = heard[: max(0, len(heard) - self._held)]
+            self._records_landed_nothing = heard[len(evicted) :]
+            _let_go("records_landed_nothing", [file for file, _ in evicted], self._held)
+        held = name in self._awaiting_record or name in self._in_flight
+        if not held:
+            return False
+        if name in self._awaiting_record:
+            self._awaiting_record = tuple(kept for kept in self._awaiting_record if kept != name)
+        else:
+            self._heard_nothing = self._heard_nothing | {name}
+        if epoch is not None:
+            self.wrote_landed_nothing(name, epoch=epoch)
+        return True
+
+    def wrote_landed_nothing(self, name: str, *, epoch: str) -> None:
+        """``name`` is a file of a load whose record at ``epoch`` says nothing of it landed, held or written here (the
+        pod's kept file, :meth:`record_landed_nothing`; the writer's empty confirm, ``delta_recreate``): its fold's to
+        delete once every copy is past ``epoch`` (:meth:`take_landed_nothing`), never the orphan sweep's. The oldest
+        past :data:`_OWN_ORPHANS_HELD` let go, said: its file stays on the volume, as an orphan no sweep reached does.
+        Called on the event loop.
+
+        :param name: the file, under the root
+        :ptype name: str
+        :param epoch: the record's epoch
+        :ptype epoch: str
+        :return: nothing
+        :rtype: None
+        """
+        if (name, epoch) in self._landed_nothing:
+            return
+        held = (*self._landed_nothing, (name, epoch))
+        dropped = held[: max(0, len(held) - self._held)]
+        self._landed_nothing = held[len(dropped) :]
+        _let_go("landed_nothing", [file for file, _ in dropped], self._held)
+
+    def take_landed_nothing(self, tables: Collection[str]) -> tuple[tuple[str, str], ...]:
+        """hand a fold each (file, epoch) of :meth:`wrote_landed_nothing` of ``tables``, oldest first, and forget them
+        here: the fold dooms each (decision 54), deleting it only once the current and the previous full both cover it
+        by its name and every copy's beat, read right before the delete, is past the epoch. A fold that keeps its files
+        (``"keep"``) deletes them the same way (Pace's ruling, 2026-12-03: no row of them landed, so they are no
+        history; ``DeltaFolds._doom``), and every other file it keeps.
+
+        :param tables: the tables the fold folds
+        :ptype tables: Collection[str]
+        :return: each file and its record's epoch
+        :rtype: tuple[tuple[str, str], ...]
+        """
+        if not self._landed_nothing:
+            return ()
+        names = frozenset(tables)
+        taken = tuple(item for item in self._landed_nothing if item[0].split("/", 1)[0] in names)
+        if taken:
+            self._landed_nothing = tuple(item for item in self._landed_nothing if item not in taken)
+        return taken
+
+    def orphaned(self, names: Collection[str]) -> None:
+        """note ``names`` orphans, for the sweep (files no record needs: a commit that did not land, or a file the
+        writer wrote that holds nothing, ``delta_recreate``); the oldest past :data:`_OWN_ORPHANS_HELD` let go, said.
+
+        :param names: the files
+        :ptype names: Collection[str]
+        :return: nothing
+        :rtype: None
+        """
         orphans = (*self._orphans, *(name for name in names if name not in self._orphans))
-        dropped = orphans[: max(0, len(orphans) - _OWN_ORPHANS_HELD)]
+        dropped = orphans[: max(0, len(orphans) - self._held)]
         self._orphans = orphans[len(dropped) :]
-        for name in dropped:
-            log.warning(
-                "an orphan delta file no sweep reached is let go; its file stays on the volume",
-                extra={"extra_data": {"file": name, "held": _OWN_ORPHANS_HELD}},
-            )
+        _let_go("orphans", dropped, self._held)
 
     @property
     def in_flight(self) -> frozenset[str]:
@@ -3781,6 +4131,27 @@ class _OwnDeltaSaves:
         :rtype: frozenset[str]
         """
         return self._in_flight
+
+    @property
+    def records_landed_nothing(self) -> tuple[tuple[str, str], ...]:
+        """each (file, epoch) of a record heard here naming the file unconfirmed and saying nothing of its load landed
+        (:meth:`record_landed_nothing`), oldest first: a fold lets go of such a file it holds waiting to be confirmed
+        at an older record (``DeltaFolds``).
+
+        :return: the records' files and epochs
+        :rtype: tuple[tuple[str, str], ...]
+        """
+        return self._records_landed_nothing
+
+    @property
+    def landed_nothing(self) -> tuple[tuple[str, str], ...]:
+        """each (file, epoch) of a load that landed nothing held for a fold (:meth:`wrote_landed_nothing`), oldest
+        first.
+
+        :return: the files and their records' epochs
+        :rtype: tuple[tuple[str, str], ...]
+        """
+        return self._landed_nothing
 
     @property
     def orphans(self) -> tuple[str, ...]:
@@ -3802,10 +4173,6 @@ class _OwnDeltaSaves:
         gone = frozenset(names)
         self._orphans = tuple(name for name in self._orphans if name not in gone)
 
-
-#: the most orphans this process holds for a sweep: each is a commit that failed, and a writer's fold sweeps them at
-#: its next round, so only a process that saves files and folds none ever reaches it
-_OWN_ORPHANS_HELD: Final = 10_000
 
 #: this process's own saves (:class:`_OwnDeltaSaves`)
 OWN_DELTA_SAVES: Final = _OwnDeltaSaves()

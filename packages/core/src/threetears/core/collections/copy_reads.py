@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 import pyarrow as pa
 
 from threetears.core.arrow_keys import CANONICAL_CASTS
+from threetears.core.cache.duckdb import fetch_arrow_sized
 from threetears.core.cache.duckdb_binds import KEYS
 from threetears.core.collections.copy_key_work import RecordSpec
 from threetears.core.collections.copy_queries import CopyQueries, CopyVersion
@@ -52,6 +53,7 @@ __all__ = [
     "QueriedReads",
     "canonical_keys",
     "keyed_job",
+    "lookup_casts",
 ]
 
 log = get_logger(__name__)
@@ -146,11 +148,11 @@ def _table_of(answer: Any) -> pa.Table:
         return answer
     if isinstance(answer, pa.RecordBatchReader):
         return answer.read_all()
-    for name in ("to_arrow_table", "fetch_arrow_table"):
-        read = getattr(answer, name, None)
-        if read is not None:
-            table: pa.Table = read()
-            return table
+    if any(hasattr(answer, name) for name in ("to_arrow_reader", "fetch_record_batch")):
+        # right-sized, never DuckDB's one million-row batch: a small answer's buffers sized by its rows
+        # (cache.duckdb.fetch_arrow_sized)
+        table: pa.Table = fetch_arrow_sized(answer)
+        return table
     raise TypeError(f"a copy job answers a pyarrow Table or RecordBatchReader, not {type(answer).__name__}")
 
 
@@ -286,6 +288,22 @@ def _key_casts(table: FollowedTable, columns: Sequence[str]) -> dict[str, str]:
     }
 
 
+def lookup_casts(table: FollowedTable, columns: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """the key columns a keyed read of the copy compares by value, and their SQL types (:func:`_key_casts`), as
+    ``(column, type)`` pairs in ``columns``' order: what :meth:`QueriedReads.rows_of_keys` hands
+    ``CopyQueries.lookup`` as ``casts``, for a read by key of the copy made in another worker
+    (``copy_key_work.merged_job``'s ``held_at``), which then compares each key as a lookup here does.
+
+    :param table: the table
+    :ptype table: FollowedTable
+    :param columns: the key columns named
+    :ptype columns: Sequence[str]
+    :return: ``(column, SQL type)`` pairs
+    :rtype: tuple[tuple[str, str], ...]
+    """
+    return tuple(_key_casts(table, columns).items())
+
+
 class _QueriedPinned:
     """a version of a shared copy, leased, with its mark (:meth:`CopyQueries.current`): its jobs run in a query
     worker over it."""
@@ -415,7 +433,19 @@ class QueriedReads:
         # a client waits on a pass's keys: given the next free worker ahead of a checkpoint's or a drift check's job.
         # Each key column compared as the copy holds it; a NUMERIC, a UUID or an instant held as text by value, spelled
         # one way on both sides in the worker (an instant's asked text in the copy's stored spelling)
-        answer = await self._queries.lookup(table.name, keys, columns, reader=True, casts=_key_casts(table, columns))
+        # only the keys' parts are probed: their states' (by the scope column, or a table keyed without it through
+        # its locator), and of a per-run table's the parts whose run lists hold their runs (CopyQueries.lookup). The
+        # table's shape is said from its definition every time, never left to a default that read it whole
+        answer = await self._queries.lookup(
+            table.name,
+            keys,
+            columns,
+            scope=None if table.scope is None else table.scope[0],
+            run=None if table.runs is None else table.runs[0],
+            locator=self._queries.locators.get(table.name),
+            reader=True,
+            casts=_key_casts(table, columns),
+        )
         found = answer.table.select(list(out))
         await answer.aclose()
         return found

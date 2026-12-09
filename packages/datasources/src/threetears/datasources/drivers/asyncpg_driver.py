@@ -159,6 +159,7 @@ from threetears.core.sql_fragments import FilterValue
 from threetears.core.declared import whole_read
 from threetears.core.fingerprint import postgres_fingerprint_sql
 from threetears.core.frozen_state import EMPTY, with_newest
+from threetears.core.utils.pg_pool_acquire import PoolAcquireTimeoutError
 from threetears.core.utils.pg_pool_kwargs import (
     PoolStartupTimeoutError,
     create_pool_with_startup_timeout,
@@ -758,7 +759,8 @@ class AsyncpgDriver(Driver):
 
         :param exc: the timeout
         :ptype exc: TimeoutError
-        :return: :class:`DriverPoolBusyError` for a borrowed pool (nothing ran); the timeout itself otherwise
+        :return: :class:`DriverPoolBusyError` for a borrowed pool, and for the driver's own pool when the pool
+            names the wait as run out (nothing ran either way); any other timeout itself
         :rtype: BaseException
         """
         result: BaseException = exc
@@ -766,6 +768,13 @@ class AsyncpgDriver(Driver):
             result = DriverPoolBusyError(
                 f"the host's pool had no connection to spare within {BORROWED_POOL_ACQUIRE_TIMEOUT_SECONDS} s; "
                 "nothing ran"
+            )
+        elif isinstance(exc, PoolAcquireTimeoutError):
+            # the driver's own pool was used up: no statement ran, so a host must answer "busy, send it again" and
+            # never the statement-deadline answer it gives a bare TimeoutError (a connect's own bound stays one)
+            result = DriverPoolBusyError(
+                f"the datasource's own pool {exc.pool_name!r} had no connection to spare within "
+                f"{exc.limit_seconds:g} s ({exc.in_use} of {exc.max_size} in use); nothing ran"
             )
         return result
 

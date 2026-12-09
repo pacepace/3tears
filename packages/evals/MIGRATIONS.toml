@@ -67,6 +67,17 @@ of 3tears-evals moved or was removed, and no judge wording changed.
 notes = []
 
 [[release]]
+version = "0.96.6"
+since = "v0.96.5"
+summary = """
+Core, epoch, nats, registry, mcp and agent-acl changes only (bounded pool waits, a failed request gets an answer, parked
+writes, keyed reads), plus scrape's link finding in a worker. In 3tears-evals, ``JobLeases`` takes its clock and its
+sleep from outside as keyword arguments whose defaults are what it used before. No public name of 3tears-evals moved
+or was removed, and no judge wording changed.
+"""
+notes = []
+
+[[release]]
 version = "0.96.5"
 since = "v0.96.4"
 summary = """

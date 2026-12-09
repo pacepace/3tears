@@ -27,6 +27,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Final
 
+from threetears.core.cache.duckdb import fetch_arrow_sized
 from threetears.core.collections.delta_keep import HELD_ORDER, HELD_UNORDERED, KeepNewestUnits
 from threetears.core.sql_fragments import quote_identifier
 
@@ -142,8 +143,9 @@ def _computed(rule: KeepNewestUnits, rows: Any) -> Any:
     )
     connection = duckdb.connect(config={"threads": 1})
     try:
-        # a projection of the rows handed, as Arrow: no table is read (volume_fulls' fingerprint evaluates so)
-        answer = connection.from_arrow(rows).select(selected).to_arrow_table()
+        # a projection of the rows handed, as Arrow: no table is read (volume_fulls' fingerprint evaluates so); read
+        # through the sized reader, so a small answer holds no buffers sized for a million-row batch
+        answer = fetch_arrow_sized(connection.from_arrow(rows).select(selected))
     finally:
         connection.close()
     if answer.num_rows != rows.num_rows and rows.num_rows:

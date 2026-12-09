@@ -16,7 +16,8 @@ the second, so it needs no class of the table: the hub's process, which imports 
 
 **Whether a table carries an epoch.** Its ``epoch`` column (:data:`~threetears.core.ddl.row_epoch.EPOCH_COLUMN`),
 ``BIGINT NOT NULL``: a write that carries none is refused by the database itself. Every versioned and stamped table
-carries it (:func:`tables_carrying_epoch`).
+carries it, and its restore index the declaration (:func:`tables_carrying_epoch` asks both: a bookkeeping table such
+as ``scope_epochs`` or the run markers carries the column and no declaration, and is no restore's data).
 
 **Whether a moveable table's schema holds the moves table.** A stamped table a write may move between tenants
 (``TableSchema(moveable=...)``, :mod:`~threetears.core.ddl.tenant_moves`) names its moveable columns in its declaration
@@ -83,14 +84,27 @@ ORDER BY 1, 2, 3
 """
 
 
-#: the tables of one schema among those named that carry the epoch column, ``BIGINT NOT NULL``
-_CARRYING_EPOCH_SQL: Final = """
+#: the tables of one schema among those named that carry the epoch column, ``BIGINT NOT NULL``, AND whose restore index
+#: carries the restore declaration, versioned or stamped (the rule ``table_restore.restored_tables`` uses). WHY the
+#: declaration: bookkeeping tables hold an ``epoch BIGINT NOT NULL`` too (``scope_epochs``, the run-marker table) and are
+#: no restore's data; counted, the hub's broker wrote a change-log record per commit to them that no reader reads, and
+#: the keeper logged each as one a restore could not put back (H-8, 1,062 lines in one partial local load). One catalog
+#: read by the catalog's keys: the named relations by (namespace, name), their indexes by ``indrelid``, each index's
+#: comment by ``(objoid, classoid, objsubid)``. The pattern (:data:`_DECLARED`, a constant holding no quote) is inlined
+#: so the statement keeps its three arguments
+_CARRYING_EPOCH_SQL: Final = f"""
 SELECT c.relname::text AS table_name
 FROM pg_attribute a
 JOIN pg_class c ON c.oid = a.attrelid
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE n.nspname::text = $1 AND c.relname::text = ANY($2::text[]) AND a.attname::text = $3
   AND a.attnotnull AND NOT a.attisdropped AND a.atttypid = 'int8'::regtype
+  AND EXISTS (
+    SELECT 1
+    FROM pg_index i
+    JOIN pg_description d ON d.objoid = i.indexrelid AND d.classoid = 'pg_class'::regclass AND d.objsubid = 0
+    WHERE i.indrelid = c.oid AND d.description LIKE '{_DECLARED}'
+  )
 ORDER BY 1
 """
 
@@ -254,7 +268,9 @@ async def refuse_moveable_without_moves(conn: _Fetching, schema: str | None = No
 
 
 async def tables_carrying_epoch(conn: _Fetching, schema: str, tables: Iterable[str]) -> frozenset[str]:
-    """the tables of ``schema`` among ``tables`` that carry the epoch column (``BIGINT NOT NULL``).
+    """the tables of ``schema`` among ``tables`` that carry the epoch column (``BIGINT NOT NULL``) and whose restore
+    index carries the restore declaration (:data:`_CARRYING_EPOCH_SQL`): a bookkeeping table with an epoch column and no
+    declaration (``scope_epochs``, the run markers) is not one. One catalog read.
 
     :param conn: a pool or a connection
     :ptype conn: _Fetching

@@ -367,6 +367,68 @@ class OlderThan:
         return (0, group) if len(group) >= 2 else None
 
 
+def _newest_runs(runs: pa.Table) -> pa.Table:
+    """each state's newest run of ``runs`` (``state``, ``run_id``): ``state``, ``newest``."""
+    newest = runs.group_by("state").aggregate([("run_id", "max")])
+    return pa.table({"state": newest["state"], "newest": newest["run_id_max"]})
+
+
+def _older_than_newest(rows: pa.Table, newest: pa.Table) -> pa.Table:
+    """``rows``' rows of a run older than their state's newest (``newest``): their key."""
+    joined = rows.select(["state", "run_id", "candidate_id"]).join(newest, "state", join_type="inner")
+    return joined.filter(pc.less(joined["run_id"], joined["newest"])).select(["state", "run_id", "candidate_id"])
+
+
+@dataclass(frozen=True, slots=True)
+class KeepsNewestRun:
+    """a retention keeping each state's newest run of ``by_run`` alone: after each change every held row of an older
+    run is let go (a backfill's older runs, written then let go at once)."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """the touched states' rows of a run older than their newest, let go.
+
+        :param applied: what the change did, the version with it applied
+        :ptype applied: AppliedTables
+        :return: the let-go rows
+        :rtype: DerivedPages
+        """
+        held = applied.table("by_run", scopes=applied.touched)
+        gone = _older_than_newest(held, _newest_runs(held))
+        return DerivedPages(let_go=[LetGoRows("by_run", gone)] if gone.num_rows else [])
+
+
+@dataclass(frozen=True, slots=True)
+class LeavesOutOlderRuns:
+    """:class:`KeepsNewestRun`, naming before the write the change's own rows it would let go at once
+    (``LeaveOutHooks``): a run older than its state's newest, held or written."""
+
+    def derive(self, applied: AppliedTables) -> DerivedPages:
+        """as :class:`KeepsNewestRun`.
+
+        :param applied: what the change did, the version with it applied
+        :ptype applied: AppliedTables
+        :return: the let-go rows
+        :rtype: DerivedPages
+        """
+        return KeepsNewestRun().derive(applied)
+
+    def leave_out(self, change: AppliedTables) -> Sequence[LetGoRows]:
+        """the change's rows of a run older than their state's newest, held before it or written by it.
+
+        :param change: the change, and the version before it
+        :ptype change: AppliedTables
+        :return: the rows left out, by key
+        :rtype: Sequence[LetGoRows]
+        """
+        rows = change.rows.get("by_run")
+        if rows is None or not rows.num_rows:
+            return []
+        held = change.table("by_run", scopes=change.touched).select(["state", "run_id"])
+        newest = _newest_runs(pa.concat_tables([held, rows.select(["state", "run_id"]).cast(held.schema)]))
+        out = _older_than_newest(rows, newest)
+        return [LetGoRows("by_run", out)] if out.num_rows else []
+
+
 @dataclass(frozen=True, slots=True)
 class WaitThenBulk:
     """holds each change in the apply worker until a file exists (:class:`WaitFor`), then derives ``rows`` rows of
@@ -651,3 +713,77 @@ class HeardTables:
             {"where": [where for where, _ in pairs], "name": [name for _, name in pairs]}, schema=HEARD_TABLES_SCHEMA
         )
         return DerivedPages(pages=(ChangePage(ROWS, HEARD_TABLES, heard),), whole=frozenset({HEARD_TABLES}))
+
+
+#: the start-from-the-volume settle test's derived table: each followed table's rows a state, and ``how`` they were
+#: derived (``change`` by a change's ``derive``, ``whole`` by the whole settle's ``derive_whole``)
+TABLE_ROWS = "table_rows"
+TABLE_ROWS_SCHEMA = pa.schema(
+    [
+        pa.field("state", pa.string()),
+        pa.field("source", pa.string()),
+        pa.field("rows", pa.int64()),
+        pa.field("how", pa.string()),
+    ]
+)
+
+
+def _table_rows(applied: AppliedTables, sources: Sequence[str], how: str) -> pa.Table:
+    pieces = []
+    for source in sources:
+        counted = applied.table(source).group_by("state").aggregate([("state", "count")])
+        pieces.append(
+            pa.table(
+                {
+                    "state": counted["state"],
+                    "source": pa.array([source] * counted.num_rows, pa.string()),
+                    "rows": pc.cast(counted["state_count"], pa.int64()),
+                    "how": pa.array([how] * counted.num_rows, pa.string()),
+                },
+                schema=TABLE_ROWS_SCHEMA,
+            )
+        )
+    return pa.concat_tables(pieces) if pieces else TABLE_ROWS_SCHEMA.empty_table()
+
+
+@dataclass(frozen=True, slots=True)
+class CountedTableRows:
+    """derives :data:`TABLE_ROWS` from ``sources`` (a ``WholeHooks``), and appends a line to the file ``path`` at each
+    run: ``derive`` at a change's settle, ``whole`` at the whole settle. The apply worker runs the hooks in its own
+    process, so the file is how a test counts them.
+
+    :ivar path: the file each run appends its line to
+    :ivar sources: the followed tables counted
+    """
+
+    path: str
+    sources: tuple[str, ...]
+
+    def _said(self, what: str) -> None:
+        with open(self.path, "a", encoding="utf-8") as said:
+            said.write(f"{what}\n")
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """every source's rows a state, marked ``change``; the run counted.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page
+        :rtype: Sequence[ChangePage]
+        """
+        self._said("derive")
+        return [ChangePage(ROWS, TABLE_ROWS, _table_rows(applied, self.sources, "change"))]
+
+    def derive_whole(self, applied: AppliedTables) -> DerivedPages:
+        """every source's rows a state, marked ``whole``, replacing the table whole; the run counted.
+
+        :param applied: the version read whole
+        :ptype applied: AppliedTables
+        :return: the rows, replacing the table whole
+        :rtype: DerivedPages
+        """
+        self._said("whole")
+        return DerivedPages(
+            pages=[ChangePage(ROWS, TABLE_ROWS, _table_rows(applied, self.sources, "whole"))],
+            whole=frozenset({TABLE_ROWS}),
+        )

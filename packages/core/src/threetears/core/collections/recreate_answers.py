@@ -45,6 +45,12 @@ class RecreateOutcome(StrEnum):
     #: the file is gone and the current full covers it by its name (decisions 53 and 54: a fold that deletes took it
     #: once every copy known was past it): never written again from L3; the copy takes that change from the full
     COVERED = "covered"
+    #: a state's part a copy asked to be cut by run (decision 57) is cut in run-range pieces in the current full
+    RANGED = "ranged"
+    #: the writer's next fold round rewrites that part cut by run: the copy looks again after a wait
+    RANGING = "ranging"
+    #: the writer cannot cut that part by run: the copy loads it whole
+    UNRANGED = "unranged"
     #: a reader's ask for a named file whose epoch's record the log no longer holds (past its retention, or lost):
     #: nothing written, and no recovery of the table started for it
     RECORD_NOT_IN_LOG = "record_not_in_log"

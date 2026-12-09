@@ -61,16 +61,24 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.ipc as ipc
 
-from threetears.core.arrow_keys import greatest_rows
+from threetears.core.arrow_keys import greatest_rows, instant_seconds
 from threetears.core.frozen_state import EMPTY, frozen
+
+# the run list's one key, schema and reader live with the mappings that decode it (core never imports collections);
+# re-exported here, where the lists are built and written
+from threetears.core.shared_arrow import RUN_LIST_KEY, RUN_LIST_SCHEMA, run_list_of
 
 __all__ = [
     "DeclaredTable",
     "TableShape",
     "PACK_TARGET_BYTES",
+    "RUN_LIST_KEY",
+    "RUN_LIST_SCHEMA",
     "TIER_BYTES",
     "TIER_FLOOR_BYTES",
     "TIER_LIMIT",
@@ -88,10 +96,15 @@ __all__ = [
     "part_scope",
     "parts_by_scope",
     "parts_of_keys",
+    "run_list",
+    "run_list_of",
     "scope_of_part",
     "shape_mismatch",
     "tier_of",
     "tier_part",
+    "tier_scope",
+    "united_run_lists",
+    "with_run_list",
 ]
 
 
@@ -130,6 +143,102 @@ def newest_runs(rows: pa.Table, key: Sequence[str], run: str, at: pa.Array, newe
         holding = runs.filter(pc.equal(at, pc.max(at)))
     distinct: pa.Array = pc.unique(holding)
     return distinct
+
+
+def _by_run(runs: np.ndarray, rows: np.ndarray, at: np.ndarray) -> pa.Table:
+    """each distinct run of ``runs`` once, by run: its ``rows`` summed and its ``at`` the greatest (one sort and
+    NumPy's ``reduceat``, never an Acero ``group_by``: ``threetears.core.arrow_keys``).
+
+    :param runs: each entry's run
+    :ptype runs: numpy.ndarray
+    :param rows: each entry's rows
+    :ptype rows: numpy.ndarray
+    :param at: each entry's time; ``fmax`` passes over a NaN, as ``part_runs_job``'s does
+    :ptype at: numpy.ndarray
+    :return: the run list (:data:`RUN_LIST_SCHEMA`)
+    :rtype: pyarrow.Table
+    """
+    if not len(runs):
+        return RUN_LIST_SCHEMA.empty_table()
+    order = np.argsort(runs, kind="stable")
+    ordered = runs[order]
+    distinct, starts = np.unique(ordered, return_index=True)
+    return pa.table(
+        {
+            "run": pa.array(distinct, pa.int64()),
+            "rows": pa.array(np.add.reduceat(rows[order], starts), pa.int64()),
+            "at": pa.array(np.fmax.reduceat(at[order], starts), pa.float64()),
+        },
+        schema=RUN_LIST_SCHEMA,
+    )
+
+
+def run_list(rows: pa.Table, run_column: str, time_column: str | None) -> pa.Table:
+    """the run list of a per-run part holding ``rows``: each run once, by run, with its rows and its newest time.
+    Arrow and NumPy, one value a run at most, never a Python object a row or a run.
+
+    :param rows: the part's rows (its run column and its time column at least)
+    :ptype rows: pyarrow.Table
+    :param run_column: the table's run column (an integer key column)
+    :ptype run_column: str
+    :param time_column: its column of the run's time (``arrow_keys.instant_seconds`` reads it); None for a table with
+        none: every run's time is then ``-inf``
+    :ptype time_column: str | None
+    :return: the run list (:data:`RUN_LIST_SCHEMA`)
+    :rtype: pyarrow.Table
+    :raises ValueError: when a row holds no run
+    """
+    runs = rows.column(run_column).combine_chunks()
+    if runs.null_count:
+        raise ValueError(f"{runs.null_count} rows hold no {run_column}, so no run")
+    numbers = np.asarray(pc.cast(runs, pa.int64()).to_numpy(zero_copy_only=False), dtype=np.int64)
+    if time_column is None:
+        at = np.full(len(numbers), -np.inf)
+    else:
+        seconds = pc.fill_null(instant_seconds(rows.column(time_column)), -np.inf)
+        at = np.asarray(seconds.to_numpy(zero_copy_only=False), dtype=np.float64)
+    return _by_run(numbers, np.ones(len(numbers), dtype=np.int64), at)
+
+
+def united_run_lists(lists: Sequence[pa.Table]) -> pa.Table:
+    """one run list of several parts' (a merge's inputs, say): each run once, by run, its rows the parts' sum and its
+    time the newest of theirs. A run held in two parts (``design-copy-writes-only-what-changed.md`` 2.3) counts the
+    rows of both.
+
+    :param lists: the run lists (:data:`RUN_LIST_SCHEMA`)
+    :ptype lists: Sequence[pyarrow.Table]
+    :return: their union (:data:`RUN_LIST_SCHEMA`)
+    :rtype: pyarrow.Table
+    """
+    if not lists:
+        return RUN_LIST_SCHEMA.empty_table()
+    joined = pa.concat_tables([held.select(RUN_LIST_SCHEMA.names).cast(RUN_LIST_SCHEMA) for held in lists])
+    return _by_run(
+        np.asarray(joined.column("run").to_numpy(), dtype=np.int64),
+        np.asarray(joined.column("rows").to_numpy(), dtype=np.int64),
+        np.asarray(joined.column("at").to_numpy(), dtype=np.float64),
+    )
+
+
+def with_run_list(rows: pa.Table, runs: pa.Table) -> pa.Table:
+    """``rows`` with their run list in their schema's metadata (:data:`RUN_LIST_KEY`), so the Arrow IPC file written
+    from them carries it in its footer: Arrow IPC stream bytes of ``runs``, about 24 bytes a run. Other metadata (the
+    column tokens, ``shared_arrow.stamped``) is kept. A reader that does not know the key reads the rows as before.
+
+    :param rows: the part's rows
+    :ptype rows: pyarrow.Table
+    :param runs: their run list (:func:`run_list`, :func:`united_run_lists`)
+    :ptype runs: pyarrow.Table
+    :return: the rows, carrying the list
+    :rtype: pyarrow.Table
+    """
+    sink = pa.BufferOutputStream()
+    held = runs.select(RUN_LIST_SCHEMA.names).cast(RUN_LIST_SCHEMA)
+    with ipc.new_stream(sink, RUN_LIST_SCHEMA) as writer:
+        writer.write_table(held)
+    metadata = dict(rows.schema.metadata or {})
+    metadata[RUN_LIST_KEY] = sink.getvalue().to_pybytes()
+    return rows.replace_schema_metadata(metadata)
 
 
 #: the one part a table with no scope column is held as
@@ -203,7 +312,30 @@ _TIER_MARK: Final = "-r"
 #: a tier's name as :func:`tier_part` writes it: each run zero-padded to 12 digits AT LEAST. WHY "12 or more": a real
 #: LSF run id has 14 digits (17937446339260), and a pattern of exactly 12 read no such name as a tier, so every whole
 #: change of a per-run table failed its apply ("a merge takes tiers alone", replay of 2026-11-03, run 2026-11-27)
-_TIER: Final = re.compile(r"^(?P<scope>.+)-r(?P<first>\d{12,})-(?P<last>\d{12,})-(?P<level>\d+)$")
+_TIER: Final = re.compile(
+    r"^(?P<scope>.+)-r(?P<first>\d{12,})-(?P<last>\d{12,})-(?P<level>\d+)(?:-(?P<origin>[cw])\d+\.\d+)?$"
+)
+
+#: a marked per-run part's name without its range (:func:`tier_part`, a scope's name over :data:`_RANGED_SCOPE_MAX`):
+#: ``<scope>-r-<level>-c<seq>.<ordinal>``. Only a marked name drops its range, so no name of today's form reads so
+_TIER_UNRANGED: Final = re.compile(r"^(?P<scope>.+)-r-(?P<level>\d+)-(?P<origin>[cw])\d+\.\d+$")
+
+#: who made a per-run part, as its name's mark says (:func:`tier_part`): ``c`` the copy, ``w`` the writer's fold.
+#: Parts may share a run range (a run held in two parts, ``design-copy-writes-only-what-changed.md`` 2.2), so the
+#: mark keeps two names of one range apart; no reader routes by it, or by the range
+_ORIGINS: Final = frozenset({"c", "w"})
+
+#: the longest part name the store takes (``shared_arrow.plain_name``); a marked name past it is refused when it is
+#: made (:func:`tier_part`), never at the publish after a whole apply
+_STORE_NAME_MAX: Final = 128
+
+#: the longest scope name a marked per-run part's name keeps its range for; past it the range is dropped (it is
+#: informative only: the part's runs are its run list, :func:`run_list_of`). WHY 60: a marked name is the scope, ``-r``,
+#: two runs, a level and a mark. With runs of 19 digits (an int64's most; a real LSF run has 14), a level under 100
+#: and a mark of 13 (``-c`` and ``<publish>.<ordinal>``), 60 + 2 + 19 + 1 + 19 + 1 + 2 + 13 = 117, under the store's
+#: 128; a scope of 96 (:data:`_PART_NAME_MAX`) with a range would be 159. Reports' scopes are state codes, never near it
+#: (``design-copy-writes-only-what-changed.md`` 2.2: 143 with a 96-character scope and 14-digit runs)
+_RANGED_SCOPE_MAX: Final = 60
 
 #: the longest a scope value's part name may be: the store takes a part name of 128 at most
 #: (``shared_arrow.plain_name``), and a per-run part adds its runs and level to it (:func:`tier_part`, 30 more for
@@ -432,25 +564,52 @@ class PartDeclaration:
         return part_rules(self.tables, sizes, locators=self.locators, runs=self.runs, held=held, floor=self.floor)
 
 
-def tier_part(scope: str, level: int, first: int, last: int) -> str:
+def tier_part(
+    scope: str, level: int, first: int, last: int, *, origin: str | None = None, seq: int = 0, ordinal: int = 0
+) -> str:
     """a per-run part's name (:attr:`PartRule.run_column`).
 
-    :param scope: the scope value, as text
+    Unmarked (``origin`` None), today's name: ``VA-r000000005001-000000005010-1``. Marked, the name says who made the
+    part and when: ``VA-r000000005001-000000005010-0-c812.3`` (the copy's 812th publish, its fourth part of a scope
+    there) or ``-w<fold version>.<ordinal>`` (the writer's fold). Two parts may then share a range, as a run may sit
+    in two parts (``design-copy-writes-only-what-changed.md`` 2.2), and still have two names; a scope's parts still
+    sort together. A marked name of a scope over :data:`_RANGED_SCOPE_MAX` characters drops its range
+    (``<scope>-r-<level>-c<seq>.<ordinal>``): its runs are its run list (:func:`run_list_of`), and no reader routes by
+    a name's range.
+
+    :param scope: the scope value's part name (:func:`part_name`)
     :ptype scope: str
-    :param level: its tier: 0 for one run
+    :param level: its tier: 0 for one run, or for a change's own part
     :ptype level: int
     :param first: its first run
     :ptype first: int
     :param last: its last run
     :ptype last: int
+    :param origin: who made it: ``c`` the copy, ``w`` the writer's fold; None for today's unmarked name
+    :ptype origin: str | None
+    :param seq: with ``origin``, the publish (the copy's) or the fold version (the writer's) that made it
+    :ptype seq: int
+    :param ordinal: with ``origin``, the part's place among the scope's parts that publish or fold made
+    :ptype ordinal: int
     :return: the name
     :rtype: str
+    :raises ValueError: for an origin other than ``c`` or ``w``, a negative ``seq`` or ``ordinal``, or a marked name
+        the store would refuse (over :data:`_STORE_NAME_MAX`)
     """
-    return f"{scope}{_TIER_MARK}{first:012d}-{last:012d}-{level}"
+    if origin is None:
+        return f"{scope}{_TIER_MARK}{first:012d}-{last:012d}-{level}"
+    if origin not in _ORIGINS or seq < 0 or ordinal < 0:
+        raise ValueError(f"a part's mark is c or w and a publish and ordinal of 0 or more, not {origin}{seq}.{ordinal}")
+    ranged = f"{first:012d}-{last:012d}" if len(scope) <= _RANGED_SCOPE_MAX else ""
+    name = f"{scope}{_TIER_MARK}{ranged}-{level}-{origin}{seq}.{ordinal}"
+    if len(name) > _STORE_NAME_MAX:
+        raise ValueError(f"a part name of {len(name)} characters passes the store's {_STORE_NAME_MAX}: {name!r}")
+    return name
 
 
 def tier_of(part: str) -> tuple[str, int, int, int] | None:
-    """a per-run part's scope value, level, first and last run; None for any other part.
+    """a per-run part's scope value, level, first and last run, its name marked or not (:func:`tier_part`); None for
+    any other part, and for a marked name that dropped its range (its scope is :func:`tier_scope`'s).
 
     :param part: the part's name
     :ptype part: str
@@ -459,6 +618,19 @@ def tier_of(part: str) -> tuple[str, int, int, int] | None:
     """
     found = _TIER.match(part)
     return None if found is None else (found["scope"], int(found["level"]), int(found["first"]), int(found["last"]))
+
+
+def tier_scope(part: str) -> str | None:
+    """a per-run part's scope value's part name, from any form :func:`tier_part` writes (unmarked, marked, marked
+    without its range); None for any other part.
+
+    :param part: the part's name
+    :ptype part: str
+    :return: the scope's part name, or None
+    :rtype: str | None
+    """
+    found = _TIER.match(part) or _TIER_UNRANGED.match(part)
+    return None if found is None else found["scope"]
 
 
 def part_name(value: str) -> str:
@@ -476,7 +648,7 @@ def part_name(value: str) -> str:
     :return: its part's name, a name the store takes
     :rtype: str
     """
-    if _PLAIN_PART.fullmatch(value) and value != WHOLE_PART and _TIER.match(value) is None:
+    if _PLAIN_PART.fullmatch(value) and value != WHOLE_PART and tier_scope(value) is None:
         return value
     escaped = _ESCAPED + "".join(
         char if char in _ESCAPE_KEEPS else "".join(f".{byte:02X}" for byte in char.encode()) for char in value
@@ -558,7 +730,7 @@ def parts_by_scope[T](parts: Mapping[str, T]) -> dict[str | None, dict[str, T]]:
     table); the parts of many (:data:`WHOLE_PART`, packs, hashed names) together under None. A reader of one scope
     reads its own parts and those under None, whose rows its scope column then sorts.
 
-    :param parts: part name -> anything (a table's part files, :class:`~threetears.core.shared_arrow.TableParts`'
+    :param parts: part name -> anything (a table's part files, :class:`~threetears.core.shared_arrow.TablePartFiles`'
         ``parts``)
     :ptype parts: Mapping[str, T]
     :return: scope value, or None -> part name -> as given, both in name order
@@ -579,7 +751,15 @@ def _part_names(texts: pa.Array) -> pa.Array:
     values: pa.Array = pc.unique(texts)
     plain = pc.and_(
         pc.match_substring_regex(values, _PLAIN_PART_RE2),
-        pc.and_(pc.not_equal(values, WHOLE_PART), pc.invert(pc.match_substring_regex(values, _TIER.pattern))),
+        pc.and_(
+            pc.not_equal(values, WHOLE_PART),
+            pc.invert(
+                pc.or_(
+                    pc.match_substring_regex(values, _TIER.pattern),
+                    pc.match_substring_regex(values, _TIER_UNRANGED.pattern),
+                )
+            ),
+        ),
     )
     if pc.all(plain).as_py() is not False:
         return texts

@@ -193,13 +193,19 @@ class _Replica:
         await self.answers.settled()
 
 
-def _sighted(registry: CollectionRegistry, token: str = "inc:0") -> None:
+def _sighted(registry: CollectionRegistry, token: str = "inc:0", *, unsighted: tuple[str, ...] = ()) -> None:
     for table in _TABLES:
         registry.generation_marks.follow(table)
-        _settle(registry.generation_marks, table, token)
+        if table in unsighted:
+            # first sighted while its store held no generation, as on a new database before its first write
+            registry.generation_marks.adopt_generation(table, None)
+        else:
+            _settle(registry.generation_marks, table, token)
 
 
-async def _replica(bus: FakeNatsClient, store: _Store, *, token: str = "inc:0") -> _Replica:
+async def _replica(
+    bus: FakeNatsClient, store: _Store, *, token: str = "inc:0", unsighted: tuple[str, ...] = ()
+) -> _Replica:
     l1 = SQLiteBackend(db_name=f"shapes-l1-{_fresh_id().hex}")
     l1.initialize(MetaData())
     registry = CollectionRegistry()
@@ -217,7 +223,7 @@ async def _replica(bus: FakeNatsClient, store: _Store, *, token: str = "inc:0") 
         dependencies=dependencies,
     )
     await registry.start_invalidation_listener(bus)
-    _sighted(registry, token)
+    _sighted(registry, token, unsighted=unsighted)
     # the access cache is bound and followed first, as a host follows it, so a row reaches it first
     bind_acl_cache_to_access_tables(registry, acl)
     dependencies.bind()
@@ -585,6 +591,66 @@ class TestAStaleAnswerIsNeverServedByAReplicaThatHeardTheChange:
         replica.hear(_assignment_row(estate.states[2], generation="inc:1"))
         assert (await _ask(replica, estate, shape, first)).outcome is ShapeAnswerOutcome.DERIVED
         assert (await _ask(replica, estate, shape, first)).outcome is ShapeAnswerOutcome.L1
+
+
+class _QuietLog:
+    """an epoch log holding nothing of a table after the mark: a catch-up moves the mark to the generation read."""
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        return None
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        return EpochWalk(changes=(), complete=True)
+
+
+def _membership_row(group: UUID, generation: str | None) -> CacheInvalidationMessage:
+    return _row("group_members", generation=generation, member_type="group", member_id=f"{group}")
+
+
+class TestAFloorLostWhileTheMarkHadNoGenerationComesBack:
+    """a hub on a new database, 2026-12-08: floors of ``group_members`` and ``namespaces`` stayed unset for good."""
+
+    async def test_the_catch_up_that_gives_the_mark_a_generation_restores_trust(self, bus: FakeNatsClient) -> None:
+        store = _Store()
+        estate = _Estate(store)
+        replica = await _replica(bus, store, token="inc:1", unsighted=("group_members",))
+        replica.hear(_membership_row(estate.states[0], generation=None))
+        assert replica.dependencies.stamp() is None
+        await replica.registry.catch_up_generation("group_members", "inc:1", changes=_QuietLog())
+        assert replica.dependencies.stamp() is not None
+        assert replica.answers.trusted
+
+    async def test_a_later_row_once_the_mark_has_a_generation_keeps_answers_again(self, bus: FakeNatsClient) -> None:
+        store = _Store()
+        estate = _Estate(store)
+        replica = await _replica(bus, store, token="inc:1", unsighted=("group_members",))
+        shape = await estate.shape(store, estate.reader)
+        replica.hear(_membership_row(estate.states[0], generation=None))
+        await replica.registry.catch_up_generation("group_members", "inc:1", changes=_QuietLog())
+        replica.hear(_membership_row(estate.states[2], generation="inc:2"))
+        assert replica.answers.trusted
+        compute = _Computer()
+        assert (await _ask(replica, estate, shape, compute)).outcome is ShapeAnswerOutcome.DERIVED
+        assert (await _ask(replica, estate, shape, compute)).outcome is ShapeAnswerOutcome.L1
+        assert compute.calls == 1
+
+    async def test_an_answer_stamped_before_the_loss_is_not_trusted_after(self, bus: FakeNatsClient) -> None:
+        store = _Store()
+        estate = _Estate(store)
+        peer = await _replica(bus, store, token="inc:1")
+        shape = await estate.shape(store, estate.reader)
+        # a peer that has not heard the row yet puts an answer stamped inc:1 in L2
+        assert (await _ask(peer, estate, shape, _Computer('{"stale": true}'))).outcome is ShapeAnswerOutcome.DERIVED
+        replica = await _replica(bus, store, token="inc:1", unsighted=("group_members",))
+        replica.hear(_membership_row(estate.states[0], generation=None))
+        await replica.registry.catch_up_generation("group_members", "inc:1", changes=_QuietLog())
+        assert replica.answers.trusted
+        fresh = _Computer('{"fresh": true}')
+        given = await _ask(replica, estate, shape, fresh)
+        # the row may have landed after inc:1: nothing stamped at or below it is served, the peer's included
+        assert given.outcome is ShapeAnswerOutcome.UNCACHED
+        assert given.body == fresh.text
+        assert fresh.calls == 1
 
 
 class TestUntrusted:

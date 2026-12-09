@@ -66,16 +66,12 @@ _ARROW_MODULES: dict[str, str] = {
     "threetears.core.testing.change_costs": (
         "test support: a file-set change's cost bounds, measured with an Arrow yardstick job on SharedArrowPool"
     ),
-    "threetears.core.change_note_fold": (
-        "a restore's serving side: hands its note pages to a worker as Arrow tables (shared_arrow), never pickled"
-    ),
-    "threetears.core.change_note_fold_job": "a restore's worker side: parses the notes' CSV and folds them in Arrow",
     "threetears.core.collections.quiet_cleanup": (
         "quiet-time cleanup of versioned tables: works out what a page of versions supersedes in Arrow; run by the "
         "process that owns the tables' writes, which installs the arrow extra"
     ),
     "threetears.core.collections.log_keeper": (
-        "the change log's keeper: its restore folds through change_note_fold; run by the hub and identity-core alone"
+        "the change log's keeper: its window floor is quiet_cleanup's (Arrow); run by the hub and identity-core alone"
     ),
     "threetears.core.arrow_keys": (
         "Arrow rows matched by a key in Arrow's hash kernels (never Acero): Arrow tables in, NumPy row numbers out"
@@ -85,6 +81,15 @@ _ARROW_MODULES: dict[str, str] = {
     ),
     "threetears.core.collections.keyed_parts": (
         "a keyed read of a copy's parts: Arrow parts mapped and searched by key, the rows taken as Arrow"
+    ),
+    "threetears.core.collections.full_newest": (
+        "a full's per-state newest index: an Arrow table renewed from a change's rows in Arrow and NumPy"
+    ),
+    "threetears.core.collections.full_pieces": (
+        "a full's piece cut: which run-range pieces a fold rewrites, planned over Arrow and NumPy arrays"
+    ),
+    "threetears.core.collections.run_pieces": (
+        "the shared planner of per-run parts (copy and writer): routing, cuts and merges over Arrow and NumPy arrays"
     ),
     "threetears.core.collections.shared_copy": (
         "the copy's apply in its worker process: a change's parts rewritten in Arrow and published as shared Arrow"
@@ -109,6 +114,15 @@ _ARROW_MODULES: dict[str, str] = {
     ),
     "threetears.core.collections.delta_fold": (
         "the writer's fold of delta files into the full: Arrow rows, and the copy's FollowedTable and typed_text"
+    ),
+    "threetears.core.collections.keep_fill": (
+        "the kept-rows fill: a state's pages reduced to runs and decided as Arrow in worker processes"
+    ),
+    "threetears.core.collections.keep_record": (
+        "the kept-rows record of a table: its runs, decisions and cover rows as Arrow tables"
+    ),
+    "threetears.core.keyed.prefix_bounds": (
+        "the prefix-bounded reads of a versioned table: each chunk's answer joined into one Arrow table"
     ),
     "threetears.core.collections.delta_drift": (
         "drift checks of the full against L3: the copy's FollowedTable, its parts read as Arrow"

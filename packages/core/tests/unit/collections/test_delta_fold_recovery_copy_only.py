@@ -210,7 +210,7 @@ async def _recovered(root: Path, schema: TableSchema, workers: ProcessWorkers, l
     assert manifest is not None
     held: list[Any] = []
     for part in manifest.tables[schema.name].parts:
-        rows = read_volume_file(root / part.file)
+        rows = read_volume_file(root / part.whole_file)
         if "_3tears_deleted" in rows.column_names:
             rows = rows.filter(pc.invert(rows.column("_3tears_deleted")))
         held.extend(tuple(row[column] for column in _COLUMNS) for row in rows.select(list(_COLUMNS)).to_pylist())

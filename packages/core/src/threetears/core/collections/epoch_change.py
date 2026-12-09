@@ -110,6 +110,44 @@ waits on it as on any unconfirmed file, keeping what it holds; the owner writes 
 (:mod:`~threetears.core.collections.owed_files`) and every reader then applies it. Under fields of its own: an older
 reader ignores them and reads the record as before (a reset naming no file, keys unknown, or its rows), never a file
 not yet written. Named only by a producer told that the table's owner confirms owed files.
+
+**A stopped load's record says exactly what landed** (stored as ``unconfirmed_outcome``, read as
+:attr:`EpochChange.unconfirmed_outcome` and, parsed, :attr:`EpochChange.load_outcome`). Beside
+``unconfirmed_delta_file`` on the record the hub writes after a load stopped, the hub's ``L3LoadOutcome``:
+``rows_committed``, ``whole_files``, ``stopped_file``, ``stopped_file_rows``, ``rows_in_doubt``,
+``not_started_from`` (:class:`~threetears.core.backends.protocol.LoadOutcome`). Only ``rows_in_doubt`` is unknown. The
+writer confirms a file whose outcome says nothing landed (none committed, none in doubt) as empty, reading nothing from
+L3. Named only beside ``unconfirmed_delta_file``; a reader built before it ignores it, and an outcome absent or not read
+whole is today's reading: the file confirmed from L3 by key.
+
+**A run deleted names each prefix's delete epoch** (stored and read as ``run_deleted_at``, :attr:`EpochChange
+.run_deleted_at`). A whole-table record of key prefixes naming no file is either a run deleted (its run markers:
+:mod:`~threetears.core.ddl.run_markers`) or an older writer's load, and a copy of a table that opts in to delta files
+cannot tell them apart, so it refuses it and reloads the states its prefixes name from the next full. The record of a
+run deleted that a dead writer's window held (:mod:`~threetears.core.collections.lost_writes`) now names, one per
+prefix and in its order, the epoch of the prefix's newest run marker it read. L3 hides every row under a prefix stamped
+below a newer marker of it (the run markers' own read rule), so a follower holding its rows' epochs could remove
+exactly those rows under each prefix from its own copy, reading nothing, and keep rows stamped at or above it (written
+again after the delete) whatever order the records come in. No follower does yet: this is the record half alone, and
+every reader, this one included, reads the record as before (a copy of an opted-in table refuses it and reloads; any
+other follower drops the prefixes); ``docs/design-pod-delta-files.md`` decision 56 says what the reading half needs. A
+field of its own, never a new ``reason``, so a reader built before it ignores it. Named only on a whole-table record of
+prefixes with no reason and no file but an owed one (a dead writer's run deleted, for an owner that confirms owed files,
+names the file the owner owes beside its dates, each split run its own file and its own dates); one that does not read
+whole (not a count a prefix), or one stored beside a load's own or a keys-only file, is read as none, today's reading.
+
+**A restored log's record says so** (stored and read as ``restored``, :attr:`EpochChange.restored`). After NATS loses
+the change log, the log keeper puts it back with ONE keys-unknown record a table changed, its ``noted_between``
+bracketing everything written since the restore's floor (:mod:`~threetears.core.collections.table_restore`), never
+offered to an owner that confirms owed files: it names no owed file. In form
+it is a lost write's record too (:mod:`~threetears.core.collections.lost_writes` records a window keys unknown with the
+same kind of bracket), and nothing else on it says which it is. A follower pages a lost write's bracket, as before; a
+restored one's it never pages (on every pod, that is bracket-sized L3 work for one fault): a plain cache drops the
+table and reads its rows by key when next asked, a copy of a table that opts in to delta files takes the writer's full
+at or past the record (``CollectionRegistry.catch_up_generation``). A field of its own, never a new ``reason``, so a
+reader built before it ignores it (the body reader ignores keys it does not know) and pages the bracket as it always
+did: slow, never wrong. Named only on a keys-unknown record with a bracket and no file and no scopes; one stored on any
+other form is read as not restored, today's reading.
 """
 
 from __future__ import annotations
@@ -128,9 +166,18 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from threetears.core.backends.broker_generation import cleanup_delete_floor, named_delta_files
+from threetears.core.backends.broker_generation import (
+    BrokerGenerationSource,
+    cleanup_delete_floor,
+    named_delta_files,
+)
+from threetears.core.backends.protocol import LoadOutcome
 from threetears.core.cache.base import stored_instant
-from threetears.core.exceptions import GenerationNotCommittedError, GenerationUnavailableError
+from threetears.core.exceptions import (
+    CommittedEpochHeldError,
+    GenerationNotCommittedError,
+    GenerationUnavailableError,
+)
 from threetears.core.utils.write_ledger import process_write_ledger
 
 if TYPE_CHECKING:
@@ -166,7 +213,6 @@ __all__ = [
     "EpochWalk",
     "epoch_change_body",
     "epoch_body_from",
-    "keyed_record_form",
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
@@ -180,6 +226,8 @@ __all__ = [
     "advance_recording",
     "records_changes",
     "changed_row_runs",
+    "changed_prefix_runs",
+    "PrefixRun",
     "check_change_form",
     "check_delta_file",
     "owed_delta_file_name",
@@ -270,6 +318,14 @@ class WholeReach:
 #: how long a change record is kept, wherever it is kept: long enough for a partitioned pod to catch
 #: up from it. A record gone is a pod behind, never a drop.
 EPOCH_CHANGE_MAX_AGE: Final = timedelta(hours=24)
+
+#: the table the log keeper's anchors name (``log_keeper``): a keys-unknown record on ``_all.<this>.e``, written when
+#: the keeper declares or restores the log and again every quiet-pass interval. No table, collection or follower has
+#: this name and no reset ever names it, so a reset's rollup (``Nats-Rollup: sub``, its own subject only) never removes
+#: an anchor, and the log's first sequence moves only by age, so no follower is judged ``aged_out`` by a rollup. The
+#: readers that hear every record skip it: the keeper's scrub, and a change-log load gate
+#: (``quiet_cleanup._ChangeLogFeed``)
+LOG_ANCHOR_TABLE: Final = "threetears_log_anchor"
 
 #: how many quiet passes run per retention window of the change log: a follower's (``threetears.epoch.generation_tick``)
 #: and the writer's fold's (``delta_fold``, a quiet table's full moved to the log's head). A quiet table's position is
@@ -425,6 +481,9 @@ class EpochChange(BaseModel):
         record, module docstring), the key of the loading writer's beat (:class:`~threetears.core.collections
         .lost_writes.WriterBeats`): the file is confirmed only once a later record names it, or that beat is gone.
         ``None`` on a record written after the load stopped (decision 43), which the writer confirms when asked
+    :ivar unconfirmed_outcome: beside an unconfirmed file on a stopped load's record, exactly what of the request
+        landed, as the hub names it (module docstring), kept as stored; :attr:`load_outcome` reads it. ``None`` when
+        the record names none (the intent record, a hub or a reader before the field)
     :ivar scopes: for a keys-unknown record of a commit that saved a delta file, the scopes its transaction touched
         (the states, ``state:CA``, as the writer's seqlock names them; module docstring): what the writer re-reads
         from L3 should the file be lost past the notes' window. ``None`` when unknown, past :data:`_EPOCH_SCOPES_MAX`,
@@ -440,6 +499,9 @@ class EpochChange(BaseModel):
         of delta files keeps it: :mod:`~threetears.core.collections.delta_list`). ``None`` for a commit that stamped no
         row, a write that joined no transaction, and from a writer built before the field (an expand-only field: a
         reader built before it ignores it)
+    :ivar run_deleted_at: for a whole-table record of a run deleted (module docstring), each prefix's newest run
+        marker's epoch, one per :attr:`prefixes` entry in its order: every row under the prefix stamped below it is
+        gone in L3. ``None`` on every other record, from a writer built before the field, and when stored not whole
     :ivar cleanup_floor: the record is of quiet-time cleanup's own delete (:mod:`~threetears.core.collections
         .quiet_cleanup`), sent marked with the floor F it was worked out against (``CLEANUP_FLOOR_FIELD`` on the
         wire): every row it removed is stamped below F, so no follower or restore reads it, a follower applies it by
@@ -472,6 +534,9 @@ class EpochChange(BaseModel):
         L3 (a lost file is written again with their clear and no row under them). Kept apart from :attr:`prefixes`,
         which name what L3 changed; never beside a reset, an unconfirmed or keys-only file, or a record naming no
         :attr:`prefixes`. ``None`` on every other record
+    :ivar restored: the record is a restored change log's (module docstring): keys unknown, its bracket everything the
+        table had written since the restore's floor, never paged by a follower. False on every other record, and from
+        a keeper built before the field
     """
 
     table: str
@@ -488,6 +553,7 @@ class EpochChange(BaseModel):
     scopes: list[str] | None = None
     delta_file_unconfirmed: bool = False
     unconfirmed_writer: str | None = None
+    unconfirmed_outcome: dict[str, Any] | None = None
     s_min: int | None = None
     cleanup_floor: int | None = None
     part: tuple[int, int] | None = None
@@ -496,6 +562,22 @@ class EpochChange(BaseModel):
     delta_file_keys_only: bool = False
     delta_file_owed: OwedKind | None = None
     copy_prefixes: list[dict[str, str]] | None = None
+    run_deleted_at: list[int] | None = None
+    restored: bool = False
+
+    @property
+    def load_outcome(self) -> LoadOutcome | None:
+        """the stopped load's outcome this record names beside its unconfirmed file, read whole or not at all
+        (:meth:`~threetears.core.backends.protocol.LoadOutcome.from_wire`): None when it names none, names one not
+        beside an unconfirmed file, or names one that does not read whole. None is today's reading: any row of the
+        request may have landed.
+
+        :return: the outcome, or None
+        :rtype: LoadOutcome | None
+        """
+        if not self.delta_file_unconfirmed:
+            return None
+        return LoadOutcome.from_wire(self.unconfirmed_outcome)
 
     @model_validator(mode="after")
     def _names_its_reach(self) -> EpochChange:
@@ -544,6 +626,7 @@ class EpochChange(BaseModel):
         elif self.delta_file_unconfirmed:
             _check_unconfirmed(self.delta_file, None, whole_table=self.whole_table, prefixes=self.prefixes)
         _check_unconfirmed_writer(self.unconfirmed_writer, self.delta_file if self.delta_file_unconfirmed else None)
+        _check_unconfirmed_outcome(self.unconfirmed_outcome, self.delta_file if self.delta_file_unconfirmed else None)
         _check_cleanup_floor(self.cleanup_floor)
         _check_part(self.part, self.part_from, named_file=self.delta_file is not None)
         if self.delta_file_keys_only and (
@@ -552,7 +635,45 @@ class EpochChange(BaseModel):
             raise ValueError(
                 "a record marks a delta file keys-only only when it names one, and never unconfirmed but owed"
             )
+        # an owed file is the one file a run deleted may name beside its dates (module docstring)
+        _check_run_deleted_at(
+            self.run_deleted_at, self.prefixes, self.reason, self.delta_file if self.delta_file_owed is None else None
+        )
+        if self.restored and not _restored_form(
+            keys_unknown=self.keys_unknown,
+            noted_between=self.noted_between,
+            delta_file=self.delta_file,
+            scopes=self.scopes,
+        ):
+            raise ValueError(_RESTORED_FORM)
         return self
+
+
+#: why a record naming itself restored is refused: the one form a restore writes (module docstring)
+_RESTORED_FORM: Final = "a restored record is keys unknown with a notes bracket, and names no file and no scopes"
+
+
+def _restored_form(
+    *,
+    keys_unknown: bool,
+    noted_between: tuple[datetime, datetime] | None,
+    delta_file: str | None,
+    scopes: Sequence[str] | None,
+) -> bool:
+    """whether a record has the one form a restore writes: keys unknown with a bracket, no file, no scopes.
+
+    :param keys_unknown: whether the record is keys unknown
+    :ptype keys_unknown: bool
+    :param noted_between: its bracket, or None
+    :ptype noted_between: tuple[datetime, datetime] | None
+    :param delta_file: its file (confirmed or not), or None
+    :ptype delta_file: str | None
+    :param scopes: its scopes, or None
+    :ptype scopes: Sequence[str] | None
+    :return: whether it has
+    :rtype: bool
+    """
+    return keys_unknown and noted_between is not None and delta_file is None and scopes is None
 
 
 def _check_s_min(s_min: int | None) -> None:
@@ -628,6 +749,59 @@ def _check_cleanup_floor(floor: int | None) -> None:
     """
     if floor is not None and not 0 < floor < 1 << 63:
         raise ValueError(f"a record's cleanup_floor is a row epoch, a positive BIGINT: got {floor}")
+
+
+def _check_run_deleted_at(
+    deleted_at: Sequence[int] | None,
+    prefixes: Sequence[Mapping[str, str]] | None,
+    reason: str | None,
+    delta_file: str | None,
+) -> None:
+    """refuse a run's delete epochs anywhere but a whole-table record of key prefixes naming no reason and no file but
+    an owed one, or not one a prefix, each a positive BIGINT (module docstring). An owed file is never passed here: a
+    dead writer's run deleted, for an owner that confirms owed files, names the file the owner owes beside its dates.
+
+    :param deleted_at: each prefix's delete epoch, or None
+    :ptype deleted_at: Sequence[int] | None
+    :param prefixes: the record's key prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]] | None
+    :param reason: the record's reason
+    :ptype reason: str | None
+    :param delta_file: the file the record names other than an owed one: a load's own (confirmed or not) or a keys-only
+        file
+    :ptype delta_file: str | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when they are refused
+    """
+    if deleted_at is None:
+        return
+    if not prefixes or reason is not None or delta_file is not None:
+        raise ValueError(
+            "a run's delete epochs are named only on a record of key prefixes naming no reason and no file but an owed one"
+        )
+    if len(deleted_at) != len(prefixes):
+        raise ValueError(f"a run's delete epochs are one a prefix: {len(deleted_at)} for {len(prefixes)} prefixes")
+    if any(isinstance(epoch, bool) or not 0 < epoch < 1 << 63 for epoch in deleted_at):
+        raise ValueError(f"a run's delete epoch is a row epoch, a positive BIGINT: got {list(deleted_at)}")
+
+
+def _read_run_deleted_at(stored: Any, prefixes: Sequence[Mapping[str, str]] | None) -> list[int] | None:
+    """a stored record's run delete epochs, read whole or not at all: None (today's reading) for one absent, not a
+    list of counts, or not one a prefix. Never makes the record malformed.
+
+    :param stored: the field as stored
+    :ptype stored: Any
+    :param prefixes: the record's key prefixes
+    :ptype prefixes: Sequence[Mapping[str, str]] | None
+    :return: the epochs, or None
+    :rtype: list[int] | None
+    """
+    if not isinstance(stored, list) or not prefixes or len(stored) != len(prefixes):
+        return None
+    if any(isinstance(epoch, bool) or not isinstance(epoch, int) or not 0 < epoch < 1 << 63 for epoch in stored):
+        return None
+    return list(stored)
 
 
 def _check_unconfirmed(
@@ -767,6 +941,22 @@ def _check_unconfirmed_writer(writer: str | None, unconfirmed: str | None) -> No
         raise ValueError(f"a loading writer is named by its beat key, one KV key: got {writer!r}")
 
 
+def _check_unconfirmed_outcome(outcome: Mapping[str, Any] | None, unconfirmed: str | None) -> None:
+    """refuse a stopped load's outcome named anywhere but beside an unconfirmed file. Its fields are not checked here:
+    a reader reads an outcome that does not read whole as none (:attr:`EpochChange.load_outcome`), today's reading.
+
+    :param outcome: the outcome as named, or None
+    :ptype outcome: Mapping[str, Any] | None
+    :param unconfirmed: the unconfirmed file named beside it, if any
+    :ptype unconfirmed: str | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when it is refused
+    """
+    if outcome is not None and unconfirmed is None:
+        raise ValueError("a record names a stopped load's outcome only beside a delta file it names unconfirmed")
+
+
 #: the longest beat key a record names as its loading writer (``write-ledger.<schema>.<process>``)
 _UNCONFIRMED_WRITER_MAX_CHARS: Final = 255
 
@@ -832,15 +1022,18 @@ def complete_scopes(scopes: Sequence[str] | None) -> tuple[str, ...] | None:
     state scope) or there are none. Why: a reader reloading only these states must have every state the commit wrote,
     or it keeps the old rows of one it missed (module docstring).
 
+    The mark alone (a commit whose delta files hold no row and no delete marker, so it wrote no state, and touched none)
+    is empty: known complete, nothing to reload. None is only "not known", which a reader reads as the whole table
+    (2026-12-03: such a record widened a copy's reload to the table).
+
     :param scopes: the record's scopes (:attr:`EpochChange.scopes`)
     :ptype scopes: Sequence[str] | None
-    :return: the states, the mark left out, or None
+    :return: the states, the mark left out (empty when it names none); or None when not known complete
     :rtype: tuple[str, ...] | None
     """
     if not scopes or EVERY_STATE_NAMED not in scopes:
         return None
-    named = tuple(scope for scope in scopes if scope != EVERY_STATE_NAMED)
-    return named or None
+    return tuple(scope for scope in scopes if scope != EVERY_STATE_NAMED)
 
 
 def names_file_after(changes: Iterable[EpochChange], file: str, epoch: str) -> bool:
@@ -1632,6 +1825,8 @@ async def advance_recording(
     owed_delta_file: str | None = None,
     owed_kind: OwedKind | None = None,
     copy_prefixes: Sequence[Mapping[str, str]] | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
+    run_deleted_at: Sequence[int] | None = None,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -1644,8 +1839,9 @@ async def advance_recording(
     .lost_advance`) before the failure is raised: the process's backstop makes it again until it lands, and the ledger's
     watermark, which the backstop publishes, is held at its start meanwhile, so a writer that dies first is announced
     by recovery (:class:`~threetears.core.collections.lost_writes.WriteBackstop`). Not handed over: a commit that did
-    not land (:class:`~threetears.core.exceptions.GenerationNotCommittedError`), and a change refused before anything
-    was advanced (``ValueError``).
+    not land (:class:`~threetears.core.exceptions.GenerationNotCommittedError`), a change refused before anything
+    was advanced (``ValueError``), and any failure on a pod's :class:`~threetears.core.backends.broker_generation
+    .BrokerGenerationSource`: the pod makes no advance, so it has none to make again (below).
 
     :param source: the registry's generation source
     :ptype source: GenerationSource
@@ -1708,9 +1904,23 @@ async def advance_recording(
         records changes, never dropped: a source that cannot take them fails the advance rather than record a change
         whose copies keep rows it let go
     :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, exactly what of the
+        request landed (:attr:`EpochChange.unconfirmed_outcome`), for a source that records it; one that does not
+        records the file unconfirmed as before, which its writer confirms from L3 by key
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
+    :param run_deleted_at: for a whole-table change of a run deleted, each prefix's delete epoch
+        (:attr:`EpochChange.run_deleted_at`), for a source that records it; one that does not records the prefixes as
+        before
+    :ptype run_deleted_at: Sequence[int] | None
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
-    :raises GenerationUnavailableError: when the advance, or the record of its change, failed
+    :raises CommittedEpochHeldError: when the advance, or the record of its change, failed with a
+        :class:`~threetears.core.exceptions.GenerationUnavailableError` and was handed to the process's ledger, on a
+        source that makes the advance itself; it carries the ledger's entry, and ``__cause__`` the failure. On a pod's
+        broker source, when the broker reported the write committed and its advance failed: the hub's ledger holds it,
+        and ``entry`` is ``None``
+    :raises GenerationUnavailableError: when the advance, or the record of its change, failed and was not handed
+        over (``repair=False``, or a commit that did not land), or a pod's broker source named no token for the table
     :raises ValueError: when ``keys_unknown`` is set with rows, or copy prefixes are named where a record cannot carry
         them, before anything is advanced
     """
@@ -1738,10 +1948,19 @@ async def advance_recording(
             unconfirmed_delta_file, delta_file, whole_table=rows is None and not keys_unknown, prefixes=prefixes
         )
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
+    _check_unconfirmed_outcome(unconfirmed_outcome, unconfirmed_delta_file)
+    outcome = dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None
+    deleted_at = list(run_deleted_at) if run_deleted_at is not None else None
+    _check_run_deleted_at(deleted_at, prefixes, reason, delta_file or unconfirmed_delta_file or keys_delta_file)
     # read here, in the writer's context: a retry from the ledger runs outside it and names the same floor
     cleaning = cleanup_floor if cleanup_floor is not None else cleanup_delete_floor()
     _check_cleanup_floor(cleaning)
-    if not repair:
+    # a pod's source makes no advance: it hands out the token the broker's hub wrote, read from the reply in the
+    # writer's own context. Its failure is the hub's report (the hub's own ledger holds that advance and lands it) or
+    # that no token is here for the table; a retry from the pod's ledger runs outside the writer's context, finds no
+    # reply there and fails the same way for ever, and a pod runs no backstop (WriteBackstop needs a direct L3 pool),
+    # so the entry was never even retried: held, logged and counted per failed write, for the life of the pod
+    if not repair or isinstance(source, BrokerGenerationSource):
         return await _advance_recording_once(
             source,
             table_name,
@@ -1756,6 +1975,7 @@ async def advance_recording(
             scopes=named_scopes,
             unconfirmed_delta_file=unconfirmed_delta_file,
             unconfirmed_writer=unconfirmed_writer,
+            unconfirmed_outcome=outcome,
             s_min=s_min,
             cleanup_floor=cleaning,
             s_max=s_max,
@@ -1763,6 +1983,7 @@ async def advance_recording(
             owed_delta_file=owed_delta_file,
             owed_kind=owed_kind,
             copy_prefixes=copied,
+            run_deleted_at=deleted_at,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -1781,6 +2002,7 @@ async def advance_recording(
             scopes=named_scopes,
             unconfirmed_delta_file=unconfirmed_delta_file,
             unconfirmed_writer=unconfirmed_writer,
+            unconfirmed_outcome=outcome,
             s_min=s_min,
             cleanup_floor=cleaning,
             s_max=s_max,
@@ -1788,6 +2010,7 @@ async def advance_recording(
             owed_delta_file=owed_delta_file,
             owed_kind=owed_kind,
             copy_prefixes=copied,
+            run_deleted_at=deleted_at,
         )
 
     try:
@@ -1796,7 +2019,16 @@ async def advance_recording(
         # nothing committed, or a change refused before anything was advanced: nothing to make again
         raise
     except (Exception, asyncio.CancelledError) as exc:
-        process_write_ledger().lost_advance(table_name, again, error=f"{type(exc).__name__}: {exc}")
+        held = process_write_ledger().lost_advance(table_name, again, error=f"{type(exc).__name__}: {exc}")
+        if isinstance(exc, GenerationUnavailableError):
+            # the write committed and this advance is now the ledger's: said by the type and carried, so the caller
+            # need not guess from the ledger, where an older entry of the table says nothing about this write. Any
+            # other failure (a cancel, a transport error) goes on as it is, for the handlers written for it
+            raise CommittedEpochHeldError(
+                f"{exc} (the write committed; its epoch advance of {table_name!r} is held for retry)",
+                table=table_name,
+                entry=held,
+            ) from exc
         raise
 
 
@@ -1815,6 +2047,7 @@ async def _advance_recording_once(
     scopes: list[str] | None,
     unconfirmed_delta_file: str | None = None,
     unconfirmed_writer: str | None = None,
+    unconfirmed_outcome: dict[str, Any] | None = None,
     s_min: int | None = None,
     cleanup_floor: int | None = None,
     s_max: int | None = None,
@@ -1822,6 +2055,7 @@ async def _advance_recording_once(
     owed_delta_file: str | None = None,
     owed_kind: OwedKind | None = None,
     copy_prefixes: list[dict[str, str]] | None = None,
+    run_deleted_at: list[int] | None = None,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -1851,6 +2085,8 @@ async def _advance_recording_once(
     :ptype unconfirmed_delta_file: str | None
     :param unconfirmed_writer: the loading writer's beat key beside it, on a load's intent record
     :ptype unconfirmed_writer: str | None
+    :param unconfirmed_outcome: beside it, a stopped load's outcome
+    :ptype unconfirmed_outcome: dict[str, Any] | None
     :param s_min: the commit's lowest row epoch
     :ptype s_min: int | None
     :param cleanup_floor: the floor of quiet-time cleanup's delete the write was, or None
@@ -1865,6 +2101,8 @@ async def _advance_recording_once(
     :ptype owed_kind: OwedKind | None
     :param copy_prefixes: a whole-table change's key prefixes dropped from the copy only
     :ptype copy_prefixes: list[dict[str, str]] | None
+    :param run_deleted_at: a run deleted's delete epoch a prefix
+    :ptype run_deleted_at: list[int] | None
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -1881,6 +2119,9 @@ async def _advance_recording_once(
             extra["partition"] = dict(partition)
         if prefixes and _takes(source, "prefixes"):
             extra["prefixes"] = [dict(prefix) for prefix in prefixes]
+            if run_deleted_at is not None and _takes(source, "run_deleted_at"):
+                # a source built before it records the prefixes as before: a copy of an opted-in table reloads
+                extra["run_deleted_at"] = list(run_deleted_at)
         if reason is not None and _takes(source, "reason"):
             extra["reason"] = reason
         if noted_between is not None and keys_unknown and _takes(source, "noted_between"):
@@ -1896,6 +2137,9 @@ async def _advance_recording_once(
                 # a source built before it records the intent as a stopped load's record: the writer then confirms it
                 # when asked, as decision 43 does, which the loading hub's own later record supersedes
                 extra["unconfirmed_writer"] = unconfirmed_writer
+            if unconfirmed_outcome is not None and _takes(source, "unconfirmed_outcome"):
+                # a source built before it records the file unconfirmed as before: its writer confirms it from L3
+                extra["unconfirmed_outcome"] = unconfirmed_outcome
         if s_min is not None and _takes(source, "s_min"):
             extra["s_min"] = s_min
         if s_max is not None and _takes(source, "s_max"):
@@ -1969,6 +2213,78 @@ def changed_row_runs(table_name: str, rows: Sequence[ChangedRow]) -> list[list[C
     return runs
 
 
+@dataclass(frozen=True, slots=True)
+class PrefixRun:
+    """one record's share of a whole-table change's key prefixes (:func:`changed_prefix_runs`).
+
+    :ivar prefixes: its prefixes, in the change's order
+    :ivar deleted_at: each prefix's delete epoch (:attr:`EpochChange.run_deleted_at`), in the same order; empty when the
+        change names none
+    :ivar size: the bytes its prefixes and delete epochs take in the record, at most (escaped as JSON; a prefix named
+        alone counted twice, since the record names it also as the older ``partition``), the record's own fields aside
+    """
+
+    prefixes: tuple[Mapping[str, str], ...]
+    deleted_at: tuple[int, ...]
+    size: int
+
+
+def changed_prefix_runs(
+    table_name: str, prefixes: Sequence[Mapping[str, str]], deleted_at: Sequence[int] = ()
+) -> list[PrefixRun]:
+    """split a whole-table change's key prefixes into consecutive runs whose records each fit the record bound.
+
+    The prefixes' counterpart of :func:`changed_row_runs`: a change naming more prefixes than one record holds is
+    recorded as one whole-table record per run, in order, each naming its own prefixes (and their delete epochs), so a
+    follower drops exactly every prefix; nothing becomes a plain whole-table change for its size. Why (2026-12-05): a
+    restore names each table's runs deleted since its floor in one record (``table_restore.run_marker_changes``), and
+    after a whole load (3,734 runs) the record of ``lsf_county_projections`` was 392,639 bytes, past the 262,144-byte
+    bound: the restore raised on every pass, was never labelled, and every follower stayed behind until it restarted.
+
+    :param table_name: the table, for the error
+    :ptype table_name: str
+    :param prefixes: the change's key prefixes, at least one
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param deleted_at: each prefix's delete epoch, one a prefix in its order; empty for none
+    :ptype deleted_at: Sequence[int]
+    :return: the runs, in order; one run when every prefix fits in one record
+    :rtype: list[PrefixRun]
+    :raises ValueError: when ``deleted_at`` names some epochs but not one a prefix
+    :raises GenerationUnavailableError: when one prefix alone is past the bound, so no record can name it
+    """
+    if deleted_at and len(deleted_at) != len(prefixes):
+        raise ValueError(f"a run's delete epochs are one a prefix: {len(deleted_at)} for {len(prefixes)} prefixes")
+    budget = _EPOCH_CHANGE_MAX_RECORD_BYTES - _RECORD_OVERHEAD_BYTES
+    runs: list[PrefixRun] = []
+    # function-local: the run being filled
+    run: list[Mapping[str, str]] = []
+    epochs: list[int] = []
+    first = 0
+    used = 0
+    for index, prefix in enumerate(prefixes):
+        # measured escaped to ASCII, never less than the record's own UTF-8 form, plus its separator
+        named = len(json.dumps(dict(prefix), separators=(",", ":"))) + 1
+        size = named + (len(str(deleted_at[index])) + 1 if deleted_at else 0)
+        # alone in its run, a prefix is named twice (also as the older partition)
+        if size + named > budget:
+            raise GenerationUnavailableError(
+                f"a key prefix of {table_name!r} takes {size + named} bytes, past the {budget}-byte record bound: no "
+                f"epoch record can name it"
+            )
+        if run and used + size > budget:
+            runs.append(PrefixRun(tuple(run), tuple(epochs), used + first if len(run) == 1 else used))
+            run, epochs, used = [], [], 0
+        if not run:
+            first = named
+        run.append(prefix)
+        if deleted_at:
+            epochs.append(deleted_at[index])
+        used += size
+    if run:
+        runs.append(PrefixRun(tuple(run), tuple(epochs), used + first if len(run) == 1 else used))
+    return runs
+
+
 def _within_bound(stored: bytes, table_name: str) -> bytes:
     """``stored``, refused when it is past the record bound.
 
@@ -1978,12 +2294,13 @@ def _within_bound(stored: bytes, table_name: str) -> bytes:
     :ptype table_name: str
     :return: ``stored``
     :rtype: bytes
-    :raises GenerationUnavailableError: when it is past the bound; the caller splits with :func:`changed_row_runs`
+    :raises GenerationUnavailableError: when it is past the bound; the caller splits with :func:`changed_row_runs` (or a
+        whole-table change's prefixes with :func:`changed_prefix_runs`)
     """
     if len(stored) > _EPOCH_CHANGE_MAX_RECORD_BYTES:
         raise GenerationUnavailableError(
             f"an epoch record of {table_name!r} is {len(stored)} bytes, past the {_EPOCH_CHANGE_MAX_RECORD_BYTES}-byte "
-            f"bound: split its rows with changed_row_runs"
+            f"bound: split its rows with changed_row_runs (its prefixes with changed_prefix_runs)"
         )
     return stored
 
@@ -2075,11 +2392,9 @@ class _EpochBody(BaseModel):
     prefixes: list[dict[str, str]] | None = None
     reason: str | None = None
     noted_between: tuple[datetime, datetime] | None = None
-    #: last but for the delta file, so a keyed record's form (:func:`keyed_record_form`) carries it in its tail; a
-    #: form is cut from a record naming no delta file, which the stored dump leaves out
     database: str | None = None
     delta_file: str | None = None
-    #: after the delta file: named only on a keys-unknown record, which no keyed record's form is cut from
+    #: named only on a keys-unknown record
     scopes: list[str] | None = None
     #: a failed load request's file (module docstring): named only on a whole-table record, never beside delta_file;
     #: a reader built before it ignores it, and reads the record as a load naming no file
@@ -2111,6 +2426,18 @@ class _EpochBody(BaseModel):
     #: key prefixes the commit dropped from the copy only (:attr:`EpochChange.copy_prefixes`), on a whole-table record
     #: naming its delta file; before part_from, which stays last
     copy_prefixes: list[dict[str, str]] | None = None
+    #: beside unconfirmed_delta_file on a stopped load's record, what of it landed (module docstring); before
+    #: part_from, which stays last; a reader built before it ignores it, and read as stored (Any): one that does not
+    #: read whole is read as none, never as a malformed record
+    unconfirmed_outcome: Any = None
+    #: on a whole-table record of a run deleted, each prefix's delete epoch (module docstring); before part_from,
+    #: which stays last; a reader built before it ignores it, and read as stored (Any): one that does not read whole
+    #: is read as none, never as a malformed record
+    run_deleted_at: Any = None
+    #: on a restored log's record, True (module docstring); stored only when True, before part_from, which stays last,
+    #: so every other record's body is unchanged; a reader built before it ignores it, and read as stored (Any):
+    #: anything but True on the restore's own form is read as not restored, never as a malformed record
+    restored: Any = None
     #: last of all: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already
     #: made once that record is appended (:func:`epoch_body_from`)
     part_from: int | None = None
@@ -2138,6 +2465,9 @@ def epoch_change_body(
     owed_delta_file: str | None = None,
     owed_kind: OwedKind | None = None,
     copy_prefixes: Sequence[Mapping[str, str]] | None = None,
+    unconfirmed_outcome: Mapping[str, Any] | None = None,
+    run_deleted_at: Sequence[int] | None = None,
+    restored: bool = False,
 ) -> bytes:
     """the stored form of a change for a log whose sequence is the epoch, so the record carries no token.
 
@@ -2195,10 +2525,19 @@ def epoch_change_body(
     :param copy_prefixes: key prefixes the commit dropped from the copy only (:attr:`EpochChange.copy_prefixes`);
         only beside ``prefixes`` and ``delta_file``. ``None`` names none
     :ptype copy_prefixes: Sequence[Mapping[str, str]] | None
+    :param unconfirmed_outcome: beside ``unconfirmed_delta_file`` on a stopped load's record, what of it landed
+        (:attr:`EpochChange.unconfirmed_outcome`); ``None`` names none
+    :ptype unconfirmed_outcome: Mapping[str, Any] | None
+    :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
+        (:attr:`EpochChange.run_deleted_at`); ``None`` names none
+    :ptype run_deleted_at: Sequence[int] | None
+    :param restored: the record is a restored change log's (:attr:`EpochChange.restored`): keys unknown with a bracket,
+        no file, no scopes
+    :ptype restored: bool
     :return: the stored body
     :rtype: bytes
-    :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, or a delta file name that is
-        not one (:func:`_check_delta_file`)
+    :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, a delta file name that is
+        not one (:func:`_check_delta_file`), or ``restored`` on any other form than a restore's
     :raises GenerationUnavailableError: when a record naming rows without their values is past the bound
     """
     check_change_form(rows, keys_unknown=keys_unknown)
@@ -2215,6 +2554,7 @@ def epoch_change_body(
             unconfirmed_delta_file, delta_file, whole_table=rows is None and not keys_unknown, prefixes=prefixes
         )
     _check_unconfirmed_writer(unconfirmed_writer, unconfirmed_delta_file)
+    _check_unconfirmed_outcome(unconfirmed_outcome, unconfirmed_delta_file)
     _check_s_min(s_min)
     _check_s_max(s_max, s_min)
     _check_cleanup_floor(cleanup_floor)
@@ -2237,6 +2577,14 @@ def epoch_change_body(
         or keys_delta_file is not None
         or owed_delta_file is not None,
     )
+    _check_run_deleted_at(run_deleted_at, prefixes, reason, delta_file or unconfirmed_delta_file or keys_delta_file)
+    if restored and not _restored_form(
+        keys_unknown=keys_unknown,
+        noted_between=noted_between,
+        delta_file=delta_file or unconfirmed_delta_file or keys_delta_file or owed_delta_file,
+        scopes=scopes,
+    ):
+        raise ValueError(_RESTORED_FORM)
     body = _EpochBody(
         table=table_name,
         whole_table=rows is None and not keys_unknown,
@@ -2259,6 +2607,9 @@ def epoch_change_body(
         owed_delta_file=owed_delta_file,
         owed_kind=owed_kind,
         copy_prefixes=copied,
+        unconfirmed_outcome=dict(unconfirmed_outcome) if unconfirmed_outcome is not None else None,
+        run_deleted_at=list(run_deleted_at) if run_deleted_at is not None else None,
+        restored=True if restored else None,
     )
     stored = body.model_dump_json(exclude_none=True).encode("utf-8")
     carries_values = rows is not None and any(row.value is not None for row in rows)
@@ -2288,68 +2639,6 @@ def epoch_body_from(body: bytes, first: int) -> bytes:
     if not body.endswith(b"}") or _PART_FROM_FIELD in body:
         raise ValueError("a later part's body is a stored record naming no part_from yet")
     return body[:-1] + _PART_FROM_FIELD + str(first).encode() + b"}"
-
-
-@dataclass(frozen=True, slots=True)
-class _KeyedRecordForm:
-    """the stored form of a keyed change (:func:`epoch_change_body` over rows) in its fixed pieces, for a record
-    assembled from rows already in JSON (a restore's, in a worker process: :mod:`threetears.core.change_note_fold`).
-
-    A record is ``head + <table as a JSON string> + middle + <rows, comma-separated> + tail``; a row is
-    ``row_head + <its ids as a JSON array> [+ row_columns + <its columns as a JSON object>] + row_tail``. Taken from
-    :func:`epoch_change_body`'s own output (:func:`keyed_record_form`), so the two never differ in form.
-
-    :ivar head: before the table
-    :ivar middle: between the table and the rows
-    :ivar tail: after the rows
-    :ivar row_head: a row's start, before its ids
-    :ivar row_columns: between a row's ids and its columns, for a row carrying any
-    :ivar row_tail: a row's end
-    :ivar max_bytes: the most one record may take, its overhead kept free under the record bound
-    """
-
-    head: bytes
-    middle: bytes
-    tail: bytes
-    row_head: bytes
-    row_columns: bytes
-    row_tail: bytes
-    max_bytes: int
-
-
-def keyed_record_form(database: str | None = None, *, s_min: int | None = None) -> _KeyedRecordForm:
-    """the stored form of a keyed change in its fixed pieces, cut out of :func:`epoch_change_body`'s output.
-
-    :param database: the database its records name (:attr:`EpochChange.database`), carried in the form's tail
-    :ptype database: str | None
-    :param s_min: the lowest row epoch its records name (:attr:`EpochChange.s_min`): a restore from the tables names
-        its floor, the lowest stamp any row it read may carry
-    :ptype s_min: int | None
-    :return: the form
-    :rtype: _KeyedRecordForm
-    """
-    table, ids = "T", ["I"]
-    columns: dict[str, str | None] = {"C": "V"}
-    bare = ChangedRow(ids=ids).model_dump_json(exclude_none=True).encode("utf-8")
-    carried = ChangedRow(ids=ids, columns=columns).model_dump_json(exclude_none=True).encode("utf-8")
-    body = epoch_change_body(table, [ChangedRow(ids=ids)], database=database, s_min=s_min)
-    ids_json, table_json = json.dumps(ids, separators=(",", ":")).encode(), json.dumps(table).encode()
-    columns_json = json.dumps(columns, separators=(",", ":")).encode()
-    head, _, rest = body.partition(table_json)
-    middle, _, tail = rest.partition(bare)
-    row_head, _, row_tail = bare.partition(ids_json)
-    row_columns, _, carried_tail = carried.removeprefix(row_head + ids_json).partition(columns_json)
-    if carried_tail != row_tail or head + table_json + middle + bare + tail != body:
-        raise RuntimeError(f"a keyed record's form could not be cut out of {body!r} and {carried!r}")
-    return _KeyedRecordForm(
-        head=head,
-        middle=middle,
-        tail=tail,
-        row_head=row_head,
-        row_columns=row_columns,
-        row_tail=row_tail,
-        max_bytes=_EPOCH_CHANGE_MAX_RECORD_BYTES - _RECORD_OVERHEAD_BYTES,
-    )
 
 
 def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChange:
@@ -2391,6 +2680,13 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             # an owed file is read as unconfirmed, so every reader that waits on one waits on it (module docstring)
             delta_file_unconfirmed=body.unconfirmed_delta_file is not None or body.owed_delta_file is not None,
             unconfirmed_writer=body.unconfirmed_writer,
+            # kept only as a mapping beside an unconfirmed file: anything else is read as none (today's reading), never
+            # as a malformed record
+            unconfirmed_outcome=(
+                dict(body.unconfirmed_outcome)
+                if body.unconfirmed_delta_file is not None and isinstance(body.unconfirmed_outcome, Mapping)
+                else None
+            ),
             s_min=body.s_min,
             cleanup_floor=body.cleanup_floor,
             part=body.part,
@@ -2399,6 +2695,30 @@ def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChan
             delta_file_keys_only=body.keys_delta_file is not None or body.owed_kind == OWED_KEYS,
             delta_file_owed=body.owed_kind if body.owed_delta_file is not None else None,
             copy_prefixes=body.copy_prefixes,
+            # kept only whole, one a prefix of a record naming no reason and no file but an owed one (a load's own
+            # file and a keys-only file are judged here too): anything else is read as none (today's reading), never
+            # as a malformed record
+            run_deleted_at=(
+                _read_run_deleted_at(body.run_deleted_at, body.prefixes)
+                if body.reason is None
+                and body.delta_file is None
+                and body.unconfirmed_delta_file is None
+                and body.keys_delta_file is None
+                else None
+            ),
+            # True only on the restore's own form, judged against every file the record names, owed and keys-only
+            # included: anything else is read as not restored (today's reading, a bracket paged), never as a
+            # malformed record
+            restored=body.restored is True
+            and _restored_form(
+                keys_unknown=body.keys_unknown,
+                noted_between=body.noted_between,
+                delta_file=body.delta_file
+                or body.unconfirmed_delta_file
+                or body.keys_delta_file
+                or body.owed_delta_file,
+                scopes=body.scopes,
+            ),
         )
         if body.unconfirmed_delta_file is not None and body.delta_file is not None:
             raise ValueError("a record names a delta file confirmed or unconfirmed, never both")

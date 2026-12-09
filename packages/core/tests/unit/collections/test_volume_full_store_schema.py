@@ -1,7 +1,7 @@
 """The writer writes each state's part in exactly the columns the copy holds (``delta_fold.FoldedTable.store``): the
 L3 bookkeeping columns left out, NUMERIC text cast to the copy's decimal, the copy's own computed columns computed by
 the very hook the copy runs (``FoldedTable.computed``). The copy then takes each such file as its part, byte for byte
-(Pace, 2026-12-02: "the writer writes exactly the columns the pod holds"). Why: the reports wiring test saw
+(Pace, 2026-12-02: the writer writes the very columns the pod holds). Why: the reports wiring test saw
 ``parts_adopted`` 0 for every table, the fold's file never equalling the copy's schema.
 
 The contract this pins (``volume_fulls.write_full_part``'s ``stored``, ``delta_fold._as_stored``,
@@ -279,7 +279,7 @@ def test_the_folds_file_and_fingerprint_stay_the_folds_columns(tmp_path: Path) -
     rows = _snapshots("TX")
     stored = _written(tmp_path, "TX", rows)
     plain = _written(tmp_path, "TX", rows, None)
-    assert read_volume_file(tmp_path / stored.file).schema.names == _FOLD.names
+    assert read_volume_file(tmp_path / stored.whole_file).schema.names == _FOLD.names
     assert stored.fingerprint == plain.fingerprint
     kinds = tuple((column.name, column.column_type) for column in _L3)
     assert other_columns_parts(FullTable(version="inc:4", parts=(stored,)), kinds) == ()
@@ -291,7 +291,7 @@ def test_an_older_consumer_writes_and_reads_as_before(tmp_path: Path) -> None:
     but the one store-layout file it always wrote."""
     part = _written(tmp_path, "TX", _snapshots("TX"), None)
     assert part.layout == STORE_LAYOUT and not part.pieces
-    assert read_volume_file(tmp_path / part.file).schema.names == _FOLD.names
+    assert read_volume_file(tmp_path / part.whole_file).schema.names == _FOLD.names
     older = _FOLDED.plain()
     assert Folding.of(older[:8]).store is None and Folding.of(older[:8]).stored is None
     assert Folding.of(older).store == STORED_SCHEMA
@@ -524,7 +524,7 @@ async def test_a_store_holding_the_row_epoch_is_written_with_it_null_and_still_t
     piece = read_volume_file(tmp_path / tx.pieces[0].file)
     assert tx.layout == PIECES_LAYOUT and piece.schema.equals(_HELD_STORE)
     assert piece.column("epoch").null_count == piece.num_rows, "the fold's epoch written as if it were exact"
-    assert set(read_volume_file(tmp_path / tx.file).column("epoch").to_pylist()) == {_FOLD_EPOCH}
+    assert set(read_volume_file(tmp_path / tx.whole_file).column("epoch").to_pylist()) == {_FOLD_EPOCH}
     applied, rows = await _held_loaded(tmp_path, (tx,), _HELD_STORE)
     assert sum(applied.adopted) == 1, applied.adopted
     assert len(rows) == 6 and {row[3] for row in rows} == {None}
@@ -538,7 +538,7 @@ async def test_a_store_file_holding_a_row_epoch_is_converted_and_its_epochs_load
     part = await asyncio.to_thread(
         write_full_part, tmp_path, _HELD, "state:TX", rows, "inc:4", key=_HELD_KEY, scope_column="state"
     )
-    assert part.layout == STORE_LAYOUT and read_volume_file(tmp_path / part.file).schema.equals(_HELD_STORE)
+    assert part.layout == STORE_LAYOUT and read_volume_file(tmp_path / part.whole_file).schema.equals(_HELD_STORE)
     applied, held = await _held_loaded(tmp_path, (part,), _HELD_STORE, _held_columns(_HELD_STORE))
     assert sum(applied.adopted) == 0, "a file holding the fold's epochs taken as its bytes"
     assert held == [(row["state"], row["geo_id"], row["votes"], None) for row in rows.to_pylist()]
