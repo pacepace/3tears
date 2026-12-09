@@ -72,6 +72,7 @@ from threetears.core.collections.epoch_change import (
     RECORD_DROPPED,
     RESET_REASON,
     OwedKind,
+    PrefixRun,
     changed_prefix_runs,
     changed_row_runs,
     check_change_form,
@@ -1216,6 +1217,31 @@ async def _each(changes: Sequence[NotedChange] | AsyncIterable[NotedChange]) -> 
         yield change
 
 
+def _writer_prefix_runs(
+    table_name: str, prefixes: Sequence[Mapping[str, str]], run_deleted_at: Sequence[int] | None
+) -> list[PrefixRun] | None:
+    """a writer's whole-table change's prefixes as the runs its records name, when they are too many for one record.
+
+    Split by :func:`~threetears.core.collections.epoch_change.changed_prefix_runs`, the one rule the restore and
+    lost-writes recovery split by. Only a change whose every field is the commit's alone, carried on each record as a
+    split commit of rows carries them, is split here: one naming an unconfirmed file (a load's intent, or a stopped
+    load's outcome), or copy prefixes, stays one record, which the bound refuses past it as before (H-9: readers judge
+    an intent superseded by a later record naming its file, so the commit's own later part would read as one).
+
+    :param table_name: the table
+    :ptype table_name: str
+    :param prefixes: the change's key prefixes, at least one
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param run_deleted_at: each prefix's delete epoch, or None
+    :ptype run_deleted_at: Sequence[int] | None
+    :return: the runs, in order; None when they fit one record
+    :rtype: list[PrefixRun] | None
+    :raises GenerationUnavailableError: when one prefix alone is past the bound
+    """
+    runs = changed_prefix_runs(table_name, prefixes, run_deleted_at or ())
+    return runs if len(runs) > 1 else None
+
+
 class EpochGenerationSource(_ChangeLogReading):
     """advances collection write generations by appending each epoch's change to the change log.
 
@@ -1520,9 +1546,43 @@ class EpochGenerationSource(_ChangeLogReading):
             or owed_delta_file is not None
         )
         bodies: list[tuple[str | None, bytes]]
+        prefix_runs = (
+            _writer_prefix_runs(table_name, prefixes, run_deleted_at)
+            if rows is None and not keys_unknown and prefixes and unconfirmed_delta_file is None and not copy_prefixes
+            else None
+        )
         if table_name == LOG_ANCHOR_TABLE and rows is None:
             # the keeper's anchor: its shape is made in one place
             bodies = [(ALL_TENANTS, _anchor_record(self._database, s_min)[1])]
+        elif prefix_runs is not None:
+            # a whole-table change of more prefixes than one record holds (H-9: a delete_prefixes of a whole load's
+            # 3,734 runs made one record of 392,189 bytes, past the bound): one record a run of them, in order, as the
+            # restore and lost-writes recovery append them (changed_prefix_runs) and as a commit of too many rows is
+            # (changed_row_runs). Each is a whole-table record naming only its run's prefixes (and their delete epochs),
+            # so a follower drops exactly every prefix across them; every commit-wide field is on every record, its
+            # file with its place among them, as for a split commit of rows; the write's epoch is the last
+            bodies = [
+                (
+                    tenant,
+                    epoch_change_body(
+                        table_name,
+                        None,
+                        partition=partition or (run.prefixes[0] if len(run.prefixes) == 1 else None),
+                        prefixes=run.prefixes,
+                        database=self._database,
+                        delta_file=delta_file,
+                        s_min=s_min,
+                        cleanup_floor=cleanup_floor,
+                        part=(index, len(prefix_runs)) if named_file else None,
+                        s_max=s_max,
+                        keys_delta_file=keys_delta_file,
+                        owed_delta_file=owed_delta_file,
+                        owed_kind=owed_kind,
+                        run_deleted_at=run.deleted_at or None,
+                    ),
+                )
+                for index, run in enumerate(prefix_runs)
+            ]
         elif rows is None or not rows:
             bodies = [
                 (

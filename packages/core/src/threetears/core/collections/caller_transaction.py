@@ -1496,9 +1496,14 @@ class CallerTransaction:
         at = next((index for index, (each, _) in enumerate(reaches) if each.table_name == table), None)
         owner, held = (collection, ()) if at is None else reaches[at]
         kept = list(held)
+        # function-local: each prefix kept, by its items, so a repeat is found in one look, never a walk of ``kept``
+        # (a whole load's 3,734 prefixes held the loop 0.13 s by the walk, H-9)
+        seen = {frozenset(each.items()) for each in kept}
         for prefix in prefixes:
             named = dict(prefix)
-            if named not in kept:
+            items = frozenset(named.items())
+            if items not in seen:
+                seen.add(items)
                 kept.append(named)
         entry = (owner, tuple(kept))
         self._reaches = (*reaches, entry) if at is None else (*reaches[:at], entry, *reaches[at + 1 :])

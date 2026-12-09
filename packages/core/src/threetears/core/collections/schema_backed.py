@@ -5199,6 +5199,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 )
             return [prefix]
         named: list[dict[str, str]] = []
+        # function-local: each prefix named, by its items, so a repeat is found in one look, never a walk of ``named``
+        # (a whole load's 3,734 prefixes held the loop 0.12 s by the walk, H-9)
+        seen: set[frozenset[tuple[str, str]]] = set()
         for given in prefixes:
             prefix = self.key_prefix_of(given)
             if not prefix or set(prefix) != set(given):
@@ -5206,7 +5209,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     f"{type(self).__name__}: {self.table_name}: {dict(given)} is not a key prefix (the leading columns "
                     f"of {list(self._key_columns())}, each with a value)"
                 )
-            if prefix not in named:
+            items = frozenset(prefix.items())
+            if items not in seen:
+                seen.add(items)
                 named.append(prefix)
         if not named:
             raise ValueError(f"{type(self).__name__}: {self.table_name}: prefixes= names none")
