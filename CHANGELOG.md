@@ -889,6 +889,9 @@ runs apart from other load (`loop_timing`), as every test that starts a `HostTic
 This patch line (0.96.x) takes new public API by the project owner's standing decision for the line, which is why the
 API-growth version check is red on it.
 
+Only the first entry below is new code in v0.96.7. The rest shipped in v0.96.6's code (the v0.96.6 tag already holds
+them) and were left out of v0.96.6's notes, so they are named here: a consumer on 0.96.6 already has them.
+
 ### nats: a request this process never answers no longer keeps its reply route for the life of the process
 
 **Fix:** every request a client that can hand over receives with a reply subject got an entry in its reply-route map

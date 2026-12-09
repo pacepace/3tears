@@ -70,8 +70,9 @@ notes = []
 version = "0.96.7"
 since = "v0.96.6"
 summary = """
-A nats fix only: a request this process never answers no longer keeps its reply route for the life of the process.
-In 3tears-evals only the version moved. No public name of 3tears-evals moved or was removed, and no judge wording
+In code, a nats fix only: a request this process never answers no longer keeps its reply route for the life of the
+process. Its CHANGELOG section also names core, epoch and interfaces work that shipped in 0.96.6's code but was left
+out of 0.96.6's notes. In 3tears-evals only the version moved. No public name of 3tears-evals moved or was removed, and no judge wording
 changed.
 """
 notes = []
