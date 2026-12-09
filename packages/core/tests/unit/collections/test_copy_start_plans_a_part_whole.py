@@ -16,6 +16,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 import numpy as np  # noqa: E402
 
 import threetears.core.collections.delta_files as delta_files  # noqa: E402
@@ -98,7 +99,7 @@ class _Stages:
 
 async def _part_runs(table: FollowedTable, part: FullPart, path: Path) -> tuple[Any, Any]:
     assert table.runs is not None
-    plain, found = part_runs_job(str(path), part.rows, tuple(table.key), *table.runs)
+    plain, found = as_the_pool(part_runs_job, str(path), part.rows, tuple(table.key), *table.runs)
     checked = None if plain is None else delta_files.CheckedFile.from_plain(plain)
     return checked, None if found is None else pa.ipc.open_stream(found).read_all()
 

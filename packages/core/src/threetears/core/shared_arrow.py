@@ -136,6 +136,7 @@ from threetears.core.process_memory import (
     job_name,
     job_running,
     register_holder,
+    rss_anon_kib,
     start_memory_report,
     unregister_holders,
 )
@@ -5446,9 +5447,6 @@ def private_bytes() -> int:
 #: the status file a Linux process reads its own private memory from (:func:`private_bytes`)
 _STATUS_PATH: Final = "/proc/self/status"
 
-#: the field of :data:`_STATUS_PATH` that is the process's private memory, in KiB
-_RSS_ANON: Final = b"RssAnon:"
-
 #: how much of :data:`_STATUS_PATH` is read: only what comes before ``RssAnon`` matters, and that is the name (64
 #: escaped bytes at most), a dozen ids and sizes, and the supplementary groups: about 600 bytes with a few groups
 #: (the whole file is about 1.4 KiB; ``Cpus_allowed`` and ``Mems_allowed``, which grow with a big machine, come
@@ -5456,38 +5454,10 @@ _RSS_ANON: Final = b"RssAnon:"
 _STATUS_BYTES: Final = 4096
 
 
-def _rss_anon_kib(status: bytes | bytearray, length: int) -> int | None:
-    """the ``RssAnon`` figure in the first ``length`` bytes of a status file's text, parsed where it lies: no line, no
-    slice, no string made (:class:`_StatusReader`'s why).
-
-    :param status: the status file's bytes, as read
-    :ptype status: bytes | bytearray
-    :param length: how many of them were read
-    :ptype length: int
-    :return: KiB; None when the field is not there, or its digits run to ``length`` (it may go on past what was read)
-    :rtype: int | None
-    """
-    at = status.find(_RSS_ANON, 0, length)
-    if at < 0:
-        return None
-    index = at + len(_RSS_ANON)
-    while index < length and status[index] in b" \t":
-        index += 1
-    kib = 0
-    digits = 0
-    while index < length and 0x30 <= status[index] <= 0x39:
-        kib = kib * 10 + status[index] - 0x30
-        digits += 1
-        index += 1
-    if digits == 0 or index >= length:
-        return None
-    return kib
-
-
 class _StatusReader:
     """reads this process's ``RssAnon`` from :data:`_STATUS_PATH` again and again with nothing of size allocated on
     the Python heap per read: the file opened once (``os.open``, no Python buffer) and read into one small buffer
-    made here, parsed where it lies (:func:`_rss_anon_kib`).
+    made here, parsed where it lies (:func:`~threetears.core.process_memory.rss_anon_kib`).
 
     Why: :class:`_PrivatePeak` reads it every 20 ms on a thread while a job runs, and a worker made with
     ``trace_allocations=True`` counts a job's allocations with ``tracemalloc``, which traces every thread. A text-mode
@@ -5524,7 +5494,7 @@ class _StatusReader:
             if got == 0:
                 break
             length += got
-        kib = _rss_anon_kib(self._buffer, length)
+        kib = rss_anon_kib(self._buffer, length)
         if kib is not None:
             return kib * 1024
         if length < _STATUS_BYTES:

@@ -30,6 +30,7 @@ pa_ipc = pytest.importorskip("pyarrow.ipc")
 pc = pytest.importorskip("pyarrow.compute")
 pytest.importorskip("duckdb")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 from threetears.core.collections import delta_fold  # noqa: E402
 from threetears.core.collections.delta_files import read_volume_file  # noqa: E402
 from threetears.core.collections.delta_fold import FoldedTable, Folding, rebuild_round  # noqa: E402
@@ -127,8 +128,17 @@ def _staged(root: Path, name: str, rows: Any) -> tuple[str, ...]:
 def _rebuilt(root: Path, table: FoldedTable, rows: Any) -> tuple[FullPart, ...]:
     """the parts a rebuild round publishes of the rows."""
     files = _staged(root, table.name, rows)
-    outcome = rebuild_round(
-        str(root), 1, (table.plain(),), ((table.name, files, _TOKEN, rows.num_rows),), None, (), (), (), "keep"
+    outcome = as_the_pool(
+        rebuild_round,
+        str(root),
+        1,
+        (table.plain(),),
+        ((table.name, files, _TOKEN, rows.num_rows),),
+        None,
+        (),
+        (),
+        (),
+        "keep",
     )
     assert outcome[0] == "rebuilt", outcome
     manifest = current_full_manifest(root)
@@ -360,8 +370,17 @@ async def _publish_cpu_seconds(staged: list[tuple[Path, tuple[str, ...]]]) -> fl
 
     def publish() -> None:
         root, files = next(left)
-        outcome = rebuild_round(
-            str(root), 1, (table.plain(),), ((table.name, files, _TOKEN, rows),), None, (), (), (), "keep"
+        outcome = as_the_pool(
+            rebuild_round,
+            str(root),
+            1,
+            (table.plain(),),
+            ((table.name, files, _TOKEN, rows),),
+            None,
+            (),
+            (),
+            (),
+            "keep",
         )
         assert outcome[0] == "rebuilt", outcome
 

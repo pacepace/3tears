@@ -40,7 +40,7 @@ from threetears.core.collections import volume_fulls  # noqa: E402
 from threetears.core.collections.delta_fold import FoldedTable, fold_round  # noqa: E402
 from threetears.core.collections.delta_recreate import DeltaRecreateRequester, DeltaRecreator  # noqa: E402
 from threetears.nats.forward import ForwardedHandlerError  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.copy_parts import PartRule  # noqa: E402
@@ -682,8 +682,23 @@ class _Cutter:
             delta_files=True,
         )
         plain = FoldedTable.of(schema, scope=_SCOPE, runs=_LSF.runs).plain()
-        answer = fold_round(
-            str(self.volume), 1, (plain,), (), (), (), (), (), (), "keep", None, (), (), (), ((table, (scope,)),)
+        answer = as_the_pool(
+            fold_round,
+            str(self.volume),
+            1,
+            (plain,),
+            (),
+            (),
+            (),
+            (),
+            (),
+            (),
+            "keep",
+            None,
+            (),
+            (),
+            (),
+            ((table, (scope,)),),
         )
         assert answer[3] == "folded" and [how for _, _, how, _ in answer[4]] == ["ranged"], answer[3:5]
 

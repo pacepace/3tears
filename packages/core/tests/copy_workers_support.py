@@ -32,7 +32,7 @@ class CountedWorkers(ProcessWorkers):
 COPY_WORKERS = CountedWorkers()
 
 
-def as_the_pool(job: Callable[..., Any], *args: Any) -> Any:
+def as_the_pool(job: Callable[..., Any], *args: Any, **steps: Callable[..., Any]) -> Any:
     """``job(*args)`` called here, held to what ``ProcessWorkers`` holds it to: its arguments, then its answer, refused
     unless plain data, by the pool's own check (``process_workers.require_plain``) and in its words.
 
@@ -40,15 +40,21 @@ def as_the_pool(job: Callable[..., Any], *args: Any) -> Any:
     ``RecordSpec`` given to ``copy_key_work.merged_job``) passed every such test and raised on every pass of the
     follower. A test that calls a ``ProcessWorkers`` job directly calls it through this.
 
+    The arguments go positionally, as the pool's ``run`` sends them. ``steps`` are a job's keyword-only steps a test
+    passes in place of its own (``delta_fold.fold_round``'s ``fold_step``): the pool never sends one, so they are
+    passed as they are, unchecked.
+
     :param job: the job, a module function a ``ProcessWorkers`` pool runs
     :ptype job: Callable[..., Any]
     :param args: its arguments
     :ptype args: Any
+    :param steps: the job's keyword-only steps, by name
+    :ptype steps: Callable[..., Any]
     :return: its answer
     :rtype: Any
     :raises TypeError: when an argument or the answer is not plain data, as the pool raises it
     """
     require_plain(args, what=f"the arguments of {job.__qualname__}")
-    answer = job(*args)
+    answer = job(*args, **steps)
     require_plain(answer, what=f"the answer of {job.__qualname__}")
     return answer

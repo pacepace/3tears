@@ -2213,7 +2213,7 @@ def remove_cut(root: Path, set_name: str, cut: str) -> CutRemoval:
         raise CutRecordsPositionsError(
             f"file set {set_name}/{cut}: its live listing records source positions, so it is never removed"
         )
-    aside = directory.with_name(f"{_REMOVING}{cut}.{uuid.uuid4().hex}")
+    aside = directory.with_name(f"{_REMOVING}{cut}.{uuid.uuid7().hex}")
     try:
         os.rename(directory, aside)
     except FileNotFoundError:  # NOSILENT: no cut there; the answer says so
