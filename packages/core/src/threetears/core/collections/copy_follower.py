@@ -215,6 +215,7 @@ from threetears.core.ddl.row_epoch import EPOCH_COLUMN, cleanup_floor, epoch_wal
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RECORD_DROPPED,
+    EpochChange,
     EpochChangeReader,
     complete_scopes,
     names_file_after,
@@ -4759,23 +4760,33 @@ class CopyFollower:
         state = self._states[table]
         if state.whole is not None:
             return  # a whole read staged and now due again reads the table past the reset: it covers it
+        # the changes held by file name before the reset (decision 58), and the keys of no epoch heard behind them,
+        # are of the old table too: let go with the keys heard (WHY, fold of 0.96.6 into the plans line: kept, the
+        # take read them after the clear and put a write the reset removed back into the emptied table)
         self._put(
             table,
             replace(
-                state,
-                heard=(),
-                heard_count=0,
+                state.heard_now(()),
                 partitions=(),
                 cleared=(),
                 parked=None,
                 emptied=epoch,
+                files_heard=frozen(),
+                after_files=(),
             ),
         )
         _EMPTIED_BY_RESET_FILE.labels(table=table).inc()
         log.info(
             "a followed table was reset and its reset names its delta file: the copy's table is emptied and the reset's "
             "rows applied from the file, never reloaded",
-            extra={"extra_data": {"table": table, "epoch": epoch, "let_go_keys": state.heard_count}},
+            extra={
+                "extra_data": {
+                    "table": table,
+                    "epoch": epoch,
+                    "let_go_keys": state.heard_count,
+                    "let_go_files": len(state.files_heard),
+                }
+            },
         )
 
     def _file_wanted(self, table: str, file: WantedFile) -> None:
@@ -6598,7 +6609,7 @@ class CopyFollower:
                 continue
             # every change the pass may take of the table, in one read of the log: the take reads its files by these
             every = [epoch for epoch, _, _ in due]
-            read[name] = dict(zip(every, await read_changes(self._changes, name, every), strict=True))
+            read[name] = dict(zip(every, await self._held_records(name, every), strict=True))
             epochs = [epoch for epoch in every if state.files_heard[epoch].states is None]
             records = [read[name][epoch] for epoch in epochs]
             # function-local: each epoch's states found and its version, one an epoch, never one a key
@@ -6719,6 +6730,53 @@ class CopyFollower:
             due.append((epoch, left & states, count))
         return due
 
+    async def _held_records(self, name: str, epochs: Sequence[str]) -> list[EpochChange | None]:
+        """each epoch's change record for a take of the changes held by file name (decision 58): an epoch a catch-up
+        from the durable list applied (:attr:`_TableState.listed`) as its list entry names it, the rest in one read of
+        the log, by key.
+
+        WHY (fold of 0.96.6 into the plans line, 2026-12-08): 0.96.6 holds every change heard by its file's name and
+        reads its record from the log at the take to find the file; the plans line's catch-up from the list applies
+        epochs whose records the log's retention took (owner's ruling 2026-12-04). Read from the log, each such epoch
+        was ``record_missing`` and the copy waited for a full it was caught up past. The list's entry names the file,
+        whether it is keys-only and its range of row stamps; it names no keys and no scopes, so it stands as a record of
+        keys unknown naming that file, and the take reads the file for both, as for a commit too big to list.
+
+        :param name: the table
+        :ptype name: str
+        :param epochs: the epochs, in the order answered
+        :ptype epochs: Sequence[str]
+        :return: by position with ``epochs``, each record (None: the log holds none)
+        :rtype: list[EpochChange | None]
+        :raises GenerationUnavailableError: when the log cannot be read
+        """
+        listed = self._states[name].listed
+        asked = [epoch for epoch in epochs if epoch not in listed]
+        fresh = (
+            dict(zip(asked, await read_changes(self._changes, name, asked), strict=True))
+            if asked and self._changes is not None
+            else {}
+        )
+        records: list[EpochChange | None] = []
+        for epoch in epochs:
+            if epoch in listed:
+                file, keys_only, low, high = listed[epoch]
+                records.append(
+                    EpochChange(
+                        table=name,
+                        token=epoch,
+                        # the entry names no key: its file names them, as a commit too big to list's does
+                        keys_unknown=True,
+                        delta_file=file,
+                        delta_file_keys_only=keys_only,
+                        s_min=low,
+                        s_max=high,
+                    )
+                )
+            else:
+                records.append(fresh.get(epoch))
+        return records
+
     async def _take_files_of(
         self,
         name: str,
@@ -6749,7 +6807,8 @@ class CopyFollower:
         epochs = [epoch for epoch, _ in due]
         # the records this pass's lookup of states read already are not read again (one read of the log a table)
         asked = [epoch for epoch in epochs if epoch not in ahead]
-        fresh = dict(zip(asked, await read_changes(self._changes, name, asked), strict=True)) if asked else {}
+        # an epoch the catch-up from the list applied as the list names it, never asked of the log (_held_records)
+        fresh = dict(zip(asked, await self._held_records(name, asked), strict=True)) if asked else {}
         records = tuple(ahead[epoch] if epoch in ahead else fresh[epoch] for epoch in epochs)
         # function-local: each file read, its epoch, the states left, and those taken alone (None: every one not left)
         files: list[tuple[str, str, tuple[str, ...], tuple[str, ...] | None]] = []
