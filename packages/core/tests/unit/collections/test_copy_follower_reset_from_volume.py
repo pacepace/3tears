@@ -83,6 +83,7 @@ from threetears.core.collections.delta_files import (  # noqa: E402
     write_delta_file,
 )
 from threetears.core.collections.delta_recreate import DeltaRecreator  # noqa: E402
+from threetears.core.loop_turns import emptied_off_loop  # noqa: E402
 from threetears.core.coordination.lease import KVLease  # noqa: E402
 from threetears.core.testing.calibrate import budget_problem  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
@@ -3664,6 +3665,13 @@ async def _backlog_then_a_load(world: _World) -> str:
     return file
 
 
+async def _released(held: list[_World]) -> None:
+    """the million-key world (its follower's state, its copy, its L3) let go on a thread, never as the test's frame
+    ends on the loop. Why: dropped there it was freed in one turn of the test's own task, no frame of ours on the
+    stack: 0.33-1.16 s of loop-thread CPU, past the loop gate's 0.25 s (faulthandler at the stall, 2026-12-09)."""
+    await emptied_off_loop([held])
+
+
 async def _heard_while_waiting(world: _World, keys: int) -> None:
     for start in range(0, keys, 100_000):
         rows = [(_LOAD_STATES[(start + geo) % 10], 3_000_000 + start + geo, 7) for geo in range(100_000)]
@@ -3687,12 +3695,12 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
     assert _held_gauge() <= 100_000
 
     # the hub's record confirming the load's file: L3 holds the load (its states cleared, its rows written)
-    def landed() -> None:
+    def landed(l3: _L3) -> None:
         for state in _LOAD_STATES:
-            world.l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", [state])  # noqa: S608
-        world.l3.put(_RESET, [(state, 2_000_000, 1) for state in _LOAD_STATES])
+            l3.db.execute(f"DELETE FROM {_RESET} WHERE state = ?", [state])  # noqa: S608
+        l3.put(_RESET, [(state, 2_000_000, 1) for state in _LOAD_STATES])
 
-    await asyncio.to_thread(landed)
+    await asyncio.to_thread(landed, world.l3)
     world.log.clear(_RESET, [{"state": state} for state in _LOAD_STATES], file)
     world.lock.commit(*(f"state:{state}" for state in _LOAD_STATES))
     for _ in range(20):
@@ -3705,6 +3713,9 @@ async def test_the_held_cap_counts_only_keys_heard_after_a_wait_began_never_the_
     assert await asyncio.to_thread(world.same, _RESET)
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
+    held = [world]
+    del world
+    await _released(held)
 
 
 async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(_volume: Path) -> None:
@@ -3718,6 +3729,9 @@ async def test_keys_heard_after_a_wait_began_past_the_held_cap_still_trip_it(_vo
     assert "held_past_cap" in world.follower.status().waiting_for_full[_RESET], world.follower.status()
     assert world.l3.statements[_RESET] == 0
     world.follower.stop()
+    held = [world]
+    del world
+    await _released(held)
 
 
 async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_replicas_recovery_never_takes_its_pin(
