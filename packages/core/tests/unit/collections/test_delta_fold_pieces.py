@@ -31,6 +31,7 @@ import pytest
 pa = pytest.importorskip("pyarrow")
 pytest.importorskip("duckdb")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 import numpy as np  # noqa: E402
 
 from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
@@ -164,8 +165,21 @@ def _delta(
 def _asked(root: Path, file: str, token: str) -> tuple[Any, ...]:
     """a fold round with one share of the state, asked by a copy (folded whatever its share of its part)."""
     share = (_TABLE, _SCOPE, file, token, (root / file).stat().st_size)
-    answer = fold_round(
-        str(root), 1, (_FOLDED.plain(),), (), (share,), (), (), (), (), "keep", None, (), forced=((_TABLE, (_SCOPE,)),)
+    answer: tuple[Any, ...] = as_the_pool(
+        fold_round,
+        str(root),
+        1,
+        (_FOLDED.plain(),),
+        (),
+        (share,),
+        (),
+        (),
+        (),
+        (),
+        "keep",
+        None,
+        (),
+        ((_TABLE, (_SCOPE,)),),
     )
     assert answer[3] == "folded", answer
     return answer
@@ -442,7 +456,7 @@ def test_a_recovery_that_cannot_publish_unlinks_only_the_files_it_wrote(
 
     monkeypatch.setattr(delta_fold, "publish_full_manifest", refused)
 
-    answer = recovery_round(str(tmp_path), 1, _FOLDED.plain(), file, "inc:2", (), (), "keep", None, ())
+    answer = as_the_pool(recovery_round, str(tmp_path), 1, _FOLDED.plain(), file, "inc:2", (), (), "keep", None, ())
 
     assert answer[0] == "stale"
     missing = [name for name in before.own_files() if not (tmp_path / name).exists()]
@@ -457,7 +471,8 @@ def test_a_copy_s_ask_to_cut_a_pieces_2_part_by_run_is_answered_cut_already(
     _caps(monkeypatch, _CAP)
     before = _seed(tmp_path, range(1, 41))
 
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(tmp_path),
         1,
         (_FOLDED.plain(),),
@@ -470,7 +485,9 @@ def test_a_copy_s_ask_to_cut_a_pieces_2_part_by_run_is_answered_cut_already(
         "keep",
         None,
         (),
-        ranging=((_TABLE, (_SCOPE,)),),
+        (),
+        (),
+        ((_TABLE, (_SCOPE,)),),
     )
 
     assert list(answer[4]) == [(_TABLE, _SCOPE, "cut", before.rows)]
@@ -499,7 +516,8 @@ def test_a_reset_on_a_state_stored_as_pieces_reads_no_piece_and_publishes_exactl
     )
     volume = _Volume(monkeypatch, tmp_path)
 
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(tmp_path),
         1,
         (_FOLDED.plain(),),
@@ -512,7 +530,7 @@ def test_a_reset_on_a_state_stored_as_pieces_reads_no_piece_and_publishes_exactl
         "keep",
         None,
         (),
-        forced=((_TABLE, (_SCOPE,)),),
+        ((_TABLE, (_SCOPE,)),),
     )
 
     assert answer[3] == "folded", answer

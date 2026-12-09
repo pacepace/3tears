@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from threetears.core.shared_arrow import JobContext, SharedArrowPool, SharedArrowStore, _rss_anon_kib
+from threetears.core.process_memory import rss_anon_kib
+from threetears.core.shared_arrow import JobContext, SharedArrowPool, SharedArrowStore
 
 _KIB = 1 << 10
 
@@ -69,16 +70,16 @@ def test_the_parse_reads_rss_anon_where_it_lies() -> None:
     """Flips if the in-place parse misreads the field: its KiB, never a neighbour's, from a buffer longer than what
     was read (the rest of it a past read's bytes)."""
     buffer = bytearray(_STATUS) + b"RssAnon:\t 999 kB\n"
-    assert _rss_anon_kib(buffer, len(_STATUS)) == 125684
-    assert _rss_anon_kib(b"RssAnon:0 kB\n", 13) == 0
+    assert rss_anon_kib(buffer, len(_STATUS)) == 125684
+    assert rss_anon_kib(b"RssAnon:0 kB\n", 13) == 0
 
 
 def test_the_parse_finds_nothing_where_the_field_is_absent() -> None:
     """Flips if a status file with no ``RssAnon`` (a kernel before 4.5), or none in what was read, gives a figure."""
     without = _STATUS.replace(b"RssAnon:", b"RssAnox:")
-    assert _rss_anon_kib(without, len(without)) is None
-    assert _rss_anon_kib(_STATUS, _STATUS.index(b"RssAnon:")) is None
-    assert _rss_anon_kib(b"", 0) is None
+    assert rss_anon_kib(without, len(without)) is None
+    assert rss_anon_kib(_STATUS, _STATUS.index(b"RssAnon:")) is None
+    assert rss_anon_kib(b"", 0) is None
 
 
 def test_the_parse_gives_nothing_for_a_field_cut_at_the_buffer_s_edge() -> None:
@@ -86,8 +87,8 @@ def test_the_parse_gives_nothing_for_a_field_cut_at_the_buffer_s_edge() -> None:
     edge (more may follow past it, so they are no figure), or nothing after its name."""
     at = _STATUS.index(b"RssAnon:")
     digits_end = _STATUS.index(b" kB", at)
-    assert _rss_anon_kib(_STATUS, at + 4) is None
-    assert _rss_anon_kib(_STATUS, at + len(b"RssAnon:")) is None
-    assert _rss_anon_kib(_STATUS, digits_end - 2) is None
-    assert _rss_anon_kib(_STATUS, digits_end) is None
-    assert _rss_anon_kib(_STATUS, digits_end + 1) == 125684
+    assert rss_anon_kib(_STATUS, at + 4) is None
+    assert rss_anon_kib(_STATUS, at + len(b"RssAnon:")) is None
+    assert rss_anon_kib(_STATUS, digits_end - 2) is None
+    assert rss_anon_kib(_STATUS, digits_end) is None
+    assert rss_anon_kib(_STATUS, digits_end + 1) == 125684

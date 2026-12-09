@@ -29,6 +29,7 @@ pa = pytest.importorskip("pyarrow")
 pc = pytest.importorskip("pyarrow.compute")
 pytest.importorskip("duckdb")
 
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 import numpy as np  # noqa: E402
 
 from threetears.core.collections import delta_fold, full_pieces, run_pieces  # noqa: E402
@@ -255,7 +256,8 @@ def _delta(
 def _asked(root: Path, file: str, token: str) -> None:
     """a fold round with one share of the state, asked by a copy (folded whatever its share of its part)."""
     share = (_TABLE, _SCOPE, file, token, (root / file).stat().st_size)
-    answer = fold_round(
+    answer = as_the_pool(
+        fold_round,
         str(root),
         1,
         (_folded().plain(),),
@@ -268,7 +270,7 @@ def _asked(root: Path, file: str, token: str) -> None:
         "keep",
         None,
         (),
-        forced=((_TABLE, (_SCOPE,)),),
+        ((_TABLE, (_SCOPE,)),),
     )
     assert answer[3] == "folded", answer
 

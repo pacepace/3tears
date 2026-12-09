@@ -30,7 +30,7 @@ duckdb = pytest.importorskip("duckdb")
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 import threetears.core.collections.copy_key_work as copy_key_work  # noqa: E402
 import threetears.core.collections.copy_rail as copy_rail  # noqa: E402
-from packages.core.tests.copy_workers_support import COPY_WORKERS  # noqa: E402
+from packages.core.tests.copy_workers_support import COPY_WORKERS, as_the_pool  # noqa: E402
 from threetears.core.cache.duckdb_binds import run_bound  # noqa: E402
 from threetears.core.collections import CollectionRegistry  # noqa: E402
 from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
@@ -504,9 +504,10 @@ def _answer_bytes(volume: Path, store: SharedArrowStore, count: int) -> int:
     name = write_delta_file(volume, delta, f"size-{count}")
     keys = pa.table({"state": pa.array(["VA"] * count, pa.string()), "geo_id": pa.array([str(g) for g in geos])})
     pairs = pa.table({"__epoch": pa.array(["inc:2"] * count, pa.string()), "__at": pa.array(geos, pa.int64())})
-    plan = epoch_plan_job(ipc_bytes(pairs), count)
+    plan = as_the_pool(epoch_plan_job, ipc_bytes(pairs), count)
     slot = merged_slot_plain(store.reserve_pieces(MERGED_PIECE_BYTES))
-    answer = merged_job(
+    answer = as_the_pool(
+        merged_job,
         _KEYED,
         key,
         frozenset(),
@@ -517,7 +518,10 @@ def _answer_bytes(volume: Path, store: SharedArrowStore, count: int) -> int:
         (),
         str(volume),
         b"",
-        staging=(slot, _PAGE, None, b"", None),
+        None,
+        b"",
+        b"",
+        (slot, _PAGE, None, b"", None),
     )
     segment = store.claim(merged_slot_of(slot))
     assert segment is not None
@@ -604,7 +608,7 @@ async def _staged_notes(shared: SharedCopy, volume: Path, label: str, geos: Sequ
     pairs = pa.table(
         {"__epoch": pa.array(["inc:9"] * count, pa.string()), "__at": pa.array(list(range(count)), pa.int64())}
     )
-    plan = epoch_plan_job(ipc_bytes(pairs), count)
+    plan = as_the_pool(epoch_plan_job, ipc_bytes(pairs), count)
     lease = await asyncio.to_thread(shared.copy.merged_rows_version)
     slot = await asyncio.to_thread(shared.copy.merged_rows_slot)
     try:

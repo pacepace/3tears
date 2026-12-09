@@ -65,6 +65,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from collections.abc import Mapping
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Final
 
@@ -78,6 +79,7 @@ from threetears.core.collections.cut_claims import (
     reaches,
 )
 from threetears.core.coordination.lease import LeaseHolding
+from threetears.core.frozen_state import hashed_map, with_entry, without_entry
 from threetears.nats.errors import KvConfigMismatch
 from threetears.nats.kv_watch import KvKeyUpdate, KvPrefixWatching
 from threetears.observe import contain, get_logger
@@ -320,16 +322,17 @@ class LandedFollow:
         self._note_prefix = notes.lease.stored_key(".".join((notes.prefix, *segments))) + "."
         self._own = claims.lease.pod_id
         # keys and small values only: the highest note heard per cut, the last claim message seen per cut, and per cut
-        # skipped the position the skip wanted (one per cut, so all three grow with the sets' cuts, never with time)
-        self._heard: dict[CutKey, int] = {}
-        self._seen: dict[CutKey, _Seen] = {}
-        self._skipped: dict[CutKey, CutPosition] = {}
+        # skipped the position the skip wanted (one per cut, so all three grow with the sets' cuts, never with time).
+        # Each a read-only snapshot replaced whole (threetears.core.frozen_state); a HashedMap, as they grow with cuts
+        self._heard: Mapping[CutKey, int] = hashed_map()
+        self._seen: Mapping[CutKey, _Seen] = hashed_map()
+        self._skipped: Mapping[CutKey, CutPosition] = hashed_map()
         # the cuts being settled (their claim's end read against what was wanted), and those whose claim may have ended
         # meanwhile
-        self._busy: set[CutKey] = set()
-        self._recheck: set[CutKey] = set()
-        self._tasks: set[asyncio.Task[None]] = set()
-        self._caught_up: set[str] = set()
+        self._busy: frozenset[CutKey] = frozenset()
+        self._recheck: frozenset[CutKey] = frozenset()
+        self._tasks: frozenset[asyncio.Task[None]] = frozenset()
+        self._caught_up: frozenset[str] = frozenset()
         self._running = False
         # hooked at construction, not in run(), so a skip pushed before run() is recorded (settled at the catch-up)
         self._unhook = claims.on_outcome(self._claimed)
@@ -397,7 +400,7 @@ class LandedFollow:
             raise ended.exceptions[0] from None
         finally:
             self._running = False
-            self._caught_up = set()
+            self._caught_up = frozenset()
             tasks = tuple(self._tasks)
             for task in tasks:
                 task.cancel()
@@ -448,7 +451,7 @@ class LandedFollow:
                             if replayed is not None:
                                 await self._gone_unseen(prefix, replayed, heard)
                                 replayed = None
-                            self._caught_up.add(prefix)
+                            self._caught_up = self._caught_up | {prefix}
                             if prefix == self._claim_prefix:
                                 self._skips_unseen()
                             continue
@@ -463,14 +466,14 @@ class LandedFollow:
             # prawduct:allow prawduct/broad-except -- a watch that fails with the connection lost resumes on the
             # reconnect; any other failure is raised, ending run()
             except Exception as exc:  # noqa: BLE001
-                self._caught_up.discard(prefix)
+                self._caught_up = self._caught_up - {prefix}
                 if reconnect is None or not _resumable(bucket, reconnect):
                     raise
                 contain(exc, log=log, what=_RESUMING, extra={"sets": self._sets, "prefix": prefix})
                 await asyncio.wait({reconnect})
                 continue
             # the watch ended on its own, which a prefix watch never does while its connection lives
-            self._caught_up.discard(prefix)
+            self._caught_up = self._caught_up - {prefix}
             if reconnect is None or not _resumable(bucket, reconnect):
                 raise RuntimeError(f"landed follow: the watch of {prefix!r} ended while its connection lives")
             log.warning(_RESUMING, extra={"extra_data": {"sets": self._sets, "prefix": prefix}})
@@ -531,7 +534,7 @@ class LandedFollow:
                 extra={"set": cut.set_name, "cut": cut.cut, "version": version},
             )
             return
-        self._heard[cut] = version
+        self._heard = with_entry(self._heard, cut, version)
 
     async def _on_claim(self, cut: CutKey, update: KvKeyUpdate) -> None:
         """a claim message: a renewal (the same holding) or a new holder is only recorded; a removal of another
@@ -539,9 +542,9 @@ class LandedFollow:
         before = self._seen.get(cut)
         if update.value is not None:
             holding = LeaseHolding.of(update.value)
-            self._seen[cut] = update.value if holding is None else holding
+            self._seen = with_entry(self._seen, cut, update.value if holding is None else holding)
             return
-        self._seen[cut] = None
+        self._seen = with_entry(self._seen, cut, None)
         if before is None or cut not in self._skipped:
             return
         if isinstance(before, LeaseHolding) and before.holder == self._own:
@@ -558,9 +561,9 @@ class LandedFollow:
         if not self.follows(cut.set_name):
             return
         if outcome.outcome is not Outcome.HELD_ELSEWHERE or outcome.wanted is None:
-            self._skipped.pop(cut, None)
+            self._skipped = without_entry(self._skipped, cut)
             return
-        self._skipped[cut] = outcome.wanted
+        self._skipped = with_entry(self._skipped, cut, outcome.wanted)
         if self._seen.get(cut) is None:
             # the follow has not seen the holding that was skipped (its message is still on the way, or it ended
             # before this claim's answer arrived): its key is read once
@@ -572,12 +575,22 @@ class LandedFollow:
         if not self._running:
             return
         if cut in self._busy:
-            self._recheck.add(cut)
+            self._recheck = self._recheck | {cut}
             return
-        self._busy.add(cut)
+        self._busy = self._busy | {cut}
         task = asyncio.create_task(self._settle(cut, check), name=f"landed-follow:{cut.set_name}/{cut.cut}")
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        self._tasks = self._tasks | {task}
+        task.add_done_callback(self._settled)
+
+    def _settled(self, task: asyncio.Task[None]) -> None:
+        """forget a settling task once it is done.
+
+        :param task: the task
+        :ptype task: asyncio.Task[None]
+        :return: nothing
+        :rtype: None
+        """
+        self._tasks = self._tasks - {task}
 
     async def _settle(self, cut: CutKey, check: bool) -> None:
         """a skipped cut whose claim ended (or may have): handed back to the consumer (``reclaim``) unless the holder
@@ -594,7 +607,7 @@ class LandedFollow:
             if self._skipped.get(cut) is not wanted:
                 # the consumer's own pass claimed the cut meanwhile (held it, or skipped it again): its outcome rules
                 return
-            del self._skipped[cut]
+            self._skipped = without_entry(self._skipped, cut)
             if landed:
                 # the holder landed it: the note's own push runs ``landed``, nothing is handed back
                 return
@@ -617,9 +630,9 @@ class LandedFollow:
                 extra={"set": cut.set_name, "cut": cut.cut},
             )
         finally:
-            self._busy.discard(cut)
+            self._busy = self._busy - {cut}
             if cut in self._recheck:
-                self._recheck.discard(cut)
+                self._recheck = self._recheck - {cut}
                 if cut in self._skipped:
                     self._start(cut, check=True)
 

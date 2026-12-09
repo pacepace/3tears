@@ -94,6 +94,7 @@ __all__ = [
     "job_running",
     "register_duckdb",
     "register_holder",
+    "rss_anon_kib",
     "start_memory_report",
     "unregister_duckdb",
     "unregister_holders",
@@ -120,6 +121,10 @@ _STATUS_FIELDS: Final = (
     ("RssFile:", "file_mapped"),
     ("RssShmem:", "shared_memory"),
 )
+
+#: the ``/proc/self/status`` field that is the process's private memory, in KiB, as bytes for the in-place parse
+#: (:func:`rss_anon_kib`)
+_RSS_ANON_BYTES: Final = b"RssAnon:"
 
 #: the ``/proc/self/smaps_rollup`` fields read, and the bucket each is
 _ROLLUP_FIELDS: Final = (("Pss:", "proportional"), ("Pss_Shmem:", "proportional_shared_memory"))
@@ -214,6 +219,35 @@ def _fields(text: str, wanted: tuple[tuple[str, str], ...]) -> tuple[tuple[str, 
                 seen = (*seen, (bucket, int(line.split()[1]) * 1024))
                 break
     return seen
+
+
+def rss_anon_kib(status: bytes | bytearray, length: int) -> int | None:
+    """the ``RssAnon`` figure in the first ``length`` bytes of a status file's text, parsed where it lies: no line, no
+    slice, no string made: a shared Arrow worker's memory sampler reads it every 20 ms while a job runs, and a worker
+    tracing a job's allocations counts what the read makes (:mod:`threetears.core.shared_arrow`).
+
+    :param status: the status file's bytes, as read
+    :ptype status: bytes | bytearray
+    :param length: how many of them were read
+    :ptype length: int
+    :return: KiB; None when the field is not there, or its digits run to ``length`` (it may go on past what was read)
+    :rtype: int | None
+    """
+    at = status.find(_RSS_ANON_BYTES, 0, length)
+    if at < 0:
+        return None
+    index = at + len(_RSS_ANON_BYTES)
+    while index < length and status[index] in b" \t":
+        index += 1
+    kib = 0
+    digits = 0
+    while index < length and 0x30 <= status[index] <= 0x39:
+        kib = kib * 10 + status[index] - 0x30
+        digits += 1
+        index += 1
+    if digits == 0 or index >= length:
+        return None
+    return kib
 
 
 class _Cursor(Protocol):
