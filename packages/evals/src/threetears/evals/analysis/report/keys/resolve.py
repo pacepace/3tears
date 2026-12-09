@@ -170,18 +170,42 @@ def _slot_name(slot: _Slot) -> str:
     return slot.spelling if isinstance(slot, _Word) else slot.name
 
 
+def _first_words() -> tuple[dict[str, tuple[int, ...]], tuple[int, ...], tuple[int, ...]]:
+    """Each family's place in :data:`_FAMILIES` by the word it begins with, every length such a word has, and the
+    places of the families that begin with no word."""
+    places: dict[str, list[int]] = {}
+    unworded: list[int] = []
+    for place, family in enumerate(_FAMILIES):
+        first = family.slots[0]
+        if isinstance(first, _Word):
+            places.setdefault(first.spelling, []).append(place)
+        else:
+            unworded.append(place)
+    by_word = {word: tuple(held) for word, held in places.items()}
+    return by_word, tuple(sorted({len(word) for word in by_word})), tuple(unworded)
+
+
+#: The families by their first word (:func:`_first_words`): a path is walked only through the families whose first word
+#: it begins with, found by its own beginnings rather than by asking every family.
+_BY_FIRST_WORD, _FIRST_WORD_LENGTHS, _UNWORDED = _first_words()
+
+
 def _readings(path: str, report_input: ReportInput) -> tuple[list[_Reading], _Stop]:
     found: list[_Reading] = []
     stop = _Stop()
     offered = _input_cache(report_input).offered
-    for family in _FAMILIES:
-        first = family.slots[0]
-        if isinstance(first, _Word) and not path.startswith(first.spelling):
-            # A family whose first word the path does not begin with stops at its start, where no refusal reads what
-            # it expected (:func:`_one_reading` names every beginning there), so it is passed over unwalked.
+    beginnings = (path[:length] for length in _FIRST_WORD_LENGTHS if length <= len(path))
+    places = sorted((*_UNWORDED, *(place for beginning in beginnings for place in _BY_FIRST_WORD.get(beginning, ()))))
+    # A family whose first word the path does not begin with stops at its start, where no refusal reads what it
+    # expected (:func:`_one_reading` names every beginning there), so it is passed over unwalked: the first one passed
+    # over, in the families' order, marks the start as reached.
+    passed_over = next((at for at, place in enumerate(places) if place != at), len(places))
+    for place in places:
+        if place > passed_over:
             stop.at = max(stop.at, 0)
-            continue
-        _walk(path, 0, family, family.slots, (), report_input, offered, found, stop)
+        _walk(path, 0, _FAMILIES[place], _FAMILIES[place].slots, (), report_input, offered, found, stop)
+    if passed_over < len(_FAMILIES):
+        stop.at = max(stop.at, 0)
     return found, stop
 
 

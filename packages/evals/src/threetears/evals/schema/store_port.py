@@ -621,10 +621,12 @@ def copy_json(value: Any) -> Any:
     :return: The copy.
     """
     kind = type(value)
+    # A scalar member is shared where it is met, with no call: most of a document's values are scalars, so a call for
+    # each is most of what copying many documents costs.
     if kind is dict:
-        return {key: copy_json(item) for key, item in value.items()}
+        return {key: item if type(item) in _SHARED_SCALARS else copy_json(item) for key, item in value.items()}
     if kind is list:
-        return [copy_json(item) for item in value]
+        return [item if type(item) in _SHARED_SCALARS else copy_json(item) for item in value]
     if kind in _SHARED_SCALARS:
         return value
     return copy.deepcopy(value)
