@@ -1159,6 +1159,39 @@ def _before_reset(token: str, at: str) -> bool:
     return mine[1] < reset[1]
 
 
+def _through_reset(token: str, at: str) -> bool:
+    """whether a commit at ``token`` is folded with the reset at ``at`` while a recovery waits its turn behind it
+    (:meth:`DeltaFolds._reset_ahead`): the reset's own commit, or one of its incarnation counted before it. One of
+    another incarnation, or a token that does not parse, may be past the reset: it waits for the recovery.
+
+    :param token: the commit's generation
+    :ptype token: str
+    :param at: the reset's own generation
+    :ptype at: str
+    :return: whether the round folds it with the reset
+    :rtype: bool
+    """
+    mine, reset = split_generation_token(token), split_generation_token(at)
+    return mine is not None and reset is not None and mine[0] == reset[0] and mine[1] <= reset[1]
+
+
+def _waits_behind(behind: Mapping[str, str], table: str, token: str) -> bool:
+    """whether ``table``'s commit at ``token`` waits for the recovery that waits behind the table's reset (``behind``,
+    :meth:`DeltaFolds._behind_resets`): past the reset, so never folded by the round that folds the reset.
+
+    :param behind: each table waiting behind its reset, and the reset's token
+    :ptype behind: Mapping[str, str]
+    :param table: the commit's table
+    :ptype table: str
+    :param token: the commit's generation
+    :ptype token: str
+    :return: whether it waits
+    :rtype: bool
+    """
+    at = behind.get(table)
+    return at is not None and not _through_reset(token, at)
+
+
 async def _no_pages() -> AsyncIterator[Any]:
     """no page: the rows of a table published empty."""
     return
@@ -1332,6 +1365,19 @@ class DeltaFolds:
         #: beside :attr:`_empty_at`, the table's asks (:attr:`_asked`) as its reset was applied: a reset folded from its
         #: own file ends the recovery owed of it only when nothing was asked of the table since (:meth:`_held_whole`)
         self._reset_asked: Mapping[str, int] = MappingProxyType({})
+        #: each table's newest reset by this writer that the fold applies from its own file (:meth:`_fresh_fulls`), as
+        #: (its token, its file): while the file is told and not folded, a recovery of the table waits its turn behind
+        #: it (:meth:`_reset_ahead`); once folded, no recovery reads the file (its rows are in the full, and its clear of
+        #: the whole table is no prefix to read from L3). One a table, replaced by the table's next reset
+        self._resets: Mapping[str, tuple[str, str]] = MappingProxyType({})
+        #: each table whose recovery :meth:`_recoveries` left waiting behind its reset, and the reset's token: until the
+        #: reset is folded, a round folds the table's commits through the reset alone (:meth:`_behind_resets`). A
+        #: read-only snapshot replaced whole by the owner
+        self._behind: Mapping[str, str] = MappingProxyType({})
+        #: whether a recovery was left waiting behind a reset since the last round began: the round runs now to fold
+        #: it, the recovery right after it (:meth:`_owned_rounds`). Set by :meth:`_recoveries`, cleared when a round is
+        #: taken, so a round that cannot fold the reset (a later writer's full) is never run again for it alone
+        self._reset_round = False
         #: tables whose epoch log was lost, by why: recovered by key (decision 28) before any round folds them
         self._recover: Mapping[str, _OwedRecovery] = MappingProxyType({})
         #: each table's delta files lost (missing or unreadable) that decision 29 handed to a recovery, onto the epoch
@@ -2598,6 +2644,63 @@ class DeltaFolds:
         held = current.tables.get(table) if current is not None else None
         return held is not None and not _before_reset(held.version, at)
 
+    def _reset_file_told(self, table: str, at: str) -> str | None:
+        """the delta file this writer's own reset of ``table`` at ``at`` was told with, while it is not folded: queued,
+        in the round running, or a share not folded.
+
+        :param table: the table reset
+        :ptype table: str
+        :param at: the reset's own generation
+        :ptype at: str
+        :return: the file, under the root; None when none is told at ``at``
+        :rtype: str | None
+        """
+        for name, file, token in (*self._queued, *self._taken):
+            if name == table and token == at:
+                return file
+        return next((share[2] for share in self._pending if share[0] == table and share[3] == at), None)
+
+    def _reset_ahead(self, table: str) -> str | None:
+        """the token of this writer's own reset of ``table`` whose file is told and not folded yet (:attr:`_resets`): a
+        recovery of the table waits its turn behind it.
+
+        THE OWNER'S RULING (2026-12-09): a recovery that would meet a reset whose file is told but not yet applied does
+        not run until the reset has been applied from its file (the one route that applies a reset: the fold round),
+        then recovers from there. It never reads under the clear, never reads the table whole from L3, and never
+        applies the reset itself. Ordering, not a timer: the recovery stays owed, and the rounds loop that folds the
+        reset runs it right after (:meth:`_owned_rounds`). WHY: a recovery reads every delta file the full does not
+        cover, and the reset's file is one; its clear of the whole table read as an empty prefix of L3 failed every try
+        (``ValueError: a key batch names at least one key column``), when a lost file was asked after the reset, or the
+        log was lost before the reset was folded.
+
+        :param table: the table
+        :ptype table: str
+        :return: the reset's token, or None when no reset of the table waits to be folded
+        :rtype: str | None
+        """
+        held = self._resets.get(table)
+        if held is None:
+            return None
+        at, file = held
+        return at if self._reset_file_told(table, at) == file else None
+
+    def _behind_resets(self) -> Mapping[str, str]:
+        """each table whose owed recovery waits behind its reset still told and not folded (:attr:`_behind`,
+        :meth:`_reset_ahead`), and the reset's token: the round folds its commits through the reset alone
+        (:func:`_through_reset`), the rest kept for the recovery. A table no longer waiting is let go here.
+
+        :return: table -> the reset's token
+        :rtype: Mapping[str, str]
+        """
+        self._behind = MappingProxyType(
+            {
+                name: at
+                for name, at in self._behind.items()
+                if name in self._recover and name not in self._fresh and self._reset_ahead(name) == at
+            }
+        )
+        return self._behind
+
     def _published_one(self, table: str) -> None:
         """count a rebuild's or a recovery's publish, and name it to the :meth:`start` running.
 
@@ -2762,11 +2865,16 @@ class DeltaFolds:
                 self._drain()
                 if self._relearning:
                     continue
-            if (
-                not self._queued
-                and not self._due_left
-                and not ((self._forced or self._ranging) and self._term is not None)
-            ):
+            # a table whose recovery waits its turn behind its reset (owner's ruling 2026-12-09, _reset_ahead): this
+            # round folds its commits through the reset alone; its commits after the reset, and copies' asks of it, wait
+            # for the recovery the loop's next recheck runs. Only what may fold starts a round, so held work never
+            # loops it; the recovery left waiting starts one (_reset_round), once
+            behind = self._behind_resets()
+            ready = self._reset_round or any(not _waits_behind(behind, name, token) for name, _, token in self._queued)
+            asked_now = any(name not in behind for name in self._forced) or any(
+                name not in behind for name, _ in self._ranging
+            )
+            if not ready and not self._due_left and not (asked_now and self._term is not None):
                 if self._marked and self._reader is not None and not self._recheck_waiting:
                     continue  # a table marked fresh during that rebuild is rebuilt now, not at the next commit
                 if self._quiet_due and self._reader is not None:
@@ -2789,13 +2897,28 @@ class DeltaFolds:
             # rewrote lsf_projections' 51 states, 473 s (an ask the full already answered, now left out:
             # _unmet_asks), and published at 03:28:22. Asks posted during an asked round join the ordinary round after
             # it (it starts first, and its publish is the sooner of the two)
-            asked_round = bool(self._forced) and not self._due_left
-            taken, self._queued = self._queued, ()
-            forced, self._forced = self._forced, MappingProxyType({})
-            ranging, self._ranging = (frozenset(), self._ranging) if asked_round else (self._ranging, frozenset())
+            self._reset_round = False
+            held_asks = MappingProxyType({name: asks for name, asks in self._forced.items() if name in behind})
+            held_ranging = frozenset(item for item in self._ranging if item[0] in behind)
+            asked_round = any(name not in behind for name in self._forced) and not self._due_left
+            taken = tuple(item for item in self._queued if not _waits_behind(behind, item[0], item[2]))
+            self._queued = tuple(item for item in self._queued if _waits_behind(behind, item[0], item[2]))
+            forced = MappingProxyType({name: asks for name, asks in self._forced.items() if name not in behind})
+            self._forced = held_asks
+            ranging, self._ranging = (
+                (frozenset(), self._ranging) if asked_round else (self._ranging - held_ranging, held_ranging)
+            )
             self._ranging_taken = ranging
             self._taken = tuple(taken)
             pending = self._pending
+            # the shares a table waiting behind its reset holds past it stay unfolded, listed open, as its queued
+            # commits past it do (decision 53: no full claims a file it does not hold)
+            held_shares = tuple(share for share in pending if _waits_behind(behind, share[0], share[3]))
+            waiting: dict[str, set[str]] = {}
+            for name, file, _ in self._queued:
+                waiting.setdefault(name, set()).add(file)
+            for share in held_shares:
+                waiting.setdefault(share[0], set()).add(share[2])
             term = self._term
             assert term is not None  # noqa: S101 -- set by the commit that queued the files
             self._round_term = term
@@ -2807,14 +2930,18 @@ class DeltaFolds:
                     term,
                     self._plain_tables,
                     tuple(taken),
-                    self._pending,
+                    tuple(share for share in pending if not _waits_behind(behind, share[0], share[3])),
                     self._reused,
                     self._doomed,
                     OWN_DELTA_SAVES.orphans,
-                    tuple(sorted(set(self._fresh) | set(self._recover))),
+                    # a table waiting behind its reset is folded through it (its commits past it held above)
+                    tuple(sorted((set(self._fresh) | set(self._recover)) - set(behind))),
                     self.retention,
                     self._folded_below(),
-                    tuple((name, tuple(sorted(self._outside_round(name)))) for name in sorted(self.tables)),
+                    tuple(
+                        (name, tuple(sorted(self._outside_round(name) | waiting.get(name, set()))))
+                        for name in sorted(self.tables)
+                    ),
                     tuple((name, tuple(sorted(asks))) for name, asks in sorted(forced.items())),
                     # read before the round publishes: a copy that pins after this read judges its manifest itself
                     # (CopyFollower._taken_full), so no round sweeps a part a pinned read still needs
@@ -2882,11 +3009,13 @@ class DeltaFolds:
             self._answered_ranging(ranging, answer[3], answer[4])
             self._took(answer, asked_round=asked_round)
             # after an asked round, the ordinary round of what it left; after an ordinary round, asks come first again.
-            # A round that published nothing (stale, no full) leaves nothing to fold after it
+            # A round that published nothing (stale, no full) leaves nothing to fold after it. Shares held behind a
+            # reset are no round's to fold: they wait for the recovery
             if asked_round:
                 self._due_left = answer[3] in {"folded", "nothing_due"} and bool(self._pending)
             else:
                 self._due_left = False
+            self._pending = (*self._pending, *held_shares)
             self._quiet_due = True
             # each folded file's epoch, as told: what every copy must be past before it goes (decision 54)
             self._doom((), {file: token for _, file, token in taken} | {share[2]: share[3] for share in pending})
@@ -3830,6 +3959,11 @@ class DeltaFolds:
                         self._fresh = without_entry(self._fresh, name)
                         self._empty_at = without_entry(self._empty_at, name)
                         self._reset_asked = without_entry(self._reset_asked, name)
+                    # a recovery owed now or later waits its turn behind the reset's file until a round folds it, and
+                    # then never reads it (owner's ruling 2026-12-09, _reset_ahead). Already folded, its file is not
+                    # known here: one kept from an earlier reset of the table is never read either, its rows held too
+                    if (told := self._reset_file_told(name, at)) is not None:
+                        self._resets = with_entry(self._resets, name, (at, told))
                     _REBUILDS.labels(table=name, why=why, outcome="from_file").inc()
                     log.info(
                         "a table this writer reset is folded from the reset's own delta file: nothing rebuilt",
@@ -4415,6 +4549,22 @@ class DeltaFolds:
                     extra={"extra_data": {"term": term, "manifest": current.name, "table": name}},
                 )
                 return failed
+            at = self._reset_ahead(name)
+            if at is not None and _one_incarnation(current.tables[name].version, at):
+                # the owner's ruling (2026-12-09, _reset_ahead): the recovery waits its turn behind the reset told and
+                # not folded. It stays owed and the recheck with it; the round runs now and folds the table's commits
+                # through the reset alone (_owned_rounds), and the loop's next recheck recovers from there. Only a reset
+                # of the full's incarnation: a round never folds across incarnations, so one of another would wait for
+                # ever (left as before: the recovery reads its file and fails, retried after its wait)
+                self._recheck = True
+                self._reset_round = True
+                self._behind = with_entry(self._behind, name, at)
+                log.info(
+                    "a recovery waits its turn behind the table's reset, told and not folded: the round folds the "
+                    "reset from its file first",
+                    extra={"extra_data": {"table": name, "why": why, "reset": at}},
+                )
+                continue
             try:
                 await self._recover_table(reader, name, owed, term)
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a recovery never fails a write: logged, counted, retried after the recheck's wait
@@ -4498,11 +4648,17 @@ class DeltaFolds:
             self._recover = without_entry(self._recover, name)
             return
         leftovers, skipped = await asyncio.to_thread(_leftover_delta_files, self.root, name, known)
+        # the table's reset applied from its own file is never read (owner's ruling 2026-12-09, _reset_ahead): the
+        # recovery waited for the round to fold it, so its rows are in the full, and its clear of the whole table is no
+        # prefix to read from L3. Left on the volume uncovered while its write is open, it is a leftover still. One still
+        # told (a reset of another incarnation than the full's, which no round folds) is read as before, and fails loudly
+        reset = self._resets.get(name) if self._reset_ahead(name) is None else None
+        read = [left for left in leftovers if left not in lost and (reset is None or left != reset[1])]
         # the recovery's own files beside the fulls: the keys reached, the notes' keys, the rows read; never held whole
         work = f"{_REBUILD_DIR}/{name}/{uuid.uuid7().hex}"
         try:
             file, rows, markers, named, replaced, keyed = await self._recovery_delta(
-                reader, table, work, [left for left in leftovers if left not in lost], lost, term
+                reader, table, work, read, lost, term
             )
         finally:
             await asyncio.to_thread(_unlink_work, self.root, work)

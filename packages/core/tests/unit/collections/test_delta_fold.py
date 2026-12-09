@@ -3162,6 +3162,107 @@ async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_eve
     await folds.close()
 
 
+# --- a recovery waits its turn behind a reset told and not yet folded (owner's ruling, 2026-12-09) ------------------
+# A recovery reads every delta file the full does not cover; a reset's file told but not folded is one, and its clear
+# of the whole table read as an empty prefix of L3 failed the recovery (ValueError: a key batch names at least one key
+# column). The recovery waits until the round has applied the reset from its file, then recovers from there.
+
+
+_RESET_ROWS = _votes("NC", range(4), 8)
+
+
+async def _reset_told(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, l3_rows: Sequence[Mapping[str, Any]]
+) -> tuple[_Writer, _KeyedL3, _Generations, _Log]:
+    """a running writer that folded TX's and GA's commits (inc:1, inc:2), then was told its own reset of votes (inc:3,
+    its file the clear and then NC's rows) and started it fresh at its token: nothing of the reset folded yet. L3 holds
+    ``l3_rows``, what it holds once every commit of the test has landed. Every whole read of L3 fails the test."""
+    _no_whole_read(monkeypatch)
+    schema = _votes_schema()
+    _first_full(tmp_path, "votes")
+    reader, generations, log = _KeyedL3(l3_rows), _Generations({"votes": "inc:0"}), _Log()
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    await folds.start(reader, generations, changes=log, version=5)
+    writer = _Writer(tmp_path, schema, folds)
+    await writer.commit(_votes("TX", range(5), 1))
+    await writer.commit(_votes("GA", range(3), 2))
+    writer.tell(writer.save(_RESET_ROWS, reset=True))
+    folds.start_fresh("votes", why="reset", at="inc:3")
+    return writer, reader, generations, log
+
+
+def _no_whole_table_read(reader: _KeyedL3) -> None:
+    """every statement the recovery made read by key or by state: none of the table whole, none under the reset's
+    clear (an empty prefix binds no key column). The engine's version, asked before a read by state, reads no row."""
+    reads = [(sql, params) for sql, params, _ in reader.statements if '"votes"' in sql]
+    assert reads, "the recovery read what it owes"
+    for sql, params in reads:
+        assert "WHERE" in sql and params, sql
+
+
+async def test_a_lost_file_asked_after_a_reset_is_told_is_recovered_once_the_reset_is_folded_from_its_file(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a recovery owed for a file lost after a reset that is told but not yet folded runs before the round
+    applies the reset from its file (owner's ruling, 2026-12-09: it waits its turn): it then reads the reset's clear
+    as an empty prefix of L3 and fails (ValueError: a key batch names at least one key column), or reads L3 whole, or
+    the table is left without the reset's rows or the lost commit's. Once the reset is folded the same loop runs the
+    recovery, reading by state only what the lost file's record names."""
+    lost_rows = _votes("OH", range(2), 9)
+    writer, reader, generations, log = await _reset_told(tmp_path, workers, monkeypatch, [*_RESET_ROWS, *lost_rows])
+    lost = writer.save(lost_rows)
+    writer.tell(lost)  # inc:4, past the reset
+    # its record as a commit too big to list writes it: keys unknown, its states marked complete (decision 54 (c))
+    log.records[("votes", "inc:4")] = EpochChange(
+        table="votes", token="inc:4", keys_unknown=True, delta_file=lost, scopes=[EVERY_STATE_NAMED, "state:OH"]
+    )
+    _damage(tmp_path, lost)
+    generations.tokens["votes"] = "inc:4"
+    before, failed = _recovered("votes", "file_lost"), _failed_recoveries()
+
+    await writer.folds.recover_table("votes", epoch="inc:4", file=lost)
+    await writer.folds.wait()
+
+    assert _failed_recoveries() == failed, "the recovery ran under the reset's clear"
+    assert _recovered("votes", "file_lost") == before + 1
+    assert _held(tmp_path, "votes") == _sorted([*_RESET_ROWS, *lost_rows]), "the reset's rows and the lost commit's"
+    _no_whole_table_read(reader)
+    current = current_full_manifest(tmp_path)
+    assert current is not None and all(part.version == "inc:4" for part in current.tables["votes"].parts)
+    assert not writer.folds.unfolded
+    await writer.folds.close()
+
+
+async def test_a_log_lost_before_a_told_reset_is_folded_is_recovered_once_the_reset_is_folded_from_its_file(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the log lost while a reset is told but not yet folded (the next commit is of a new incarnation, so the
+    table is owed a recovery) recovers before the round applies the reset from its file (owner's ruling, 2026-12-09:
+    it waits its turn): it then reads the reset's clear as an empty prefix of L3 and fails (ValueError: a key batch
+    names at least one key column), or reads L3 whole, or the table is left without the reset's rows or the commit
+    after it. Once the reset is folded the same loop runs the recovery, reading by key the commit after it."""
+    later_rows = _votes("OH", range(2), 9)
+    writer, reader, generations, _ = await _reset_told(tmp_path, workers, monkeypatch, [*_RESET_ROWS, *later_rows])
+    # the log is lost before the fold folds the reset: the next commit's generation is of a new incarnation
+    later = writer.save(later_rows)
+    writer.folds.committed({"votes": later}, {"votes": "new:1"}, version=5, in_flight_from=5)
+    generations.tokens["votes"] = "new:1"
+    before, failed = _recovered("votes", "new_incarnation"), _failed_recoveries()
+
+    await writer.folds.wait()
+
+    assert _failed_recoveries() == failed, "the recovery ran under the reset's clear"
+    assert _recovered("votes", "new_incarnation") == before + 1
+    assert _held(tmp_path, "votes") == _sorted([*_RESET_ROWS, *later_rows]), "the reset's rows and the commit after it"
+    _no_whole_table_read(reader)
+    current = current_full_manifest(tmp_path)
+    assert current is not None and all(part.version == "new:1" for part in current.tables["votes"].parts)
+    assert not writer.folds.unfolded
+    await writer.folds.close()
+
+
 def _shares_schema() -> TableSchema:
     """a table with ``NUMERIC(p, s)`` columns and an enum, as 14 of reports' 17 opted-in tables have: a column whose
     declaration needs more than its type tag."""
