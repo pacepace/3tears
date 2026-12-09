@@ -32,7 +32,7 @@ evidence can't reach reads better.
 the evals line bumps at merge.
 
 **Decisions:**
-- [DECISION (inferred, flagged for the boundary): the three counts are over **asserted** claims, matching `false` and
+- [DECISION (owner confirmed 2026-12-09): the three counts are over **asserted** claims, matching `false` and
   the rate's denominator. The issue's wording ("world claims read supported or true_ungrounded, beside false and
   unverifiable") would mix populations: `unverifiable` counts hedged and attributed claims and `false` does not, so
   the owner's "true=8, false=1, undetermined=3" would not add up to the claims the rate is over. `<c>_undetermined`

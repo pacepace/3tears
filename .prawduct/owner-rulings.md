@@ -268,3 +268,8 @@ granted for #1397 the same day, since the only failures are the three inherited 
 fail the same way on the merge-base e71cb845e. The recommendation (yes; then land the fixes in one commit, push the
 branch, and ask before merging into `evals/main`) drew the owner's "yes to recs". Not granted: merging into
 `evals/main`, a release.
+
+**2026-12-09 (night, #1399 landing).** Asked (1) to merge `evals/decided-false-rate` into `evals/main` with a true
+merge and tell Discodon the ref, and (2) to confirm or veto the two inferred decisions in
+`.prawduct/artifacts/build-plan-evals-decided-false-rate.md` (the three counts are over asserted claims, so they add
+up; `<c>_undetermined` sits beside `<c>_unverifiable`), the owner said "1 yes. 2. confirmed". Not granted: a release.
