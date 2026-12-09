@@ -2896,6 +2896,44 @@ async def test_changes_held_in_their_files_apply_in_epoch_order_once_the_write_e
     assert l3.statements == 0
 
 
+async def test_a_take_makes_the_keys_its_records_list_off_the_loop(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a take of changes held in their files makes the keys their records list into Arrow on the event loop:
+    it reads every record it takes in one turn, and ten records of 100,000 keys made 1,000,000 keys in that turn (one
+    of the long turns the held-cap tests failed the loop-stall guard on, 2026-12-09). The keys are made on a thread,
+    every record's, and the changes apply."""
+    on_loop: list[bool] = []
+    made = delta_files.text_key_batch
+
+    def counted(keys: Sequence[Sequence[str]]) -> Any:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+        return made(keys)
+
+    monkeypatch.setattr(copy_follower, "text_key_batch", counted)
+    world = _world()
+    l3, log, lock, backend, follower = world
+    await _warmed(world)
+    lock.held = frozenset({"state:VA"})
+    for n, geo in enumerate((1, 2)):
+        file = _save(_volume, f"w{n}", ("rows", [_row("VA", geo, 50 + n, None, _LATER)], ["state", "geo_id", "votes"]))
+        l3.update(("VA", geo), votes=50 + n)
+        log.commit([("VA", geo)], delta_file=file)
+        await follower.catch_up()
+    assert follower.status().held_files == {_TABLE: 2}
+    lock.held = None
+    lock.commit("state:VA")
+    assert await follower.catch_up()
+    assert on_loop == [False, False], on_loop
+    assert await _same_now(backend, l3)
+    assert l3.statements == 0
+
+
 async def test_a_change_held_in_a_gone_file_stops_the_take_and_waits_for_the_file(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
