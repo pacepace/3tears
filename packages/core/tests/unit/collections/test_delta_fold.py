@@ -5141,11 +5141,12 @@ async def test_a_restored_record_s_recovery_whose_second_walk_fails_walks_again_
 
 class _ResetBeforeRead:
     """the writer's generation source, which (once armed) has the table reset just as a restored record's recovery
-    reads its generation: the writer's own reset (``start_fresh``) told, and the read failing, so the recovery is left
-    owed and the reset's rebuild ends it."""
+    reads its generation: the writer's own reset committed (its file the clear, then its rows; its record naming the
+    file; the fold told it) and started fresh at its token, and the read failing, so the recovery is left owed and the
+    reset ends it."""
 
-    def __init__(self, source: EpochGenerationSource, folds: DeltaFolds) -> None:
-        self.source, self.folds = source, folds
+    def __init__(self, source: EpochGenerationSource, folds: DeltaFolds, root: Path, *, version: int) -> None:
+        self.source, self.folds, self.root, self.version = source, folds, root, version
         self.armed: str | None = None
         self.reset: str | None = None
 
@@ -5158,7 +5159,16 @@ class _ResetBeforeRead:
     async def current_vouched(self, table_name: str) -> str:
         if table_name == self.armed:
             self.armed = None
-            self.reset = await self.source.advance_with_change(table_name, None, reason=RESET_REASON)
+            # the reset commits as the writer commits one: its file saved, its record naming it, the fold told the file
+            # at the reset's token, then the writer's own fresh start there
+            writer = _Writer(self.root, _votes_schema(), self.folds)
+            writer.version = self.version
+            file = writer.save(_votes("NC", range(4), 8), reset=True)
+            self.reset = await self.source.advance_with_change(table_name, None, reason=RESET_REASON, delta_file=file)
+            assert self.reset is not None
+            self.folds.committed(
+                {table_name: file}, {table_name: self.reset}, version=self.version, in_flight_from=self.version
+            )
             self.folds.start_fresh(table_name, why="reset", at=self.reset)
             raise GenerationUnavailableError(f"no generation of {table_name!r} yet")
         return await self.source.current_vouched(table_name)
@@ -5171,7 +5181,7 @@ async def test_a_restored_record_s_recovery_ended_by_a_reset_leaves_no_walk_star
     behind: a later recovery owed for another cause (the log's retention passing the full) then walks the log from that
     stale start, finds a record naming no file past it and is dropped, the full kept on an aged-out floor."""
     bus, l3, folds = await _writer_after_a_lost_log(tmp_path, workers, monkeypatch)
-    generations = _ResetBeforeRead(EpochGenerationSource(bus), folds)
+    generations = _ResetBeforeRead(EpochGenerationSource(bus), folds, tmp_path, version=13)
     await folds.close()
     folds = _folds(tmp_path, workers)
     await folds.start(l3, generations, changes=EpochGenerationReader(bus), version=13)
