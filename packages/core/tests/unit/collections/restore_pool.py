@@ -16,6 +16,8 @@ from typing import Any
 
 
 from threetears.core.collections.epoch_change import EpochChange
+from threetears.core.collections.epoch_reads import epoch_keys_page
+from threetears.core.collections.noted_keys import NotedKeysPage
 from threetears.core.collections.schema_backed import (
     BIGINT_TYPE,
     STRING_TYPE,
@@ -170,7 +172,38 @@ class RestorePool:
             ]
         if "information_schema.tables" in query:
             return [{"table_name": table} for table in self.own]
+        if f'"{STAMPED_TABLE}"' in query or f'"{TABLE}"' in query:
+            return self._ranges(query, args)
         return []
+
+    def _ranges(self, query: str, args: tuple[Any, ...]) -> list[dict[str, Any]]:
+        """a table's epoch range as a keyset page reads it: the restore's probe of a stamped bucket (its epochs only), or
+        a follower's page of a bracket (``epoch_keys_page``: each row's key text and tenant), every version and gone
+        marker included."""
+        bounds = [arg for arg in args if isinstance(arg, int) and arg > 1 << 40]
+        floor, ceiling = bounds[0], bounds[1] if len(bounds) > 1 else None
+        tenant = schema_tenant(SCHEMA)
+        found: list[tuple[int, tuple[str, ...]]] = []
+        if f'"{STAMPED_TABLE}"' in query:
+            bucket = next(arg for arg in args if isinstance(arg, int) and arg < RESTORE_BUCKETS)
+            found = [(epoch, (state, run)) for state, run, held, epoch in self.stamped if held == bucket]
+            columns: tuple[str, ...] = (SCOPE, "run_id")
+        else:
+            scope = next(arg for arg in args if isinstance(arg, str))
+            found = [(epoch, (state, run, who)) for state, run, who, epoch, _ in self.versions if state == scope]
+            columns = (SCOPE, "run_id", "candidate")
+        held = sorted(
+            (epoch, keys) for epoch, keys in found if epoch >= floor and (ceiling is None or epoch <= ceiling)
+        )
+        return [
+            {
+                "epoch": epoch,
+                **dict(zip(columns, keys, strict=True)),
+                **{f"_key_text_{index}": key for index, key in enumerate(keys)},
+                "_tenant": tenant,
+            }
+            for epoch, keys in held
+        ]
 
     async def execute(self, query: str, *args: Any) -> str:
         self.sent.append((query, args))
@@ -219,3 +252,32 @@ async def restored_records(source: EpochGenerationSource) -> list[EpochChange]:
     assert state is not None
     found = [await source.epoch_at(seq) for seq in range(1, state.last_seq + 1)]
     return [record for record in found if record is not None]
+
+
+async def unknown_records(
+    bus: FakeNatsClient, source: EpochGenerationSource, table: str
+) -> list[tuple[str, EpochChange]]:
+    """``table``'s keys-unknown records in the restored log, each with the tenant whose key it went under (``_all`` for
+    none): the log's entries, matched to the records by their sequence."""
+    records = [record for record in await restored_records(source) if record.table == table and record.keys_unknown]
+    entries = await bus.change_log(EPOCH_CHANGES_BUCKET).records_after(f"*.{table}.e", 0, 1_000_000)
+    tenants = {entry.seq: entry.key.split(".", 1)[0] for entry in entries}
+    return [(tenants[int(record.token.rpartition(":")[2])], record) for record in records]
+
+
+async def paged_keys(pool: Any, table: str, tenant: str | None, record: EpochChange) -> list[tuple[str, ...]]:
+    """every key a follower of ``tenant`` reads back from ``record``'s bracket through the real ``epoch_keys_page``: the
+    table's own versions (or stamped rows, or moves) in the bracket's epoch range, one page."""
+    assert record.noted_between is not None, record
+    page = await epoch_keys_page(
+        pool,
+        table=table,
+        platform_schema="platform",
+        tenant_token=tenant,
+        noted_between=record.noted_between,
+        cursor=None,
+        limit=100_000,
+        max_bytes=1 << 30,
+    )
+    assert isinstance(page, NotedKeysPage) and page.next is None, page
+    return sorted(page.keys)

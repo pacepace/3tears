@@ -168,7 +168,7 @@ class TestFewFiles:
                 assert _files(store) <= _MAX_VERSION_FILES
             assert most <= 2, most
             assert lane.status().merges >= 1
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert held.num_rows == 60 * 50
             assert sorted(set(held["state"].to_pylist())) == [_state(n) for n in range(60)]
         finally:
@@ -196,7 +196,7 @@ class TestAChangeRewritesOnlyItsParts:
         after = _parts(store)
         assert set(after) == set(before)
         assert all(after[part] == before[part] for part in after if part != written[0])
-        held = _held(store)
+        held = await asyncio.to_thread(_held, store)
         assert held.filter(pc.equal(held["votes"], 99)).num_rows == 1
         # a change to the big state rewrites its own part alone
         applied = await backend.apply([ChangePage(ROWS, "results", _rows("BIG", 1, votes=7))])
@@ -215,7 +215,7 @@ class TestAChangeRewritesOnlyItsParts:
         parts = _parts(store)
         assert _state(5) in parts, sorted(parts)
         assert any(is_pack(part) for part in parts)
-        assert _held(store).equals(_sorted(pa.concat_tables([rows, grown])))
+        assert await asyncio.to_thread(lambda: _held(store).equals(_sorted(pa.concat_tables([rows, grown]))))
         current = store.current
         assert current is not None
         with read_version(store.root, current.name) as mapped:
@@ -239,7 +239,7 @@ class TestTheFileBound:
             while await backend.merge() is not None:
                 pass
             assert _files(store) <= 8, sorted(_parts(store))
-            assert _held(store).equals(_sorted(rows))
+            assert await asyncio.to_thread(lambda: _held(store).equals(_sorted(rows)))
         finally:
             await backend.close()
 
@@ -266,7 +266,7 @@ class TestReloads:
                 scopes={"results": ReloadScope("state", frozenset({_state(3)}))},
             )
             await reload.done
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             three = held.filter(pc.equal(held["state"], _state(3)))
             assert three["candidate_id"].to_pylist() == list(range(200, 205))
             assert set(three["votes"].to_pylist()) == {42}
@@ -302,7 +302,7 @@ class TestReloads:
             gate.touch()
             await reload.done
             # the reload replaced the table whole (NC's 50 rows), and the apply beside it landed over it
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert held.num_rows == 50 + 1
             assert held.filter(pc.equal(held["state"], "VA"))["votes"].to_pylist() == [5]
         finally:
@@ -369,7 +369,7 @@ class TestApplyPieces:
             gate.touch()
             await applying
             await reload.done
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert held.num_rows == 50
             assert set(held["state"].to_pylist()) == {"NC"}
             assert store.refused == 0
@@ -414,7 +414,7 @@ class TestApplyPieces:
             await applying
             await reload.done
             assert store.status()["pieces_grown"] > grown
-            held = _held(store)
+            held = await asyncio.to_thread(_held, store)
             assert sorted(set(held["state"].to_pylist())) == ["NC", "VA"]
             assert held.filter(pc.equal(held["state"], "VA"))["votes"].to_pylist()[0] == 5
             current = store.current

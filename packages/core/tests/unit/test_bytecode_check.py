@@ -27,27 +27,33 @@ def package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         del sys.modules[name]
 
 
-def _uncompiled(capsys: pytest.CaptureFixture[str]) -> int:
-    """the check's count of loaded modules with no bytecode, through its front door: 0 when it passes."""
+def _uncompiled(capsys: pytest.CaptureFixture[str], package: Path) -> list[str]:
+    """the package's modules the check names as having no bytecode, through its front door: none when they all have.
+
+    Only the package's own: the check names every loaded module of the process with no ``.pyc``, and that count moves
+    by itself while a test runs -- another xdist worker or test process importing a module this one loaded writes its
+    ``.pyc`` between two counts (a CI run counted 425, then 417 + 2 = 419, with this package's two caches gone).
+    """
     code = main(["compiled_or_not"])
     err = capsys.readouterr().err
-    return int(err.split()[0]) if code == 1 else 0
+    named = [line.strip() for line in err.splitlines()[1:] if line.startswith("  ")] if code == 1 else []
+    return sorted(source for source in named if Path(source).parent == package)
 
 
 def test_each_module_with_no_bytecode_is_counted(package: Path, capsys: pytest.CaptureFixture[str]) -> None:
     for source in package.glob("*.py"):
         py_compile.compile(str(source))
-    compiled = _uncompiled(capsys)
+    assert _uncompiled(capsys, package) == []
     Path(importlib.util.cache_from_source(str(package / "leaf.py"))).unlink()
     Path(importlib.util.cache_from_source(str(package / "__init__.py"))).unlink()
-    assert _uncompiled(capsys) == compiled + 2
+    assert _uncompiled(capsys, package) == [str(package / "__init__.py"), str(package / "leaf.py")]
 
 
 def test_compiled_modules_pass(package: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    uncompiled = _uncompiled(capsys)
+    assert _uncompiled(capsys, package) == [str(package / "__init__.py"), str(package / "leaf.py")]
     for source in package.glob("*.py"):
         py_compile.compile(str(source))
-    assert _uncompiled(capsys) == uncompiled - 2
+    assert _uncompiled(capsys, package) == []
 
 
 def test_the_check_exits_1_naming_what_is_not_compiled(package: Path, capsys: pytest.CaptureFixture[str]) -> None:

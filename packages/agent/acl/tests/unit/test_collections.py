@@ -1053,6 +1053,70 @@ class TestNamespaceListIdsByCustomerAndType:
         assert result == ids
 
 
+class TestNamespaceListIdsByAgentAndType:
+    """``list_ids_by_agent_and_type``: the ids of one agent's namespaces of one type, both partitions, by the owner."""
+
+    @staticmethod
+    def _namespaces(rows: list[tuple[str, UUID, str, UUID | None]]) -> ThreadedDuckDB:
+        """an in-memory ``namespaces`` table holding ``rows``.
+
+        :param rows: each ``(row_scope, namespace_id, namespace_type, owner_agent_id)``
+        :ptype rows: list[tuple[str, UUID, str, UUID | None]]
+        :return: the table's pool
+        :rtype: ThreadedDuckDB
+        """
+        db = duckdb.connect()
+        db.execute(
+            "CREATE TABLE namespaces (row_scope TEXT, namespace_id UUID PRIMARY KEY, namespace_type TEXT,"
+            " owner_agent_id UUID, gone BOOLEAN DEFAULT FALSE)"
+        )
+        for row in rows:
+            db.execute(
+                "INSERT INTO namespaces (row_scope, namespace_id, namespace_type, owner_agent_id) VALUES (?, ?, ?, ?)",
+                list(row),
+            )
+        return ThreadedDuckDB(db)
+
+    @pytest.mark.asyncio
+    async def test_the_agents_namespaces_of_the_type_in_both_partitions_and_no_others(self) -> None:
+        agent, other_agent = uuid7(), uuid7()
+        owned_customer, owned_platform = uuid7(), uuid7()
+        pool = self._namespaces(
+            [
+                ("customer", owned_customer, "workspace", agent),
+                ("platform", owned_platform, "workspace", agent),
+                ("customer", uuid7(), "agent", agent),  # the agent's, another type
+                ("customer", uuid7(), "workspace", other_agent),  # the type, another agent
+                ("customer", uuid7(), "workspace", None),  # the type, no owner
+            ]
+        )
+        coll = make_collection(NamespaceCollection, l3_pool=pool)
+        assert sorted(await coll.list_ids_by_agent_and_type(agent, "workspace")) == sorted(
+            [owned_customer, owned_platform]
+        )
+        assert await coll.list_ids_by_agent_and_type(uuid7(), "workspace") == []
+        assert await coll.list_ids_by_agent_and_type(agent, "tool") == []
+
+    @pytest.mark.asyncio
+    async def test_one_statement_by_the_owner_and_both_scopes_reading_ids_only(self) -> None:
+        agent = uuid7()
+        pool = AsyncMock()
+        pool.fetch.return_value = []
+        coll = make_collection(NamespaceCollection, l3_pool=pool)
+        assert await coll.list_ids_by_agent_and_type(agent, "workspace") == []
+        pool.fetch.assert_awaited_once()
+        sql, *params = pool.fetch.await_args.args
+        assert sql.startswith('SELECT t."namespace_id" FROM "namespaces"'), sql
+        assert '"owner_agent_id" = $2' in sql and '"namespace_type" = $3' in sql, sql
+        # both partitions named by key, never the scope left out
+        assert params == [["platform", "customer"], agent, "workspace"]
+
+    @pytest.mark.asyncio
+    async def test_no_pool_reads_nothing(self) -> None:
+        coll = make_collection(NamespaceCollection, l3_pool=None)
+        assert await coll.list_ids_by_agent_and_type(uuid7(), "workspace") == []
+
+
 class TestNamespacePageIds:
     """``page_ids``: every namespace id, a keyset page at a time by id (each page within one partition, its
     primary key's lead pinned: feat/acl-keyed-methods' page, the hub's caller)."""

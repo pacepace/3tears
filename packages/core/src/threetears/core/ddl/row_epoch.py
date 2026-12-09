@@ -125,6 +125,7 @@ __all__ = [
     "declared_versions",
     "stamped_restore_declaration",
     "restore_floor",
+    "primary_key_index_name",
     "scope_epoch_index_name",
     "touch_last_epoch_sql",
     "observe_epoch",
@@ -265,6 +266,20 @@ def scope_epoch_index_name(table: str) -> str:
         return name
     # an identifier is bounded (NAMEDATALEN): a digest keeps it one per table
     return f"scope_epoch_{hashlib.sha256(table.encode()).hexdigest()[:24]}"
+
+
+def primary_key_index_name(table: str) -> str:
+    """the name PostgreSQL and YugabyteDB give a table's unnamed primary key (``TableSchema`` declares it unnamed):
+    ``<table>_pkey``, the table's own name cut to fit an identifier (NAMEDATALEN) as the server cuts it.
+
+    :param table: the table, its schema named or not (the index lives in the table's schema, by its own name)
+    :ptype table: str
+    :return: the name
+    :rtype: str
+    """
+    relation = table.rsplit(".", 1)[-1]
+    # the server's makeObjectName: the table's name cut to 63 - len("_pkey") bytes (a declared name is ASCII)
+    return f"{relation.encode()[: 63 - len('_pkey')].decode(errors='ignore')}_pkey"
 
 
 def _declared_columns(declared: dict[str, Any], tenancy: tuple[str, str | None], columns: tuple[str, ...]) -> None:

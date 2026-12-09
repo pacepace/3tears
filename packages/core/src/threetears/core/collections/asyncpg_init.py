@@ -18,7 +18,10 @@ single Python <-> Postgres encoder the rest of 3tears relies on.
 
 usage:
 
-    pool = await asyncpg.create_pool(dsn, init=init_connection)
+    pool = await create_pool_with_startup_timeout(dsn, pool_name="l3", init=init_connection)
+
+(:func:`threetears.core.utils.pg_pool_kwargs.create_pool_with_startup_timeout`, the one place a
+platform pool is built; its pool bounds the wait for a connection.)
 
 every other 3tears-canonical Collection-using consumer (hub, registry,
 agent-memory integration tests, future services) follows the same
