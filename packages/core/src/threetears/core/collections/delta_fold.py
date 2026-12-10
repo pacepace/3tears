@@ -1412,7 +1412,11 @@ class DeltaFolds:
         #: the starts applied whose walk of the epoch log the round runs next (:meth:`_relearn`)
         self._relearning: tuple[_Started, ...] = ()
         #: the tables whose log holds a whole-table reset naming no file (:class:`FilelessResetError`): no commit of
-        #: one is queued or folded past it in this process; a later start walks the log again
+        #: one is queued or folded past it in this holding. Ended by the next holding's start (:meth:`_apply_started`),
+        #: whose walk judges the log again from the full (:meth:`_relearn`) and marks again each table whose reset
+        #: naming no file is past it.
+        #: WHY (dev, 2026-12-09): the mark was never cleared, so one meeting held a table unfolded (commits, confirmed
+        #: files and quiet passes skipped) by that process for every later holding until it restarted
         self._fileless: frozenset[str] = frozenset()
         #: each table's position the full held every record through when this holding's start judged the log from it
         #: (:func:`_full_floor` of the manifest :meth:`_relearn` read): a whole-table reset naming no file at or below
@@ -1729,7 +1733,9 @@ class DeltaFolds:
         self._changes = started.changes
         self._notes = started.notes
         self._term = started.version if self._term is None else max(self._term, started.version)
-        # the floors the list judges resets naming no file by are this start's own (_relearn)
+        # a holding's fileless marks end with it, and the floors the list judges resets naming no file by are this
+        # start's own: its walk judges the log again from the full (_relearn). Within the existing begin, no timer
+        self._fileless = frozenset()
         self._judged_floors = MappingProxyType({})
         # the start is called within the write it began: that write is open until a commit told says otherwise
         self._in_flight_from = (

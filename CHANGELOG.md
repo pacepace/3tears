@@ -16,6 +16,11 @@ log from (the full's oldest part, from the manifest the start already read): at 
 history, the table is not marked and nothing is handed on. One above the floor stays the fault it is. Nothing more is
 read.
 
+**Fixed** with it: the fileless mark ends with the holding that met it. It was a per-process set never cleared, so one
+meeting skipped the table's commits, confirmed files and quiet passes in every later holding of that process until it
+restarted. Each start now clears it, and its walk of the log from the full marks again any table whose reset naming no
+file is past the full.
+
 **Consumers must act:** nothing.
 
 ### core: `WriterDrops` notes a load committed in several requests once; `WriterDrops.remembering`

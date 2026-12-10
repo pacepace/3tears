@@ -1231,6 +1231,33 @@ async def test_a_fileless_reset_above_the_full_is_met_past_an_older_one_the_full
     await folds.close()
 
 
+async def test_a_fileless_mark_ends_with_the_holding_that_met_it_and_the_next_holding_judges_from_the_full(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if the table a running writer held fileless (a reset naming no file above its full) stays held by the
+    process into a later holding whose full is past that reset: the later holding judges again from the full, so its
+    commits of the table are folded, never skipped until the process restarts."""
+    log = _LogWithFront()
+    kept = [log.commit(_T, _save(tmp_path, f"w000{n}")) for n in range(1, 3)]
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=kept[-1])})
+    folds = await _started(tmp_path, log, workers)
+    reset = _fileless_reset(log)
+    with pytest.raises(FilelessResetError) as raised:
+        await _told(folds, log, _save(tmp_path, "w0003"))
+    assert raised.value.position == reset
+    held = current_full_manifest(tmp_path)
+    assert held is not None
+    # the holding that met it folds no later commit of the table
+    assert await _folded(folds, log, tmp_path, "w0004", 5) == held.tables[_T].version
+    # another holding made the full past the reset; this process takes the lease again
+    publish_full_manifest(tmp_path, term=6, tables={_T: FullTable(version=f"{_INC}:{log.seq}")})
+    await folds.start(_NoL3(), log, changes=log, version=7)
+    await folds.wait()
+    token = await _folded(folds, log, tmp_path, "w0005", 7)
+    assert token == f"{_INC}:{log.seq}", "the later holding folds the table's commit"
+    await folds.close()
+
+
 # --- a table's list begun before its first full ----------------------------------------------------------------------
 
 
