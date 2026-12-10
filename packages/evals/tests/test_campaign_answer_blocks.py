@@ -106,9 +106,11 @@ async def test_a_choice_with_no_report_leads_on_its_pairs_then_lays_the_pairs_ou
     page = await kind_page_of("billing", "refunds")
     assert page.readings.kind == "choice" and "recommendation" not in page.json_document()
     # The lead is each aspect's pairs; the cost's routing is a Design & provenance row, not a first-screen line.
+    # Alpha and beta each pass 30 of 60 trials on refunds: a pass rate both arms tie on is never the lead (owner,
+    # 2026-12-09), so refunds says the pass rule could not separate them.
     lead = (
-        "On billing, the evidence cannot tell alpha and beta apart. On refunds, the evidence cannot tell alpha and "
-        "beta apart."
+        "On billing, the evidence cannot tell alpha and beta apart. On refunds, the pass rule could not separate the "
+        "arms: every arm passed 30 of 60 trials on 20 cases."
     )
     assert opening(page) == [("verdict", lead)]
     # The pairs are code's readings, laid out after the answer wherever the scorecard puts them.

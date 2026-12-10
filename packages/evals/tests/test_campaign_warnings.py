@@ -15,10 +15,12 @@ from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name
-from threetears.evals.analysis.report.campaign.scorecard import READING_WORDS
+from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict
+from threetears.evals.analysis.report.campaign.scorecard import READING_WORDS, pairs_words
 from threetears.evals.analysis.report.campaign.warnings import guardrail_warnings
 from threetears.evals.analysis.report.campaign_page import build_campaign_report, campaign_warnings
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.verdict import pass_rule_tie
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     TableBlock,
@@ -33,6 +35,7 @@ from packages.evals.tests.campaign_page_support import (
 )
 from packages.evals.tests.campaign_support import (
     CANDIDATE_LABEL,
+    QUESTION,
 )
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.report_shapes_support import SHAPES, ArmTrials, AspectTrials, shape_of
@@ -386,9 +389,9 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
         (19, "v2 against production shown better", "The interval puts v2 between 28 and 88 points better."),
         (0, "v2 against production shown worse", "The interval puts v2 between 1 and 63 points worse."),
         (
-            6,
+            7,
             "the evidence cannot tell v2 and production apart",
-            "The interval allows v2 to be as much as 19 points worse or 19 better.",
+            "The interval allows v2 to be as much as 16 points worse or 29 better.",
         ),
     ],
     ids=["shown-better", "shown-worse", "undecided"],
@@ -396,7 +399,8 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
 def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int, words: str, interval: str) -> None:
     """A superiority question (asked, no margin, owner 2026-11-06): the lead reads the pass rate against zero, shown
     better, shown worse or that the evidence cannot tell the two apart, decided rather than a lead, and never "no
-    worse than the margin"."""
+    worse than the margin". The undecided arm passes one case more than the control: a rate both arms tie on is never
+    the lead (owner, 2026-12-09)."""
     shape = shape_of(
         "superiority",
         [AspectTrials("billing", [ArmTrials("production", passing=6), ArmTrials("v2", passing=passing)], margin=None)],
@@ -425,6 +429,113 @@ def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int
     assert lead == f"**Pass rate: {words}. Of 20 cases each, production passed 6 and v2 {passing}. {interval}**"
     markdown = campaign_report_markdown(page)
     assert "no worse than the margin" not in markdown and "No margin was declared" not in markdown
+
+
+def _three_arms(passing: tuple[int, int, int], *, control: bool, question: str) -> Any:
+    """Three arms, ``C`` ``R-ground`` and ``Bad``, three runs per case, with no graders' order: each passes the first
+    check on ``passing`` cases, and the second on 15, 16 and 3 cases, so the second check tells Bad apart from C."""
+    return shape_of(
+        "grounding",
+        [
+            AspectTrials(
+                "grounding",
+                [
+                    ArmTrials(label, k=3, passing=passed, second=second)
+                    for label, passed, second in zip(("C", "R-ground", "Bad"), passing, (15, 16, 3), strict=True)
+                ],
+                margin=None,
+            )
+        ],
+        control=control,
+        question=question,
+    )
+
+
+def _aspect_line_lead(shape: Any) -> str:
+    """The lead of the aspect's own verdict line, as its page and the quick print say it."""
+    (label,) = shape.reports
+    line = aspect_verdict(shape.bundles[label], arm_labels=shape.readings.arm_labels())
+    return line.lead[:1].upper() + line.lead[1:]
+
+
+@pytest.mark.parametrize("question", ["", QUESTION], ids=["exploratory", "declared"])
+def test_a_pass_rate_every_arm_ties_on_is_never_the_lead_and_the_lead_is_the_reading_that_separates(
+    question: str,
+) -> None:
+    """Every arm passes none of its 60 trials, so no contrast on the pass rate can separate them (owner, 2026-12-09):
+    the lead says the pass rule could not, and leads on the check that tells Bad apart from C, as the aspect's own
+    verdict line does, on a declared campaign and an exploratory one alike."""
+    shape = _three_arms((0, 0, 0), control=True, question=question)
+    assert all(row.arm_passed == 0 and row.control_passed == 0 for row in shape.readings.readings), "the control"
+
+    page = shape.page()
+    (lead,) = _warned(page.blocks, "verdict")
+
+    assert lead == (
+        "Reply cites policy check: Bad worse than C. "
+        "The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases."
+    )
+    assert lead == _aspect_line_lead(shape), "the page and the quick print say one thing"
+    (fold,) = page.aspects
+    assert fold.shows == "the pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases"
+
+
+def test_a_choice_every_arm_ties_on_says_the_pass_rule_could_not_separate_them_never_its_pairs() -> None:
+    """A choice reads its arms in pairs on the pass rate alone; where every arm ties on it, no pair can lead: the lead
+    and the aspect's fold say the pass rule could not separate them."""
+    shape = _three_arms((0, 0, 0), control=False, question="")
+    pairs = pairs_words(shape.readings, "grounding", marked=False)
+    assert pairs is not None and "cannot tell C and R-ground apart" in pairs, "the control: the pairs say a tie"
+
+    page = shape.page()
+    (lead,) = _warned(page.blocks, "verdict")
+
+    assert lead == "The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases."
+    assert (
+        page.aspects[0].shows
+        == "the pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases"
+    )
+
+
+def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
+    """A rate that differs in any arm can separate them, so the lead reads it as before."""
+    shape = _three_arms((2, 2, 0), control=True, question="")
+
+    (lead,) = _warned(shape.page().blocks, "verdict")
+
+    assert lead.startswith("Pass rate: R-ground against C ")
+    assert "pass rule could not" not in lead
+
+
+def test_a_tie_a_margin_settles_is_no_tie_to_say() -> None:
+    """Under a margin the pass rate is tested for equivalence too; a tie it reads equivalent answers the question asked,
+    so the rule says no tie and the rate keeps its reading."""
+    shape = shape_of(
+        "margin",
+        [AspectTrials("billing", [ArmTrials("production", passing=6), ArmTrials("v2", passing=6)], margin=10.0)],
+        control=True,
+    )
+    bundle = shape.bundles["billing"]
+    assert pass_rule_tie(bundle) == "the pass rule could not separate the arms: every arm passed 6 of 20 cases"
+    families = [
+        family.model_copy(
+            update={
+                "comparisons": [
+                    comparison.model_copy(update={"verdict": "equivalent"})
+                    if comparison.reading == "trial"
+                    else comparison
+                    for comparison in family.comparisons
+                ]
+            }
+        )
+        for family in bundle.multiple_comparisons.families
+    ]
+    assert any(comparison.reading == "trial" for family in families for comparison in family.comparisons)
+    settled = bundle.model_copy(
+        update={"multiple_comparisons": bundle.multiple_comparisons.model_copy(update={"families": families})}
+    )
+
+    assert pass_rule_tie(settled) is None
 
 
 async def test_a_page_no_guardrail_warns_on_still_leads_on_its_first_grader() -> None:

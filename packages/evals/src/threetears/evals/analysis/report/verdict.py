@@ -40,6 +40,11 @@ is the subject of its figures and the interval says what it allows (:func:`inter
 the table's header states. Each measure and guardrail is named as the page names it, and a cost is never the lead
 (:func:`_is_cost`).
 
+**A pass rate every arm ties on is never the lead** (owner, 2026-12-09): where each arm passed the same count of the
+same graded trials, no contrast on it can separate them, so a line leading on no grader's measure says what the
+evidence does tell apart, then ``The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20
+cases.`` (:func:`pass_rule_tie`); the campaign page leads on that line, never on the rate.
+
 **No pass count where nothing graded can fail a trial.** An arm whose aspect declares no check and no judged dimension
 that counts (:func:`~threetears.evals.analysis.bundle.trials.holds_a_check`, each reading by its declared kind, never the eval's kind nor the values a reading
 took) states how many it ran and
@@ -51,10 +56,11 @@ here says pass or fail; too few cases to call a difference.``
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal, get_args
 
 from threetears.evals.analysis.bundle.schema import (
+    SEPARATED_VERDICTS,
     AnalysisContextBundle,
     ArmExclusions,
     ArmScoreboard,
@@ -444,6 +450,40 @@ def passed_clause(arm: str, count: PassCount, *, verb: str = "passed") -> str:
     return f"{said}; {lost} trial{'' if lost == 1 else 's'} {were} not graded"
 
 
+def pass_rule_tie(bundle: AnalysisContextBundle) -> str | None:
+    """``the pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases``, where each arm
+    passed the same count of the same graded trials on the same cases: then no contrast on the pass rate can separate
+    the arms, and no headline leads on it (owner, 2026-12-09, for a declared campaign and an exploratory one alike).
+    The count is over the graded trials; the trials nothing graded are each arm's own sentence
+    (:func:`ungraded_sentences`). None where a count differs, where a margin settled the tie (a ``trial`` comparison
+    read equivalent: that answers the question asked), or where no line compares the arms on it at all: nothing graded
+    can fail a trial, one arm ran, an arm has too few cases or is split across cells, or an arm answered no graded
+    trial.
+
+    :param bundle: The aspect's evidence.
+    :return: The clause, with no closing stop, or None where there is no tie to say.
+    """
+    boards = bundle.scoreboard
+    if len(boards) < 2 or not holds_a_check(bundle):
+        return None
+    if any(board.usable_cases < MIN_CASES or unread_arms(bundle.cells, board.variant_key) for board in boards):
+        return None
+    counts = [pass_count(bundle, board) for board in boards]
+    if any(count.graded == 0 or count.none_answered for count in counts):
+        return None
+    if len({(count.passed, count.graded, count.graded_cases) for count in counts}) > 1:
+        return None
+    if any(
+        comparison.reading == "trial" and comparison.verdict in SEPARATED_VERDICTS
+        for family in bundle.multiple_comparisons.families
+        for comparison in family.comparisons
+    ):
+        return None
+    (shared, *_) = counts
+    graded = replace(shared, ran=shared.graded, cases=shared.graded_cases, ungraded_cases=())
+    return f"the pass rule could not separate the arms: {passed_clause('every arm', graded)}"
+
+
 #: How a recorded error names the function under test, and the word the package's docs teach for it.
 _CANDIDATE_NAMED: Final = ("the candidate ", "the runner ")
 
@@ -797,10 +837,13 @@ def verdict_line(
     guardrails = (
         _guardrail_sentences(verdicts) if verdicts else "".join(f" {line}" for line in guardrail_lines(bundle, arm))
     ) + not_compared
+    # No contrast on a pass rate every arm ties on can separate them, so the line says the pass rule could not, after
+    # the readings that do (owner, 2026-12-09); the campaign's page leads on this line then, never on that rate.
+    tie = f" {tied[:1].upper()}{tied[1:]}." if (tied := pass_rule_tie(bundle)) is not None else ""
     return VerdictLine(
         rule=rule,
-        text=f"{prefix}{result}.{ungraded}{guardrails}",
-        lead=f"{result}.",
+        text=f"{prefix}{result}.{tie}{ungraded}{guardrails}",
+        lead=f"{result}.{tie}",
         decisions=(result,),
         undecided=undecided,
     )
@@ -1347,6 +1390,7 @@ __all__ = [
     "unfinished_line",
     "lost_share",
     "passed_clause",
+    "pass_rule_tie",
     "not_graded_words",
     "ungraded_sentence",
     "ungraded_sentences",

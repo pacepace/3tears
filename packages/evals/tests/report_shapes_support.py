@@ -253,11 +253,12 @@ def _assembled(
             id=f"campaign-{name}",
             label=aspect.label,
             run_ids=[run.id for run in runs],
+            # An empty question asks none: an exploratory campaign, its design scoped to no question and dated never.
             design=minimal_aspect_design(
-                merit_axes=[], bars=list(aspect.bars), measure_order=list(aspect.measure_order)
+                merit_axes=[] if question else None, bars=list(aspect.bars), measure_order=list(aspect.measure_order)
             ),
             question=question,
-            asked_at=ASKED_AT,
+            asked_at=ASKED_AT if question else None,
             control=arms[0] if control else None,
             margin=aspect.margin,
             floors=aspect.floors,
@@ -286,7 +287,7 @@ def _assembled(
 
 def shape_of(name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str = QUESTION) -> Shape:
     """One shape assembled, its readings read and each aspect's own page built with the campaign's labels: the four
-    shapes below, or a test's own of the same parts."""
+    shapes below, or a test's own of the same parts. An empty ``question`` asks none, an exploratory campaign."""
     campaign, bundles, arms, runs, results = _assembled(name, aspects, control=control, question=question)
     readings = campaign_readings(campaign, bundles, arms=arms)
     # Tagged as the service tags a campaign's page: its declared arms first.

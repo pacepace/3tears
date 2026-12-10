@@ -38,6 +38,16 @@ Discodon pins a commit writing it; learnings/core.md).
   has no open question | reversible | user can veto]
 - [DECISION (inferred): "the same in every arm" means equal pass counts over equal graded trials, so no contrast on it
   can come out separated; a rate that differs only by noise is not constant and keeps today's rule | reversible]
+- [DECISION (inferred, 2026-12-10, Chunk 01): the tie's cause is `_lead_blocks` reaching the pass-rate rows (a change)
+  or pairs (a choice) with no graders' order, branches that never asked whether the rate can vary. A tied change leads on
+  the aspect's verdict line (what separates first, then `The pass rule could not separate the arms: ...`), which the
+  quick print's first line also says; a tied choice, whose bundle compares nothing but the pass rate in pairs, leads on
+  that sentence alone; a fold and a several-aspect listing say the clause in place of the tied rows or pairs | reversible]
+- [DECISION (inferred, 2026-12-10, Chunk 01): a tie a margin settles (a row no worse than the margin, or a `trial`
+  comparison read equivalent) is no tie to say: it answers the question asked, so it keeps today's lead | reversible]
+- [DECISION (inferred, 2026-12-10, Chunk 01): two existing tests asserted a tied rate as the lead (6 of 20 each under a
+  superiority question; alpha and beta 30 of 60 each on refunds); the ruling changes that contract, so the first moves
+  to 7 against 6 (still undecided) and the second expects the tie sentence | reversible]
 
 ## Chunks
 

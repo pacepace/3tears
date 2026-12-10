@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: the headline leads on what separates the arms, and a judged host measure is named (#1465)
+
+**Fixed:** a pass rate every arm ties on (the same count of the same graded trials) is never a campaign's lead,
+declared or exploratory (owner, 2026-12-09). The page leads on the aspect's own verdict line, which names what does
+separate the arms and then says `The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20
+cases.`; the quick print's first line says it too. A choice, which reads its arms on the pass rate alone, leads on
+that sentence, and an aspect's fold and a listing's verdict say it in place of the tied rows or pairs. A tie a margin
+reads as no worse than the margin keeps its reading: it answers the question asked. A rate that differs in any arm
+keeps today's lead.
+
+**Fixed:** a host measure in a family the host declared `graded_by="judge"` is named in the bundle's
+`unreported_observations` (`<name> (a judge-graded host measure: only an engine claim criterion or rubric dim ranks;
+dropped, not pooled)`), where it was dropped with no word. It still never ranks. An undescribed string, a
+directionless count and the engine's own judged families stay quiet.
+
 ### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
 
 **Added:** three diagnostic readings of a claim criterion, none of which ranks (owner, 2026-12-09: displayed only, for
