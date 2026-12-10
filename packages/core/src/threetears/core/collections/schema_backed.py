@@ -180,6 +180,7 @@ from threetears.core.keyset import keyset_pages
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
 from threetears.core.serialization import resolve_base_type
 from threetears.core.sql_fragments import quote_identifier
+from threetears.core.step_timing import StepTimings
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
 from threetears.interfaces.keyed.filters import Fragment
 from threetears.interfaces.keyed.keys import (
@@ -269,6 +270,19 @@ log = get_logger(__name__)
 #: ``committed_before`` not given (:meth:`SchemaBackedCollection._drop_and_advance`): the change was named by no broker
 #: reply (a reset, a failed load's settle, a key-prefix delete settled after its transaction)
 _NO_REPLY: Final = object()
+
+#: the line each request of :meth:`SchemaBackedCollection.load_files` logs as it ends, success or failure: its steps,
+#: in seconds (:mod:`threetears.core.step_timing`). Why: on the export path a load's write was the largest loss against
+#: a plain COPY, and the pod's own work around each request -- the delta file saved before it is sent, the file applied
+#: to this process's copy after it -- was timed nowhere, while the request's connection slot was held (reports
+#: ``diagnosis-lsf-write-steps-2026-12-09.md``, candidate 5, section 5c). Each request one line, a few clock reads:
+#: nothing a row
+LOAD_REQUEST_STEPS: Final = "a load request's steps, in seconds"
+
+#: its steps, in order: ``slot_wait`` (waiting for one of the load's ``connections``), ``save_delta`` (the request's
+#: delta file saved, in a worker), ``request`` (the store's ``load_files``: on a pod the broker's whole answer),
+#: ``apply`` (the change applied here from the file, the generation advanced); ``other_s`` is the rest
+LOAD_REQUEST_STEP_NAMES: Final = ("slot_wait", "save_delta", "request", "apply")
 
 #: the slow-path sites (:func:`threetears.observe.slow_path`, ``threetears_slow_path_total{site}``) of a change that
 #: left no delta file to apply (:meth:`SchemaBackedCollection._drop_and_advance`): key prefixes dropped here, which
@@ -4727,12 +4741,41 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         may_have_landed: list[bool] = []
 
         async def one(request: Sequence[LoadFile], *, carries: bool = False) -> int:
+            # each request's own steps, logged as it ends however it ends (LOAD_REQUEST_STEPS says why)
+            steps = StepTimings.start(*LOAD_REQUEST_STEP_NAMES)
+            loaded: int | None = None
+            failure: str | None = None
+            try:
+                rows = await send(request, steps, carries=carries)
+                loaded = rows
+                return rows
+            except BaseException as exc:
+                failure = type(exc).__name__
+                raise
+            finally:
+                log.info(
+                    LOAD_REQUEST_STEPS,
+                    extra={
+                        "extra_data": {
+                            "table": self.table_name,
+                            "files": len(request),
+                            "rows": sum(file.rows for file in request),
+                            "loaded": loaded,
+                            "failure": failure,
+                            **steps.fields(),
+                        }
+                    },
+                )
+
+        async def send(request: Sequence[LoadFile], steps: StepTimings, *, carries: bool = False) -> int:
             async with slots:
+                steps.since("slot_wait", steps.began)
                 named: dict[str, str] = {}
                 if delta is not None:
-                    named = await self._save_load_delta(
-                        request, given, constants or {}, write_version, drops=delta if carries else None
-                    )
+                    with steps.step("save_delta"):
+                        named = await self._save_load_delta(
+                            request, given, constants or {}, write_version, drops=delta if carries else None
+                        )
                 # the load's last request names its drops to the broker (COPY_PREFIXES_FIELD); every other names none
                 naming = (
                     {
@@ -4768,16 +4811,17 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                         sent = len(may_have_landed)
                         may_have_landed.append(True)
                         try:
-                            result = await store.load_files(
-                                self.table_name,
-                                request,
-                                columns=columns,
-                                constants=dict(constants or {}),
-                                rows_per_transaction=per_transaction,
-                                timeout_ms=bound,
-                                key_prefixes=[dict(prefix) for prefix in reach.prefixes],
-                                **laned,
-                            )
+                            with steps.step("request"):
+                                result = await store.load_files(
+                                    self.table_name,
+                                    request,
+                                    columns=columns,
+                                    constants=dict(constants or {}),
+                                    rows_per_transaction=per_transaction,
+                                    timeout_ms=bound,
+                                    key_prefixes=[dict(prefix) for prefix in reach.prefixes],
+                                    **laned,
+                                )
                         except (Exception, asyncio.CancelledError) as exc:
                             may_have_landed[sent] = not (answers and answers[-1].nothing_landed)
                             if named:
@@ -4791,13 +4835,14 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                         if delta is not None:
                             # one epoch a request, each naming its own file: a file holding a later request's rows
                             # would hand a copy rows L3 does not hold yet, or never will once that request fails
-                            await self._drop_and_advance(
-                                "loaded from files",
-                                reach=carried if carries else reach,
-                                committed_before=before,
-                                rows=result.row_count,
-                                requests=1,
-                            )
+                            with steps.step("apply"):
+                                await self._drop_and_advance(
+                                    "loaded from files",
+                                    reach=carried if carries else reach,
+                                    committed_before=before,
+                                    rows=result.row_count,
+                                    requests=1,
+                                )
                     landed = True
                 finally:
                     if named:
