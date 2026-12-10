@@ -305,3 +305,8 @@ listing what was compared. (4) The testament cache sweep waits for testament#147
 
 **2026-12-10 (evening).** Asked whether to fast-forward #1163's branch (`evals/trust-numbers`, 16 commits behind) to
 `evals/main` after #1465 landed there (17f6b9dea): "Yes". Done as a plain fast-forward push. Not granted: merging #1163.
+
+**2026-12-10 (late).** The bounded history pricer (`fix/evals-pricer-bounded`, 98151623f) lived only on Discodon's
+integration branch, so a pin cut from `evals/main` would drop it. Asked to carry it: "let's get it into evals/main so we
+don't lose it". Done as a true merge into `evals/main`; the certificate stays current (no file it decides changed). Not granted: moving `evals/trust-numbers`, merging
+any PR.
