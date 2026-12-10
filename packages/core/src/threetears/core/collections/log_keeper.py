@@ -545,10 +545,15 @@ def _record_name(table: str) -> tuple[str | None, str]:
     return (schema, name) if dot else (None, table)
 
 
-def _restorable(tables: Sequence[RestoredTable], schema: str) -> set[tuple[str | None, str]]:
+def _restorable(tables: Sequence[RestoredTable]) -> set[tuple[str | None, str]]:
     """the record names (:func:`_record_name`) of the tables a restore reads back: each declared table under its own
-    schema; and bare, a table of the keeper's own ``schema`` (its writers name it bare) or of a schema tenancy (it lives
-    in each tenant's schema, and its records name it bare, with the tenant).
+    schema; and bare, every declared table's name. A bare record names no schema, so it can be judged by its name
+    alone: writers of the keeper's own schema, of a schema tenancy and of a second schema reached on its own
+    connection all name their table bare, and a restore names every record bare.
+
+    WHY every declared name counts bare (2026-12-10, cobalt dev): counting a bare name only for the keeper's own
+    schema and schema tenancies reported 4,600 bare ``audit_events`` records in one scrub, a table declared stamped in
+    ``aibots_audit`` whose writer names it bare.
 
     WHY by schema and table (2026-12-10, cobalt dev): the catalog names each declared table bare and its schema apart
     (``restored_tables``), while a record of a table in a second schema names it qualified. Compared by bare name alone,
@@ -557,13 +562,11 @@ def _restorable(tables: Sequence[RestoredTable], schema: str) -> set[tuple[str |
 
     :param tables: the declared tables (``restored_tables``)
     :ptype tables: Sequence[RestoredTable]
-    :param schema: the keeper's schema
-    :ptype schema: str
     :return: the names
     :rtype: set[tuple[str | None, str]]
     """
     names: set[tuple[str | None, str]] = {(table.schema, table.table) for table in tables}
-    names.update((None, table.table) for table in tables if table.schema == schema or table.tenancy.kind == "schema")
+    names.update((None, table.table) for table in tables)
     return names
 
 
@@ -1461,7 +1464,7 @@ class LogKeeper:
             others = max(0, end - start - len(records))
         result = ScrubPass(checked=len(records), position=_token(incarnation, end), others=others)
         result.margin_violations = await self.check_margins(incarnation, records)
-        restorable = _restorable(await restored_tables(self._pool), self._schema) if records else set()
+        restorable = _restorable(await restored_tables(self._pool)) if records else set()
         for record in records:
             if _record_name(record.table) in restorable:
                 continue

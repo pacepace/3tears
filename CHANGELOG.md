@@ -39,9 +39,9 @@ mark at or before the floor too, first). Calls without them read as before.
 read back", though it is declared stamped). `restored_tables` names each declared table bare with its schema apart,
 while a record of a table in a second schema names it `schema.table`; the scrub compared the record's name with the bare
 names, so the two could never match. It now compares by schema and table: a qualified record is read back only when
-its own schema declares the table; a bare record when the keeper's own schema declares it, or a schema-tenancy table of
-the name is declared (its rows live in each tenant's schema, and its records name it bare). A declaration in one
-schema no longer excuses a record of the same name in another.
+its own schema declares the table; a bare record, which names no schema, when any declared table bears its name (a
+writer of the keeper's schema, of a schema tenancy or of a second schema on its own connection names its table bare,
+and so does a restore). A declaration in one schema no longer excuses a record qualified with another.
 
 ### core: a full pinned below a set's position only by a quiet mark is not refused
 

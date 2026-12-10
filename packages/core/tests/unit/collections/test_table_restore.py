@@ -461,8 +461,10 @@ def _missing(table: str) -> float:
 async def test_the_scrub_judges_a_record_s_table_by_its_schema_and_name() -> None:
     """Flips if the scrub reports a record of a table declared for restore in a second schema (cobalt dev 2026-12-10:
     ``aibots_audit.audit_events``, declared stamped, reported on every scrub because the catalog names it bare), or
-    lets a declaration in one schema excuse a record of the same name in another: ``platform_audit.audit_events``, and
-    a bare ``audit_events`` of the keeper's own schema, are still reported."""
+    lets a declaration in one schema excuse a record qualified with another: ``platform_audit.audit_events`` is still
+    reported. A bare ``audit_events`` names no schema and is judged by its name alone (cobalt dev 2026-12-10: the
+    audit writer names its table bare, and 4,600 such records were reported when a bare name counted only for the
+    keeper's own schema)."""
     bus = FakeNatsClient()
     source = EpochGenerationSource(bus, database=_RING)
     incarnation = await source.start_log()
@@ -494,9 +496,9 @@ async def test_the_scrub_judges_a_record_s_table_by_its_schema_and_name() -> Non
     scrubbed = (await keeper.run_pass()).scrub
 
     reported = {table: _missing(table) - before[table] for table in tables}
-    assert scrubbed.checked == 3 and scrubbed.missing == 2, scrubbed
-    assert reported == {"aibots_audit.audit_events": 0, "platform_audit.audit_events": 1, "audit_events": 1}, (
-        "the declared schema's record is read back; the other schema's and the keeper schema's bare one are not"
+    assert scrubbed.checked == 3 and scrubbed.missing == 1, scrubbed
+    assert reported == {"aibots_audit.audit_events": 0, "platform_audit.audit_events": 1, "audit_events": 0}, (
+        "the declared schema's record and the bare one are read back; the record qualified with another schema is not"
     )
 
 
