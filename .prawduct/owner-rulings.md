@@ -361,3 +361,10 @@ turn ceiling against a $2.50 budget; the drafted headlines of all six cases were
 the most-important-takeaway candidate to the shipped skill now, on those headlines, rather than rerun at a $60 cap:
 "yes new defaults"; (2) to tell Discodon to check its analyst budget on Opus (and of the page's new moved-evidence
 line): "yes please do". Chunk 04 of `build-plan-evals-report-takeaway.md`. Not granted: merging any PR, further spend.
+
+**2026-12-10 (late evening).** Rung 5's documented writer-eval replay stopped matching once the promoted editor renamed
+rubric item 1, because the scoring and pairwise judges read the shipped rubric. Asked (A) add a writer-eval option to
+pin the judges to an older rubric, or (B) re-record that example's judge calls (about 28 Gemini Flash calls on
+OpenRouter, under $1) and update the docs to the new output: "yeah B is better". So the judges' rubric stays the
+shipped skill's, as designed; the example's judge recordings are re-recorded and the ladder doc shows what they now
+print. Not granted: spend past $1 on this, merging any PR.

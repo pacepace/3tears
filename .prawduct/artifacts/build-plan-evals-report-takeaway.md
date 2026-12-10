@@ -26,8 +26,9 @@ useful report to the user, not a report that checks some static list of boxes."
   the reader is better served.
 - The editor's first rubric item is "Most important takeaway: does the page lead with what matters most to this
   reader, and is it true?"; the 11-of-14 pass bar is unchanged.
-- Where a campaign has a finished analyst report over its current evidence, the code-written page leads with that
-  report's headline, and code's verdict line follows as the plain facts.
+- A campaign shows one headline: where its analysis has a readable report document it is served the analyst's page
+  whole (already so; code's line is not on it, owner 2026-12-10 night, last), and a report over evidence that has since
+  moved says so at the top of its page (Chunk 05).
 - `report/verdict.py` states that code ranks nothing by importance and changes only to keep its sentences true.
 - The owner has read real pages written under the old and new skill on the same campaigns before the new skill ships.
 
@@ -36,15 +37,14 @@ useful report to the user, not a report that checks some static list of boxes."
 proves needed, stop and say so: a schema minor is shipped once Discodon pins a commit writing it, learnings/core.md).
 
 **Decisions:**
-- [DECISION (inferred, 2026-12-10): the new skill is built as a candidate skill directory first
-  (`tests/fixtures/writer_cases/candidates/most-important-takeaway/`), measured against the shipped skill with
+- [DECISION (inferred, 2026-12-10): the new skill is built as a candidate skill directory first (retired at
+  Chunk 04 once promoted; its record is the shipped skill's `PROMOTIONS.toml` entry and git history), measured against the shipped skill with
   `writer_acceptance --candidate-skill`, and promoted into the shipped skill only after the owner reads the pages
   (Chunk 04). It starts from the shipped skill, not from the `headline-answers` candidate, whose rules (a 25-word
   headline that answers the declared question) are the recipe the owner ruled against | reversible]
-- [DECISION (inferred): the code page shows the analyst's headline only from a finished report (`stored`, no draft
-  banner) written over the campaign's current evidence. A draft or a report over earlier evidence does not lead;
-  code's line leads, as today. A headline over evidence that has since moved could state a takeaway the page's own
-  tables no longer support (T2) | reversible | user can veto]
+- [SUPERSEDED 2026-12-10: the inferred rule that the code page shows the analyst's headline only from a finished,
+  current report. The analyst's page already replaces the code page (next entry), and the owner settled the rest in
+  the 2026-12-10 (night, last) ruling: code's line stays off the analyst's page; moved evidence is said on the page]
 - [DECISION (2026-12-10, Chunk 02 builder's stop, verified at `analysis/service.py:1154-1163`): ruling (1) already
   holds. `campaign_report`, the one route every surface reads, serves the analyst's page whole wherever the campaign's
   analysis has a readable report document (drafts included, under their draft line); the code page appears only
@@ -53,14 +53,15 @@ proves needed, stop and say so: a schema minor is shipped once Discodon pins a c
   reported to the owner]
 - [DECISION (owner, 2026-12-10 night, last): an analyst page over evidence that has since moved says so in one line
   at its top; built here as Chunk 05]
-- [DECISION (inferred): the judge of the before-and-after run is the harness's scoring and pairwise judge as run 5
+- [DECISION (inferred, held: the run used it and the readout says so): the judge of the before-and-after run is the harness's scoring and pairwise judge as run 5
   ran it; its spend counts against the $40 cap. If it cannot run on a promo-credit Anthropic key, the OpenRouter
   judge is used as run 5 did (owner: "openrouter and all", 2026-11-09) and the readout says so | reversible]
 
 ## Chunks
 
 ### Chunk 01: the candidate skill, most-important-takeaway
-- **Delivers:** `packages/evals/tests/fixtures/writer_cases/candidates/most-important-takeaway/`, a copy of the shipped
+- **Delivers (the candidate directory was retired at Chunk 04, its text promoted into the shipped skill):** a candidate
+  skill directory, most-important-takeaway, under packages/evals/tests/fixtures/writer_cases/candidates, a copy of the shipped
   analyst skill (`packages/evals/src/threetears/evals/analysis/analyst/skill/`) with:
   - `SKILL.md`: the `headline` row and the opening reframed to the most important takeaway for the reader; cost may
     lead; "Code computes and verifies; you judge" kept.
@@ -75,7 +76,7 @@ proves needed, stop and say so: a schema minor is shipped once Discodon pins a c
   - `README.md`: the candidate's record in the `headline-answers` README's form (files changed, rules, digests).
 - **Acceptance:** the candidate loads (`writer_acceptance --dry --candidate-skill <dir>` completes);
   `test_candidate_skills.py` passes. No file under packages/evals/src changes.
-- **Refs:** §3.4; `packages/evals/tests/fixtures/writer_cases/candidates/headline-answers/README.md` (the form); owner
+- **Refs:** §3.4; the headline-answers candidate's README (the form; retired at Chunk 04, in git history); owner
   rulings 2026-12-10 (night).
 - **Verification:** `./scripts/test.sh packages/evals/tests/test_candidate_skills.py` and the dry run.
 - **Critic mode:** chunk.
