@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a full pinned below a set's position only by a quiet mark is not refused
+
+**Fixed** (cobalt dev round 3, 2026-12-10: 251 fulls refused with `FullBelowSetError` on one replica at a start, no row
+differing). One replica's copy held quiet tables at the mark it loaded (594275) while the writer advanced their marks
+past them with no record of their own (594419); the other replica's cuts lifted the sets to 594419, and every full the
+first tried at its pin was refused as older. `check_full(..., reader=...)` now counts a table's floor past the pin only
+when the log may hold a record of the table's own past the pin: when the table's newest record is at or before the pin,
+the pin reaches the same rows and that table does not refuse the full. A newest record past the pin refuses exactly as
+before, so an older full never replaces newer data. The read is keyed and only on the refusing path: one
+`newest_epochs` of the floor's tables (the log's state, then each table's last record), one more state read only when
+the log holds none of one; no walk, no rows.
+
+**Added.** `quiet_past(reader, marks)` (`threetears.core.collections.delta_list`): the tables the log can hold no
+record of past a mark, the one rule the delta list's walk already used for a quiet table marked past the writer's
+reach (`_found_the_newest` now calls it; unchanged behaviour).
+
+**Consumers:** pass the epoch log to `check_full` as `reader=` (an `EpochLogNewest`; reports' `check_report_full`).
+Without it every floor counts, as before.
+
 ### core: a copy's column of one object in every row is converted once; the slow-path line names table, column and kinds
 
 **Fixed** (reports dev round 2: the writer holding's one 4-row `save_rows` into `state_fingerprints` converted its
