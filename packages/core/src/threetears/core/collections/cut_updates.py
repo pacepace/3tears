@@ -345,8 +345,9 @@ class CannotAdvance:
     :ivar cut: the cut
     :ivar table: the table
     :ivar kind: which stage found it, from :attr:`reason`
-    :ivar why: the reason as text for the log, as the stage that found it says it (``MovedTable.why``, or the keyed
-        read's refusal); never read for the reason
+    :ivar why: the reason as text for the log, as the stage that found it says it (``MovedTable.why``, and in
+        brackets the list's read that decided it, ``MovedTable.detail``, when there is one; or the keyed read's
+        refusal); never read for the reason
     :ivar upto: the copy's position for the table (``MovedTable.upto``), for the log line
     :ivar reason: the reason, typed where the stage decided it (``moved_rows.CannotAdvanceReason``: ``MovedTable.reason``
         or ``CutTableRows.reason``): what ``CutUpdateCosts.cannot_advance`` counts by
@@ -470,7 +471,7 @@ def _unknown(cut: CutKey, moved: MovedKeys) -> tuple[CannotAdvance, ...]:
             cut=cut,
             table=table.source.table,
             kind=CannotAdvanceKind.KEYS_UNKNOWN,
-            why=table.why or table.reason,
+            why=_said(table.why or table.reason, table.detail),
             upto=table.upto,
             reason=table.reason,
             token=table.decided_by,
@@ -478,6 +479,13 @@ def _unknown(cut: CutKey, moved: MovedKeys) -> tuple[CannotAdvance, ...]:
         for table in moved.tables.values()
         if table.reason is not None
     )
+
+
+def _said(why: str, detail: str | None) -> str:
+    """a table's reason as text for the log, with the list's read that decided it when there is one
+    (``MovedTable.detail``). Why (dev round 2, 2026-12-10): 612 cuts logged ``list_behind_log`` alone, and which walk of
+    the log decided it, from where to where, had to be dug out by hand."""
+    return why if detail is None else f"{why} ({detail})"
 
 
 def _refused(cut: CutKey, rows: MovedRows) -> tuple[CannotAdvance, ...]:

@@ -445,6 +445,8 @@ class TableWalk:
         under :data:`EVERY_CUT` (:attr:`MovedTable.clears_unplaced`)
     :ivar decided_by: the record whose answer made its keys unknown (3tears ``DeltaRangeKeys.token``); None when known,
         or when the range itself decided it
+    :ivar detail: the list's read as text for the log, where it decided the range unknown with one (3tears
+        ``DeltaListRange.detail`` / ``DeltaListAt.detail``: the log's walk, from where to where); None otherwise
     """
 
     reached: str
@@ -463,6 +465,7 @@ class TableWalk:
     clears_unplaced: int = 0
     word: str | None = None
     decided_by: str | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,6 +536,11 @@ class MovedTable:
     :ivar decided_by: the record whose answer made the keys unknown (3tears ``DeltaRangeKeys.token``, or the unread
         file's record): what the pass's "nothing written" line names, so the next such failure names its record. None
         when known, or when the list's range itself decided it
+    :ivar detail: when the list's read decided the keys unknown, that read as text for the log (3tears
+        ``DeltaListRange.detail``: for ``list_behind_log``, the log walk's own reason, ``aged_out`` or
+        ``record_dropped``, where it started, where the list ended, the writer's reach it trusted and where it was asked
+        to reach); None otherwise. Never read for the reason (:attr:`reason`). Why (dev round 2, 2026-12-10): 612 cuts
+        logged ``list_behind_log`` and nothing said which walk decided it
     :raises ValueError: when :attr:`reason` is set for known keys, or missing for unknown ones
     """
 
@@ -560,6 +568,7 @@ class MovedTable:
     reason: UnknownReason | None = None
     answered: RecreateAnswer | None = None
     decided_by: str | None = None
+    detail: str | None = None
 
     def __post_init__(self) -> None:
         """refuse a reason that does not match the verdict: an unknown table always carries its typed reason.
@@ -948,8 +957,11 @@ class FileAsk(Protocol):
 # -- the range read from the durable list: what to walk, and what is decided before any file -------------------------
 
 
-def _decided(reached: str, why: str | None, at: DeltaListPosition | None = None, blocks: int = 0) -> TableWalk:
-    """a table's walk decided with no file read: ``why`` the list's word for why its keys are unknown, typed here."""
+def _decided(
+    reached: str, why: str | None, at: DeltaListPosition | None = None, blocks: int = 0, detail: str | None = None
+) -> TableWalk:
+    """a table's walk decided with no file read: ``why`` the list's word for why its keys are unknown, typed here;
+    ``detail`` the list's read as text for the log (3tears ``DeltaListRange.detail``), when it gave one."""
     return TableWalk(
         reached=reached,
         stopped_by=None,
@@ -960,6 +972,7 @@ def _decided(reached: str, why: str | None, at: DeltaListPosition | None = None,
         reached_at=at if why is None else None,
         list_blocks_read=blocks,
         word=why,
+        detail=detail,
     )
 
 
@@ -983,20 +996,21 @@ def _waiting(
 
 async def _placed(
     reader: EpochChangeReader, root: Path, table: str, recorded: str, workers: ProcessWorkers
-) -> tuple[DeltaListPosition | str, tuple[JobCost, ...]]:
+) -> tuple[DeltaListPosition | str, tuple[JobCost, ...], str | None]:
     """where a cut stands in a table's durable list: the place it records (a delta's), or for a token alone (a full's)
     the place 3tears finds for it once (``delta_list_position``: by name, about ``log2(blocks)`` block reads); or the
     list's reason there is none (``no_list``, ``list_not_started``, ``before_list``, ``list_gap``, ``thinned``,
     ``list_behind_log``, or the log walk's own, ``record_missing`` (the log moved), for a token past the list's newest
     entry); and what
-    the search's worker jobs cost (``DeltaListAt.costs``: none for a recorded place)."""
+    the search's worker jobs cost (``DeltaListAt.costs``: none for a recorded place); and the search's walk as text
+    for the log where it found none (``DeltaListAt.detail``)."""
     token, at = listed_at(recorded)
-    if at is not None:
-        return at, ()
-    found = await delta_list_position(reader, root, table, token, workers=workers)
-    if found.position is None:
-        return found.reason or "no_list", found.costs
-    return found.position, found.costs
+    placed: tuple[DeltaListPosition | str, tuple[JobCost, ...], str | None] = (at or "no_list", (), None)
+    if at is None:
+        found = await delta_list_position(reader, root, table, token, workers=workers)
+        where = found.position if found.position is not None else found.reason or "no_list"
+        placed = (where, found.costs, found.detail)
+    return placed
 
 
 async def plan_reads(
@@ -1047,21 +1061,21 @@ async def plan_reads(
     places = await asyncio.gather(
         *(_placed(reader, base, table, start[table], workers) for table in tables if not _apart(start, upto, table))
     )
-    costs = [cost for _at, costed in places for cost in costed]
-    placed = iter(at for at, _costed in places)
+    costs = [cost for _at, costed, _detail in places for cost in costed]
+    placed = iter((at, detail) for at, _costed, detail in places)
     for table in tables:
         end = upto[table]
         if _apart(start, upto, table):
             # a new incarnation, and the cut records no list place to carry over: no range spans the two
             planned[table] = _decided(end, "incarnation")
             continue
-        at = next(placed)
+        at, detail = next(placed)
         if isinstance(at, str) and at in PASSING_REASONS:
             # the cut's token cannot be placed yet (past the list's newest entry and the log cannot count to it yet, or
             # its list not begun): it waits as it stands
             planned[table] = _waiting(listed_at(start[table])[0], None, WaitReason(at), None)
         elif isinstance(at, str):
-            planned[table] = _decided(end, at)
+            planned[table] = _decided(end, at, detail=detail)
         else:
             asked[table] = (at, end)
     found: tuple[DeltaListRange, ...] = await delta_file_ranges_at(reader, base, asked, workers=workers)
@@ -1090,7 +1104,7 @@ async def plan_reads(
                 )
         elif span.outcome != "complete":
             # the list can never give the range as things stand: its typed reason, never an age
-            planned[span.table] = _decided(span.upto, reason, blocks=listed.blocks_read)
+            planned[span.table] = _decided(span.upto, reason, blocks=listed.blocks_read, detail=listed.detail)
         else:
             planned[span.table] = _planned(by_source[span.table], listed, asked[span.table][0])
     return planned, tuple(costs)
@@ -1449,6 +1463,7 @@ async def moved_keys(
             prefix_cuts=walk.prefix_cuts if reason is None else None,
             clears_unplaced=walk.clears_unplaced if reason is None else 0,
             decided_by=decided_by if reason is not None else None,
+            detail=walk.detail if reason is not None else None,
         )
     return MovedKeys(tables=moved, segment=segment, list_costs=list_costs)
 

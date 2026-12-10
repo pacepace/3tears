@@ -6,6 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a quiet table marked past the writer's reach is known, nothing moved; a walk that decides `list_behind_log` says which
+
+**Fixed** (reports dev round 2, 2026-12-10: 612 browser cuts stuck at a pod's start). At a cold start a copy marks
+its quiet tables at the log's head (a full's token, or the first-sight quiet move): a record of another table, past
+the reach the writer last recorded (`reached.json`). A cut's range (`delta_file_ranges_at`) or a full's place
+(`delta_list_position`) walked the log from that reach to the mark. The log's walk takes the mark for one of the
+table's own records, so it answered `record_dropped`, read as `list_behind_log`, final: every cut reading a quiet table
+could not advance until the writer's next list round. Now a walk answered `record_dropped` that ends before the mark is
+judged once more against the table's own newest record the log holds (one `newest_epochs` read of the one table; the
+log's state once more only when it holds none of the table). It is complete when it found that record, or the record
+is at or before the walk's start (records leave the log only from its front, or by a reset's rollup, which leaves a
+newer one). Unchanged: a walk the log's retention passed (`aged_out`), a record of the table the walk did not find, and
+a table written after the mark stay `list_behind_log`, final; a mark at the table's own record reads exactly as before,
+with no read beyond the walk.
+
+**Added:** `DeltaListRange.detail`, `DeltaListAt.detail` and `MovedTable.detail`: for a range or a place the log's walk
+decided, the walk as text (its own reason, `aged_out` or `record_dropped`; where it started; where the list ended; the
+writer's reach it trusted; where it was asked to reach). `CannotAdvance.why` carries it in brackets after the reason, and
+the copy's list catch-up says it on its "cannot catch up from its durable list" line (`walk`). Reasons and their words
+are unchanged (`list_behind_log`).
+
+**Consumers:** what changes: a quiet table past the writer's reach at a pod's start no longer answers
+`list_behind_log`; its cuts advance (nothing moved). A cut that cannot advance for `list_behind_log` logs which walk
+decided it, through `CannotAdvance.why`, with no consumer change.
+
 ### core: a load's keys are known from its file's rows; a cut that cannot advance names the record
 
 **Fixed** (reports dev round 1, 2026-12-09: 565 browser cuts frozen). A load from files (`load_files`; the hub's

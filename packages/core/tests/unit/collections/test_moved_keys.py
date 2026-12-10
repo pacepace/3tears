@@ -1186,6 +1186,33 @@ async def test_a_record_the_log_dropped_for_good_is_final_never_a_wait(
         _close(moved)
 
 
+async def test_a_table_the_log_s_walk_left_unknown_says_which_walk_decided_it(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a table whose keys are unknown because the log's walk past its list stopped short
+    (``list_behind_log``) does not say which walk decided it: the walk's own reason (here ``record_dropped``), where it
+    started and where it was asked to reach (``MovedTable.detail``, what the consumer's cannot-advance line names,
+    3tears ``CannotAdvance.why``); or if saying so changes the reason or its word (both stay ``list_behind_log``). Why
+    (dev round 2, 2026-12-10): 612 cuts logged ``list_behind_log`` alone."""
+    root = tmp_path / "delta"
+    log = _DroppedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    listed = log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1)]), "v1"))
+    log.fold(root)
+    gone = log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 2)]), "v2-gone"))
+    log.dropped.add(int(gone.rpartition(":")[2]))
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 3)]), "v3"))
+    moved = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: log.at(start)}, fold=False)
+    try:
+        table = moved.tables[RESULTS_TABLE]
+        assert table.reason is UnknownReason.LIST_BEHIND_LOG and table.why == "list_behind_log"
+        assert table.detail is not None, "the walk that decided it is said"
+        for said in ("record_dropped", f"from {listed}", f"to {table.upto}"):
+            assert said in table.detail, (said, table.detail)
+    finally:
+        _close(moved)
+
+
 #: records the range holds before its wait in :func:`test_a_wait_at_the_ranges_last_record_opens_each_list_block_once`:
 #: positions 2 to 300 past a cut at 1, so the part read spans the list's first three blocks (3tears' 128 a block)
 _SPANNED: Final = 299

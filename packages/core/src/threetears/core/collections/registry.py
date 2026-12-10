@@ -1597,7 +1597,7 @@ class CollectionRegistry:
         try:
             at = await delta_list_position(changes, root, table_name, mark, workers=workers)
             if at.position is None:
-                return self._from_list_refused(table_name, at.reason or "no_list", (at.blocks_read, 0))
+                return self._from_list_refused(table_name, at.reason or "no_list", (at.blocks_read, 0), at.detail)
             listed = await delta_list_listed(root, table_name, at.position, workers=workers)
         except DeltaListMismatchError as exc:
             log.warning(
@@ -1620,7 +1620,11 @@ class CollectionRegistry:
                 # the log let go of what the list has not reached (the list's writer away past the log's retention, or
                 # a record dropped for good): list_behind_log, final; a log moved under the walk is judged next pass
                 why = "list_behind_log" if walk.reason in ("aged_out", RECORD_DROPPED) else walk.reason
-                return self._from_list_refused(table_name, why, blocks)
+                walked = (
+                    f"the log's walk answered {walk.reason}: from {through} to {token}; first missing "
+                    f"{walk.first_missing}"
+                )
+                return self._from_list_refused(table_name, why, blocks, walked)
         elif through == mark:
             # the list vouches for nothing past the mark, and the log no longer can: nobody can say
             return self._from_list_refused(table_name, "list_behind_log", blocks)
@@ -1791,7 +1795,9 @@ class CollectionRegistry:
             range_blocks=blocks[1],
         )
 
-    def _from_list_refused(self, table_name: str, why: str, blocks: tuple[int, int]) -> ListCatchUp:
+    def _from_list_refused(
+        self, table_name: str, why: str, blocks: tuple[int, int], detail: str | None = None
+    ) -> ListCatchUp:
         """the list's answer when it cannot catch the table up, with nothing applied: a wait (:data:`_LIST_WAITS`), or a
         recovery (every other reason). The table stays behind as it was (``aged_out``), so the copy's recovery is the
         one it always took; the list's reason is said here.
@@ -1802,6 +1808,10 @@ class CollectionRegistry:
         :ptype why: str
         :param blocks: the list blocks the position lookup and the range read opened before it was answered
         :ptype blocks: tuple[int, int]
+        :param detail: the log's walk that decided it, as text (``DeltaListAt.detail``, or the catch-up's own walk:
+            its reason, from where to where), said on the line; None when no walk decided it. Why (dev round 2,
+            2026-12-10): ``list_behind_log`` alone did not say which walk, from where to where, decided it
+        :ptype detail: str | None
         :return: the answer
         :rtype: ListCatchUp
         """
@@ -1811,7 +1821,7 @@ class CollectionRegistry:
             + (
                 "it waits, and the next pass reads the list again" if wait else "it is recovered from the writer's full"
             ),
-            extra={"extra_data": {"table": table_name, "why": why, "blocks": blocks}},
+            extra={"extra_data": {"table": table_name, "why": why, "blocks": blocks, "walk": detail}},
         )
         return ListCatchUp(reason=why, recover=not wait, position_blocks=blocks[0], range_blocks=blocks[1])
 
