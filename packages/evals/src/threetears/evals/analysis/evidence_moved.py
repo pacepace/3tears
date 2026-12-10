@@ -13,7 +13,8 @@ takeaway (``information-architecture.md`` §3.4, T2; owner 2026-12-10).
 - **A run finished since.** A report written over a run that did not finish
   (:func:`~threetears.evals.analysis.completeness.bundle_stopped_short`) reads stale once every such run has
   completed, been archived or left the campaign: what it froze is no longer the campaign's evidence. Read off the
-  store, one batch read of those runs, and only for a report written over one.
+  store, one batch read of those runs, and only for a report written over one. A run the campaign still names that
+  the store no longer holds is not read as finished: nothing says it did.
 """
 
 from __future__ import annotations
@@ -87,9 +88,8 @@ class EvidenceMoved:
             said.append(f"{self.joined} more {'run' if self.joined == 1 else 'runs'} joined the campaign")
         if self.left:
             said.append(f"{_runs(self.left)} left {'it' if self.joined else 'the campaign'}")
-        if not said:
-            # Every run it read unfinished left the campaign: ``left`` counts each one the runs held then name.
-            said.append("its unfinished runs left the campaign")
+        # Never empty: a report finished since counts each run it read unfinished as finished or archived, or, where the
+        # campaign holds it no longer, among ``left`` (the runs held then name every one of them).
         moved = said[0] if len(said) == 1 else f"{', '.join(said[:-1])} and {said[-1]}"
         return f"Written before {moved}; {_REGENERATE}"
 
@@ -106,7 +106,9 @@ def evidence_moved(
     :param frozen: The campaign bundle the report was written over.
     :return: What moved; :attr:`EvidenceMoved.moved` is False where nothing did.
     """
-    held_then = set(observation_refs)
+    unfinished = {run_id for aspect in frozen.aspects for run_id in aspect.incomplete_runs}
+    # A run the report read unfinished was one the campaign held then, whether or not the report's refs name it.
+    held_then = set(observation_refs) | unfinished
     for aspect in frozen.aspects:
         held_then |= {*aspect.unresolved_run_ids, *aspect.archived_run_ids}
     held_now = set(campaign.run_ids)
@@ -114,10 +116,12 @@ def evidence_moved(
     finished = archived = 0
     finished_since = False
     if stopped:
-        unfinished = {run_id for aspect in frozen.aspects for run_id in aspect.incomplete_runs}
         still_held = sorted(unfinished & held_now)
         runs = storage.load_eval_runs(still_held, campaign.scope_id) if still_held else []
-        finished_since = not any(run.status != "completed" and not run.archived for run in runs)
+        # The batch read skips an id the store no longer holds; such a run is not read as finished, since nothing
+        # says it did, so the line claims nothing of it.
+        missing = set(still_held) - {run.id for run in runs}
+        finished_since = not missing and not any(run.status != "completed" and not run.archived for run in runs)
         archived = sum(1 for run in runs if run.archived)
         finished = sum(1 for run in runs if run.status == "completed" and not run.archived)
     return EvidenceMoved(
