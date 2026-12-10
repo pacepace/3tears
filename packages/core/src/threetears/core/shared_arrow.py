@@ -66,7 +66,8 @@ finds a newer one current. A worker whose private memory (its anonymous pages: t
 own) passes the pool's bound while a job runs hands what it freed back in place after the job; one still past the
 bound then has its pool replaced, so what it allocated goes back to the system: the fresh workers start on a thread
 while the old ones keep taking jobs, so no job waits for a start while a usable worker is left. A
-reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, first come first
+reader's job (``reader=True``) is given the next free worker ahead of every background job waiting, and an ordinary
+background job ahead of every whole rewrite's job waiting (:class:`JobKind`, set by :func:`job_kind`), first come first
 served within each.
 
 Guide: ``docs/shared-arrow.md``.
@@ -78,6 +79,7 @@ import asyncio
 import atexit
 import collections
 import contextlib
+import contextvars
 import ctypes
 import enum
 import fcntl
@@ -143,7 +145,7 @@ from threetears.core.process_memory import (
 from threetears.core.processes import exit_with_parent, name_process, start_worker_server
 from threetears.interfaces.errors import PicklesWhole, sendable_error
 from threetears.observe import BuildOnce, FrozenWeakKeys, FrozenWeakSet, contain, get_logger, remove_tree, slow_path
-from threetears.observe.metrics import counter, histogram
+from threetears.observe.metrics import counter, gauge, histogram
 
 
 # pyarrow alone carries the store, its slots and hand-offs, and the pool: a process that never opens DuckDB (the hub,
@@ -177,6 +179,7 @@ __all__ = [
     "FileTokens",
     "HandedTables",
     "JobContext",
+    "JobKind",
     "JobResult",
     "MappedSegment",
     "MappedTables",
@@ -202,6 +205,7 @@ __all__ = [
     "epochs_version",
     "serving_fallback_counted",
     "file_tokens",
+    "job_kind",
     "merge_parts",
     "merged_rows",
     "parts_apart",
@@ -5936,31 +5940,100 @@ def _said_goodbye(reader: multiprocessing.connection.Connection) -> bool:
         return False
 
 
+class JobKind(enum.StrEnum):
+    """what a pool's background job (one not a reader's) is, for its turn at a worker: an ordinary job ahead of every
+    whole rewrite's job waiting, first come first served within each. Set for everything submitted under
+    :func:`job_kind`; a job submitted outside it is ordinary, and a reader's job (``run(..., reader=True)``) goes ahead
+    of both whatever its kind.
+
+    **Why.** After a reset, a copy's whole rewrite of its file cuts and the live loads shared the pod's two workers,
+    first come first served: the rewrite finished 4 of about 21 sets in 26 minutes under load (316.7 s alone) while the
+    loads queued behind its jobs. Its jobs now wait while any ordinary job waits; a job already running is never
+    stopped, no worker is held back for either (with no ordinary job waiting, every worker serves the rewrite), and
+    no worker or memory is added.
+    """
+
+    #: a pass, a build, a live load's job: the default
+    BACKGROUND = "background"
+    #: one job of a whole rewrite (a reset's rewrite of every file cut): served once no reader or ordinary job waits
+    REWRITE = "rewrite"
+
+
+#: the kind every job submitted now is given (:meth:`SharedArrowPool.run` reads it as the job asks for its turn).
+#: A context variable, so it travels as the code submitting does: an asyncio task copies its creator's context as it
+#: is made (``create_task``, ``ensure_future``, ``gather`` of coroutines, a ``TaskGroup``), ``asyncio.to_thread`` and
+#: ``asyncio.run`` from a thread copy the calling thread's, and ``loop.run_in_executor`` copies none (a job submitted
+#: from such a thread is ordinary unless it sets the kind there itself)
+_JOB_KIND: Final[contextvars.ContextVar[JobKind]] = contextvars.ContextVar(
+    "threetears_shared_arrow_job_kind", default=JobKind.BACKGROUND
+)
+
+#: the waiting-turn label of a reader's job, beside each :class:`JobKind`'s value
+_READER: Final = "reader"
+
+#: jobs waiting for a worker, by the queue they wait in: ``reader``, then each :class:`JobKind` (served in that order)
+_JOBS_WAITING = gauge(
+    "threetears_shared_arrow_jobs_waiting",
+    description="shared Arrow jobs waiting for a worker of their own, by kind: reader, background, rewrite",
+    label_names=("pool", "kind"),
+)
+
+
+@contextlib.contextmanager
+def job_kind(kind: JobKind) -> Iterator[None]:
+    """give every pool job submitted under this block ``kind`` (:class:`JobKind`): the code inside awaits
+    :meth:`SharedArrowPool.run`, directly or through what calls it (3tears' moved-keys and moved-rows jobs among
+    them), or starts the tasks that do. The kind before is back on exit.
+
+    :param kind: the kind
+    :ptype kind: JobKind
+    :return: a context manager
+    :rtype: Iterator[None]
+    """
+    token = _JOB_KIND.set(kind)
+    try:
+        yield
+    finally:
+        _JOB_KIND.reset(token)
+
+
 class _Turns:
     """a pool's workers handed out one job at a time: a reader's job takes the next free worker ahead of every
-    background job waiting, first come first served within each. Thread-safe: jobs ask from any thread or loop, and a
-    turn comes back from the executor's thread as its job ends.
+    background job waiting, an ordinary background job ahead of every whole rewrite's (:class:`JobKind`), first come
+    first served within each. Thread-safe: jobs ask from any thread or loop, and a turn comes back from the executor's
+    thread as its job ends.
 
     A job is given to the executor only once it has a worker of its own: an executor queues what it is given in
     submission order, so a reader given to it behind a run of background jobs waited for all of them (reports
-    worklist 2026-11-02: a client's first read queued behind the passes).
+    worklist 2026-11-02: a client's first read queued behind the passes). A turn given is never taken back: a job
+    running keeps its worker until it ends, whatever arrives meanwhile.
+
+    Each queue is an ordered mapping, oldest first: the first waiting is taken, and a turn whose caller stopped waiting
+    is taken out, at the same cost however many wait, so each queue's length is its waiting jobs (:meth:`waiting`).
 
     :param workers: the turns there are
     :ptype workers: int
+    :param name: the pool's name in its metrics (``pool``)
+    :ptype name: str
     """
 
-    def __init__(self, workers: int) -> None:
+    def __init__(self, workers: int, name: str) -> None:
         self._free = workers
         self._lock = threading.Lock()
-        self._readers: collections.deque[Future[None]] = collections.deque()
-        self._passes: collections.deque[Future[None]] = collections.deque()
+        #: each queue by its label, in the order a free turn is offered: readers, ordinary jobs, a rewrite's
+        self._waiting: dict[str, collections.OrderedDict[Future[None], None]] = {
+            label: collections.OrderedDict() for label in (_READER, *(kind.value for kind in JobKind))
+        }
+        self._gauges = {label: _JOBS_WAITING.labels(pool=name, kind=label) for label in self._waiting}
 
-    def ask(self, reader: bool) -> Future[None]:
-        """a turn: done once a worker is the job's. A caller that stops waiting cancels it; one that cannot (the turn
-        was given meanwhile) gives it back (:meth:`give_back`).
+    def ask(self, reader: bool, kind: JobKind = JobKind.BACKGROUND) -> Future[None]:
+        """a turn: done once a worker is the job's. A caller that stops waiting withdraws it (:meth:`withdraw`), and
+        gives it back if it was given meanwhile (:meth:`give_back`).
 
-        :param reader: whether the job is a reader's
+        :param reader: whether the job is a reader's (ahead of every kind)
         :ptype reader: bool
+        :param kind: a background job's kind; read only when ``reader`` is False
+        :ptype kind: JobKind
         :return: the turn
         :rtype: Future[None]
         """
@@ -5970,30 +6043,64 @@ class _Turns:
                 self._free -= 1
                 given = turn.set_running_or_notify_cancel()
             else:
-                (self._readers if reader else self._passes).append(turn)
+                label = _READER if reader else kind.value
+                self._waiting[label][turn] = None
+                self._gauges[label].set(len(self._waiting[label]))
                 given = False
         if given:
             turn.set_result(None)
         return turn
 
+    def withdraw(self, turn: Future[None]) -> bool:
+        """a turn whose caller stopped waiting: cancelled and out of its queue, unless it was given meanwhile.
+
+        :param turn: the turn (:meth:`ask`)
+        :ptype turn: Future[None]
+        :return: whether it was withdrawn; False when it was given, and so is the caller's to give back
+        :rtype: bool
+        """
+        with self._lock:
+            withdrawn = turn.cancel()
+            if withdrawn:
+                for label, waiting in self._waiting.items():
+                    if turn in waiting:
+                        del waiting[turn]
+                        self._gauges[label].set(len(waiting))
+        return withdrawn
+
     def give_back(self) -> None:
-        """a job done with its worker: the turn goes to the first reader waiting, else the first background job,
-        else back to the free ones. A turn whose caller stopped waiting is passed over.
+        """a job done with its worker: the turn goes to the first reader waiting, else the first ordinary background
+        job, else the first of a rewrite's jobs, else back to the free ones. A turn whose caller stopped waiting is
+        passed over.
 
         :return: nothing
         :rtype: None
         """
         given: Future[None] | None = None
         with self._lock:
-            for waiting in (self._readers, self._passes):
+            for label, waiting in self._waiting.items():
+                taken = False
                 while waiting and given is None:
-                    turn = waiting.popleft()
+                    turn, _ = waiting.popitem(last=False)
+                    taken = True
                     if turn.set_running_or_notify_cancel():
                         given = turn
+                if taken:
+                    self._gauges[label].set(len(waiting))
             if given is None:
                 self._free += 1
         if given is not None:
             given.set_result(None)
+
+    def waiting(self) -> dict[str, int]:
+        """the jobs waiting for a worker, by queue: ``reader``, then each :class:`JobKind`'s value.
+
+        :return: label -> jobs waiting
+        :rtype: dict[str, int]
+        """
+        with self._lock:
+            counts = {label: len(waiting) for label, waiting in self._waiting.items()}
+        return counts
 
 
 class _Run:
@@ -6208,8 +6315,9 @@ class SharedArrowPool:
     (:func:`~threetears.core.processes.start_worker_server`): make the pool as the pod starts, or on a thread, since
     the server's own start, once per process, is the one ``fork_exec`` of the serving process left. Each worker exits
     when the process that made the pool dies. At most ``workers`` jobs are given to the workers at once; the rest wait
-    their turn, a reader's job (``run(..., reader=True)``) ahead of every background job, first come first served
-    within each.
+    their turn, a reader's job (``run(..., reader=True)``) ahead of every background job, an ordinary one ahead of every
+    whole rewrite's (:class:`JobKind`, set by :func:`job_kind`), first come first served within each; how many wait of
+    each is :attr:`waiting`.
 
     :param store: the store
     :ptype store: SharedArrowStore
@@ -6269,7 +6377,7 @@ class SharedArrowPool:
         self._context = start_worker_server(preload)
         #: the process the workers work for: each exits once it is gone
         self._serving = os.getpid()
-        self._turns = _Turns(workers)
+        self._turns = _Turns(workers, name)
         #: the generation jobs are given to; None before the first is ready, and after close
         self._pool: ProcessPoolExecutor | None = None
         #: the generation being started on its thread (:meth:`_start_generation`), as the future its waiters wait on
@@ -6380,6 +6488,17 @@ class SharedArrowPool:
         return self._waited
 
     @property
+    def waiting(self) -> dict[str, int]:
+        """jobs waiting for a worker of their own, by kind: ``reader``, then each :class:`JobKind`'s value
+        (``background``, ``rewrite``), in the order a free worker serves them; the gauge
+        ``threetears_shared_arrow_jobs_waiting`` says the same, labelled ``pool`` and ``kind``.
+
+        :return: kind -> jobs waiting
+        :rtype: dict[str, int]
+        """
+        return self._turns.waiting()
+
+    @property
     def kept_in_place(self) -> int:
         """jobs whose worker peaked past its bound and was kept, what it freed handed back in place
         (:func:`_release_private`): a diagnostic, written only by this object.
@@ -6403,7 +6522,8 @@ class SharedArrowPool:
         result_grow_to: int | None = None,
     ) -> JobResult:
         """run ``job(context, *args)`` in a worker, once one is free for it: a reader's job ahead of every background
-        job waiting, first come first served within each.
+        job waiting, an ordinary background job ahead of every whole rewrite's (submitted under
+        ``job_kind(JobKind.REWRITE)``, :func:`job_kind`), first come first served within each.
 
         :param job: the job, a module function (pickled by name)
         :ptype job: Callable[..., Any]
@@ -6429,7 +6549,7 @@ class SharedArrowPool:
             None for no growth
         :ptype result_grow_to: int | None
         :param reader: a reader's job (a page a client waits on), given the next free worker ahead of every background
-            job (a pass, a build) waiting
+            job (a pass, a build, a rewrite's) waiting, whatever :func:`job_kind` says
         :ptype reader: bool
         :return: its value, and its result tables mapped here (the caller closes them)
         :rtype: JobResult
@@ -6452,11 +6572,13 @@ class SharedArrowPool:
             pieces = None if result_pieces is None else (result_pieces, result_minimum, result_grow_to)
             # a worker of its own first, waited for off every thread: a caller that stops waiting gives its turn up, or
             # back once given
-            turn = self._turns.ask(reader)
+            # the kind as the job is submitted: this coroutine runs in its caller's task, so the caller's context
+            # (job_kind's block, or the task it started inside one) is read here, before any thread hop
+            turn = self._turns.ask(reader, _JOB_KIND.get())
             try:
                 await asyncio.wrap_future(turn)
             except asyncio.CancelledError:
-                if not turn.cancel():
+                if not self._turns.withdraw(turn):
                     self._turns.give_back()
                 raise
             # leased, reserved and submitted on a thread: a lease waits on a sweep, and a job with no usable worker at
