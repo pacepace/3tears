@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a write's statement stamp reaches only its own record, whatever context its advance runs in
+
+**Fixed** (cobalt dev hub, 2026-12-10: the log keeper flagged 21 `nats_pod_connections` records written by pods on
+85100bb0a, which already held the commit-naming fix, each naming an `s_min` 600 s to 6,680 s below its mark's restore
+floor). A one-statement stamped write on the pool notes its stamp in the writer's context (`stamp_for`,
+`note_statement_stamp`) and its record takes it (`taken_statement_stamp`), but `bypassing_write` runs that advance
+under `asyncio.shield`, in a copy of the context: the take cleared the copy only, so a long-lived task (the hub fence's
+tend pass, every 10 minutes) named its first stamp on every later record. Each noted stamp is now held as the commit
+namings are (`BlockNamed`): the advance that takes it, or a later note of the table that folds it in, closes it for
+every context holding it, so each write's record names its own stamp. Rows were and are stamped fresh: only the
+record's `s_min` was wrong, always on the low (safe) side, and the false margin lines hid real ones.
+
+**Consumers:** nothing to change; the hub's fence and `nats_connections` writes name their own stamps once re-pinned.
+
 ### core: a full pinned below a set's position only by a quiet mark is not refused
 
 **Fixed** (cobalt dev round 3, 2026-12-10: 251 fulls refused with `FullBelowSetError` on one replica at a start, no row
