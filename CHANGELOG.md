@@ -6,6 +6,35 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the file-set keys' prefixes are the caller's, always given; `FakeKvBucket` can stand for a pod's grant
+
+**Changed** (a real pod, 2026-12-09). `settle_set` and `update_set` defaulted `failed_prefix` to the bare
+`FAILED_CUT_PREFIX`, a key with no owner scope. A pod's grant on the shared leases bucket covers only `<scope>.>`, so on
+a pod whose caller had not passed its own prefix every failed-record read was refused and ran out the KV call's whole
+deadline; every test passed it, because no test bucket checked a grant. Now every key prefix in the file-set code is a
+required keyword argument with no default, so a caller that forgets one fails at type-check and at the call:
+
+- `threetears.core.collections.cut_updates`: `update_set(position_prefix=, failed_prefix=)`,
+  `settle_set(position_prefix=, failed_prefix=)`, `check_full(position_prefix=)`, `set_position_key(set_name, *,
+  prefix=)`.
+- `threetears.core.collections.failed_cuts`: `failed_cut_key(cut, *, prefix=)`, `read_failed(positions, cut, *,
+  prefix=)`, `record_failed(..., prefix=)`, `clear_failed(..., prefix=)`.
+
+Pass your lease's stored form of each constant: `lease.stored_key(SET_POSITION_PREFIX)` and
+`lease.stored_key(FAILED_CUT_PREFIX)`. The claims' and landed notes' keys are unchanged: they go through the lease,
+which leads them with its scope.
+
+**New** `FakeKvBucket(..., granted_key_scope=)` (`threetears.core.testing.kv`): a bucket as a pod reaches it through
+its grant. Every get, put, create, update, delete, listing or watch of a key or prefix outside `<scope>.` raises a
+plain `KvError` at once (what the real call raises after its deadline: a permissions violation is never answered),
+touching nothing, and the key is kept in `FakeKvBucket.refused_keys`. Default `None`: every key granted, as before.
+
+**Consumers (reports) must act:** `pod/update_files.py` already passes `lease.stored_key(SET_POSITION_PREFIX)` and
+`lease.stored_key(FAILED_CUT_PREFIX)` at every `update_set`, `settle_set`, `check_full`, `record_failed` and
+`clear_failed` call; its `read_failed` call and its tests' `set_position_key`, `failed_cut_key` and `read_failed` calls
+pass the prefix positionally and must name it (`prefix=`). Its browser-files test worlds build their lease with a key
+scope over a granted bucket, as the pod's grant is.
+
 ### core: a writer's decision states its result's bound, and its result grows to it
 
 **Fixed** (reports' first LSF pull of a large state, 2026-12-09). `WriterDrops.name` ran a decision's job with 1 MiB

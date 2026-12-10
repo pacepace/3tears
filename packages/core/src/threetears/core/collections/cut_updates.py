@@ -178,6 +178,17 @@ leaves its cut with no file, and a replica that did not see the failure proves t
   of the keys); one error log line a record written (set, cut, version, code, why) and one info line a record
   cleared. A cut failed all night shows as a difference that does not return to zero.
 
+**The keys' prefixes** (2026-12-09). Every key this module reads or writes in the caller's positions bucket leads with
+a prefix the caller gives: ``position_prefix`` (the set's position, :data:`SET_POSITION_PREFIX` in the caller's
+lease-stored form, ``KVLease.stored_key``) and ``failed_prefix`` (a cut's failed record, ``FAILED_CUT_PREFIX`` the same
+way). Both are required keyword arguments, with no default. WHY: the bucket is shared, and a pod's grant on it covers
+only its own owner scope (``<scope>.>``, ``subject_permissions.kv_owner_keys``); the caller owns its scope, so only it
+can say the key its grant reaches. A default of the bare constant was a key outside every pod's grant: on a real pod
+(2026-12-09) every failed-record read under it was refused, each costing the KV call's whole deadline, while every test
+passed it because no test bucket checked a grant. Required, a caller that forgets one fails at type-check and at the
+call, never on a live pod. The claims' and landed notes' keys need no such argument: they go through the lease, which
+leads them with its scope itself.
+
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
 """
 
@@ -213,7 +224,6 @@ from threetears.core.collections.cut_update_costs import CutUpdateCosts, Making,
 from threetears.core.collections.delta_list import RecordedPosition, delta_list_position, position_text
 from threetears.core.collections.epoch_change import EpochChangeReader
 from threetears.core.collections.failed_cuts import (
-    FAILED_CUT_PREFIX,
     FailedCut,
     clear_failed,
     read_failed,
@@ -965,7 +975,8 @@ async def update_cut(
 # -- one read per set --------------------------------------------------------------------------------------------------
 
 #: the set positions' keys' leading token (:func:`set_position_key`), so a set's position is never another key of the
-#: bucket it is kept in
+#: bucket it is kept in. Never used bare: every function here takes the caller's lease-stored form of it, no default
+#: ("The keys' prefixes" in the module docstring)
 SET_POSITION_PREFIX: Final = "file-set-position"
 
 #: how many times a pass writes the set's position again after a compare-and-set lost to another process's: each loss
@@ -1006,12 +1017,14 @@ _REFUSED_FULLS = counter(
 )
 
 
-def set_position_key(set_name: str, prefix: str = SET_POSITION_PREFIX) -> str:
+def set_position_key(set_name: str, *, prefix: str) -> str:
     """the NATS key holding a set's position: ``<prefix>.<set segments>`` (the set's ``/`` as the key's ``.``).
 
     :param set_name: the file set's name (``/``-separated plain segments)
     :ptype set_name: str
-    :param prefix: the key's leading token (:data:`SET_POSITION_PREFIX`)
+    :param prefix: the key's leading token: the caller's lease-stored form of :data:`SET_POSITION_PREFIX`
+        (``KVLease.stored_key``), required because the caller's grant on a shared bucket covers only its own scope
+        ("The keys' prefixes" in the module docstring)
     :ptype prefix: str
     :return: the key
     :rtype: str
@@ -1265,7 +1278,7 @@ async def _settle(
     held: tuple[CutPosition | None, int | None, frozenset[str]],
     *,
     place: bool,
-    failed_prefix: str = FAILED_CUT_PREFIX,
+    failed_prefix: str,
 ) -> _Settle:
     """rule 1: the set's position created only once every given cut has a file. ``held`` is the key as already read
     (:func:`_read_position`); when it holds the position, nothing else is read. Otherwise one ``live.json`` a cut; with
@@ -1288,7 +1301,7 @@ async def _settle(
     read = 0
     for cut in cuts:
         # a cut the set's value names as moved past while failed is left out as a recorded one is, its record unread
-        if cut in named or await read_failed(positions, CutKey(set_name, cut), failed_prefix) is not None:
+        if cut in named or await read_failed(positions, CutKey(set_name, cut), prefix=failed_prefix) is not None:
             continue
         read += 1
         standing = standing_of(await writer.live_positions(set_name, cut))
@@ -1326,8 +1339,8 @@ async def settle_set(
     at: UpdatePass,
     cuts: Sequence[FileSetSpec],
     *,
-    position_prefix: str = SET_POSITION_PREFIX,
-    failed_prefix: str = FAILED_CUT_PREFIX,
+    position_prefix: str,
+    failed_prefix: str,
 ) -> SetSettled:
     """rule 1 of the set position (the owner, 2026-12-08): create the set's position only once every cut of the set has
     a file. The caller runs it once a set at the end of every move that wrote a full; :func:`update_set` does the same
@@ -1353,10 +1366,13 @@ async def settle_set(
     :ptype at: UpdatePass
     :param cuts: every cut of the set
     :ptype cuts: Sequence[FileSetSpec]
-    :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
+    :param position_prefix: the set position's key's leading token (:func:`set_position_key`): the caller's
+        lease-stored form of :data:`SET_POSITION_PREFIX` (``KVLease.stored_key``), required because the caller's grant
+        on a shared bucket covers only its own scope ("The keys' prefixes" in the module docstring)
     :ptype position_prefix: str
     :param failed_prefix: the failed records' keys' leading token (``failed_cuts.failed_cut_key``): a cut with a record
-        is left out
+        is left out. The caller's lease-stored form of ``FAILED_CUT_PREFIX``, required for the same reason as
+        ``position_prefix``
     :ptype failed_prefix: str
     :return: the position as the key holds it, whether this call created it, and which cuts have no file
     :rtype: SetSettled
@@ -1365,7 +1381,7 @@ async def settle_set(
     :raises DeltaListMismatchError: when a durable list's blocks are not in order
     """
     set_name = _set_name(cuts)
-    key = set_position_key(set_name, position_prefix)
+    key = set_position_key(set_name, prefix=position_prefix)
     held = await _read_position(positions, key, tuple(at.wanted))
     settled = await _settle(
         positions,
@@ -1389,7 +1405,7 @@ async def check_full(
     standing: CutStanding,
     reached: CutPosition,
     *,
-    position_prefix: str = SET_POSITION_PREFIX,
+    position_prefix: str,
 ) -> None:
     """rule 2 of the set position (the owner, 2026-12-08): refuse a cut's full older than the set's position or than
     the cut's own listing (clause ii). Run under the full's claim, before any of its rows is read.
@@ -1406,12 +1422,14 @@ async def check_full(
     :ptype standing: CutStanding
     :param reached: the positions the full would reach (the replica's pin)
     :ptype reached: CutPosition
-    :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
+    :param position_prefix: the set position's key's leading token (:func:`set_position_key`): the caller's
+        lease-stored form of :data:`SET_POSITION_PREFIX` (``KVLease.stored_key``), required because the caller's grant
+        on a shared bucket covers only its own scope ("The keys' prefixes" in the module docstring)
     :ptype position_prefix: str
     :raises FullBelowSetError: when the full is older; nothing may be written, and the replica tries again with a newer
         pin on its next move
     """
-    entry = await positions.get_entry(key=set_position_key(spec.set_name, position_prefix))
+    entry = await positions.get_entry(key=set_position_key(spec.set_name, prefix=position_prefix))
     held: Mapping[str, Any] = EMPTY if entry is None else json.loads(entry[0])
     listed: CutPosition = standing.reached if isinstance(standing, Recorded) else EMPTY
     floor: dict[str, str] = {}
@@ -1583,7 +1601,8 @@ async def _start_of(
     set_name: str,
     specs: Mapping[str, FileSetSpec],
     at: UpdatePass,
-    failed_prefix: str = FAILED_CUT_PREFIX,
+    *,
+    failed_prefix: str,
 ) -> tuple[CutPosition | None, int | None, frozenset[str], _Settle | None]:
     """the set's position the pass reads from and its key's revision: its key's (one KV read), or, absent, settled
     from the cuts' listings (rule 1, :func:`_settle`; another process's, when it created the key first), the settle
@@ -1664,7 +1683,7 @@ async def _claim_read[T](read: Awaitable[T]) -> T:
 async def _failed_of(positions: KvBucketLike, cut: CutKey, standing: CutStanding, prefix: str) -> FailedCut | None:
     """a named cut's failed record, read under its claim (one KV read, by key); a record whose pin the cut's listing
     already reaches is stale (a success that did not read it) and is deleted here."""
-    found = await read_failed(positions, cut, prefix)
+    found = await read_failed(positions, cut, prefix=prefix)
     if found is not None and isinstance(standing, Recorded) and found.passed_by(standing.reached):
         await _cleared(positions, cut, standing.reached, prefix)
         return None
@@ -1720,11 +1739,11 @@ async def update_set(
     *,
     concurrency: int,
     key_prefix: str | None = None,
-    position_prefix: str = SET_POSITION_PREFIX,
+    position_prefix: str,
     choices: VersionChoices | None = None,
     claims: CutClaims | None = None,
     code: str = "",
-    failed_prefix: str = FAILED_CUT_PREFIX,
+    failed_prefix: str,
 ) -> SetUpdate:
     """one pass over a whole set: the set's position read by key, the new changes' keys read ONCE from it, the cuts
     they name claimed and written (each under its lease, at most ``concurrency`` at once, each from its own listing),
@@ -1773,7 +1792,9 @@ async def update_set(
     :ptype concurrency: int
     :param key_prefix: the claims' lease keys' leading token; None for :data:`CUT_LEASE_PREFIX`. Only with ``lease``
     :ptype key_prefix: str | None
-    :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
+    :param position_prefix: the set position's key's leading token (:func:`set_position_key`): the caller's
+        lease-stored form of :data:`SET_POSITION_PREFIX` (``KVLease.stored_key``), required because the caller's grant
+        on a shared bucket covers only its own scope ("The keys' prefixes" in the module docstring)
     :ptype position_prefix: str
     :param choices: each named cut's version choice (its number, time, reset rule and computed tables), asked with the
         cut and its live record under its claim (:data:`VersionChoices`); None for the defaults
@@ -1785,7 +1806,8 @@ async def update_set(
     :param code: the caller's code identity, kept in a failed cut's record (``failed_cuts.FailedCut.code``): a build
         at another code tries the cut again
     :ptype code: str
-    :param failed_prefix: the failed records' keys' leading token (``failed_cuts.failed_cut_key``)
+    :param failed_prefix: the failed records' keys' leading token (``failed_cuts.failed_cut_key``): the caller's
+        lease-stored form of ``FAILED_CUT_PREFIX``, required for the same reason as ``position_prefix``
     :ptype failed_prefix: str
     :return: what the pass read, named, wrote and left the set's position at
     :rtype: SetUpdate
@@ -1800,9 +1822,11 @@ async def update_set(
     held = _claims_of(lease, claims, writer, key_prefix)
     set_name, rule = _set_name(cuts), _rule(at)
     specs = {spec.cut: spec for spec in cuts}
-    key = set_position_key(set_name, position_prefix)
+    key = set_position_key(set_name, prefix=position_prefix)
     tables = tuple(at.wanted)
-    position, revision, names, settled = await _start_of(positions, key, writer, set_name, specs, at, failed_prefix)
+    position, revision, names, settled = await _start_of(
+        positions, key, writer, set_name, specs, at, failed_prefix=failed_prefix
+    )
     rederived = settled is not None
     listings = 0 if settled is None else settled.listings_read
     unfiled = () if settled is None else settled.unfiled

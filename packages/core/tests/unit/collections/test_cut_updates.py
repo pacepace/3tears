@@ -76,6 +76,7 @@ from threetears.core.collections.shared_copy import KeyedRefusal, ruled_schema
 from threetears.core.collections import cut_updates as _cut_updates
 from threetears.core.collections.delta_list import RecordedPosition
 from threetears.core.collections.cut_updates import (
+    SET_POSITION_PREFIX,
     CannotAdvanceKind,
     ComputedTables,
     CutUpdate,
@@ -90,6 +91,7 @@ from threetears.core.collections.cut_updates import (
     update_set,
     write_cut_update,
 )
+from threetears.core.collections.failed_cuts import FAILED_CUT_PREFIX
 
 from packages.core.tests.unit.collections.moved_keys_world import (
     RESULTS_TABLE,
@@ -1484,14 +1486,16 @@ async def _set_up(volume: _Volume, night_parts: dict[str, pa.Table], cuts: Seque
 async def _stored(positions: FakeKvBucket) -> dict[str, str] | None:
     """the set's position as its key holds it, its tables' positions only (the failed names its value may carry
     beside them are read by ``_failed_names``); None when absent."""
-    entry = await positions.get_entry(key=set_position_key(_SET))
+    entry = await positions.get_entry(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
     if entry is None:
         return None
     return {table: at for table, at in json.loads(entry[0]).items() if table != _built("_FAILED_FIELD")}
 
 
 async def _hold_at(positions: FakeKvBucket, position: Mapping[str, str]) -> None:
-    await positions.put(key=set_position_key(_SET), value=json.dumps(dict(position)).encode())
+    await positions.put(
+        key=set_position_key(_SET, prefix=SET_POSITION_PREFIX), value=json.dumps(dict(position)).encode()
+    )
 
 
 async def _set_pass(
@@ -1520,8 +1524,10 @@ async def _set_pass(
             at,
             [specs.get(cut) or _spec(cut) for cut in cuts],
             concurrency=2,
+            position_prefix=SET_POSITION_PREFIX,
             choices=choices,
             claims=claims,
+            failed_prefix=FAILED_CUT_PREFIX,
         )
 
 
@@ -1643,7 +1649,7 @@ async def test_a_lost_set_position_is_rederived_from_the_cuts_and_no_change_is_m
     assert first.rederived and first.listings_read == len(_SET_CUTS)
     assert first.start == dict(volume.start), "re-derived from anywhere but the cuts' listings"
     assert first.named == ("VA",) and first.advanced
-    await positions.delete(key=set_position_key(_SET))
+    await positions.delete(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1]), ("S07", _S07_GEO)]))
     second = await _set_pass(pool, lists, volume, copy, positions, "pod-b")
     assert second.rederived and second.listings_read == len(_SET_CUTS)
@@ -1949,12 +1955,36 @@ async def test_a_pass_takes_a_lease_or_the_callers_claims_never_both_nor_neither
     claims = CutClaims(lease, listing=writer)
     at = cast(UpdatePass, object())
     nowhere = cast(KvBucketLike, object())
+    pos, failed = SET_POSITION_PREFIX, FAILED_CUT_PREFIX
     with pytest.raises(ValueError, match="not both"):
-        await update_set(nowhere, lease, writer, at, [_spec("VA")], concurrency=1, claims=claims)
+        await update_set(
+            nowhere,
+            lease,
+            writer,
+            at,
+            [_spec("VA")],
+            concurrency=1,
+            claims=claims,
+            position_prefix=pos,
+            failed_prefix=failed,
+        )
     with pytest.raises(ValueError, match="give one"):
-        await update_set(nowhere, None, writer, at, [_spec("VA")], concurrency=1)
+        await update_set(
+            nowhere, None, writer, at, [_spec("VA")], concurrency=1, position_prefix=pos, failed_prefix=failed
+        )
     with pytest.raises(ValueError, match="key prefix"):
-        await update_set(nowhere, None, writer, at, [_spec("VA")], concurrency=1, key_prefix="p", claims=claims)
+        await update_set(
+            nowhere,
+            None,
+            writer,
+            at,
+            [_spec("VA")],
+            concurrency=1,
+            key_prefix="p",
+            claims=claims,
+            position_prefix=pos,
+            failed_prefix=failed,
+        )
     with pytest.raises(ValueError, match="not both"):
         await update_cuts(lease, writer, at, [_spec("VA")], concurrency=1, claims=claims)
     with pytest.raises(ValueError, match="give one"):
@@ -2049,7 +2079,9 @@ async def _checked(
     check_full = _built("check_full")
     refused: type[Exception] = _built("FullBelowSetError")
     try:
-        await check_full(cast(KvBucketLike, positions), _spec(cut), standing, dict(reached))
+        await check_full(
+            cast(KvBucketLike, positions), _spec(cut), standing, dict(reached), position_prefix=SET_POSITION_PREFIX
+        )
     except refused as error:
         return error
     return None
@@ -2091,7 +2123,14 @@ async def _settle(
     if wanted is not None:
         at = replace(at, wanted=dict(wanted))
     with copy.store.lease(at.copy.version):
-        return await settle_set(cast(KvBucketLike, positions), volume.writer(), at, [_spec(cut) for cut in cuts])
+        return await settle_set(
+            cast(KvBucketLike, positions),
+            volume.writer(),
+            at,
+            [_spec(cut) for cut in cuts],
+            position_prefix=SET_POSITION_PREFIX,
+            failed_prefix=FAILED_CUT_PREFIX,
+        )
 
 
 class _BeforeClaimRead(_CountingWriter):
@@ -2393,7 +2432,7 @@ async def test_a_set_position_lost_and_made_again_lower_is_never_merged_back_up(
     first = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
     assert first.advanced
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
-    key = set_position_key(_SET)
+    key = set_position_key(_SET, prefix=SET_POSITION_PREFIX)
     remade = dict(volume.start)
 
     async def lost_and_made_again() -> None:
@@ -2429,7 +2468,7 @@ async def test_a_full_landing_below_a_lost_position_while_a_pass_that_read_it_is
     await _full_at(volume, night_parts, "S07", pin20)
     await _hold_at(positions, pin20)
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
-    key = set_position_key(_SET)
+    key = set_position_key(_SET, prefix=SET_POSITION_PREFIX)
     refused: list[Exception | None] = []
 
     async def lagging_full() -> None:
@@ -2529,7 +2568,7 @@ def _counted(metric: str) -> float:
 async def _record_of(positions: FakeKvBucket, cut: str) -> Any:
     """the cut's failed record as its key holds it (``read_failed``); None when absent."""
     read_failed = _failed("read_failed")
-    return await read_failed(cast(KvBucketLike, positions), CutKey(_SET, cut))
+    return await read_failed(cast(KvBucketLike, positions), CutKey(_SET, cut), prefix=FAILED_CUT_PREFIX)
 
 
 async def _code_pass(
@@ -2554,8 +2593,10 @@ async def _code_pass(
             at,
             [_spec(cut) for cut in cuts],
             concurrency=2,
+            position_prefix=SET_POSITION_PREFIX,
             choices=choices,
             code=_CODE,
+            failed_prefix=FAILED_CUT_PREFIX,
         )
 
 
@@ -2600,13 +2641,13 @@ async def test_a_failed_cuts_record_is_one_key_beside_the_sets_position_saying_c
     the caller's code, the copy position the build was pinned at, when, and the failure's type name; counted once and
     logged as an error."""
     failed_cut_key = _failed("failed_cut_key")
-    assert failed_cut_key(CutKey("a/b", "VA")) == "file_set_failed.a.b.VA"
+    assert failed_cut_key(CutKey("a/b", "VA"), prefix=FAILED_CUT_PREFIX) == "file_set_failed.a.b.VA"
     recorded = _counted("file_set_cut_failed_recorded_total")
     done = await _va_failed(pool, lists, volume, copy, positions, night_parts)
     va = _by_cut(done)["VA"]
     assert va.outcome.outcome is Outcome.FAILED and isinstance(va.error, LookupError)
     assert va.outcome.failed_by == _failed_by("CUT_WORK")
-    entry = await positions.get_entry(key=failed_cut_key(CutKey(_SET, "VA")))
+    entry = await positions.get_entry(key=failed_cut_key(CutKey(_SET, "VA"), prefix=FAILED_CUT_PREFIX))
     assert entry is not None, "no record for the failed cut"
     value = json.loads(entry[0])
     assert (value["cut"], value["version"], value["code"], value["error"]) == ("VA", 7, _CODE, "LookupError")
@@ -2676,7 +2717,7 @@ async def test_a_failed_cut_whose_own_keys_move_is_answered_whole_and_its_succes
     assert await _checked(positions, "VA", await _standing(volume, "VA"), pin) is None
     await _full_at(volume, night_parts, "VA", pin, version=8)
     cleared = _counted("file_set_cut_failed_cleared_total")
-    assert await clear_failed(cast(KvBucketLike, positions), CutKey(_SET, "VA"), upto=pin)
+    assert await clear_failed(cast(KvBucketLike, positions), CutKey(_SET, "VA"), upto=pin, prefix=FAILED_CUT_PREFIX)
     assert await _record_of(positions, "VA") is None
     assert _counted("file_set_cut_failed_cleared_total") - cleared == 1
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
@@ -2768,16 +2809,19 @@ async def test_two_replicas_failing_one_cut_at_one_version_leave_one_record_coun
     record_failed = _failed("record_failed")
     cut = CutKey(_SET, "VA")
     pinned = {RESULTS_TABLE: "inc:3"}
+    positions_kv = cast(KvBucketLike, positions)
     recorded = _counted("file_set_cut_failed_recorded_total")
     first, second = await asyncio.gather(
-        record_failed(cast(KvBucketLike, positions), cut, version=4, code=_CODE, pinned=pinned, error="E"),
-        record_failed(cast(KvBucketLike, positions), cut, version=4, code=_CODE, pinned=pinned, error="E"),
+        record_failed(positions_kv, cut, version=4, code=_CODE, pinned=pinned, error="E", prefix=FAILED_CUT_PREFIX),
+        record_failed(positions_kv, cut, version=4, code=_CODE, pinned=pinned, error="E", prefix=FAILED_CUT_PREFIX),
     )
     assert first == second, "two records for one failure"
     assert _counted("file_set_cut_failed_recorded_total") - recorded == 1, "one failure counted twice"
     kept = await _record_of(positions, "VA")
     assert kept.when == first.when
-    newer = await record_failed(cast(KvBucketLike, positions), cut, version=5, code=_CODE, pinned=pinned, error="E")
+    newer = await record_failed(
+        positions_kv, cut, version=5, code=_CODE, pinned=pinned, error="E", prefix=FAILED_CUT_PREFIX
+    )
     assert newer.version == 5 and (await _record_of(positions, "VA")).version == 5
     assert _counted("file_set_cut_failed_recorded_total") - recorded == 2
 
@@ -2797,12 +2841,18 @@ async def test_rule_1_and_a_lost_position_skip_a_recorded_cut(
     record_failed = _failed("record_failed")
     await _set_up(volume, night_parts, ("S07", "S01"))
     await record_failed(
-        cast(KvBucketLike, positions), CutKey(_SET, "VA"), version=1, code=_CODE, pinned=_pin(volume), error="E"
+        cast(KvBucketLike, positions),
+        CutKey(_SET, "VA"),
+        version=1,
+        code=_CODE,
+        pinned=_pin(volume),
+        error="E",
+        prefix=FAILED_CUT_PREFIX,
     )
     settled = await _settle(pool, lists, volume, copy, positions, ("VA", "S07", "S01"))
     assert settled.created and settled.unfiled == (), "a recorded cut with no file blocked the position"
-    await positions.delete(key=set_position_key(_SET))
-    await positions.delete(key=_failed("failed_cut_key")(CutKey(_SET, "VA")))
+    await positions.delete(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
+    await positions.delete(key=_failed("failed_cut_key")(CutKey(_SET, "VA"), prefix=FAILED_CUT_PREFIX))
     # VA with a file at the start, failed past it; S07 and S01 moved on
     await _full_at(volume, night_parts, "VA", volume.start)
     await _hold_at(positions, volume.start)
@@ -2814,7 +2864,7 @@ async def test_rule_1_and_a_lost_position_skip_a_recorded_cut(
     moved_on = _pin(volume)
     for cut in ("S07", "S01"):
         await _full_at(volume, night_parts, cut, moved_on, version=2)
-    await positions.delete(key=set_position_key(_SET))
+    await positions.delete(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
     volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
     again = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07", "S01"))
     assert again.rederived and again.start == moved_on, "re-derived back to the failed cut's old listing"
@@ -2854,7 +2904,7 @@ async def test_a_lost_record_with_the_position_kept_never_serves_a_delta_from_th
     (its failed change skipped, silently): it is answered ``Wrote.BEHIND``, nothing written, and with no record it
     holds the set's position as today."""
     done = await _va_failed(pool, lists, volume, copy, positions, night_parts)
-    await positions.delete(key=_failed("failed_cut_key")(CutKey(_SET, "VA")))
+    await positions.delete(key=_failed("failed_cut_key")(CutKey(_SET, "VA"), prefix=FAILED_CUT_PREFIX))
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
     after = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
     va = _by_cut(after)["VA"]
@@ -2889,14 +2939,16 @@ async def test_a_pass_with_no_failed_cut_reads_one_record_key_a_named_cut_and_no
     monkeypatch.setattr(positions, "get_entry", counted)
     done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
     assert done.named == ("VA",)
-    position = set_position_key(_SET)
-    assert sorted(read) == sorted([position, position, failed_cut_key(CutKey(_SET, "VA"))]), read
+    position = set_position_key(_SET, prefix=SET_POSITION_PREFIX)
+    assert sorted(read) == sorted([position, position, failed_cut_key(CutKey(_SET, "VA"), prefix=FAILED_CUT_PREFIX)]), (
+        read
+    )
 
 
 async def _failed_names(positions: FakeKvBucket) -> list[str]:
     """the names of the cuts the set moved past with a failed record, as the set's position value holds them."""
     field = _built("_FAILED_FIELD")
-    entry = await positions.get_entry(key=set_position_key(_SET))
+    entry = await positions.get_entry(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
     assert entry is not None, "the set has no position"
     return list(json.loads(entry[0]).get(field, []))
 
@@ -2917,7 +2969,7 @@ async def test_the_move_past_a_failed_cut_and_its_name_are_one_compare_and_set(
     original = lost.update
 
     async def losing(*, key: str, value: bytes, revision: int, ttl: timedelta | None = None) -> int | None:
-        if key == set_position_key(_SET):
+        if key == set_position_key(_SET, prefix=SET_POSITION_PREFIX):
             return None
         return await original(key=key, value=value, revision=revision, ttl=ttl)
 
@@ -2944,16 +2996,18 @@ async def test_a_failed_name_is_pruned_once_the_cuts_full_lands_and_an_old_value
     next pass, naming S07 alone, reads VA's listing (one ``live.json``, no KV read) and drops VA's name in its write."""
     read_position = _built("_read_position")
     await _hold_at(positions, volume.start)
-    held = await read_position(cast(KvBucketLike, positions), set_position_key(_SET), tuple(SOURCES))
+    held = await read_position(
+        cast(KvBucketLike, positions), set_position_key(_SET, prefix=SET_POSITION_PREFIX), tuple(SOURCES)
+    )
     assert held[2] == frozenset(), "a value with no names field did not read as naming none"
-    await positions.delete(key=set_position_key(_SET))
+    await positions.delete(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
     await _va_failed(pool, lists, volume, copy, positions, night_parts)
     assert await _failed_names(positions) == ["VA"]
     volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
     await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
     pin = _pin(volume)
     await _full_at(volume, night_parts, "VA", pin, version=8)
-    await _failed("clear_failed")(cast(KvBucketLike, positions), CutKey(_SET, "VA"), upto=pin)
+    await _failed("clear_failed")(cast(KvBucketLike, positions), CutKey(_SET, "VA"), upto=pin, prefix=FAILED_CUT_PREFIX)
     volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
     done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
     assert done.named == ("S07",) and done.advanced
