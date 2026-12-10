@@ -9,7 +9,8 @@ more like it in 3tears, the hub and the reports pod.
 :func:`slow_path` is the one call each such fallback makes. it counts the fallback on
 ``threetears_slow_path_total{site}`` and the rows it carried on ``threetears_slow_path_rows_total{site}``
 (metrics, not alerts: alerting on them is configured in Grafana), and logs one WARNING with the site, why and
-rows, at most once per site a minute so a fallback on every write still leaves a readable log.
+rows (and, where the caller names it, what was slow: ``detail``, the log's alone), at most once per site a minute so a
+fallback on every write still leaves a readable log.
 ``tests/enforcement/test_no_silent_swallow.py`` refuses a fallback in a data-path module that does not call it.
 
 the counters are the read side (a test reads ``threetears_slow_path_total`` from the prometheus registry). each
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final
 
@@ -65,7 +67,7 @@ class _Site:
 _SITES: BuildOnce[str, _Site] = BuildOnce()
 
 
-def slow_path(site: str, rows: int, why: str) -> None:
+def slow_path(site: str, rows: int, why: str, *, detail: Mapping[str, str] | None = None) -> None:
     """count a fallback from a fast data path to a slow one, and log it at WARNING at most once a minute per site.
 
     call it in the branch that takes the slow path, every time it is taken.
@@ -77,6 +79,10 @@ def slow_path(site: str, rows: int, why: str) -> None:
     :ptype rows: int
     :param why: what sent it there, short (``"no arrow write plan"``); in the log, never a label
     :ptype why: str
+    :param detail: what was slow, named for the log alone (a copy's table, column and the kinds of value it held),
+        never a label: a table or column name per call would make a metric series of each. Rate-limited with the
+        WARNING, so the line written names the call that wrote it
+    :ptype detail: Mapping[str, str] | None
     :return: nothing
     :rtype: None
     """
@@ -92,7 +98,7 @@ def slow_path(site: str, rows: int, why: str) -> None:
             entry.log_after = now + _LOG_INTERVAL_SECONDS
             entry.taken = 0
     if due:
-        log.warning(
-            _MESSAGE,
-            extra={"extra_data": {"slow_path_site": site, "why": why, "rows": rows, "taken_since_last_warning": taken}},
-        )
+        data: dict[str, object] = {"slow_path_site": site, "why": why, "rows": rows, "taken_since_last_warning": taken}
+        if detail is not None:
+            data["detail"] = dict(detail)
+        log.warning(_MESSAGE, extra={"extra_data": data})
