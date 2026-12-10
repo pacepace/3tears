@@ -9,21 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
-from threetears.evals.ops import (
-    LaunchArguments,
-    OpsHost,
-    SweepArguments,
-    SweepArm,
-    job_poll,
-    parse_job_id,
-    run_job_id,
-    run_launch,
-)
+from threetears.evals.ops import LaunchArguments, OpsHost, SweepArguments, SweepArm, job_poll, run_job_id, run_launch
+from threetears.evals.ops.jobs import parse_job_id
+from threetears.evals.schema import IdSource
 from threetears.evals.schema.models import ArmSchedule
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.fixtures.toyhost.kind import ScriptedExtractionClient
@@ -34,12 +29,14 @@ __all__ = [
     "LIVE_HOLDER_LEASE_S",
     "T0",
     "ClockedStore",
+    "HandClock",
     "HeldGate",
     "held_extraction",
     "launched_arm",
     "launched_run",
     "other_process",
     "style_sweep",
+    "supplied_ids",
     "until",
 ]
 
@@ -53,6 +50,30 @@ T0 = datetime(2026, 10, 10, 12, 0, tzinfo=UTC)
 #: lapse (the lease less its renewal interval, 1.2 s) must outlast a scheduling stall on a loaded runner, which a
 #: 0.3 s lease (a 0.2 s margin) did not (#1012). The figure the lease-renewal tests under load settled on too.
 LIVE_HOLDER_LEASE_S = 1.8
+
+
+class HandClock:
+    """The clock a test hands the engine (``EvalStorage(clock=)``), set by hand: this process's clock, not a store's."""
+
+    def __init__(self, at: datetime = T0) -> None:
+        """Start the clock at ``at``."""
+        self.at = at
+
+    def __call__(self) -> datetime:
+        """The time, as the test set it."""
+        return self.at
+
+
+def supplied_ids() -> tuple[IdSource, list[uuid.UUID]]:
+    """An id source a test hands the engine, and every id it has handed out, in order: time-ordered uuid7s it chose."""
+    handed: list[uuid.UUID] = []
+    counted = itertools.count(1)
+
+    def ids() -> uuid.UUID:
+        handed.append(uuid.UUID(f"01900000-0000-7000-8000-{next(counted):012x}"))
+        return handed[-1]
+
+    return ids, handed
 
 
 class ClockedStore(InMemoryDocumentStore):

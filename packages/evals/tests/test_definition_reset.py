@@ -27,6 +27,9 @@ Pinned here:
 - **A template's own cases** (``SeedCorpus.template_cases``) seed with it and reset with it, under the battery's two
   rules: the seed writes a case only into a revision holding no cases (else ``needs_reset``), and on a revision whose
   cases no seed recorded (a host's own pre-.32 seed wrote them) the supplied map is the whole of what was seeded.
+- **A case set over a template's own cases** (``SeedCaseSet.template_cases``) seeds ``<name> v1`` over exactly them,
+  in order; a name the template does not hold and a set mixing sources are refused naming each; the drift read sees
+  an edited list, and a reset re-mints it, alone or with its template.
 - **The checks come from the host the call is handed** (``EvalHost.template_checks``), as ``create_template`` reads
   them: the actions take only the corpus, and a host supplying none is refused.
 - **``templates_list`` shows each template's revision.**
@@ -77,7 +80,8 @@ from threetears.evals.run import (
     reset_definitions,
     seed_eval_definitions,
 )
-from threetears.evals.schema import CalibrationRating, EvalTemplate, EvalTestCase, RubricDim
+from threetears.evals.run.case_sets import resolve_case_set
+from threetears.evals.schema import CalibrationRating, CaseSetRef, EvalTemplate, EvalTestCase, RubricDim
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import (
     make_campaign,
@@ -1099,6 +1103,149 @@ def test_a_corpus_directory_loads_a_template_s_cases_named_by_their_files(tmp_pa
 
     (case,) = corpus.template_cases
     assert (case.name, case.template, case.host_payload) == ("hurried-buyer", "probe", {"persona": "in a hurry"})
+
+
+# --- a case set over a template's own cases ------------------------------------------------------------------------
+
+MONITOR_KEY = "case_set/persona_monitor"
+
+
+def _monitor(*cases: str, **changes: Any) -> SeedCaseSet:
+    return SeedCaseSet(**{"name": "persona_monitor", "template": SUBJECT, "template_cases": cases, **changes})
+
+
+def _monitored(*cases: str) -> SeedCorpus:
+    return SeedCorpus(
+        scope_id=TOYHOST_SCOPE,
+        templates=(_template(),),
+        template_cases=(_own("a"), _own("b"), _own("c")),
+        case_sets=(_monitor(*cases),),
+    )
+
+
+def test_a_set_over_a_template_s_own_cases_seeds_v1_listing_exactly_them_in_order() -> None:
+    storage, _ = memory_storage()
+
+    first = _boot(storage, _monitored("c", "a"))
+    again = _boot(storage, _monitored("c", "a"))
+
+    assert first.created_keys["case_set"] == ["persona_monitor v1"] and not first.needs_reset
+    assert (again.created["case_set"], again.skipped["case_set"]) == (0, 1)
+    template = _subject(storage)
+    stored, cases = resolve_case_set(
+        storage, CaseSetRef(name="persona_monitor", version=1), template=template, scope_id=TOYHOST_SCOPE
+    )
+    assert [case.seed_name for case in cases] == ["c", "a"], "the set's order, not the corpus's"
+    assert stored.tracked is True and stored.seed_digest
+    assert _states(_drift(storage, _monitored("c", "a")))[MONITOR_KEY] == "current"
+
+
+def test_a_set_over_a_template_s_cases_already_stored_lists_the_stored_ones() -> None:
+    storage, _ = memory_storage()
+    _boot(storage, _own_corpus(_own("a"), _own("b"), _own("c")))
+    held = {case.seed_name: case.id for case in _cases_on(storage, _subject(storage))}
+
+    outcome = _boot(storage, _monitored("b"))
+
+    assert outcome.created_keys["case_set"] == ["persona_monitor v1"]
+    (stored,) = storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
+    assert stored.test_case_ids == [held["b"]]
+
+
+def test_a_set_naming_cases_its_template_does_not_hold_or_mixing_sources_is_refused_naming_each() -> None:
+    with pytest.raises(ValueError) as unknown:
+        _monitored("a", "nobody", "nothing")
+    said = str(unknown.value)
+    assert "names template case 'nobody', which the corpus does not carry for template" in said, said
+    assert "names template case 'nothing'" in said and "template case 'a'" not in said, said
+
+    with pytest.raises(ValueError) as mixed:
+        SeedCorpus(
+            scope_id=TOYHOST_SCOPE,
+            templates=(_template(),),
+            template_cases=(_own("a"),),
+            case_sets=(_monitor("a", judge_cases=("hn-1", "hn-2")),),
+        )
+    said = str(mixed.value)
+    assert "case set 'persona_monitor' mixes sources" in said, said
+    assert "judge cases 'hn-1', 'hn-2' and template cases 'a'" in said, said
+
+    with pytest.raises(ValueError, match="lists template case 'a' twice"):
+        _monitored("a", "a")
+    with pytest.raises(ValueError, match="lists no cases"):
+        _monitored()
+
+
+def test_drift_reads_an_edited_list_stale_and_a_reset_mints_the_next_version() -> None:
+    storage, _ = memory_storage()
+    _boot(storage, _monitored("a"))
+    edited = _monitored("b", "a")
+
+    boot = _boot(storage, edited)
+    drift = _drift(storage, edited)
+
+    assert boot.skipped["case_set"] == 1, "a scope holding any version is seeded"
+    assert drift.keys("stale") == [MONITOR_KEY], drift.render()
+    reset = _reset(storage, edited, [MONITOR_KEY])
+    assert [(e.key, e.written) for e in reset.reset] == [(MONITOR_KEY, "persona_monitor v2")]
+    assert set(_states(reset.after).values()) == {"current"}, reset.after.render()
+    latest = storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")[0]
+    held = {case.seed_name: case.id for case in _cases_on(storage, _subject(storage))}
+    assert latest.version == 2 and latest.test_case_ids == [held["b"], held["a"]]
+
+
+def test_a_reset_of_the_template_re_mints_its_set_over_the_new_revision() -> None:
+    storage, _ = memory_storage()
+    _boot(storage, _monitored("b", "a"))
+    first = _subject(storage)
+    moved = SeedCorpus(
+        scope_id=TOYHOST_SCOPE,
+        templates=(_template(),),
+        template_cases=(_own("a", host_payload={"persona": "a buyer in a hurry"}), _own("b"), _own("c")),
+        case_sets=(_monitor("b", "a"),),
+    )
+
+    assert _states(_drift(storage, moved))[MONITOR_KEY] == "stale"
+    reset = _reset(storage, moved, [_own_key("a")])
+
+    assert (MONITOR_KEY, "persona_monitor v2") in [(e.key, e.written) for e in reset.reset]
+    assert set(_states(reset.after).values()) == {"current"}, reset.after.render()
+    second = _subject(storage)
+    latest = storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")[0]
+    held = {case.seed_name: case.id for case in _cases_on(storage, second)}
+    assert second.id != first.id and latest.template_id == second.id
+    assert latest.test_case_ids == [held["b"], held["a"]]
+
+
+def test_a_set_listing_a_case_the_seed_withholds_is_withheld_with_it() -> None:
+    storage, _ = memory_storage()
+    _boot(storage, _own_corpus(_own("a")))
+
+    boot = _boot(storage, _monitored("a", "b"))
+
+    assert boot.needs_reset["case_set"] == ["persona_monitor"]
+    assert not storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
+    assert _states(_drift(storage, _monitored("a", "b")))[MONITOR_KEY] == "stale"
+
+
+def test_a_corpus_directory_loads_a_set_over_a_template_s_cases(tmp_path: Path) -> None:
+    for part in ("templates", "template_cases", "case_sets"):
+        (tmp_path / part).mkdir()
+    (tmp_path / "templates" / "probe.json").write_text(
+        json.dumps({"name": "probe", "intent": "i", "candidate_kind": TOY_EXTRACTOR_KIND}), encoding="utf-8"
+    )
+    for name in ("calm", "hurried"):
+        (tmp_path / "template_cases" / f"{name}.json").write_text(
+            json.dumps({"template": "probe", "host_payload": {"persona": name}}), encoding="utf-8"
+        )
+    (tmp_path / "case_sets" / "monitor.json").write_text(
+        json.dumps({"name": "monitor", "template": "probe", "template_cases": ["hurried", "calm"]}), encoding="utf-8"
+    )
+
+    corpus = load_seed_corpus(tmp_path, TOYHOST_SCOPE)
+
+    (case_set,) = corpus.case_sets
+    assert (case_set.source, case_set.case_names) == ("template_case", ("hurried", "calm"))
 
 
 # --- the host's checks, and the listing ----------------------------------------------------------------------------

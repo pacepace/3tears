@@ -6,6 +6,7 @@ the contrasts table and its rows (:func:`contrast_rows`).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from typing import Literal
 
 from threetears.evals.analysis.bundle.schema import (
     AnalysisContextBundle,
@@ -13,15 +14,16 @@ from threetears.evals.analysis.bundle.schema import (
     ComparisonFamily,
     FamilyComparison,
 )
+from threetears.evals.analysis.bundle.comparisons import read_by_bet
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
-from threetears.evals.analysis.cells import cell_ref
+from threetears.evals.analysis.cells import cell_ref, unread_arms
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT, delta_unit
 from threetears.evals.analysis.references import resolve_reading
 from threetears.evals.analysis.report.aspect.common import (
     _arm_names,
     _at,
-    _case_namer,
+    case_namer,
     _cell_namer,
     _ChartLedger,
     _control_key,
@@ -36,7 +38,8 @@ from threetears.evals.analysis.report.aspect.common import (
 from threetears.evals.analysis.report.aspect.guardrails import guardrail_verdicts
 from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, report_rulers
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee
+from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
 from threetears.evals.analysis.report.model import (
     CellValue,
     DisclosureBlock,
@@ -49,16 +52,33 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.report.number_forms.printed import Printed
 from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE
-from threetears.evals.analysis.report.verdict import MIN_CASES, VerdictLine, verdict_line
+from threetears.evals.analysis.report.verdict import MIN_CASES, VerdictLine, arms_tie_on, verdict_line
 from threetears.evals.analysis.report.words import (
+    NO_ADVICE_SENTENCE,
+    advice_decided_words,
+    advice_held_words,
+    advice_words,
+    advice_worst_words,
     comparison_words,
+    decided_words,
     disclosure_words,
+    estimate_sentence,
+    evidence_sentence,
+    judged_heading,
+    proof_bar_words,
     reading_heading,
     reading_verb,
     reason_words,
+    standing_side,
+    standing_words,
 )
-from threetears.evals.analysis.stats import EQUIVALENCE_NEEDS_RANGE, INTERVAL_LEVEL
-from threetears.evals.analysis.style import CANNOT_TELL_APART
+from threetears.evals.analysis.stats import (
+    DECLARED_DIRECTION_SHARE,
+    EQUIVALENCE_NEEDS_RANGE,
+    EVIDENCE_STEPS,
+    INTERVAL_LEVEL,
+)
+from threetears.evals.analysis.style import CANNOT_TELL_APART, evidence_grade
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS
 from threetears.evals.kernel.surface import DecisionSurface
 
@@ -75,19 +95,14 @@ def aspect_verdict(
     print (:func:`~threetears.evals.analysis.report.verdict.verdict_line`).
 
     :param bundle: The aspect's evidence.
-    :ptype bundle: AnalysisContextBundle
     :param measure_order: The aspect's graders' measures, in the order its design lists them.
-    :ptype measure_order: Sequence[str]
     :param arm_labels: The names a surface prints the arms by, by variant key, which replace their variants' names
         (:func:`~threetears.evals.analysis.report.words.reader_arm_labels`, as a listing reads them); None names each
         arm by its variant.
-    :ptype arm_labels: Mapping[str, str] | None
     :param forms: The aspect page's forms, over its campaign's set of each measure
         (:meth:`~threetears.evals.analysis.report.forms.PageForms.of_aspects`), so the line reads every figure as the
         page does; None for an aspect that is its own campaign (its bundle's forms alone).
-    :ptype forms: PageForms | None
     :return: The verdict line.
-    :rtype: VerdictLine
     """
     # The line's verdicts and the figures they rest on are the aspect page's, decided once in the page's forms.
     if forms is None:
@@ -95,10 +110,11 @@ def aspect_verdict(
     return verdict_line(
         bundle,
         _namer(_arm_names(bundle, labels=arm_labels)),
-        case_name=_case_namer(bundle),
+        case_name=case_namer(bundle),
         verdicts=_typed_verdicts(bundle, forms, arm_labels=arm_labels),
         order=measure_order,
         evidence=contrast_evidence(bundle, forms=forms),
+        advice=contrast_advice(bundle, forms=forms),
     )
 
 
@@ -112,14 +128,11 @@ def contrast_evidence(
     sentence carries at most three figures (:data:`~threetears.evals.analysis.style.MAX_NUMERALS`).
 
     :param bundle: The aspect's evidence.
-    :ptype bundle: AnalysisContextBundle
     :param forms: The aspect page's forms (:meth:`~threetears.evals.analysis.report.forms.PageForms.of_bundle`), built
         once for the page; None for a verdict line read without its page (a listing's, the quick print's), which
         builds the bundle's own.
-    :ptype forms: PageForms | None
     :return: A verdict's figures, or None where it has no change or interval to state (it is untested, or no
         contrast of the bundle is its).
-    :rtype: Callable[[Verdict], str | None]
     :raises ValueError: ``forms`` were built from another bundle.
     """
     page = forms if forms is not None else PageForms.of_bundle(bundle)
@@ -128,14 +141,17 @@ def contrast_evidence(
     surface = bundle_decision_surface(bundle)
     rulers = report_rulers(surface, bundle.measure_catalog)
     tested = {
-        (comparison.contrast.variant_key, comparison.name, comparison.reading, family.aspect): comparison
+        (comparison.contrast.variant_key, comparison.name, comparison.reading, family.aspect): (comparison, family)
         for family in bundle.multiple_comparisons.families
         for comparison in family.comparisons
     }
 
     def figures(verdict: Verdict) -> str | None:
-        comparison = tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))
-        if comparison is None or verdict.control is None or comparison.delta is None or comparison.interval is None:
+        found = tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))
+        if found is None:
+            return None
+        comparison, family = found
+        if verdict.control is None or comparison.delta is None or comparison.interval is None:
             return None
         if comparison.control.mean is None or comparison.contrast.mean is None:
             return None
@@ -164,6 +180,34 @@ def contrast_evidence(
         if _unvaried_means(surface, comparison) is not None:
             # Neither arm varied, so the table draws no interval, and the sentence claims none either.
             allows = "Neither arm varied over these cases, so no interval is drawn on the change."
+        if comparison.evidence_better is not None and comparison.evidence_worse is not None and paired:
+            # A reading the bet read leads on where the arm stands: its estimate, the interval, then the evidence for
+            # each side it is graded on, and the counts it rests on last.
+            side = standing_side(comparison.delta, higher_is_better=comparison.higher_is_better)
+            size = page.ruled_change_size(
+                ruler, comparison.delta, form=form, places=places, measure=comparison.name, kind=comparison.reading
+            )
+            unit = "" if ruler.unit != PERCENT else " point" if size == "1" else " points"
+            # A decision says when it was made, in its words; the estimate after it is where the arm stands now.
+            lead = [
+                estimate_sentence(
+                    side,
+                    verdict.arm,
+                    verdict.control,
+                    cases=comparison.control.n_cases,
+                    size=f"{size}{unit}",
+                    now=comparison.decided_at_cases is not None,
+                ),
+                allows,
+                *_evidence_sentences(
+                    comparison,
+                    verdict,
+                    page,
+                    lean=family.lean if family.primary else None,
+                    bar=_proof_bar(family, comparison),
+                ),
+            ]
+            return " ".join([*lead, *said])
         if paired:
             said.append(f"Over {comparison.control.n_cases} paired cases, {allows[:1].lower()}{allows[1:]}")
         else:
@@ -171,6 +215,196 @@ def contrast_evidence(
         return " ".join(said)
 
     return figures
+
+
+def contrast_advice(
+    bundle: AnalysisContextBundle, *, forms: PageForms | None = None
+) -> Callable[[Sequence[Verdict]], str | None]:
+    """The advice line over ``bundle``'s contrasts on the reading fixed in advance
+    (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`), said above their proof: what to do, read off
+    each contrast's stored ``advice`` (:func:`~threetears.evals.analysis.stats.advice_path`), in the advice's words
+    (:func:`~threetears.evals.analysis.report.words.advice_words`) with at most one caveat, the one that matters most:
+
+    - **switch**, to the arm advised whose estimate is best: how far behind the control it could be at worst (the
+      interval's low end), past the margin where a question declares one, or the gain the low end still holds;
+    - **keep**, where no arm is advised: on a question with a margin, how far past it the leading arm could be at worst;
+      otherwise where the leading arm stands, and, where it is ahead, the bar a switch needs beside its evidence.
+
+    Never "not enough to say": with a control in place a tie keeps it, and where every arm reads the advised reading
+    alike (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on`), the action is said alone (``Advice: keep
+    v1.``), with no caveat saying the tie. A contrast that no bet read, on a question (an engine campaign's), says there
+    is no advice and why (:data:`NO_ADVICE_SENTENCE`); one with neither says nothing.
+
+    :param bundle: The aspect's evidence.
+    :param forms: The aspect page's forms, built once for the page; None builds the bundle's own.
+    :return: The advice over the verdicts given, or None where there is none to say.
+    :raises ValueError: ``forms`` were built from another bundle.
+    """
+    page = forms if forms is not None else PageForms.of_bundle(bundle)
+    if page.bundle is not bundle:
+        raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
+    surface = bundle_decision_surface(bundle)
+    rulers = report_rulers(surface, bundle.measure_catalog)
+    tested = {
+        (comparison.contrast.variant_key, comparison.name, comparison.reading, family.aspect): (comparison, family)
+        for family in bundle.multiple_comparisons.families
+        for comparison in family.comparisons
+    }
+
+    def size(comparison: FamilyComparison, change: float) -> str:
+        ruler = rulers.of(comparison.name, comparison.reading)
+        form = page.change_money(comparison.name, comparison.reading)
+        places = page.contrast_places(comparison.name, comparison.reading)
+        said = page.ruled_change_size(
+            ruler, change, form=form, places=places, measure=comparison.name, kind=comparison.reading
+        )
+        return f"{said}{'' if ruler.unit != PERCENT else ' point' if said == '1' else ' points'}"
+
+    def advise(led: Sequence[Verdict]) -> str | None:
+        found = [
+            (verdict, *hit)
+            for verdict in led
+            if verdict.control is not None
+            and (hit := tested.get((verdict.variant_key, verdict.name, verdict.reading, verdict.aspect))) is not None
+        ]
+        read = [(verdict, comparison, family) for verdict, comparison, family in found if comparison.advice is not None]
+        if not read:
+            # An engine campaign's: no bet read any of its families, so nothing keeps a running evidence.
+            engine = not any(read_by_bet(family) for family in bundle.multiple_comparisons.families)
+            tested_once = any(comparison.p_raw is not None for _, comparison, _ in found)
+            return NO_ADVICE_SENTENCE if engine and tested_once and bundle.question_declared else None
+
+        def gain(entry: tuple[Verdict, FamilyComparison, ComparisonFamily]) -> float:
+            delta = entry[1].delta or 0.0
+            return delta if entry[1].higher_is_better else -delta
+
+        switching = [entry for entry in read if entry[1].advice == "switch"]
+        verdict, comparison, family = max(switching or read, key=gain)
+        assert verdict.control is not None
+        # The interval's low end on the better side, and the margin a question with one allows below the control.
+        low = None
+        if comparison.interval is not None:
+            low = comparison.interval[0] if comparison.higher_is_better else -comparison.interval[1]
+        # The margin the advice read, as it read it: the asked question's own, a share of the reading's 0 to 1.
+        declared = bundle.declared
+        margin = (
+            declared.margin / 100.0
+            if declared is not None and declared.margin is not None and bundle.question_declared
+            else None
+        )
+        past = margin is not None and low is not None and low < -margin
+        allowed = size(comparison, margin) if past and margin is not None else None
+        lead = gain((verdict, comparison, family))
+        # A standing decision holding the advice against where the arm stands now is the caveat that matters most.
+        if switching and comparison.verdict == "improved" and lead <= 0:
+            caveat = advice_decided_words(verdict.arm, verdict.control, better=True, cases=comparison.decided_at_cases)
+            return f"{advice_words('switch', verdict.arm, verdict.control)} {caveat}"
+        if not switching and comparison.verdict == "regressed" and lead > 0:
+            caveat = advice_decided_words(verdict.arm, verdict.control, better=False, cases=comparison.decided_at_cases)
+            return f"{advice_words('keep', verdict.arm, verdict.control)} {caveat}"
+        if switching:
+            action = advice_words("switch", verdict.arm, verdict.control)
+            if low is None:
+                return action
+            worst = size(comparison, abs(low))
+            # A low end that prints as no change at all reads level, never "0 points behind".
+            side = "level" if worst.split(" ")[0] in ("0", "$0") else standing_side(low, higher_is_better=True)
+            caveat = advice_worst_words(side, verdict.arm, verdict.control, worst, allowed=allowed)
+            return f"{action} {caveat}"
+        action = advice_words("keep", verdict.arm, verdict.control)
+        if arms_tie_on(bundle, comparison.name):
+            # Every arm reads the advised reading alike: where an arm stands beside the control is the tie, true but
+            # obvious (owner, 2026-12-10), so the action is said alone.
+            return action
+        if past and low is not None:
+            caveat = advice_worst_words(
+                "behind", verdict.arm, verdict.control, size(comparison, abs(low)), allowed=allowed, keep=True
+            )
+            return f"{action} {caveat}"
+        evidence = comparison.evidence_better
+        bar = family.advice_bar
+        advised = sum(1 for one in family.comparisons if one.advice is not None)
+        if evidence is None or bar is None:
+            return action
+        caveat = advice_held_words(
+            standing_side(gain((verdict, comparison, family)), higher_is_better=True),
+            verdict.arm,
+            grade=evidence_grade(evidence),
+            figure=page.multiple(min(evidence, _EVIDENCE_SHOWN_TO)).text,
+            bar=page.declared(bar).text,
+            hard=bar / max(1, advised) >= EVIDENCE_STEPS[1],
+        )
+        return f"{action} {caveat}"
+
+    return advise
+
+
+#: The largest e-value a sentence states as a figure; past it the evidence is said to be over it, since a bet's capital
+#: on a few dozen agreeing cases runs to many digits that say nothing a reader acts on.
+_EVIDENCE_SHOWN_TO = 1000.0
+
+
+def _proof_bar(family: ComparisonFamily, comparison: FamilyComparison) -> float | None:
+    """The evidence for the better side a question's undecided primary needs to be proven, on the scale its evidence is
+    printed on: the figure at which the bet's tilted capital (staked :data:`DECLARED_DIRECTION_SHARE` toward the better
+    side the question asks about, the even hedge where none leans) reaches one over the level the first arm under Holm
+    is read at, with the evidence the other side holds now. None for any other contrast: a decided one, a secondary
+    reading, a question that leans toward worse (a gate, whose proof is of no worse), or one no bet read."""
+    if (
+        family.primary is None
+        or comparison.name != family.primary
+        or comparison.reading == "trial"
+        or comparison.verdict != "not_separated"
+        or family.lean == "worse"
+        or comparison.evidence_better is None
+        or comparison.evidence_worse is None
+    ):
+        return None
+    share = DECLARED_DIRECTION_SHARE if family.lean == "better" else 0.5
+    level = family.alpha / max(1, family.family_size)
+    return (1.0 / level - (1.0 - share) * comparison.evidence_worse) / share
+
+
+def _evidence_sentences(
+    comparison: FamilyComparison,
+    verdict: Verdict,
+    forms: PageForms,
+    *,
+    lean: Literal["better", "worse"] | None = None,
+    bar: float | None = None,
+) -> list[str]:
+    """The graded evidence a bet-read contrast holds now: for the side its estimate leans to (better where it is
+    level), then for the other side where it reaches the first grade's step, each in its grade's word
+    (:func:`~threetears.evals.analysis.style.evidence_grade`) and with its e-value. Where the question leans one way
+    (``lean``) and the evidence the estimate leans to points the other, it says so: an interval wholly on that side with
+    strong evidence is never left to read as an answer to the question. A question's undecided primary says, after its
+    evidence for the better side, what proving it needs (``bar``, :func:`_proof_bar`; :func:`proof_bar_words`)."""
+    better, worse = comparison.evidence_better, comparison.evidence_worse
+    if better is None or worse is None:
+        return []
+    leaning = (
+        "worse"
+        if standing_side(comparison.delta, higher_is_better=comparison.higher_is_better) == "behind"
+        else "better"
+    )
+    order = (("better", better), ("worse", worse)) if leaning == "better" else (("worse", worse), ("better", better))
+    said = []
+    for index, (side, evidence) in enumerate(order):
+        if index and evidence < EVIDENCE_STEPS[0]:
+            continue
+        shown = min(evidence, _EVIDENCE_SHOWN_TO)
+        figure = forms.multiple(shown).text
+        sentence = evidence_sentence(
+            verdict.arm,
+            "better" if side == "better" else "worse",
+            evidence_grade(evidence),
+            f"over {figure}" if evidence > _EVIDENCE_SHOWN_TO else figure,
+            against_question=lean is not None and side != lean and evidence >= EVIDENCE_STEPS[0],
+        )
+        if bar is not None and side == "better" and not (lean is not None and side != lean):
+            sentence = sentence.removesuffix(".") + proof_bar_words(forms.multiple(bar).text) + "."
+        said.append(sentence)
+    return said
 
 
 def _sides_sentence(sides: Sequence[tuple[str, str, str | None, int | None]], heading: str, reading: str) -> str:
@@ -218,7 +452,10 @@ def _side_reading(
         return text, None, None
     if comparison.reading == "trial":
         board = next((row for row in bundle.scoreboard if row.variant_key == side.variant_key), None)
-        return (text, None, None) if board is None else (text, str(board.passed), board.usable)
+        # An arm the cells keep apart has no one count: its scoreboard's pools the cells this contrast reads one of.
+        if board is None or unread_arms(bundle.cells, side.variant_key):
+            return text, None, None
+        return text, str(board.passed), board.usable
     described = bundle.measure_catalog.get(comparison.name) or METRIC_DESCRIPTORS.get(comparison.name)
     # A share of trials: a pass/fail check, a boolean measure, or a classifier's accuracy (its trials' label match).
     counted = described is not None and (
@@ -387,12 +624,22 @@ def _side_text(
     return text, figure
 
 
-def _family_guarantee(family: ComparisonFamily, forms: PageForms, *, noun: str = "") -> str:
+def _family_guarantee(
+    bundle: AnalysisContextBundle, family: ComparisonFamily, forms: PageForms, *, noun: str = ""
+) -> str | None:
     """What a family's intervals guarantee, as a heading or a cell says it (owner ruling, level in headings): the
     joint level its correction holds them at, over its size (``95% (adjusted for 11 comparisons)``), never its
     per-interval level, which is the family's disclosure's and the glossary's; a family of one at its own level. A
     ``noun`` follows the level, as a column's head names what it holds (``95% interval (adjusted for 11
-    comparisons)``)."""
+    comparisons)``). None where the family's plan of looks is not shown to hold that level (:func:`_unkept`): the
+    head and the cell then print no level, and :func:`_plan_lines` states it with its condition."""
+    if _unkept(bundle, family) is not None:
+        return None
+    return _joint_text(family, forms, noun=noun)
+
+
+def _joint_text(family: ComparisonFamily, forms: PageForms, *, noun: str = "") -> str:
+    """The joint level a family's intervals are read to hold together at, as :func:`_family_guarantee` prints it."""
     after = f" {noun}" if noun else ""
     guarantee = joint_guarantee(family.alpha, family.family_size, corrected=family.interval_level is not None)
     if guarantee is None:
@@ -400,6 +647,43 @@ def _family_guarantee(family: ComparisonFamily, forms: PageForms, *, noun: str =
         return f"{_level_text(level, forms)}{after}"
     joint, size = guarantee
     return FAMILY_LEVEL_TEMPLATE.format(joint=f"{_level_text(joint, forms)}{after}", size=size)
+
+
+def _unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPlan | None:
+    """Whether the family's plan of looks is not shown to hold the level it is for over the aspect's looks, on the
+    tests its own comparisons are read by (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`);
+    None where it is shown, or no plan is in force (``look_alpha`` None)."""
+    if family.look_alpha is None or family.interval_level is None:
+        return None
+    tests = {comparison.interval_basis for comparison in family.comparisons if comparison.interval_basis is not None}
+    return plan_unshown(bundle.reading_scope.looks, tests)
+
+
+def _plan_lines(bundle: AnalysisContextBundle, surface: DecisionSurface, forms: PageForms) -> list[str]:
+    """Per family whose plan of looks is not shown to hold its level (:func:`_unkept`), the sentence stating that level
+    with its condition (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_condition`): within the plan,
+    the readings whose test is not shown to keep it; past the plan, or with more looks possible, every reading of the
+    family."""
+    lines = []
+    for family in bundle.multiple_comparisons.families:
+        if (unkept := _unkept(bundle, family)) is None:
+            continue
+        named = [
+            reading_heading(
+                surface,
+                comparison.name,
+                comparison.reading,
+                declared=bundle.reading_label(comparison.name, comparison.reading),
+            )
+            for comparison in family.comparisons
+            if comparison.interval_basis is not None
+            # prose-canary: allow — UnkeptPlan.why is a Literal code decides (past, uncounted, sized), not a model's
+            and (unkept.why != "sized" or comparison.interval_basis in unkept.tests)
+        ]
+        # The plan's level: the joint one, or a family of one's 1 − α, never its interval's level at each look.
+        level = _joint_text(family, forms) if family.family_size > 1 else _level_text(1 - family.alpha, forms)
+        lines.append(plan_condition(level, unkept, list(dict.fromkeys(named))))
+    return lines
 
 
 def _contrast_margin(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
@@ -476,7 +760,10 @@ def contrast_verdicts(
     for family in bundle.multiple_comparisons.families:
         for comparison in family.comparisons:
             heading = reading_heading(
-                surface, comparison.name, comparison.reading, declared=bundle.check_name(comparison.name)
+                surface,
+                comparison.name,
+                comparison.reading,
+                declared=bundle.reading_label(comparison.name, comparison.reading),
             )
             margin = _contrast_margin(bundle, comparison)
             ruler = rulers.of(comparison.name, comparison.reading)
@@ -488,7 +775,19 @@ def contrast_verdicts(
                 detail = f"{small} case{'' if small == 1 else 's'}, under the {MIN_CASES} a rate needs"
                 words = f"not tested (n={small})"
             else:
-                words = _contrast_words(comparison, (named, control), margin, heading, ruler, forms)
+                secondary = family.primary is not None and (
+                    comparison.name != family.primary or comparison.reading == "trial"
+                )
+                words = _contrast_words(
+                    comparison,
+                    (named, control),
+                    margin,
+                    heading,
+                    ruler,
+                    forms,
+                    secondary=secondary,
+                    provable=family.primary is not None and not secondary,
+                )
             verdicts.append(
                 Verdict(
                     kind="contrast",
@@ -523,7 +822,19 @@ def _verdict_cell(verdict: Verdict) -> str:
         return verdict.words
     sentence = comparison_words("not_separated", verdict.arm, verdict.control)
     # prose-canary: allow — Verdict.words is the sentence comparison_words rendered, not anything a model wrote
-    return CANNOT_TELL_APART + verdict.words.removeprefix(sentence)
+    rest = verdict.words.removeprefix(sentence)
+    # An undecided contrast the bet read says where the arm stands (:func:`_contrast_words`), which has no short form.
+    return verdict.words if rest == verdict.words else CANNOT_TELL_APART + rest
+
+
+def _decided_when(comparison: FamilyComparison, forms: PageForms) -> str:
+    """When a contrast the bet decided was decided, said after its decision (:func:`decided_words`); empty for any other
+    contrast."""
+    if comparison.decided_at_cases is None or comparison.decided_evidence is None:
+        return ""
+    evidence = comparison.decided_evidence
+    figure = forms.multiple(min(evidence, _EVIDENCE_SHOWN_TO)).text
+    return decided_words(comparison.decided_at_cases, f"over {figure}" if evidence > _EVIDENCE_SHOWN_TO else figure)
 
 
 def _contrast_words(
@@ -533,12 +844,29 @@ def _contrast_words(
     heading: str,
     ruler: MeasureRuler,
     forms: PageForms,
+    *,
+    secondary: bool = False,
+    provable: bool = False,
 ) -> str:
     """A tested contrast's verdict in words: the verdict naming the arm and the control (``arms``) by label, why where
-    there is more to say, its margin, materiality."""
+    there is more to say, its margin, materiality. An undecided contrast the bet read, and every secondary reading of a
+    family decided on its primary, says where the arm stands (``v2 ahead of v1, undecided``), never that the evidence
+    cannot tell the arms apart; a question's undecided primary (``provable``), which its bet can still decide, says its
+    proof is pending (``v2 ahead of v1, proof pending``)."""
     on_runs = ", declared on the runs" if comparison.margin_source == "run" else ""
+    undecided_bet = comparison.verdict == "not_separated" and (comparison.evidence_better is not None or secondary)
     return (
-        comparison_words(comparison.verdict, *arms, higher_is_better=comparison.higher_is_better)
+        (
+            standing_words(
+                standing_side(comparison.delta, higher_is_better=comparison.higher_is_better),
+                *arms,
+                higher_is_better=comparison.higher_is_better,
+                provable=provable and comparison.evidence_better is not None,
+            )
+            if undecided_bet
+            else comparison_words(comparison.verdict, *arms, higher_is_better=comparison.higher_is_better)
+            + _decided_when(comparison, forms)
+        )
         + (f" ({reason_words(comparison.untested_reason)})" if comparison.untested_reason else "")
         + (f" ({reason_words(comparison.not_separated_reason)})" if comparison.not_separated_reason else "")
         + (
@@ -588,7 +916,7 @@ def _comparison_blocks(
     under: list[int] = []
     # What every shown interval guarantees: one guarantee, and the header says it; more, and each cell says its own.
     levels = {
-        _family_guarantee(family, forms)
+        _family_guarantee(bundle, family, forms)
         for family in comparisons.families
         for comparison in family.comparisons
         if family.interval_level is not None and comparison.interval is not None and forms.small_n(comparison) is None
@@ -613,7 +941,7 @@ def _comparison_blocks(
                 forms,
                 form=form,
                 places=places,
-                said_level=None if len(levels) == 1 else _family_guarantee(family, forms),
+                said_level=None if len(levels) == 1 else _family_guarantee(bundle, family, forms),
                 measure=comparison.name,
                 kind=comparison.reading,
             )
@@ -673,6 +1001,22 @@ def _comparison_blocks(
                 }
             )
     blocks: list[ReportBlock] = []
+    # A withheld claim reading is in no family, so no row tests it: the section says it ranks nothing, and why.
+    if withheld := [
+        judged_heading(measure.name, measure.reader_name) for measure in bundle.judged_measures if measure.withheld
+    ]:
+        blocks.append(
+            DisclosureBlock(
+                section="contrasts",
+                source="comparisons",
+                text=(
+                    f"Withheld: {_listed(withheld)}. "
+                    + ("Its arms" if len(withheld) == 1 else "On each, the arms")
+                    + " lost cells to claim grading at shares that differ beyond chance, so no arm's figure is read "
+                    "as the arm's, and " + ("it ranks nothing." if len(withheld) == 1 else "none of them ranks.")
+                ),
+            )
+        )
     if under and not shown:
         blocks.append(
             DisclosureBlock(
@@ -702,8 +1046,10 @@ def _comparison_blocks(
             if family.interval_level is not None and any(c.interval is not None for c in family.comparisons)
         ]
         interval_head = (
-            _family_guarantee(guaranteed[0], forms, noun="interval") if len(levels) == 1 and guaranteed else "Interval"
-        )
+            _family_guarantee(bundle, guaranteed[0], forms, noun="interval")
+            if len(levels) == 1 and guaranteed
+            else None
+        ) or "Interval"
         candidates = list(dict.fromkeys(str(row["contrast"].value) for row in shown))
         controls = list(dict.fromkeys(str(row["control_label"].value) for row in shown))
         # Two arms: each arm's figure heads its own column, and an arm column would only repeat the header.
@@ -751,9 +1097,16 @@ def _comparison_blocks(
             ),
         ]
     blocks.extend(_note(disclosure_words(family.disclosure)) for family in comparisons.families)
+    if shown:
+        blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms))
     unranged = sorted(
         {
-            reading_heading(surface, comparison.name, comparison.reading, declared=bundle.check_name(comparison.name))
+            reading_heading(
+                surface,
+                comparison.name,
+                comparison.reading,
+                declared=bundle.reading_label(comparison.name, comparison.reading),
+            )
             for family in comparisons.families
             for comparison in family.comparisons
             if comparison.equivalence_untested_reason is not None
@@ -782,20 +1135,17 @@ def contrast_rows(
     program that wants the measure's own units reads :attr:`Report.verdicts` or the bundle, never these rows.
 
     :param bundle: The campaign's evidence.
-    :ptype bundle: AnalysisContextBundle
     :param forms: The aspect page's forms, over its campaign's set of each measure
         (:meth:`~threetears.evals.analysis.report.forms.PageForms.of_aspects`), so every row reads as the page does;
         None for an aspect that is its own campaign (its bundle's forms alone).
-    :ptype forms: PageForms | None
     :param arm_labels: The names the page prints the arms by, by variant key, which replace their variants' names, as
         :func:`aspect_verdict` reads them; None names each arm by its variant.
-    :ptype arm_labels: Mapping[str, str] | None
     :return: One row per contrast, keyed ``question`` (in the words it was asked, or ``(campaign-wide)``), ``reading``,
         ``unit`` (the unit ``control_mean``, ``arm_mean`` and ``delta`` are in; a percent's delta is in points),
         ``contrast`` and ``control`` (each arm as the page names it), ``control_mean``, ``arm_mean``, ``delta`` and
         ``change`` (the delta with its interval, in words), ``interval`` (with the level it holds at), ``hedges_g``,
-        ``pairing_r``, ``p_adjusted``, ``verdict`` (in words) and ``cases``.
-    :rtype: list[dict[str, CellValue]]
+        ``pairing_r``, ``p_adjusted``, ``verdict`` (in words), ``cases`` and ``advice`` (``switch`` or ``keep`` on the
+        reading the advice line reads, beside the proof ``verdict``; None on any other, and where no bet read it).
     """
     surface = bundle_decision_surface(bundle)
     # A program's rows read as the aspect's page does, its forms built once for every row.
@@ -863,6 +1213,7 @@ def contrast_rows(
                     "p_adjusted": None if small is not None else comparison.p_adjusted,
                     "verdict": verdict.words,
                     "cases": _comparison_cases(comparison),
+                    "advice": comparison.advice,
                 }
             )
     return rows
@@ -884,12 +1235,9 @@ def report_cell_labels(bundle: AnalysisContextBundle, *, arm_labels: Mapping[str
     """Each cell's arm as the page names it, by cell reference: its label, with its test setup where it ran under two.
 
     :param bundle: The campaign's evidence.
-    :ptype bundle: AnalysisContextBundle
     :param arm_labels: The names the page prints the arms by, by variant key, which replace their variants' names, as
         :func:`aspect_verdict` reads them; None names each arm by its variant.
-    :ptype arm_labels: Mapping[str, str] | None
     :return: ``cell_ref -> name`` for every cell on the bundle's surface.
-    :rtype: dict[str, str]
     """
     surface = bundle_decision_surface(bundle)
     name = _cell_namer(surface, _arm_names(bundle, labels=arm_labels))
@@ -901,6 +1249,7 @@ def report_cell_labels(bundle: AnalysisContextBundle, *, arm_labels: Mapping[str
 
 __all__ = [
     "aspect_verdict",
+    "contrast_advice",
     "contrast_evidence",
     "contrast_rows",
     "contrast_verdicts",

@@ -84,21 +84,24 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 17
+PINNED_CORE_SCHEMA_MINOR = 27
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    "eval_action_job": "8604635eddceade0fa625c55c54367f0f42730e751b6631125d422779740910c",
-    "eval_analysis_attempt": "cccec46b874cee468ad550391c61f3111870b4be58de8c527b745ea3b1931762",
-    "eval_generation_slot": "9508399a1c4794a104f73bb2a42757a8ef36f6f51dfbb4fb05fd7faaf2f18fc0",
-    "eval_judge_temperature_check": "6894744c1d99ef9d7fcbb9c428b6273ba15d7e3f4b2b7eb9a1eb6710dcae6394",
-    "eval_launch": "f67f85fde741cab25245601c143025468d1f3759b11db6cd4432670b6f5ce669",
-    "eval_out_of_run_spend": "a95b5e007167b7abbae14f4b0e760586675bcb7122795fe9910073babfd82d58",
-    "eval_result": "0ef690066647c90c8f646bc387cf0a3bb06de67f90216af62dd7675398ab6cc5",
-    "eval_run": "549c75d4d7031041fb27fad0c625a1b576e3a696219b350612246e7e2d851804",
-    "eval_second_judge_pass": "03727ca245877747d673cafdcd838553f4864d43337213925a17120e38ebe5e7",
-    "eval_sweep": "4498d3f92e829ea0dca0707be0a2a39e7a34885c4ba142966098b01cb48290e9",
-    "eval_trace": "981088f15618f3979e42a3c0e0fdd361c657c7cd9f249ac9b73792654a7065ca",
+    # Re-taken under core 15.27: every core type's ``schema_minor`` default moved, and a claim tally gained
+    # ``asserted_true``, the asserted claims it read true.
+    "eval_action_job": "e3b15f61c75bfab193ea35fd0f8d6bd395d1edc696297ad121102d707a7fbbb5",
+    "eval_analysis_attempt": "d9bd8773515d1e1ec21553f551f896afa681333f4e59305cf67a17f3df27a6e4",
+    "eval_generation_slot": "4ddd01d1398f5a9d5c22d18f9b98d1d9d09c09c920c9e92753028def7e9fe339",
+    "eval_judge_temperature_check": "c20c5aa495aedcf1b7f2ac27acdd07ce9671648eb509054767e83cd692126879",
+    "eval_launch": "c77573d8c2272b4ec631b03eabfed820f26ce9bfcd1bc3443f0c81215235d355",
+    "eval_out_of_run_spend": "995cc40db3d5ee27c92a2cd1e905079074306efa37890857947b7ae751e017fe",
+    "eval_result": "614252e22ba4f14077f794c784cff1f3d83ce9b89521b5fb89481b3a71dc4b89",
+    "eval_run": "d3a6614db7b205c3a01a631389453ea25abbde9f3163b3d29626e7914e94677d",
+    "eval_schedule_fire": "2151792a52c46cb98fb30caf62c6b8c82144b9a8eb3cdf5298d3c001b823441a",
+    "eval_second_judge_pass": "d2fe5a78993ed327d38c72c2ecd6930f8037641a11218dfe7ec4fdcee67a8fa9",
+    "eval_sweep": "4e5f07582a8321b695c4242dd4b208bd89e4958c8570b40e08b399ded37c8eb2",
+    "eval_trace": "d69e89899d488dd837c44f08cfa9f3584753da5cd3fcd0f3672f35d7cd7d66f5",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving
@@ -156,6 +159,9 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
             "cancel_request_reason",
         }
     ),
+    "eval_schedule_fire": frozenset(
+        {"id", "doc_type", "schema_version", "scope_id", "schedule_id", "state", "day", "due_at"}
+    ),
 }
 
 #: The frozen corpus: one directory per core version, one stored document per core type.
@@ -176,6 +182,8 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v15/eval_out_of_run_spend.json": "824e42313cdc4e5cc75cf3b5cf03215b42dd69be441c6471023d90b4ac5f94ef",
     "v15/eval_result.json": "667b8ceb1b0971c5a1550bedc2b16c0be976ba96e66ed63bcd3f3dd81ddbff15",
     "v15/eval_run.json": "3d9e6cebeb61e9915790c39553b2f84b5c0377445a61d54e1da43f31b4c7064d",
+    # A schedule's slot as core 15.25 first stores one: a daily slot whose launch completed, handed on.
+    "v15/eval_schedule_fire.json": "6a2ced73429e4734fd4a16fbb4c9665895378eec8471e1217068e57df21c7965",
     "v15/eval_second_judge_pass.json": "9109dc2d7ba6af78d70e159d4905fc9cb6b1272309bdaa7e7969d74e1f769ca6",
     "v15/eval_sweep.json": "bdc1dbb6e5149fe179b54e87de9707f1d84017aef01610c3d2619290b35dea92",
     "v15/eval_trace.json": "3ae2ac356dbf61a3c651713e95cf04a795c8479a028fc52f3a82ed7d74cb5927",

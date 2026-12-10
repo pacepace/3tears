@@ -233,3 +233,86 @@ pin, paid pass, the owner's human review.
 asked (1) to close #1338 with option A dropped as not needed, (2) to file the wrong-relation contradiction (a true
 claim read unverifiable through a `contradicts` stance taken from another relation) as a verifier regression case,
 and (3) to file the restate drop for its own look, the owner said: "Yes to all recommendations".
+
+**2026-12-09.** On #1397, asked (1) whether to force the verify pass over the inherited v0.96.7 release-section
+failures (R-1 of the evals line), which fail the same way on the branch's merge-base, instead of adding those sections
+on this branch, and (2) whether a sitting should read each candidate on its own random share of the cases (about 1/k
+of them), so no control output is shown twice, the owner said "Yes to both". See the Decisions in
+`.prawduct/artifacts/build-plan-evals-blind-read-sittings.md`. Not granted: merging any PR, a tag.
+
+**2026-12-09 (later).** On #1397, asked (1) to merge `evals/blind-read-sittings` into `evals/main` with a true merge,
+push it and move #1163's branch (`evals/trust-numbers`) to that head, and (2) to tell Discodon about the new
+`blind_read_sitting_answer` PersonOperation, `read_aspect` and the sitting actions, the owner said "Yes to all recs".
+Not granted: merging any PR, a tag.
+
+**2026-12-09** (relayed by the Discodon session; recorded in Discodon's owner-rulings.md as "truth is the system's
+best understanding"). "truth should be our best understanding as a system, above and outside evals and the run". This
+replaces the 2026-12-02 ruling behind #1399 ("if in research, true/false, but if not in research, undetermined"). So a
+claim's truth is decided only on evidence every arm shares: the case key, case documents, the web check, and later a
+Heresay snapshot pinned per campaign and given as `case` documents. A run's own research only grounds a claim. That is
+the split already built (design-claims-boundary Decision 5: `run` never decides truth), so no engine change follows.
+#1399 is rewritten: its truth-from-research ask is dropped. Its source-independent asks stay (a true count, and a
+false rate over decided claims, from the 2026-12-03 truth-objective ruling). The 2026-12-03 grounding ruling (plain and
+flagged ungrounded as two counts) moves to #1466.
+
+**2026-12-09 (night, #1399).** Relayed by the Discodon session (recorded in Discodon's owner-rulings.md too). Asked whether the 2026-12-03 truth objective still stands under the 2026-12-09 truth source (truth decided only on shared evidence): the aggregate is false ÷ (true + false), with the true, false and undetermined counts shown beside it. Owner: "yes, thanks for the explanation". So #1399 is built as rewritten, not closed: a `<c>_true` count and `<c>_false_decided_share`. Earlier the same day, the owner also ruled that the decided false rate is displayed only, never ranked, for now. That settles #1399's one open question: `false_decided_share` stays a diagnostic beside R1, and neither ranks beside R1 nor replaces it. Not granted: a release.
+
+**2026-12-09 (night, #1468).** Relayed by the Discodon session (recorded in Discodon's owner-rulings.md too). Asked
+whether 3tears should build #1468: claim evidence per criterion, additive, where a criterion naming no cut reads today's
+single evidence, with Discodon moving its pin once it lands. Owner: "Yep go". No cross-criterion claim reader is in
+scope (Discodon, same day: D4's cross-criterion matching is not in this plan). Not granted: merging into `evals/main`,
+a release.
+
+**2026-12-09 (night, #1399 verify).** Asked whether to force the verify pass over the review fixes for #1399, as
+granted for #1397 the same day, since the only failures are the three inherited v0.96.7 release-section tests that
+fail the same way on the merge-base e71cb845e. The recommendation (yes; then land the fixes in one commit, push the
+branch, and ask before merging into `evals/main`) drew the owner's "yes to recs". Not granted: merging into
+`evals/main`, a release.
+
+**2026-12-09 (night, #1399 landing).** Asked (1) to merge `evals/decided-false-rate` into `evals/main` with a true
+merge and tell Discodon the ref, and (2) to confirm or veto the two inferred decisions in
+`.prawduct/artifacts/build-plan-evals-decided-false-rate.md` (the three counts are over asserted claims, so they add
+up; `<c>_undetermined` sits beside `<c>_unverifiable`), the owner said "1 yes. 2. confirmed". Not granted: a release.
+
+**2026-12-09.** Asked whether #1163 is a weird thing to merge on its own, and whether to merge it into `evals/main` and make it the full evals PR: `evals/trust-numbers` is already wholly inside `evals/main` (0 commits outside it), so nothing is merged. #1163 becomes the whole evals line's PR: retitled as such (the #862 precedent, "the whole evals line in one PR"), its body led by that, and its branch moved to the evals line's head after the develop merge. It is kept rather than replaced because it already carries 3 comments and a review.
+
+**2026-12-09.** Asked whether to merge `main` back into `develop` as its own PR (after #1434), so `develop` carries v0.96.6 and its `MIGRATIONS.toml` section and the two evals release-labelling tests go green, the owner said "Yes". So a branch off `develop` merges `origin/main` (true merge commit) and is PR'd into `develop`, following #1384 (main v0.96.2 back into develop). Not granted: merging that PR, merging #1434, a tag.
+
+**2026-12-09 (later).** Asked (1) to refresh #1447 with `main`'s 0.96.7 and push, (2) to ship 0.96.8 from `release/0.96.x` with sibling floors raised to `>=0.96.7` and yank 0.96.6, (3) to file one issue each for the released-code bugs the #1447 review found (NATS size check ignoring the expects-answer header, urgent; `ProcessWorkers` and `functools.partial`; stale `NatsChangeLog.declare(anchor=...)`; cross-module private imports; hand-rolled cancels in `parked_writes.py`) plus the `test_keep_record_live` read-bound failure, and (4) to hold the evals cumulative review until #1447 merges, so one review covers both develop merges, the owner said "yes to all". Item 2 is held: a `>=0.96.7` floor breaks CLAUDE.md's lockstep rule, which `test_intra_family_version_bounds` enforces as `>=X.Y.0,<X.Y+1.0`, so it went back to the owner as a fresh question. Not granted: merging any PR, a tag, a yank.
+
+**2026-12-09 (later still).** Item 2 above came back as a fresh question: since a patch-level sibling floor breaks the lockstep rule, is relying on the exact family pins consumers already use, with 0.97.0 as the clean line, enough for the 0.96.x mixed-install risk (#1451)? Recommendation: yes, and no new cross-package API in 0.96.x patches from here on. The owner said "yes to all". So no 0.96.8 for floors, the sibling bounds stay `>=X.Y.0,<X.Y+1.0`, and a 0.96.x patch adds no API another family package imports. Same answer: file the paired review's findings on v0.96.7's nats reply-route aging (two that can drop a reply across a handover, four nits) as ONE issue. Not granted: merging any PR, a tag, a yank.
+
+**2026-12-09 (05:50Z).** Asked (1) to file the host-dependent unit failures (copy-follower loop stall on markpace-mbp, evals render check, and #1447's CI failures on brooks-14th-mbp) as one issue, and (2) to record #1447's suite evidence as degraded, naming that issue, since both failing tests are main's 0.96.6 code unchanged by the merge, the owner said yes to both.
+
+**2026-12-09 (evening).** On #1463: testament confirmed that a forkserver `ProcessPoolExecutor` cannot be made cacheable (its children are forked by a server over a unix socket), and the supported route is an in-process mode for tests whose subject is not the worker. Owner: "that's fine -- we should just mark tests uncacheable to avoid the noise." So tests that reach the copy's worker process are declared uncacheable, with a why, in place of building an in-process mode for them. One `site` entry in `.testament.toml` naming the worker start function covers every such test (testament's `site` route), so they read `declared` and stop being reported as a cause. CLAUDE.md's "never edit `.testament.toml`" is about getting past a pool that gave no verdict; this declaration is the owner's ask, not a workaround.
+
+**2026-12-09 (night).** Asked (1) whether to leave `cpu_quota._v2_quota`'s read of `/sys/fs/cgroup/cpu.max` (the last cause keeping the held-cap tests uncacheable; shared with DuckDB and the copy queries) for the janitor's cache sweep instead of declaring it, (2) to build #1464 (a mid-stream OpenRouter 403 reaching callers as a bare ValueError) right after #1461 lands, as its own small branch, and (3) whether a declared campaign's headline should still lead on the pass rule when every arm has the same pass rate (#1465 item 2), recommending no, the owner said "yes to all". So: (1) `cpu_quota` is not declined; it is fixed in the cache sweep (read through one owner the suite pins), which starts only on its own yes. (2) #1464 waits for #1461 to merge. (3) For declared and exploratory campaigns alike, a pass^k that is the same in every arm never leads the headline: the page says the pass rule could not separate the arms and leads on what does. Not granted: starting the sweep, merging #1461.
+
+**2026-12-10.** Asked (1) to delete the 3 merged remote branches git-tidy listed, and (2) to build #1465 item 2 (a pass rate the same in every arm never leads the headline) on the evals line while #1447 waits, the owner said "Yes to all". (1) found nothing left to delete when run. (2) is `evals/headline-signal` (build plan `build-plan-evals-headline-signal.md`), which also takes #1465 item 1, the issue's other half, which has no open question. Not granted: merging any PR.
+
+**2026-12-10 (later).** On #1465, four asks. (1) Force the verify pass over the 3 inherited v0.96.7 failures (they fail
+the same way on the merge-base) instead of waiting for #1447, as on #1397 12-09: "yes". (2) Keep the tie sentence ("the
+pass rule could not separate the arms: ...") on every comparison where all arms tie, e.g. 24 of 24: "No, remove. It is
+true but obvious. It has no more value than saying 'no arm met the quality bar' if they're all below the quality bar."
+This replaces the "the page says the pass rule could not separate the arms" half of the 2026-12-09 (night) ruling (3);
+its other half stands: a tied pass rate never leads. (3) Whether a grader-listed check every arm ties on should stop
+leading too: "Agreed, but let's frame headline generation as being the most important conclusion of the campaign.
+'There's no difference' can be an important conclusion, but 'there's no difference in X, Y, or Z' is needless detail
+in a headline." So the headline states the campaign's single most important conclusion: a measure, rate or check every
+arm ties on never leads and is not named there; where nothing separates the arms, the headline says so plainly without
+listing what was compared. (4) The testament cache sweep waits for testament#1470: "Agree wait". Built on
+`evals/headline-signal` (build plan `build-plan-evals-headline-signal.md`, Chunk 02). Not granted: merging any PR.
+
+**2026-12-10 (evening).** Asked whether to fast-forward #1163's branch (`evals/trust-numbers`, 16 commits behind) to
+`evals/main` after #1465 landed there (17f6b9dea): "Yes". Done as a plain fast-forward push. Not granted: merging #1163.
+
+**2026-12-10 (late).** The bounded history pricer (`fix/evals-pricer-bounded`, 98151623f) lived only on Discodon's
+integration branch, so a pin cut from `evals/main` would drop it. Asked to carry it: "let's get it into evals/main so we
+don't lose it". Done as a true merge into `evals/main`; the certificate stays current (no file it decides changed). Not granted: moving `evals/trust-numbers`, merging
+any PR.
+
+**2026-12-10 (late).** On the statistics certificate's cost, the owner said "yes to all recommendations": (1) between
+tags, `test_stats_certificate.py` gates whether to re-certify (only a file in `DECIDES` makes it stale); (2) a tag,
+including a consumer pin, stays held to every file the certification imports (no narrowing for now; revisit if pin
+cuts become frequent); (3) fast-forward #1163's branch (`evals/trust-numbers`) to `evals/main`. Not granted: merging
+#1163.

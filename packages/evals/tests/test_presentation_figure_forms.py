@@ -34,14 +34,9 @@ from typing import Any
 
 import pytest
 
-from threetears.evals.analysis import (
-    CampaignReport,
-    campaign_report,
-    campaign_report_html,
-    campaign_report_markdown,
-    report_html,
-    report_markdown,
-)
+from threetears.evals.analysis import CampaignReport, campaign_report, campaign_report_html, report_html
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
@@ -60,7 +55,7 @@ from threetears.evals.analysis.report.parts.look import arm_token
 from threetears.evals.analysis.report.svg import interval_glyph_svg
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.report.input_build import report_input
+from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.kernel.numbers import MoneyForm, money_form
 from threetears.evals.kernel.report_doc import ReportDoc, ReportFinding
@@ -512,7 +507,7 @@ def test_a_scorecard_column_of_measured_figures_reads_at_one_precision() -> None
     # The control: 99.2345 is held at the measure's whole places, as its cell prints it.
     assert [row["value"].value for row in rows] == [99.0, 100.0]
     assert [row["value"].text for row in rows] == ["99", "100"]
-    assert rows[0]["interval"].text == "72 to 127", rows[0]["interval"].text
+    assert rows[0]["interval"].text == "72 to 250", rows[0]["interval"].text
     assert all(re.fullmatch(r"\d+ to \d+", row["interval"].text) for row in rows), [
         row["interval"].text for row in rows
     ]

@@ -37,7 +37,7 @@ import pytest
 from threetears.evals.analysis import campaign_report, service
 from threetears.evals.analysis.report.campaign.page import build_campaign_report_in_aspect_forms
 from threetears.evals.analysis.analyst.snapshot import frozen_input
-from threetears.evals.analysis.report.input_build import report_input
+from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.campaign_readings import AggregateFigure, CampaignReadings, campaign_readings
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
@@ -73,7 +73,7 @@ from threetears.evals.analysis.report.words import judged_heading, reading_headi
 from threetears.evals.analysis.report_input import Contrast, Measure, ReportInput, Unanswered
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.kernel.chart_query import PlannedChart
-from threetears.evals.harness import read_writer_cases
+from threetears.evals.harness.writer_cases import read_writer_cases
 from threetears.evals.kernel.numbers import (
     ABSENT,
     MoneyForm,

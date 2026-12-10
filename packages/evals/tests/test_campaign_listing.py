@@ -49,7 +49,7 @@ from packages.evals.tests.ops_support import (
 )
 import pytest
 
-from threetears.evals.analysis import assemble_campaign_bundle
+from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.campaigns import list_campaigns
 from threetears.evals.analysis.campaign_readings import (
     AspectReading,
@@ -60,7 +60,7 @@ from threetears.evals.analysis.campaign_readings import (
     ShownReading,
 )
 from threetears.evals.analysis.report.build import analysis_campaign_bundle
-from threetears.evals.analysis.report.decision import FloorDecision, FloorStatus
+from threetears.evals.analysis.floors import FloorDecision, FloorStatus
 from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.offload import run_blocking

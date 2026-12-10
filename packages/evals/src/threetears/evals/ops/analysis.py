@@ -26,7 +26,7 @@ from typing import Any, Final, Literal, NamedTuple, Protocol, cast
 from pydantic import Field, ValidationError
 
 from threetears.evals.analysis.bundle.insights import InsightStanding, insight_standing
-from threetears.evals.analysis.bar_proposals import propose_bars
+from threetears.evals.analysis.bar_proposals import BaselineBarProposals, propose_bars
 from threetears.evals.analysis.campaigns import (
     add_runs_to_campaign,
     create_campaign,
@@ -61,6 +61,7 @@ from threetears.evals.analysis.service import (
     get_analysis,
     list_insights,
     record_campaign_call,
+    record_arm_disposition,
     record_written_generation,
     report_doc_report,
     running_analysis_attempt,
@@ -79,7 +80,9 @@ from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.kernel.declaration import (
     ArmRole,
     CampaignArm,
+    ArmDisposition,
     CampaignCall,
+    Disposition,
     Margin,
     OverriddenBar,
     lever_names_of,
@@ -116,13 +119,16 @@ from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.storage import CampaignsPage
 from threetears.evals.kernel.provider import describe_failure, traceback_is_safe
 from threetears.evals.kernel.refusals import job_refusal
-from threetears.evals.kernel.host import EvalHost, HostProfile
+from threetears.evals.kernel.host import EvalHost, HostProfile, PersonOperation
 from threetears.evals.ops.analyst import snapshot_input
 from threetears.evals.ops.host import AnalysisGeneration, OpsHost
 from threetears.evals.ops.jobs import JobHandle, JobsStarted, analysis_job_id, generation_key
 from threetears.evals.ops.report_writer.loop import TurnModel, WriterLimits
 from threetears.evals.ops.report_writer.tally import ReportBudget, Tally
 from threetears.evals.ops.report_writer.write import ReportNotStored, ReportWritten
+from threetears.evals.ops.runs import attested_person
+from threetears.evals.ops.schedule_bars import schedule_window_proposals
+from threetears.evals.schema.reading_states import Maker
 from threetears.evals.run.curation import delete_analysis, delete_insight, set_analysis_archived, set_campaign_archived
 from threetears.evals.schema.completion import BoundCompletionClient
 from threetears.evals.schema.out_of_run_spend import OutOfRunSpend
@@ -132,6 +138,14 @@ from threetears.evals.kernel.remedies import FIND_CAMPAIGN, FIND_INSIGHT, FIND_R
 
 
 log = get_logger(__name__)
+
+#: The catalogue action that records a campaign call: its ``Action`` name, and the ``operation`` the host's
+#: ``attests_person`` check is asked about.
+CAMPAIGN_RECORD_ACTION: Final[PersonOperation] = "campaign_record"
+
+#: The catalogue action that records a disposition on one arm: its ``Action`` name, and the ``operation`` the host's
+#: ``attests_person`` check is asked about.
+CAMPAIGN_DISPOSITION_ACTION: Final[PersonOperation] = "campaign_disposition"
 
 
 #: The most characters a campaign's name may hold when it is created or renamed: a qualifier beside the title code
@@ -170,6 +184,12 @@ class CampaignLineCall(EvalBaseModel):
 
     arm: str = Field(description="The label of the arm the call names.")
     reason: str = Field(description="Why, in the words it was recorded with.")
+    made_by: Maker | None = Field(
+        default=None,
+        description="A person or a model; None where the call recorded neither, which is never read as a person's.",
+    )
+    model: str | None = Field(default=None, description="The model that made a model's call, by id.")
+    on_behalf_of: str | None = Field(default=None, description="Who a model made its call for, where it said.")
 
 
 class CampaignLineReport(EvalBaseModel):
@@ -270,7 +290,8 @@ class CampaignLine(EvalBaseModel):
             "Where it stands in a few words, written by code and never by a model: from the recorded call, `Keep "
             "<arm>` for the control and `Adopt <arm>` for a candidate; else from the one arm its report document "
             "recommends (`EvalAnalysis.recommended_variant_key`), the same way, a draft's marked `Draft: ` as its "
-            "headline is (`Draft: Keep <arm>`); `No call` for a report recommending no arm or more than one; None "
+            "headline is (`Draft: Keep <arm>`); `No call` for a report recommending no arm or more than one, and for "
+            "one written over a run that did not finish; None "
             "with neither a call nor a report. report.headline is the long form."
         ),
     )
@@ -285,6 +306,9 @@ class CampaignLine(EvalBaseModel):
             "improved` (a candidate shown worse, or every one shown within its margin). A choice: `<arm> ahead` "
             "where one arm is shown ahead of another and behind none, else `Arms differ` where any pair separates, else `Cannot "
             "tell apart` where the evidence tells no pair apart. A measurement: `Measured`. `No readings yet` where the readings hold no row of their kind. "
+            "`Did not finish` where a run the report was written over did not finish and still has not, whatever "
+            "its readings: its headline says what stopped it. None once that run has finished or left the campaign: "
+            "the report needs regeneration. "
             "Where the arms the answer names (the improving arms, the leader, the measured arm) broke a floor or "
             "missed a bar it adds `, broke a floor`, `, missed a bar` or `, broke a floor and missed a bar` (floor "
             "first; `Measured, <arm> missed a bar` names the arm; several arms count, `2 candidates improved, 1 broke "
@@ -333,12 +357,14 @@ QUESTION_DESCRIPTION = (
 
 #: What a campaign's arms are, said once.
 ARMS_DESCRIPTION = (
-    "The arms, each {label, role: control|candidate (default candidate), from_run_ids: [run id, ...], short_name?}: a "
-    "contestant stack, read from the first of its runs, each a run one of the campaign's aspects holds, all carrying "
-    "one variant key. short_name is what a page prints for the arm where space is tight (chart labels, table cells), "
-    f"at most {DECLARED_NAME_CHARS} characters and no other arm's label or short name; omitted, the page computes one "
-    "from what differs from the control. One control at most, read first. Omitted, an adopted campaign's arms are "
-    "carried and every other variant among the runs is read as a candidate."
+    "The arms, each {label, role: control|candidate (default candidate), reference?, from_run_ids: [run id, ...], "
+    "short_name?}: a contestant stack, read from the first of its runs, each a run one of the campaign's aspects "
+    "holds, all carrying one variant key. short_name is what a page prints for the arm where space is tight (chart "
+    f"labels, table cells), at most {DECLARED_NAME_CHARS} characters and no other arm's label or short name; omitted, "
+    "the page computes one from what differs from the control. One control at most, read first, on a declared "
+    "campaign only. An exploratory campaign names no control; reference: true marks one candidate as its reference "
+    "instead, listed first and drawn against by a blind pair read, with nothing tested against it. Omitted, an "
+    "adopted campaign's arms are carried and every other variant among the runs is read as a candidate."
 )
 
 #: What a campaign's aspects are, said once.
@@ -405,7 +431,8 @@ ARM_SHORT_NAMES_DESCRIPTION = (
 EXPLORATORY_DESCRIPTION = (
     "True says no aspect of the campaign declares a design: someone learning to run evals, or testing an intuition "
     "with no settled question. Its report and analysis say once that its readings confirm nothing, and each aspect's "
-    "design is inferred from its runs; it names no question, arm, floor or margin. Required when no aspect declares a "
+    "design is inferred from its runs; it names no question, floor, margin or control, and may name its arms and "
+    "mark one as its reference (arms, reference: true), which adds no test or verdict. Required when no aspect declares a "
     "design, and refused beside one. An assertion checked and never stored: a campaign is exploratory exactly while "
     "no aspect declares a design."
 )
@@ -413,8 +440,8 @@ EXPLORATORY_DESCRIPTION = (
 #: What the control run is, said once for the operation and the action.
 CONTROL_RUN_DESCRIPTION = (
     "One of the campaign's runs whose variant becomes the control arm, the stack every other is read against: its "
-    "variant key is resolved from the run, so nobody types it. Needs a declared campaign. Null clears the control; "
-    "omitted leaves it as it is."
+    "variant key is resolved from the run, so nobody types it. Needs a declared campaign; an exploratory one marks a "
+    "reference in arms instead. Null clears the control; omitted leaves it as it is."
 )
 
 #: What an aspect named beside a membership change is, said once.
@@ -454,8 +481,9 @@ class CampaignDefinition(EvalBaseModel):
 
 
 class CampaignChanges(EvalBaseModel):
-    """What an update of a campaign may change: its name, its description, its declaration and its control — each
-    only when given.
+    """What an update of a campaign may change: its name, its description, its declaration and its control, and an
+    exploratory campaign's arms (``arms``, replacing them whole, refused on a declared campaign) — each only when
+    given.
 
     Membership is not here: runs join and leave through :func:`campaign_runs_add` and :func:`campaign_runs_remove`,
     whose rules a generic update would skip. An omitted field is left as stored; ``aspects`` replaces the aspects
@@ -476,6 +504,9 @@ class CampaignChanges(EvalBaseModel):
     floors: list[dict[str, Any]] | None = Field(default=None, description=FLOORS_DESCRIPTION)
     short_names: dict[str, str | None] | None = Field(default=None, description=SHORT_NAMES_DESCRIPTION)
     arm_short_names: dict[str, str | None] | None = Field(default=None, description=ARM_SHORT_NAMES_DESCRIPTION)
+    # One description with the create's, since the action names both `campaign_arms`: on an update they are an
+    # exploratory campaign's arms, replacing those it names whole at any time, and refused on a declared campaign.
+    arms: list[dict[str, Any]] | None = Field(default=None, description=ARMS_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
     control_from_run_id: str | None = Field(default=None, min_length=1, description=CONTROL_RUN_DESCRIPTION)
 
@@ -704,7 +735,15 @@ def _campaign_line(campaign: EvalCampaign) -> CampaignLine:
         question_short=_whole_question(campaign.question),
         arms=[CampaignLineArm(label=arm.label, short_name=arm.short_name, role=arm.role) for arm in campaign.arms],
         call=(
-            CampaignLineCall(arm=campaign.call.arm, reason=campaign.call.reason) if campaign.call is not None else None
+            CampaignLineCall(
+                arm=campaign.call.arm,
+                reason=campaign.call.reason,
+                made_by=campaign.call.made_by,
+                model=campaign.call.model,
+                on_behalf_of=campaign.call.on_behalf_of,
+            )
+            if campaign.call is not None
+            else None
         ),
     )
 
@@ -788,6 +827,27 @@ def _lever_names(campaign: EvalCampaign, frozen: CampaignBundle | None, profile:
         profile,
     )
 
+
+#: Why a report written over a run that did not finish needs regeneration once that run has finished or left the
+#: campaign: what it froze is no longer the campaign's evidence.
+FINISHED_SINCE = (
+    "the report was written over a run that had not finished, which has since finished or left the campaign; "
+    "generate it again (analysis_generate)"
+)
+
+
+def _finished_since(host: EvalHost, campaign: EvalCampaign, frozen: CampaignBundle) -> bool:
+    """Whether every run the report's frozen evidence names as unfinished has since completed, been archived or left
+    the campaign: read off the store, one batch read of those runs, and only for a report written over one."""
+    unfinished = {run_id for aspect in frozen.aspects for run_id in aspect.incomplete_runs}
+    held = unfinished & set(campaign.run_ids)
+    runs = host.storage.load_eval_runs(sorted(held), campaign.scope_id) if held else []
+    return not any(run.status != "completed" and not run.archived for run in runs)
+
+
+#: What a listing line says the evidence shows where a run its report was written over did not finish
+#: (:attr:`CampaignLine.outcome_short`): no reading in a few words, since a verdict over such a run is none.
+DID_NOT_FINISH = "Did not finish"
 
 #: The undecided reading as a listing line says it: the glossary's phrase
 #: (:data:`~threetears.evals.analysis.style.CANNOT_TELL_APART`), capitalised.
@@ -923,6 +983,15 @@ def _with_report(
         why = f"{NO_LONGER_READS} ({unread})"
     if why is None and read.bundle is not None and _runs_moved(analysis, campaign, read.bundle):
         why = "the campaign holds other runs than the report was written over; generate it again (analysis_generate)"
+    # Written over a run that did not finish. While that run still stands unfinished the line says so; once every such
+    # run has finished or left the campaign, the report's frozen evidence is no longer the campaign's, and the line
+    # says to generate it again, never that a run now finished did not finish.
+    stopped = reading.lead is not None and reading.lead.stopped
+    finished_since = stopped and read.bundle is not None and _finished_since(host, campaign, read.bundle)
+    if finished_since:
+        if why is None:
+            why = FINISHED_SINCE
+        headline = f"Needs regeneration: {FINISHED_SINCE}"
     caveats = list(reading.lead.caveats) if reading.lead is not None else []
     attempt = next(
         (
@@ -948,9 +1017,19 @@ def _with_report(
             "report_state": "written" if why is None else "needs_regeneration",
             "report": report,
             "outcome_short": (
-                _outcome(read.bundle.readings, _reader_arms(read.bundle)) if read.bundle is not None else None
+                # No reading of the evidence in a few words where a run did not finish: the headline says what stopped it.
+                None
+                if finished_since
+                else DID_NOT_FINISH
+                if stopped
+                else _outcome(read.bundle.readings, _reader_arms(read.bundle))
+                if read.bundle is not None
+                else None
             ),
-            "verdict_short": line.verdict_short or _drafted(_recommended(analysis, campaign, read.bundle), report),
+            # A person's recorded call stands. A report written over a run that did not finish recommends no arm a
+            # row may lead with: its recommendation was drawn from the results recorded before the run stopped.
+            "verdict_short": line.verdict_short
+            or _drafted("No call" if stopped else _recommended(analysis, campaign, read.bundle), report),
         }
     )
 
@@ -972,6 +1051,10 @@ def _headline(host: EvalHost, reading: _AnalysisReading) -> tuple[str, str | Non
     is returned, so the line says to regenerate as the report read does. Blocking."""
     code = reading.lead.verdict if reading.lead is not None else reading.line.verdict
     if reading.doc is None or reading.lead is None:
+        return code, None
+    if reading.lead.stopped:
+        # Written over a run that did not finish: listed by what stopped it, in code's words, never by the headline a
+        # writer drew from the results recorded before it stopped.
         return code, None
     try:
         headline = stored_headline(host.storage, reading.doc)
@@ -1063,16 +1146,11 @@ def campaigns_list(
     """One page of the scope's campaigns, newest first, and the next page's cursor.
 
     :param host: The host whose store is read.
-    :ptype host: EvalHost
     :param scope_id: The scope.
-    :ptype scope_id: str
     :param archived: Only archived (``True``) or only active (``False``) campaigns; ``None`` for both. A predicate of
         the store's read, so every page is full but the last.
-    :ptype archived: bool | None
     :param cursor: The ``next`` of the page before; ``None`` reads the first page.
-    :ptype cursor: str | None
     :param limit: The campaigns a page reads, 1 to :data:`~threetears.evals.kernel.list_pages.LIST_PAGE_MAX`.
-    :ptype limit: int
     :return: The page: each campaign with its question, declared arms, recorded call, its report's state, headline
         and cost, and the declared campaigns an exploratory one feeds, read among every campaign of the scope,
         archived or not, on any page. One read of the page's campaigns, and where the page holds an exploratory
@@ -1082,7 +1160,6 @@ def campaigns_list(
         line reads off it, and one of its analysis attempts where it has a report; for a campaign declaring no arm,
         one read of its runs, which its title names. An analysis that does not read back (a bundle of another shape,
         a corrupt record) lists its report as needing regeneration, with why, and fails nothing else.
-    :rtype: CampaignListing
     :raises ValidationFailedError: ``cursor`` is not one ``campaigns_list`` returned, or ``limit`` is out of range.
     """
     page: CampaignsPage = host.storage.list_campaigns_page(
@@ -1103,15 +1180,10 @@ def campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: st
     """Create a campaign over runs already in the scope, declared as it is created when the definition says so.
 
     :param host: The host whose store the campaign is written to.
-    :ptype host: EvalHost
     :param definition: What the campaign is.
-    :ptype definition: CampaignDefinition
     :param scope_id: The scope it lives in, with its runs.
-    :ptype scope_id: str
     :param created_by: Who is creating it, as the calling surface knows them.
-    :ptype created_by: str
     :return: The campaign as created.
-    :rtype: CampaignLine
     :raises NotFoundError: A campaign it adopts from, or a template an aspect names, is not in the scope.
     :raises ValidationFailedError: The definition declares neither a design nor ``exploratory``, or both; fails
         campaign validation; holds a run outside the scope or in two aspects; declares an aspect without a margin, or
@@ -1141,23 +1213,17 @@ def campaign_update(
     declaration and its control are written together, so a refused designation leaves the declaration as it was.
 
     :param host: The host whose store holds the campaign.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param changes: What to change.
-    :ptype changes: CampaignChanges
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param updated_by: Who is amending it, as the calling surface knows them; recorded on a declaration this writes.
-    :ptype updated_by: str
     :return: The campaign as persisted.
-    :rtype: CampaignLine
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ConflictError: The campaign holds a run, and the change writes its declaration or re-points or clears its
         control.
     :raises ValidationFailedError: No field is set; a design this host cannot honour, an aspect with runs or with no
-        margin; a withdrawal without ``exploratory``, or ``exploratory`` beside a design; or a control run on an
-        exploratory campaign or that the campaign does not hold.
+        margin; a withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared
+        campaign or naming a control; or a control run on an exploratory campaign or that the campaign does not hold.
     :raises LeverCoordinateError: The control run recorded no lever map, and the host's variant map disagrees with
         its own registry — whether or not the run has results.
     :raises StorageError: The write failed.
@@ -1195,17 +1261,11 @@ def campaign_runs_add(
     run outside the scope, or held by another aspect, is refused, all-or-nothing, as at creation.
 
     :param host: The host whose store holds the campaign and the runs.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param run_ids: The runs to add.
-    :ptype run_ids: list[str]
     :param scope_id: The scope they all live in.
-    :ptype scope_id: str
     :param aspect: The aspect they join, by label; None routes each by its template.
-    :ptype aspect: str | None
     :return: The campaign as persisted.
-    :rtype: CampaignLine
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: No run is named; the aspect is not the campaign's; a run does not exist in the
         scope, is held by another aspect, or ran a template no aspect or several aspects are gathered on.
@@ -1221,21 +1281,15 @@ def campaign_runs_remove(
     """Take runs out of a campaign — membership only: the runs and their results stay, in any other campaign too.
 
     A run the campaign (or the named aspect) does not hold is refused, all-or-nothing
-    (:func:`~threetears.evals.analysis.remove_runs_from_campaign`). An arm is a variant, not a run, so removing the
+    (:func:`~threetears.evals.analysis.campaigns.remove_runs_from_campaign`). An arm is a variant, not a run, so removing the
     run it was named from leaves it named; where no remaining run carries it, the report says the arm is unobserved.
 
     :param host: The host whose store holds the campaign.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param run_ids: The runs to take out; every one must be in the campaign.
-    :ptype run_ids: list[str]
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param aspect: The aspect holding them, by label; None takes each from wherever it is held.
-    :ptype aspect: str | None
     :return: The campaign as persisted.
-    :rtype: CampaignLine
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: No run is named, or one is not in the campaign (or the aspect); nothing was removed.
     :raises StorageError: The write failed.
@@ -1262,38 +1316,65 @@ def campaign_record(
     floors_overridden: list[str] | None = None,
     bars_overridden: list[OverriddenBar] | None = None,
     analysis_id: str | None = None,
+    made_by: Maker | None = None,
+    person: str | None = None,
+    model: str | None = None,
+    on_behalf_of: str | None = None,
 ) -> CampaignCallLine:
-    """Record a person's call on a campaign — the arm decided, why, and each broken floor and missed bar it overrides.
+    """Record a call on a campaign — the arm decided, why, who made it, and each broken floor and missed bar it
+    overrides.
+
+    **Who made it.** A person's call (``made_by="person"``) is recorded only when the host attests the caller for
+    that person (``EvalHost.attests_person``, the check a person's blind-read answer and rating pass), and is stored
+    under the host's name for them; without the host's word it is refused (403) and nothing is written. A model's call
+    (``made_by="model"``) names its model, and whom it acted for where it did, and needs no attestation. A call that
+    says neither is stored as before and reads as not recorded, never as a person's.
 
     Read against code's readings of the evidence as it stands, never a memo's words
-    (:func:`~threetears.evals.analysis.record_campaign_call`): an arm with a broken floor or a missed bar is recorded
+    (:func:`~threetears.evals.analysis.service.record_campaign_call`): an arm with a broken floor or a missed bar is recorded
     only when the call names each one as overridden, and an override of one the arm did not break or miss is refused.
     A new call replaces the earlier one.
 
     :param host: The host whose store holds the campaign.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param arm: The decided arm, by the label its page shows or by its variant key.
-    :ptype arm: str
     :param called_by: Who made the call, as the calling surface knows them.
-    :ptype called_by: str
     :param reason: Why, in the decider's words.
-    :ptype reason: str
     :param floors_overridden: The key of each broken floor the call overrides.
-    :ptype floors_overridden: list[str] | None
     :param bars_overridden: Each missed bar the call overrides, by aspect and measure.
-    :ptype bars_overridden: list[OverriddenBar] | None
     :param analysis_id: The analysis whose memo the call was made over; None for code's readings alone.
-    :ptype analysis_id: str | None
+    :param made_by: A person or a model; None records neither.
+    :param person: Whose call it is, a person's call only, in the caller's spelling.
+    :param model: The model that made a model's call, by id.
+    :param on_behalf_of: Who a model made its call for.
     :return: The call as stored.
-    :rtype: CampaignCallLine
+    :raises EvalServiceError: Status 403: a person's call the host does not attest the caller for; nothing is
+        written.
     :raises NotFoundError: No campaign with that id in the scope, or no such analysis.
-    :raises ValidationFailedError: See :func:`~threetears.evals.analysis.record_campaign_call`.
+    :raises ValidationFailedError: See :func:`~threetears.evals.analysis.service.record_campaign_call`.
     :raises ConflictError: The campaign changed while its readings were read.
     """
+    if (made_by == "person") != (person is not None):
+        raise ValidationFailedError(
+            "a person's call names the person, and only a person's call names one",
+            remedy="record a person's call with person=<who decided>, or a model's with model=<its id>",
+        )
+    if made_by == "person":
+        assert person is not None
+        called_by = attested_person(
+            host,
+            scope_id=scope_id,
+            collected_by=called_by,
+            person=person,
+            operation=CAMPAIGN_RECORD_ACTION,
+            what="campaign call",
+            unchecked_remedy=(
+                "record the call as a model's (made_by=model, model=<its id>, on_behalf_of=<who it acted for>); a "
+                "host that relays people's calls is built with attests_person=<its check>"
+            ),
+            refused_remedy="record the call as a caller the host attests for that person, or as a model's",
+        )
     campaign = record_campaign_call(
         host,
         campaign_id,
@@ -1304,24 +1385,111 @@ def campaign_record(
         floors_overridden=floors_overridden or (),
         bars_overridden=bars_overridden or (),
         analysis_id=analysis_id,
+        made_by=made_by,
+        model=model,
+        on_behalf_of=on_behalf_of,
     )
     assert campaign.call is not None  # just recorded and re-read
     return CampaignCallLine(campaign_id=campaign.id, call=campaign.call)
+
+
+class ArmDispositionLine(EvalBaseModel):
+    """What was decided about one arm of a campaign, as stored."""
+
+    campaign_id: str
+    disposition: ArmDisposition
+
+
+def campaign_disposition(
+    host: EvalHost,
+    campaign_id: str,
+    scope_id: str,
+    *,
+    arm: str,
+    disposition: Disposition,
+    reason: str,
+    decided_by: str,
+    analysis_id: str | None = None,
+    made_by: Maker | None = None,
+    person: str | None = None,
+    model: str | None = None,
+    on_behalf_of: str | None = None,
+) -> ArmDispositionLine:
+    """Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
+
+    **Who decided** is attested as a call's is (:func:`campaign_record`): a person's disposition
+    (``made_by="person"``) is recorded only when the host attests the caller for that person, under the host's name
+    for them, and is refused (403) otherwise with nothing written; a model's names its model, and whom it acted for
+    where it did; one that says neither reads as not recorded, never as a person's.
+
+    The arm stays in every reading; the disposition is printed beside it, and flagged on every page once runs join or
+    the evidence's fingerprint moves after it (:func:`~threetears.evals.analysis.service.record_arm_disposition`). A
+    new disposition on an arm replaces that arm's earlier one and leaves the others'.
+
+    :param host: The host whose store holds the campaign.
+    :param campaign_id: The campaign.
+    :param scope_id: The scope it lives in.
+    :param arm: The arm, by the label its page shows or by its variant key.
+    :param disposition: ``advanced``, ``not_advanced`` or ``stopped``.
+    :param reason: Why, in the decider's words; required.
+    :param decided_by: Who decided, as the calling surface knows them.
+    :param analysis_id: The analysis whose report the decision was made over; None for code's readings alone.
+    :param made_by: A person or a model; None records neither.
+    :param person: Whose decision it is, a person's only, in the caller's spelling.
+    :param model: The model that decided, by id.
+    :param on_behalf_of: Who a model decided for.
+    :return: The disposition as stored.
+    :raises EvalServiceError: Status 403: a person's disposition the host does not attest the caller for; nothing is
+        written.
+    :raises NotFoundError: No campaign with that id in the scope, or no such analysis.
+    :raises ValidationFailedError: See :func:`~threetears.evals.analysis.service.record_arm_disposition`.
+    :raises ConflictError: The campaign changed while its readings were read.
+    """
+    if (made_by == "person") != (person is not None):
+        raise ValidationFailedError(
+            "a person's disposition names the person, and only a person's disposition names one",
+            remedy="record a person's disposition with person=<who decided>, or a model's with model=<its id>",
+        )
+    if made_by == "person":
+        assert person is not None
+        decided_by = attested_person(
+            host,
+            scope_id=scope_id,
+            collected_by=decided_by,
+            person=person,
+            operation=CAMPAIGN_DISPOSITION_ACTION,
+            what="arm disposition",
+            unchecked_remedy=(
+                "record the disposition as a model's (made_by=model, model=<its id>, on_behalf_of=<who it acted "
+                "for>); a host that relays people's decisions is built with attests_person=<its check>"
+            ),
+            refused_remedy="record the disposition as a caller the host attests for that person, or as a model's",
+        )
+    campaign = record_arm_disposition(
+        host,
+        campaign_id,
+        scope_id,
+        arm=arm,
+        disposition=disposition,
+        reason=reason,
+        decided_by=decided_by,
+        analysis_id=analysis_id,
+        made_by=made_by,
+        model=model,
+        on_behalf_of=on_behalf_of,
+    )
+    # Just recorded and re-read: the arm's one disposition is the one recorded last.
+    return ArmDispositionLine(campaign_id=campaign.id, disposition=campaign.dispositions[-1])
 
 
 def campaign_archive(host: EvalHost, campaign_id: str, scope_id: str, *, archived: bool) -> CampaignLine:
     """Archive or restore a campaign — retired from listings, nothing destroyed.
 
     :param host: The host whose store holds the campaign.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param archived: ``True`` retires it, ``False`` restores it.
-    :ptype archived: bool
     :return: The campaign as persisted.
-    :rtype: CampaignLine
     :raises NotFoundError: No campaign with that id in the scope.
     :raises StorageError: The write failed.
     """
@@ -1454,20 +1622,14 @@ def analysis_archive(
 
     Archived, the analysis stays readable and marked, and the insights it minted are retracted from every
     later generation's context for as long as it stays archived; restored, they return
-    (:func:`~threetears.evals.run.set_analysis_archived`).
+    (:func:`~threetears.evals.run.curation.set_analysis_archived`).
 
     :param host: The host whose store holds the analysis.
-    :ptype host: EvalHost
     :param analysis_id: The analysis.
-    :ptype analysis_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param archived: ``True`` retires it, ``False`` restores it.
-    :ptype archived: bool
     :param reason: Why it is archived; cleared on restore.
-    :ptype reason: str | None
     :return: The analysis as persisted.
-    :rtype: AnalysisLine
     :raises NotFoundError: No analysis with that id in the scope.
     :raises StorageError: The write failed.
     """
@@ -1480,16 +1642,12 @@ def analyses_list(host: EvalHost, campaign_id: str, scope_id: str) -> AnalysisLi
     """A campaign's stored analyses.
 
     :param host: The host whose store is read.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :return: The listing, newest first. The campaign's analyses are read a page at a time
         (:meth:`~threetears.evals.kernel.storage.EvalStorage.iter_analyses_by_campaign`), each kept only as its line,
         so the listing holds one page of whole analyses at once however many the campaign has archived. Each line's
         verdict and title are written by code from the bundle frozen with its analysis, so no lighter read serves it.
-    :rtype: AnalysisListing
     """
     return AnalysisListing(
         campaign_id=campaign_id,
@@ -1530,11 +1688,8 @@ def analyses_undescribable(host: EvalHost, scope_id: str) -> UndescribableArmsLi
     can still be read and restored.
 
     :param host: The host whose store is read.
-    :ptype host: EvalHost
     :param scope_id: The scope.
-    :ptype scope_id: str
     :return: The listing. Each campaign's analyses are read a page at a time, as :func:`analyses_list` reads them.
-    :rtype: UndescribableArmsListing
     """
     lines: list[UndescribableArmsLine] = []
     read = 0
@@ -1705,15 +1860,10 @@ async def analysis_estimate(
     depends on the conversation before it.
 
     :param host: The host: its generation settings and its clients.
-    :ptype host: OpsHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param model: The writer model, or ``None`` for the host's default.
-    :ptype model: str | None
     :return: The estimate.
-    :rtype: AnalysisGenerationEstimate
     :raises ValidationFailedError: The host generates no analyses here, has set no report budget, supplies no clients,
         or the writer model is not one the host allows.
     :raises NotFoundError: No campaign with that id in the scope.
@@ -1784,19 +1934,13 @@ async def analysis_generate(
     report budget is the only admission. The attempt's and the analysis's provenance is the analyst skill's digest.
 
     :param host: The host: its generation settings, its clients and the job manager the task runs under.
-    :ptype host: OpsHost
     :param campaign_id: The campaign to analyse.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param writer: What writes the report, bound to the caller who started it (the action's
         :func:`~threetears.evals.actions.report_writing.campaign_report_writer`).
-    :ptype writer: ReportWriter
     :param model: The writer model, or ``None`` for the host's default.
-    :ptype model: str | None
     :return: The generation's one job. Poll it: a refusal its preparation met ends the job refused rather than raising
         here.
-    :rtype: JobsStarted
     :raises ValidationFailedError: The host generates no analyses here, has set no report budget, or the named writer
         model is not one the host allows (``HostProfile.analysis_writer_models``).
     :raises ConflictError: A generation of this campaign is already running — in this process, or in any process:
@@ -2206,8 +2350,14 @@ async def _write_doc_analysis(
             if not_stored is not None
             else outcome.reason or "it stored nothing"
         )
-        why: EvalServiceError
-        if outcome.failure is not None:
+        why: EvalServiceError | None
+        if outcome.defect is not None:
+            # The package's own failure, not the client's: no refusal of the work and never the provider's, so the job
+            # carries no refusal kind, and its error names the type, where it was raised and the last tool call, which
+            # the loop's log record carries with the traceback.
+            error = f"the report writer ended {written.ending} on {outcome.defect.line()}"
+            why = None
+        elif outcome.failure is not None:
             # The client's failure: its text may hold a provider's account, so the record keeps what the host's
             # describer says is safe, as a planned generation's does, and a withheld payload is the provider's refusal.
             failure = describe_failure(
@@ -2319,21 +2469,13 @@ async def link_written_report(
     No generation slot is claimed and nothing is ledgered: the caller ran the writing and holds its spend.
 
     :param host: The host whose store holds the campaign, the document and its snapshot.
-    :ptype host: OpsHost
     :param written: The writing, which stored a document.
-    :ptype written: ReportWritten
     :param campaign_id: The campaign the document is about.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param writer_model: The model the report was written with.
-    :ptype writer_model: str
     :param started_at: When the writing started (ISO-8601).
-    :ptype started_at: str
     :param tally: The tally every turn of the writing was counted in.
-    :ptype tally: Tally
     :return: The analysis stored.
-    :rtype: EvalAnalysis
     :raises ValueError: The writing stored no document.
     :raises StorageError: The snapshot holds no bundle, or the analysis or an insight could not be stored.
     """
@@ -2397,7 +2539,6 @@ def _refuse_unstartable(host: EvalHost, campaign_id: str, scope_id: str, model: 
     The checks a start makes in its call. Everything that reads the campaign's runs is its job's.
 
     :return: The campaign.
-    :rtype: EvalCampaign
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: ``model`` is not one the host allows.
     """
@@ -2443,15 +2584,10 @@ def _claim_generation_slot(host: EvalHost, campaign_id: str, scope_id: str, atte
     lands; the other's is refused, re-reads, and finds the winner's attempt — recorded before its claim — live.
 
     :param host: Where the slot and the attempts live.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param scope_id: Its scope.
-    :ptype scope_id: str
     :param attempt_id: The attempt claiming it, already recorded ``running`` with its lease.
-    :ptype attempt_id: str
     :return: ``None`` when the slot is claimed; otherwise the live attempt that holds it.
-    :rtype: str | None
     :raises ConflictError: The slot kept changing under every attempt to claim it.
     """
     for _ in range(LEASE_WRITE_ATTEMPTS):
@@ -2524,29 +2660,20 @@ def report_read(
     page draws its stored snapshot).
 
     :param host: The host whose store holds the campaign.
-    :ptype host: EvalHost
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param format: ``markdown``, ``html`` (one page, its charts drawn by the kit's inlined script; see ``static``) or
         ``json`` (the page's machine form: code's readings across the campaign's aspects, the call, each aspect's
         bundle by its fingerprint, as ``campaign.json`` beside a written page holds it, and ``report_doc``, the stored
         report document the page draws, or None).
-    :ptype format: ReportFormat
     :param trials: ``table`` (the default) or ``all``, which adds each failed or lost trial's full record.
-    :ptype trials: TrialDetail
     :param static: For ``html``, the static page, for a host whose policy lets a page neither run nor load anything:
         no ``<script>``, no ``<link>``, the system faces, every chart its table of values. Markdown and JSON are
         the same either way.
-    :ptype static: bool
     :param report_doc_id: One of the campaign's stored report documents, any version, to read in place of the
         campaign's report; None for the campaign's report.
-    :ptype report_doc_id: str | None
     :param include_sessions: With ``json``, add the transcripts of the report document the page draws.
-    :ptype include_sessions: bool
     :return: The report in that form.
-    :rtype: ReportDocument
     :raises NotFoundError: No campaign with that id in the scope; or no report document with ``report_doc_id`` in the
         scope, or one written for another campaign.
     :raises ValidationFailedError: ``include_sessions`` with a form other than ``json``; or the page refuses what it is
@@ -2598,7 +2725,9 @@ def _with_sessions(host: EvalHost, document: dict[str, object], scope_id: str) -
 class ProposedBar(EvalBaseModel):
     """One bar a baseline proposes, for a person to adopt, tighten or leave.
 
-    :ivar measure: The measure the bar is on, a host-declared one.
+    :ivar measure: The measure the bar is on, a host-declared one, or the judged dimension it is on.
+    :ivar judged: Whether ``measure`` is a judged dimension: adopted, the bar is registered with ``judged=True``,
+        and ``threshold`` is on the dimension's scale (a 1-5 mean, or a pass rate on 0-1).
     :ivar threshold: The proposed threshold, in the measure's unit.
     :ivar higher_is_better: Which side of ``threshold`` clears it.
     :ivar rationale: How the threshold was seeded from the incumbent's measurement.
@@ -2607,6 +2736,7 @@ class ProposedBar(EvalBaseModel):
     """
 
     measure: str
+    judged: bool
     threshold: float
     higher_is_better: bool
     rationale: str
@@ -2615,44 +2745,66 @@ class ProposedBar(EvalBaseModel):
 
 
 class BarProposals(EvalBaseModel):
-    """What a baseline campaign proposes as its behavior's bars. Read-only: nothing here is registered.
+    """What a baseline campaign, or a schedule's window, proposes as its behavior's bars. Read-only: nothing here is
+    registered.
 
-    :ivar campaign_id: The baseline campaign measured.
-    :ivar behavior: The behavior every proposal governs, the campaign's.
-    :ivar variant_key: The incumbent: the baseline's one cell.
-    :ivar proposals: One per declared measure with a better end that could be seeded, in measure-name order.
+    :ivar campaign_id: The baseline campaign measured; None for a schedule's window.
+    :ivar behavior: The behavior every proposal governs: the campaign's, or the one the schedule's bars name.
+    :ivar variant_key: The incumbent: the baseline's one cell, or the window's one arm.
+    :ivar proposals: One per declared measure with a better end that could be seeded, in measure-name order, then
+        one per judged dimension that could be, in dimension order.
     :ivar not_proposed: ``{reading: why}`` for every reading the cell carries that no bar could be proposed on.
+    :ivar schedule: The schedule whose window was measured; None for a campaign.
+    :ivar window_run_ids: The window's runs, oldest first; empty for a campaign.
+    :ivar window_size: The completed runs the window pools when full; 0 for a campaign.
     """
 
-    campaign_id: str
+    campaign_id: str | None
     behavior: str
     variant_key: str
     proposals: list[ProposedBar]
     not_proposed: dict[str, str]
+    schedule: str | None = None
+    window_run_ids: list[str] = Field(default_factory=list)
+    window_size: int = 0
 
 
-def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposals:
-    """Propose a bar on every measure a single-cell baseline campaign measured its incumbent on.
+def bars_propose(
+    host: EvalHost, campaign_id: str | None, scope_id: str, *, schedule: str | None = None
+) -> BarProposals:
+    """Propose a bar on every measure and judged dimension a single-cell baseline campaign, or a schedule's window,
+    measured its incumbent on.
 
-    :func:`~threetears.evals.analysis.bar_proposals.propose_bars`, read through: each proposal seeded from the
-    incumbent's measured interval and flagged vacuous where nothing could fail it, and every reading nothing
-    could be proposed on named with why. **Nothing is registered**: a bar reaches a registry only when a person
-    writes it into the host's registrations, since :class:`~threetears.evals.kernel.host.BarRegistry` has no
-    mutation API.
+    From a campaign, :func:`~threetears.evals.analysis.bar_proposals.propose_bars`, read through. From a schedule (by
+    name), :func:`~threetears.evals.ops.schedule_bars.schedule_window_proposals`: seeded on the reading the schedule's
+    bars are read by, its latest window's results each read as its own case, and registered under the behaviour its
+    bars name; the bar to gate a schedule with, since one seeded on a campaign's case-clustered interval sits too low
+    to catch a 15-point drop most of the time. Either way each proposal is seeded from the incumbent's measured
+    interval and flagged vacuous where nothing could fail it, and every reading nothing could be proposed on is named
+    with why. **Nothing is registered**: a bar reaches a registry only when a person writes it into the host's
+    registrations, since :class:`~threetears.evals.kernel.host.BarRegistry` has no mutation API.
 
     :param host: The host whose measures, bars and store this reads.
-    :ptype host: EvalHost
-    :param campaign_id: The baseline campaign.
-    :ptype campaign_id: str
+    :param campaign_id: The baseline campaign; None when ``schedule`` is named.
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
+    :param schedule: The schedule whose window is the baseline, by name; None when ``campaign_id`` is named.
     :return: The proposals.
-    :rtype: BarProposals
-    :raises NotFoundError: No campaign with that id in the scope.
-    :raises ValidationFailedError: The campaign measured no cell or more than one: a baseline is one configuration
-        under one rig.
+    :raises NotFoundError: No campaign with that id, or no schedule of that name, in the scope.
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``schedule`` are named; the campaign
+        measured no cell or more than one, or the schedule's window holds more than one arm (a baseline is one
+        configuration under one rig); or the schedule names no behaviour for its bars or has no completed run.
     """
-    proposed = propose_bars(host, campaign_id, scope_id=scope_id)
+    proposed: BaselineBarProposals
+    if campaign_id is not None and schedule is None:
+        proposed = propose_bars(host, campaign_id, scope_id=scope_id)
+    elif schedule is not None and campaign_id is None:
+        proposed = schedule_window_proposals(host, schedule, scope_id)
+    else:
+        raise ValidationFailedError(
+            "bars are proposed from a baseline campaign or from a schedule's window, and "
+            + ("neither was named" if campaign_id is None else "both were named"),
+            remedy="name exactly one of campaign_id and schedule",
+        )
     return BarProposals(
         campaign_id=proposed.campaign_id,
         behavior=proposed.behavior,
@@ -2660,6 +2812,7 @@ def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposal
         proposals=[
             ProposedBar(
                 measure=proposal.bar.measure,
+                judged=proposal.bar.judged,
                 threshold=proposal.bar.threshold,
                 higher_is_better=proposal.bar.higher_is_better,
                 rationale=proposal.bar.rationale,
@@ -2669,22 +2822,31 @@ def bars_propose(host: EvalHost, campaign_id: str, scope_id: str) -> BarProposal
             for proposal in proposed.proposals
         ],
         not_proposed=dict(proposed.not_proposed),
+        schedule=proposed.schedule,
+        window_run_ids=list(proposed.window_run_ids),
+        window_size=proposed.window_size,
     )
 
 
 def bar_proposals_text(proposals: BarProposals) -> str:
     """Proposals as a person reads them: each bar with its seed and any vacuity, then what was not proposed."""
+    source = (
+        f"schedule {proposals.schedule}'s window of {len(proposals.window_run_ids)} of {proposals.window_size} "
+        "completed runs, each result read as its own case"
+        if proposals.schedule is not None
+        else f"baseline campaign {proposals.campaign_id}"
+    )
     lines = [
-        f"bar proposals for behavior {proposals.behavior!r} from baseline campaign {proposals.campaign_id} "
-        f"(incumbent {proposals.variant_key}); nothing is registered — adopt a bar by writing it into the host's "
-        "registrations"
+        f"bar proposals for behavior {proposals.behavior!r} from {source} (incumbent {proposals.variant_key}); "
+        "nothing is registered — adopt a bar by writing it into the host's registrations"
     ]
     forms = PageForms.off_page()
     for bar in proposals.proposals:
         side = ">=" if bar.higher_is_better else "<="
         flag = f" — VACUOUS, do not adopt as written: {bar.vacuous_reason}" if bar.vacuous else ""
+        judged = " (judged: register it with judged=True)" if bar.judged else ""
         # one line: a figure printed by the lone figure rule holds no line break
-        lines.append(f"- {bar.measure} {side} {forms.lone(bar.threshold).text}{flag}")
+        lines.append(f"- {bar.measure} {side} {forms.lone(bar.threshold).text}{judged}{flag}")
         lines.append(f"  seeded from {bar.rationale}")
     if not proposals.proposals:
         lines.append("- no bar could be proposed")
@@ -2697,15 +2859,10 @@ def analysis_delete(host: EvalHost, analysis_id: str, scope_id: str, *, confirm:
     """Destroy a stored analysis — its insights stay; archive is the reversible answer.
 
     :param host: The host whose store holds the analysis.
-    :ptype host: EvalHost
     :param analysis_id: The analysis.
-    :ptype analysis_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param confirm: Must echo ``analysis_id``.
-    :ptype confirm: str | None
     :return: What was removed.
-    :rtype: AnalysisDeleted
     :raises NotFoundError: No analysis with that id in the scope — refused before ``confirm`` is read.
     :raises ValidationFailedError: ``confirm`` does not echo the id.
     :raises StorageError: The delete failed.
@@ -2719,19 +2876,14 @@ def insights_list(
 ) -> InsightListing:
     """The scope's insight ledger, newest observation first, each with where it stands.
 
-    Over :func:`~threetears.evals.analysis.list_insights`: both filters match ids exactly, and an id that
+    Over :func:`~threetears.evals.analysis.service.list_insights`: both filters match ids exactly, and an id that
     matches nothing is an answer (that campaign minted no insights), not a refusal.
 
     :param host: The host whose store holds the ledger.
-    :ptype host: EvalHost
     :param scope_id: The scope whose ledger is read.
-    :ptype scope_id: str
     :param subject_id: Only insights about this subject.
-    :ptype subject_id: str | None
     :param source_campaign_id: Only insights an analysis of this campaign minted.
-    :ptype source_campaign_id: str | None
     :return: The listing.
-    :rtype: InsightListing
     """
     insights = list_insights(host.storage, scope_id, subject_id=subject_id, source_campaign_id=source_campaign_id)
     standing = _insight_standing(host, insights, scope_id)
@@ -2760,13 +2912,9 @@ def insight_get(host: EvalHost, insight_id: str, scope_id: str) -> InsightDetail
     """One insight in full: everything stored on it, and where it stands.
 
     :param host: The host whose store holds the ledger.
-    :ptype host: EvalHost
     :param insight_id: The insight.
-    :ptype insight_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :return: The insight and its standing.
-    :rtype: InsightDetail
     :raises NotFoundError: No insight with that id in the scope.
     """
     insight = host.storage.load_insight(insight_id, scope_id)
@@ -2779,19 +2927,14 @@ def insight_delete(host: EvalHost, insight_id: str, scope_id: str, *, confirm: s
     """Destroy one insight — the intended answer to a wrong one, since an insight has no archive.
 
     A live insight is fed to every later generation over its subject as prior context, so a wrong one keeps
-    steering analyses until it is gone (:func:`~threetears.evals.run.delete_insight`). Archiving its analysis
+    steering analyses until it is gone (:func:`~threetears.evals.run.curation.delete_insight`). Archiving its analysis
     retracts every insight that analysis minted; this removes one.
 
     :param host: The host whose store holds the ledger.
-    :ptype host: EvalHost
     :param insight_id: The insight.
-    :ptype insight_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param confirm: Must echo ``insight_id``.
-    :ptype confirm: str | None
     :return: What was removed.
-    :rtype: InsightDeleted
     :raises NotFoundError: No insight with that id in the scope — refused before ``confirm`` is read.
     :raises ValidationFailedError: ``confirm`` does not echo the id.
     :raises StorageError: The delete failed.
@@ -2801,6 +2944,7 @@ def insight_delete(host: EvalHost, insight_id: str, scope_id: str, *, confirm: s
 
 
 __all__ = [
+    "CAMPAIGN_RECORD_ACTION",
     "ReportWriterCall",
     "AnalysisDeleted",
     "AnalysisGenerationEstimate",
@@ -2832,6 +2976,8 @@ __all__ = [
     "campaign_archive",
     "campaign_create",
     "campaign_record",
+    "campaign_disposition",
+    "ArmDispositionLine",
     "campaign_runs_add",
     "campaign_runs_remove",
     "campaign_update",

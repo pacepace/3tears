@@ -44,6 +44,7 @@ from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
     CONFUSION_CELL_MEASURE,
     MATCH_MEASURE,
+    ENGINE_FAMILIES,
     AttributionScope,
     ClassifierStatistic,
     MeasurePopulation,
@@ -53,6 +54,7 @@ from threetears.evals.kernel.metrics import (
     describe_phase_timing,
     goal_check_measure,
     is_code_graded,
+    is_latency_measure,
     measure_value_misfit,
     summary_population,
     undeclarable_host_measures,
@@ -117,12 +119,9 @@ def _percentile(sorted_values: list[float], q: float) -> float | None:
     the tail. The median is unchanged by the switch: type 8 and linear interpolation place it alike.
 
     :param sorted_values: Ascending-sorted values, at least one element.
-    :ptype sorted_values: list[float]
     :param q: Quantile in (0, 1) — NOT 0-100.
-    :ptype q: float
     :return: The estimate, or ``None`` for ``p05``/``p95`` below 13 observations, where no estimate is
         median-unbiased; ``max`` beside it is then the worst case seen, under its own name.
-    :rtype: float | None
     """
     return median_unbiased_quantile(sorted_values, q)
 
@@ -149,8 +148,9 @@ def _is_reportable(descriptor: MetricDescriptor, measures: MeasureRegistry) -> b
       measures never reached a bundle and the proxy cost nothing; folding it in made
       every classifier campaign assemble a bundle carrying the parse-failure rates and
       **not accuracy, precision or recall** — the figures the campaign exists to produce.
-      The remaining exclusions: ``rubric`` and ``dual_axis`` are the judge-mediated ones
-      that rule actually names, and they stay out permanently. ``composite`` stays out because
+      The remaining exclusions: ``rubric``, ``dual_axis`` and ``claims`` are the judge-mediated ones
+      that rule actually names, and they stay out permanently (a claim reading ranks on the judged
+      namespace, as a rubric dimension does, never here). ``composite`` stays out because
       **no producer puts one on a bundle surface**, so admitting it would be widening on a
       case nothing exercises — which is how the ``mechanical``-only proxy came to be written.
 
@@ -258,11 +258,16 @@ def _walked_fields(model: type[BaseModel]) -> tuple[str, ...]:
 #: measured in its cell, so the measure walk must not read their scalars as observations. A
 #: re-judge's record carries its own ``cost_usd`` — spend an operator paid after the run —
 #: and walking it would pool that as a second cost observation of the cell, beside the prose
-#: of its timestamp, prior error and model reported as measurements the registry lost. A repeat
+#: of its timestamp, prior error and model reported as measurements the registry lost; a re-judge of the claim
+#: criteria (``claim_rescores``) carries its own spend the same way. A repeat
 #: of the judge's scores is a measurement of the JUDGE, read by ``judge_self_agreement``; walking
 #: it would pool a repeat's score as a second observation of the candidate's cell. A second judge's scores are the
 #: same: a measurement of the judges, read by ``inter_judge_agreement`` and ``judge_drift``.
-RECORD_CARRIERS: frozenset[str] = frozenset({"judge_rescores", "judge_repeats", "judge_seconds"})
+#: A re-read of the result's host measures keeps the values the cell wrote before it: the measurement is the value
+#: ``host_measures`` holds now, and walking the record would pool the superseded one beside it.
+RECORD_CARRIERS: frozenset[str] = frozenset(
+    {"judge_rescores", "claim_rescores", "judge_repeats", "judge_seconds", "measure_rereads"}
+)
 
 
 def _carrier_fields() -> tuple[tuple[str, bool, tuple[str, ...]], ...]:
@@ -382,11 +387,8 @@ def goal_check_proofs_of(runs: Sequence[EvalRun], results: Iterable[ResultView])
     """Each goal check the runs' results graded, with the proof its runs froze at launch, in the order first met.
 
     :param runs: The member runs.
-    :ptype runs: Sequence[EvalRun]
     :param results: Their results.
-    :ptype results: Iterable[ResultView]
     :return: One reading per check.
-    :rtype: list[GoalCheckProofReading]
     """
     graded: dict[str, list[str]] = {}
     for result in results:
@@ -486,9 +488,7 @@ def failures_as_misses(results_by_run: dict[str, list[ResultView]]) -> dict[str,
     Copied, never written back: what the kind stored is untouched.
 
     :param results_by_run: Each run's stored results.
-    :ptype results_by_run: dict[str, list[ResultView]]
     :return: The same results, each such failure replaced by a copy carrying ``match`` False.
-    :rtype: dict[str, list[ResultView]]
     """
     classified_cases = {
         result.test_case_id for members in results_by_run.values() for result in members if classifies(result)
@@ -562,9 +562,7 @@ def _accuracy_leaves(result: ResultView) -> Iterator[tuple[str, float | str, boo
     kind that classifies nothing, and yields nothing: an accuracy for it would be invented.
 
     :param result: The observation.
-    :ptype result: ResultView
     :yield: ``("accuracy", 1.0 | 0.0, True, "host_measures", "result")`` at most once.
-    :rtype: Iterator[tuple[str, float | str, bool, str, str]]
     """
     matched = result.host_measures.get(MATCH_MEASURE)
     if isinstance(matched, bool):
@@ -582,10 +580,8 @@ def _candidate_output_throughput(result: ResultView) -> float | None:
     rate, and zero would read as a provider that produced nothing.
 
     :param result: The observation.
-    :ptype result: ResultView
     :return: Tokens per second, or None when the candidate's output tokens or a non-zero ``llm_ms``
         is missing.
-    :rtype: float | None
     """
     llm_ms = result.latency.llm_ms if result.latency is not None else None
     counted = [
@@ -612,14 +608,11 @@ def _withheld_derived(results: list[ResultView], reported: Collection[str]) -> l
     ``absent_scopes`` is the right place for.
 
     :param results: The results the collection was built from.
-    :ptype results: list[ResultView]
     :param reported: Measure names the walk successfully summarised.
-    :ptype reported: Collection[str]
     :return: Entries of the form ``name (reason)``, empty when nothing was withheld. The
         reason is carried only when every withholding result gave the SAME one —
         otherwise the name alone, since a single reason chosen from several would be a
         claim about results it does not describe.
-    :rtype: list[str]
     """
     if "orchestration_ms" in reported:
         return []
@@ -719,9 +712,7 @@ def _undeclarable_host_entries(results: Sequence[ResultView]) -> list[str]:
     beside it and the bare name would read as a gap in the engine's reading rather than a drop of the host's.
 
     :param results: The results the walk read.
-    :ptype results: Sequence[ResultView]
     :return: One entry per dropped key, sorted.
-    :rtype: list[str]
     """
     names = {name for result in results for name in undeclarable_host_measures(result.host_measures)}
     covariates = {name for result in results for name in undeclarable_covariates(result.covariates)}
@@ -745,11 +736,8 @@ def in_population(population: MeasurePopulation, result: ResultView) -> bool:
 
     :param population: The population the measure's summary is computed over
         (:func:`~threetears.evals.kernel.metrics.summary_population`).
-    :ptype population: MeasurePopulation
     :param result: The result.
-    :ptype result: ResultView
     :return: True when the result's observations of the measure count.
-    :rtype: bool
     """
     if population == "delivered":
         return delivered_a_turn(result)
@@ -790,9 +778,26 @@ class _Slot(NamedTuple):
     unit: str
     #: What a surface does with it when the result is in its population.
     verdict: _Verdict
-    #: How its value contradicts its descriptor's data type (:func:`measure_value_misfit`); None for a value that fits
-    #: or a leaf left unreported for another reason.
-    misfit: str | None
+    #: Why it is dropped, where the drop is named with its reason: how its value contradicts its descriptor's data type
+    #: (:func:`measure_value_misfit`), or that a host's judge grades it (:data:`_JUDGED_HOST_DROP`). None for a leaf
+    #: that pools, or one left unreported or quiet for another reason.
+    reason: str | None
+
+
+#: The reason a measure in a host's judge-graded family is dropped, as its unreported-observation entry names it.
+_JUDGED_HOST_DROP = "a judge-graded host measure: only an engine claim criterion or rubric dim ranks"
+
+
+def _judged_host_measure(descriptor: MetricDescriptor, measures: MeasureRegistry) -> bool:
+    """Whether a measure is in a family the host declared, and declared judge-graded.
+
+    The engine's own judged families (``rubric``, ``dual_axis``, ``claims``, ``composite``) are not: each ranks, or is
+    built, on its own surface, so leaving them off this one drops nothing.
+    """
+    if descriptor.family is None or descriptor.family in ENGINE_FAMILIES:
+        return False
+    declared = measures.family(descriptor.family)
+    return declared is not None and declared.graded_by == "judge"
 
 
 def _verdict(
@@ -808,15 +813,22 @@ def _verdict(
     drop is named with its reason (``MeasureCollection.unreported_observations``), never coerced. The check runs on a
     reportable measure only, so a measure declaring no data type is quiet here whatever its value; the runner refuses
     text or a ``bool`` under one where the result is written.
+
+    A number in a family the HOST declared judge-graded is dropped with its reason named too: the host registered it
+    and the results carry it, so silence would read as nothing measured, when the bundle in fact declined to rank a
+    judge's number (a judge-derived reading ranks only through the engine's claim criterion or a rubric dim). Its text
+    (a rationale, a label) stays quiet, as an undescribed string does: it could never have ranked.
     """
     if not _is_reportable(descriptor, measures):
+        if _judged_host_measure(descriptor, measures) and not isinstance(value, str):
+            return "unreported", _JUDGED_HOST_DROP
         # An undescribed NUMBER from a telemetry source is the loss worth reporting: a
         # measurement the code emits that the registry cannot explain. Three things stay
         # quiet, each for its own reason — an undescribed string (almost always an
         # identifier: a trace id, a role, a price source), a measure a deliberate filter
-        # excluded (a directionless count, a judged family), and anything from the
-        # result's lineage fields, where "undescribed" means "not a measure" rather than
-        # "a measure nobody described".
+        # excluded (a directionless count, or one of the engine's judged families, which
+        # rank on the judged namespace), and anything from the result's lineage fields,
+        # where "undescribed" means "not a measure" rather than "a measure nobody described".
         if report_gaps and descriptor.family is None and not isinstance(value, str):
             return "unreported", None
         return "quiet", None
@@ -913,7 +925,7 @@ class _WalkMemo:
     def slot_id(self, slot: _Slot) -> int:
         """``slot``'s index in :attr:`slots`, interned on first sight."""
         # The descriptor by identity: it is held in `slots`, so its id is not reused while the memo lives.
-        key = (slot.source, slot.name, id(slot.descriptor), slot.carrier, slot.unit, slot.verdict, slot.misfit)
+        key = (slot.source, slot.name, id(slot.descriptor), slot.carrier, slot.unit, slot.verdict, slot.reason)
         found = self._slot_ids.get(key)
         if found is None:
             found = len(self.slots)
@@ -951,7 +963,6 @@ def measures_walked_once() -> Iterator[None]:
     computed. Re-entered, the outer context's memo is shared; it is dropped on exit, an exception's included.
 
     :return: A context manager; used as a decorator, one context per call.
-    :rtype: Iterator[None]
     """
     if _WALK_MEMO.get() is not None:
         yield
@@ -978,8 +989,8 @@ def walk_leaves(result: ResultView, describe: Describer) -> Iterator[tuple[_Slot
     )
     for report_gaps, leaves in outer:
         for name, value, descriptor in leaves:
-            verdict, misfit = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
-            yield _Slot("outer", name, descriptor, None, PER_RESULT, verdict, misfit), value
+            verdict, reason = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
+            yield _Slot("outer", name, descriptor, None, PER_RESULT, verdict, reason), value
     inner: tuple[tuple[_LeafSource, Iterable[tuple[str, float | str, bool, str, str]]], ...] = (
         ("carrier", chain(_carrier_leaves(result, describe=describe), _derived_leaves(result))),
         ("verdict", chain(_goal_check_leaves(result), _accuracy_leaves(result))),
@@ -987,8 +998,8 @@ def walk_leaves(result: ResultView, describe: Describer) -> Iterator[tuple[_Slot
     for source, carried in inner:
         for name, value, report_gaps, carrier, unit in carried:
             descriptor = describe(name)
-            verdict, misfit = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
-            yield _Slot(source, name, descriptor, carrier, unit, verdict, misfit), value
+            verdict, reason = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
+            yield _Slot(source, name, descriptor, carrier, unit, verdict, reason), value
 
 
 def _result_walks(results: Iterable[ResultView], measures: MeasureRegistry) -> Iterator[tuple[_WalkMemo, _CompactWalk]]:
@@ -1014,10 +1025,11 @@ class _MeasurePool(NamedTuple):
     units: dict[str, str]
     #: Names the walk reached but could not pool: undescribed numbers, ambiguous carriers.
     unreported: set[str]
-    #: One entry per measure and reason for values whose type contradicts their descriptor, each dropped: the name with
-    #: its reason in parentheses, the form ``unreported_observations`` reads. Named even where the measure pooled other
-    #: values, since the dropped ones are still missing from its statistics.
-    misfits: set[str]
+    #: One entry per measure and reason for values dropped with a named reason — a type that contradicts the descriptor,
+    #: or a host's judge-graded family: the name with its reason in parentheses, the form ``unreported_observations``
+    #: reads. Named even where the measure pooled other values, since the dropped ones are still missing from its
+    #: statistics.
+    named_drops: set[str]
 
 
 def measure_collection(
@@ -1040,13 +1052,9 @@ def pool_measures(
     measure's values or its mean (:func:`pooled_means`) reads them here and builds no summary.
 
     :param results: Every result in scope, faulted and failed ones included.
-    :ptype results: Iterable[ResultView]
     :param profile: The host whose registry describes each name.
-    :ptype profile: HostProfile
     :param undeclared: The population of the surface asking, for a measure that declares none.
-    :ptype undeclared: MeasurePopulation
     :return: The pooled observations, their units and the names left unreported.
-    :rtype: _MeasurePool
     """
     # Each observation is pooled beside its test case. `n` alone cannot distinguish 15 independent
     # observations from 5 cases repeated 3 times, and the two license very different intervals —
@@ -1056,7 +1064,7 @@ def pool_measures(
     outer: dict[str, PooledMeasure] = {}
     inner: dict[str, PooledMeasure] = {}
     unreported: set[str] = set()
-    misfits: set[str] = set()
+    named_drops: set[str] = set()
     carriers_by_name: dict[str, set[str]] = {}
     inner_units: dict[str, str] = {}
 
@@ -1067,7 +1075,7 @@ def pool_measures(
         members = walk.members
         values = iter(walk.values)
         for slot_id in walk.slots:
-            source, name, descriptor, carrier, unit, verdict, misfit = slots[slot_id]
+            source, name, descriptor, carrier, unit, verdict, reason = slots[slot_id]
             # A value is held for every leaf a surface can pool, so it is read off in step whether or not this one does.
             value = next(values) if verdict == "pooled" else None
             # Outside its population before anything else: a faulted result is not an observation of a
@@ -1082,8 +1090,8 @@ def pool_measures(
                     )
                     pooled_values.append(value)
                     cases.append(case_id)
-                elif misfit is not None:
-                    misfits.add(f"{name} ({misfit}; dropped, not pooled)")
+                elif reason is not None:
+                    named_drops.add(f"{name} ({reason}; dropped, not pooled)")
                 elif verdict == "unreported":
                     unreported.add(name)
             if source != "outer":
@@ -1112,7 +1120,7 @@ def pool_measures(
     # under it. Names dropped along the way (unreportable, ambiguous) are excluded, so the
     # map is exactly the collection's own vocabulary.
     units = {**inner_units, **dict.fromkeys(outer, PER_RESULT)}
-    return _MeasurePool(pooled, {name: units[name] for name in pooled}, unreported, misfits)
+    return _MeasurePool(pooled, {name: units[name] for name in pooled}, unreported, named_drops)
 
 
 def _summarised_by_mean(descriptor: MetricDescriptor) -> bool:
@@ -1149,9 +1157,7 @@ def pooled_rates(pool: _MeasurePool) -> dict[str, float]:
     it is kept apart from :func:`pooled_means`: nothing reads a percentile or a spread off it.
 
     :param pool: The pooled observations (:func:`pool_measures`).
-    :ptype pool: _MeasurePool
     :return: ``{name: rate}``.
-    :rtype: dict[str, float]
     """
     return {
         name: _boolean_rate(values)[1]
@@ -1169,9 +1175,7 @@ def pooled_means(pool: _MeasurePool) -> dict[str, float]:
     the collection's own.
 
     :param pool: The pooled observations (:func:`pool_measures`).
-    :ptype pool: _MeasurePool
     :return: ``{name: mean}``.
-    :rtype: dict[str, float]
     """
     means = {
         name: _mean_and_sorted([float(value) for value in values])[0]
@@ -1253,7 +1257,7 @@ def collect_measures(
         absent_scopes=[scope for scope in _ATTRIBUTION_SCOPES if scope not in present],
         unreported_observations=sorted(
             (pool.unreported - set(pooled))
-            | pool.misfits
+            | pool.named_drops
             | set(_withheld_derived(results, pooled))
             | set(_undeclarable_host_entries(results))
         ),
@@ -1279,12 +1283,9 @@ def _classifier_label_summaries(
     (``predicted + expected - hits``), which is what its value is computed over.
 
     :param confusion: The ``confusion_cell`` summary.
-    :ptype confusion: MeasureSummary
     :param observations: The ``(confusion_cell, test_case_id)`` observations it summarises.
-    :ptype observations: Sequence[tuple[str, str]]
     :return: The derived summaries, named by :func:`~threetears.evals.kernel.metrics.classifier_label_measure`.
         A label never predicted has no precision; one never expected has no recall; either has no F1.
-    :rtype: list[MeasureSummary]
     """
     derived: list[MeasureSummary] = []
     for statistics in label_statistics(observations):
@@ -1328,6 +1329,20 @@ def _classifier_label_summaries(
     return derived
 
 
+#: The unit a spend is stated in.
+_MONEY_UNIT = "usd"
+
+
+def _reads_spend_or_time(descriptor: MetricDescriptor) -> bool:
+    """Whether a measure is a spend or a time: positive, with a long right tail, so the interval on its mean is the
+    one that holds its level on skewed values (:func:`~threetears.evals.analysis.stats.observed_mean_interval`).
+
+    A measure on the ``cost`` or ``latency`` merit axis, or stated in dollars or a unit of time whatever axis it
+    serves (a phase's wall-clock, a judge's spend). A count is not one: its interval stays the clipped t interval.
+    """
+    return descriptor.merit_axis == "cost" or descriptor.unit == _MONEY_UNIT or is_latency_measure(descriptor)
+
+
 def _measure_summary(
     descriptor: MetricDescriptor,
     values: list[float | str],
@@ -1343,16 +1358,11 @@ def _measure_summary(
     the unclustered forms exactly.
 
     :param descriptor: The measure's registry descriptor, carried onto the summary.
-    :ptype descriptor: MetricDescriptor
     :param values: Its observations, at least one.
-    :ptype values: list[float | str]
     :param cases: Each observation's test case, aligned with ``values``.
-    :ptype cases: list[str]
     :param population: The population those observations were drawn from, stated on the summary.
-    :ptype population: MeasurePopulation
     :return: A categorical summary (counts), a boolean one (rate + interval), a text one (every
         observation listed, nothing aggregated) or a numeric one (distribution + SEM + interval).
-    :rtype: MeasureSummary
     """
     shape: dict[str, Any]
     if descriptor.data_type == "text":
@@ -1377,7 +1387,11 @@ def _measure_summary(
         mean, numeric = _mean_and_sorted(observed)
         sem = clustered_standard_error(observed, cases)
         interval = observed_mean_interval(
-            observed, cases=cases, value_range=descriptor.value_range, floor=descriptor.interval_floor
+            observed,
+            cases=cases,
+            value_range=descriptor.value_range,
+            floor=descriptor.interval_floor,
+            skewed=_reads_spend_or_time(descriptor),
         )
         shape = {
             "mean": mean,
@@ -1426,11 +1440,8 @@ def negative_values_of(
     records carry the value.
 
     :param results_by_arm: Each arm's results, by variant key, over every rig the arm ran.
-    :ptype results_by_arm: Mapping[str, Sequence[ResultView]]
     :param profile: The host whose registry describes each measure.
-    :ptype profile: HostProfile
     :return: One entry per measure and arm with at least one such result, sorted by measure then arm.
-    :rtype: list[NegativeValues]
     """
     found: dict[tuple[str, str], set[str]] = {}
     for variant_key, results in results_by_arm.items():

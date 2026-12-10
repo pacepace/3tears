@@ -159,8 +159,8 @@ async def test_the_control_is_resolved_from_a_run_as_set_campaign_control_resolv
                 "exploratory": True,
                 "campaign_arms": [{"label": "control", "role": "control", "from_run_ids": ["{run}"]}],
             },
-            "declares no question, arm",
-            id="an-arm-on-an-exploratory-campaign",
+            "an exploratory campaign has no control",
+            id="a-control-on-an-exploratory-campaign",
         ),
         pytest.param(
             {"campaign_arms": [{"label": "control", "role": "control", "from_run_ids": ["run-not-in-the-campaign"]}]},

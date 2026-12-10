@@ -5,7 +5,7 @@ What an eval's result carries for each arm (:class:`~threetears.evals.quick.resu
 says the same thing as one made the moment it ended.
 
 Every count is over the run's stored results, and each result is classified once by
-:func:`~threetears.evals.kernel.classify_result`: scored normally, failed by the candidate, or
+:func:`~threetears.evals.kernel.result_condition.classify_result`: scored normally, failed by the candidate, or
 excluded as a fault of the rig. A measure's mean is over the results that carry it, and its ``n``
 says how many did, so a mean over two results of five is never mistaken for one over five.
 
@@ -16,7 +16,7 @@ confusion matrix and each label's precision, recall and F1, counted by
 :func:`~threetears.evals.analysis.confusion.label_statistics` as the analysis bundle counts them.
 
 **A cost or latency measure is read over the turns the candidate took**
-(:func:`~threetears.evals.kernel.delivered_a_turn`), as every analysis surface reads it
+(:func:`~threetears.evals.kernel.result_condition.delivered_a_turn`), as every analysis surface reads it
 (:func:`~threetears.evals.kernel.metrics.summary_population`): a call the model refused or errored on
 carries a round trip and an empty spend, and averaged in they read as a fast, free run. What was left out
 is counted beside the mean — the failures that took no turn apart from the results excluded as a fault of
@@ -37,7 +37,7 @@ other two and hid it, and a judge campaign — every trial bills the ``judge`` r
 whose results reported nothing carries none of it.
 
 **So are its goal-state checks.** Each check the results carry is counted as every per-check rate counts
-it (:func:`~threetears.evals.kernel.counted_goal_verdicts`): passed as it evaluated, failed on every
+it (:func:`~threetears.evals.kernel.result_condition.counted_goal_verdicts`): passed as it evaluated, failed on every
 check of a result the candidate failed, and in no count for a result excluded as a fault of the rig.
 
 **So is each kind of case.** When any case of the run declares a stratum (``EvalTestCase.stratum``), every
@@ -67,6 +67,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, PrivateAttr, compu
 
 from threetears.evals.analysis.agreement import InterJudgeDimension, InterJudgeTally
 from threetears.evals.analysis.confusion import ConfusionCount, LabelStatistics, confusion_matrix, label_statistics
+from threetears.evals.analysis.run_ending import RunEnding
 from threetears.evals.kernel.numbers import UNPRICED
 from threetears.evals.analysis.reporting import (
     ModelIdentityTally,
@@ -81,15 +82,10 @@ from threetears.evals.analysis.reporting import (
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.analysis.report.figures import NO_SUCCESSFUL_RESULTS
 from threetears.evals.analysis.quantities import display_scale
-from threetears.evals.kernel import (
-    NotFoundError,
-    CONFUSION_CELL_MEASURE,
-    MATCH_MEASURE,
-    ResultOutcome,
-    classify_result,
-    counted_goal_verdicts,
-    delivered_a_turn,
-)
+from threetears.evals.kernel import NotFoundError, CONFUSION_CELL_MEASURE, MATCH_MEASURE, ResultOutcome
+from threetears.evals.kernel.result_condition import classify_result
+from threetears.evals.kernel.result_condition import counted_goal_verdicts
+from threetears.evals.kernel.result_condition import delivered_a_turn
 from threetears.evals.schema import (
     COST_CAP_ORIGINS,
     USAGE_ROLES,
@@ -150,10 +146,8 @@ def dollars_text(amount: float | None) -> str:
     amount, not a locale setting. A negative amount carries its sign before the dollar sign (``-$1,234.50``).
 
     :param amount: Dollars, as stored; ``None`` when the amount went unpriced.
-    :ptype amount: float | None
     :return: The amount with its dollar sign: ``$0`` for zero, two decimals from ten cents up (``$0.50``,
         ``$1.20``), two significant figures below (``$0.012``, ``$0.00016``); :data:`UNPRICED` for ``None``.
-    :rtype: str
     """
     if amount is None:
         return UNPRICED
@@ -179,9 +173,7 @@ def budget_stop_line(stops: Sequence[BudgetStop]) -> str:
         stopped by its cost cap: $1.80 of $2.67 at the stop, $2.10 once 3 running cells finished (-$0.57); 0 cells not started; 2 cells not judged, as the cap had too little left for their judging
 
     :param stops: The run's ``budget_stops``, at least one.
-    :ptype stops: Sequence[BudgetStop]
     :return: One sentence, without indentation.
-    :rtype: str
     :raises ValueError: ``stops`` is empty.
     """
     if not stops:
@@ -328,7 +320,6 @@ class GoalCheckSummary(BaseModel):
         """The check as :meth:`EvalSummary.render` prints it: its pass count, and, unless proven, why it is not one.
 
         :return: One line, without indentation.
-        :rtype: str
         """
         if self.refused is not None:
             return (
@@ -386,7 +377,7 @@ class DimensionSummary(BaseModel):
     second_judges: list[InterJudgeDimension] = []
 
 
-#: How one result came out, as :func:`~threetears.evals.kernel.classify_result` classifies it: graded normally,
+#: How one result came out, as :func:`~threetears.evals.kernel.result_condition.classify_result` classifies it: graded normally,
 #: failed by the candidate (it counts against the candidate), or excluded as a fault of the rig (it counts for nothing);
 #: or, of a result graded normally, ``not_judged``: the run's cost cap had too little left for its judging, so its
 #: measures and checks count and its judged readings leave it out (``EvalResult.judging_set_aside``).
@@ -447,9 +438,11 @@ def _judged_missed(grade: JudgeGrade, threshold: int) -> str:
     """One judged dimension under the bar, as a miss reads it: a pass/fail one failed, a 1–5 one scored under the
     level the pass rule asks, each with the judge's reason on one line."""
     reason = " ".join(grade.reasoning.split())
+    # Named as every surface names a judged dimension (``answer grounded (judged)``), never by its stored id.
+    named = judged_heading(grade.dimension)
     if grade.scale == "pass_fail":
-        return f"the judge failed it on {grade.dimension}: {reason}"
-    return f"the judge scored {grade.dimension} {grade.score} of 5, under the bar of {threshold}: {reason}"
+        return f"the judge failed it on {named}: {reason}"
+    return f"the judge scored {named} {grade.score} of 5, under the bar of {threshold}: {reason}"
 
 
 class CaseResult(BaseModel):
@@ -458,8 +451,9 @@ class CaseResult(BaseModel):
     What :meth:`EvalSummary.results` and :meth:`EvalSummary.misses` return, one per result, so a run's answers
     can be read after it ends without the store it ran in.
 
-    :ivar case: The case's name: its own ``id`` when the case carries one, else its position in the list given
-        (``"0"`` is the first). The summary's :attr:`EvalSummary.errors` name cases the same way.
+    :ivar case: The case's name: its own ``id`` when the case carries one, else its place in the list given, from 1
+        (``"1"`` is the first, the first line of a cases file), the number the report page calls it by. The summary's
+        :attr:`EvalSummary.errors` name cases the same way.
     :ivar case_id: The stored test case's id, which the page's Trials table orders its trials by.
     :ivar input: The case, as given.
     :ivar expected: A classifier's expected label for the case; ``None`` when the run classified nothing.
@@ -534,25 +528,16 @@ class CaseResult(BaseModel):
         """One stored result, read as a case result.
 
         :param result: The stored result.
-        :ptype result: EvalResult
         :param case: The case's name.
-        :ptype case: str
         :param given: The case, as given.
-        :ptype given: JsonValue
         :param expected: A classifier's expected label, or ``None``.
-        :ptype expected: str | None
         :param answer: The candidate's answer, as its kind stored it.
-        :ptype answer: JsonValue
         :param stratum: The stratum the case declares, or ``None``.
-        :ptype stratum: str | None
         :param catalog: Each measure the result carries, described as the host declares it, which says which are checks;
             the state and the misses are read through it exactly as the page reads its trials.
-        :ptype catalog: Mapping[str, MetricDescriptor] | None
         :param rubric_threshold: The 1–5 level a judged dimension must reach, as the page's trials read it.
-        :ptype rubric_threshold: int
         :return: The case result, its state and its miss reasons by the page's own reading of a trial
             (:attr:`missed_because`).
-        :rtype: CaseResult
         """
         outcome = _CASE_OUTCOMES[classify_result(result)]
         if outcome == "scored" and result.judging_set_aside:
@@ -612,7 +597,6 @@ class CaseResult(BaseModel):
         """The result as a few lines of text: the case, the answer, the grades, and why it missed or failed.
 
         :return: The text, without a trailing newline.
-        :rtype: str
         """
         # The stratum by the name every surface prints for it, among its summary's strata where a summary handed it
         # out; :attr:`stratum` keeps its id.
@@ -678,6 +662,10 @@ EXTERNAL_CALL_UNPRICED = "neither a charge their provider reported nor a rate th
 #: Why an external call carries no dollars in a run that declared no external rate, whose total sums none.
 EXTERNAL_NOT_COUNTED = "the run declared no external rate, so its total sums no external dollars"
 
+#: What a role whose calls all went unanswered spent (RoleSpend.answers_nothing): nothing, over no answered call, so it
+#: neither prices nor unprices its line and the run's total (owner, 2026-10-27).
+_NO_ANSWERED_CALL = "no spend, over no answered call"
+
 #: Why a call of a role this build does not know carries no dollars: a newer build recorded the role, and only it
 #: knows how the role is priced.
 UNKNOWN_ROLE_UNPRICED = "the build that recorded this role knows how it is priced, and this one does not"
@@ -709,6 +697,9 @@ class RoleSpend(BaseModel):
     :ivar counted: Whether the run's total (each result's blended cost) sums this role. Every model-metered role is;
         the ``external`` role is only in a run that declared external rates.
     :ivar units: The ``external`` role's own metering, per provider and unit; empty for every other role.
+    :ivar answers_nothing: Whether every usage row of the role held only unanswered calls
+        (``RoleUsage.answers_nothing``), read off the rows, never off the sums: it spent nothing, over no answered
+        call, so its line says so, and the run's total and spend-cap lines read it as no spend reported.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -720,6 +711,7 @@ class RoleSpend(BaseModel):
     uncounted_rows: int = 0
     counted: bool = True
     units: list[ProviderUnits] = []
+    answers_nothing: bool = False
 
     @property
     def known(self) -> bool:
@@ -728,8 +720,9 @@ class RoleSpend(BaseModel):
 
     @property
     def unpriced_because(self) -> str | None:
-        """Why its unpriced calls carry no dollars, as true for its run; ``None`` when every call was priced."""
-        if not self.unpriced_calls and self.cost_usd is not None:
+        """Why its unpriced calls carry no dollars, as true for its run; ``None`` when every call was priced, and when
+        it answered no call (:attr:`answers_nothing`), which left nothing to price."""
+        if self.answers_nothing or (not self.unpriced_calls and self.cost_usd is not None):
             return None
         if not self.known:
             return UNKNOWN_ROLE_UNPRICED
@@ -745,7 +738,10 @@ class RoleSpend(BaseModel):
         return f"{self.calls} call(s) and {rows}" if self.calls else rows
 
     def money_text(self) -> str:
-        """Its dollars over its calls: the priced calls' cost (or :data:`UNPRICED`), and how many are unpriced and why."""
+        """Its dollars over its calls: the priced calls' cost (or :data:`UNPRICED`), and how many are unpriced and why;
+        no spend where it answered no call (:attr:`answers_nothing`)."""
+        if self.answers_nothing:
+            return _NO_ANSWERED_CALL
         money = UNPRICED if self.cost_usd is None else PageForms.off_page().money_total(self.cost_usd).text
         text = f"{money} over {self.calls_text()}"
         if (because := self.unpriced_because) is None:
@@ -765,6 +761,12 @@ class RoleSpend(BaseModel):
             f"{units.units} {units.unit}" + (f" ({units.provider})" if units.provider else "") for units in self.units
         )
         return f"external spend: {metered or 'no units counted'}, {self.money_text()}{outside}"
+
+
+def _reported_spend(spend: Sequence[RoleSpend]) -> bool:
+    """Whether some result reported spend: a role answered some call (:attr:`RoleSpend.answers_nothing`). A run none
+    of whose calls were answered reported none, as a run with no usage row did, whatever roles its lines name."""
+    return any(not role.answers_nothing for role in spend)
 
 
 def _shown_value(value: Any) -> str:
@@ -841,7 +843,9 @@ class EvalSummary(BaseModel):
         them under purpose ``second_judge``. Measurement cost: never in :attr:`spend` or :attr:`total_cost_usd`.
     :ivar second_judge_cost_usd: What those calls cost; ``None`` when any went unpriced, and when none was made.
     :ivar spend: What each role spent (:class:`RoleSpend`), in :data:`~threetears.evals.schema.UsageRole`'s order, for
-        every role the results' usage rows name; empty for a run whose results reported none.
+        every role the results' usage rows name; empty for a run whose results left no usage row. A run none of whose
+        calls were answered holds a line per role naming them, each :attr:`RoleSpend.answers_nothing`, and reported
+        no spend: it states no total, and its spend-cap line reads as a run's with no usage row does.
     :ivar total_cost_usd: The results' cost summed (each result's blended ``cost_usd``) — what the counted roles'
         dollars add up to, external units aside; ``None`` when any result's cost is unknown (its line then states
         the counted roles' priced dollars and their unpriced calls), and for a run whose results reported no
@@ -849,7 +853,7 @@ class EvalSummary(BaseModel):
     :ivar errors: Each failed or excluded result's error, and each result the cost cap left unjudged, prefixed by its
         case, then the run's own. A case is named
         as the caller that summarised the run named it (an eval: its own
-        ``id``, else its position), else by its stored test case id.
+        ``id``, else its place from 1), else by its stored test case id.
     :ivar arm_schedule: How the run's arm shared time and provider capacity with the other arms of its launch, as the
         run records it (``EvalRun.arm_schedule``): ``interleaved``, ``sequential`` or ``concurrent``, the last
         co-loading its providers with every arm at once; ``None`` for a run that records none.
@@ -927,7 +931,6 @@ class EvalSummary(BaseModel):
         """Every result: each case's answer on each repeat, its grades, and why it failed or was excluded.
 
         :return: One :class:`CaseResult` per result, in case order then repeat.
-        :rtype: list[CaseResult]
         :raises ValueError: The summary carries no results — it was summarised without its cases (the CLI's and
             ``run_get``'s summaries are); read the stored results with
             :func:`~threetears.evals.run.list_results` instead.
@@ -956,7 +959,6 @@ class EvalSummary(BaseModel):
         about the candidate — so read :meth:`results` for those; the summary's :attr:`n_excluded` counts them.
 
         :return: The missed results, in case order then repeat.
-        :rtype: list[CaseResult]
         :raises ValueError: The summary carries no results (:meth:`results`).
         """
         return [result for result in self.results() if result.missed]
@@ -965,9 +967,7 @@ class EvalSummary(BaseModel):
         """What one role spent over the run, or ``None`` when its results name no row of it.
 
         :param role: The role.
-        :ptype role: UsageRole
         :return: Its :class:`RoleSpend`, or ``None``.
-        :rtype: RoleSpend | None
         """
         return next((spend for spend in self.spend if spend.role == role), None)
 
@@ -1031,18 +1031,19 @@ class EvalSummary(BaseModel):
         return f"stopped: {self.stopped_because}"
 
     @property
-    def failed_text(self) -> str | None:
-        """Why the run failed, in the run's own words, or None: the error a ``failed`` or ``exhausted`` run recorded
-        last (the run's own come after its results' in :attr:`errors`), as its holding's ending reason reads it. A
-        replay miss is one: the line names the call the recording does not hold. A printed result leads with it, so a
-        failed run is never read as a finished one.
+    def ending(self) -> RunEnding:
+        """How the run stood when it was summarised, as the one decision on whether a reading opens with a verdict
+        reads it (:func:`~threetears.evals.analysis.run_ending.stopped_short`): its status, and why it ended in the
+        run's own words. A designed stop's reason is :attr:`stopped_because`; a ``failed`` or ``exhausted`` run's is
+        the error it recorded last (the run's own come after its results' in :attr:`errors`), as its holding's ending
+        reason reads it. A replay miss is one: the line names the call the recording does not hold.
 
-        :return: The line, without indentation, or None for a run that did not fail, or failed recording no error.
-        :rtype: str | None
+        :return: The ending; its reason None for a finished run, and for one whose record gives none.
         """
-        if self.status not in ("failed", "exhausted") or not self.errors:
-            return None
-        return self.errors[-1]
+        reason = self.stopped_because
+        if self.status in ("failed", "exhausted") and self.errors:
+            reason = self.errors[-1]
+        return RunEnding(run_id=self.run_id, status=self.status, reason=None if self.status == "completed" else reason)
 
     @computed_field(  # type: ignore[prop-decorator]  # pydantic's documented form; mypy cannot type a decorator above @property
         description=(
@@ -1053,7 +1054,7 @@ class EvalSummary(BaseModel):
     @property
     def spend_cap_text(self) -> str | None:
         """The spend-cap line, without indentation, or None."""
-        if self.max_cost_usd is None and not self._judged_in_play and not self.spend:
+        if self.max_cost_usd is None and not self._judged_in_play and not _reported_spend(self.spend):
             return None
         return _spend_cap_line(PageForms.off_page(), self)
 
@@ -1071,9 +1072,7 @@ class EvalSummary(BaseModel):
 
         :param guardrail_said: What the comparison came to on each guardrail for this run's arm, by measure name; a
             guardrail it names nothing for is printed with its level alone.
-        :ptype guardrail_said: Mapping[str, str]
         :return: Each measure's state and line, in ``measures`` order.
-        :rtype: list[MeasureLine]
         """
         return [self._measure_line(measure, guardrail_said.get(measure.name)) for measure in self.measures]
 
@@ -1225,7 +1224,8 @@ class EvalSummary(BaseModel):
     @property
     def total_spend_text(self) -> str | None:
         """The total-spend line, without indentation, or None."""
-        if not self.spend:
+        if not _reported_spend(self.spend):
+            # No role line states a call answered: nothing was spent, as with no line at all, so no total is stated.
             return None
         forms = PageForms.off_page()
         if self.total_cost_usd is not None:
@@ -1262,7 +1262,6 @@ class EvalSummary(BaseModel):
         spend — a first run of a free function is not handed the vocabulary of a rig it does not have.
 
         :return: The text, without a trailing newline.
-        :rtype: str
         """
         lines = [self.headline, f"  {self.results_text}"]  # one line: the results line is counts
         # an operator's reason for a cancel is their own words, and can run over lines
@@ -1330,7 +1329,7 @@ def _spend_cap_line(forms: PageForms, summary: EvalSummary) -> str | None:
     line = f"spend cap: {forms.money_total(summary.max_cost_usd).text} for this run"
     if summary.cap_checked_on_estimates:
         line += ", checked against estimated rates"
-    if not summary.spend:
+    if not _reported_spend(summary.spend):
         line += "; it counts only spend a result reports, and no result reported any"
     return line
 
@@ -1428,16 +1427,11 @@ def summarize_run(
     and its interval) and the errors the summary lists — O(n) scalars, never O(n) results.
 
     :param host: The host whose store holds the run, and whose measures are summarised.
-    :ptype host: EvalHost
     :param run_id: The run.
-    :ptype run_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param case_names: What each case is called in the summary's errors, by stored test case id; a case it does
         not name, and every case when it is ``None``, is called by its id.
-    :ptype case_names: Mapping[str, str] | None
     :return: The summary.
-    :rtype: EvalSummary
     :raises NotFoundError: No run with that id in the scope.
     """
     run = host.storage.load_eval_run(run_id, scope_id)
@@ -1469,15 +1463,10 @@ def summarize_runs(
     One run reads exactly as :func:`summarize_run` reads it.
 
     :param host: The host whose store holds the runs, and whose measures are summarised.
-    :ptype host: EvalHost
     :param run_ids: The runs, at least one, in the order they were launched.
-    :ptype run_ids: Sequence[str]
     :param scope_id: The scope they live in.
-    :ptype scope_id: str
     :param case_names: What each case is called in the summary's errors, by stored test case id.
-    :ptype case_names: Mapping[str, str] | None
     :return: The summary.
-    :rtype: EvalSummary
     :raises NotFoundError: No run with one of those ids in the scope.
     :raises ValueError: No run is named, or the runs differ in their template, model, repeats, judge or overlays.
     """
@@ -1658,7 +1647,8 @@ class _MeasureTally:
         self.values = _Values()
 
     def add(self, result: EvalResult, outcome: ResultOutcome, delivered: bool) -> None:
-        if self.name not in result.host_measures:
+        value = self._value(result)
+        if value is None:
             return
         self.carrying += 1
         if self.turns_only and not delivered:
@@ -1668,10 +1658,19 @@ class _MeasureTally:
                 self.faulted += 1
             return
         self.n += 1
-        value = result.host_measures[self.name]
         # A text observation is words, never a number; a boolean counts as 1 or 0, so its mean is its rate.
         if not isinstance(value, str):
             self.values.add(float(value))
+
+    def _value(self, result: EvalResult) -> bool | float | str | None:
+        """The result's value of the measure, or None where it carries none: a host measure on its host measures, a
+        reading the host derives from a claim criterion (``derived_from``) on that criterion's tally, where the claim
+        reader answered it (a lost criterion, or a cell its reader could not read, carries none)."""
+        criterion = self.descriptor.derived_from
+        if criterion is None:
+            return result.host_measures.get(self.name)
+        tally = result.claim_tallies.get(criterion)
+        return None if tally is None else tally.derived.get(self.name)
 
     def summary(self) -> RunMeasureSummary:
         return RunMeasureSummary(
@@ -1796,12 +1795,15 @@ class _JudgedTally:
 class _RoleTally:
     """One role's usage rows, summed as :class:`RoleSpend` reports them."""
 
-    __slots__ = ("calls", "counted", "n_priced", "priced", "uncounted_rows", "unpriced_calls", "units")
+    __slots__ = ("answered", "calls", "counted", "n_priced", "priced", "uncounted_rows", "unpriced_calls", "units")
 
     def __init__(self) -> None:
         self.calls = self.n_priced = self.unpriced_calls = self.uncounted_rows = 0
         self.priced = _ExactSum()
         self.counted = True
+        # Whether some row of the role answered a call: the rows' own fact, never read back off the sums, which a row
+        # that answered (an external row metering units over no counted call) can leave at zero.
+        self.answered = False
         self.units: dict[tuple[str | None, str], int] = {}
 
 
@@ -1829,13 +1831,16 @@ class _SpendTally:
 
     def add(self, result: EvalResult) -> None:
         for row in result.usage:
-            if row.answers_nothing:
-                # Only unanswered calls: no spend and no answered call to count (RoleUsage.answers_nothing).
-                continue
+            # Every row names its role, so the pass below reads the roles this one tallied: a role whose rows hold only
+            # unanswered calls has a line stating no answered call (#1238), never a lookup of a role never tallied.
             role = self._roles.get(row.role)
             if role is None:
                 role = _RoleTally()
                 self._roles = MappingProxyType({**self._roles, row.role: role})
+            if row.answers_nothing:
+                # Only unanswered calls: no spend and no answered call to count (RoleUsage.answers_nothing).
+                continue
+            role.answered = True
             role.calls += row.call_count or 0
             if row.call_count is None:
                 role.uncounted_rows += 1
@@ -1867,6 +1872,7 @@ class _SpendTally:
                 unpriced_calls=role.unpriced_calls,
                 uncounted_rows=role.uncounted_rows,
                 counted=role.counted,
+                answers_nothing=not role.answered,
                 units=[
                     ProviderUnits(provider=provider, unit=unit, units=units)
                     for (provider, unit), units in sorted(

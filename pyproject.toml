@@ -477,6 +477,10 @@ markers = [
     # on it. scripts/ci-unit-tests.sh runs these apart, one process, after every parallel session.
     "loop_timing: asserts a wall-clock bound that needs a quiet host (a loop's lateness, a speed ratio); runs apart and serially (tests/timing_suite.py)",
     "memory_probe: measures a run's peak heap with tracemalloc; deselect with -m 'not memory_probe' if slow",
+    # The statistics certification's product shards (packages/evals/tests/test_certified_simulations.py). The unit
+    # suite leaves them out; the certification command sends them to the pool as .testament.toml's `simulation` suite:
+    # `uv run python packages/evals/scripts/certify_stats.py` (docs/testing.md, "Statistical simulations").
+    "long_simulation: a shard of the statistics certification; left out of the unit suite, run only by its command",
 ]
 # Note on the `allowed_objects` warning:
 # `langgraph.checkpoint.serde.jsonplus` instantiates a module-level

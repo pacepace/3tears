@@ -28,18 +28,24 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
+import logging
+import threading
 import uuid
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
+import threetears.evals.run.resume as resume_module
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.kernel import ConflictError, EvalStorage, ValidationFailedError
 from threetears.evals.kernel.candidate_kind import CandidateOutput, CellSink
 from threetears.evals.kernel.errors import StorageError
 from threetears.evals.kernel.host import HostProfile
-from threetears.evals.kernel.identity import IDENTITY_VERSION
+from threetears.evals.kernel.identity import IDENTITY_VERSION, compute_context_key
+from threetears.evals.kernel import job_leases
+from threetears.evals.kernel.job_leases import RUN_JOB
 from threetears.evals.kernel.scoring import compute_pass_hat_k
 from threetears.evals.kernel.usage_capture import maybe_billed_usd
 from threetears.evals.ops import OpsHost, job_poll, run_job_id
@@ -56,12 +62,12 @@ from threetears.evals.run import (
     StoredCells,
     launch_run,
     resumable_jobs,
-    resume_run,
     start_run,
 )
+from packages.evals.tests.resume_support import resumed_run
 from threetears.evals.run.definition_digests import measured_template_digest
 from threetears.evals.run.jobs import EvalJobManager
-from threetears.evals.schema import EvalResult, EvalRun, EvalTemplate, JobLease
+from threetears.evals.schema import ContextComponents, EvalResult, EvalRun, EvalTemplate, JobLease
 from threetears.evals.schema.values import NominalScale, SweepableValue
 from threetears.evals.schema.models import (
     GOAL_CHECK_PROOF_RULES,
@@ -86,6 +92,7 @@ from packages.evals.tests.job_support import InMemoryRunStore
 from packages.evals.tests.lease_support import (
     T0,
     ClockedStore,
+    HandClock,
     held_extraction,
     launched_arm,
     launched_run,
@@ -160,18 +167,22 @@ def _measured_otherwise(stored: EvalRun, fresh: EvalRun, template: EvalTemplate,
     return None
 
 
-async def _interrupted(monkeypatch: pytest.MonkeyPatch, how: str) -> tuple[OpsHost, str, EvalRun, ClockedStore]:
+async def _interrupted(
+    monkeypatch: pytest.MonkeyPatch, how: str, *, clock: HandClock | None = None
+) -> tuple[OpsHost, str, EvalRun, ClockedStore]:
     """A run of nine cells, three stored and the rest in flight or not started, whose holding then ended ``how``.
 
     ``lost``: the holder stops renewing, as a killed process does; the store's clock passes the lease, another process
     reads the run lost, and then the dead holder's cells in flight finish and try to write. ``cancelled``: an operator
-    cancels it, and the cells the cancel cuts short are recorded ``cancelled``.
+    cancels it twice (the first lets the cells in flight finish, the second cuts them), and the cells the second cancel
+    cuts short are recorded ``cancelled``.
 
+    :param clock: The holder's clock (``EvalStorage(clock=)``); ``None`` is this process's.
     :return: The holder, the run's id, the run as launched, and the store.
     """
     gate = held_extraction(monkeypatch, passing=DONE_BEFORE)
     store = ClockedStore()
-    holder = off_loop(ops_fixture, store=store).host
+    holder = off_loop(ops_fixture, store=store, clock=clock).host
     launch_id, run_id = await launched_arm(holder, K)
     await until(lambda: len(_rows(holder, run_id)) == DONE_BEFORE and gate.held >= 1)
     launched = off_loop(_run, holder, run_id)
@@ -185,6 +196,7 @@ async def _interrupted(monkeypatch: pytest.MonkeyPatch, how: str) -> tuple[OpsHo
         await until(lambda: gate.released >= in_flight and not manager.is_active(run_id))
         assert len(_rows(holder, run_id)) == DONE_BEFORE, "the dead holder's cells in flight finished and wrote nothing"
     else:
+        assert manager.cancel_job(run_id, reason="shipping a fix")
         assert manager.cancel_job(run_id, reason="shipping a fix")
         await until(lambda: not manager.is_active(run_id))
         assert "cancelled" in {row.termination for row in _rows(holder, run_id)}, "the cancel cut cells short"
@@ -251,7 +263,7 @@ async def test_a_run_taken_up_again_from_a_fresh_process_ends_as_an_uninterrupte
     cut_short = [row for row in before if row.termination == "cancelled"]
     resumer = other_process(holder)
 
-    taken_up = await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    taken_up = await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert taken_up.status == "running"
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
@@ -280,7 +292,7 @@ async def test_an_operator_cancelled_run_is_taken_up_again_by_the_process_that_h
 ) -> None:
     holder, run_id, launched, _ = await _interrupted(monkeypatch, "cancelled")
 
-    await resume_run(holder.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(holder.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(holder, run_job_id(run_id))).state == "completed"
 
     run = await _assert_ends_as_the_control(holder, run_id, launched)
@@ -288,6 +300,22 @@ async def test_an_operator_cancelled_run_is_taken_up_again_by_the_process_that_h
         (_holder_id(holder), 0),
         (_holder_id(holder), 1),
     ]
+
+
+async def test_a_run_taken_up_again_is_stamped_on_the_clock_its_host_was_handed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = HandClock(T0)
+    holder, run_id, launched, _ = await _interrupted(monkeypatch, "cancelled", clock=clock)
+    clock.at = later = T0 + timedelta(hours=1)
+
+    await resumed_run(holder.launch, run_id, TOYHOST_SCOPE)
+    assert (await settled(holder, run_job_id(run_id))).state == "completed"
+
+    run = off_loop(_run, holder, run_id)
+    first, second = run.lifetimes
+    assert (launched.created_at, first.started_at, first.ended_at) == (T0.isoformat(),) * 3
+    assert (second.started_at, second.ended_at, run.completed_at) == (later.isoformat(),) * 3
 
 
 # =============================================================================
@@ -561,7 +589,7 @@ async def test_a_run_whose_template_was_edited_in_what_it_measures_is_refused_na
     before, rows = off_loop(_run, holder, run_id), _rows(holder, run_id)
 
     with pytest.raises(ValidationFailedError) as refused:
-        await resume_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
+        await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
 
     assert "goal_check_proofs" in refused.value.message, refused.value.message
     assert "edited at" not in refused.value.message, "the edit is refused for what it changed, never for its time"
@@ -580,7 +608,7 @@ async def test_a_run_whose_template_intent_was_edited_is_refused_as_measuring_ot
     assert before.template_digest is not None
 
     with pytest.raises(ValidationFailedError) as refused:
-        await resume_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
+        await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
 
     assert "its measured content changed since the run started" in refused.value.message, refused.value.message
     assert off_loop(_run, holder, run_id) == before, "nothing was written"
@@ -606,7 +634,7 @@ async def test_a_run_stored_before_it_froze_its_template_is_refused_once_its_tem
     before = off_loop(_run, holder, run_id)
 
     with pytest.raises(ValidationFailedError) as refused:
-        await resume_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
+        await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
 
     message = refused.value.message
     assert f"edited at {EDITED_AT}" in message and "whether the edit changed the measurement cannot be told" in message
@@ -621,12 +649,92 @@ async def test_a_run_stored_before_it_froze_its_template_is_taken_up_while_its_t
     _as_stored_before_template_digests(store, run_id)
     resumer = other_process(holder)
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     run = await _assert_ends_as_the_control(holder, run_id, launched)
     assert run.template_digest == launched.template_digest, "frozen from the take-up on"
     assert [holding.template_edited_at for holding in run.lifetimes] == [None, None]
+
+
+def _as_stored_before_measure_definitions(store: ClockedStore, run_id: str) -> None:
+    """Rewrite a run's record as a build before runs recorded their host's measure definitions stored it."""
+    document = store.get(run_id, TOYHOST_SCOPE)
+    assert document is not None
+    document.pop("measure_definitions")
+    document["context_components"].pop("measure_definitions")
+    document["context_key"] = compute_context_key(ContextComponents.model_validate(document["context_components"]))
+    store.upsert(document)
+
+
+async def test_a_run_interrupted_before_runs_recorded_measure_definitions_is_taken_up_and_stays_unrecorded(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An upgrade loses no run in flight, and the take-up stamps nothing the run did not record: it stays out of
+    every pool its host measures would join, until its host attests or re-measures it. What it keeps unrecorded is
+    said as it is taken up (a WARNING naming the coordinate and the remedy), and the cells written now name what
+    answered them, as any fresh launch's do (#1187)."""
+    holder, run_id, _, store = await _interrupted(monkeypatch, "cancelled")
+    _as_stored_before_measure_definitions(store, run_id)
+    stored = off_loop(_run, holder, run_id)
+    assert stored.measure_definitions is None
+    resumer = other_process(holder)
+
+    with caplog.at_level(logging.WARNING):
+        await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
+        assert (await settled(resumer, run_job_id(run_id))).state == "completed"
+
+    run = off_loop(_run, holder, run_id)
+    assert run.status == "completed"
+    assert run.measure_definitions is None and run.measure_attestation is None
+    assert run.context_key == stored.context_key, "the key it had, never today's"
+    (said,) = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "taken up and stays unrecorded" in record.getMessage()
+    ]
+    assert f"run '{run_id}'" in said and "identity coordinate measure_definition" in said
+    assert "runs_attest, coordinate measure_definition" in said and "run_remeasure" in said
+    rows = [
+        row
+        for result in off_loop(holder.eval_host.storage.query_eval_results_by_run, run_id, TOYHOST_SCOPE)
+        for row in result.usage
+        if row.role == "candidate"
+    ]
+    assert rows and all(row.served_model for row in rows), "a cell written by a take-up names what answered it"
+
+
+async def test_a_run_that_recorded_its_measure_definitions_is_taken_up_with_no_notice(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    holder, run_id, launched, _ = await _interrupted(monkeypatch, "cancelled")
+    assert launched.measure_definitions
+    resumer = other_process(holder)
+
+    with caplog.at_level(logging.WARNING):
+        await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
+        assert (await settled(resumer, run_job_id(run_id))).state == "completed"
+
+    assert not [record for record in caplog.records if "stays unrecorded" in record.getMessage()]
+
+
+async def test_a_run_that_recorded_other_measure_definitions_than_the_hosts_current_ones_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    holder, run_id, launched, store = await _interrupted(monkeypatch, "cancelled")
+    assert launched.measure_definitions, "the launch recorded the toy host's definitions"
+    moved = sorted(launched.measure_definitions)[0]
+    document = store.get(run_id, TOYHOST_SCOPE)
+    assert document is not None
+    document["measure_definitions"][moved] = "the-digest-of-an-earlier-definition"
+    store.upsert(document)
+    before = off_loop(_run, holder, run_id)
+
+    with pytest.raises(ValidationFailedError) as refused:
+        await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
+
+    assert f"measure definitions ({moved})" in refused.value.message, refused.value.message
+    assert off_loop(_run, holder, run_id) == before, "nothing was written"
 
 
 async def test_a_run_whose_template_was_edited_in_nothing_it_measures_is_taken_up_and_the_edit_disclosed(
@@ -639,7 +747,7 @@ async def test_a_run_whose_template_was_edited_in_nothing_it_measures_is_taken_u
     off_loop(holder.eval_host.storage.save_template, edited)
     resumer = other_process(holder)
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     run = await _assert_ends_as_the_control(holder, run_id, launched)
@@ -670,7 +778,7 @@ async def test_a_run_whose_checks_the_current_proof_rules_prove_alike_is_taken_u
     _as_proved_under_older_rules(store, run_id)
     resumer = other_process(holder)
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     run = await _assert_ends_as_the_control(holder, run_id, launched)
@@ -689,7 +797,7 @@ async def test_a_run_taken_up_under_its_own_proof_rules_records_them_on_each_hol
     holder, run_id, launched, _ = await _interrupted(monkeypatch, "cancelled")
     resumer = other_process(holder)
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     run = await _assert_ends_as_the_control(holder, run_id, launched)
@@ -719,7 +827,7 @@ async def test_a_run_whose_checks_the_current_proof_rules_prove_otherwise_is_ref
     before = off_loop(_run, holder, run_id)
 
     with pytest.raises(ValidationFailedError) as refused:
-        await resume_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
+        await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
 
     message = refused.value.message
     assert "goal_check_proofs (" in message, message
@@ -755,9 +863,9 @@ async def test_a_run_its_budget_stopped_is_taken_up_only_under_a_cap_above_its_s
     resumer = other_process(holder)
 
     with pytest.raises(ValidationFailedError, match="max_cost_usd above") as refused:
-        await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+        await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     with pytest.raises(ValidationFailedError, match="max_cost_usd above"):
-        await resume_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=spent)
+        await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=spent)
     assert off_loop(_run, holder, run_id) == stopped, "a refused take-up writes nothing"
     # The listing a host offers at boot notes the very refusal the take-up makes, by the same rule.
     (offered,) = off_loop(resumable_jobs, holder.eval_host.storage, [TOYHOST_SCOPE]).jobs
@@ -766,10 +874,10 @@ async def test_a_run_its_budget_stopped_is_taken_up_only_under_a_cap_above_its_s
     # Just above what it spent: what it spent counts toward the cap, so the first cell it lands stops it again —
     # counted from nothing, it would have run every cell left.
     barely = spent + 0.0000001
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=barely)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=barely)
     assert (await settled(resumer, run_job_id(run_id))).status == "budget_stopped"
     assert len(_rows(holder, run_id)) < 3 * K
-    await resume_run(other_process(holder).launch, run_id, TOYHOST_SCOPE, max_cost_usd=2.0)
+    await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE, max_cost_usd=2.0)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     run = off_loop(_run, holder, run_id)
@@ -807,7 +915,7 @@ async def test_a_take_up_counts_what_its_rows_dropped_sends_may_have_billed_towa
     assert dropped > 0
 
     with pytest.raises(ValidationFailedError, match="max_cost_usd above"):
-        await resume_run(other_process(holder).launch, run_id, TOYHOST_SCOPE, max_cost_usd=spent + dropped / 2)
+        await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE, max_cost_usd=spent + dropped / 2)
 
 
 async def test_a_replaced_row_s_dropped_sends_move_with_its_spend_onto_the_row_written_over_it(
@@ -831,7 +939,7 @@ async def test_a_replaced_row_s_dropped_sends_move_with_its_spend_onto_the_row_w
     assert cut_short and all(maybe_billed_usd(row.usage, row.cost_roles) == CUT_SHORT_USD for row in cut_short)
 
     resumer = other_process(holder)
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     after = {row.id: row for row in _rows(holder, run_id)}
@@ -890,7 +998,7 @@ async def test_a_run_an_older_build_stored_and_lost_is_taken_up_keeping_its_rows
     resumer = other_process(holder)
     assert (await job_poll(resumer, run_job_id(run_id), TOYHOST_SCOPE)).state == "lost"
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     rows = {row.id: row for row in _rows(holder, run_id)}
@@ -920,9 +1028,25 @@ async def test_of_two_take_ups_racing_exactly_one_wins(monkeypatch: pytest.Monke
     holder, run_id, _, _ = await _interrupted(monkeypatch, "lost")
     first, second = other_process(holder), other_process(holder)
 
-    outcomes = await asyncio.gather(
-        resume_run(first.launch, run_id, TOYHOST_SCOPE),
-        resume_run(second.launch, run_id, TOYHOST_SCOPE),
+    # The race this names is two take-ups that both read the run before either writes it: then both hold one etag
+    # and the store lets exactly one write land. Left to the scheduler, a loaded box can finish one take-up before the
+    # other reads, and the late one is refused as a live run instead, which is a different rule. Hold each take-up's
+    # first read of the run until both have read (the reads run on executor threads, so a thread barrier pairs them).
+    both_read = threading.Barrier(2, timeout=30)
+    reads = itertools.count()
+    read_the_run = job_leases.read_to_take_up
+
+    def read_then_wait(*args: Any) -> Any:
+        read = read_the_run(*args)
+        if args[1] is RUN_JOB and next(reads) < 2:
+            both_read.wait()
+        return read
+
+    monkeypatch.setattr(resume_module, "read_to_take_up", read_then_wait)
+
+    outcomes: tuple[Any, ...] = await asyncio.gather(
+        resumed_run(first.launch, run_id, TOYHOST_SCOPE),
+        resumed_run(second.launch, run_id, TOYHOST_SCOPE),
         return_exceptions=True,
     )
 
@@ -956,7 +1080,7 @@ async def test_a_cut_short_cell_s_spend_counts_once_before_and_after_its_cell_is
     resumer = _cheaply_priced(other_process(holder))
 
     # Just above what it spent, so the take-up stops once its first cell lands: some cells run again, the rest wait.
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=first_total + 0.0000001)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=first_total + 0.0000001)
     assert (await settled(resumer, run_job_id(run_id))).status == "budget_stopped"
     second = {row.id: row for row in _rows(holder, run_id)}
     run_again = [row_id for row_id in cut_short if second[row_id].lease_epoch == 1]
@@ -969,9 +1093,9 @@ async def test_a_cut_short_cell_s_spend_counts_once_before_and_after_its_cell_is
     second_total = first_total + sum(row.cost_usd or 0.0 for row in second.values() if row.lease_epoch == 1)
     assert _offered(holder, run_id).spent_usd == pytest.approx(second_total)
     with pytest.raises(ValidationFailedError, match=f"spent \\${second_total:.4f}"):
-        await resume_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=second_total - 0.000000001)
+        await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=second_total - 0.000000001)
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=2.0)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE, max_cost_usd=2.0)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
     last = _rows(holder, run_id)
     assert len(last) == 3 * K
@@ -1018,7 +1142,7 @@ async def test_a_run_that_cannot_be_taken_up_is_refused_with_a_remedy_and_left_a
     stored = off_loop(_run, host, run.id)
 
     with pytest.raises(ValidationFailedError, match=refusal) as refused:
-        await resume_run(host.launch, run.id, TOYHOST_SCOPE)
+        await resumed_run(host.launch, run.id, TOYHOST_SCOPE)
 
     assert refused.value.remedy
     assert off_loop(_run, host, run.id) == stored
@@ -1035,7 +1159,7 @@ async def test_a_run_whose_job_is_still_unwinding_in_this_process_is_refused(mon
     lost = off_loop(_run, holder, run_id)
 
     with pytest.raises(ValidationFailedError, match="still unwinding"):
-        await resume_run(holder.launch, run_id, TOYHOST_SCOPE)
+        await resumed_run(holder.launch, run_id, TOYHOST_SCOPE)
 
     assert off_loop(_run, holder, run_id) == lost
     gate.set()
@@ -1055,7 +1179,7 @@ async def test_a_take_up_across_a_deploy_goes_ahead_and_its_holding_records_the_
     monkeypatch.setitem(TOYHOST_SUBJECTS, TOYHOST_SUBJECT.subject_id, deployed)
     resumer = other_process(holder)
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     run = off_loop(_run, holder, run_id)
@@ -1100,7 +1224,7 @@ async def test_a_run_its_provider_account_stopped_runs_its_refused_cells_again_o
     resumer = other_process(holder)
 
     account["funded"] = True
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     await _assert_ends_as_the_control(holder, run_id, launched)
@@ -1121,7 +1245,7 @@ async def test_a_take_up_runs_under_the_cap_the_run_recorded_not_the_hosts_curre
     resumer = other_process(holder)
     resumer = dataclasses.replace(resumer, launch=dataclasses.replace(resumer.launch, settings=lambda: raised))
 
-    await resume_run(resumer.launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(resumer.launch, run_id, TOYHOST_SCOPE)
     assert (await settled(resumer, run_job_id(run_id))).state == "completed"
 
     run = off_loop(_run, holder, run_id)
@@ -1144,7 +1268,7 @@ async def test_a_run_stamped_under_an_older_identity_version_with_its_inputs_unc
     # As an older build stamped it: another version, whose predicate digested the same inputs to another key.
     store.upsert(document | {"identity_version": IDENTITY_VERSION - 1, "context_key": "an-older-predicates-key"})
 
-    await resume_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
+    await resumed_run(other_process(holder).launch, run_id, TOYHOST_SCOPE)
     assert (await settled(holder, run_job_id(run_id))).state == "completed"
 
     assert off_loop(_run, holder, run_id).variant_levers == launched.variant_levers
@@ -1171,11 +1295,15 @@ def test_a_run_that_recorded_no_lever_map_its_host_can_no_longer_place_is_a_diff
 # =============================================================================
 
 
+#: When the store's clock (``JobStore.clock``) says a group that never started was settled.
+_SETTLED_AT = T0 + timedelta(days=1)
+
+
 class _SiblingSaveFails(InMemoryRunStore):
     """A store that refuses to save one run as its group starts, so the runs saved before it are settled."""
 
     def __init__(self, refused: str) -> None:
-        super().__init__()
+        super().__init__(clock=lambda: _SETTLED_AT)
         self.refused = refused
 
     def save_eval_run(self, run: EvalRun, *, if_match: str | None = None) -> None:
@@ -1204,7 +1332,7 @@ async def test_a_run_taken_up_whose_group_never_starts_ends_its_holding_with_it(
     assert run.lifetimes[0] == earlier
     last = run.lifetimes[-1]
     assert (last.status, last.reason, last.epoch) == ("cancelled", run.cancellation_reason, 1)
-    assert last.ended_at is not None
+    assert last.ended_at == run.completed_at == _SETTLED_AT.isoformat(), "settled on the clock its storage keeps"
 
 
 def test_a_run_ended_by_a_writer_that_never_closes_its_holding_reads_its_holding_ended_as_the_run_did() -> None:
@@ -1369,7 +1497,7 @@ async def test_a_run_its_metered_ceiling_stopped_is_taken_up_only_under_a_ceilin
     assert landed == len(rows), "each row records its cell's one metered call"
 
     with pytest.raises(ValidationFailedError, match="metered-call ceiling of 3") as refused:
-        await resume_run(launching, launched.id, TOYHOST_SCOPE)
+        await resumed_run(launching, launched.id, TOYHOST_SCOPE)
     assert "max_metered_calls" in refused.value.remedy
     assert off_loop(storage.load_eval_run, launched.id, TOYHOST_SCOPE) == stopped, "a refused take-up writes nothing"
     # The listing a host offers at boot notes the very refusal the take-up makes, by the same rule.
@@ -1379,7 +1507,7 @@ async def test_a_run_its_metered_ceiling_stopped_is_taken_up_only_under_a_ceilin
     # Just above what it landed: its landed calls count, so the first cells it lands stop it again — counted from
     # nothing, it would have run every cell left.
     ceiling[0] = landed + 1
-    await resume_run(launching, launched.id, TOYHOST_SCOPE)
+    await resumed_run(launching, launched.id, TOYHOST_SCOPE)
     again, rows = await ended(launched.id)
     assert again.status == "budget_stopped" and len(rows) < METERED_CELLS
     assert again.max_metered_calls == landed + 1, "the run records the ceiling it ran under"
@@ -1388,7 +1516,7 @@ async def test_a_run_its_metered_ceiling_stopped_is_taken_up_only_under_a_ceilin
     assert (stop.currency, stop.landed_at_stop >= landed + 1) == ("metered_calls", True)
 
     ceiling[0] = 100
-    await resume_run(launching, launched.id, TOYHOST_SCOPE)
+    await resumed_run(launching, launched.id, TOYHOST_SCOPE)
     done, rows = await ended(launched.id)
     assert done.status == "completed" and len(rows) == METERED_CELLS
     assert sum(row.metered_calls or 0 for row in rows) == METERED_CELLS, "every cell's call, counted once"
@@ -1404,6 +1532,8 @@ async def test_a_cut_short_cell_s_metered_calls_and_a_stored_cell_s_refused_call
     await until(lambda: len(off_loop(metered.storage.query_eval_results_by_run, launched.id, TOYHOST_SCOPE)) >= 3)
     # Both cells in flight (the run's width) have made their call and wait.
     await until(lambda: metered.hold.held == 2)
+    # Twice: the first lets the cells in flight finish, the second cuts them.
+    assert metered.launching.job_manager.cancel_job(launched.id, reason="shipping a fix")
     assert metered.launching.job_manager.cancel_job(launched.id, reason="shipping a fix")
     cancelled, rows = await metered.ended(launched.id)
     assert cancelled.status == "cancelled"
@@ -1417,7 +1547,7 @@ async def test_a_cut_short_cell_s_metered_calls_and_a_stored_cell_s_refused_call
     metered.store.upsert(document | {"metered_calls_refused": 3})
 
     metered.hold.gate.set()
-    await resume_run(metered.launching, launched.id, TOYHOST_SCOPE)
+    await resumed_run(metered.launching, launched.id, TOYHOST_SCOPE)
     run, rows = await metered.ended(launched.id)
 
     assert run.status == "completed" and len(rows) == METERED_CELLS

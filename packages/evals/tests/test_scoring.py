@@ -784,7 +784,7 @@ def _cell_of(
     served_unrecorded: bool = False,
 ) -> PassHatKCell:
     """The cell of ``run`` for a contestant whose responses named ``served`` (and, ``served_unrecorded``, one named none)."""
-    return pass_hat_k_cell(run, profile, served=served, served_unrecorded=served_unrecorded)
+    return pass_hat_k_cell(run, profile, served=served, served_unrecorded=served_unrecorded, cuts=())
 
 
 class TestTheCellARunsAttemptsPoolUnder:
@@ -1939,7 +1939,7 @@ def test_two_cells_that_each_pool_differing_in_any_one_field_are_two_for_a_reaso
         "tuple[str, ...]": (("model-a",), ("model-b",)),
         "str | None": ("a", "b"),
     }
-    marks = {"recorded", "unresolved", "run_id", "served_unrecorded"}
+    marks = {"recorded", "unresolved", "run_id", "served_unrecorded", "definitions_unrecorded"}
     base = PassHatKCell(recorded=True)
     for field in dataclasses.fields(PassHatKCell):
         if field.name in marks:

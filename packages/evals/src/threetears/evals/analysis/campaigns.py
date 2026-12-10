@@ -33,7 +33,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from pydantic import Field, ValidationError, field_validator
 
@@ -55,7 +55,9 @@ from threetears.evals.kernel.declaration import (
     DecisionClause,
     Floor,
     Margin,
+    MembershipChange,
     aware_instant,
+    membership_changed,
     resolve_control_arm,
 )
 from threetears.evals.kernel.identity import compute_variant_key
@@ -152,9 +154,9 @@ class CampaignStore(Protocol):
 #: ``created_by`` is here rather than in the authoring vocabulary because authorship a
 #: caller can type is not authorship: the surface knows who it is talking to and the caller does not have to be
 #: trusted about it, so the surface says. ``declared_at`` and ``declared_by`` are stamped on every write of the
-#: declaration for the same reason; ``call`` is recorded by its own write. The derived ``run_ids`` and
-#: ``exploratory`` are not here: a create naming either is refused, since runs belong to aspects and whether a
-#: campaign is exploratory is said beside the definition, never inside it.
+#: declaration for the same reason; ``call`` is recorded by its own write; ``looks_rule`` is stamped at creation.
+#: The derived ``run_ids`` and ``exploratory`` are not here: a create naming either is refused, since runs belong to
+#: aspects and whether a campaign is exploratory is said beside the definition, never inside it.
 CAMPAIGN_SERVER_FIELDS: tuple[str, ...] = (
     "id",
     "doc_type",
@@ -166,6 +168,7 @@ CAMPAIGN_SERVER_FIELDS: tuple[str, ...] = (
     "declared_at",
     "declared_by",
     "call",
+    "looks_rule",
 )
 
 #: What an operator may change on a campaign after it exists. Membership and the control have their own write paths
@@ -178,11 +181,13 @@ _CAMPAIGN_UPDATABLE_FIELDS: tuple[str, ...] = (
     "floors",
     "short_names",
     "arm_short_names",
+    "arms",
 )
 
 #: The part of an update that rewrites the declaration: frozen once any aspect holds a run. ``short_names`` and
 #: ``arm_short_names`` are not in it: what a page prints for an aspect or an arm asks nothing of its runs, so each
-#: stays editable, as ``name`` does.
+#: stays editable, as ``name`` does. Nor is ``arms``, which an update writes only on an exploratory campaign, where an
+#: arm is what its pages call a variant and nothing is read against it.
 _DECLARATION_FIELDS = frozenset({"question", "aspects", "floors"})
 
 
@@ -199,7 +204,18 @@ class ArmDefinition(EvalBaseModel):
     label: str = Field(min_length=1, description="What a reader calls the arm; unique within the campaign.")
     role: ArmRole = Field(
         default="candidate",
-        description="`control`: the arm every other is read against, one at most. `candidate`: an arm read against it.",
+        description=(
+            "`control`: the arm every other is read against, one at most, on a declared campaign only. `candidate`: an "
+            "arm read against it, or on an exploratory campaign any arm."
+        ),
+    )
+    reference: bool = Field(
+        default=False,
+        description=(
+            "On an exploratory campaign, the one candidate its pages list first and read the others beside, and a "
+            "blind pair read draws against: the baseline by name, with nothing tested against it. Refused on a "
+            "declared campaign, which names a control instead."
+        ),
     )
     from_run_ids: list[str] = Field(
         min_length=1,
@@ -257,6 +273,20 @@ class AspectDefinition(EvalBaseModel):
         ),
     )
     margin: float | None = Field(default=None, gt=0.0, lt=100.0, allow_inf_nan=False, description=_MARGIN_DESCRIPTION)
+    undo: Literal["hard"] | None = Field(
+        default=None,
+        description=(
+            "`hard` where switching to a candidate would be hard to undo, which raises the evidence the advice switches "
+            "at from moderate to strong (`Aspect.undo`). Omitted, it is easy to undo."
+        ),
+    )
+    undo_ignored: Literal["easy"] | None = Field(
+        default=None,
+        description=(
+            "`easy` where a lowering of `undo` declared after the results was ignored, the earlier `hard` kept "
+            "(`Aspect.undo_ignored`). Omitted, none was."
+        ),
+    )
     design: AspectDesign | None = Field(
         default=None,
         description="What the aspect sets out to vary and hold itself to. Omitted, the aspect is exploratory.",
@@ -368,36 +398,31 @@ def create_campaign(
 
     **A campaign is declared or exploratory, and the caller says which.** It is declared when an aspect, its own or
     an adopted one, declares a design; ``exploratory=True`` says none does, and is refused beside one, as a campaign
-    declaring nothing is refused without it. An exploratory campaign names no question, arm, floor or margin.
+    declaring nothing is refused without it. An exploratory campaign names no question, floor, margin or control: each
+    is read against a design. It may name its arms, since naming what is compared claims nothing, and mark one
+    candidate as its reference (``reference``), which its pages list first and a blind pair read draws against; a
+    declared campaign marks none, and names a control instead.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param definition: The campaign, as above.
-    :ptype definition: dict[str, Any]
     :param scope_id: The scope the campaign lives in — the one its member runs live in.
-    :ptype scope_id: str
     :param created_by: Who is creating it, as the calling surface knows them; also who declared what it declares.
-    :ptype created_by: str
     :param profile: The host whose vocabulary this reads.
-    :ptype profile: HostProfile
     :param exploratory: True to create the campaign with no design, saying so.
-    :ptype exploratory: bool
     :param aspects_from: The campaigns whose aspects this one adopts, in order: each an id, or an
         :class:`AspectSource` (or its fields) relabelling a campaign's one aspect.
-    :ptype aspects_from: Sequence[str | Mapping[str, Any]]
     :param declared_at: When the caller fixed what this create declares (its own aspects, the arms it names, its
         question, a margin or floor it adds), where that was before now: an eval fixes its design and its control in
         the call that launches its arms, then files them once they have run. ISO-8601 with an offset. None dates them
         now. A server-side keyword, never a field of the ``campaign_create`` action.
-    :ptype declared_at: str | None
     :return: The persisted :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
-    :rtype: EvalCampaign
     :raises NotFoundError: A source campaign, or a template an aspect names, is not in the scope.
     :raises ValidationFailedError: The definition fails validation; names no aspect and adopts none; holds a run
         outside the scope, in two aspects, or of two revisions of one template in one aspect; adopts two aspects under
         one label, or a run two sources hold; names no control and gives a margin or a floor; gives a margin
         for an aspect it did not adopt, or a floor on an aspect that declares no design; says neither declared nor
-        exploratory, or both; names an arm from a run no aspect holds, from runs carrying two keys, or one an adopted
+        exploratory, or both; is exploratory and names a question, floor, margin or control, or is declared and marks
+        a reference; names an arm from a run no aspect holds, from runs carrying two keys, or one an adopted
         aspect knows under another key; or declares a design this host cannot honour.
     :raises LeverCoordinateError: An arm's run recorded no lever map, and the host's variant map disagrees with its
         own registry.
@@ -434,14 +459,22 @@ def create_campaign(
     _refuse_collisions(sources, own)
     # Every write stores each declared axis named: an adopted aspect stored before its host named a lever is named here.
     aspects = _named_axes([*adopted, *own], profile)
+    # Every run joins now, the write's own time and never a time the caller states: an adopted aspect's runs join this
+    # campaign here, whatever they did in the campaign they came from, so its record starts with this write.
+    joined_at = utc_now_iso()
+    aspects = [
+        aspect.model_copy(update={"membership": membership_changed((), joined=aspect.run_ids, at=joined_at)})
+        for aspect in aspects
+    ]
     declared = any(aspect.design is not None for aspect in aspects)
     _refuse_an_unsaid_kind(declared=declared, exploratory=exploratory)
-    if not declared and (authored.question or authored.arms or authored.floors or authored.margins):
+    if not declared and (authored.question or authored.floors or authored.margins):
         raise ValidationFailedError(
-            "an exploratory campaign declares no question, arm, floor or margin: each is read against a declared "
-            "design, and no aspect of this one declares a design",
-            remedy="declare a design on an aspect, or leave question, arms, floors and margins out",
+            "an exploratory campaign declares no question, floor or margin: each is read against a declared design, "
+            "and no aspect of this one declares a design",
+            remedy="declare a design on an aspect, or leave question, floors and margins out",
         )
+    _refuse_a_baseline_of_the_other_kind(authored.arms, declared=declared)
     adopted_labels = {aspect.label for aspect in adopted}
     floors = _floors(
         sources,
@@ -455,9 +488,7 @@ def create_campaign(
     declared_at, declared_by = _when_declared(
         sources, added=bool(authored.question) or any(a.design is not None for a in own), now=now, by=created_by
     )
-    arms = (
-        _resolve_arms(storage, scope_id, aspects, authored.arms, sources, at=now, profile=profile) if declared else []
-    )
+    arms = _resolve_arms(storage, scope_id, aspects, authored.arms, sources, at=now, profile=profile, declared=declared)
     _hold_relative_terms_to_a_control(
         has_control=any(arm.role == "control" for arm in arms),
         declared=own,
@@ -479,6 +510,8 @@ def create_campaign(
             floors=floors,
             declared_at=declared_at if declared else None,
             declared_by=declared_by if declared else "",
+            # Created once looks are counted: its looks past its plan, or more than one with none, qualify its report.
+            looks_rule=1,
             created_by=created_by,
         )
     except ValidationError as e:
@@ -529,9 +562,7 @@ def _refuse_an_unsaid_kind(*, declared: bool, exploratory: bool) -> None:
     """Refuse a write that does not say, or contradicts itself about, whether the campaign is declared.
 
     :param declared: Whether any aspect the write leaves declares a design.
-    :ptype declared: bool
     :param exploratory: The caller's assertion that none does.
-    :ptype exploratory: bool
     :raises ValidationFailedError: Neither was said, or both were.
     """
     if declared and exploratory:
@@ -687,6 +718,8 @@ def _declared_aspect(
         short_name=defined.short_name,
         template_id=_aspect_template(storage, scope_id, defined.template_id, defined.run_ids),
         margin=defined.margin,
+        undo=defined.undo,
+        undo_ignored=defined.undo_ignored,
         design=defined.design,
         run_ids=list(dict.fromkeys(defined.run_ids)),
         declared_at=at if declares else None,
@@ -758,13 +791,9 @@ def _hold_relative_terms_to_a_control(
     (:func:`~threetears.evals.analysis.campaign_readings.campaign_readings`). The engine never picks one.
 
     :param has_control: Whether the campaign the write leaves names a control arm.
-    :ptype has_control: bool
     :param declared: The aspects the write declares, whose own margins it states.
-    :ptype declared: Sequence[Aspect]
     :param margins: Where else the write states a margin, as a refusal names each.
-    :ptype margins: Sequence[str]
     :param floors: The keys of the floors the write states.
-    :ptype floors: Sequence[str]
     :raises ValidationFailedError: Naming each margin and floor.
     """
     if not has_control:
@@ -836,20 +865,27 @@ def _resolve_arms(
     *,
     at: str,
     profile: HostProfile,
+    declared: bool,
 ) -> list[CampaignArm]:
     """The arms a create names, each addressed from its runs, held to the arms its adopted aspects already name.
 
     An arm named here that is a source's arm keeps the source's ``named_at``: naming it again changes nothing that
     was read against it. It keeps the source's ``short_name`` too, unless it declares its own. Every other arm named
-    here is named ``at``.
+    here is named ``at``. A source's reference stays the reference only where this campaign is exploratory and names
+    none of its own: a reference orders an exploratory page and nothing reads it, so a declared campaign adopting a
+    screen names its control instead, and a create naming its own reference has chosen another baseline.
 
     :raises ValidationFailedError: An arm's run is in no aspect, its runs carry two keys, or an adopted aspect names
         an arm of the same label or role under another key; or two adopted aspects disagree about one.
     """
     holder = {run_id: aspect.label for aspect in aspects for run_id in aspect.run_ids}
     named = [_arm_from_runs(storage, scope_id, arm, holder, at=at, profile=profile) for arm in defined]
+    keeps_reference = not declared and not any(arm.reference for arm in named)
     for source in sources:
-        for other in source.arms:
+        for adopted in source.arms:
+            other = (
+                adopted if keeps_reference or not adopted.reference else adopted.model_copy(update={"reference": False})
+            )
             index, same = next(
                 (
                     (index, arm)
@@ -881,7 +917,36 @@ def _resolve_arms(
                     kept["short_name"] = other.short_name
                 if kept:
                     named[index] = same.model_copy(update=kept)
-    return sorted(named, key=lambda arm: arm.role != "control")
+    return sorted(named, key=lambda arm: not (arm.role == "control" or arm.reference))
+
+
+def _refuse_a_baseline_of_the_other_kind(arms: Sequence[ArmDefinition], *, declared: bool) -> None:
+    """Refuse a control on an exploratory campaign, and a reference on a declared one: each kind names its baseline by
+    one word.
+
+    A control is what a declared campaign's contrasts, margins and floors are read against. An exploratory campaign's
+    aspects declare no design, so none is read against anything, and a control there would read the campaign as a
+    change its pages could not show; its reference names the baseline and nothing more.
+
+    :param arms: The arms as the caller names them.
+    :param declared: Whether the campaign the write leaves declares a design.
+    :raises ValidationFailedError: A control on an exploratory campaign, or a reference on a declared one.
+    """
+    if not declared and (control := next((arm for arm in arms if arm.role == "control"), None)):
+        raise ValidationFailedError(
+            f"arm {control.label!r} is named the control, and an exploratory campaign has no control: no aspect of it "
+            "declares a design, so nothing would be read against it",
+            remedy=(
+                "mark the arm as the reference instead (role candidate, reference: true), which lists it first and is "
+                "what a blind pair read draws against; or declare a design on an aspect"
+            ),
+        )
+    if declared and (reference := next((arm for arm in arms if arm.reference), None)):
+        raise ValidationFailedError(
+            f"arm {reference.label!r} is marked the reference, and the campaign declares a design: a declared "
+            "campaign reads its arms against a control",
+            remedy="name the arm the control (role control) and leave reference out",
+        )
 
 
 def _one_arm(arm: CampaignArm, other: CampaignArm) -> bool:
@@ -928,6 +993,7 @@ def _arm_from_runs(
     return CampaignArm(
         label=defined.label,
         role=defined.role,
+        reference=defined.reference,
         variant_key=first.key,
         levers=first.levers,
         identity_version=first.identity_version,
@@ -986,11 +1052,8 @@ def _refuse_runs_outside_scope(storage: CampaignStore, run_ids: Sequence[str], s
     partly-wrong request leaves the campaign as the caller last saw it.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param run_ids: The runs to be held.
-    :ptype run_ids: Sequence[str]
     :param scope_id: The campaign's scope.
-    :ptype scope_id: str
     :raises ValidationFailedError: One or more of ``run_ids`` does not resolve in ``scope_id``.
     """
     if not run_ids:
@@ -1013,14 +1076,10 @@ def _gate_aspect(storage: CampaignStore, campaign: EvalCampaign, aspect: Aspect,
     question and the floors on it, as the one question its design is asked under.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign: The campaign the aspect belongs to: its behavior keys a registered bar, its question and
         floors are what the aspect is asked.
-    :ptype campaign: EvalCampaign
     :param aspect: The declared aspect to check.
-    :ptype aspect: Aspect
     :param profile: The host whose vocabulary this reads.
-    :ptype profile: HostProfile
     :raises ValidationFailedError: An axis the host will not accept, a bar naming nothing the aspect's results carry,
         looser than the registered incumbent or against its measure's direction, a guardrail margin or a floor on
         nothing the aspect measures, or latency asked about without being under test.
@@ -1061,10 +1120,8 @@ def declarable_axes(profile: HostProfile) -> DeclarableAxes:
     offer drawn from any other registry could promise an axis the gate then refuses.
 
     :param profile: The host whose registry the campaign is declared against.
-    :ptype profile: HostProfile
     :return: The fixed levers, the open families whose members are declarable, and the remedy
         sentence a refused declaration carries.
-    :rtype: DeclarableAxes
     """
     registry = profile.sweepables
     return DeclarableAxes(
@@ -1100,8 +1157,10 @@ def update_campaign(
     """Amend a campaign's name, description, declaration or control.
 
     Only ``name``, ``description``, ``question``, ``aspects`` (:class:`AspectDefinition`, replacing the aspects whole),
-    ``floors``, ``short_names`` (an aspect's label to what a page prints for it, or null to print the label) and
-    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one) may be named, and an unrecognised key is refused rather than ignored. A write of the declaration —
+    ``floors``, ``short_names`` (an aspect's label to what a page prints for it, or null to print the label),
+    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one) and, on an
+    exploratory campaign, ``arms`` (:class:`ArmDefinition`, replacing its named arms whole) may be named, and an
+    unrecognised key is refused rather than ignored. A write of the declaration —
     ``question``, ``aspects`` or ``floors`` — is stamped with ``updated_by`` and dated now, and every aspect it
     declares is dated now too; the declaration gate runs here exactly as it does at creation.
 
@@ -1118,39 +1177,35 @@ def update_campaign(
     update reaches the aspects only while the campaign holds none. A declared aspect declares its margin.
 
     **Withdrawing the declaration is said, not implied.** Aspects none of which declares a design leave the campaign
-    exploratory only beside ``exploratory=True``, which also clears its question, floors and arms; and
-    ``exploratory=True`` is refused beside a design, and on a declared campaign this update leaves declared.
+    exploratory only beside ``exploratory=True``, which also clears its question, floors and arms (its control among
+    them); and ``exploratory=True`` is refused beside a design, and on a declared campaign this update leaves declared.
+
+    **An exploratory campaign names its arms here, at any time** (``arms``): labels, short names and at most one
+    reference, each addressed from a run one of its aspects holds, as at creation. Nothing is read against them, so
+    the freeze that holds a declaration once runs join does not hold them. A declared campaign's arms are its
+    declaration, named at creation, and ``arms`` is refused on one.
 
     **The control is named here too** (``control_from_run_id``, resolved as :func:`set_campaign_control` resolves it)
     and ``clear_control`` clears it. Either needs a declared campaign — as this update leaves it.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign_id: The campaign to amend.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param updates: Partial field map; every key must be updatable.
-    :ptype updates: dict[str, Any]
     :param updated_by: Who is amending it, as the calling surface knows them. Recorded on the declaration when this
         update writes one; it never becomes ``created_by``, since a later editor is not the author.
-    :ptype updated_by: str
     :param profile: The host whose vocabulary this reads.
-    :ptype profile: HostProfile
     :param exploratory: True to say the campaign this update leaves declares no design.
-    :ptype exploratory: bool
     :param control_from_run_id: One of the campaign's runs whose variant becomes the control arm, or None.
-    :ptype control_from_run_id: str | None
     :param clear_control: True to clear the control arm.
-    :ptype clear_control: bool
     :return: The persisted, updated :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
-    :rtype: EvalCampaign
     :raises NotFoundError: No campaign with that id in the scope, or an aspect names a template the scope lacks.
     :raises ConflictError: The campaign holds a run, and the update writes the declaration, clears its control, or
         names a control where one is already named (:func:`_refuse_frozen_declaration`).
     :raises ValidationFailedError: Nothing to change, a field that is not updatable, an aspect holding runs, a floor
         on an undeclared aspect, a declaration this host cannot honour; a
-        withdrawal without ``exploratory``, or ``exploratory`` beside a design; or a control named beside
+        withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared campaign, beside
+        ``arm_short_names``, naming a control, or addressed from a run no aspect holds; or a control named beside
         ``clear_control``, on an exploratory campaign, or from a run the campaign does not hold.
     :raises LeverCoordinateError: ``control_from_run_id``'s run recorded no lever map, and the host's variant
         map disagrees with its own registry.
@@ -1226,6 +1281,21 @@ def update_campaign(
             "it would not be",
             remedy="withdraw the declaration with it (aspects that declare no design), or leave exploratory out",
         )
+    if "arms" in updates:
+        if declared:
+            raise ValidationFailedError(
+                f"campaign '{campaign_id}' declares a design, and a declared campaign's arms are its declaration, "
+                "named when it is created",
+                remedy=(
+                    "name its control with control_from_run_id, and give its arms short names with arm_short_names; "
+                    "or create a campaign that adopts these aspects (aspects_from) and names the arms"
+                ),
+            )
+        if "arm_short_names" in updates:
+            raise ValidationFailedError(
+                "the update both names the arms and names them short (arm_short_names)",
+                remedy="give each arm its short_name in arms, and leave arm_short_names out",
+            )
     arms = list(campaign.arms)
     if not declared and not campaign.exploratory and not exploratory:
         # A declaration is what an analysis of the campaign is judged against, and un-declaring one turns every
@@ -1236,9 +1306,20 @@ def update_campaign(
             remedy="send exploratory: true with it to withdraw the declaration, or keep a design on an aspect",
         )
     if not declared:
-        question, floors, arms = "", [], []
+        question, floors = "", []
+        if not campaign.exploratory:
+            # Withdrawing the declaration takes its control with it: an exploratory campaign reads nothing against one.
+            arms = []
         if writes:
             writes = writes | {"question"}
+    if "arms" in updates:
+        try:
+            defined = [ArmDefinition.model_validate(item) for item in updates["arms"]]
+        except (ValidationError, TypeError) as e:
+            raise ValidationFailedError(f"invalid campaign update: {e}", remedy=SCHEMA_REMEDY) from e
+        _refuse_a_baseline_of_the_other_kind(defined, declared=False)
+        arms = _resolve_arms(storage, scope_id, aspects, defined, (), at=now, profile=profile, declared=False)
+        changes["arms"] = arms
     if "arm_short_names" in updates:
         arms = _named_arms(arms, arm_names)
         changes["arms"] = arms
@@ -1272,7 +1353,10 @@ def update_campaign(
                         else "declares nothing"
                     )
                     + ". A control is the reference point of a comparison, so there is nothing for it to reference",
-                    remedy="declare a design on an aspect in the same update, or leave control_from_run_id out",
+                    remedy=(
+                        "mark the arm as the campaign's reference instead (arms, with reference: true on it), or "
+                        "declare a design on an aspect in the same update"
+                    ),
                 )
         else:
             held = campaign.model_copy(update={"aspects": aspects})
@@ -1404,13 +1488,9 @@ def get_campaign(storage: CampaignStore, campaign_id: str, scope_id: str) -> Eva
     """Load a campaign by id.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign_id: The campaign to load.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :return: The campaign.
-    :rtype: EvalCampaign
     :raises NotFoundError: No campaign with that id in the scope.
     """
     campaign = storage.load_campaign(campaign_id, scope_id)
@@ -1433,17 +1513,11 @@ def list_campaigns(
     equality filters; all ``None`` returns every campaign.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param scope_id: The scope to list.
-    :ptype scope_id: str
     :param subject_id: Only campaigns over this subject.
-    :ptype subject_id: str | None
     :param behavior: Only campaigns measuring this behavior.
-    :ptype behavior: str | None
     :param archived: Only archived (``True``) or only active (``False``) campaigns.
-    :ptype archived: bool | None
     :return: The matching campaigns, newest first.
-    :rtype: list[EvalCampaign]
     """
     return storage.list_campaigns(
         scope_id,
@@ -1470,17 +1544,11 @@ def add_runs_to_campaign(
     all-or-nothing. Loads, merges and re-saves here, so a failed persist raises ``StorageError``.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign_id: Campaign to attach to.
-    :ptype campaign_id: str
     :param scope_id: The scope the campaign and the runs live in.
-    :ptype scope_id: str
     :param run_ids: Run ids to add; already-attached ids are ignored.
-    :ptype run_ids: list[str]
     :param aspect: The aspect every run joins, by label; None routes each by its template.
-    :ptype aspect: str | None
     :return: The persisted, updated :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
-    :rtype: EvalCampaign
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: The aspect is not the campaign's; a run is outside the scope, held by another
         aspect, or of a template no aspect or several aspects are gathered on; or an aspect would hold two revisions
@@ -1510,12 +1578,18 @@ def add_runs_to_campaign(
         if target is not None
         else _route_by_template(storage, campaign, fresh)
     )
-    aspects = [
-        held.model_copy(
-            update={"run_ids": [*held.run_ids, *(run_id for run_id in fresh if routed[run_id] == held.label)]}
+    # Each join is recorded with the write's time: a run whose results were scored before it joined is a look when it
+    # joins, not when it was scored.
+    joined_at = utc_now_iso()
+    aspects = []
+    for held in campaign.aspects:
+        joining = [run_id for run_id in fresh if routed[run_id] == held.label]
+        aspects.append(
+            held.model_copy(
+                update={"run_ids": [*held.run_ids, *joining]}
+                | ({"membership": membership_changed(held.membership, joined=joining, at=joined_at)} if joining else {})
+            )
         )
-        for held in campaign.aspects
-    ]
     for joined in aspects:
         if any(routed.get(run_id) == joined.label for run_id in fresh):
             _refuse_pooled_revisions(
@@ -1602,6 +1676,44 @@ def _route_by_template(storage: CampaignStore, campaign: EvalCampaign, run_ids: 
     return routed
 
 
+def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -> MembershipChange:
+    """A run leaving an aspect at ``at``, holding what its look is counted by once it is gone: when its first result was
+    scored, and the launch group it was launched in (one read of its result keys, one of the run).
+
+    :param storage: The campaign store.
+    :param run_id: The run leaving.
+    :param scope_id: The scope it lives in.
+    :param at: When it leaves.
+    :return: The departure.
+    """
+    run = storage.load_eval_run(run_id, scope_id)
+    scored: list[tuple[datetime, str]] = []
+    unordered: list[str] = []
+    for key in storage.query_eval_result_keys_by_run(run_id, scope_id) if run is not None else ():
+        try:
+            scored.append((aware_instant(key.scored_at, "a result's scored_at"), key.scored_at))
+        except ValueError:
+            unordered.append(key.scored_at)
+    if unordered:
+        # Which result came first is then not known, so the departure records no first result and the aspect's
+        # looks read as the lower bound they are; the operator is told which stored times could not be ordered.
+        log.warning(
+            "eval.membership_departure run=%s scope=%s left with %d result time(s) that cannot be ordered (%s): "
+            "its first result is not recorded, so the aspect's looks are a lower bound",
+            run_id,
+            scope_id,
+            len(unordered),
+            ", ".join(repr(stamp) for stamp in unordered[:3]),
+        )
+    return MembershipChange(
+        run_id=run_id,
+        change="left",
+        at=at,
+        first_result_at=min(scored)[1] if scored and not unordered else None,
+        launch=run.launch_group_id if run is not None else None,
+    )
+
+
 @serialized_campaign_write
 def remove_runs_from_campaign(
     storage: CampaignStore, campaign_id: str, scope_id: str, run_ids: list[str], *, aspect: str | None = None
@@ -1619,17 +1731,11 @@ def remove_runs_from_campaign(
     the same stack the arm is untouched, and where none does the bundle reports the arm as unobserved.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign_id: Campaign to detach from.
-    :ptype campaign_id: str
     :param scope_id: The scope it lives in.
-    :ptype scope_id: str
     :param run_ids: Run ids to remove; every one must currently be attached.
-    :ptype run_ids: list[str]
     :param aspect: The aspect holding them, by label, or None for wherever each is held.
-    :ptype aspect: str | None
     :return: The persisted, updated :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
-    :rtype: EvalCampaign
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: The aspect is not the campaign's, or an id is not attached (to it).
     :raises StorageError: The updated campaign failed to persist.
@@ -1648,10 +1754,27 @@ def remove_runs_from_campaign(
             remedy=f"detach only runs it holds: {', '.join(sorted(held)) or 'it holds none'}",
         )
     removing = set(run_ids)
+    # Each departure is recorded with what its look is counted by once the run is gone: its look happened.
+    left_at = utc_now_iso()
     campaign = campaign.model_copy(
         update={
             "aspects": [
-                kept.model_copy(update={"run_ids": [run_id for run_id in kept.run_ids if run_id not in removing]})
+                kept.model_copy(
+                    update={
+                        "run_ids": [run_id for run_id in kept.run_ids if run_id not in removing],
+                        "membership": membership_changed(
+                            kept.membership,
+                            left=[
+                                _departure(storage, run_id, scope_id, at=left_at)
+                                for run_id in kept.run_ids
+                                if run_id in removing
+                            ],
+                            at=left_at,
+                        ),
+                    }
+                )
+                if removing & set(kept.run_ids)
+                else kept
                 for kept in campaign.aspects
             ]
         }
@@ -1687,19 +1810,12 @@ def set_campaign_control(
     Naming the control does not re-date the question: when it was asked is not when its control was addressed.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign_id: Campaign to designate on.
-    :ptype campaign_id: str
     :param scope_id: The scope the campaign and its runs live in.
-    :ptype scope_id: str
     :param run_id: A member run whose variant becomes the control, or None to clear it.
-    :ptype run_id: str | None
     :param set_by: Who is designating, as the calling surface knows them; logged beside the arm.
-    :ptype set_by: str
     :param profile: The host whose vocabulary this reads.
-    :ptype profile: HostProfile
     :return: The persisted campaign — or the campaign untouched when CLEARING a control on one that names none.
-    :rtype: EvalCampaign
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ConflictError: The campaign holds a run and already names a control (:func:`_refuse_frozen_declaration`).
     :raises ValidationFailedError: A designation on an exploratory campaign, or ``run_id`` is not a member.
@@ -1821,13 +1937,9 @@ def campaign_arms(storage: CampaignStore, campaign: EvalCampaign, *, profile: Ho
     """The campaign's arms as a reader reads them: :func:`campaign_arms_spelled`'s arms, without how each was spelled.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign: The campaign.
-    :ptype campaign: EvalCampaign
     :param profile: The host whose variant map a run assembled without the launch is read through.
-    :ptype profile: HostProfile
     :return: The named arms, the control first, then the derived candidates.
-    :rtype: list[CampaignArm]
     :raises LeverCoordinateError: A member run recorded no lever map, and the host's variant map disagrees with its
         own registry.
     """
@@ -1850,7 +1962,7 @@ def campaign_arms_spelled(
     later replaces them whole. An arm spelled from several levers comes with its spelling
     (:class:`~threetears.evals.analysis.campaign_bundle.ArmSpelling`: each lever by id and its level), which the
     campaign bundle carries and a page prints the arm by, each lever by its stored name
-    (:func:`~threetears.evals.analysis.report.words.printed_arm_labels`), so renaming a lever moves no label and no
+    (:func:`~threetears.evals.analysis.style.printed_arm_labels`), so renaming a lever moves no label and no
     fingerprint, and no page reads a label's text back.
 
     **A derived label is not an identity.** It is read over the variants the runs carry now, so a variant joining
@@ -1859,14 +1971,10 @@ def campaign_arms_spelled(
     ``variant_key``, never by ``arm``, which is the label it was read under.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param campaign: The campaign.
-    :ptype campaign: EvalCampaign
     :param profile: The host whose variant map a run assembled without the launch is read through.
-    :ptype profile: HostProfile
     :return: The named arms, the control first, then the derived candidates; and each derived arm's spelling, where
         code spelled it from several levers, by variant key.
-    :rtype: tuple[list[CampaignArm], dict[str, ArmSpelling]]
     :raises LeverCoordinateError: A member run recorded no lever map, and the host's variant map disagrees with its
         own registry.
     """
@@ -1923,13 +2031,9 @@ def _derived_name(
     levels. An arm whose levels are unavailable, or that moved no lever, is named as ``name`` says.
 
     :param entry: The arm's index entry.
-    :ptype entry: VariantIndexEntry
     :param distinguishing: The levers the arms differ on (:func:`~threetears.evals.analysis.arms.distinguishing_axes`).
-    :ptype distinguishing: frozenset[str]
     :param name: Its name as :func:`~threetears.evals.analysis.arms.arm_names` spells it, read only for its digest.
-    :ptype name: str
     :return: The word, and the spelling where several levers spell it.
-    :rtype: tuple[str, ArmSpelling | None]
     """
     shown = next(
         (
@@ -1991,16 +2095,11 @@ def _address_arm(storage: CampaignStore, scope_id: str, run_id: str, *, profile:
     arithmetic is the version coupling the map exists to remove.
 
     :param storage: The campaign store.
-    :ptype storage: CampaignStore
     :param scope_id: The campaign's scope, which the run is read in.
-    :ptype scope_id: str
     :param run_id: The run to address; the caller holds it to the campaign's membership.
-    :ptype run_id: str
     :param profile: The host whose vocabulary this reads.
-    :ptype profile: HostProfile
     :return: The 64-hex variant key, the lever map it was digested from (None where none reproduces it), and
         the identity version it was computed under.
-    :rtype: _AddressedArm
     :raises ValidationFailedError: The run does not resolve in the campaign's scope.
     :raises LeverCoordinateError: The run recorded no lever map (its host assembled it without the launch),
         and the host's variant map disagrees with its own registry — as assembling a bundle over the

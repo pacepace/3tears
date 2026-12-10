@@ -23,7 +23,8 @@ from packages.evals.tests.fixtures.toyhost.campaign import toyhost_campaign
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
 from threetears.evals import Eval
-from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle, campaign_report_markdown
+from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.campaign_readings import MeasureReading
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell
 from threetears.evals.analysis.report.charts import BarRow, BarsChart
@@ -34,7 +35,7 @@ from threetears.evals.analysis.report.figures import SHARE, UNITLESS, reply_cost
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.html_parts import grid_html
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.report.input_build import report_input
+from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.report_doc import ReportDoc
 from threetears.evals.quick import measure

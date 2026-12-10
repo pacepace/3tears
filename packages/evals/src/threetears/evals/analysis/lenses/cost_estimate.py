@@ -17,7 +17,7 @@ from pydantic import Field
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.schema.models import utc_now_iso
-from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.kernel.numbers import format_number, spell_share
 from threetears.evals.analysis.reporting import _subject_id_of, pooled_cost_compositions
 from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
 #: The ``method_id`` of the cost estimator's predictions: a planned cell priced from the corpus's
 #: own per-observation usage history (:func:`compute_estimate_cost`).
-COST_PREDICTION_METHOD = "usage-history"
+_COST_PREDICTION_METHOD = "usage-history"
 
 #: The ``method_id`` of a prediction borrowed from other templates' history (:func:`compute_borrowed_cost`): an arm
 #: whose template has no priced result of its own, priced from sibling templates launched as it will be. A figure for
@@ -61,9 +61,7 @@ class CostObservation:
         """Keep what the cost estimate reads of ``result``.
 
         :param result: A past result.
-        :ptype result: EvalResult
         :return: Its cost observation.
-        :rtype: CostObservation
         """
         return cls(
             eval_run_id=result.eval_run_id,
@@ -82,7 +80,7 @@ class PredictedValue(EvalBaseModel):
     failure the separation prevents. So a prediction never occupies an observed slot — it has its
     own field wherever it appears, and a surface shows the two side by side.
 
-    Two writers: :func:`compute_estimate_cost` (``method_id`` :data:`COST_PREDICTION_METHOD`), one per
+    Two writers: :func:`compute_estimate_cost` (``method_id`` :data:`_COST_PREDICTION_METHOD`), one per
     planned cell, predicting that cell's total cost from the corpus's usage history; and
     :meth:`~threetears.evals.ops.LaunchEstimate.planned_costs`, one per priced arm of a launch, from the host's
     launch pricer — whose ``method_id`` is the pricer's own (``usage-history`` for the engine's
@@ -164,13 +162,9 @@ def _normal_theory_band(history: Sequence[float], n_observations: int, estimate:
     """``t(0.95, n-1) * s * sqrt(m + m^2/n)`` either side of ``estimate``, floored at zero.
 
     :param history: The past per-observation costs, at least two of them.
-    :ptype history: Sequence[float]
     :param n_observations: How many observations the proposed sweep would run.
-    :ptype n_observations: int
     :param estimate: The sweep's point estimate, the band's centre.
-    :ptype estimate: float
     :return: ``(low, high)`` in dollars.
-    :rtype: tuple[float, float]
     """
     n = len(history)
     sem = standard_error_of_mean(list(history)) or 0.0
@@ -217,23 +211,18 @@ def _cost_band(history: Sequence[float], n_observations: int, estimate: float) -
       at least :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL` of the time, so its basis says "at least".
 
     :param history: The past per-observation costs, at least :data:`COST_ESTIMATE_MIN_BASIS` of them.
-    :ptype history: Sequence[float]
     :param n_observations: How many observations the proposed sweep would run.
-    :ptype n_observations: int
     :param estimate: The sweep's point estimate, ``n_observations`` times the history's mean: the centre the band
         brackets.
-    :ptype estimate: float
     :return: ``(low, high, basis)``: the band in dollars and the sentence stating its method and assumptions.
-    :rtype: tuple[float, float, str]
     """
     n = len(history)
-    forms = PageForms.off_page()
-    level = forms.share(INTERVAL_LEVEL).text
+    level = spell_share(INTERVAL_LEVEL)
     if math.isclose(min(history), max(history), rel_tol=_BAND_ROUNDING_REL_TOL):
         return (
             estimate,
             estimate,
-            f"No spread in {n} past observations: each cost {forms.lone(history[0], money=True).text}, so the band has "
+            f"No spread in {n} past observations: each cost {format_number(history[0], prefix='$')}, so the band has "
             f"no width and is the estimate itself; a sweep whose total differs from it at all falls outside it. "
             f"{_COST_BAND_INDEPENDENCE}",
         )
@@ -263,8 +252,8 @@ def _cost_band(history: Sequence[float], n_observations: int, estimate: float) -
         ("upper", 1.0 - high / estimate, "below") if high < estimate else ("lower", low / estimate - 1.0, "above")
     )
     missed = (
-        f"{end} end {forms.lone(high if end == 'upper' else low, money=True).text}, "
-        f"{forms.share(share).text if share >= 0.01 else 'less than 1%'} {side}"
+        f"{end} end {format_number(high if end == 'upper' else low, prefix='$')}, "
+        f"{spell_share(share) if share >= 0.01 else 'less than 1%'} {side}"
     )
     normal_low, normal_high = _normal_theory_band(history, n_observations, estimate)
     low, high = min(low, normal_low), max(high, normal_high)
@@ -277,7 +266,7 @@ def _cost_band(history: Sequence[float], n_observations: int, estimate: float) -
         low,
         high,
         f"At least {level} prediction band for the sweep's total from {n} past observations, spanning two "
-        f"fits that disagree: a lognormal fit put its {missed} the {forms.lone(estimate, money=True).text} the "
+        f"fits that disagree: a lognormal fit put its {missed} the {format_number(estimate, prefix='$')} the "
         f"observations' mean predicts, so the band runs from the lower of that fit's and a normal-theory band's lower "
         f"ends around the mean to the higher of their upper ends, and covers the sweep at least {level} "
         f"of the time if either fit holds: wider than one fit's band, because neither can be trusted alone."
@@ -328,7 +317,7 @@ class CostEstimateCell(EvalBaseModel):
     """The predicted cost of running one proposed model, from its historical per-observation cost.
 
     One planned cell, and its prediction is a :class:`PredictedValue` (``method_id``
-    :data:`COST_PREDICTION_METHOD`) rather than loose numbers, so the pivot can set it beside the
+    :data:`_COST_PREDICTION_METHOD`) rather than loose numbers, so the pivot can set it beside the
     cost the cell later observed without either one passing for the other.
     ``predicted.value`` is ``mean_cost_per_observation × n_observations``.
     ``predicted.interval_low`` / ``interval_high`` are the ~95% **prediction** band for what
@@ -446,9 +435,7 @@ class CostEstimate(EvalBaseModel):
         """Each priced cell as a cost pivot's plan: its model, the template the estimate was scoped to, its prediction.
 
         :param run_ids: The runs the plan launched, once it has; empty before.
-        :ptype run_ids: Sequence[str]
         :return: One :class:`PlannedCost` per cell with a prediction and at least one planned observation.
-        :rtype: list[PlannedCost]
         """
         return [
             PlannedCost(
@@ -502,16 +489,11 @@ def compute_borrowed_cost(
     its ``band_basis`` says, and it says "wider" only where it is.
 
     :param observations: The siblings' results for the arm's model, launched as the arm will be.
-    :ptype observations: Iterable[CostObservation]
     :param n_cases: The arm's planned cases.
-    :ptype n_cases: int
     :param k_runs: The arm's repeats of each case.
-    :ptype k_runs: int
     :param computed_at: The instant stamped on the prediction (ISO-8601); ``None`` stamps now.
-    :ptype computed_at: str | None
     :return: The prediction, banded when the results cover at least :data:`COST_ESTIMATE_MIN_BASIS` cases; ``None``
         when no result is priced.
-    :rtype: BorrowedCost | None
     :raises CostEstimateError: ``n_cases`` or ``k_runs`` is below 1.
     """
     if n_cases < 1 or k_runs < 1:
@@ -549,8 +531,7 @@ def compute_borrowed_cost(
     margin = estimate * COST_BAND_SAFETY_MARGIN
     floored = high - estimate < margin or estimate - low < margin
     low, high = min(low, max(0.0, estimate - margin)), max(high, estimate + margin)
-    forms = PageForms.off_page()
-    level, share = forms.share(INTERVAL_LEVEL).text, forms.share(COST_BAND_SAFETY_MARGIN).text
+    level, share = spell_share(INTERVAL_LEVEL), spell_share(COST_BAND_SAFETY_MARGIN)
     n_obs, n_case = len(costs), len(case_means)
     spread = (
         f"The {n_obs} past observations show no spread, so nothing they hold measures how a new case's cost may differ."
@@ -651,45 +632,30 @@ def compute_estimate_cost(
     they can match no proposed template and are excluded rather than pooled.
 
     :param runs: The corpus runs, supplying each result's cassette mode and subject.
-    :ptype runs: list[EvalRun]
     :param results: The corpus results, supplying per-observation ``cost_usd``, or what the estimate reads of each
         (:class:`CostObservation`), for a reader that did not hold them. Read once, in order.
-    :ptype results: Iterable[EvalResult] | Iterable[CostObservation]
     :param models: The candidate models the proposed sweep would run.
-    :ptype models: list[str]
     :param k_runs: Proposed iterations per test case.
-    :ptype k_runs: int
     :param n_test_cases: Proposed test-case count.
-    :ptype n_test_cases: int
     :param n_settings: How many settings each model runs at — a launch's ``variations``. The
         historical basis is per MODEL, not per setting, so every setting of one model is
         priced at that model's mean: a setting that changes how much the candidate works
         (``agent.max_rounds``, a longer directive) moves its real cost off that mean in
         whichever direction it moves the work, and nothing in the history can say which.
-    :ptype n_settings: int
     :param n_test_cases_source: Where that count came from — echoed, not used. Resolving
         it needs a template read, which this pure function cannot do.
-    :ptype n_test_cases_source: Literal['supplied', 'derived', 'generated', 'default']
     :param template_case_count: The named template's persisted case count; echoed too.
-    :ptype template_case_count: int | None
     :param template_candidate_kind: The named template's candidate kind; echoed too, because
         what a zero case count means is the kind's answer rather than the count's.
-    :ptype template_candidate_kind: str | None
     :param cassette_mode: The proposed run's cassette mode; history is matched to it.
-    :ptype cassette_mode: str
     :param subject_id: Optional — restrict the historical basis to one subject.
-    :ptype subject_id: str | None
     :param template_id: Optional — restrict the historical basis to one template, which
         is what the proposed sweep will actually run.
-    :ptype template_id: str | None
     :param computed_at: The instant stamped on each cell's prediction (ISO-8601); ``None`` stamps now.
-    :ptype computed_at: str | None
     :param profile: The host whose vocabulary this reads.
-    :ptype profile: HostProfile
     :return: A :class:`CostEstimate` — per-model cells, each predicted as a :class:`PredictedValue`, and a total, each
         banded only where its basis reaches the minimum; a thinner cell carries its point estimate alone, and one
         unbanded cell leaves the total unbanded too.
-    :rtype: CostEstimate
     :raises CostEstimateError: The proposal is malformed — no models, or a
         non-positive grid.
     """
@@ -783,7 +749,7 @@ def compute_estimate_cost(
                     value=estimate,
                     interval_low=low,
                     interval_high=high,
-                    method_id=COST_PREDICTION_METHOD,
+                    method_id=_COST_PREDICTION_METHOD,
                     computed_at=stamp,
                 ),
                 band_basis=band_basis,
@@ -834,7 +800,6 @@ __all__ = [
     "compute_borrowed_cost",
     "compute_estimate_cost",
     "COST_ESTIMATE_MIN_BASIS",
-    "COST_PREDICTION_METHOD",
     "CostEstimate",
     "CostObservation",
     "CostEstimateCell",

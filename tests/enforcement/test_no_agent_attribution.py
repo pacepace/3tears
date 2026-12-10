@@ -159,7 +159,7 @@ def hooked_repo(repo: Path) -> Path:
 
 
 def _install(repo: Path) -> subprocess.CompletedProcess[str]:
-    return _run("bash", "scripts/install-hooks.sh", cwd=repo)
+    return _run("./scripts/install-hooks.sh", cwd=repo)
 
 
 def _commit_through_hooks(repo: Path, message: str) -> subprocess.CompletedProcess[str]:

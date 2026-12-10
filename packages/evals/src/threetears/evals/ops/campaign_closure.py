@@ -1,13 +1,13 @@
 """One campaign's closure, exported as the three files a writer case is minted from: the mint's producer.
 
 A host mints a held-out writer case from one of its own campaigns
-(:func:`~threetears.evals.harness.writer_case_from_export`, ``python -m threetears.evals.harness mint``) out of three
+(:func:`~threetears.evals.harness.minting.writer_case_from_export`, ``python -m threetears.evals.harness mint``) out of three
 files. :func:`campaign_export` assembles them, read-only, from the host's store:
 
 - ``documents``: every stored document reachable from the campaign, verbatim as the store returns it (each keeps its
   ``id``, ``scope_id`` and ``doc_type``), each ``(doc_type, id)`` once, in ``(doc_type, id)`` order;
 - ``profile``: the host's declarations (:class:`ProfileDeclaration`), with ``host_declarations_digest``
-  (:func:`~threetears.evals.analysis.host_declarations_digest`, the digest every analysis bundle records) and
+  (:func:`~threetears.evals.analysis.bundle.schema.host_declarations_digest`, the digest every analysis bundle records) and
   ``built_by``, the ``module:callable`` the profile came from, as provenance: the mint checks the digest and never
   imports ``built_by``, since its operator names the factory;
 - ``manifest``: the documents that reasoned on the campaign (so a case withholds the notes they lead to), the count of
@@ -21,7 +21,7 @@ campaign minted it, because an analysis reads insights by subject; and the launc
 the campaign's runs are found by a whole-type scan, since a store compares scalar fields only (and a judge config's
 rubric dim by the dim's nested name, the same way). A run and a result record their judges in two forms under one field
 name: a run the bare config id it committed to, a result the configured judge's identity, ``<config id>@<sha12>``, read
-by the package's own reader (:func:`~threetears.evals.schema.judge_config_of`), or a built-in prompt's
+by the package's own reader (:func:`~threetears.evals.schema.models.judge_config_of`), or a built-in prompt's
 ``builtin:<sha12>``. A run's built-in dim has no key (``RunJudge.config_ids``); a ``builtin:`` value on a run names no
 config and is listed with the built-in identities, never refused. A value in the other document type's form, or one the reader refuses, is refused here, naming
 the document and the form its type records. The manifest states every rule (``closure_rules``), and the types no
@@ -59,7 +59,7 @@ from typing import Any, Final
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from threetears.evals.analysis import host_declarations_digest
+from threetears.evals.analysis.bundle.schema import host_declarations_digest
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.kernel import MeasureFamily, MetricDescriptor
 from threetears.evals.kernel.build_stamp import package_version
@@ -67,7 +67,10 @@ from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.storage import UnreadableRecordError
 from threetears.evals.kernel.host import Bar, EvalHost, HostProfile, PassThreshold
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
-from threetears.evals.schema import DOC_TYPE_FACTS, is_builtin_judge_config_id, judge_config_of
+from threetears.evals.schema import DOC_TYPE_FACTS
+from threetears.evals.schema.models import is_builtin_judge_config_id, judge_config_of
+from threetears.evals.schema.blind_read import BlindRead
+from threetears.evals.schema.claim_read import ClaimRead
 from threetears.evals.schema.hashing import canonical_digest, canonical_json
 from threetears.evals.kernel.analyst_gap import EvalAnalystGap
 from threetears.evals.kernel.campaign import (
@@ -80,6 +83,7 @@ from threetears.evals.kernel.campaign import (
 )
 from threetears.evals.kernel.report_doc import EvalReportDoc, EvalReportSession
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
+from threetears.evals.kernel.stored_parts import EvalAnalysisPart, EvalReportSnapshotPart
 from threetears.evals.run.judge_second import EvalSecondJudgePass
 from threetears.evals.run.judge_temperature import EvalJudgeTemperatureCheck
 from threetears.evals.schema.models import (
@@ -113,10 +117,13 @@ _CHUNK: Final = 16
 _BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
     str(model.model_fields["doc_type"].default): tuple(field for field in model.model_fields if field != "id")
     for model in (
+        BlindRead,
         CalibrationRating,
+        ClaimRead,
         CaseSet,
         EvalAnalysis,
         EvalAnalysisAttempt,
+        EvalAnalysisPart,
         EvalAnalystGap,
         EvalCassette,
         EvalGenerationSlot,
@@ -126,6 +133,7 @@ _BEYOND_ID: Final[Mapping[str, tuple[str, ...]]] = {
         EvalReportPlan,
         EvalReportSession,
         EvalReportSnapshot,
+        EvalReportSnapshotPart,
         EvalResult,
         EvalSecondJudgePass,
         EvalSweep,
@@ -171,7 +179,9 @@ _CLOSURE_RULES: Final[tuple[str, ...]] = (
     "the campaign document, by id; a campaign of another id is reached by no link, whatever runs it shares",
     (
         "the runs its aspects name (aspects[].run_ids), by id; each run's template and test cases by id, its case set by"
-        " the (name, version) the run pins, its cassettes by its corpus id, its sweep by its launch group id"
+        " the (name, version) the run pins, its cassettes by its corpus id, its sweep by its launch group id, and the"
+        " schedule that launched it and the tick's fire, by the ids its schedule stamp records (schedule.schedule_id,"
+        " schedule.fire_id)"
     ),
     (
         "each run's recorded judge configs and each result's recorded judge identities: a run's bare config id (the set"
@@ -184,12 +194,14 @@ _CLOSURE_RULES: Final[tuple[str, ...]] = (
     (
         "each run's results and traces (the documents whose eval_run_id is the run's id), its calibration ratings,"
         " second judge passes, judge temperature checks and out-of-run spend (whose run_id is); the campaign's own"
-        " out-of-run spend, sweeps, analysis attempts and generation slot (whose campaign_id is); every document is"
+        " out-of-run spend, sweeps, analysis attempts, generation slot, blind reads and claim reads (whose campaign_id"
+        " is); every document is"
         " exported verbatim under its stored id, and how the export reached it binds no reader"
     ),
     (
         "the campaign's analyses, the eval_report_plan documents the retired planner left, report snapshots and report"
-        " documents; each report document's sessions, each snapshot's and report document's analyst gaps"
+        " documents; the parts each analysis and snapshot too large for one row is stored in (whose head_id is its"
+        " id), each report document's sessions, each snapshot's and report document's analyst gaps"
     ),
     (
         "every insight on the campaign's SUBJECT in the scope, whichever campaign minted it (an analysis reads insights"
@@ -371,7 +383,6 @@ class CampaignExport(BaseModel):
         """The three files the mint reads, by name: each canonical JSON (sorted keys, no incidental whitespace).
 
         :return: ``documents.json``, ``profile.json`` and ``manifest.json``, each its bytes.
-        :rtype: dict[str, bytes]
         :raises ValueError: This is one page of a paged export, which holds only part of the documents.
         """
         if self.page is not None:
@@ -599,6 +610,10 @@ def _gather(closure: _Closure, campaign: Mapping[str, Any], scope_id: str) -> No
         closure.where("eval_second_judge_pass", run_id=run_id)
         closure.where("eval_judge_temperature_check", run_id=run_id)
         closure.where("eval_out_of_run_spend", run_id=run_id)
+    # The blind reads drawn over the campaign: what people answered of its outputs, and what the reads found.
+    closure.where("blind_read", campaign_id=campaign["id"])
+    # The claim reads drawn over it: what people answered of its claim criteria's claims, the claims' calibration.
+    closure.where("claim_read", campaign_id=campaign["id"])
 
     # Definitions the runs ran: templates, cases, case sets, judge configs and their rubric dims, cassettes.
     case_sets: list[dict[str, Any]] = []
@@ -610,6 +625,10 @@ def _gather(closure: _Closure, campaign: Mapping[str, Any], scope_id: str) -> No
             closure.where("eval_cassette", corpus_id=run["cassette_corpus_id"])
         if run.get("launch_group_id"):
             closure.where("eval_sweep", launch_group_id=run["launch_group_id"])
+    # What declared a scheduled run: the run's stamp names its schedule and, for a tick's launch, the tick's fire.
+    stamps = [run["schedule"] for run in runs if run.get("schedule")]
+    closure.by_ids("eval_schedule", _unique(stamp.get("schedule_id") for stamp in stamps))
+    closure.by_ids("eval_schedule_fire", _unique(stamp.get("fire_id") for stamp in stamps))
     test_cases = closure.by_ids(
         "eval_test_case",
         _unique(
@@ -676,9 +695,13 @@ def _gather(closure: _Closure, campaign: Mapping[str, Any], scope_id: str) -> No
     closure.where("eval_analysis_attempt", campaign_id=campaign_id)
     closure.where("eval_generation_slot", campaign_id=campaign_id)
     analyses = closure.where("eval_analysis", campaign_id=campaign_id)
+    for analysis in analyses:
+        closure.where("eval_analysis_part", head_id=analysis["id"])
     closure.where("eval_report_plan", campaign_id=campaign_id)
     closure.by_ids("eval_report_plan", _unique(analysis.get("report_plan_id") for analysis in analyses))
     snapshots = closure.where("eval_report_snapshot", campaign_id=campaign_id)
+    for snapshot in snapshots:
+        closure.where("eval_report_snapshot_part", head_id=snapshot["id"])
     closure.where("eval_report_doc", campaign_id=campaign_id)
     closure.by_ids("eval_report_doc", _unique(analysis.get("report_doc_id") for analysis in analyses))
     for report_doc_id in closure.ids_of("eval_report_doc"):
@@ -803,29 +826,20 @@ def campaign_export(
     case is minted from.
 
     :param host: The host whose store holds the campaign, and whose profile its runs were measured under.
-    :ptype host: EvalHost
     :param scope_id: The scope the campaign lives in.
-    :ptype scope_id: str
     :param campaign_id: The campaign.
-    :ptype campaign_id: str
     :param built_by: Provenance: the ``module:callable`` ``host``'s profile (or ``host``) comes from, recorded in the
         profile; ``None`` to name none. The mint never imports it: its operator names the factory (``--host``).
-    :ptype built_by: str | None
     :param paged: Read one page of the export (:class:`CampaignExportPage`) rather than all of it.
-    :ptype paged: bool
     :param after_doc_type: With ``paged``, the previous page's ``next_after_doc_type``; ``None`` for the first page.
-    :ptype after_doc_type: str | None
     :param after_document_id: With ``paged``, the previous page's ``next_after_document_id``.
-    :ptype after_document_id: str | None
     :param max_bytes: The most bytes of canonical JSON (ASCII, so its characters; a decoded document takes several
         times that on the heap) the kept documents may total, counted as they are gathered, a chunk at a time, and
         refused the moment the total passes; ``None``, the default, for no ceiling. The ``campaign_export``
         action passes its host's (:attr:`~threetears.evals.ops.OpsHost.campaign_export_max_bytes`), since it reads the
         whole closure on every page call; a process exporting once passes none.
-    :ptype max_bytes: int | None
     :return: The export: every document in ``(doc_type, id)`` order (one page of them, when paged and more than one
         page's worth), the profile's declaration, the manifest.
-    :rtype: CampaignExport
     :raises NotFoundError: No campaign of that id in the scope.
     :raises ValidationFailedError: ``built_by`` is not ``module:callable``, a cursor is given without ``paged``,
         half of one, or with a type the engine does not store, or the closure passes ``max_bytes``.

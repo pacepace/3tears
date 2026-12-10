@@ -44,7 +44,6 @@ import pytest
 from threetears.evals.analysis import (
     MIN_CASES,
     campaign_report,
-    frontier_text,
     comparison_sets,
     export_results,
     frontier,
@@ -54,6 +53,7 @@ from threetears.evals.analysis import (
     program_budget,
     reads,
 )
+from threetears.evals.analysis.lens_text import frontier_text
 from threetears.evals.analysis.lenses.frontier import FrontierResult
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.kernel import ResultKey, ValidationFailedError
@@ -61,10 +61,13 @@ from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.judge_profiles import EvalJudgeProfile
 from threetears.evals.kernel.result_reading import GroupsRead, ReadingsRead
 from threetears.evals.kernel.storage import EvalStorage
+from threetears.evals.schema.claim_read import ClaimRead
 from threetears.evals.schema.store_port import DocumentStore, GroupMeasure
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.quick import EXIT_REFUSED, run_cli
-from threetears.evals.ops import RegressionAlert, RegressionSink, RegressionWatch, history_text, pivot_text
+from threetears.evals.ops import RegressionAlert, RegressionSink, RegressionWatch
+from threetears.evals.ops.lenses import history_text
+from threetears.evals.ops.lenses import pivot_text
 from threetears.evals.run.reads import list_runs
 from threetears.evals.kernel.evidence_tiers import CALIBRATION_MIN_RESULTS
 from threetears.evals.schema import GoalStateOutcome, RoleUsage, RubricScore, WorldEvent
@@ -157,6 +160,9 @@ class FakeCountingStore:
 
     def query_judge_profiles(self, scope_id: str, /) -> list[EvalJudgeProfile]:
         return self._inner.query_judge_profiles(scope_id)
+
+    def query_claim_reads(self, scope_id: str, /, *, campaign_id: str | None = None) -> list[ClaimRead]:
+        return self._inner.query_claim_reads(scope_id, campaign_id=campaign_id)
 
     def load_templates(self, template_ids: Sequence[str], scope_id: str, /) -> list[EvalTemplate]:
         return self._inner.load_templates(template_ids, scope_id)
@@ -672,7 +678,11 @@ def test_an_unset_disclosure_leaves_a_bundles_fingerprint_where_it_was() -> None
         update={"frontier": bundle.frontier.model_copy(update={"narrowed_read_disclosure": "read for one subject"})}
     )
 
-    assert said.fingerprint() != bundle.fingerprint(), "set, it is evidence"
+    # In version 2, which hashes the bundle's own document: a field written only when set must leave it where it
+    # was while unset. A `v3:` fingerprint is over the evidence and reads no disclosure either way (#1062).
+    assert said.fingerprint(like="v2:") != bundle.fingerprint(like="v2:"), "set, it is in the version 2 pre-image"
+    assert said.fingerprint() == bundle.fingerprint()
+    assert bundle.model_copy(deep=True).fingerprint(like="v2:") == bundle.fingerprint(like="v2:")
     assert bundle.model_copy(deep=True).fingerprint() == bundle.fingerprint()
     assert "narrowed_read_disclosure" not in json.dumps(
         said.model_copy(
@@ -700,7 +710,8 @@ _WATCH_CASES = [f"c{index}" for index in range(12)]
 
 
 def _watched(*, others: int = 0, store: DocumentStore | None = None) -> tuple[RegressionWatch, _RecordingSink]:
-    """Two completed runs of one contestant of :data:`NARROW`, the later one's cost up fivefold and its judged
+    """Two completed runs of one contestant of :data:`NARROW`, the later one's cost up about fivefold (each case its own
+    amount, since one move for every case on an unbounded measure is never called separated) and its judged
     transcript score down from 5 to 1, every judged score rated in agreement by a person (24 ratings, so the judge
     calibrates on this subject alone), beside ``others`` runs of :data:`OTHER`; and a watch on cost and the
     transcript; over ``store`` when one is given."""
@@ -724,7 +735,7 @@ def _watched(*, others: int = 0, store: DocumentStore | None = None) -> tuple[Re
                 scope_id=SCOPE,
                 subject_id=subject,
                 test_case_id=case,
-                cost_usd=cost + index * 0.0001,
+                cost_usd=cost + index * (0.0003 if run_id == "run-b" else 0.0001),
                 transcript_score=RubricScore(
                     dim=TRANSCRIPT_DIM_ID,
                     score=transcript,
@@ -803,9 +814,47 @@ class TestTheRegressionWatch:
         assert line.levelno == logging.ERROR
         message = line.getMessage()
         assert f"checked nothing on run=run-b scope_id={SCOPE}" in message
+        assert f"measures=['cost_usd', '{TRANSCRIPT_DIM_ID}']" in message, "the ERROR names the measures not checked"
         assert f"holds about 24 results, past its read budget of {BUDGET}" in message
         assert "nothing an operator can narrow, since the watch already reads that subject alone" in message
         assert "subject_filter" not in message and "subject_id" not in message
+
+    async def test_a_refused_read_reports_every_measure_of_the_watch_unchecked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        watch, sink = off_loop(_watched)
+        hold_every_reader_to(monkeypatch, BUDGET)
+
+        reading = await watch.watch_run("run-b", SCOPE)
+
+        assert sink.alerts == [] and reading.alerts == []
+        assert [(item.measure, item.run_id) for item in reading.unchecked] == [
+            ("cost_usd", "run-b"),
+            (TRANSCRIPT_DIM_ID, "run-b"),
+        ]
+        assert all(f"past its read budget of {BUDGET}" in item.reason for item in reading.unchecked)
+
+    def test_a_refused_tier_read_costs_only_the_judged_measures_on_a_named_step(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A schedule's step reads its two runs alone, so the history fits; the judges' tiers read the subject's runs,
+        which are past the budget. Cost is still checked and alerts, and each judged measure is reported unchecked
+        with the refusal, the second without reading again."""
+        watch, _ = off_loop(_watched)
+        judged = RegressionWatch(
+            host=watch.host,
+            sink=_RecordingSink(),
+            measures=("cost_usd", TRANSCRIPT_DIM_ID, "composite"),
+            min_absolute_change=0.01,
+        )
+        hold_every_reader_to(monkeypatch, BUDGET)
+
+        reading = judged.read("run-b", SCOPE, against=["run-a"])
+
+        assert [alert.measure for alert in reading.alerts] == ["cost_usd"]
+        assert [item.measure for item in reading.unchecked] == [TRANSCRIPT_DIM_ID, "composite"]
+        assert all(item.reason.startswith("its judges' tiers could not be read") for item in reading.unchecked)
+        assert reading.unchecked[0].reason == reading.unchecked[1].reason
 
 
 class TestTheRegressionWatchsJudgedTiersAreHeldToTheBudget:

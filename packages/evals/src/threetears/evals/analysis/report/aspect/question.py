@@ -24,15 +24,14 @@ from threetears.evals.analysis.report.aspect.contrasts import _comparison_blocks
 from threetears.evals.analysis.report.aspect.guardrails import _guardrail_blocks
 from threetears.evals.analysis.report.aspect.readings import _label_blocks, _readings_blocks, _strata_blocks
 from threetears.evals.analysis.report.cost_unit import money_ruler
-from threetears.evals.analysis.report.decision import (
+from threetears.evals.analysis.floors import (
     FloorVerdict,
     SampleProjection,
     case_cost_usd,
     floor_projection,
     floors_projection,
-    projected_cell,
-    projection_note,
 )
+from threetears.evals.analysis.report.projection_words import projected_cell, projection_note
 from threetears.evals.analysis.report.figures import MeasureRuler, Rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import (
@@ -45,7 +44,7 @@ from threetears.evals.analysis.report.model import (
     table_row,
 )
 from threetears.evals.analysis.report.verdict import guardrail_lines
-from threetears.evals.analysis.report.words import PASS_RATE, judged_heading, one_figure_each
+from threetears.evals.analysis.report.words import PASS_RATE, judged_heading, label_case, one_figure_each
 from threetears.evals.analysis.reporting import self_judging_text
 from threetears.evals.analysis.style import ArmName, measure_name
 from threetears.evals.kernel.declaration import CostLower
@@ -77,7 +76,7 @@ def _decision_blocks(
     Where a floor is unclear, a ``To show the floors hold``
     table follows: for each unclear floor, what showing it holds needs if the arms do not differ and if they differ as
     observed, each count with its cost
-    (:func:`~threetears.evals.analysis.report.decision.floor_projection`), then one line saying how each count was
+    (:func:`~threetears.evals.analysis.floors.floor_projection`), then one line saying how each count was
     found and that it is about, what repeats do, and, where holding needs more cases than the run used on every side,
     that it does. A floor broken or held projects nothing.
     """
@@ -126,7 +125,14 @@ def _decision_blocks(
                 # Each rate its own status, so a row's status is about the reading on that row and no other.
                 shown = [
                     (
-                        PASS_RATE if rate.rate.measure is None else rate.rate.name,
+                        # The trials' own rate by its name: the share answered where nothing graded can fail one.
+                        (
+                            PASS_RATE
+                            if rate.rate.name == "the pass rate"
+                            else label_case(rate.rate.name.removeprefix("the "))
+                        )
+                        if rate.rate.measure is None
+                        else rate.rate.name,
                         f"{rate.rate.control_passed} of {rate.rate.control_n}",
                         f"{rate.rate.candidate_passed} of {rate.rate.candidate_n}",
                         f"{rate.outcome}: {forms.said(rate.reason)}",
@@ -258,7 +264,7 @@ def _question_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
             measure_name(name, catalog[name].reader_name if name in catalog else None, declared=bundle.check_name(name))
             for name in one_figure_each(scope.exploratory_measures, read=catalog)
         ),
-        *(judged_heading(name) for name in scope.exploratory_dimensions),
+        *(judged_heading(name, bundle.judged_label(name)) for name in scope.exploratory_dimensions),
     ]
     if exploratory and scope.questions_declared:
         blocks.append(_readings_table("unasked", "Unasked readings", [{"reading": name} for name in exploratory]))
@@ -289,7 +295,13 @@ def _contrast_blocks(
     blocks.extend(_guardrail_blocks(surface, bundle.guardrails, guardrails_read, rulers, forms))
     blocks.extend(
         _strata_blocks(
-            surface, names, rulers, forms, check_names=bundle.named_checks(), stratum_names=_printed_strata(bundle)
+            surface,
+            names,
+            rulers,
+            forms,
+            check_names=bundle.named_checks(),
+            stratum_names=_printed_strata(bundle),
+            judged=bundle,
         )
     )
     blocks.extend(_label_blocks(surface, names, rulers, forms))

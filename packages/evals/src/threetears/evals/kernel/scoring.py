@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from threetears.evals.schema.base import EvalBaseModel
+from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
     AsyncDelivery,
     CellTermination,
@@ -100,8 +101,8 @@ class CellSummary:
     load it back through the storage layer by :attr:`result_id`
     (:meth:`~threetears.evals.kernel.storage.EvalStorage.load_eval_result`) — but check
     :attr:`persisted` first, because a pointer is only as good as the write it
-    points at, and ``save_eval_result`` reports a failed write by returning
-    ``False`` rather than raising.
+    points at: a run's loop records a cell whose write raised as not persisted
+    and goes on, so a summary can point at a record that never landed.
     """
 
     #: Id of the persisted :class:`~threetears.evals.schema.models.EvalResult` — the
@@ -119,9 +120,8 @@ class CellSummary:
     #: The result's ``cost_usd`` — ``None`` when its spend could not be priced.
     cost_usd: float | None
     #: Whether the write this summary points at actually landed. ``False`` means
-    #: the cell ran and produced a result that no longer exists anywhere: the
-    #: storage layer logs and returns ``False`` on a write failure instead of
-    #: raising, and the run continues. Recorded rather than inferred, because
+    #: the cell ran and produced a result that no longer exists anywhere: its
+    #: write raised (``StorageError``), and the run continued. Recorded rather than inferred, because
     #: this is the one field whose ``False`` a reader cannot recover by loading
     #: the record — there is no record to load.
     persisted: bool
@@ -135,12 +135,10 @@ class CellSummary:
         """Summarize a persisted result down to its bounded coordinates.
 
         :param result: the result that was just written.
-        :ptype result: EvalResult
-        :param persisted: what ``storage.save_eval_result`` reported. Required
+        :param persisted: whether the result's write landed (it returned, rather than raising ``StorageError``). Required
             rather than defaulted, so a new call site has to state whether
             the write was checked instead of inheriting an optimistic
             ``True``.
-        :ptype persisted: bool
         """
         return cls(
             result_id=result.id,
@@ -168,11 +166,8 @@ def summarize_completeness(run: EvalRun, cells: Sequence[CellSummary]) -> RunCom
     excluded) cannot double-subtract a cell that was both excluded and lost.
 
     :param run: The authoritative run document — the source of the promised matrix.
-    :ptype run: EvalRun
     :param cells: What :func:`~threetears.evals.run.runner.execute_run` returned, one summary per cell it ran.
-    :ptype cells: Sequence[CellSummary]
     :return: The counts, ready to store on the run.
-    :rtype: RunCompleteness
     """
     persisted = [cell for cell in cells if cell.persisted]
     return RunCompleteness(
@@ -202,12 +197,9 @@ def reconstruct_completeness(run: EvalRun, results: Iterable[ResultView]) -> Run
     reconstruction so no reader has to infer it from the equality.
 
     :param run: The abandoned run being reclaimed — the source of the promised matrix.
-    :ptype run: EvalRun
     :param results: Every result stored against that run, walked once and none of it kept, so a reader can hand them
         over a page at a time (:func:`~threetears.evals.kernel.run_pages.iter_stored_results`).
-    :ptype results: Iterable[ResultView]
     :return: The counts, ready to store on the run.
-    :rtype: RunCompleteness
     """
     persisted = excluded = 0
     for result in results:
@@ -241,9 +233,7 @@ def boundary_dim_names(rubric: Iterable[RubricDim]) -> frozenset[str]:
     (:attr:`~threetears.evals.schema.models.EvalResult.judge_cannot_tell_boundary`).
 
     :param rubric: The template's rubric dims.
-    :ptype rubric: Iterable[RubricDim]
     :return: The boundary dims' names.
-    :rtype: frozenset[str]
     """
     return frozenset(dim.name for dim in rubric if dim.axis == "boundary")
 
@@ -275,10 +265,8 @@ def result_composite(result: ResultView) -> float | None:
     :func:`classify_result` itself — :func:`~threetears.evals.kernel.scoring._group_case_composites` does.
 
     :param result: The eval result to score.
-    :ptype result: ResultView
     :return: The 0–1 composite, ``0.0`` for a candidate failure, or ``None`` when
         there is no scoreable quality signal (infra-excluded or no rubric dims).
-    :rtype: float | None
     """
     outcome = classify_result(result)
     if outcome is ResultOutcome.INFRA_EXCLUDE:
@@ -299,9 +287,7 @@ def composite_basis(result: ResultView) -> list[str] | None:
     nothing: a candidate failure's ``0.0`` is a score by policy, not an average of any dimension.
 
     :param result: The eval result.
-    :ptype result: ResultView
     :return: The sorted dimension names, ``[]`` for a composite set by policy, or None when there is no composite.
-    :rtype: list[str] | None
     """
     if result_composite(result) is None:
         return None
@@ -342,9 +328,7 @@ def pool_composite_bases(bases: Iterable[Sequence[str] | None]) -> CompositeBasi
     :param bases: Each pooled member's basis (:func:`composite_basis`, or
         :attr:`~threetears.evals.analysis.reporting.ScoreRecord.dimension_basis` on a composite row); None
         for a member with no composite, which pooled nothing.
-    :ptype bases: Iterable[Sequence[str] | None]
     :return: The pooled basis, or None when no member carried a composite.
-    :rtype: CompositeBasis | None
     """
     present = [tuple(basis) for basis in bases if basis is not None]
     if not present:
@@ -378,17 +362,14 @@ def failed_checks(result: ResultView, catalog: Mapping[str, MetricDescriptor]) -
     :func:`pool_pass_hat_k`) and a report's census of trials both read it, so a check that fails a trial in one fails
     it in the other. A check measure is one its descriptor calls a check
     (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.is_check`): a boolean with a better end, or a scorer
-    graded 0 or 1. A measure with no better end, a numeric one that is no pass/fail scorer, and one the catalog does
-    not describe fail nothing. The label (:data:`~threetears.evals.kernel.metrics.MATCH_MEASURE`) fails on False
+    graded 0 or 1. A measure with no better end, a numeric one that is no pass/fail scorer, one the catalog does not
+    describe, and a check-shaped measure no code graded (which ``is_check`` reads as no check) fail nothing. The label (:data:`~threetears.evals.kernel.metrics.MATCH_MEASURE`) fails on False
     whatever the catalog holds, since an answer that is not the expected one is wrong in every host.
 
     :param result: The trial.
-    :ptype result: ResultView
     :param catalog: Each measure the trial carries, described as its host declares it
         (:func:`measure_catalog_of`, or a report's own catalog, which describes them the same way).
-    :ptype catalog: Mapping[str, MetricDescriptor]
     :return: The checks it failed, in that order, the measures by name.
-    :rtype: list[FailedCheck]
     """
     failed = [
         FailedCheck(measure=goal_check_measure(check.expression), expression=check.expression)
@@ -415,13 +396,10 @@ def measure_catalog_of(results: Iterable[ResultView], measures: MeasureRegistry 
     describes the same names, so pass^k read beside a report holds a trial to the checks the report's census does.
 
     :param results: The results whose carried measures (``host_measures``) are described.
-    :ptype results: Iterable[ResultView]
     :param measures: The host's measure registry; None where no host is in reach, so only the engine's own measures
         (the label among them) are described, and a host's check is described as a measure the engine does not know,
         which fails nothing.
-    :ptype measures: MeasureRegistry | None
     :return: Descriptors keyed by measure name.
-    :rtype: dict[str, MetricDescriptor]
     """
     registry = measures if measures is not None else MeasureRegistry(())
     names = sorted({name for result in results for name in result.host_measures})
@@ -524,12 +502,9 @@ def pass_hat_k_at(curve: Sequence[PassHatPoint], k: int) -> PassHatPoint:
     """Read one depth off a pass^k curve, as an unmeasured point when the curve never reached it.
 
     :param curve: A curve from :func:`compute_pass_hat_k` or :func:`pool_pass_hat_k`.
-    :ptype curve: Sequence[PassHatPoint]
     :param k: The depth wanted, at least 1.
-    :ptype k: int
     :return: The curve's point at ``k``, or ``{"k": k, "pass_hat_k": None, "n_cases": 0}`` when no
         case was measured that deep.
-    :rtype: PassHatPoint
     :raises ValueError: ``k`` is below 1, where pass^k has no meaning.
     """
     if k < 1:
@@ -562,11 +537,8 @@ def has_pass_criterion(result: ResultView, *, catalog: Mapping[str, MetricDescri
     the judge ran still fails.
 
     :param result: The eval result.
-    :ptype result: ResultView
     :param catalog: Each measure the result carries, described as the host declares it (:func:`measure_catalog_of`).
-    :ptype catalog: Mapping[str, MetricDescriptor]
     :return: True when pass^k can decide the attempt.
-    :rtype: bool
     """
     capability_cannot_tell = set(result.judge_cannot_tell) - set(result.judge_cannot_tell_boundary)
     return bool(
@@ -687,15 +659,11 @@ def compute_pass_hat_k(
     :func:`pool_pass_hat_k`, which is what a cross-run surface calls.
 
     :param results: The results to score.
-    :ptype results: Sequence[ResultView]
     :param catalog: Each measure the results carry, described as the host declares it (:func:`measure_catalog_of`):
         which of them are checks an attempt must pass. Required, since a check left out of it passes every attempt.
-    :ptype catalog: Mapping[str, MetricDescriptor]
     :param rubric_threshold: The 1–5 score a rubric dimension must reach to pass.
-    :ptype rubric_threshold: int
     :param k: The depth of the headline ``pass_hat_k``. ``None`` takes each group's deepest
         ``k_iteration`` attempted — the run's planned k on a run that finished its matrix.
-    :ptype k: int | None
     :return: ``{(model, eval_run_id): {"pass_hat_k": float | None, "k": int, "n_cases_at_k": int,
         "n_cases_short_of_k": int, "pass_hat_k_curve": [{"k", "pass_hat_k", "n_cases"}, ...], "n_test_cases": int,
         "n_cannot_tell_excluded": int, "n_no_criterion_excluded": int,
@@ -716,7 +684,6 @@ def compute_pass_hat_k(
         The default ``k`` counts infra-excluded attempts, so it is the deepest iteration
         *attempted*, and it is per ``(model, run)``: pooling the run's models would let one
         model's deeper cells set the depth for a model that never got past its first.
-    :rtype: dict[tuple[str, str], dict[str, Any]]
     :raises ValueError: ``k`` is below 1.
     """
     if k is not None and k < 1:
@@ -761,11 +728,16 @@ def compute_pass_hat_k(
 #: template it ran. ``other_template``: it ran another template, or the same template edited in what it measures
 #: (another ``template_digest``). ``no_recorded_served_model``: a response to one of its candidate calls named no
 #: model, so nothing says which model answered. ``other_served_model``: the provider's responses named another model
-#: as having answered its candidate calls.
+#: as having answered its candidate calls. ``no_recorded_measure_definitions``: its results hold a host measure and
+#: it recorded no definition digest of its host's measures (stored before runs recorded them, or assembled without a
+#: launch), so nothing says which definition its values were read under. ``other_measure_definition``: its host defined one of its measures otherwise
+#: when its values were read (another ``measure_definitions``).
 UnpooledReason = Literal[
     "changed_context",
     "no_recorded_template",
     "other_template",
+    "no_recorded_measure_definitions",
+    "other_measure_definition",
     "no_recorded_served_model",
     "other_served_model",
     "no_recorded_context",
@@ -776,14 +748,15 @@ UnpooledReason = Literal[
 class PassHatKCell:
     """The configuration a run's attempts at a case are repeats of, for pooling pass^k across runs.
 
-    A cell is a variant under one measurement context, one template revision, one apparatus provenance and one set of
-    models that answered. Neither ``k_runs`` nor the case set is part of it: how many repeats were taken, and over
+    A cell is a variant under one measurement context, one template revision, one definition of each host measure,
+    one apparatus provenance and one set of models that answered. Neither ``k_runs`` nor the case set is part of it: how many repeats were taken, and over
     which cases, is how much was sampled under one condition, so two runs of one cell are more samples of it whatever
     cases each covered and whenever each ran, and their attempts at a case pool. Built by :func:`pass_hat_k_cell`;
     two runs whose records are equal pool.
 
-    A run that leaves part of its cell unrecorded (no context, no template digest, a candidate call whose response
-    named no model) or whose context cannot be re-derived is a cell of its own, keyed by its run id: a silence is never
+    A run that leaves part of its cell unrecorded (no context, no template digest, no measure definitions for the host
+    measures its results hold, a candidate call whose response named no model), or whose re-measure began and did not
+    finish, or whose context cannot be re-derived is a cell of its own, keyed by its run id: a silence is never
     evidence of a match. A run whose candidate made no model call recorded that, and pools on its other fields.
 
     :ivar recorded: Whether the run recorded a measurement context. ``False`` is a cell of that one run.
@@ -793,12 +766,23 @@ class PassHatKCell:
     :ivar template_id: The run's template, ``None`` for an ad-hoc run.
     :ivar template_digest: What the template measured when the run launched (``EvalRun.template_digest``). ``None``
         where the run froze none, on a cell of that one run.
+    :ivar measure_definitions: The digest of the definitions the run's values were read under
+        (:func:`definitions_level`): its recorded measure definitions (``EvalRun.measure_definitions``: each host
+        measure's definition when the run's values were read, a re-measure's or a host's attestation included),
+        composed with the cuts its cells were counted under. ``None`` where the run recorded none or an empty
+        map and none of its cells was cut, as the context key leaves both out. Its own
+        field beside the context key, which composes the same
+        map: read without a host, a re-measured run's stamped key is the one its launch wrote, and this is what then
+        keeps it out of the cell of the definitions it was launched under.
     :ivar context_key: The run's context key, resolved at this build's identity version where a host was given.
     :ivar identity_version: The version ``context_key`` is read at.
     :ivar apparatus_provenance: ``commissioned`` or ``witnessed``.
     :ivar served: The models the provider's responses named for the run's candidate calls, sorted. Empty where its
         candidate made no model call.
     :ivar served_unrecorded: A response to one of its candidate calls named no model, on a cell of that one run.
+    :ivar definitions_unrecorded: The run's results hold a host measure and the run recorded no measure definitions,
+        on a cell of that one run. A run that recorded none and whose results hold no host measure has no value a
+        definition could have moved: it pools as it always did.
     """
 
     recorded: bool
@@ -806,17 +790,20 @@ class PassHatKCell:
     run_id: str | None = None
     template_id: str | None = None
     template_digest: str | None = None
+    measure_definitions: str | None = None
     context_key: str | None = None
     identity_version: int | None = None
     apparatus_provenance: str | None = None
     served: tuple[str, ...] = ()
     served_unrecorded: bool = False
+    definitions_unrecorded: bool = False
 
 
 #: The reason two cells that each pool are two, by the field of :class:`PassHatKCell` they differ in first.
 _REASON_OF_CELL_FIELD: dict[str, UnpooledReason] = {
     "template_id": "other_template",
     "template_digest": "other_template",
+    "measure_definitions": "other_measure_definition",
     "context_key": "changed_context",
     "identity_version": "changed_context",
     "apparatus_provenance": "changed_context",
@@ -825,7 +812,9 @@ _REASON_OF_CELL_FIELD: dict[str, UnpooledReason] = {
 
 #: The fields of :class:`PassHatKCell` that mark a cell of one run, which :func:`pass_hat_k_cell_alone` reads: never
 #: compared between two cells that each pool.
-_ALONE_CELL_FIELDS: frozenset[str] = frozenset({"recorded", "unresolved", "run_id", "served_unrecorded"})
+_ALONE_CELL_FIELDS: frozenset[str] = frozenset(
+    {"recorded", "unresolved", "run_id", "served_unrecorded", "definitions_unrecorded"}
+)
 
 
 def _cell_field_reasons() -> tuple[tuple[str, UnpooledReason], ...]:
@@ -837,7 +826,6 @@ def _cell_field_reasons() -> tuple[tuple[str, UnpooledReason], ...]:
     on it with no reason to give.
 
     :return: ``(field, reason)`` for every field of the cell but :data:`_ALONE_CELL_FIELDS`.
-    :rtype: tuple[tuple[str, UnpooledReason], ...]
     :raises TypeError: A field of the cell is neither, a field is both, or a reason or a mark names no field of it.
     """
     fields = [field.name for field in dataclasses.fields(PassHatKCell)]
@@ -856,8 +844,108 @@ def _cell_field_reasons() -> tuple[tuple[str, UnpooledReason], ...]:
 _CELL_FIELD_REASONS: tuple[tuple[str, UnpooledReason], ...] = _cell_field_reasons()
 
 
+#: The cuts a run's cells were counted under (:func:`claim_cuts`): ``None`` among them for a cell holding a claim tally
+#: stored before its cut was recorded.
+ClaimCuts = Collection[str | None]
+
+
+def _cut_order(cut: str | None) -> tuple[bool, str]:
+    """One order for a run's cuts, the unrecorded one first: what a digest and a shown coordinate both list them in."""
+    return (cut is not None, cut or "")
+
+
+def ordered_cuts(cuts: ClaimCuts) -> list[str | None]:
+    """A run's cuts in one order, the unrecorded one first.
+
+    :param cuts: The run's cuts (:func:`claim_cuts`).
+    :return: Each once, ordered.
+    """
+    return sorted(set(cuts), key=_cut_order)
+
+
+def claim_cuts(results: Iterable[ResultView]) -> frozenset[str | None]:
+    """The cuts a run's cells were counted under (``EvalResult.claim_cut``): part of the definition of every per-unit
+    reading and of every reading a host derives from a claim criterion.
+
+    One per cell, recorded whenever its claims phase had evidence, graded or lost, so a run that lost a criterion on
+    every cell still says how it was cut. A cell holding a claim tally and no recorded cut (stored before cuts were)
+    gives ``None``.
+
+    :param results: The run's results (all of them, or every one its claims phase reached).
+    :return: The cuts; empty for a run none of whose cells was cut.
+    """
+    held: set[str | None] = set()
+    for result in results:
+        if result.claim_cut is not None:
+            held.add(result.claim_cut.segmentation)
+        elif result.claim_tallies:
+            held.add(None)
+    return frozenset(held)
+
+
+def cut_unrecorded(cuts: ClaimCuts) -> bool:
+    """Whether one of a run's cells holds a claim tally whose cut was never recorded: the run pools with nothing until a
+    re-measure records it from the trace.
+
+    :param cuts: The run's cuts (:func:`claim_cuts`).
+    :return: True where one is unrecorded.
+    """
+    return None in cuts
+
+
+def definitions_unrecorded(run: EvalRun, *, holds_host_measures: bool, cuts: ClaimCuts) -> bool:
+    """Whether nothing says which definition of its measures a run's values were read under.
+
+    The one rule every reader applies (pass^k's cell, a campaign's cells, a comparison set's disclosure): the run
+    recorded no measure definitions (``None``; an empty map is a recording) and its results hold a host measure, or one
+    of its cells holds a claim tally whose cut was never recorded (:func:`cut_unrecorded`). A run that recorded none
+    and holds none has no value a definition could have moved.
+
+    :param run: The run.
+    :param holds_host_measures: Whether any of the run's results holds a host measure
+        (:func:`~threetears.evals.kernel.metrics.holds_host_measure`).
+    :param cuts: The run's cuts (:func:`claim_cuts`).
+    :return: True where the run's definitions are unrecorded and matter.
+    """
+    return (run.measure_definitions is None and holds_host_measures) or cut_unrecorded(cuts)
+
+
+def definitions_level(run: EvalRun, cuts: ClaimCuts) -> str | None:
+    """One digest of the definitions a run's values were read under: its recorded measure definitions
+    (``EvalRun.measure_definitions``) composed with the cuts its cells were counted under, in any order.
+
+    Two runs pool on this coordinate only where it is equal. A run none of whose cells was cut reads exactly as its
+    recorded map alone always read, so nothing moves for it.
+
+    :param run: The run.
+    :param cuts: The run's cuts (:func:`claim_cuts`).
+    :return: The digest; ``None`` where the run recorded no definitions (or an empty map) and none of its cells was cut.
+    """
+    if not cuts:
+        return canonical_digest(run.measure_definitions) if run.measure_definitions else None
+    return canonical_digest(
+        {"measure_definitions": dict(run.measure_definitions or {}), "claim_cuts": ordered_cuts(cuts)}
+    )
+
+
+def remeasure_unfinished(run: EvalRun) -> bool:
+    """Whether a re-measure of the run began and did not finish, so its results hold values read under two
+    definitions and the run is no cell's until it is re-measured again.
+
+    :param run: The run.
+    :return: True where the run's last re-measure has no completion.
+    """
+    return bool(run.measure_remeasures) and run.measure_remeasures[-1].completed_at is None
+
+
 def pass_hat_k_cell(
-    run: EvalRun, profile: HostProfile | None, *, served: Collection[str] = (), served_unrecorded: bool = False
+    run: EvalRun,
+    profile: HostProfile | None,
+    *,
+    served: Collection[str] = (),
+    served_unrecorded: bool = False,
+    holds_host_measures: bool = False,
+    cuts: ClaimCuts,
 ) -> PassHatKCell:
     """The cell a run's attempts pool in, for one contestant.
 
@@ -868,34 +956,53 @@ def pass_hat_k_cell(
     its own. A run whose context cannot be re-derived (its subject state names an input its host no longer declares)
     is a cell of its own, and says why, rather than failing the read of every other run.
 
-    A run that carries no ``context_key`` (its host assembled it without the launch), froze no ``template_digest``, or
-    made a candidate call whose response named no model is its own cell, keyed by its run id: nothing recorded says
+    A run that carries no ``context_key`` (its host assembled it without the launch), froze no ``template_digest``,
+    recorded no ``measure_definitions`` while its results hold a host measure, holds a claim tally that recorded no
+    cut, or made a candidate call whose response named no model is its own cell, keyed by its run id: nothing recorded
+    says
     what it held fixed there, and pooling it would be a merge nothing downstream can undo. A run whose candidate made
     no model call (``served`` empty, ``served_unrecorded`` false) recorded that, and pools on its other fields.
 
     :param run: The run whose cell is wanted.
-    :ptype run: EvalRun
     :param profile: The host that re-derives a run stamped under an older identity version; ``None`` reads the
         stamp as it is.
-    :ptype profile: HostProfile | None
     :param served: The models the provider's responses named for this run's candidate calls, for the contestant the
         cell is read for: a run of several candidate models is answered differently per contestant.
-    :ptype served: Collection[str]
     :param served_unrecorded: Whether a response to one of those calls named no model.
-    :ptype served_unrecorded: bool
+    :param holds_host_measures: Whether any of the run's results holds a host measure
+        (:func:`~threetears.evals.kernel.metrics.holds_host_measure` over each ``EvalResult.host_measures``). Read
+        from what the run stored, never assumed: a run that recorded no definitions stands alone only where it is
+        true.
+    :param cuts: The cuts the run's cells were counted under (:func:`claim_cuts` over its results): part of its
+        definitions, and unrecorded where one of its cells holds a claim tally whose cut was never recorded.
     :return: The cell.
-    :rtype: PassHatKCell
     """
     if run.context_key is None:
         return PassHatKCell(recorded=False, run_id=run.id)
     shared: dict[str, Any] = {
         "template_id": run.template_id,
         "template_digest": run.template_digest,
+        # One digest of the recorded map, in any key order (a jsonb store hands the keys back in its own).
+        "measure_definitions": definitions_level(run, cuts),
         "apparatus_provenance": run.apparatus_provenance,
         "served": tuple(sorted(set(served))),
         "served_unrecorded": served_unrecorded,
     }
-    alone = run.id if run.template_digest is None or served_unrecorded else None
+    unrecorded = definitions_unrecorded(run, holds_host_measures=holds_host_measures, cuts=cuts)
+    shared["definitions_unrecorded"] = unrecorded
+    alone = run.id if run.template_digest is None or unrecorded or served_unrecorded else None
+    if remeasure_unfinished(run):
+        # Results are rewritten before the run's record is: until the pass completes, some of its values are read
+        # under one definition and some under another, and the run is no cell's.
+        return PassHatKCell(
+            recorded=True,
+            run_id=run.id,
+            unresolved=(
+                "a re-measure of it began and did not finish, so its results hold values read under two definitions; "
+                "re-measure it again to finish"
+            ),
+            **shared,
+        )
     if profile is None:
         return PassHatKCell(
             recorded=True, run_id=alone, context_key=run.context_key, identity_version=run.identity_version, **shared
@@ -917,10 +1024,8 @@ def pass_hat_k_cell_alone(cell: PassHatKCell) -> tuple[UnpooledReason, str] | No
     """Why a cell of one run pools with nothing, read off its own record.
 
     :param cell: A cell.
-    :ptype cell: PassHatKCell
     :return: ``(reason, field)``, the field being what the run did not record (``recorded``, ``template_digest``,
-        ``served``) or ``unresolved``; ``None`` for a cell that pools.
-    :rtype: tuple[UnpooledReason, str] | None
+        ``measure_definitions``, ``served``) or ``unresolved``; ``None`` for a cell that pools.
     """
     if cell.run_id is None:
         return None
@@ -930,7 +1035,9 @@ def pass_hat_k_cell_alone(cell: PassHatKCell) -> tuple[UnpooledReason, str] | No
         return "changed_context", "unresolved"
     if cell.template_digest is None:
         return "no_recorded_template", "template_digest"
-    return "no_recorded_served_model", "served"
+    if cell.served_unrecorded:
+        return "no_recorded_served_model", "served"
+    return "no_recorded_measure_definitions", "measure_definitions"
 
 
 def pass_hat_k_cell_reason(cell: PassHatKCell, other: PassHatKCell) -> tuple[UnpooledReason, str] | None:
@@ -941,11 +1048,8 @@ def pass_hat_k_cell_reason(cell: PassHatKCell, other: PassHatKCell) -> tuple[Unp
     the two differ in, so the grouping and the reason cannot disagree.
 
     :param cell: One cell.
-    :ptype cell: PassHatKCell
     :param other: The cell it is read against.
-    :ptype other: PassHatKCell
     :return: ``(reason, field)``, or ``None`` when the two are one cell.
-    :rtype: tuple[UnpooledReason, str] | None
     """
     if cell == other:
         return None
@@ -972,17 +1076,12 @@ def pool_pass_hat_k_attempts(
     one keying that produced the headline rather than re-deriving it.
 
     :param results: The pool.
-    :ptype results: Sequence[ResultView]
     :param cell_of_run: Run id → its cell, from :func:`pass_hat_k_cell`; a run absent from it is its own cell.
-    :ptype cell_of_run: Mapping[str, Hashable]
     :param catalog: Each measure the pool carries, described as the host declares it (:func:`measure_catalog_of`).
-    :ptype catalog: Mapping[str, MetricDescriptor]
     :param rubric_threshold: The 1–5 score a rubric dimension must reach to pass.
-    :ptype rubric_threshold: int
     :return: ``(attempts, n_cannot_tell)``: each ``(cell, variant_key, model, test_case_id)`` unit's scored attempts
         in result order, and the attempts left out because a judge could not tell. A unit whose every attempt was
         left out is absent.
-    :rtype: tuple[dict[tuple[Hashable, str, str, str], list[bool]], int]
     """
     cases: dict[tuple[Hashable, str, str, str], list[bool]] = {}
     n_cannot_tell = 0
@@ -1003,12 +1102,9 @@ def case_pass_hat_k(attempts: Sequence[bool], k: int) -> float | None:
     averages, public so an interval or a paired test over cases reads the same number the headline does.
 
     :param attempts: The case's scored attempts.
-    :ptype attempts: Sequence[bool]
     :param k: The depth, at least 1.
-    :ptype k: int
     :return: The estimate, or ``None`` when the case has fewer than ``k`` scored attempts — it cannot stand in
         for a depth it was not measured at.
-    :rtype: float | None
     :raises ValueError: ``k`` is below 1.
     """
     if k < 1:
@@ -1039,20 +1135,14 @@ def pool_pass_hat_k(
     contestant at a time.
 
     :param results: The pool — typically one contestant's results across runs.
-    :ptype results: Sequence[ResultView]
     :param cell_of_run: Run id → its cell, from :func:`pass_hat_k_cell`. A run absent from the map is
         its own cell, which is the direction that cannot produce a wrong merge.
-    :ptype cell_of_run: Mapping[str, Hashable]
     :param k: The depth of the headline ``pass_hat_k``. Required: a pool spans runs, whose
         ``k_iteration`` counters restart, so no depth can be read off the attempts.
-    :ptype k: int
     :param catalog: Each measure the pool carries, described as the host declares it (:func:`measure_catalog_of`).
-    :ptype catalog: Mapping[str, MetricDescriptor]
     :param rubric_threshold: The 1–5 score a rubric dimension must reach to pass.
-    :ptype rubric_threshold: int
     :return: One entry in :func:`compute_pass_hat_k`'s row shape, ``n_test_cases`` counting
         case-within-cell units.
-    :rtype: dict[str, Any]
     :raises ValueError: ``k`` is below 1.
     """
     if k < 1:
@@ -1103,11 +1193,8 @@ def percentile(sorted_values: list[float], pct: float) -> float:
     module imports says the opposite of what is true.
 
     :param sorted_values: Ascending-sorted values, at least one element.
-    :ptype sorted_values: list[float]
     :param pct: The percentile wanted, on the **0-100** scale.
-    :ptype pct: float
     :return: The rank-nearest observed value.
-    :rtype: float
     :raises ValueError: If ``pct`` is outside ``[0, 100]``, or in ``(0, 1]`` — see above.
     """
     if not 0 <= pct <= 100:
@@ -1139,9 +1226,7 @@ def median_unbiased_quantile_min_n(q: float) -> int:
     the true 95th percentile ``0.95^13 = 0.51`` of the time, the largest of 5 ``0.95^5 = 0.77`` of it.
 
     :param q: The quantile, in ``(0, 1)``.
-    :ptype q: float
     :return: The smallest ``n`` with ``1 <= h <= n``.
-    :rtype: int
     :raises ValueError: ``q`` is outside ``(0, 1)``.
     """
     if not 0.0 < q < 1.0:
@@ -1168,11 +1253,8 @@ def median_unbiased_quantile(sorted_values: Sequence[float], q: float) -> float 
     with a different name. A caller reports the maximum (or minimum) under that name instead.
 
     :param sorted_values: The observations, ascending.
-    :ptype sorted_values: Sequence[float]
     :param q: The quantile, in ``(0, 1)`` — on the [0, 1] scale, not :func:`percentile`'s 0–100.
-    :ptype q: float
     :return: The estimate, or ``None`` when the sample is too small to give one.
-    :rtype: float | None
     :raises ValueError: ``q`` is outside ``(0, 1)``.
     """
     if not 0.0 < q < 1.0:
@@ -1250,7 +1332,6 @@ def compute_latency_summary(
         model-independent), so it is the one to compare across models;
         ``mean_tool_ms`` completes the total = llm + tool decomposition
         (total also absorbs framework overhead, so the three need not sum).
-    :rtype: dict[tuple[str, str], dict[str, Any]]
     """
     grouped: dict[tuple[str, str], list[LatencyView]] = {}
     for r in results:
@@ -1340,7 +1421,6 @@ def compute_async_delivery_summary(
         "async_delivery_mean_elapsed_ms", "async_delivery_median_elapsed_ms", "async_delivery_p95_elapsed_ms",
         "async_delivery_elapsed_n"}}``, a group present only when one of its results watched for background
         work, the duration keys absent when no real delivery measured one and the tail absent below 13.
-    :rtype: dict[tuple[str, str], dict[str, Any]]
     """
     grouped: dict[tuple[str, str], list[AsyncDelivery]] = {}
     for r in results:
@@ -1443,13 +1523,11 @@ def compute_cost_summary(
         "n_results"}}``. The program pair is absent when no result in the group was priced,
         and the three prod keys absent together when none measured a production-replicating
         cost. ``n_cost_usd`` and ``n_results`` are always present.
-    :rtype: dict[tuple[str, str], dict[str, Any]]
     """
     grouped: dict[tuple[str, str], list[tuple[float | None, float | None]]] = {}
     for r in results:
-        # What the canonical resolution (`resolve_result_usage`) reads, so this aggregate answers "does this result
-        # have a prod cost" the same way the single-result surfaces do: the result's own rows on every arm, and the
-        # substituted deliveries it counts. Read off the result itself, so a compact reading answers alike.
+        # Whether this result has a prod cost is read off the result's own rows on every arm, and the substituted
+        # deliveries it counts. Read off the result itself, so a compact reading answers alike.
         prod = (
             production_replicating_cost(
                 r.usage,
@@ -1537,7 +1615,6 @@ def compute_dimension_summary(
         is a float, ``min_score`` / ``max_score`` are ints. ``n`` counts the
         scores that survived the exclusion above, so it is comparable with
         pass^k's ``n_test_cases`` rather than with the group's raw result count.
-    :rtype: dict[tuple[str, str, str], dict[str, Any]]
     """
     grouped: dict[tuple[str, str, str], list[int]] = {}
     scales: dict[tuple[str, str, str], set[str]] = {}
@@ -1608,7 +1685,6 @@ def _group_case_composites(
     :return: ``{(model, run_id): {"has_rubric": bool, "per_case": {tc_id: float}, "basis": CompositeBasis | None}}``
         — ``basis`` is what the group's composites were meaned over (:func:`pool_composite_bases`), None when
         the group has no composite.
-    :rtype: dict[tuple[str, str], dict[str, Any]]
     """
     raw: dict[tuple[str, str], dict[str, list[float | None]]] = {}
     has_rubric: dict[tuple[str, str], bool] = {}
@@ -1658,7 +1734,6 @@ def compute_composite_summary(
         ``n_cases`` is the number of cases contributing to the composite (0 when
         undefined); ``composite_basis`` is the :class:`CompositeBasis` as a dict
         (``dimensions``, ``bases``, ``ragged``), ``None`` exactly when ``mean_composite`` is.
-    :rtype: dict[tuple[str, str], dict[str, Any]]
     """
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for key, info in _group_case_composites(results).items():
@@ -1685,7 +1760,6 @@ def compute_per_case_composites(
     for a paired significance test. Goal-only groups contribute nothing.
 
     :return: ``{(model, run_id, test_case_id): composite}``.
-    :rtype: dict[tuple[str, str, str], float]
     """
     out: dict[tuple[str, str, str], float] = {}
     for (model, run_id), info in _group_case_composites(results).items():
@@ -1701,6 +1775,13 @@ __all__ = [
     "capability_scores",
     "composite_basis",
     "compute_async_delivery_summary",
+    "ClaimCuts",
+    "cut_unrecorded",
+    "ordered_cuts",
+    "claim_cuts",
+    "definitions_level",
+    "definitions_unrecorded",
+    "remeasure_unfinished",
     "compute_composite_summary",
     "compute_cost_summary",
     "compute_dimension_summary",

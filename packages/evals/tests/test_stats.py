@@ -8,6 +8,7 @@ values computed with scipy: ``2 * scipy.stats.t.sf(abs(t), df)``.
 from __future__ import annotations
 
 import math
+import random
 from fractions import Fraction
 from typing import Any
 
@@ -23,9 +24,11 @@ from threetears.evals.analysis.stats import (
     bounded_separation_p,
     composite_significance,
     difference_interval,
+    hedges_j,
     level_difference,
     paired_change,
     separation_p,
+    SeparationTest,
     separation_test,
     standard_error_of_mean,
     t_critical_two_sided,
@@ -217,6 +220,41 @@ class TestCompositeSignificance:
         """B worse than A → negative Hedges' g."""
         d, _sig, _p = composite_significance([0.70, 0.80, 0.75, 0.90], [0.20, 0.30, 0.25, 0.28], paired=False)
         assert d is not None and d < 0
+
+
+#: Hedges' J(df), exact to 25 figures, at small, switch-point, medium and large df. Computed once, without mpmath (the
+#: project carries none), from the exact recurrence in decimal at 60 digits: J(df) = R(df)/sqrt(df/2), where
+#: R(df + 2) = R(df) * df/(df - 1), R(2) = 1/sqrt(pi) and R(3) = sqrt(pi)/2, so each step multiplies by an exact
+#: rational and the carried error stays near 1e-55. J(2) = 1/sqrt(pi) and J(4) = sqrt(2/pi) check it by hand.
+_HEDGES_J_EXACT = (
+    (2, "0.5641895835477562869480795"),
+    (3, "0.7236012545582676593630146"),
+    (4, "0.7978845608028653558798921"),
+    (9, "0.9138748917925522665057478"),
+    (24, "0.9683652334477146102385769"),
+    (55, "0.9862909029635033379828064"),
+    (99, "0.9924018511144228601736083"),
+    (100, "0.9924780549814448666007874"),
+    (101, "0.9925527454874618793529854"),
+    (128, "0.9941272401409856139277397"),
+    (1000, "0.9992497811797163675181016"),
+    (10000, "0.9999249978124296903814489"),
+    (1000000, "0.9999992499997812499296875"),
+)
+
+
+class TestHedgesJ:
+    """The small-sample factor is accurate to a few ULP at every df, either side of where its two forms meet."""
+
+    @pytest.mark.parametrize(("df", "exact"), _HEDGES_J_EXACT)
+    def test_it_is_within_a_few_ulp_of_the_exact_value(self, df: int, exact: str) -> None:
+        j = hedges_j(df)
+        assert j is not None
+        assert abs(Fraction(j) - Fraction(exact)) <= 3 * Fraction(math.ulp(float(exact))), (j, exact)
+
+    def test_below_two_degrees_of_freedom_there_is_no_factor(self) -> None:
+        assert hedges_j(1) is None
+        assert hedges_j(0) is None
 
 
 class TestPairedChange:
@@ -485,6 +523,64 @@ class TestPairedChange:
 
         assert (verdict.label, verdict.p_value, verdict.significant) == ("not_separated", None, False)
         assert verdict.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE
+
+    def test_a_shift_whose_floats_round_differently_is_still_one_amount(self) -> None:
+        """Twelve cases at ``0.01 + 0.0001i`` moved to ``0.05 + 0.0001i``: every case moved by 0.04.
+
+        The sums round, so the shortest decimals of the floats differ (``0.050100000000000006``), and their exact
+        differences come out 6e-18 apart. That is rounding of the operands, not a spread: read as one, the t-test
+        called it separated at p = 8e-177.
+        """
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [0.05 + 0.0001 * i for i in range(12)]
+        verdict = paired_change(
+            baseline, current, min_absolute_change=0.0, min_relative_change=0.0, higher_is_better=False
+        )
+
+        assert (verdict.label, verdict.p_value, verdict.significant) == ("not_separated", None, False)
+        assert verdict.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE
+
+    def test_a_small_spread_well_past_rounding_is_tested_as_a_spread(self) -> None:
+        """The same shift with one case moved a millionth more: a real spread, however small, reads by the t-test."""
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [0.05 + 0.0001 * i for i in range(12)]
+        current[5] += 1e-6
+        verdict = paired_change(
+            baseline, current, min_absolute_change=0.0, min_relative_change=0.0, higher_is_better=False
+        )
+
+        assert verdict.not_separated_reason is None
+        assert verdict.p_value is not None
+
+    def test_a_spread_of_sixteen_units_in_the_last_place_is_a_spread(self) -> None:
+        """The tolerance is a few units of rounding, never more: one case moved sixteen units past the rest reads as a
+        spread, so a looser tolerance would fail here."""
+        baseline = [0.01 + 0.0001 * i for i in range(12)]
+        current = [x + 0.04 for x in baseline]
+        current[5] += 16 * math.ulp(max(current))
+
+        assert separation_test(baseline, current, paired=True).refusal is None
+
+    def test_a_uniform_move_of_per_case_means_over_repeats_is_one_amount(self) -> None:
+        """Per-case means over several repeats, each repeat moved by one amount and each mean taken with a correctly
+        rounded sum, as the history takes them: seeded draws of 12 cases at 3 to 12 repeats all read the move as one
+        amount, so a tolerance tighter than their rounding would fail here."""
+        rng = random.Random(7)
+        for _ in range(200):
+            repeats = rng.choice((3, 5, 8, 12))
+            shift = rng.choice((0.04, 0.1, 0.003, 1.7))
+            before = [[rng.uniform(0.001, 2.0) for _ in range(repeats)] for _ in range(12)]
+            after = [[value + shift for value in case] for case in before]
+            test = separation_test(
+                [math.fsum(case) / repeats for case in before],
+                [math.fsum(case) / repeats for case in after],
+                paired=True,
+            )
+            assert test.refusal == UNIFORM_MOVE_NEEDS_RANGE, (repeats, shift)
+
+    def test_values_equal_but_for_rounding_read_identical(self) -> None:
+        """``0.1 + 0.2`` against ``0.3`` on every case: no move at all, so p is 1, not a uniform move."""
+        assert separation_test([0.1 + 0.2] * 4, [0.3] * 4, paired=True) == SeparationTest(1.0, "identical")
 
     def test_misaligned_samples_are_a_pairing_bug_not_missing_data(self) -> None:
         with pytest.raises(ValueError, match="aligned"):

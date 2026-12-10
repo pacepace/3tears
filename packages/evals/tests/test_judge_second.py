@@ -27,6 +27,8 @@ Mutations that turn this file red (each made in a scratch copy, the file restore
 from __future__ import annotations
 
 import json
+import math
+import random
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -58,10 +60,10 @@ from threetears.evals.run import (
     SECOND_JUDGE_JOB,
     EvalSecondJudgePass,
     SecondJudgeReport,
-    estimate_second_judge,
     run_job_work,
     second_judge_work,
 )
+from threetears.evals.run.judge_second import estimate_second_judge
 from threetears.evals.run.judge import JUDGE_CALL_ATTEMPTS, JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService
 from threetears.evals.run.launch import build_judge_service
@@ -73,6 +75,7 @@ from packages.evals.tests.factories import make_eval_run, make_campaign
 from threetears.evals.schema.completion import StopReason
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.random_watch import random_calls
 
 _SCOPE = "scope-second"
 _KIND = "second-probe"
@@ -302,6 +305,27 @@ class TestASecondJudgeOnHalfTheResults:
             for judging in result.judge_seconds:
                 assert (judging.pass_id, judging.sample_fraction, judging.sample_seed) == (first.pass_id, 0.5, 7)
         assert {result.id for result in off_loop(_results, host, run_id) if result.judge_seconds} == set(first.sampled)
+
+    async def test_the_sample_reads_nothing_but_its_seed_and_draws_what_random_drew(self) -> None:
+        """No call on ``random.Random`` (a result cache counts one as an entropy read, seeded or not), and the share
+        drawn is the one ``random.Random(seed).sample`` drew over the sorted judged results, so no pass moves."""
+        judges = _Judges(first=_ScriptedJudge(_FIRST), second=_ScriptedJudge(_SECOND))
+        host, run_id = await _judged_run(judges)
+
+        with random_calls() as calls:
+            report = await estimate_second_judge(
+                host,
+                run_id,
+                _SCOPE,
+                judge=SecondJudge(model=_SECOND),
+                out_of_run_cap_usd=10.0,
+                sample_fraction=0.5,
+                seed=7,
+            )
+
+        assert calls == []
+        judged = sorted(result.id for result in off_loop(_results, host, run_id) if result.judge_scores())
+        assert list(report.sampled) == sorted(random.Random(7).sample(judged, math.ceil(0.5 * len(judged))))
 
     async def test_an_undefined_kappa_says_why_and_is_never_zero(self) -> None:
         judges = _Judges(first=_ScriptedJudge(_FIRST, constant=4), second=_ScriptedJudge(_SECOND, constant=4))

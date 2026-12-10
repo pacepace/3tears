@@ -155,6 +155,8 @@ fi
 # The test files: every git-tracked .py under a package's tests/ (and the repository's own tests/
 # for the whole run). packages/scrape/sidecar is a separate deployable with its own venv and CI
 # (see the pytest addopts in pyproject.toml), so its tests are not this workspace's.
+# packages/evals/onramp/apps holds the apps an eval hands an agent, copied as they are into each trial: annotating them would
+# change the trial, so they are not checked.
 if [ "$PART" != src ]; then
     if [ -n "$PACKAGE" ]; then
         TEST_DIRS=("packages/$PACKAGE/tests")
@@ -162,7 +164,7 @@ if [ "$PART" != src ]; then
         TEST_DIRS=(tests)
         while IFS= read -r dir; do
             TEST_DIRS+=("$dir")
-        done < <(git ls-files 'packages/*/tests/*.py' | grep -v '^packages/scrape/sidecar/' \
+        done < <(git ls-files 'packages/*/tests/*.py' | grep -vE '^packages/(scrape/sidecar|evals/onramp/apps)/' \
             | sed -E 's#^(.*/tests)/.*#\1#' | sort -u)
     fi
     ROOT_FILES=()
@@ -170,7 +172,7 @@ if [ "$PART" != src ]; then
         files=()
         while IFS= read -r file; do
             files+=("$file")
-        done < <(git ls-files "$dir/*.py" | grep -v '^packages/scrape/sidecar/')
+        done < <(git ls-files "$dir/*.py" | grep -vE '^packages/(scrape/sidecar|evals/onramp/apps)/')
         [ ${#files[@]} -eq 0 ] && continue
         if [[ "$dir" =~ ^[A-Za-z_][A-Za-z0-9_/]*$ ]]; then
             ROOT_FILES+=("${files[@]}")
