@@ -266,7 +266,13 @@ async def main() -> None:
 - Each worker exits within a second or so of the serving process dying (a SIGKILL, an OOM kill), and the server after
   its last worker.
 - At most `workers` jobs run at once; the rest wait their turn. `run(..., reader=True)` marks a job a client waits
-  on: it takes the next free worker ahead of every background job waiting, first come first served within each.
+  on: it takes the next free worker ahead of every background job waiting. A whole rewrite (a reset's rewrite of every
+  file cut) submits its jobs under `with job_kind(JobKind.REWRITE):`, so they wait while any ordinary background job
+  (a live load's) waits; with none waiting, every worker serves them. First come first served within each; a running
+  job is never stopped. The kind is a context variable read as `run` is awaited, so it reaches jobs submitted by code
+  called inside the block (3tears' moved-keys and moved-rows jobs) and by tasks started inside it; a thread entered
+  through `loop.run_in_executor` does not carry it. `pool.waiting` and the gauge
+  `threetears_shared_arrow_jobs_waiting` (`pool`, `kind`: `reader`, `background`, `rewrite`) count the jobs waiting.
 - `run` leases the version current when a worker is free for the job (or `read="v1"` for a named one, `read=False`
   for none) and holds it until the worker is done with it, even if the caller stops waiting. A newer version
   published meanwhile does not disturb the job.

@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a whole rewrite's pool jobs wait behind ordinary background jobs
+
+**Added** (cobalt dev: after a reset, a copy's whole rewrite of its file cuts and the live loads shared the pod's two
+workers first come first served; the rewrite finished 4 of about 21 sets in 26 minutes under load, 316.7 s alone,
+while the loads queued behind its jobs). `SharedArrowPool` serves waiting jobs readers first, then ordinary background
+jobs, then a rewrite's, each oldest first. A job submitted under `job_kind(JobKind.REWRITE)` (a context manager in
+`threetears.core.shared_arrow`) is a rewrite's; every other job is ordinary, as before. A running job is never stopped,
+no worker is held back (with nothing else waiting, every worker serves the rewrite), and no worker or memory is added.
+New diagnostic `SharedArrowPool.waiting` and gauge `threetears_shared_arrow_jobs_waiting` (`pool`, `kind`).
+
+**Consumers:** wrap a reset's whole rewrite in `with job_kind(JobKind.REWRITE):`; nothing else changes.
+
 ### core: a write's statement stamp reaches only its own record, whatever context its advance runs in
 
 **Fixed** (cobalt dev hub, 2026-12-10: the log keeper flagged 21 `nats_pod_connections` records written by pods on

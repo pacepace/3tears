@@ -61,7 +61,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.process_workers import ProcessWorkers
-from threetears.core.shared_arrow import SharedArrowPool, SharedArrowStore
+from threetears.core.shared_arrow import JobKind, SharedArrowPool, SharedArrowStore, _Turns, job_kind
 
 from packages.core.tests.durable_support import ConnOnlyPool
 from packages.core.tests.unit.collections.moved_keys_world import (
@@ -235,6 +235,35 @@ async def test_several_commits_coalesce_to_distinct_keys(
         assert rows is not None and rows.num_rows == 3
     finally:
         _close(moved)
+
+
+async def test_the_moved_keys_job_takes_the_kind_its_caller_set_and_is_ordinary_otherwise(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if 3tears' own moved-keys job, submitted with no kind of its own, does not take the kind its caller set
+    (``job_kind``): a reset's whole rewrite then competes with the live loads for the workers again. Outside the
+    block, the job is ordinary."""
+    asked: list[tuple[bool, JobKind]] = []
+    ask = _Turns.ask
+
+    def recording(turns: _Turns, reader: bool, kind: JobKind = JobKind.BACKGROUND) -> Any:
+        # each turn the pool's run asks for, as it asked
+        asked.append((reader, kind))
+        return ask(turns, reader, kind)
+
+    monkeypatch.setattr(_Turns, "ask", recording)
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1)]), "v1-a"))
+    with job_kind(JobKind.REWRITE):
+        rewrite = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start})
+    _close(rewrite)
+    ordinary = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, fold=False)
+    _close(ordinary)
+
+    assert rewrite.files_read == 1 and ordinary.files_read == 1, "each read ran its job"
+    assert asked == [(False, JobKind.REWRITE), (False, JobKind.BACKGROUND)]
 
 
 async def test_a_file_keyed_otherwise_than_its_table_is_refused_as_a_key_mismatch_with_its_keys(
