@@ -1,0 +1,100 @@
+---
+artifact: build-plan
+version: 1
+scope: evals-report-takeaway
+branch: evals/report-takeaway
+base: evals/main
+partition: "Chunks 01 and 02 in parallel, one Opus builder each in an isolated worktree; I integrate on evals/report-takeaway, run Chunk 03 myself, and review. Chunk 04 waits on the owner's read of Chunk 03."
+last_validated: 2026-12-10
+---
+
+## Goals
+
+**Level:** Proceed, citing the owner's rulings of 2026-12-10 (night) and (night, later) in `.prawduct/owner-rulings.md`,
+and the governing section they produced, `information-architecture.md` §3.4 "The first screen's words: the most
+important takeaway".
+
+**Problem:** The headline has had no governing rule for what it says. The code page's lead grew one ruling at a time
+in `report/verdict.py`, and the analyst's skill and editor have drifted toward checklists (`writing.md`'s bolded
+rules, the editor's static rubric). The owner: the eval system should "focus on helping the model present the most
+useful report to the user, not a report that checks some static list of boxes."
+
+**Success:**
+- The analyst skill frames the headline as the single most important takeaway for the reader's decision, chosen and
+  worded by the model's judgment, with cost free to lead when it matters. Its hard rules are §3.4's truth lines
+  (T1 to T5) only; every other rule reads as a consideration with its reason, which the writer may depart from when
+  the reader is better served.
+- The editor's first rubric item is "Most important takeaway: does the page lead with what matters most to this
+  reader, and is it true?"; the 11-of-14 pass bar is unchanged.
+- Where a campaign has a finished analyst report over its current evidence, the code-written page leads with that
+  report's headline, and code's verdict line follows as the plain facts.
+- `report/verdict.py` states that code ranks nothing by importance and changes only to keep its sentences true.
+- The owner has read real pages written under the old and new skill on the same campaigns before the new skill ships.
+
+**Out of scope:** the editor's pass bar and scoring scheme (revisited after Chunk 03, by the owner); the reporter
+(code-only) page's own wording rules beyond the docstring; any new ranking rule in code; stored-schema changes (if one
+proves needed, stop and say so: a schema minor is shipped once Discodon pins a commit writing it, learnings/core.md).
+
+**Decisions:**
+- [DECISION (inferred, 2026-12-10): the new skill is built as a candidate skill directory first
+  (`tests/fixtures/writer_cases/candidates/most-important-takeaway/`), measured against the shipped skill with
+  `writer_acceptance --candidate-skill`, and promoted into the shipped skill only after the owner reads the pages
+  (Chunk 04). It starts from the shipped skill, not from the `headline-answers` candidate, whose rules (a 25-word
+  headline that answers the declared question) are the recipe the owner ruled against | reversible]
+- [DECISION (inferred): the code page shows the analyst's headline only from a finished report (`stored`, no draft
+  banner) written over the campaign's current evidence. A draft or a report over earlier evidence does not lead;
+  code's line leads, as today. A headline over evidence that has since moved could state a takeaway the page's own
+  tables no longer support (T2) | reversible | user can veto]
+- [DECISION (inferred): the judge of the before-and-after run is the harness's scoring and pairwise judge as run 5
+  ran it; its spend counts against the $40 cap. If it cannot run on a promo-credit Anthropic key, the OpenRouter
+  judge is used as run 5 did (owner: "openrouter and all", 2026-11-09) and the readout says so | reversible]
+
+## Chunks
+
+### Chunk 01: the candidate skill, most-important-takeaway
+- **Delivers:** `packages/evals/tests/fixtures/writer_cases/candidates/most-important-takeaway/`, a copy of the shipped
+  analyst skill (`packages/evals/src/threetears/evals/analysis/analyst/skill/`) with:
+  - `SKILL.md`: the `headline` row and the opening reframed to the most important takeaway for the reader; cost may
+    lead; "Code computes and verifies; you judge" kept.
+  - `principles.md` "What a report is for": the purpose in §3.4's terms, with what the judgment weighs.
+  - `writing.md`: the truth lines (T1 to T5: figure keys, nothing stronger than the evidence, signs agree with words,
+    a reversing caveat travels with the takeaway, arms named as the reader knows them) stay hard; every other rule
+    becomes a consideration with its reason. "Headlines and claims are findings" reframed to the takeaway.
+  - `stories.md` and exemplars: headline examples that show judgment (including a cost-led headline), each with why
+    it served its reader; no example that teaches a fixed template.
+  - `editor.md`: item 1 renamed "Most important takeaway" with its definition; the review opens on the question
+    "is this the most useful takeaway for this reader, and is it true?"; the 11-of-14 bar and the must-fix list kept.
+  - `README.md`: the candidate's record in the `headline-answers` README's form (files changed, rules, digests).
+- **Acceptance:** the candidate loads (`writer_acceptance --dry --candidate-skill <dir>` completes);
+  `test_candidate_skills.py` passes. No file under `src/` changes.
+- **Refs:** §3.4; `candidates/headline-answers/README.md` (the form); owner rulings 2026-12-10 (night).
+- **Verification:** `./scripts/test.sh packages/evals/tests/test_candidate_skills.py` and the dry run.
+- **Critic mode:** chunk.
+
+### Chunk 02: one headline per campaign on the code page
+- **Delivers:** where the campaign has a finished analyst report over its current evidence, the code-written campaign
+  page leads with that report's headline (marked as the analyst's), and code's verdict line follows as the plain facts;
+  otherwise the page is unchanged. `report/verdict.py`'s module docstring states §3.4's code paragraph (code ranks
+  nothing by importance; it changes only to keep its sentences true) in place of the "most important conclusion"
+  framing. `docs/reading-reports.md` describes the page as it now reads. A changelog fragment with a Hosts line
+  (a rendered-page change Discodon's tests may pin).
+- **Acceptance:** tests at the cheapest level that observes each: finished-and-current leads with the analyst's
+  headline; a draft, a report over earlier evidence, and no report each leave today's page as it is.
+- **Refs:** §3.4; `report/build.py` (the listing already prints a report document's headline beside code's lines);
+  ruling 2026-12-10 (night, later) (1).
+- **Verification:** the touched test files only, plus `test_public_api_has_a_caller` if a public name moves.
+- **Critic mode:** chunk.
+
+### Chunk 03: before and after, live
+- **Delivers:** one live `writer_acceptance --candidate-skill` run, shipped skill vs the candidate, on 8 held-out
+  writer cases, hard cap $40, on the promo-credit Anthropic keys; the readout, plus the old and new page of each case
+  side by side for the owner.
+- **Acceptance:** spend at or under $40; every case has both pages or the readout says why not; the owner has the
+  side-by-side.
+- **Refs:** ruling 2026-12-10 (night, later) (3); `writer_acceptance.py`.
+- **Critic mode:** none (no code).
+
+### Chunk 04: promote (waits on the owner's read of Chunk 03)
+- **Delivers:** the candidate's files become the shipped skill; tests naming the first rubric item move to
+  "Most important takeaway"; the shipped digests recorded; changelog fragment.
+- **Critic mode:** final, then cumulative before any PR.
