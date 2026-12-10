@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import sqlalchemy as sa
+from prometheus_client import REGISTRY
 from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.generation import advance_for_write
@@ -440,6 +441,63 @@ async def test_the_scrub_reports_a_record_of_a_table_a_restore_cannot_read_back(
     scrubbed = (await keeper.run_pass()).scrub
 
     assert scrubbed.checked == 2 and scrubbed.missing == 1, scrubbed
+
+
+#: a stamped table of a second schema of the database, the hub's audit table's shape (its records name it qualified)
+_AUDIT = TableSchema(
+    name="audit_events",
+    primary_key="id",
+    columns=[Column("id", STRING_TYPE), Column("customer_id", UUID_TYPE, nullable=True)],
+    tenancy=tenant_column("customer_id"),
+    row_epoch=ROW_STAMPED,
+    l1_eviction=Declared(Policy.EVICTABLE, "a test's audit table"),
+)
+
+
+def _missing(table: str) -> float:
+    return REGISTRY.get_sample_value("threetears_change_notes_missing_total", {"table": table}) or 0.0
+
+
+async def test_the_scrub_judges_a_record_s_table_by_its_schema_and_name() -> None:
+    """Flips if the scrub reports a record of a table declared for restore in a second schema (cobalt dev 2026-12-10:
+    ``aibots_audit.audit_events``, declared stamped, reported on every scrub because the catalog names it bare), or
+    lets a declaration in one schema excuse a record of the same name in another: ``platform_audit.audit_events``, and
+    a bare ``audit_events`` of the keeper's own schema, are still reported."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database=_RING)
+    incarnation = await source.start_log()
+    now = datetime.now(UTC)
+    pool = _Pool(incarnation, now, [{"log_incarnation": incarnation, "seq": 0, "at": now, "id": 1}])
+    declared = _declaration(_AUDIT)
+    catalog = pool.fetch
+
+    async def fetch(query: str, *args: Any) -> list[Any]:
+        if "pg_description" in query:
+            return [
+                {
+                    "table_schema": "aibots_audit",
+                    "table_name": "audit_events",
+                    "declared": declared,
+                    "run_markers": False,
+                }
+            ]
+        return await catalog(query, *args)
+
+    pool.fetch = fetch  # type: ignore[method-assign]
+    tables = ("aibots_audit.audit_events", "platform_audit.audit_events", "audit_events")
+    for table in tables:
+        await source.advance_with_change(table, [ChangedRow(ids=["a"])])
+    keeper = _keeper(pool, source, scrub_every=timedelta(0))
+    before = {table: _missing(table) for table in tables}
+
+    await keeper.run_pass()  # the first pass's scrub takes the head the next one checks up to
+    scrubbed = (await keeper.run_pass()).scrub
+
+    reported = {table: _missing(table) - before[table] for table in tables}
+    assert scrubbed.checked == 3 and scrubbed.missing == 2, scrubbed
+    assert reported == {"aibots_audit.audit_events": 0, "platform_audit.audit_events": 1, "audit_events": 1}, (
+        "the declared schema's record is read back; the other schema's and the keeper schema's bare one are not"
+    )
 
 
 async def test_a_keeper_beside_puts_its_own_tables_back_into_the_owner_s_restore() -> None:
