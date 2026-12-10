@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: `WriterDrops` notes a load committed in several requests once; `WriterDrops.remembering`
+
+**Fixed** (reports' backfill, 2026-12-09: a decision's worker killed past 7 GiB). The store tells
+`WriterDrops.committed` at each of a load's commits (`load_files(on_commit=)`: about 20 requests a large load), and each
+call kept the load's whole remembered table and drops under its own token: the note held, and every later decision was
+handed, one copy a request (3,276,624 noted rows for a load remembering 136,526, in 24 requests). Now a load's tables
+and drops live under its newest token noted so far only, moved there from the token before; its other tokens keep their
+scopes and any removal noted at them, so the note still lets the load go only once the copy passes each. A request told
+out of order (older than the token holding the load) adds its scopes alone. What a decision decides is unchanged: each
+token held the same table, so the copies after the first added nothing new to the overlay. `DropCounts.noted_units` and
+the `threetears_writer_drops_noted_rows` gauge fall to one load's rows.
+
+**New** `WriterDrops.remembering`: the scopes of the loads whose remembered rows the note holds (as the last `ready` or
+`name` pruned it). A caller that leaves out a scope its own earlier load of is still noted, until the copy applies that
+load, keeps the note to about one load across back-to-back loads.
+
+**Consumers (reports) must act:** nothing to change for the fix; the LSF pull uses `remembering` to leave out a state
+whose earlier load its copy has not applied (`CountyDrops.still_noted`, `LsfPull._unready`).
+
 ### core: the file-set keys' prefixes are the caller's, always given; `FakeKvBucket` can stand for a pod's grant
 
 **Changed** (a real pod, 2026-12-09). `settle_set` and `update_set` defaulted `failed_prefix` to the bare

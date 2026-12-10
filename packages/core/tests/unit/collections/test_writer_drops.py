@@ -1153,3 +1153,101 @@ async def test_a_product_decision_beside_a_night_costs_the_change_not_the_table(
     assert large.counts.held_rows_read + large.counts.unit_rows_read < state.num_rows, "never the state's rows whole"
     night.committed(large, "inc:3")
     assert _noted_rows() == large.remembered["units"].num_rows + len(expected), "the note holds the write's rows alone"
+
+
+# -- a load committing in several requests is noted once ----------------------------------------------------------------
+
+_RUN_1_RACES = _races(1, "2026-11-03T20:00:00Z", "r", "s")
+
+
+async def test_a_load_committed_in_several_requests_is_noted_once(world: _World) -> None:
+    """Flips if a load the store tells at each of its four requests' commits is kept, or handed to the next decision,
+    once a request: the note holds the load's two remembered units and its one drop once (not four times), the next
+    decision counts two noted units (not eight) and names what it named with the load noted at one token, and every
+    request's token stays noted, so the copy must pass each. The backfill's memory kill (2026-12-09): 24 requests a
+    load, 3,276,624 noted rows for a load remembering 136,526."""
+    await world.apply(_RUN_1_RACES)
+    writer = _deciding(world, _Head("inc:3"))
+    first = await _named(writer, world, _A, "inc:3")
+    for token in ("inc:4", "inc:5", "inc:6", "inc:7"):
+        writer.committed(first, token)
+    assert writer.noted == ("inc:4", "inc:5", "inc:6", "inc:7")
+    assert _noted_rows() == 2 + 1, "the load's units and its drop, once"
+    assert writer.remembering == {"state:GA"}
+    named = await _named(writer, world, _B, "inc:3")
+    assert named.counts.noted_units == 2
+    assert _runs(named) == [("GA", 2)]
+    # the built-in decision: the same, its one remembered table the load's held units
+    built_in = _writer(world, _Head("inc:3"))
+    loaded = await _named(built_in, world, _rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), "inc:3")
+    for token in ("inc:4", "inc:5", "inc:6"):
+        built_in.committed(loaded, token)
+    after = await _named(built_in, world, _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T22:00:00Z")), "inc:3")
+    assert after.counts.noted_units == 1
+    assert _units(after) == [("GA", 2, "r")]
+
+
+async def test_a_copy_applying_a_loads_requests_one_by_one_lets_each_go_and_decides_exactly(world: _World) -> None:
+    """Flips if, while the copy applies a two-request load one request at a time, the note lets a request's token go
+    before the copy passes it, keeps one it passed, or a decision made between differs from a caught-up writer's (run
+    2 let go by run 3: every race of it newer); or if a writer restarted between the requests is ready before its copy
+    holds the whole load. The load's rows: race r at its first request, race s and the drop of run 1 at its last."""
+    await world.apply(_RUN_1_RACES)
+    writer = _deciding(world, _Head("inc:3"))
+    first = await _named(writer, world, _A, "inc:3")
+    assert _runs(first) == [("GA", 1)]
+    writer.committed(first, "inc:4")
+    writer.committed(first, "inc:5")
+    assert _runs(await _named(writer, world, _B, "inc:3")) == [("GA", 2)]
+    await world.apply(_A.slice(0, 1))
+    between = await _named(writer, world, _B, "inc:4")
+    assert writer.noted == ("inc:5",), "the first request's token goes as the copy passes it; the load's stays"
+    assert between.counts.noted_units == 2 and _runs(between) == [("GA", 2)]
+    restarted = _deciding(world, _Head("inc:5"))
+    with world.at("inc:4") as copy:
+        assert await restarted.ready(copy, {"state:GA"}) == frozenset(), "a restart waits for the load's last request"
+    await world.apply(_A.slice(1, 1))
+    await world.drop(_RUN_1_RACES)
+    applied = await _named(writer, world, _B, "inc:5")
+    assert not writer.noted and not writer.remembering and _noted_rows() == 0
+    assert applied.counts.noted_units == 0
+    caught_up = await _named(restarted, world, _B, "inc:5")
+    assert _runs(applied) == _runs(caught_up) == [("GA", 2)]
+
+
+async def test_a_request_told_out_of_order_keeps_the_load_at_the_newest_token(world: _World) -> None:
+    """Flips if a load's later request told before an earlier one (requests side by side) leaves the load at the
+    earlier token, where the copy passing it would let the load go before the copy holds it; or if a load whose noted
+    token the copy already passed is not noted whole again at a later request."""
+    await world.apply(_RUN_1_RACES)
+    writer = _deciding(world, _Head("inc:3"))
+    first = await _named(writer, world, _A, "inc:3")
+    writer.committed(first, "inc:5")
+    writer.committed(first, "inc:4")
+    assert _noted_rows() == 3
+    await world.apply(_A.slice(0, 1))
+    held = await _named(writer, world, _B, "inc:4")
+    assert writer.noted == ("inc:5",) and held.counts.noted_units == 2
+    again = _deciding(world, _Head("inc:4"))
+    loaded = await _named(again, world, _A, "inc:4")
+    again.committed(loaded, "inc:5")
+    with world.at("inc:5") as copy:
+        assert await again.ready(copy, {"state:GA"}) == {"state:GA"}
+    assert not again.noted, "the copy passed the token holding the load"
+    again.committed(loaded, "inc:6")
+    assert again.noted == ("inc:6",) and _noted_rows() == 3, "a later request notes the load whole once more"
+
+
+async def test_a_loads_removal_at_its_first_request_applies_before_its_rows_at_its_last(world: _World) -> None:
+    """Flips if the load's own removal, noted at its first request's token, is dropped when the load moves to its
+    last, or applies after the rows: a replaced run 2 written again outranks run 3 and stays held."""
+    await world.apply(_rows(_RUN_1, _RUN_2))
+    writer = _writer(world, _Head("inc:3"))
+    replaced = await _named(writer, world, _rows(_RUN_2, geo=1), "inc:3")
+    writer.committed(replaced, "inc:4")
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 2, "office_key": "r"}])
+    writer.committed(replaced, "inc:5")
+    named = await _named(writer, world, _rows(_RUN_3, geo=5), "inc:3")
+    assert _units(named) == [("GA", 3, "r")]
+    assert named.counts.noted_units == 1 and named.counts.removed_units == 1
+    assert writer.noted == ("inc:4", "inc:5")
