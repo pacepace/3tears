@@ -87,6 +87,7 @@ from threetears.core.collections.cut_updates import (
     ComputedTables,
     FullBelowSetError,
     CutUpdate,
+    CutWrite,
     SetUpdate,
     UpdatePass,
     VersionChoice,
@@ -759,6 +760,71 @@ async def test_of_two_callers_for_one_cut_one_writes_and_the_other_reads_nothing
     assert skipped_by.calls == 0, "the caller without the claim read the listing or wrote"
     assert made_by.calls > 0
     assert len(_files(volume, "VA", "d")) == 1
+
+
+class _OvertakenWriter(_CountingWriter):
+    """the writer of a replica whose claim was taken over mid-version: just before its own write, the first writer
+    (its lease lost, its work not cancelled yet) lists the very version this one is about to write, at its own copy's
+    positions. Run once."""
+
+    def __init__(self, volume: _Volume, first: Callable[[], Awaitable[CutWrite]]) -> None:
+        super().__init__(volume.root, workers=volume.writing, handoff=volume.store)
+        self.first = first
+        self.firsts: list[CutWrite] = []
+
+    async def write_version(self, *args: Any, **kwargs: Any) -> FileSetVersion:
+        if not self.firsts:
+            self.firsts.append(await self.first())
+        return await super().write_version(*args, **kwargs)
+
+
+@pytest.mark.parametrize("first_ahead", [True, False], ids=["first-past-this-copy", "first-behind-this-copy"])
+async def test_a_delta_another_replica_listed_at_the_same_version_is_taken_over_only_at_or_past_this_copy(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    night_parts: dict[str, pa.Table],
+    first_ahead: bool,
+) -> None:
+    """Flips if a delta's claim cannot tell another replica's listing of the very version it wrote from a failed
+    advance (``cut_claims.ListedAt``, as a full's takeover does): two replicas write one cut's next delta at one
+    version, the first (its claim taken over mid-version) listing it first at its own copy's positions, so the
+    second's write is answered the first's record. Listed at or past the second's copy, the cut is current, taken over,
+    no error; listed behind it, the second's delta is never taken for the first's: the claim fails, and the listing
+    stays the first's positions and the first's file, never the second's rows under the first's listing."""
+    spec = _spec("VA")
+    await _full(volume.writer(), spec, night_parts["VA"], volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    behind = _at(pool, lists, volume, copy)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    second_at = _at(pool, lists, volume, copy)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
+    first_at = _at(pool, lists, volume, copy) if first_ahead else behind
+    standing = standing_of(await volume.writer().live_positions(spec.set_name, spec.cut))
+
+    async def first() -> CutWrite:
+        return await write_cut_update(first_at, volume.writer(), spec, standing)
+
+    second = _OvertakenWriter(volume, first)
+    with copy.store.lease(copy.version):
+        done = await update_cut(volume.lease("pod-b"), second, second_at, spec)
+    (listed_first,) = second.firsts
+    assert listed_first.wrote is Wrote.WRITTEN and listed_first.version is not None
+    assert listed_first.reached is not None and done.write is not None and done.write.version is not None
+    assert done.write.version.version == listed_first.version.version == 1, "the two writes were not of one version"
+    assert done.write.version.already_existed, "the second write was not answered the first's record"
+    listing = await volume.writer().live_positions(spec.set_name, spec.cut)
+    assert listing is not None and listing.reached is not None
+    assert dict(listing.reached) == dict(listed_first.reached), "the listing is not the first's"
+    assert len(_files(volume, "VA", "d")) == 1, "the second replica's rows were written beside the first's listing"
+    if first_ahead:
+        assert done.outcome.outcome is Outcome.CURRENT, f"taken over answered {done.outcome.outcome}: {done.error!r}"
+        assert done.error is None
+        assert isinstance(done.outcome.standing, Recorded)
+        assert dict(done.outcome.standing.reached) == dict(listed_first.reached)
+    else:
+        assert done.outcome.outcome is Outcome.FAILED, "a listing behind this copy was taken for this replica's delta"
 
 
 async def _together(*calls: Any) -> list[CutUpdate]:

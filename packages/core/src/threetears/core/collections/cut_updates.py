@@ -48,7 +48,9 @@ the copy holds under it now was written after the last clear of ``P`` in the ran
 caller for the same cut gets ``Outcome.HELD_ELSEWHERE`` having read nothing and written nothing; at most
 ``concurrency`` held by this process at once. Nothing is held between passes. The claims are the caller's long-lived
 ``CutClaims`` (``claims=``: its landed notes announced, its skips pushed to its ``landed_cuts.LandedFollow``) or, given
-a lease, built for the pass alone.
+a lease, built for the pass alone. A pass answers its claim the version it wrote with its positions
+(``cut_claims.ListedAt``, :func:`_advanced_to`), so a delta another replica listed first at that same version, at or
+past this copy, is the cut taken over (``Outcome.CURRENT``), and one listed behind it a failed advance.
 
 **What it costs, counted** (``cut_update_costs``): one tally per cut written: delta files and key rows read, list
 blocks, parts mapped, values compared and rows taken, files, bytes and rows written, the L3 requests sent while it ran
@@ -217,6 +219,7 @@ from threetears.core.collections.cut_claims import (
     CutPosition,
     CutStanding,
     FailedBy,
+    ListedAt,
     Outcome,
     Recorded,
     reaches,
@@ -876,9 +879,21 @@ async def _claimed_update(
     return _logged(answer)
 
 
-def _advanced_to(written: CutWrite) -> CutPosition | None:
-    """what a cut's pass answers its claim: the positions its version reached, or None when it listed nothing."""
-    return written.reached if written.wrote is Wrote.WRITTEN else None
+def _advanced_to(written: CutWrite) -> ListedAt | None:
+    """what a cut's pass answers its claim: the positions its version reached with the version's number
+    (``cut_claims.ListedAt``), or None when it listed nothing.
+
+    WHY the number and not the bare position: two replicas can write one cut's next delta at one version (a claim
+    taken over mid-version, the first writer's work not yet cancelled). The second's write finds the first's record
+    of that version and is answered it as it stands (``FileSetVersion.already_existed``), listed at the first's copy
+    positions. A bare position cannot tell that listing from a failed advance, so the claim answered FAILED though the
+    cut's file exists and is current; with the version named, the claim takes the cut over when the listing is of that
+    version at or past both this copy and the position asked, and fails it otherwise, as for a full (``cut_claims``,
+    "Another replica's listing of the same version")."""
+    answer: ListedAt | None = None
+    if written.wrote is Wrote.WRITTEN and written.reached is not None and written.version is not None:
+        answer = ListedAt(reached=written.reached, version=written.version.version)
+    return answer
 
 
 def _claims_of(
@@ -952,7 +967,7 @@ async def update_cuts(
     # this pass's answers, by cut: dropped with the pass (nothing is held between passes)
     done: dict[CutKey, CutWrite] = {}
 
-    async def advance(cut: CutKey, standing: CutStanding) -> CutPosition | None:
+    async def advance(cut: CutKey, standing: CutStanding) -> ListedAt | None:
         written = await _claimed_update(at, writer, specs[cut], standing, None)
         done[cut] = written
         return _advanced_to(written)
@@ -1901,7 +1916,7 @@ async def update_set(
         # failing (``failed_cuts``); a cut in it holds nothing back (:func:`_held_at`)
         failed: dict[CutKey, FailedCut] = {}
 
-        async def advance(cut: CutKey, standing: CutStanding) -> CutPosition | None:
+        async def advance(cut: CutKey, standing: CutStanding) -> ListedAt | None:
             found = await _claim_read(_failed_of(positions, cut, standing, failed_prefix))
             if found is not None:
                 failed[cut] = found
