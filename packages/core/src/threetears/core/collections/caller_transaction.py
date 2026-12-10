@@ -89,7 +89,10 @@ from threetears.core.backends.broker_generation import (
     StampedScopes,
     cleanup_delete_floor,
     cleanup_mix_refusal,
+    BlockNamed,
     holding_sent_requests,
+    named_in_block,
+    naming_in_block,
     releasing_sent_requests,
     collecting_advanced_generations,
     holding_touched_scopes,
@@ -321,6 +324,26 @@ class _CopyClearing(_PrefixSettling, _DeltaKeeping, Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class _SettleNaming:
+    """what a commit names while its writes are settled (:meth:`CallerTransaction._settle_named`).
+
+    :ivar files: table -> its delta file; empty for a commit that saved none or did not land
+    :ivar scopes: the scopes the commit touched, bounded
+    :ivar s_min: the commit's lowest row epoch; None when it stamped none or did not land
+    :ivar s_max: its highest
+    :ivar generations: table -> the token the broker's reply named
+    :ivar outcome: what came of the commit
+    """
+
+    files: Mapping[str, str]
+    scopes: Sequence[str]
+    s_min: int | None
+    s_max: int | None
+    generations: Mapping[str, str]
+    outcome: CommitOutcome
+
+
+@dataclass(frozen=True, slots=True)
 class _CopyOnly:
     """the key prefixes a transaction drops from one table's copy only (:meth:`CallerTransaction
     .record_copy_only_prefixes`).
@@ -367,7 +390,9 @@ class CommitOutcome(StrEnum):
 
 #: what came of the commit of the transaction settling in this context (:func:`naming_commit_outcome`); ``None``
 #: outside a settle
-_COMMIT_OUTCOME: ContextVar[CommitOutcome | None] = ContextVar("threetears_commit_outcome", default=None)
+_COMMIT_OUTCOME: ContextVar[BlockNamed[CommitOutcome | None] | None] = ContextVar(
+    "threetears_commit_outcome", default=None
+)
 
 
 @contextmanager
@@ -380,11 +405,8 @@ def naming_commit_outcome(outcome: CommitOutcome) -> Iterator[None]:
     :return: a context in which it is named
     :rtype: Iterator[None]
     """
-    token = _COMMIT_OUTCOME.set(outcome)
-    try:
+    with naming_in_block(_COMMIT_OUTCOME, outcome):
         yield
-    finally:
-        _COMMIT_OUTCOME.reset(token)
 
 
 def named_commit_outcome() -> CommitOutcome | None:
@@ -393,7 +415,7 @@ def named_commit_outcome() -> CommitOutcome | None:
     :return: what came of it; ``None`` outside a settle
     :rtype: CommitOutcome | None
     """
-    return _COMMIT_OUTCOME.get()
+    return named_in_block(_COMMIT_OUTCOME, None)
 
 
 def _commit_outcome(*, body_raised: bool, landed: bool, heard: bool) -> CommitOutcome:
@@ -1777,19 +1799,17 @@ class CallerTransaction:
                 # itself (its table advanced by the broker's trigger) stamps the keys it tells a copy with its table's,
                 # so the copy merges them from the commit's delta file and reads none from L3 (named_commit_generation)
                 replied = reply_generations_since(before) if landed and exc_type is None else {}
-                with (
-                    naming_delta_files(files if landed else {}),
-                    naming_commit_scopes(scopes if landed else []),
-                    naming_commit_s_min(s_min if landed else None),
-                    naming_commit_s_max(s_max if landed else None),
-                    naming_commit_generations(replied),
-                    naming_commit_outcome(
-                        _commit_outcome(body_raised=exc_type is not None, landed=landed, heard=heard)
-                    ),
-                ):
-                    generation_failure, advanced = await asyncio.shield(
-                        self._settle_collecting(committed=exc_type is None, after=after if heard else ())
-                    )
+                naming = _SettleNaming(
+                    files=files if landed else {},
+                    scopes=scopes if landed else [],
+                    s_min=s_min if landed else None,
+                    s_max=s_max if landed else None,
+                    generations=replied,
+                    outcome=_commit_outcome(body_raised=exc_type is not None, landed=landed, heard=heard),
+                )
+                generation_failure, advanced = await asyncio.shield(
+                    self._settle_named(naming, committed=exc_type is None, after=after if heard else ())
+                )
                 if landed and exc_type is None:
                     self._committed_generations = MappingProxyType({**replied, **advanced})
         return bool(suppressed), generation_failure
@@ -1830,6 +1850,35 @@ class CallerTransaction:
         # its highest row epoch stamps its copy-only clears (save_delta_files): known here, after _ready_to_commit
         # touched its scopes with it, and no write of the transaction comes after
         return await save_delta_files(owed, version=self._write_version, s_max=self._s_max)
+
+    async def _settle_named(
+        self, naming: _SettleNaming, *, committed: bool, after: Sequence[Callable[[], Awaitable[None]]]
+    ) -> tuple[GenerationUnavailableError | None, Mapping[str, str]]:
+        """:meth:`_settle_collecting` inside the commit's naming: every record the settle and its steps write names
+        the commit's files, scopes, stamps and tokens.
+
+        WHY the naming is entered here, inside the shielded task, not around the shield: a naming reaches only while
+        its block is open (``broker_generation.BlockNamed``), and a caller cancelled during the settle leaves the block
+        around the shield while the shielded settle runs on; the settle's own block ends only when the settle does.
+
+        :param naming: what the commit names
+        :ptype naming: _SettleNaming
+        :param committed: as :meth:`_settle`
+        :ptype committed: bool
+        :param after: as :meth:`_settle_collecting`
+        :ptype after: Sequence[Callable[[], Awaitable[None]]]
+        :return: as :meth:`_settle_collecting`
+        :rtype: tuple[GenerationUnavailableError | None, Mapping[str, str]]
+        """
+        with (
+            naming_delta_files(naming.files),
+            naming_commit_scopes(naming.scopes),
+            naming_commit_s_min(naming.s_min),
+            naming_commit_s_max(naming.s_max),
+            naming_commit_generations(naming.generations),
+            naming_commit_outcome(naming.outcome),
+        ):
+            return await self._settle_collecting(committed=committed, after=after)
 
     async def _settle_collecting(
         self, *, committed: bool, after: Sequence[Callable[[], Awaitable[None]]] = ()
