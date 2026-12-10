@@ -97,15 +97,15 @@ async def test_a_call_that_keeps_the_control_overrides_nothing() -> None:
     assert "Called: keep production" in first_screen_markdown(page) and not any("overrides" in line for line in called)
 
 
-async def test_a_choice_aspect_led_by_a_tie_sets_the_tie_in_bold_as_the_other_aspects_decisions() -> None:
-    """On a page of several aspects each aspect's decision is bold; refunds, where alpha and beta tie, decides that the
-    pass rule could not separate them, so that is bold too, its count regular."""
+async def test_a_choice_aspect_every_arm_ties_on_sets_its_plain_conclusion_in_bold_as_the_other_aspects() -> None:
+    """On a page of several aspects each aspect's decision is bold; refunds, where alpha and beta tie on the pass rate,
+    concludes plainly that the evidence cannot tell them apart, so that is bold too."""
     page = await kind_page_of("billing", "refunds")
     (lead,) = [block for block in page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"]
 
     assert lead.emphasis == [
         "On billing, the evidence cannot tell alpha and beta apart",
-        "On refunds, the pass rule could not separate the arms",
+        "On refunds, the evidence cannot tell alpha and beta apart",
     ]
 
 
@@ -118,11 +118,9 @@ async def test_a_choice_with_no_report_leads_on_its_pairs_then_lays_the_pairs_ou
     page = await kind_page_of("billing", "refunds")
     assert page.readings.kind == "choice" and "recommendation" not in page.json_document()
     # The lead is each aspect's pairs; the cost's routing is a Design & provenance row, not a first-screen line.
-    # Alpha and beta each pass 30 of 60 trials on refunds: a pass rate both arms tie on is never the lead (owner,
-    # 2026-12-09), so refunds says the pass rule could not separate them.
     lead = (
-        "On billing, the evidence cannot tell alpha and beta apart. On refunds, the pass rule could not separate the "
-        "arms: every arm passed 30 of 60 trials on 20 cases."
+        "On billing, the evidence cannot tell alpha and beta apart. On refunds, the evidence cannot tell alpha and "
+        "beta apart."
     )
     assert opening(page) == [("verdict", lead)]
     # The pairs are code's readings, laid out after the answer wherever the scorecard puts them.

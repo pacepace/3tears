@@ -524,11 +524,9 @@ def test_an_arm_a_person_labelled_is_listed_by_its_label() -> None:
 
     for printed in _lines(line):
         assert ELISION not in printed, printed
-    # Every arm's trials fail alike (each arm's measurements are the same), so the headline, the aspect's verdict line,
-    # says the pass rule could not separate them (owner, 2026-12-09).
     assert line.report.headline == (
         "The evidence cannot tell Extractor instructions or read twice apart from plain on any reading the question "
-        "asks. The pass rule could not separate the arms: every arm passed 0 of 36 trials on 12 cases."
+        "asks."
     )
     assert "Adopting Extractor instructions overrides the bar it misses on extract_invoice_fields." in (
         line.report.caveats

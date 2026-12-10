@@ -519,10 +519,12 @@ async def cheap(case: Mapping[str, Any]) -> Answer:
 
 
 async def dear(case: Mapping[str, Any]) -> Answer:
-    """``cheap``'s answers, at ten times the price."""
+    """``cheap``'s answers, at ten times the price, but the first ticket filed nowhere: one case missed, so no graded
+    reading ties across the arms, and the one a line leads on is never passed over as a tie."""
     answered = await cheap(case)
     assert answered.cost_usd is not None
-    return Answer(answered.value, model="m-2", cost_usd=answered.cost_usd * 10)
+    value = answered.value if case["text"] != PAIRED[0]["text"] else {**answered.value, "queue": ""}
+    return Answer(value, model="m-2", cost_usd=answered.cost_usd * 10)
 
 
 @grader(guard=0.05)
@@ -536,11 +538,6 @@ _FIGURES = re.compile(
     r" (?:Of [\d,]+ |Over [\d,]+ paired cases, |The interval |The mean is |The test read |The evidence that "
     r"|Neither arm varied ).*?\.(?= \S|$)"
 )
-
-
-#: What the line says after its decision where every arm passes the same trials (owner, 2026-12-09): each arm here
-#: passes all 24 of its trials on the 12 cases.
-_TIE = " The pass rule could not separate the arms: every arm passed 24 of 24 trials on 12 cases."
 
 
 def _proof_line(result: Result) -> str:
@@ -569,8 +566,8 @@ async def test_a_comparison_leads_on_its_classifier_never_on_cost_and_names_a_gu
     # The aspect page's verdict line: the lead, what else the evidence tells apart, the cost last, then what the
     # guardrail means for the decision, each named as the page names it.
     assert _decided(result) == (
-        f"{result.name}: Exploratory: Accuracy: {accuracy['verdict']}; also Production cost: {cost[0]['verdict']}."
-        f"{_TIE} cheap may do worse than dear on the {guarded['guardrail']} guardrail."
+        f"{result.name}: Exploratory: Accuracy: {accuracy['verdict']}; also Production cost: {cost[0]['verdict']}. "
+        f"cheap may do worse than dear on the {guarded['guardrail']} guardrail."
     )
 
 
@@ -588,7 +585,6 @@ async def test_with_no_classifier_a_comparison_leads_on_its_first_grader() -> No
     (cost,) = result.contrasts("production_replicating_cost")
     assert _decided(result) == (
         f"{result.name}: Exploratory: {first['reading']}: {first['verdict']}; also Production cost: {cost['verdict']}."
-        f"{_TIE}"
     )
 
 
@@ -607,7 +603,7 @@ async def test_a_comparison_graded_by_a_guardrail_alone_never_leads_on_cost() ->
     # No reading leads, so no figures follow a decision: what the evidence leaves undecided, then the cost.
     assert _proof_line(result) == (
         f"{result.name}: Exploratory: the evidence cannot tell cheap and dear apart on every reading but cost; "
-        f"{_worded([cost])}.{_TIE} cheap may do worse than dear on the {guarded['guardrail']} guardrail."
+        f"{_worded([cost])}. cheap may do worse than dear on the {guarded['guardrail']} guardrail."
     )
 
 
@@ -618,7 +614,7 @@ async def test_a_judge_only_comparison_leads_on_its_first_judged_dimension() -> 
     (first,) = result.contrasts("answer.billing")
     (cost,) = result.contrasts("production_replicating_cost")
     assert first["outcome"] != "improved" and cost["outcome"] == "improved"
-    assert _decided(result) == f"{result.name}: Exploratory: {_worded([first])}; also {_worded([cost])}.{_TIE}"
+    assert _decided(result) == f"{result.name}: Exploratory: {_worded([first])}; also {_worded([cost])}."
 
 
 async def test_a_judge_listed_first_leads_before_a_function_listed_after_it() -> None:
@@ -648,15 +644,13 @@ async def test_three_arms_lead_on_the_classifier_for_every_arm_tested() -> None:
     assert sorted(row["arm"] for row in accuracy) == ["cheap", "cheapest"]
     assert cost, "the cost separated, and follows the lead"
     # One sentence per arm on the lead, what else the evidence tells apart after the last.
-    assert _decided(result) == (
-        f"{result.name}: Exploratory: {_worded(accuracy, joined='. ')}; also {_worded(cost)}.{_TIE}"
-    )
+    assert _decided(result) == (f"{result.name}: Exploratory: {_worded(accuracy, joined='. ')}; also {_worded(cost)}.")
 
 
 async def test_a_lead_with_nothing_else_told_apart_says_the_lead_alone() -> None:
     async def twin(case: Mapping[str, Any]) -> Answer:
         """``cheap``'s answers, but the first ticket filed nowhere: one case missed, so the arms do not tie on the
-        pass rule and the line has nothing to say beside its lead."""
+        queue's accuracy, which leads, and the line has nothing to say beside it."""
         answered = await cheap(case)
         if case["text"] != PAIRED[0]["text"]:
             return answered
@@ -702,7 +696,7 @@ async def test_the_printed_line_and_the_page_lead_on_one_measure_the_first_grade
     said = bold[0].strip("*")
     assert said.startswith("Advice: ")
     said = said[said.index(f"{verdict.heading}: ") :]
-    assert _FIGURES.search(said) and _FIGURES.sub("", said) == f"{verdict.heading}: {verdict.words}.{_TIE}"
+    assert _FIGURES.search(said) and _FIGURES.sub("", said) == f"{verdict.heading}: {verdict.words}."
     assert bold[1].startswith("**cheap may do worse than dear on the No leak score guardrail")
     assert ("Exploratory comparison." in page.splitlines()) is not asked
     assert result.question == question

@@ -103,7 +103,7 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count, reads_answered
 from threetears.evals.analysis.cells import unread_arms
-from threetears.evals.analysis.report.verdict import interval_words, not_graded_words, pass_rule_tie, passed_clause
+from threetears.evals.analysis.report.verdict import arms_tie, interval_words, not_graded_words, passed_clause
 from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition
 from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE
@@ -111,7 +111,7 @@ from threetears.evals.analysis.report.words import PASS_RATE, label_case, reason
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
-from threetears.evals.analysis.style import CANNOT_TELL_APART, cannot_tell_apart
+from threetears.evals.analysis.style import CANNOT_TELL_APART, cannot_tell_any_apart, cannot_tell_apart
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import RateDrop
 from threetears.evals.analysis.style import measure_name_of
@@ -1507,12 +1507,14 @@ def _settle_note(sizings: Sequence[_Sizing], forms: PageForms, words: RateWords 
 
 def aspect_shows(readings: CampaignReadings, aspect: str, *, bundle: AnalysisContextBundle | None = None) -> str:
     """What code read on one aspect, beside its fold's heading, by the campaign's kind: ``v2 shown worse``, ``alpha
-    ahead of beta``, ``alpha misses a bar``, ``reply passed 40 of 40 trials on 20 cases``.
+    ahead of beta``, ``alpha misses a bar``, ``reply passed 40 of 40 trials on 20 cases``; a choice whose arms all tie
+    on the pass rate (:func:`~threetears.evals.analysis.report.verdict.arms_tie`) plainly, ``the evidence cannot tell C,
+    R-ground and Bad apart``.
 
     :param readings: What code read off the campaign.
     :param aspect: The aspect's label.
     :param bundle: The aspect's evidence, which a measurement's pass count is read off
-        (:func:`measured_figure`); a measurement's words need it.
+        (:func:`measured_figure`), and whether a choice's arms tie; a measurement's words need it.
     :return: The words.
     :raises ValueError: A measurement's words asked for with no ``bundle``.
     """
@@ -1539,11 +1541,14 @@ def aspect_shows(readings: CampaignReadings, aspect: str, *, bundle: AnalysisCon
                 said.append(passed_clause(label, count, verb="answered"))
         answered_some = any(not pass_count(bundle, board).none_answered for board in bundle.scoreboard)
         return "; ".join([*said, *(["no grader here says pass or fail"] if answered_some or not said else [])])
-    if bundle is not None and (tied := pass_rule_tie(bundle)) is not None:
-        # Every arm passed the same count of the same trials: no row or pair on the pass rate can separate them, so
-        # none is what the aspect shows (owner, 2026-12-09); its verdict line says what does separate them.
-        return tied
     if readings.kind == "choice":
+        paired = [
+            label for pair in readings.pairs if pair.aspect == aspect for label in (pair.first_label, pair.second_label)
+        ]
+        if bundle is not None and arms_tie(bundle) and paired:
+            # Every arm passed the same count of the same trials, and a choice reads its arms on nothing else: no pair
+            # can separate them, so the aspect shows that plainly, each pair staying in its table as data.
+            return cannot_tell_any_apart(list(dict.fromkeys(paired)))
         return pairs_words(readings, aspect) or "not compared"
     if readings.kind == "measurement":
         missed = [status.arm_label for status in readings.missed_bars() if status.aspect == aspect]

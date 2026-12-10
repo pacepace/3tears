@@ -24,6 +24,7 @@ from threetears.evals import Eval, grader
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.kernel.scoring import failed_checks, measure_catalog_of
 from threetears.evals.analysis.bundle.trials import PassCount
+from threetears.evals.analysis.report.model import DisclosureBlock
 from threetears.evals.analysis.report.verdict import ungraded_sentence
 from threetears.evals.quick import measure
 from threetears.evals.quick.one_call import callable_host, scorer_measure
@@ -257,32 +258,42 @@ async def test_a_comparison_gates_on_a_bool_grader_with_no_annotation() -> None:
     )
 
 
-async def test_why_a_gate_failed_names_the_decision_never_the_pass_rule_s_tie() -> None:
-    """Both arms pass every case, so the pass rule cannot separate them and the verdict line says so; the gate fails on
-    the nearness score, and why it failed reads the decision alone, so "it" is that decision."""
-    cases = [{"id": f"c{index}", "want": "p", "n": index} for index in range(30)]
+async def test_a_check_every_arm_ties_on_never_leads_and_the_next_grader_does() -> None:
+    """The first grader listed is a check no answer passes, so every arm reads it 0 of 15 and it cannot separate them:
+    it never leads, nor is it named in the lead (owner, 2026-12-10). The next grader, which tells Bad apart from C,
+    leads the printed line and the page alike."""
+    cases = [{"id": f"c{index}", "want": "p", "n": index} for index in range(15)]
 
-    async def good(case: Mapping[str, Any]) -> str:
+    async def reference(case: Mapping[str, Any]) -> str:
         return "p"
 
-    async def loose(case: Mapping[str, Any]) -> str:
+    async def bad(case: Mapping[str, Any]) -> str:
         return "pq"
+
+    def sourced(case: Mapping[str, Any], out: Any) -> bool:
+        """Whether every claim in the answer cites a source: none here does."""
+        return False
 
     @grader(range=(0.0, 1.0))
     def nearness(case: Mapping[str, Any], out: Any) -> float:
         """How near the answer is to the one wanted."""
         return (0.9 if out == case["want"] else 0.4) + 0.002 * float(case["n"])
 
-    result = await Eval(cases, {"good": good, "loose": loose}, [nearness, starts], k=1, name="gated").run(
+    result = await Eval(cases, {"C": reference, "Bad": bad}, [sourced, nearness], k=1, name="tied").run(
         store=":memory:"
     )
-    tie = "The pass rule could not separate the arms: every arm passed 30 of 30 cases."
-    assert result.exit_code() == 4 and tie in result.render(), "the control: a tie, and a failed gate"
+    (tied,) = result.contrasts("sourced")
+    assert tied["control_mean"] == tied["arm_mean"] == 0.0, "the control: the check is compared, 0 of 15 each"
 
-    why = result.why_failed()
+    lines = result.render().splitlines()
+    line = lines[1] if lines[0].startswith("tied: Advice: ") else lines[0]
+    (lead,) = [
+        block.text for block in result.page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"
+    ]
 
-    assert why is not None and tie not in why
-    assert why.startswith("Nearness score: loose worse than good") and why.endswith(" The gate failed on it.")
+    assert line.startswith("tied: Exploratory: Nearness score: Bad worse than C")
+    assert "Nearness score: Bad worse than C" in lead
+    assert "Sourced" not in line and "Sourced" not in lead
 
 
 async def test_a_result_stored_as_a_number_reads_back_as_a_check_through_the_bool_grader() -> None:
@@ -621,13 +632,17 @@ async def test_a_measure_s_non_number_leaves_its_case_counted_as_not_graded() ->
 @pytest.mark.expect_contained(TypeError, why="the grader raises on three cases on purpose: their cases are not graded")
 async def test_a_comparison_says_beside_its_figures_how_many_of_each_arm_were_not_graded() -> None:
     async def also(case: Mapping[str, Any]) -> str:
-        return "p"
+        """``classify``'s answer but on the case marked missed: the arms do not tie on the check, so it leads with its
+        figures."""
+        return "r" if case.get("missed") else "p"
 
-    result = await Eval(TEN, {"a": classify, "b": also}, [raises_on_three], k=1, name="cmp").run(store=":memory:")
+    cases: list[dict[str, Any]] = [*TEN[:-1], {**TEN[-1], "missed": True}]
+    result = await Eval(cases, {"a": classify, "b": also}, [raises_on_three], k=1, name="cmp").run(store=":memory:")
 
-    # The verdict line, under the advice the print opens on.
-    first = result.render().splitlines()[1]
-    assert "Of 7 trials each" in first
+    # The verdict line, under the advice where the print opens on one.
+    lines = result.render().splitlines()
+    first = lines[1] if lines[0].startswith("cmp: Advice: ") else lines[0]
+    assert "Of 7 trials each" in first, lines[:2]
     assert " a's figures are over its graded trials: 3 of 10 were not graded. Not graded on a: c0, c1, c2 (" in first
     assert " b's figures are over its graded trials: 3 of 10 were not graded. Not graded on b: c0, c1, c2 (" in first
     # The page's lead on the compared aspect says the same, from the same owner.

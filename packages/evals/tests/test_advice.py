@@ -156,10 +156,14 @@ def test_moderate_evidence_switches_where_easy_and_keeps_where_hard_to_undo() ->
 
 
 def test_a_level_arm_keeps_the_control_and_never_says_there_is_not_enough_to_say() -> None:
+    """Each arm passes 5 of 10 cases: the bet keeps the control, but the arms tie on the question's one reading, so the
+    line leads on the plain conclusion that nothing tells them apart, never on the tie (owner, 2026-12-10); the advice
+    stays the contrast's."""
     level = [1, 0, 0, 1, 0, 1, 1, 0, 1, 0]
     result = asyncio.run(_eval(_HALF, level, "level", question=_QUESTION).run(store=":memory:"))
     first = result.render().splitlines()[0]
-    assert first == "level: Advice: keep v1. v2 is level with it."
+    assert first == "level: The evidence cannot tell v2 and v1 apart on any reading the question asks."
+    assert [row["advice"] for row in result.contrasts()] == ["keep"]
     assert "not enough" not in result.render()
 
 

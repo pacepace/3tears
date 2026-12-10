@@ -16,11 +16,11 @@ from threetears.evals.analysis.report.serialize_md import campaign_report_markdo
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name
 from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict
-from threetears.evals.analysis.report.campaign.scorecard import READING_WORDS, pairs_words
+from threetears.evals.analysis.report.campaign.scorecard import READING_WORDS, aspect_shows, pairs_words
 from threetears.evals.analysis.report.campaign.warnings import guardrail_warnings
 from threetears.evals.analysis.report.campaign_page import build_campaign_report, campaign_warnings
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.verdict import pass_rule_tie
+from threetears.evals.analysis.report.verdict import arms_tie
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     TableBlock,
@@ -452,38 +452,35 @@ def _three_arms(passing: tuple[int, int, int], *, control: bool, question: str) 
 
 
 def _aspect_line_lead(shape: Any) -> str:
-    """The lead of the aspect's own verdict line and its tie, as its page and the quick print say them."""
+    """The lead of the aspect's own verdict line, as its page and the quick print say it."""
     (label,) = shape.reports
     line = aspect_verdict(shape.bundles[label], arm_labels=shape.readings.arm_labels())
-    assert f"{line.lead} {line.tie}" in line.text, "the print says the decision, then the tie"
-    return f"{line.lead[:1].upper()}{line.lead[1:]} {line.tie}"
+    return f"{line.lead[:1].upper()}{line.lead[1:]}"
 
 
 @pytest.mark.parametrize("question", ["", QUESTION], ids=["exploratory", "declared"])
 def test_a_pass_rate_every_arm_ties_on_is_never_the_lead_and_the_lead_is_the_reading_that_separates(
     question: str,
 ) -> None:
-    """Every arm passes none of its 60 trials, so no contrast on the pass rate can separate them (owner, 2026-12-09):
-    the lead says the pass rule could not, and leads on the check that tells Bad apart from C, as the aspect's own
-    verdict line does, on a declared campaign and an exploratory one alike."""
+    """Every arm passes none of its 60 trials, so no contrast on the pass rate can separate them: the lead is the
+    campaign's most important conclusion, the check that tells Bad apart from C, as the aspect's own verdict line says
+    it, and names no tie (owner, 2026-12-10), on a declared campaign and an exploratory one alike. The tied rows stay in
+    the scorecard, as data, and the fold reads them."""
     shape = _three_arms((0, 0, 0), control=True, question=question)
     assert all(row.arm_passed == 0 and row.control_passed == 0 for row in shape.readings.readings), "the control"
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert lead == (
-        "Reply cites policy check: Bad worse than C. "
-        "The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases."
-    )
+    assert lead == "Reply cites policy check: Bad worse than C."
     assert lead == _aspect_line_lead(shape), "the page and the quick print say one thing"
     (fold,) = page.aspects
-    assert fold.shows == "the pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases"
+    assert fold.shows == aspect_shows(shape.readings, "grounding"), "the fold reads the tied rows as any rows"
 
 
-def test_a_choice_every_arm_ties_on_says_the_pass_rule_could_not_separate_them_never_its_pairs() -> None:
-    """A choice reads its arms in pairs on the pass rate alone; where every arm ties on it, no pair can lead: the lead
-    and the aspect's fold say the pass rule could not separate them."""
+def test_a_choice_every_arm_ties_on_leads_on_the_plain_conclusion_never_its_pairs() -> None:
+    """A choice reads its arms in pairs on the pass rate alone; where every arm ties on it, nothing separates them:
+    the lead and the aspect's fold say so plainly, never each tied pair, which stays in the scorecard."""
     shape = _three_arms((0, 0, 0), control=False, question="")
     pairs = pairs_words(shape.readings, "grounding", marked=False)
     assert pairs is not None and "cannot tell C and R-ground apart" in pairs, "the control: the pairs say a tie"
@@ -491,11 +488,8 @@ def test_a_choice_every_arm_ties_on_says_the_pass_rule_could_not_separate_them_n
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert lead == "The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases."
-    assert (
-        page.aspects[0].shows
-        == "the pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases"
-    )
+    assert lead == "The evidence cannot tell C, R-ground and Bad apart."
+    assert page.aspects[0].shows == "the evidence cannot tell C, R-ground and Bad apart"
 
 
 def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
@@ -505,19 +499,18 @@ def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
     (lead,) = _warned(shape.page().blocks, "verdict")
 
     assert lead.startswith("Pass rate: R-ground against C ")
-    assert "pass rule could not" not in lead
 
 
-def test_a_tie_a_margin_settles_is_no_tie_to_say() -> None:
+def test_a_tie_a_margin_settles_is_no_tie() -> None:
     """Under a margin the pass rate is tested for equivalence too; a tie it reads equivalent answers the question asked,
-    so the rule says no tie and the rate keeps its reading."""
+    so the rule reads no tie and the rate keeps its reading."""
     shape = shape_of(
         "margin",
         [AspectTrials("billing", [ArmTrials("production", passing=6), ArmTrials("v2", passing=6)], margin=10.0)],
         control=True,
     )
     bundle = shape.bundles["billing"]
-    assert pass_rule_tie(bundle) == "the pass rule could not separate the arms: every arm passed 6 of 20 cases"
+    assert arms_tie(bundle), "the control: 6 of 20 each, not settled"
     families = [
         family.model_copy(
             update={
@@ -536,13 +529,13 @@ def test_a_tie_a_margin_settles_is_no_tie_to_say() -> None:
         update={"multiple_comparisons": bundle.multiple_comparisons.model_copy(update={"families": families})}
     )
 
-    assert pass_rule_tie(settled) is None
+    assert not arms_tie(settled)
 
 
-def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_on_the_page_or_the_aspect_line() -> None:
+def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead() -> None:
     """Both arms pass all 20 cases under a 20-point margin: the row reads no worse than the margin, which answers the
     question, while the equivalence test on the pass rate does not separate. One rule decides it for every surface:
-    the page leads on the row, and neither it, the fold nor the aspect's own line says the pass rule could not."""
+    no tie, so the page leads on the row and the fold says it."""
     shape = shape_of(
         "margin",
         [AspectTrials("billing", [ArmTrials("production", passing=20), ArmTrials("v2", passing=20)], margin=20.0)],
@@ -559,16 +552,16 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_on_the_page_or_the_aspect_
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
-    line = aspect_verdict(shape.bundles["billing"], arm_labels=shape.readings.arm_labels())
 
+    assert not arms_tie(shape.bundles["billing"])
     assert lead.startswith("Pass rate: v2 against production no worse than the margin.")
-    assert "pass rule could not" not in lead and "pass rule could not" not in line.text
     assert page.aspects[0].shows == "v2 no worse than the margin"
 
 
-async def test_a_tie_beside_a_graders_order_is_said_by_the_print_the_fold_and_the_page_alike() -> None:
-    """With a graders' order the lead reads the first grader; where both arms also pass the same 20 of 30, the fold
-    says the pass rule could not separate them, and so do the quick print's line and the page's lead, after it."""
+async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothing_compared() -> None:
+    """Both arms answer alike, so they tie on the first grader's check (20 of 30 each) and on the pass rate, and
+    nothing separates them: the page's lead and the quick print's line say plainly that the evidence cannot tell them
+    apart, naming no measure or check compared (owner, 2026-12-10)."""
     result = await Eval(
         _THIRTY,
         {"current": _answering(misses=10, leaks=0), "same": _answering(misses=10, leaks=0)},
@@ -576,13 +569,14 @@ async def test_a_tie_beside_a_graders_order_is_said_by_the_print_the_fold_and_th
         k=1,
         name="current vs same",
     ).run(store=":memory:")
-    tie = "The pass rule could not separate the arms: every arm passed 20 of 30 cases."
-    (fold,) = result.page.aspects
-    assert fold.shows == tie[:1].lower() + tie[1:-1]
+    assert [row["outcome"] for row in result.contrasts("_right")] == ["not_separated"], "the control: compared"
 
     (lead,) = _warned(result.page.blocks, "verdict")
-    assert "Right score: " in lead and lead.endswith(tie)
-    assert tie in result.render()
+
+    assert lead == "The evidence cannot tell same and current apart on any reading."
+    assert result.render().splitlines()[0] == (
+        "current vs same: Exploratory: the evidence cannot tell same and current apart on any reading."
+    )
 
 
 async def test_a_page_no_guardrail_warns_on_still_leads_on_its_first_grader() -> None:

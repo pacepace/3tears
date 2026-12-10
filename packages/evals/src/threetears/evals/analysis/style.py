@@ -622,6 +622,18 @@ def cannot_tell_apart(arms: Sequence[str], control: str) -> str:
     return f"the evidence cannot tell {named} apart from {control}"
 
 
+def cannot_tell_any_apart(arms: Sequence[str]) -> str:
+    """The undecided reading where no arm is the control, as a choice's arms are read: ``the evidence cannot tell
+    alpha and beta apart``, with more arms ``the evidence cannot tell C, R-ground and Bad apart``. Said where no
+    reading separates any of them, plainly, without naming what was compared.
+
+    :param arms: The arms, as the page names them; at least two.
+    :return: The clause, with no closing stop.
+    """
+    *first, last = arms
+    return f"the evidence cannot tell {', '.join(first)} and {last} apart"
+
+
 #: Every term of art a page may use, in one plain sentence each.
 GLOSSARY: dict[str, str] = {
     "control": (
@@ -949,6 +961,7 @@ __all__ = [
     "arm_display_name",
     "arm_name",
     "cannot_tell_apart",
+    "cannot_tell_any_apart",
     "evidence_grade",
     "check_definition",
     "check_held",
