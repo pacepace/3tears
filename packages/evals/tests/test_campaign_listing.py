@@ -50,7 +50,7 @@ from packages.evals.tests.ops_support import (
 )
 import pytest
 
-from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_report
+from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_report, report_doc_report
 from threetears.evals.analysis.report.doc_page.text import doc_page_text
 from threetears.evals.analysis.report.serialize import serialize_report
 from threetears.evals.analysis.campaigns import list_campaigns
@@ -218,6 +218,13 @@ def _written_then_stale(host: EvalHost, campaign_id: str, analysis_id: str | Non
     markdown, html_page, text, said = _opening(host, campaign_id)
     assert said == "Written before 1 run left the campaign; regenerate the report to read the campaign as it stands."
     _opens_with(said, markdown, html_page, text)
+    # A version read by its id reads as it was written: it says nothing of the campaign since.
+    analysis = host.storage.load_reported_analysis(campaign_id, TOYHOST_SCOPE)
+    assert analysis is not None and analysis.report_doc_id is not None
+    version = report_doc_report(host, campaign_id, TOYHOST_SCOPE, analysis.report_doc_id)
+    assert version.doc_page is not None and version.doc_page.moved == ""
+    assert 'data-part="moved"' not in serialize_report(version, "html", static=True)
+    assert "Written before" not in serialize_report(version, "markdown")
 
     # A run joining it is counted as one that joined.
     more = first.model_copy(update={"run_ids": [*first.run_ids, "joined-since"]})
