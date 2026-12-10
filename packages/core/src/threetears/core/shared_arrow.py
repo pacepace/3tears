@@ -6286,6 +6286,16 @@ class SharedArrowPool:
         return self._jobs
 
     @property
+    def max_bytes(self) -> int:
+        """the bound of the store its jobs' results are written into (:attr:`SharedArrowStore.max_bytes`): what a
+        caller sizes a job's result growth by (:func:`result_grow_to`).
+
+        :return: bytes
+        :rtype: int
+        """
+        return self._store.max_bytes
+
+    @property
     def last_private(self) -> int:
         """the last job's worker's peak private memory while the job ran (:class:`_PrivatePeak`): a diagnostic,
         written only by this object.
