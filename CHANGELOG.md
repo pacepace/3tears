@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a replica hears an announced record change
+
+**New.** `VersionedAnswers.on_announced(listener) -> remove`: `listener(scope)` is called whenever the scope's
+announced-version record changes in this replica's L1: its own `announce` or `forget`, or a peer's, whose broadcast
+evicts this replica's copy. Built on the index's `add_l1_change_listener`; no new record, watch, timer or poll. The
+listener runs on the event loop inside the change, so it must be cheap and must not raise; a change may be heard more
+than once, so read `announced(scope)` for what the record holds.
+
+**Consumers (reports):** `ScopeVersions` attaches it once at a pod's start and, on the conversions record's scope,
+asks its one background naming task to name again, so an old-image replica follows a newer conversion's start without
+waiting for its next data move.
+
 ### core: `WriterDrops` runs a product's own let-go decision
 
 **New** (the owner's ruling of 2026-12-09: extend `WriterDrops`, build no second mechanism). A table whose let-go rule
