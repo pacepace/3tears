@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
+import asyncpg
 import pyarrow as pa
 import pytest
 
@@ -150,6 +151,36 @@ class TestChunks:
             await copy_keyed_batch(
                 _Pool(Dialect.POSTGRES), "t", keys=KeyBatch(("id",), [pa.array(["a"])]), columns=["v"], batch=0
             )
+
+
+class _RestartingPool(_Pool):
+    """the pool above, whose second statement streams a line and then meets YugabyteDB's "Restart read required"
+    (40001) midway, once."""
+
+    def __init__(self) -> None:
+        super().__init__(Dialect.POSTGRES)
+        self.restarted = False
+
+    async def copy_from_query(self, query: str, *args: Any, output: Any, **options: Any) -> str:
+        if len(self.copied) == 1 and not self.restarted:
+            self.restarted = True
+            await output(b"half,x\n")
+            raise asyncpg.SerializationError("Restart read required")
+        return await super().copy_from_query(query, *args, output=output, **options)
+
+
+class TestRestartRead:
+    async def test_a_restart_read_midway_re_runs_that_statement_and_hands_on_none_of_the_failed_run(self) -> None:
+        """Flips if a 40001 on one statement's COPY reaches the caller (no re-run), if the failed run's streamed text
+        is kept, or if the statements already read are read again: only the statement that failed runs again."""
+        pool = _RestartingPool()
+        text = await copy_keyed_batch(
+            pool, "t", keys=KeyBatch(("id",), [pa.array(_IDS[:6], pa.uuid())], ("uuid",)), columns=["v"], batch=3
+        )
+        assert pool.restarted
+        assert text == b"1,x\n2,x\n"
+        named = [key for _, args, _ in pool.copied for key in str(args[0]).split(",")]
+        assert named == [str(key) for key in _IDS[:6]]
 
 
 class TestNoKeyIsAPythonObject:

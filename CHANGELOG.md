@@ -34,6 +34,16 @@ meeting skipped the table's commits, confirmed files and quiet passes in every l
 restarted. Each start now clears it, and its walk of the log from the full marks again any table whose reset naming no
 file is past the full.
 
+### core: a keyed `COPY` read is run again on a YugabyteDB restart
+
+**Fixed** (the hub's connection fence on dev during a roll, 2026-12-09: "Restart read required", SQLSTATE 40001, five
+times in a minute). YugabyteDB's query layer re-runs an ordinary read itself while no row has been sent, never a
+`COPY`, which streams its rows as it reads them. `copy_keyed` and each statement of `copy_keyed_batch` now run their
+read again whole on a 40001 or 40P01 through the shared `retry_serialization_conflicts` (5 runs, 5 ms doubling): the
+read writes nothing, and each run streams into its own buffer, so a run that failed midway hands on none of its rows. On
+a connection already in a transaction the error aborted that transaction, so the read runs once there and the error is
+the caller's. PostgreSQL never raises it on a read.
+
 **Consumers must act:** nothing.
 
 ### core: `WriterDrops` notes a load committed in several requests once; `WriterDrops.remembering`
