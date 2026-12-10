@@ -530,6 +530,42 @@ def _x(mark: _Mark) -> int:
     return restore_floor(int(mark.at.timestamp() * 1000))
 
 
+def _record_name(table: str) -> tuple[str | None, str]:
+    """a record's table as ``(schema, table)``: a name qualified ``schema.table`` (a table of a second schema of the
+    database, as :class:`~threetears.core.data.migrations.stamp_tables.StampingTable` ``schema`` names it) names its
+    schema; a bare name names none.
+
+    :param table: the table the record names
+    :ptype table: str
+    :return: its schema (None for a bare name) and its bare name
+    :rtype: tuple[str | None, str]
+    """
+    schema, dot, name = table.partition(".")
+    return (schema, name) if dot else (None, table)
+
+
+def _restorable(tables: Sequence[RestoredTable], schema: str) -> set[tuple[str | None, str]]:
+    """the record names (:func:`_record_name`) of the tables a restore reads back: each declared table under its own
+    schema; and bare, a table of the keeper's own ``schema`` (its writers name it bare) or of a schema tenancy (it lives
+    in each tenant's schema, and its records name it bare, with the tenant).
+
+    WHY by schema and table (2026-12-10, cobalt dev): the catalog names each declared table bare and its schema apart
+    (``restored_tables``), while a record of a table in a second schema names it qualified. Compared by bare name alone,
+    ``aibots_audit.audit_events``, declared stamped, was reported as a table a restore cannot read back on every scrub;
+    and a declaration in one schema would have excused a record of the same name in another.
+
+    :param tables: the declared tables (``restored_tables``)
+    :ptype tables: Sequence[RestoredTable]
+    :param schema: the keeper's schema
+    :ptype schema: str
+    :return: the names
+    :rtype: set[tuple[str | None, str]]
+    """
+    names: set[tuple[str | None, str]] = {(table.schema, table.table) for table in tables}
+    names.update((None, table.table) for table in tables if table.schema == schema or table.tenancy.kind == "schema")
+    return names
+
+
 def _bytes(change: NotedChange) -> int:
     """the bytes one change's records take in the log, by the sizing's generous estimate.
 
@@ -1373,15 +1409,15 @@ class LogKeeper:
             others = max(0, end - start - len(records))
         result = ScrubPass(checked=len(records), position=_token(incarnation, end), others=others)
         result.margin_violations = await self._check_margins(incarnation, records)
-        restorable = {table.table for table in await restored_tables(self._pool)} if records else set()
+        restorable = _restorable(await restored_tables(self._pool), self._schema) if records else set()
         for record in records:
-            if record.table in restorable:
+            if _record_name(record.table) in restorable:
                 continue
             result.missing += 1
             _MISSING.labels(table=record.table).inc()
             log.error(
                 "a record the change log holds is of a table a restore cannot read back (no versioned or stamped table "
-                "of the name carries an epoch): a restore after a NATS loss would not put it back",
+                "of the name in its schema carries an epoch): a restore after a NATS loss would not put it back",
                 extra={"extra_data": {"table": record.table, "epoch": record.token}},
             )
         if self._scrubbed is began:

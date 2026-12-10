@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the keeper's scrub judges a record's table by its schema and name
+
+**Fixed** (cobalt dev, 2026-12-10: `aibots_audit.audit_events` reported on every scrub as "a table a restore cannot
+read back", though it is declared stamped). `restored_tables` names each declared table bare with its schema apart,
+while a record of a table in a second schema names it `schema.table`; the scrub compared the record's name with the bare
+names, so the two could never match. It now compares by schema and table: a qualified record is read back only when
+its own schema declares the table; a bare record when the keeper's own schema declares it, or a schema-tenancy table of
+the name is declared (its rows live in each tenant's schema, and its records name it bare). A declaration in one
+schema no longer excuses a record of the same name in another.
+
 ### core: a full pinned below a set's position only by a quiet mark is not refused
 
 **Fixed** (cobalt dev round 3, 2026-12-10: 251 fulls refused with `FullBelowSetError` on one replica at a start, no row
