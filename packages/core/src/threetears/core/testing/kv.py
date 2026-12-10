@@ -49,6 +49,12 @@ use:
 - :meth:`FakeKvBucket.become_unreachable` makes every operation raise a given
   error, before it touches state, until :meth:`FakeKvBucket.become_reachable`:
   an outage that loses nothing, as distinct from a vanished bucket.
+- a bucket given ``granted_key_scope`` is one a pod reaches through its grant on a shared bucket
+  (``subject_permissions.kv_owner_keys``: ``<scope>.>`` only): every operation on a key, or a listing
+  or watch of a prefix, outside ``<scope>.`` raises :class:`threetears.nats.KvError` before it touches
+  state, as the real call raises once its unanswered request runs out its deadline (a permissions
+  violation is never answered), and the key is kept in :attr:`FakeKvBucket.refused_keys`. Raised at
+  once: the double never waits. ``None`` (the default) grants every key.
 - :meth:`FakeKvBucket.watch_key` yields the key's latest message -- a value,
   or a deletion marker with ``value=None`` -- then every later write or
   delete of that key, as :meth:`threetears.nats.NatsKvBucket.watch_key`
@@ -213,6 +219,8 @@ class FakeKvBucket:
         may_create: bool = True,
         max_bytes: int | None = None,
         subject_delete_marker_ttl: timedelta | None = None,
+        *,
+        granted_key_scope: str | None = None,
     ) -> None:
         """initialize empty fake bucket with zero revision counter.
 
@@ -247,11 +255,25 @@ class FakeKvBucket:
             leaves a ``MaxAge`` marker living this long, and its watchers are told (see the module
             docstring); ``None`` for none
         :ptype subject_delete_marker_ttl: timedelta | None
+        :param granted_key_scope: the owner scope a pod's grant on this bucket covers (``<scope>.>``,
+            ``subject_permissions.kv_owner_keys``): any key or prefix outside ``<scope>.`` is refused, as the broker
+            refuses it (see the module docstring). WHY: a key a pod's code forgot to scope passed every test on an
+            ungranted double and was refused on the real pod, each read costing the call's deadline (2026-12-09).
+            ``None`` grants every key
+        :ptype granted_key_scope: str | None
         :return: None
         :rtype: None
-        :raises ValueError: when ``subject_delete_marker_ttl`` is under one second, as the real declaration refuses
+        :raises ValueError: when ``subject_delete_marker_ttl`` is under one second, as the real declaration refuses;
+            when ``granted_key_scope`` is not one literal subject token
         """
         _check_marker_ttl(bucket_name, subject_delete_marker_ttl)
+        if granted_key_scope is not None and (
+            not granted_key_scope or any(char in "*>. \t\r\n" for char in granted_key_scope)
+        ):
+            raise ValueError(f"granted_key_scope must be one literal subject token, got {granted_key_scope!r}")
+        self._granted_key_scope = granted_key_scope
+        # every key or prefix the grant refused, in order: read-only, replaced whole
+        self._refused_keys: tuple[str, ...] = ()
         self._marker_ttl = subject_delete_marker_ttl
         self._bucket_name = bucket_name
         self._may_create = may_create
@@ -296,6 +318,46 @@ class FakeKvBucket:
         # client's ReconnectSignal hands it out
         self._connection_lost = False
         self._next_reconnect: asyncio.Future[None] | None = None
+
+    @property
+    def granted_key_scope(self) -> str | None:
+        """the owner scope this bucket's grant covers; ``None`` when it grants every key.
+
+        :return: the scope, or ``None``
+        :rtype: str | None
+        """
+        return self._granted_key_scope
+
+    @property
+    def refused_keys(self) -> tuple[str, ...]:
+        """every key or prefix the grant refused (:attr:`granted_key_scope`), in order, for a test asserting that
+        nothing was refused even where the code under test contains the error.
+
+        :return: the refused keys and prefixes
+        :rtype: tuple[str, ...]
+        """
+        return self._refused_keys
+
+    def _granted(self, operation: str, key: str) -> None:
+        """refuse ``key`` when the bucket's grant does not cover it, as the broker refuses it.
+
+        :param operation: the operation, for the error
+        :ptype operation: str
+        :param key: the key, or the prefix of a listing or watch
+        :ptype key: str
+        :return: None
+        :rtype: None
+        :raises KvError: when :attr:`granted_key_scope` is set and ``key`` does not start with ``<scope>.``: the
+            error the real call raises once its unanswered request runs out its deadline (no server error code)
+        """
+        scope = self._granted_key_scope
+        if scope is None or key.startswith(f"{scope}."):
+            return
+        self._refused_keys = (*self._refused_keys, key)
+        raise KvError(
+            f"KV {operation} failed: bucket={self._bucket_name} key={key}: no answer before the deadline; this "
+            f"connection's grant covers only {scope}.> (a NATS permissions violation is never answered)"
+        )
 
     async def _arrive(self) -> None:
         """what every operation does first: yield to the loop, fail if unreachable, heal if vanished.
@@ -589,6 +651,7 @@ class FakeKvBucket:
         if not key or any(char in "*> \t\r\n" for char in key):
             raise ValueError(f"watch_key needs one literal key, got {key!r}")
         await self._arrive()
+        self._granted("watch_key", key)
         queue: asyncio.Queue[KvKeyUpdate] = asyncio.Queue()
         # registered and read with no await between, so no write can fall between the two.
         self._key_watchers = with_entry(self._key_watchers, key, (*self._key_watchers.get(key, ()), queue))
@@ -646,6 +709,7 @@ class FakeKvBucket:
         if any(char in _PREFIX_WATCH_FORBIDDEN for char in prefix) or (prefix and not prefix.endswith(".")):
             raise ValueError(f"watch_prefix needs '' or a literal prefix ending in '.', got {prefix!r}")
         await self._arrive()
+        self._granted("watch_prefix", prefix)
         queue: asyncio.Queue[KvKeyUpdate | Exception | None] = asyncio.Queue()
         watcher = (prefix, queue)
         # registered and read with no await between, so no write can fall between the two
@@ -847,6 +911,7 @@ class FakeKvBucket:
         if any(char in prefix for char in ("*", ">", " ", "\t", "\r", "\n")):
             raise ValueError(f"list_keys needs a literal prefix, got {prefix!r}")
         await self._arrive()
+        self._granted("list_keys", prefix)
         return [key for key in self.keys() if key.startswith(prefix)]
 
     def wipe(self, *, date_created: datetime | None = None) -> None:
@@ -1063,6 +1128,7 @@ class FakeKvBucket:
         :rtype: int | None
         """
         await self._arrive()
+        self._granted("create", key)
         if self._live(key) is not None:
             return None
         return self._write(key, value, ttl)
@@ -1076,6 +1142,7 @@ class FakeKvBucket:
         :rtype: bytes | None
         """
         await self._arrive()
+        self._granted("get", key)
         entry = self._live(key)
         if entry is None:
             return None
@@ -1090,6 +1157,7 @@ class FakeKvBucket:
         :rtype: tuple[bytes, int] | None
         """
         await self._arrive()
+        self._granted("get_entry", key)
         entry = self._live(key)
         if entry is None:
             return None
@@ -1105,6 +1173,7 @@ class FakeKvBucket:
         :rtype: tuple[bytes | None, int]
         """
         await self._arrive()
+        self._granted("get_latest", key)
         entry = self._live(key)
         if entry is None:
             marker = self._marker(key)
@@ -1141,6 +1210,7 @@ class FakeKvBucket:
         :rtype: int | None
         """
         await self._arrive()
+        self._granted("update", key)
         if self._latest_revision(key) != revision:
             return None
         return self._write(key, value, ttl)
@@ -1161,6 +1231,7 @@ class FakeKvBucket:
         :rtype: bool
         """
         await self._arrive()
+        self._granted("delete", key)
         entry = self._live(key)
         if entry is None:
             # A revision-guarded delete of a key that is no longer there LOST the race -- it
@@ -1193,6 +1264,7 @@ class FakeKvBucket:
         :rtype: int
         """
         await self._arrive()
+        self._granted("put", key)
         return self._write(key, value, ttl)
 
 
