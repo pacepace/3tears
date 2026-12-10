@@ -204,7 +204,9 @@ class BlockNamed[T]:
     stamp, which the scrub flagged as below a later mark's restore floor. A write of a table the commit named a delta
     file for would have named that commit's file. A task spawned inside the block that writes while it is open (the
     settle's own ``asyncio.gather``) is part of the commit and still reads it. No timer: the block's own end closes it.
-    The one field written after creation is ``open``, once, by the block that made it.
+    The one field written after creation is ``open``, once: by the block that made it, or, for a write's statement stamp
+    (:func:`note_statement_stamp`), which no block encloses, by the advance that takes it or the note that supersedes it.
+    Every context holding the object sees the close, a copy made by ``asyncio.shield`` or a spawned task included.
     """
 
     __slots__ = ("open", "value")
@@ -687,13 +689,30 @@ def stamping_write(s_min: int | None, *, table: str | None = None) -> Iterator[N
 #: an argument: the stamp is drawn (``CallerTransaction.stamp_for``) and sent (``SqlL3Backend``, :func:`stamping_write`)
 #: below the collection whose advance writes the record (``advance_for_write``), in the same task, and every write path
 #: between them would otherwise carry it. A one-statement write is its own commit, so its ``s_min`` is its own stamp; a
-#: transaction's commit names its own (:func:`naming_commit_s_min`), never above a stamp noted here
-_STATEMENT_STAMPS: ContextVar[tuple[tuple[str, int], ...]] = ContextVar("threetears_statement_stamps", default=())
+#: transaction's commit names its own (:func:`naming_commit_s_min`), never above a stamp noted here.
+#:
+#: Each stamp is held in a :class:`BlockNamed`, open from its note until the advance that takes it (or a later note of
+#: the table that folds it in) closes it, and a closed one is never read again. WHY (cobalt dev hub, 2026-12-10, on
+#: 3tears 85100bb0a, which already held 69d760142): a long-lived task (the hub fence's tend pass, every 10 minutes)
+#: wrote ``nats_pod_connections`` through ``bypassing_write``, whose advance runs under ``asyncio.shield``, in a COPY
+#: of the task's context. A plain tuple taken there was cleared in the copy only, so the task kept its first stamp and
+#: named it on every later record: the log keeper flagged 21 such records, the stamp 600 s to 6,680 s below their
+#: marks' restore floor. A close reaches every context holding the stamp, the task's own included, whatever context
+#: the advance ran in; so a second write of the task names its own stamp. A task spawned between a note and its take
+#: shares the holder: an advance it makes in that window names the write's stamp (it is part of that write), never one
+#: after the write's own advance took it. Why not take the stamp before the shield and pass it: the take is deep in
+#: ``advance_for_write`` under ``invalidate_cache_many``, which collections override, and the advance runs in a copied
+#: context at more than one hop (``bypassing_write``'s and ``_write_heard``'s shields, ``_to_completion``); a parameter
+#: threaded through each would leave the next hop open, where the holder closes it for all of them
+_STATEMENT_STAMPS: ContextVar[tuple[tuple[str, BlockNamed[int]], ...]] = ContextVar(
+    "threetears_statement_stamps", default=()
+)
 
 
 def note_statement_stamp(table: str, s_min: int) -> None:
-    """note that a stamped write of ``table`` made in this context carried ``s_min``: the table's next advance in this
-    context names the lowest noted since its last one as its record's ``s_min`` (:func:`taken_statement_stamp`).
+    """note that a stamped write of ``table`` made in this context carried ``s_min``: the table's next advance names
+    the lowest noted since its last one as its record's ``s_min`` (:func:`taken_statement_stamp`), in whatever context
+    that advance runs.
 
     :param table: the table written
     :ptype table: str
@@ -704,25 +723,34 @@ def note_statement_stamp(table: str, s_min: int) -> None:
     if not 0 < s_min < 1 << 63:
         raise ValueError(f"a stamped write's s_min is a row epoch, a positive BIGINT: got {s_min}")
     held = _STATEMENT_STAMPS.get()
-    lowest = min([s_min, *(stamp for name, stamp in held if name == table)])
-    _STATEMENT_STAMPS.set((*(pair for pair in held if pair[0] != table), (table, lowest)))
+    lowest = s_min
+    for name, named in held:
+        if name == table and named.open:
+            # folded into the new holder, so no context still holding this one names it after the table's advance
+            lowest = min(lowest, named.value)
+            named.open = False
+    _STATEMENT_STAMPS.set((*(pair for pair in held if pair[0] != table), (table, BlockNamed(lowest))))
 
 
 def taken_statement_stamp(table: str) -> int | None:
-    """the lowest stamp the stamped writes of ``table`` made in this context carried since its last advance
-    (:func:`note_statement_stamp`), taken: the advance writing the table's record names it, and the next starts afresh.
+    """the lowest stamp the stamped writes of ``table`` carried since its last advance (:func:`note_statement_stamp`),
+    taken: the advance writing the table's record names it, and closes it for every context holding it, so the next
+    starts afresh even when this advance runs in a copy of the writer's context (``asyncio.shield``).
 
     :param table: the table being advanced
     :ptype table: str
-    :return: the stamp; None when no stamped write of the table was noted
+    :return: the stamp; None when no stamped write of the table was noted, or its advance already took it
     :rtype: int | None
     """
     held = _STATEMENT_STAMPS.get()
-    found = [stamp for name, stamp in held if name == table]
-    if not found:
-        return None
-    _STATEMENT_STAMPS.set(tuple(pair for pair in held if pair[0] != table))
-    return found[0]
+    found: int | None = None
+    for name, named in held:
+        if name == table and named.open:
+            found = named.value
+            named.open = False
+    if any(name == table for name, _ in held):
+        _STATEMENT_STAMPS.set(tuple(pair for pair in held if pair[0] != table))
+    return found
 
 
 #: the request field marking a delete as quiet-time cleanup's (:mod:`~threetears.core.collections.quiet_cleanup`):
