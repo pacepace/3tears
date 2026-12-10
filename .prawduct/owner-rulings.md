@@ -8,9 +8,12 @@
 **2026-12-10.** On how tests stop reading the live clock and randomness, the owner turned from `threetears.ambient`:
 "I have become deeply skeptical of ambient, mainly for the new package it requires. I don't think the maintainer will
 accept, and I think he'd be right to not structure packages to satisfy a test tool", then "let's pivot to the new
-approach to cacheability". The new approach: testament pins the wall clock and entropy per test, in its recorder and in
-a pytest plugin that runs off the pool too, with a `pin` fixture for tests and a `[suites.<s>.pin]` manifest table
-(brookstalley/testament#1470). 3tears' product code and package graph do not change for it. This replaces the
+approach to cacheability". The new approach: testament pins the wall clock and entropy per test
+(brookstalley/testament#1470). As testament's owner settled it the same day: off by default, on per suite with
+`[suites.<s>.pin]`, applied only when testament runs the suite (never on plain pytest, so laptop and GitHub runs stay on
+the real clock and no test may assert the anchor's date); the clock starts at the anchor and keeps running; a test that
+needs exact stamps, or must compare with an outside clock, takes a marker the project registers, which freezes the clock
+or turns the pin off for that test; no fixture and no published plugin. 3tears' product code and package graph do not change for it. This replaces the
 2026-12-03 rulings that created `3tears-ambient` and made `ambient.real_now()` the exception route. Then: "just kill
 ambient, it will only confuse people": `feat/ambient` and its working branches were deleted unpushed, and the
 uncommitted `uuid-utils` removal with them.

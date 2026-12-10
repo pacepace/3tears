@@ -73,7 +73,7 @@ cache key for every suite. The sources:
 
 **Out of scope:**
 - pinning the clock and randomness inside a test (testament's per-test pin, brookstalley/testament#1470);
-- the 62 P3 sites (fakes and helpers reading the clock), which move onto that pin's fixture in phase 2;
+- the 62 P3 sites (fakes and helpers reading the clock), which phase 2 checks against that pin (a patch the recorder can't see stays, a time-machine one moves off it);
 - the loop-stall guard's thread clock, a testament recorder fix.
 
 **Decisions made mid-build:**
