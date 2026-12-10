@@ -50,6 +50,22 @@ transaction still open is refused (`EpochRecordBusyError`) and the write stands,
 lease is held, and a writer with no lease given supersedes as before. No column, record format, lease read, timer or
 TTL is added: a record an older release wrote reads as it did.
 
+### core: a pin is let go by `arelease()`; only an overtaken version is a writer's refusal
+
+- **New `SharedLease.arelease()`** (`threetears.core.shared_arrow`): `release()` from the event loop, run on a thread
+  (the release sweeps the store's directory: blocking file work), as `MappedSegment.aclose()` runs a result's close.
+  Harmless twice; a failed release is raised to the awaiting caller; a caller cancelled mid-release leaves it to
+  finish on its thread, a failure then logged and counted (`contained_errors_total`).
+- **Fixed** (`cut_updates`): a `ValueError` from the writer's version write was read as the writer's refusal
+  (`FailedBy.WRITER_REFUSAL`: another replica wrote this version) whatever it was, so a write that failed for another
+  reason (a change to a table the set does not declare, say) recorded no failed cut and the cut was named again at
+  every pass. Now only `VersionOvertakenError` is the refusal; any other `ValueError` is the cut's own failure
+  (`FailedBy.CUT_WORK`), recorded as a failed cut as any build failure is.
+
+**Consumers (reports):** let go of a pin with `await lease.arelease()` (through `PinnedVersion`) in place of handing
+`release` to a thread itself; a version write refused in a set's pass (`WRITER_REFUSAL`) carries a
+`VersionOvertakenError`, and any other `ValueError` from the write arrives as `CUT_WORK`.
+
 ### core: a writer's decision states its result's bound, and its result grows to it
 
 **Fixed** (reports' first LSF pull of a large state, 2026-12-09). `WriterDrops.name` ran a decision's job with 1 MiB

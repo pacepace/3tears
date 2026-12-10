@@ -3272,6 +3272,29 @@ class SharedLease:
             os.close(descriptor)
             self._on_release()
 
+    async def arelease(self) -> None:
+        """:meth:`release` from the event loop: run on a thread, so the loop runs while the store sweeps its directory
+        (a version no longer current and held by nobody is retired: its files removed). Harmless twice.
+
+        WHY here (2026-12-09): a consumer lets go of its pins inside its own passes (reports' scope versions, default
+        views and compute workers), and its rule keeps the hand-off of a release to a thread out of its product code;
+        the let-go is the store's, run off the loop as :meth:`MappedSegment.aclose` runs a result's.
+
+        A release that fails is raised here. A caller cancelled while it runs leaves it to finish on its thread, and a
+        failure then is logged and counted (nobody is left to raise it to), as a cancelled result's let-go is.
+
+        :return: nothing
+        :rtype: None
+        """
+        releasing = asyncio.ensure_future(asyncio.to_thread(self.release))
+        try:
+            await asyncio.shield(releasing)
+        except asyncio.CancelledError:
+            releasing.add_done_callback(
+                functools.partial(_said_if_failed, what="a cancelled shared Arrow version lease's release failed")
+            )
+            raise
+
     def __enter__(self) -> SharedVersion:
         return self.version
 
