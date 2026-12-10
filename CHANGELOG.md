@@ -6,6 +6,34 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: a reply that writes the same tool call thousands of times runs it once
+
+**Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
+its output ran out, and `promote_written_tool_calls` made every copy a real call: samhla ran them all, and their
+results overflowed every later call's context window. `resolved_written_calls` (which every promotion reads) now
+runs a call written again with the same arguments once, and promotes nothing when one reply writes more than
+64 distinct calls: the markup is left as written, so `WrittenToolCallMiddleware` asks the
+model again. Both are logged at WARNING.
+
+**Consumers:** nothing to change.
+
+### langgraph, models: a summary backlog no longer locks a conversation out, nor its key
+
+**Fixed:** `RollingSummaryMiddleware` sent every unfolded message to the summarizer in one call. A backlog that built
+up while summary calls failed (a quota running out, say) grew past the model's context window, so the summary call
+could never succeed again, and the model call after it, sent the whole unfolded window, failed the same way. A
+backlog is now folded in chunks of at most `fold_budget` tokens (new; default four times `token_budget`), each call
+carrying the summary so far. A chunk may end inside a run of tool results (one answer that made 4362 tool calls had
+results past the window on their own), so the summary is stored only where no tool result follows: a failure part
+way keeps what was stored, the next turn carries on, and no stored cursor orphans a tool result. One message bigger
+than `fold_budget` is clipped in the summarizer's transcript (the history keeps it whole). The circuit breaker counted those oversized calls as provider failures: five opened the breaker on that
+credential, every probe was the same call, and every other conversation on the key was refused while the provider
+was up. A request the provider rejects (`is_request_rejected`, new: an `invalid_request`, or HTTP 400, 404, 413, 422)
+now counts against neither breaker, and a probe it answers closes the breaker. 401, 402, 403, 429, 5xx and
+connection failures count as before.
+
+**Consumers:** nothing to change. A host whose summary model has a small context window passes `fold_budget`.
+
 ### models, core: a model key pool, and a budget ledger every process shares
 
 **Added:** `threetears.models.key_pool`: a chat model run on 1..n API keys for one provider, each inside an
