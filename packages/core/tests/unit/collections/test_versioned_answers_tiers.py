@@ -451,3 +451,55 @@ class TestASwapNeverCachesARowAPeerReplacedWhileItAdvanced:
         await announcing
         recorded = await a.announced("all")
         assert recorded is not None and recorded.latest.version == "v2", "A cached its older row over B's newer one"
+
+
+class TestAnAnnounceIsHeard:
+    """a replica hears an announced record change, its own or a peer's, through its L1's change listeners: no new
+    record, watch, timer or poll."""
+
+    async def test_a_local_announce_calls_the_listener_with_its_scope_once(self) -> None:
+        a = await _replica(FakeNatsClient())
+        heard: list[str] = []
+        a.on_announced(heard.append)
+        await a.announce("v1", 1, scope="all")
+        assert heard == ["all"], heard
+
+    async def test_a_peers_announce_reaches_the_listener_through_its_broadcast(self) -> None:
+        bus = FakeNatsClient()
+        a, b = await _replica(bus), await _replica(bus)
+        await a.announce("v1", 1, scope="all")
+        heard: list[str] = []
+        a.on_announced(heard.append)
+        await b.announce("v2", 2, scope="all")
+        assert await _eventually_heard(heard), "a peer's announce never reached the listener"
+        assert set(heard) == {"all"}, heard
+
+    async def test_a_change_to_any_other_index_row_is_not_heard(self) -> None:
+        bus = FakeNatsClient()
+        a, b = await _replica(bus), await _replica(bus)
+        heard: list[str] = []
+        a.on_announced(heard.append)
+        await a.answer("v1", "page", _Computer(), order=1, scope="all")
+        await b.answer("v1", "other", _Computer(), order=1, scope="all")
+        a.current_version("v2", 2, scope="all")
+        await asyncio.sleep(0.05)
+        assert heard == [], heard
+
+    async def test_the_remover_stops_the_listener(self) -> None:
+        bus = FakeNatsClient()
+        a, b = await _replica(bus), await _replica(bus)
+        heard: list[str] = []
+        remove = a.on_announced(heard.append)
+        remove()
+        await a.announce("v1", 1, scope="all")
+        await b.announce("v2", 2, scope="all")
+        await asyncio.sleep(0.05)
+        assert heard == [], heard
+
+
+async def _eventually_heard(heard: list[str], seconds: float = 2.0) -> bool:
+    for _ in range(int(seconds / 0.01)):
+        if heard:
+            return True
+        await asyncio.sleep(0.01)
+    return bool(heard)

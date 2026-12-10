@@ -1555,6 +1555,32 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         announced = record.latest if record.latest.order > order else own
         return announced, record
 
+    def on_announced(self, listener: Callable[[str], None]) -> Callable[[], None]:
+        """call ``listener`` with a scope whenever its announced-version record changes in this replica's L1.
+
+        Heard through the index's L1 change listeners
+        (:meth:`~threetears.core.collections.base.BaseCollection.add_l1_change_listener`): this replica's own
+        :meth:`announce` or :meth:`forget` writing the record, and a peer's, whose broadcast evicts this replica's
+        copy. No record, watch, timer or poll of its own. A change may be heard more than once (an eviction, then
+        the read that brings the row back); read :meth:`announced` for what the record now holds. A broadcast
+        this replica missed is not heard here; its registry's catch-up corrects its L1 then.
+
+        The listener is called synchronously on the event loop, inside the change: it must be cheap (start work,
+        never do it) and must not raise.
+
+        :param listener: called with the record's scope
+        :ptype listener: Callable[[str], None]
+        :return: a call that removes the listener
+        :rtype: Callable[[], None]
+        """
+
+        def heard(entity_id: Any) -> None:
+            name = entity_id[0] if isinstance(entity_id, tuple) else entity_id
+            if isinstance(name, str) and name.startswith(_ANNOUNCED):
+                listener(name[len(_ANNOUNCED) :])
+
+        return self._index.add_l1_change_listener(heard)
+
     async def announced(self, scope: str = "") -> Announced | None:
         """the announced-version record for ``scope``, as :meth:`announce` keeps it.
 
