@@ -333,3 +333,12 @@ model's judgment; the governing section states that purpose and what judgment mu
 ranking or a phrasebook. It amends the 12-10 (later) ruling (3) from a rule code applies to the frame the model works
 in. Lands in a new governing section (`information-architecture.md` §3.4) and the analyst skill. Not granted: merging
 any PR.
+
+**2026-12-10 (night, later).** On the governing section's three follow-ups, the owner said "yes to all recs". (1) Where
+an analyst report exists, its headline is also the code-written page's headline, with code's sentence below it as the
+plain facts; `report/verdict.py` adds no further ranking rules and changes only to keep its sentences true. (2) The
+editor's first rubric item, "First screen", becomes "Most important takeaway" (does the page lead with what matters most
+to this reader, and is it true?); the 11-of-14 pass bar stays for now, revisited after the before-and-after pages. (3)
+Live spend approved: about 8 campaigns, each written under the old and the new analyst skill, on the promo-credit
+Anthropic keys, hard cap $40. Lands in `information-architecture.md` §3.4 and `build-plan-evals-report-takeaway.md`
+on `evals/report-takeaway`. Not granted: merging any PR, spend past $40.
