@@ -53,7 +53,7 @@ from threetears.core.collections.schema_backed import rail_arrow_types
 from threetears.core.collections.volume_fulls import (
     FullPart,
     FullPiece,
-    current_full_manifest,
+    acurrent_full_manifest,
     fingerprint_kinds,
     read_full_part,
     row_digests,
@@ -315,7 +315,7 @@ class DeltaDriftSampler:
         """
         if not self._holds_lease():
             return {}
-        manifest = await asyncio.to_thread(current_full_manifest, self._root)
+        manifest = await acurrent_full_manifest(self._root)
         differing: dict[str, list[tuple[str, ...]]] = {}
         for name in sorted(self._tables):
             entry = manifest.tables.get(name) if manifest is not None else None

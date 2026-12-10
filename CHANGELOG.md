@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the current full's manifest is read from the event loop by `acurrent_full_manifest()`
+
+**Added.** `acurrent_full_manifest(root)` (`threetears.core.collections.volume_fulls`): `current_full_manifest` from the
+event loop, its one directory listing and one file read run on a thread, as `SharedLease.arelease()` runs a release.
+Every 3tears caller that handed `current_full_manifest` to a thread itself (the full's stage, the copy follower, the
+drift check, the fold) now awaits it; the result is the same manifest.
+
+**Consumers (reports):** await `acurrent_full_manifest(root)` in place of handing `current_full_manifest` to a thread
+itself (the fileless-reset check's tool).
+
 ### core: a load's keys are known from its file's rows; a cut that cannot advance names the record
 
 **Fixed** (reports dev round 1, 2026-12-09: 565 browser cuts frozen). A load from files (`load_files`; the hub's
