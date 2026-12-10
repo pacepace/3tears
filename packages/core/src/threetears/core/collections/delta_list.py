@@ -141,6 +141,23 @@ is never "not yet" on that walk. It is answered as the log letting go of a recor
 (``record_missing``: another incarnation, or gone mid-walk) is still passed on, and the next read judges the log as it
 then is.
 
+**A quiet table marked past the reach** (dev round 2, 2026-12-10: 612 cuts stuck at a pod's start). The log's walk
+takes the position it walks to for one of the table's own records (a follower walks to the table's own generation), so
+a walk that ends before it says a record was dropped. A copy marks a QUIET table at the log's head (a full's token, or
+the first-sight quiet move): a record of another table. Walked to from the writer's reach before the writer's next list
+round recorded a reach past it, the walk found nothing of the table, the position was not the table's, and the reader
+was told ``list_behind_log``, final, though nothing moved. So a walk answered ``record_dropped`` that stopped before
+the reader's position is judged once more against the table's own newest record the log holds (``_table_walk``: one
+``newest_epochs`` read, the log's state then the last record of each of the table's keys; and, only when the log holds
+none of the table, the log's state once more for its front). The walk is complete when it found that record, or the
+record is at or before where the walk started: records leave this log only from its front (retention; discard-new
+evicts nothing), or by a reset's rollup, which leaves a newer record of its key, so none of the table can be missing
+past the newest one held. When the log holds none of the table, the front read after must not have passed the walk's
+start, the writer's own rule for its reach (``DeltaFolds._heard``). Anything else stays as before: ``aged_out`` (the
+front past the walk's start), a newest record the walk did not find (a real drop), and a newest record past the
+reader's position (the table written after the copy marked it; its next position is the table's own record, and that
+walk finds it) are ``list_behind_log``, final.
+
 Rolling upgrade: a list with no point (an older writer's) reads exactly as before; an older reader never opens the
 point (it reads blocks by number and ``floor.json``), so the blocks it reads are byte for byte as before.
 """
@@ -166,6 +183,8 @@ from threetears.core.collections.epoch_change import (
     EpochChange,
     EpochChangeReader,
     EpochLogExtent,
+    EpochLogNewest,
+    EpochWalk,
     LogRestoring,
 )
 from threetears.core.collections.generation import split_generation_token
@@ -264,6 +283,11 @@ class DeltaListRange:
     :ivar costs: what each worker job the read ran cost, measured in its worker, in the order run (module docstring,
         "What the reads cost"): one for a range the list was read for, none for one answered without a job; never
         part of the answer's equality. :attr:`held`'s is empty: counted once, here
+    :ivar detail: for a range the log's walk left incomplete, the walk as text for a log line: its own reason
+        (``aged_out``, ``record_dropped``, ``record_missing``), where it started, where the list ended, the writer's
+        reach the read trusted, and the position walked to (:func:`_walk_detail`); None otherwise. Never read for the
+        reason (that is :attr:`span`'s) and never part of the answer's equality. Why (dev round 2, 2026-12-10): 612 cuts
+        logged ``list_behind_log`` and nothing said which walk, from where to where, had decided it
     """
 
     span: DeltaFileRange
@@ -271,6 +295,7 @@ class DeltaListRange:
     blocks_read: int
     held: DeltaListRange | None = None
     costs: tuple[JobCost, ...] = field(default=(), compare=False)
+    detail: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,12 +310,15 @@ class DeltaListAt:
         block by name are not block reads
     :ivar costs: what each worker job the search ran cost, measured in its worker, in the order run (module
         docstring, "What the reads cost"); never part of the answer's equality
+    :ivar detail: for a token the log's walk could not count to, the walk as text for a log line
+        (:attr:`DeltaListRange.detail`); None otherwise, and never part of the answer's equality
     """
 
     position: DeltaListPosition | None
     reason: str | None = None
     blocks_read: int = 0
     costs: tuple[JobCost, ...] = field(default=(), compare=False)
+    detail: str | None = field(default=None, compare=False)
 
 
 def _incarnation_dir(incarnation: str) -> str:
@@ -933,9 +961,10 @@ async def _position_at(
         return DeltaListAt(
             DeltaListPosition(token=token, position=head_position), blocks_read=opened, costs=tuple(costs)
         )
-    walk = await reader.changes_after(table, start, token)
+    walk = await _table_walk(reader, table, start, token)
     if not walk.complete:
-        return DeltaListAt(None, _walk_reason(walk.reason), opened, tuple(costs))
+        detail = _walk_detail(walk, start, head_token, reached, token)
+        return DeltaListAt(None, _walk_reason(walk.reason), opened, tuple(costs), detail)
     return DeltaListAt(
         DeltaListPosition(token=token, position=head_position + len(walk.changes)),
         blocks_read=opened,
@@ -951,6 +980,95 @@ def _walk_reason(reason: str) -> str:
     WHY (owner's ruling 2026-12-04): a record is never "not yet" on the log's walk, so a dropped one passed on as the
     walk's reason held every reader on a record nothing brings back."""
     return "list_behind_log" if reason in ("aged_out", RECORD_DROPPED) else reason
+
+
+async def _table_walk(reader: EpochChangeReader, table: str, start: str, upto: str) -> EpochWalk:
+    """the log's walk of ``table``'s records after ``start`` up to ``upto``, judged against the table's own newest
+    record when the walk says one was dropped (module docstring, "A quiet table marked past the reach").
+
+    The walk (``changes_after``) takes ``upto`` for one of the table's records and calls a walk that ends before it
+    ``record_dropped``. A copy's mark of a quiet table is a record of another table, so for it that answer is asked
+    again: complete when the walk found the table's newest record the log holds (:func:`_found_the_newest`), the same
+    records. Every other answer is the walk's own. No read beyond the walk unless the walk said ``record_dropped``.
+
+    :param reader: the epoch change log
+    :ptype reader: EpochChangeReader
+    :param table: the table
+    :ptype table: str
+    :param start: where the walk starts (the list's end, or the writer's reach the read trusts)
+    :ptype start: str
+    :param upto: the reader's position: the copy's, or a full's token
+    :ptype upto: str
+    :return: the walk, complete when nothing of the table can lie past what it found
+    :rtype: EpochWalk
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    walk = await reader.changes_after(table, start, upto)
+    if (
+        not walk.complete
+        and walk.reason == RECORD_DROPPED
+        and isinstance(reader, EpochLogNewest)
+        and await _found_the_newest(reader, table, start, upto, walk.changes)
+    ):
+        walk = EpochWalk(changes=walk.changes, complete=True)
+    return walk
+
+
+async def _found_the_newest(
+    reader: EpochLogNewest, table: str, start: str, upto: str, changes: Sequence[EpochChange]
+) -> bool:
+    """whether a walk that stopped before ``upto`` found every record of ``table`` the log can hold up to it: the log's
+    newest record of the table is one the walk found, or at or before ``start``.
+
+    WHY this proves nothing is missing: records leave this log only from its front (retention; discard-new evicts
+    nothing) or by a reset's rollup, which leaves a newer record of its key. So no record of the table can be missing
+    after its newest one held. Where the log holds none of the table, a record after ``start`` may have left by the
+    front since the walk read: the log's state is read once more, after the newest, and its front must not have
+    passed ``start`` (the writer's own rule for its reach, ``DeltaFolds._heard``).
+
+    Reads, by key: one ``newest_epochs`` of the one table (the log's state, then the last record of each of the
+    table's keys: one read a key, never a record of another table); one more read of the log's state only when it
+    holds none of the table. Nothing when the walk reached ``upto`` (the drop it saw is not at its end: never this
+    question).
+
+    :param reader: the epoch log
+    :ptype reader: EpochLogNewest
+    :param table: the table
+    :ptype table: str
+    :param start: where the walk started
+    :ptype start: str
+    :param upto: where it was asked to reach
+    :ptype upto: str
+    :param changes: the records it found, oldest first
+    :ptype changes: Sequence[EpochChange]
+    :return: True when nothing of the table can lie between what the walk found and ``upto``
+    :rtype: bool
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    low, high = split_generation_token(start), split_generation_token(upto)
+    vouched = False
+    if low is not None and high is not None and low[0] == high[0]:
+        found = max([low[1], *(_seq(change.token) for change in changes)])
+        if found < high[1]:
+            # key: the table's own keys in the log; the log's state, then each key's last record
+            state, newest = await reader.newest_epochs((table,))
+            own = newest.get(table, 0)
+            vouched = state is not None and state.incarnation == low[0] and own <= found
+            if vouched and own == 0:
+                # the log holds none of the table: its front, read after, must not have passed the walk's start
+                later, _ = await reader.newest_epochs(())
+                vouched = later is not None and later.incarnation == low[0] and later.first_seq <= low[1] + 1
+    return vouched
+
+
+def _walk_detail(walk: EpochWalk, start: str, list_end: str, reach: str | None, upto: str) -> str:
+    """a walk the log left incomplete, as text for the reader's log line (:attr:`DeltaListRange.detail`): its own
+    reason, where it started, the list's end, the writer's reach the read trusted, and where it was asked to reach."""
+    return (
+        f"the log's walk answered {walk.reason}: from {start} (the list ends at {list_end}; the writer's reach "
+        f"{'trusted: ' + reach if reach is not None else 'not recorded or not trusted'}) to {upto}; first missing "
+        f"{walk.first_missing}"
+    )
 
 
 def _floor_job(root: str, table: str, incarnation: str) -> int:
@@ -1130,6 +1248,7 @@ def _incomplete(
     missing: str | None = None,
     listed: Sequence[_Fact] = (),
     costs: tuple[JobCost, ...] = (),
+    detail: str | None = None,
 ) -> DeltaListRange:
     span = DeltaFileRange(
         table=table,
@@ -1140,7 +1259,12 @@ def _incomplete(
         first_missing=missing or after.token,
     )
     return DeltaListRange(
-        span=span, reached=None, blocks_read=opened, held=_held(table, after, missing, listed), costs=costs
+        span=span,
+        reached=None,
+        blocks_read=opened,
+        held=_held(table, after, missing, listed),
+        costs=costs,
+        detail=detail,
     )
 
 
@@ -1270,14 +1394,17 @@ async def _range_read(
         return _incomplete(table, after, upto, status, opened, costs=costs)
     position = entries[-1][0] if entries else after.position
     if ended:
-        start = entries[-1][1] if entries else after.token
+        list_end = entries[-1][1] if entries else after.token
+        start = list_end
         if reached is not None and _seq(reached) > _seq(start):
             # the writer's walk vouched the list holds every record of the table through ``reached`` (module
             # docstring, "How far the walk reached"): no record lies between the list's end and it, so the log is
             # walked only after it (a quiet table's walk from its old last entry was aged_out: list_behind_log)
             start = reached
         if _seq(start) < high[1]:
-            walk = await reader.changes_after(table, start, upto)
+            # the copy's position may be a quiet mark, another table's record: judged against the table's own newest
+            # record (module docstring, "A quiet table marked past the reach")
+            walk = await _table_walk(reader, table, start, upto)
             if not walk.complete:
                 reason = _walk_reason(walk.reason)
                 # the list's entries read, then the log's records it holds before the stop, numbered on: the part
@@ -1285,7 +1412,8 @@ async def _range_read(
                 for change in _before(walk.changes, walk.first_missing):
                     position += 1
                     facts.append(_fact(delta_list_entry(position, change)))
-                return _incomplete(table, after, upto, reason, opened, walk.first_missing, facts, costs)
+                detail = _walk_detail(walk, start, list_end, reached, upto)
+                return _incomplete(table, after, upto, reason, opened, walk.first_missing, facts, costs, detail)
             for change in walk.changes:
                 position += 1
                 facts.append(_fact(delta_list_entry(position, change)))
