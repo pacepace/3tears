@@ -835,6 +835,8 @@ module = [
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_version_parts",
     "packages.core.tests.unit.collections.test_save_arrow",
     "packages.core.tests.arrow_door_support",
+    # and save_rows' stamps read back from the Arrow request its write door was sent
+    "packages.core.tests.unit.collections.test_save_rows",
     "packages.core.tests.fold_round_support",
     "packages.core.tests.unit.collections.test_volume_fulls",
     "packages.core.tests.unit.collections.test_full_pieces",

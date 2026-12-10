@@ -2969,12 +2969,14 @@ class _ProxyConnection:
         }
 
     def _copy_arrow_rows(
-        self, columns: Sequence[str], records: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop
+        self, table: str, columns: Sequence[str], records: Sequence[Sequence[Any]], loop: asyncio.AbstractEventLoop
     ) -> ArrowCopyRows | None:
         """a copy's rows as Arrow, when they fit one request: within its budget (:meth:`copy_budget_bytes`, or the
         ceiling and the server's ``max_payload`` when the hub announced none) with room for the envelope. Rows Arrow
         lays out wider than their JSON (small integers, nulls) may not; those are sent as JSON, which the budget sized.
 
+        :param table: the table copied into, named in the log line of a column that takes a slow path
+        :ptype table: str
         :param columns: the columns each row supplies, in order
         :ptype columns: Sequence[str]
         :param records: the rows' values
@@ -2984,13 +2986,14 @@ class _ProxyConnection:
         :return: the rows, or None to send them as JSON
         :rtype: ArrowCopyRows | None
         """
-        rows = self._fitting_arrow_rows(columns, records, loop)
+        rows = self._fitting_arrow_rows(table, columns, records, loop)
         if rows is None:
             slow_path("nats_proxy.copy_json", len(records), "the arrow rows are past the request budget")
         return rows
 
     def _fitting_arrow_rows(
         self,
+        table: str,
         columns: Sequence[str],
         records: Sequence[Sequence[Any]],
         loop: asyncio.AbstractEventLoop,
@@ -3000,6 +3003,8 @@ class _ProxyConnection:
         within its budget (:meth:`copy_budget_bytes`, or the ceiling and the server's ``max_payload`` when the hub
         announced none) with room for the envelope; None, uncounted, when they do not. Blocking: the copy build thread.
 
+        :param table: the table copied into, named in the log line of a column that takes a slow path
+        :ptype table: str
         :param columns: the columns each row supplies, in order
         :ptype columns: Sequence[str]
         :param records: the rows' values
@@ -3011,7 +3016,7 @@ class _ProxyConnection:
         :return: the rows, or None
         :rtype: ArrowCopyRows | None
         """
-        rows = copy_rows_arrow(columns, records, loop=loop, text_cast=text_cast)
+        rows = copy_rows_arrow(columns, records, loop=loop, text_cast=text_cast, table=table)
         budget = self.copy_budget_bytes() or _copy_request_budget(
             _COPY_REQUEST_CEILING_BYTES, self._backend.broker_max_payload
         )
@@ -3161,7 +3166,9 @@ class _ProxyConnection:
         if self.write_arrow and self.copy_arrow and arrow_copy_available():
             # a hub with the write door: Arrow or nothing, the caller halving rows past one request
             # (SqlL3Backend._copy_halving), as an upsert's are; never the JSON request
-            rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop())
+            rows = await _on_copy_thread(
+                self._fitting_arrow_rows, table_name, columns, records, asyncio.get_running_loop()
+            )
             if rows is None:
                 raise ArrowWriteDoorClosedError(
                     f"{table_name}: the rows' Arrow is past one copy request's budget",
@@ -3170,7 +3177,7 @@ class _ProxyConnection:
                 )
         else:
             rows = (
-                await _on_copy_thread(self._copy_arrow_rows, columns, records, asyncio.get_running_loop())
+                await _on_copy_thread(self._copy_arrow_rows, table_name, columns, records, asyncio.get_running_loop())
                 if self.copy_arrow and arrow_copy_available()
                 else None
             )
@@ -3228,7 +3235,9 @@ class _ProxyConnection:
         :raises ArrowWriteDoorClosedError: when the rows' Arrow is past one request's budget; nothing is sent
         :raises DataLayerUnavailableError: on broker error
         """
-        rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop(), text_cast)
+        rows = await _on_copy_thread(
+            self._fitting_arrow_rows, table_name, columns, records, asyncio.get_running_loop(), text_cast
+        )
         if rows is None:
             raise ArrowWriteDoorClosedError(
                 f"{table_name}: the rows' Arrow is past one copy request's budget",
@@ -3291,7 +3300,9 @@ class _ProxyConnection:
             raise ArrowWriteDoorClosedError(
                 f"{table_name}: an upsert through the Arrow write door needs pyarrow", reason="pyarrow is not installed"
             )
-        rows = await _on_copy_thread(self._fitting_arrow_rows, columns, records, asyncio.get_running_loop(), text_cast)
+        rows = await _on_copy_thread(
+            self._fitting_arrow_rows, table_name, columns, records, asyncio.get_running_loop(), text_cast
+        )
         if rows is None:
             raise ArrowWriteDoorClosedError(
                 f"{table_name}: the rows' Arrow is past one copy request's budget",

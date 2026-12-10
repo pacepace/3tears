@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's column of one object in every row is converted once; the slow-path line names table, column and kinds
+
+**Fixed** (reports dev round 2: the writer holding's one 4-row `save_rows` into `state_fingerprints` converted its
+`date_created` and `date_updated` value by value, `arrow_copy.converted_column`, once per load). `save_rows` stamps
+every row with one datetime object, and an Arrow copy on the L3 rail (`copy_rows_arrow`: an upsert through the write
+door, a copy, an append) converted it once a row. A column whose every value is one and the same object (never
+`None`) is now converted once and laid out as that value repeated: the same Arrow type, values and JSON columns as the
+conversion a row gave, so the hub casts and stores exactly what it did on either engine. A `save_rows` of plain
+`str`/`int`/`float`/`bool` rows into a stamped table now takes no slow path. A column of rows' own values (a datetime
+built a row, a versioned row's carried `date_created`) is converted and counted as before. A direct connection
+(asyncpg) is unchanged: it binds the datetimes itself.
+
+**Added.** `slow_path(..., detail=...)` (`threetears.observe`): an optional mapping logged with the WARNING, never a
+metric label. `copy_rows_arrow(..., table=...)`: the table, named with the column and the kinds of value seen in a
+column's slow-path line (`arrow_copy.converted_column`, `arrow_copy.json_column`); empty by default. The rail passes
+it on every copy.
+
+**Consumers:** nothing to change.
+
 ### core: the current full's manifest is read from the event loop by `acurrent_full_manifest()`
 
 **Added.** `acurrent_full_manifest(root)` (`threetears.core.collections.volume_fulls`): `current_full_manifest` from the
