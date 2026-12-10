@@ -45,6 +45,15 @@ proves needed, stop and say so: a schema minor is shipped once Discodon pins a c
   banner) written over the campaign's current evidence. A draft or a report over earlier evidence does not lead;
   code's line leads, as today. A headline over evidence that has since moved could state a takeaway the page's own
   tables no longer support (T2) | reversible | user can veto]
+- [DECISION (2026-12-10, Chunk 02 builder's stop, verified at `analysis/service.py:1154-1163`): ruling (1) already
+  holds. `campaign_report`, the one route every surface reads, serves the analyst's page whole wherever the campaign's
+  analysis has a readable report document (drafts included, under their draft line); the code page appears only
+  without one, so a campaign never shows two headlines. Chunk 02 shrinks to the docstring, the docs note and the stale
+  "report document it is stored as" row. My earlier recommendation to the owner assumed the two pages coexisted |
+  reported to the owner]
+- [OPEN (owner, asked 2026-12-10): an analyst page over evidence that has since moved is served as the campaign's
+  page with no signal on the page itself (only the listing's `why_regenerate`, `ops/analysis.py:954 _runs_moved`).
+  That breaks T2. Build the page marker here, or file it]
 - [DECISION (inferred): the judge of the before-and-after run is the harness's scoring and pairwise judge as run 5
   ran it; its spend counts against the $40 cap. If it cannot run on a promo-credit Anthropic key, the OpenRouter
   judge is used as run 5 did (owner: "openrouter and all", 2026-11-09) and the readout says so | reversible]
