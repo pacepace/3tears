@@ -14,7 +14,7 @@ The first reasoning note. This is the form every exemplar takes. The point is th
 
 **The trap.** The pipeline reads qwen3.8-flash as "no worse than the margin". That's true, but its interval (−10.8 to −3.4) excludes zero: it is clearly worse, by an amount the margin happens to allow. Leading with the margin verdict would make a regression read as a pass. So the lede states the size first, then the margin.
 
-**Story.** Decision. "Keep September. Both candidates cost more per reply and stay in character less often." Confidence is high, if the caveats aren't material:
+**Story.** Decision. "Keep September: both candidates cost more per reply, and neither stays in character better." Cost leads: it settles the call, and the uncalibrated judge cannot touch it. Confidence is high, if the caveats aren't material:
 - **The judge is uncalibrated.** This only matters if it misreads in-character replies, and the deciding finding (cost) doesn't depend on it.
 - **The aspect and control were chosen afterward.** This only matters if a different choice would have favored a candidate.
 - **The late margin:** checked, not open. The call holds at every margin.

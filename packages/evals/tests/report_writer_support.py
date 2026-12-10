@@ -68,7 +68,7 @@ DOC: Final[dict[str, Any]] = converted_doc("prototype3/kairo")
 
 #: The rubric's items as ``editor.md`` names them, in order.
 RUBRIC: Final = (
-    "First screen",
+    "Most important takeaway",
     "Coherent story",
     "Honest emphasis",
     "Sound elision",

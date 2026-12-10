@@ -71,3 +71,12 @@ date = 2026-11-14
 basis = "unmeasured"
 monthly_envelope_usd = 50
 reason = "the owner's one-row ruling (#1124): charts.md states that a one-row change chart is refused and points a single gap to a compare chart of the pair, the rule the code now applies, not measured"
+
+[[shipped]]
+skill = "5af672211a5228df065267f5119c075d1a3f82b479bd3a49924d47e6b7a0e097"
+analyst = "0829b2a9797e9241f6fa2bf48ec98250e23bce7ec2cbe76d38819cbb2610ec98"
+editor = "3f041b1b3d7496c485e9601743a838521bcec868e76b17d79b59f11ddad9362d"
+date = 2026-12-10
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's promotion ruling (2026-12-10, 'yes new defaults'): the headline is the reader's most important takeaway by judgment, T1 to T5 hard and the rest considerations, the editor's item 1 'Most important takeaway'; promoted on the owner's read of the drafted headlines of a live run against the previous skill (campaign 01a26119-99ad-71f7-b493-0e2ab5c1e76f, Opus 5.5 writer and editor, 6 held-out cases, $13.69), whose gate read undecided with most reports stopped early on their budget, so not measured; one principles.md sentence restores the run's predecessor wording that a cost comparison names the provider each model was served by and never ranks models on cost alone"
