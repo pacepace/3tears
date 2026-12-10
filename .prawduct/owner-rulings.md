@@ -310,3 +310,9 @@ listing what was compared. (4) The testament cache sweep waits for testament#147
 integration branch, so a pin cut from `evals/main` would drop it. Asked to carry it: "let's get it into evals/main so we
 don't lose it". Done as a true merge into `evals/main`; the certificate stays current (no file it decides changed). Not granted: moving `evals/trust-numbers`, merging
 any PR.
+
+**2026-12-10 (late).** On the statistics certificate's cost, the owner said "yes to all recommendations": (1) between
+tags, `test_stats_certificate.py` gates whether to re-certify (only a file in `DECIDES` makes it stale); (2) a tag,
+including a consumer pin, stays held to every file the certification imports (no narrowing for now; revisit if pin
+cuts become frequent); (3) fast-forward #1163's branch (`evals/trust-numbers`) to `evals/main`. Not granted: merging
+#1163.
