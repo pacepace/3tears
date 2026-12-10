@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a collection's own advance keys its records by its own tenancy, whatever name its instance is bound to
+
+**Fixed** (the hub's logs on a dev cluster: `audit_events` reported undeclared once a process). A collection's
+committed write advanced through `advance_for_write` naming no tenancy, so the tenancy was looked up by the instance's
+`table_name` among the names the classes declare. An instance bound to another name than its class declares (the hub's
+`AuditEventCollection` declares `platform_audit.audit_events`; each instance writes `<schema>_audit.audit_events` and
+answers `audit_events`) found no class: the lookup took its undeclared fallback, logged at ERROR and counted
+`threetears_undeclared_table_total{lookup="tenancy"}`, a fallback due to become a refusal. Now the collection passes its
+class's declared tenancy (`BaseCollection._own_tenancy`); a class declaring none is looked up and reported as before.
+Rows were already keyed by their tenant column before the advance, so no record moves key.
+
+**Consumers:** nothing to change.
+
 ### core: `WriterDrops` notes a load committed in several requests once; `WriterDrops.remembering`
 
 **Fixed** (reports' backfill, 2026-12-09: a decision's worker killed past 7 GiB). The store tells
