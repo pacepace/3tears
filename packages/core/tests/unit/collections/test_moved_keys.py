@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import pickle
+import time
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Final
@@ -61,7 +62,7 @@ from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.process_workers import ProcessWorkers
-from threetears.core.shared_arrow import JobKind, SharedArrowPool, SharedArrowStore, _Turns, job_kind
+from threetears.core.shared_arrow import JobKind, SharedArrowPool, SharedArrowStore, job_kind
 
 from packages.core.tests.durable_support import ConnOnlyPool
 from packages.core.tests.unit.collections.moved_keys_world import (
@@ -100,6 +101,7 @@ from threetears.core.collections.moved_keys import (
 )
 from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome
 from packages.core.tests.copy_workers_support import as_the_pool
+from packages.core.tests.unit.shared_arrow import jobs as job_jobs
 
 _RACES: Final = "located"
 _BINS: Final = "bins"
@@ -177,6 +179,14 @@ async def _moved(
     )
 
 
+async def _until_true(condition: Callable[[], bool], seconds: float = 30.0) -> None:
+    """wait, yielding to the loop, until ``condition()`` holds."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "the condition never held"
+        await asyncio.sleep(0.01)
+
+
 def _keys(moved: MovedKeys, table: str, cut: str) -> list[tuple[Any, ...]]:
     rows = moved.tables[table].of_cut(cut)
     assert rows is not None
@@ -238,32 +248,46 @@ async def test_several_commits_coalesce_to_distinct_keys(
 
 
 async def test_the_moved_keys_job_takes_the_kind_its_caller_set_and_is_ordinary_otherwise(
-    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
 ) -> None:
     """Flips if 3tears' own moved-keys job, submitted with no kind of its own, does not take the kind its caller set
     (``job_kind``): a reset's whole rewrite then competes with the live loads for the workers again. Outside the
-    block, the job is ordinary."""
-    asked: list[tuple[bool, JobKind]] = []
-    ask = _Turns.ask
-
-    def recording(turns: _Turns, reader: bool, kind: JobKind = JobKind.BACKGROUND) -> Any:
-        # each turn the pool's run asks for, as it asked
-        asked.append((reader, kind))
-        return ask(turns, reader, kind)
-
-    monkeypatch.setattr(_Turns, "ask", recording)
+    block, the job is ordinary. The pool's one worker is held while each read's job asks for it, so the pool's
+    waiting counts say the kind the job asked with."""
     root = tmp_path / "delta"
     log = MovedLog()
     start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
     log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1)]), "v1-a"))
-    with job_kind(JobKind.REWRITE):
-        rewrite = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start})
-    _close(rewrite)
-    ordinary = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, fold=False)
-    _close(ordinary)
+    log.fold(root)
+    started = tmp_path / "started"
+    waited: list[dict[str, int]] = []
+    read: list[MovedKeys] = []
+    for round_, kind in enumerate((JobKind.REWRITE, None)):
+        signals = tmp_path / f"signals-{round_}"
+        signals.mkdir()
+        busy = asyncio.ensure_future(
+            pool.run(job_jobs.note_start_then_wait, str(started), f"busy-{round_}", str(signals), read=False)
+        )
+        holder = f"busy-{round_}"
+        await _until_true(lambda: started.exists() and holder in started.read_text(encoding="utf-8").split())
+        if kind is None:
+            moving = asyncio.ensure_future(
+                _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, fold=False)
+            )
+        else:
+            with job_kind(kind):
+                moving = asyncio.ensure_future(
+                    _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, fold=False)
+                )
+        await _until_true(lambda: sum(pool.waiting.values()) == 1)
+        waited.append(pool.waiting)
+        (signals / "go").touch()
+        await busy
+        read.append(await moving)
+        _close(read[-1])
 
-    assert rewrite.files_read == 1 and ordinary.files_read == 1, "each read ran its job"
-    assert asked == [(False, JobKind.REWRITE), (False, JobKind.BACKGROUND)]
+    assert waited == [{"reader": 0, "background": 0, "rewrite": 1}, {"reader": 0, "background": 1, "rewrite": 0}]
+    assert [moved.files_read for moved in read] == [1, 1], "each read ran its job"
 
 
 async def test_a_file_keyed_otherwise_than_its_table_is_refused_as_a_key_mismatch_with_its_keys(

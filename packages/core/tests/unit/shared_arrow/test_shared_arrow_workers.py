@@ -12,14 +12,13 @@ import sys
 import textwrap
 import time
 from collections.abc import AsyncIterator, Callable
-from concurrent.futures import Future
 from pathlib import Path
 
 import pytest
 from prometheus_client import REGISTRY
 
 from packages.core.tests.unit.shared_arrow import jobs
-from threetears.core.shared_arrow import JobKind, SharedArrowPool, SharedArrowStore, _Turns, job_kind
+from threetears.core.shared_arrow import JobKind, JobResult, SharedArrowPool, SharedArrowStore, job_kind
 
 #: a serving process holding a pool of two workers over a store at ``argv[1]``: prints its pid, then each worker's
 #: pid and its parent's, then waits to be killed
@@ -75,6 +74,16 @@ def where(tmp_path: Path) -> Path:
     """the test's directory: ``shm`` the store's root, ``signals`` the jobs' signal files."""
     (tmp_path / "signals").mkdir()
     return tmp_path
+
+
+@pytest.fixture
+async def pair(where: Path) -> AsyncIterator[SharedArrowPool]:
+    """two workers over a store, shut down after the test."""
+    made = SharedArrowPool(
+        SharedArrowStore(where / "shm", max_bytes=16 << 20), workers=2, private_bytes=1 << 40, name="pair"
+    )
+    yield made
+    await made.close()
 
 
 @pytest.fixture
@@ -196,130 +205,134 @@ class TestReadersGoFirst:
         assert started.read_text(encoding="utf-8").split() == ["busy", "kept", "after"]
 
 
-def _given(*turns: Future[None]) -> list[bool]:
-    """whether each turn was given its worker (done, not cancelled)."""
-    return [turn.done() and not turn.cancelled() for turn in turns]
-
-
 def _waiting_gauge(pool: str, kind: str) -> float | None:
     """the ``threetears_shared_arrow_jobs_waiting`` gauge's value for ``pool`` and ``kind``."""
     return REGISTRY.get_sample_value("threetears_shared_arrow_jobs_waiting", {"pool": pool, "kind": kind})
 
 
+def _started(where: Path) -> list[str]:
+    """the jobs started so far, in the order they were given their workers."""
+    started = where / "started"
+    return started.read_text(encoding="utf-8").split() if started.exists() else []
+
+
+def _held(pool: SharedArrowPool, where: Path, name: str, reader: bool = False) -> asyncio.Future[JobResult]:
+    """a job that notes its start as ``name`` and holds its worker until :func:`_release` of ``name``; submitted
+    in the caller's context, so under the caller's :func:`job_kind`."""
+    signals = where / "signals" / name
+    signals.mkdir()
+    return asyncio.ensure_future(
+        pool.run(jobs.note_start_then_wait, str(where / "started"), name, str(signals), read=False, reader=reader)
+    )
+
+
+def _release(where: Path, name: str) -> None:
+    """let the job :func:`_held` as ``name`` end."""
+    (where / "signals" / name / "go").touch()
+
+
+async def _holding(where: Path, *names: str) -> None:
+    """wait until each of ``names`` has started (and so holds its worker)."""
+    await _until(lambda: set(names) <= set(_started(where)), f"{names} started")
+
+
 class TestRewritesGoAfterOrdinaryJobs:
-    def test_an_ordinary_job_asked_later_is_given_a_worker_before_every_waiting_rewrite_job(self) -> None:
-        """Flips if a free worker goes to a rewrite's job waiting while an ordinary job asked after it waits: the
-        live loads queued behind a reset's rewrite."""
-        turns = _Turns(2, "rewrite-later")
-        busy = [turns.ask(False, JobKind.REWRITE), turns.ask(False)]
-        rewrites = [turns.ask(False, JobKind.REWRITE) for _ in range(3)]
-        ordinary = turns.ask(False)
-        assert _given(*busy) == [True, True]
-        assert _given(*rewrites, ordinary) == [False, False, False, False]
+    async def test_an_ordinary_job_submitted_later_runs_before_every_waiting_rewrite_job(
+        self, pair: SharedArrowPool, where: Path
+    ) -> None:
+        """Flips if a worker handed back goes to a rewrite's job waiting while an ordinary job submitted after it
+        waits: the live loads queued behind a reset's rewrite."""
+        with job_kind(JobKind.REWRITE):
+            busy_rewrite = _held(pair, where, "busy-rewrite")
+        await _holding(where, "busy-rewrite")
+        busy = _held(pair, where, "busy")
+        await _holding(where, "busy")
+        queued = []
+        with job_kind(JobKind.REWRITE):
+            for at in range(3):
+                queued.append(
+                    asyncio.ensure_future(
+                        pair.run(jobs.note_start, str(where / "started"), f"rewrite-{at}", read=False)
+                    )
+                )
+                await asyncio.sleep(0)
+        queued.append(asyncio.ensure_future(pair.run(jobs.note_start, str(where / "started"), "ordinary", read=False)))
+        await asyncio.sleep(0)
+        assert pair.waiting == {"reader": 0, "background": 1, "rewrite": 3}
 
-        turns.give_back()
-        assert _given(ordinary, *rewrites) == [True, False, False, False]
-        for served in range(1, 4):
-            turns.give_back()
-            assert _given(*rewrites) == [True] * served + [False] * (3 - served)
+        # one worker handed back, the other held: the waiting jobs run one at a time, in the order they are served
+        _release(where, "busy-rewrite")
+        await asyncio.gather(busy_rewrite, *queued)
+        _release(where, "busy")
+        await busy
 
-    def test_a_running_rewrite_job_keeps_its_worker_when_an_ordinary_job_arrives(self) -> None:
-        """Flips if an ordinary job's arrival takes a worker from a rewrite's job already given it, or is given a
-        worker none has handed back."""
-        turns = _Turns(2, "rewrite-running")
-        running = [turns.ask(False, JobKind.REWRITE), turns.ask(False, JobKind.REWRITE)]
-        ordinary = turns.ask(False)
+        assert _started(where) == ["busy-rewrite", "busy", "ordinary", "rewrite-0", "rewrite-1", "rewrite-2"]
 
-        assert _given(*running) == [True, True], "a given turn is never taken back"
-        assert _given(ordinary) == [False], "no worker was handed back"
-        assert turns.waiting() == {"reader": 0, "background": 1, "rewrite": 0}
-        turns.give_back()
-        assert _given(ordinary) == [True]
+    async def test_running_rewrite_jobs_keep_their_workers_when_an_ordinary_job_arrives(
+        self, pair: SharedArrowPool, where: Path
+    ) -> None:
+        """Flips if an ordinary job's arrival stops, fails or takes the worker of a rewrite's job already running:
+        it waits for a worker handed back."""
+        with job_kind(JobKind.REWRITE):
+            running = [_held(pair, where, "rewrite-0"), _held(pair, where, "rewrite-1")]
+        await _holding(where, "rewrite-0", "rewrite-1")
+        ordinary = _held(pair, where, "ordinary")
+        await asyncio.sleep(0)
+        assert pair.waiting == {"reader": 0, "background": 1, "rewrite": 0}
+        assert not any(each.done() for each in running)
 
-    def test_with_no_ordinary_job_waiting_every_worker_serves_rewrite_jobs(self) -> None:
-        """Flips if a worker is held back from a rewrite's jobs while nothing else waits: free workers, and every
-        worker handed back, go to them."""
-        turns = _Turns(2, "rewrite-alone")
-        first = [turns.ask(False, JobKind.REWRITE) for _ in range(2)]
-        assert _given(*first) == [True, True], "both free workers serve the rewrite"
+        _release(where, "rewrite-0")
+        await _holding(where, "ordinary")
+        _release(where, "ordinary")
+        _release(where, "rewrite-1")
+        ended = await asyncio.gather(*running, ordinary)
 
-        rewrites = [turns.ask(False, JobKind.REWRITE) for _ in range(2)]
-        turns.give_back()
-        turns.give_back()
-        assert _given(*rewrites) == [True, True], "both workers handed back serve the rewrite"
-        assert turns.waiting() == {"reader": 0, "background": 0, "rewrite": 0}
+        assert [each.value for each in ended] == [None, None, None]
+        # the two rewrite jobs start side by side, in either order; the ordinary one only after a worker came back
+        assert sorted(_started(where)[:2]) == ["rewrite-0", "rewrite-1"]
+        assert _started(where)[2:] == ["ordinary"]
 
-    def test_each_kind_keeps_its_order_and_readers_go_first(self) -> None:
-        """Flips if a reader's job waits behind a background one (whatever its kind), or any kind is served out of
-        the order it asked in."""
-        turns = _Turns(1, "rewrite-order")
-        busy = turns.ask(False)
-        asked = [
-            ("rewrite-0", turns.ask(False, JobKind.REWRITE)),
-            ("pass-0", turns.ask(False)),
-            ("reader-0", turns.ask(True)),
-            ("rewrite-1", turns.ask(False, JobKind.REWRITE)),
-            ("reader-1", turns.ask(True, JobKind.REWRITE)),
-            ("pass-1", turns.ask(False, JobKind.BACKGROUND)),
-        ]
-        assert _given(busy) == [True]
-        served = []
-        for _ in asked:
-            turns.give_back()
-            served += [name for name, turn in asked if _given(turn) == [True] and name not in served]
+    async def test_with_no_ordinary_job_waiting_every_worker_serves_rewrite_jobs(
+        self, pair: SharedArrowPool, where: Path
+    ) -> None:
+        """Flips if a worker is held back from a rewrite's jobs while nothing else waits: both free workers, and both
+        handed back, run them side by side."""
+        with job_kind(JobKind.REWRITE):
+            first = [_held(pair, where, "rewrite-0"), _held(pair, where, "rewrite-1")]
+        # both run at once: each holds its worker until released
+        await _holding(where, "rewrite-0", "rewrite-1")
+        with job_kind(JobKind.REWRITE):
+            second = [_held(pair, where, "rewrite-2"), _held(pair, where, "rewrite-3")]
+        await asyncio.sleep(0)
+        assert pair.waiting == {"reader": 0, "background": 0, "rewrite": 2}
 
-        assert served == ["reader-0", "reader-1", "pass-0", "pass-1", "rewrite-0", "rewrite-1"]
-
-    def test_the_waiting_counts_and_gauge_say_the_jobs_waiting_by_kind(self) -> None:
-        """Flips if the counts or the gauge miss a job waiting, keep one that was given its worker, or keep one whose
-        caller stopped waiting."""
-        turns = _Turns(1, "rewrite-counts")
-        turns.ask(False)
-        rewrites = [turns.ask(False, JobKind.REWRITE) for _ in range(3)]
-        ordinary = turns.ask(False)
-        reader = turns.ask(True)
-        assert turns.waiting() == {"reader": 1, "background": 1, "rewrite": 3}
-        assert [_waiting_gauge("rewrite-counts", kind) for kind in ("reader", "background", "rewrite")] == [1, 1, 3]
-
-        assert turns.withdraw(rewrites[1]), "a waiting turn is withdrawn"
-        assert rewrites[1].cancelled()
-        assert turns.waiting() == {"reader": 1, "background": 1, "rewrite": 2}
-        assert _waiting_gauge("rewrite-counts", "rewrite") == 2
-
-        turns.give_back()
-        turns.give_back()
-        assert _given(reader, ordinary) == [True, True]
-        assert turns.waiting() == {"reader": 0, "background": 0, "rewrite": 2}
-        assert [_waiting_gauge("rewrite-counts", kind) for kind in ("reader", "background", "rewrite")] == [0, 0, 2]
-        assert not turns.withdraw(ordinary), "a turn already given is the caller's to give back"
-
-        turns.give_back()
-        turns.give_back()
-        assert _given(*rewrites) == [True, False, True]
-        assert turns.waiting() == {"reader": 0, "background": 0, "rewrite": 0}
-        assert _waiting_gauge("rewrite-counts", "rewrite") == 0
+        _release(where, "rewrite-0")
+        _release(where, "rewrite-1")
+        await _holding(where, "rewrite-2", "rewrite-3")
+        assert pair.waiting == {"reader": 0, "background": 0, "rewrite": 0}
+        _release(where, "rewrite-2")
+        _release(where, "rewrite-3")
+        await asyncio.gather(*first, *second)
 
     async def test_jobs_submitted_under_job_kind_wait_behind_ordinary_ones_and_readers(
         self, single: SharedArrowPool, where: Path
     ) -> None:
         """Flips if run does not read the kind its caller set (job_kind), or a rewrite's job is given the worker
-        ahead of an ordinary or a reader's job waiting, or any kind runs out of the order it was submitted in. The
-        pool's waiting counts say each queue meanwhile."""
-        signals, started = where / "signals", where / "started"
-        busy = asyncio.ensure_future(
-            single.run(jobs.note_start_then_wait, str(started), "busy", str(signals), read=False)
-        )
-        await _until(lambda: started.exists(), "the busy job started")
+        ahead of an ordinary or a reader's job waiting (a reader under job_kind is still a reader), or any kind runs
+        out of the order it was submitted in."""
+        busy = _held(single, where, "busy")
+        await _holding(where, "busy")
         queued = []
         submitted = [
             ("rewrite-0", False, JobKind.REWRITE),
             ("pass-0", False, JobKind.BACKGROUND),
+            ("reader-0", True, None),
             ("rewrite-1", False, JobKind.REWRITE),
-            ("reader-0", True, JobKind.REWRITE),
+            ("reader-1", True, JobKind.REWRITE),
             ("pass-1", False, None),
         ]
         for name, reader, kind in submitted:
-            run = single.run(jobs.note_start, str(started), name, read=False, reader=reader)
+            run = single.run(jobs.note_start, str(where / "started"), name, read=False, reader=reader)
             if kind is None:
                 queued.append(asyncio.ensure_future(run))
             else:
@@ -328,40 +341,64 @@ class TestRewritesGoAfterOrdinaryJobs:
                     queued.append(asyncio.ensure_future(run))
             # the run asks for its turn at its first step: each asks in the order submitted
             await asyncio.sleep(0)
-        assert single.waiting == {"reader": 1, "background": 2, "rewrite": 2}
+        assert single.waiting == {"reader": 2, "background": 2, "rewrite": 2}
 
-        (signals / "go").touch()
+        _release(where, "busy")
         await asyncio.gather(busy, *queued)
 
-        assert started.read_text(encoding="utf-8").split() == [
-            "busy",
-            "reader-0",
-            "pass-0",
-            "pass-1",
-            "rewrite-0",
-            "rewrite-1",
-        ]
+        assert _started(where) == ["busy", "reader-0", "reader-1", "pass-0", "pass-1", "rewrite-0", "rewrite-1"]
         assert single.waiting == {"reader": 0, "background": 0, "rewrite": 0}
+
+    async def test_the_waiting_counts_and_gauge_say_the_jobs_waiting_by_kind(
+        self, single: SharedArrowPool, where: Path
+    ) -> None:
+        """Flips if the counts or the gauge miss a job waiting, keep one that was given its worker, or keep one whose
+        caller stopped waiting."""
+        kinds = ("reader", "background", "rewrite")
+        busy = _held(single, where, "busy")
+        await _holding(where, "busy")
+        with job_kind(JobKind.REWRITE):
+            rewrites = [_held(single, where, f"rewrite-{at}") for at in range(3)]
+        ordinary = _held(single, where, "ordinary")
+        reader = _held(single, where, "reader", reader=True)
+        await asyncio.sleep(0)
+        assert single.waiting == {"reader": 1, "background": 1, "rewrite": 3}
+        assert [_waiting_gauge("single", kind) for kind in kinds] == [1, 1, 3]
+
+        rewrites[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await rewrites[1]
+        assert single.waiting == {"reader": 1, "background": 1, "rewrite": 2}
+        assert _waiting_gauge("single", "rewrite") == 2
+
+        _release(where, "busy")
+        await _holding(where, "reader")
+        assert single.waiting == {"reader": 0, "background": 1, "rewrite": 2}
+        assert [_waiting_gauge("single", kind) for kind in kinds] == [0, 1, 2]
+        for name in ("reader", "ordinary", "rewrite-0", "rewrite-2"):
+            _release(where, name)
+        await asyncio.gather(busy, reader, ordinary, rewrites[0], rewrites[2])
+
+        assert _started(where) == ["busy", "reader", "ordinary", "rewrite-0", "rewrite-2"]
+        assert single.waiting == {"reader": 0, "background": 0, "rewrite": 0}
+        assert [_waiting_gauge("single", kind) for kind in kinds] == [0, 0, 0]
 
     async def test_a_running_rewrite_job_ends_whole_when_an_ordinary_job_arrives(
         self, single: SharedArrowPool, where: Path
     ) -> None:
         """Flips if a rewrite's job running in the worker is stopped, failed or overtaken by an ordinary job that
         arrives while it runs."""
-        signals, started = where / "signals", where / "started"
         with job_kind(JobKind.REWRITE):
-            running = asyncio.ensure_future(
-                single.run(jobs.note_start_then_wait, str(started), "rewrite", str(signals), read=False)
-            )
-        await _until(lambda: started.exists(), "the rewrite's job started")
-        ordinary = asyncio.ensure_future(single.run(jobs.note_start, str(started), "ordinary", read=False))
+            running = _held(single, where, "rewrite")
+        await _holding(where, "rewrite")
+        ordinary = asyncio.ensure_future(single.run(jobs.note_start, str(where / "started"), "ordinary", read=False))
         await asyncio.sleep(0)
         assert single.waiting == {"reader": 0, "background": 1, "rewrite": 0}
         assert not running.done()
 
-        (signals / "go").touch()
+        _release(where, "rewrite")
         ended = await running
         await ordinary
 
         assert ended.value is None and ended.segment is None
-        assert started.read_text(encoding="utf-8").split() == ["rewrite", "ordinary"]
+        assert _started(where) == ["rewrite", "ordinary"]
