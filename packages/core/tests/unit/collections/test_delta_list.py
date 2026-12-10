@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from prometheus_client import REGISTRY
 
 pa = pytest.importorskip("pyarrow")
 
@@ -66,6 +67,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     LOG_RESTORING,
     OWED_WAIT,
     RECORD_DROPPED,
+    RESET_REASON,
     ChangedRow,
     EpochChange,
     EpochLogExtent,
@@ -90,7 +92,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     current_full_manifest,
     publish_full_manifest,
 )
-from threetears.core.exceptions import GenerationUnavailableError  # noqa: E402
+from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError  # noqa: E402
 from threetears.core.process_workers import JobCost, MemoryMeasure, ProcessWorkers, job_cost, job_costs  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
@@ -1160,6 +1162,72 @@ async def test_a_list_started_now_holds_every_record_the_log_still_holds(
     assert json.loads(delta_list_block_path(tmp_path, _T, _INC, 0).read_bytes())["starts_after"] == gone
     answer = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:0", 0), kept[-1])
     assert answer.span.reason == "before_list"
+    await folds.close()
+
+
+# --- a whole-table reset naming no file, met by the list's walk ------------------------------------------------------
+# Dev, 2026-12-09: the line's first start began each new list at the log's front, whose walk met older resets naming no
+# file that the full already covered; 14 tables were then held unfolded by one replica for the life of its process.
+
+
+def _fileless_reset(log: _Log) -> str:
+    """an older line's whole-table reset of ``_T`` whose record names no file (neither a change file nor an owed one)."""
+    return log.add(_T, whole_table=True, reason=RESET_REASON)
+
+
+def _fileless_met() -> float:
+    return REGISTRY.get_sample_value("delta_fold_fileless_resets_total", {"table": _T}) or 0.0
+
+
+async def _folded(folds: DeltaFolds, log: _Log, root: Path, name: str, version: int) -> str:
+    """a commit of ``_T`` told at ``version``, then the quiet fold: the table's full version once it ends."""
+    file = _save(root, name, version=version)
+    token = log.commit(_T, file)
+    folds.committed({_T: file}, {_T: token}, version=version, in_flight_from=None)
+    await folds.fold_open()
+    manifest = current_full_manifest(root)
+    assert manifest is not None
+    return manifest.tables[_T].version
+
+
+async def test_a_fileless_reset_the_full_already_covers_is_listed_as_history_and_the_table_folds_on(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a list started at the log's front whose walk meets a whole-table reset naming no file at or below the
+    table's position in the full the writer holds (an older line's record, the full made past it) marks the table
+    fileless, counts it or hands FilelessResetError on, rather than listing it as history: the list holds it, nothing
+    is read from L3, and the table's next commit is folded."""
+    log = _LogWithFront()
+    reset = _fileless_reset(log)
+    kept = [log.commit(_T, _save(tmp_path, f"w000{n}")) for n in range(1, 3)]
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=kept[-1])})
+    met = _fileless_met()
+    folds = await _started(tmp_path, log, workers)
+    assert [e[1] for e in _entries_on_disk(tmp_path)] == [reset, *kept], "listed: the list follows the log"
+    assert _fileless_met() == met, "history, not a fault: not counted"
+    token = await _folded(folds, log, tmp_path, "w0003", 5)
+    assert token == f"{_INC}:{log.seq}", "the table's next commit is folded"
+    await folds.close()
+
+
+async def test_a_fileless_reset_above_the_full_is_met_past_an_older_one_the_full_covers(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a list's first walk that meets an older reset naming no file the full covers, then one above the
+    full's position, judges only the first: the one above is the fault it is (FilelessResetError naming it, counted
+    once), and the table's commit after it is not folded."""
+    log = _HeldLog()
+    _fileless_reset(log)
+    kept = log.commit(_T, _save(tmp_path, "w0001"))
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=kept)})
+    folds = await _started(tmp_path, log, workers)  # the list rounds held off: the first walk comes below
+    above = _fileless_reset(log)
+    met = _fileless_met()
+    log.held = False
+    with pytest.raises(FilelessResetError) as raised:
+        await _told(folds, log, _save(tmp_path, "w0002"))
+    assert (raised.value.table, raised.value.position) == (_T, above)
+    assert _fileless_met() == met + 1
     await folds.close()
 
 

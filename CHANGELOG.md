@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a reset naming no file that the full already holds is history to the delta list
+
+**Fixed** (dev, a line's first start, 2026-12-09). A delta list begun at the log's front walks every record the log
+still holds, older than the full. Its first walk met whole-table resets naming no file that an older line wrote and the
+full already covered; each was judged a fault (`FilelessResetError`), so 14 tables were held fileless by one replica
+and its first load failed. Now the list's walk judges such a record against the floor its holding's start walked the
+log from (the full's oldest part, from the manifest the start already read): at or below it, the record is listed as
+history, the table is not marked and nothing is handed on. One above the floor stays the fault it is. Nothing more is
+read.
+
+**Consumers must act:** nothing.
+
 ### core: `WriterDrops` notes a load committed in several requests once; `WriterDrops.remembering`
 
 **Fixed** (reports' backfill, 2026-12-09: a decision's worker killed past 7 GiB). The store tells

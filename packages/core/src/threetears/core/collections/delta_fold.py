@@ -1414,6 +1414,10 @@ class DeltaFolds:
         #: the tables whose log holds a whole-table reset naming no file (:class:`FilelessResetError`): no commit of
         #: one is queued or folded past it in this process; a later start walks the log again
         self._fileless: frozenset[str] = frozenset()
+        #: each table's position the full held every record through when this holding's start judged the log from it
+        #: (:func:`_full_floor` of the manifest :meth:`_relearn` read): a whole-table reset naming no file at or below
+        #: it is history to the list's walk (:meth:`_fileless_past_full`). Replaced whole; reset by each start
+        self._judged_floors: Mapping[str, tuple[str, int]] = MappingProxyType({})
         #: the errors a running writer met (:meth:`_advance_list`) not yet raised by :meth:`wait`, in order: each is
         #: raised once, to whoever waits for the fold next
         self._fileless_heard: tuple[FilelessResetError, ...] = ()
@@ -1725,6 +1729,8 @@ class DeltaFolds:
         self._changes = started.changes
         self._notes = started.notes
         self._term = started.version if self._term is None else max(self._term, started.version)
+        # the floors the list judges resets naming no file by are this start's own (_relearn)
+        self._judged_floors = MappingProxyType({})
         # the start is called within the write it began: that write is open until a commit told says otherwise
         self._in_flight_from = (
             started.version if self._in_flight_from is None else min(self._in_flight_from, started.version)
@@ -1778,7 +1784,7 @@ class DeltaFolds:
                 GenerationUnavailableError
             ):  # NOSILENT: never written since its store was made; the round of its first commit looks
                 continue
-            held, at = split_generation_token(entry.version), split_generation_token(now)
+            held, at = _full_floor(entry), split_generation_token(now)
             if held is None or at is None:
                 continue
             if held[0] != at[0]:
@@ -1786,14 +1792,9 @@ class DeltaFolds:
                     name, "new_incarnation", detail=f"the full is of incarnation {held[0]}, the log of {at[0]}"
                 )
                 continue
-            low = min(
-                (
-                    parsed[1]
-                    for parsed in (split_generation_token(part.version) for part in entry.parts)
-                    if parsed is not None and parsed[0] == held[0]
-                ),
-                default=held[1],
-            )
+            low = held[1]
+            # the floor this start judges the log from: every record at or below it the full already holds
+            self._judged_floors = with_entry(self._judged_floors, name, held)
             if at[1] <= low:
                 # nothing to re-learn; a full whose floor the log's retention passed is recovered by the quiet pass the
                 # start's rounds end with (_advance_quiet), never left for a copy to wait on
@@ -3432,7 +3433,7 @@ class DeltaFolds:
         entries: list[tuple[Any, ...]] = []
         if split_generation_token(through) is not None and newest > int(through.rpartition(":")[2]):
             walk = await changes.changes_after(name, through, now)
-            fileless = _fileless_reset(walk.changes) if walk.complete and name not in self._fileless else None
+            fileless = self._fileless_past_full(name, walk) if name not in self._fileless else None
             if fileless is not None:
                 # met by a running writer as by a start (:meth:`_relearn`): counted, nothing of the table folded past
                 # it, the error handed to whoever awaits the fold. The record is still listed below: the list follows
@@ -3484,6 +3485,45 @@ class DeltaFolds:
         else:
             _LIST_ROUNDS.labels(outcome="current").inc()
         self._lists = with_entry(self._lists, name, (incarnation, position, through))
+
+    def _fileless_past_full(self, name: str, walk: EpochWalk) -> str | None:
+        """the first whole-table reset record naming no file in ``walk`` (:func:`_fileless_reset`) past the floor this
+        holding's start judged the table's log from (:attr:`_judged_floors`): the full held every record at or below
+        it. With no such floor (the table had no full at the start: rebuilt or recovered then), every such record is
+        judged as before. A complete walk only.
+
+        WHY (dev, 2026-12-09): a list begun at the log's front (``delta_list``, owner 2026-12-04) walks every record
+        the log still holds, older than the full. Its first walk on dev met resets naming no file that an older line
+        wrote, which the full already covered (the writer's own start walks from the floor and met none); each was
+        judged a fault, so 14 tables were held fileless by one replica and its first load failed. Such a record is
+        history: listed, never marked, nothing handed on. One above the floor stays the fault it is.
+
+        Why the start's floor and not the manifest now: a round folds a commit told before the list's walk after it
+        meets the reset, so the full may already sit past a reset no one judged (pinned by test_delta_list.py::
+        test_a_fileless_reset_above_the_full_is_met_past_an_older_one_the_full_covers).
+
+        Cost: nothing read; the floor is the manifest the start already read.
+
+        :param name: the table
+        :ptype name: str
+        :param walk: the list's walk of the table's records
+        :ptype walk: EpochWalk
+        :return: its generation token, or None when every such record is history (or none was met)
+        :rtype: str | None
+        """
+        floor = self._judged_floors.get(name)
+        found = None
+        if walk.complete:
+            found = _fileless_reset(
+                [change for change in walk.changes if floor is None or not _counted_by(change.token, floor)]
+            )
+            if found is None and _fileless_reset(walk.changes) is not None:
+                log.info(
+                    "a delta list walked past a whole-table reset naming no file that the full already holds: "
+                    "listed as history, the table folds on",
+                    extra={"extra_data": {"table": name, "floor": None if floor is None else f"{floor[0]}:{floor[1]}"}},
+                )
+        return found
 
     async def _thin_lists(self, gone: Collection[str]) -> None:
         """in the delete step that deleted ``gone``, remove each table's list blocks whose every file is gone
@@ -5228,6 +5268,34 @@ class _LostReach:
     detail: str = ""
     fallback: tuple[str, ...] = ()
     fallback_every: bool = False
+
+
+def _full_floor(entry: FullTable) -> tuple[str, int] | None:
+    """the position the full's ``entry`` holds every record of its table through: its incarnation, and the oldest
+    position of its parts of that incarnation (its version with no such part). What a restarted writer walks the log
+    from (:meth:`DeltaFolds._relearn`), and what a reset naming no file is judged history against
+    (:meth:`DeltaFolds._fileless_past_full`).
+
+    :param entry: the table's entry in the current full
+    :ptype entry: FullTable
+    :return: (incarnation, position), or None when its version is no token
+    :rtype: tuple[str, int] | None
+    """
+    held = split_generation_token(entry.version)
+    floor = None
+    if held is not None:
+        floor = (
+            held[0],
+            min(
+                (
+                    parsed[1]
+                    for parsed in (split_generation_token(part.version) for part in entry.parts)
+                    if parsed is not None and parsed[0] == held[0]
+                ),
+                default=held[1],
+            ),
+        )
+    return floor
 
 
 def _fileless_reset(changes: Sequence[EpochChange]) -> str | None:
