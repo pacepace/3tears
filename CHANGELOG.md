@@ -6,6 +6,29 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a load's keys are known from its file's rows; a cut that cannot advance names the record
+
+**Fixed** (reports dev round 1, 2026-12-09: 565 browser cuts frozen). A load from files (`load_files`; the hub's
+`l3.load_files`) writes, per request, a whole-table record naming the load's reach (a prefix a state) and a delta file
+of the request's rows that names no prefix. `delta_range_keys` answered `unnamed_reach` for such a record, so every cut
+whose range held one wrote nothing for any table and held its position for good. A load only inserts (a `COPY` with no
+conflict clause; the rows it makes obsolete leave by the replaced prefixes' own commit or by the copy-only clears its
+file names), so its rows are its record's whole change. Now a load request's file says so
+(`threetears.delta.load` in its metadata, `DeltaKeyRows.load`), and a file without the word in the form only a load's
+takes (`DeltaKeyRows.load_form`: no clear, not keys-only, not recreated, and either confirmed from L3 for a failed
+load request, or saved by its write with no delete marker and one set of columns written, none or every column) is
+read the same way. Both are read as known from their rows. The reach is never written into the file as a clear (that
+would drop every other run of each state). Every truly unknown record stays unknown: no file, a reset naming none, a
+recreated file of a record whose reach it does not name, an aged-out range.
+
+**Added:** `CannotAdvance.token` and `MovedTable.decided_by`, the record that made a table's keys unknown, said in the
+"file-set cut: nothing written this pass" line (`... at record <token>; held back from ...`).
+
+**Consumers:** nothing to change. A newer reader meets a file written before the word (on dev's and prod's volumes) by
+its form, so stuck cuts advance on their next pass with no data touched. An older reader meets a marked file as before
+(it reads the metadata by key and ignores the word: keys unknown as today). The format's version stays 4; rolling
+upgrades work in either order.
+
 ### core: a collection's own advance keys its records by its own tenancy, whatever name its instance is bound to
 
 **Fixed** (the hub's logs on a dev cluster: `audit_events` reported undeclared once a process). A collection's

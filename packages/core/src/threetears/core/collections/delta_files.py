@@ -327,6 +327,21 @@ _RECREATED_PARTIAL_METADATA: Final = b"threetears.delta.recreated_partial"
 #: field of its own (``keys_delta_file``), never ``delta_file``: an older reader ignores the field and reads the record
 #: as before (keys unknown, or the whole table), so it never opens the file either. The format's version stays
 _KEYS_ONLY_METADATA: Final = b"threetears.delta.keys_only"
+#: the file's schema metadata, on a load request's own file (``SchemaBackedCollection._save_load_delta``): ``b"1"``. It
+#: says the file's rows, and any copy-only clears it names, are the WHOLE change of its record: a load from files only
+#: inserts (a COPY with no conflict clause; a key L3 holds fails it), and the rows it makes obsolete are deleted by a
+#: commit of their own whose file names them (``LoadDelta.replaces``) or dropped by the copy-only clears this file
+#: names. So a reader taking the changed keys (:func:`~threetears.core.collections.epoch_change.delta_range_keys`) takes
+#: them from its rows, although its record is whole-table and names the load's reach (a prefix a state) that the file
+#: never clears. Absent from every other file, a file rebuilt from L3 included.
+#:
+#: Why (reports dev round 1, 2026-12-09): a load's record names its reach, and its file named no prefix, so the keys
+#: reader answered ``unnamed_reach`` for every load of ``lsf_projections`` (3 hub loads, 10,445 rows); 565 browser cuts
+#: that read the table could not advance and held their position for good. Clearing the reach in the file instead would
+#: drop every other run of each state from every reader. A reader built before it ignores it (each reads the metadata by
+#: key) and answers as before, so the format's version stays; a file written before it is read by its form
+#: (:attr:`DeltaKeyRows.load_form`)
+_LOAD_METADATA: Final = b"threetears.delta.load"
 #: the file's schema metadata: how it was made, :data:`_ORIGIN_WRITE` or :data:`_ORIGIN_L3`; on every file written
 #: (:func:`build_file_table`). Why: a file a write saved holds only that write's rows, but one the writer wrote
 #: from L3 (recreated by key for a lost or unreadable file, or confirmed for a failed load request) holds the rows as L3
@@ -630,6 +645,8 @@ class TableDelta:
         highest row epoch, given as the file is saved (:meth:`stamp_copy_clears`), or None until then
     :ivar from_l3: its rows were read from L3 by the writer (``delta_recreate``), not written by a transaction: its
         file says so (:data:`_ORIGIN_METADATA`), so a copy never applies it as a finished write's own rows
+    :ivar loaded: one load request's delta (``SchemaBackedCollection._save_load_delta``), its rows the whole change of its
+        record: its file says so (:data:`_LOAD_METADATA`). Set by that writer alone; False for any other delta
     """
 
     name: str
@@ -648,6 +665,7 @@ class TableDelta:
     prefix_epochs: tuple[int | None, ...] = ()
     copy_prefix_epochs: tuple[int | None, ...] = ()
     from_l3: bool = False
+    loaded: bool = False
 
     @property
     def stamped(self) -> bool:
@@ -1037,6 +1055,7 @@ class TableDelta:
             # (delta_recreate), so a recreated or confirmed file claims none it cannot vouch for
             prefix_epochs=self.stamped_epochs(),
             from_l3=self.from_l3,
+            load=self.loaded,
         )
 
     def stamped_epochs(self) -> tuple[int, ...] | None:
@@ -1223,6 +1242,7 @@ def build_file_table(
     copy_prefix_scopes: Sequence[str | None] = (),
     prefix_epochs: Sequence[int] | None = None,
     from_l3: bool = False,
+    load: bool = False,
 ) -> Any:
     """a delta file's table from its segments (:meth:`TableDelta.segments`): each typed as the table's columns, its
     rows marked deleted or not and each naming the columns its write set, joined, put in key order (a key's rows in the
@@ -1271,16 +1291,27 @@ def build_file_table(
     :param from_l3: mark the file made from L3, not saved by a write (:data:`_ORIGIN_METADATA`); ``confirmed`` implies
         it, since a confirmed file's rows are read from L3
     :ptype from_l3: bool
+    :param load: mark it one load request's own file, its rows the whole change of its record (:data:`_LOAD_METADATA`):
+        every segment a load's, no prefix cleared before the rows (its copy-only clears allowed), and saved by the write
+    :ptype load: bool
     :return: the file's table
     :rtype: pyarrow.Table
     :raises ImportError: without pyarrow
     :raises ValueError: when a write names a column the table does not have, a load's rows are not as many as its
         files hold, ``recreated_at`` is naive, or ``recreated_partial`` is given without it; when ``prefix_scopes``
         name a scope but are not one a prefix, or name no ``scope_column`` of the table outside its key; when
-        ``prefix_epochs`` are not one integer a prefix, or a delete marker of a file said stamped has no epoch
+        ``prefix_epochs`` are not one integer a prefix, or a delete marker of a file said stamped has no epoch; when
+        ``load`` is given for a file holding anything but a load's rows, clearing a prefix before them, or made from L3
     """
     if not _PYARROW:
         raise ImportError("a delta file needs pyarrow: install 3tears[snapshot]")
+    if load and (
+        prefixes or from_l3 or confirmed or recreated_at is not None or any(seg[0] != "load" for seg in segments)
+    ):
+        raise ValueError(
+            f"{name}: only a load request's own file says its rows are its whole change: a load's rows alone, no "
+            f"prefix cleared before them, saved by the write"
+        )
     if recreated_at is not None and recreated_at.tzinfo is None:
         raise ValueError(f"{name}: a recreate's time must name its zone, not {recreated_at!r}")
     if recreated_partial and recreated_at is None:
@@ -1368,6 +1399,8 @@ def build_file_table(
         metadata[_RECREATED_METADATA] = recreated_at.astimezone(UTC).isoformat().encode()
     if recreated_partial:
         metadata[_RECREATED_PARTIAL_METADATA] = b"1"
+    if load:
+        metadata[_LOAD_METADATA] = b"1"
     if ordered:
         metadata[ORDERED_METADATA] = json.dumps(list(key)).encode()
     return joined.replace_schema_metadata(metadata)
@@ -2470,6 +2503,14 @@ class DeltaKeyRows:
         and none as deleted, which is no verdict; the reader decides upsert or delete from each key's current row
     :ivar clears_table: one of :attr:`prefixes` is the empty prefix (width 0): the write cleared the whole table first
         (a reset's file), so the reader holds nothing of the table from before it
+    :ivar load: the file says it is one load request's own (:data:`_LOAD_METADATA`): its rows and the clears it names
+        are the whole change of its record, which names the load's reach and never clears it
+    :ivar load_form: a file without that word, in the form only a load request's file takes (one written before the
+        word, or a failed load request's file confirmed from L3): no prefix cleared, not keys-only, not recreated, and
+        either confirmed from L3 (:attr:`confirmed`: written only for a failed load request) or saved by its write with
+        no delete marker and one set of columns written, none (a COPY onto a table that keeps no versions) or every
+        column of the file (a versioned table's load). Read with the record by
+        :func:`~threetears.core.collections.epoch_change.delta_range_keys`, which says why the form is a load's alone
     """
 
     table: str
@@ -2484,6 +2525,8 @@ class DeltaKeyRows:
     state_unknown: Any = None
     keys_only: bool = False
     clears_table: bool = False
+    load: bool = False
+    load_form: bool = False
 
 
 def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | None = None) -> DeltaKeyRows:
@@ -2575,7 +2618,44 @@ def read_delta_key_rows(path: Path, *, state_column: str | None, table: str | No
         state_unknown=state_unknown,
         keys_only=keys_only,
         clears_table=bool(prefixes.num_rows) and bool(pc.any(pc.equal(prefixes.column(PREFIX_WIDTH), 0)).as_py()),
+        load=metadata.get(_LOAD_METADATA) == b"1",
+        load_form=_load_form(metadata, schema, rows, prefixes.num_rows),
     )
+
+
+def _load_form(metadata: Mapping[bytes, bytes], schema: Any, rows: Any, cleared: int) -> bool:
+    """whether a file has the form only a load request's file takes (:attr:`DeltaKeyRows.load_form`): read off its
+    metadata and the delete flags already read, no other column. Blocking, beside the read.
+
+    Why each condition (reports dev round 1, 2026-12-09): a load's own file clears nothing before its rows and holds
+    only its rows, all of one write set (none on a table that keeps no versions, every column on a versioned one,
+    ``TableDelta.load``); a failed load request's file confirmed from L3 is the one confirmed file that is not keys-only
+    and clears nothing. A recreated file is left out: a load's is rebuilt clearing its reach, so one that clears nothing
+    rebuilt a record whose reach is not in it.
+
+    :param metadata: the file's schema metadata
+    :ptype metadata: Mapping[bytes, bytes]
+    :param schema: the file's schema
+    :ptype schema: pyarrow.Schema
+    :param rows: the rows read (the delete flag among them)
+    :ptype rows: pyarrow.Table
+    :param cleared: how many prefixes it clears
+    :ptype cleared: int
+    :return: whether it has the form
+    :rtype: bool
+    """
+    plain = not cleared and not is_keys_only(metadata) and _RECREATED_METADATA not in metadata
+    confirmed = metadata.get(_CONFIRMED_METADATA) == _CONFIRMED_FROM_L3
+    written = plain and not confirmed and metadata.get(_ORIGIN_METADATA) != _ORIGIN_L3
+    if written:
+        columns = [name for name in schema.names if name not in (_DELETED_COLUMN, _WRITTEN_COLUMN)]
+        sets = json.loads(metadata[_WRITTEN_METADATA])
+        written = (
+            len(sets) <= 1
+            and all(not named or list(named) == columns for named in sets)
+            and not pc.any(pc.fill_null(rows.column(_DELETED_COLUMN), False)).as_py()
+        )
+    return (plain and confirmed) or written
 
 
 def read_delta_file_key_scopes(path: Path, *, table: str | None, column: str) -> Any:

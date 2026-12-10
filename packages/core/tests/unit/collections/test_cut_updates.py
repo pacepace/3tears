@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -868,6 +869,30 @@ async def test_a_table_whose_keys_are_unknown_writes_nothing_of_any_table_and_na
     assert need.cut == CutKey(_SET, "VA") and need.upto == volume.log.head()
     assert done.write.costs.parts_read == 0, "the copy was read for a pass that could write nothing"
     assert done.write.costs.cannot_advance == {"reset": 1} and done.write.costs.waiting == {}
+
+
+async def test_a_table_that_cannot_advance_names_the_record_that_decided_it_in_the_pass_line(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    night_parts: dict[str, pa.Table],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a pass whose table's keys are unknown does not say which record made them so: the deciding record's
+    epoch is on the table's result (``CannotAdvance.token``) and in the "nothing written this pass" line. Why (reports
+    dev round 1, 2026-12-09): 565 cuts said "keys unknown" and the record behind it (a load's) was found by hand."""
+    await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
+    reset = volume.log.add(RESULTS_TABLE, whole_table=True, reason=RESET_REASON)
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 1, "VA-G")]))
+    with caplog.at_level(logging.INFO, logger=_cut_updates.__name__):
+        done = await _unchanged(pool, lists, volume, copy)
+    assert done.write is not None and done.write.wrote is Wrote.CANNOT_ADVANCE
+    (need,) = done.write.cannot_advance
+    assert need.token == reset
+    (line,) = [record for record in caplog.records if record.getMessage() == "file-set cut: nothing written this pass"]
+    said = line.__dict__["extra_data"]["cannot_advance"]
+    assert said == [f"{RESULTS_TABLE} (keys unknown): reset at record {reset}; held back from {volume.log.head()}"]
 
 
 async def test_a_table_the_copy_refuses_to_read_by_key_writes_nothing_and_names_it(
