@@ -1482,9 +1482,12 @@ async def _set_up(volume: _Volume, night_parts: dict[str, pa.Table], cuts: Seque
 
 
 async def _stored(positions: FakeKvBucket) -> dict[str, str] | None:
-    """the set's position as its key holds it; None when absent."""
+    """the set's position as its key holds it, its tables' positions only (the failed names its value may carry
+    beside them are read by ``_failed_names``); None when absent."""
     entry = await positions.get_entry(key=set_position_key(_SET))
-    return None if entry is None else dict(json.loads(entry[0]))
+    if entry is None:
+        return None
+    return {table: at for table, at in json.loads(entry[0]).items() if table != _built("_FAILED_FIELD")}
 
 
 async def _hold_at(positions: FakeKvBucket, position: Mapping[str, str]) -> None:
@@ -2888,3 +2891,82 @@ async def test_a_pass_with_no_failed_cut_reads_one_record_key_a_named_cut_and_no
     assert done.named == ("VA",)
     position = set_position_key(_SET)
     assert sorted(read) == sorted([position, position, failed_cut_key(CutKey(_SET, "VA"))]), read
+
+
+async def _failed_names(positions: FakeKvBucket) -> list[str]:
+    """the names of the cuts the set moved past with a failed record, as the set's position value holds them."""
+    field = _built("_FAILED_FIELD")
+    entry = await positions.get_entry(key=set_position_key(_SET))
+    assert entry is not None, "the set has no position"
+    return list(json.loads(entry[0]).get(field, []))
+
+
+async def test_the_move_past_a_failed_cut_and_its_name_are_one_compare_and_set(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if the set moves past a failed cut without naming it in the same write (a record lost later would leave
+    nothing saying the cut stands below the set), or names it without the move: a pass whose compare-and-set lands
+    writes the position past VA and VA's name together; a pass that loses every compare-and-set writes neither."""
+    lost = await FakeNatsClient().kv_bucket(name="file-set-positions-lost")
+    original = lost.update
+
+    async def losing(*, key: str, value: bytes, revision: int, ttl: timedelta | None = None) -> int | None:
+        if key == set_position_key(_SET):
+            return None
+        return await original(key=key, value=value, revision=revision, ttl=ttl)
+
+    monkeypatch.setattr(lost, "update", losing)
+    held = await _va_failed(pool, lists, volume, copy, lost, night_parts)
+    assert not held.advanced and await _stored(lost) == dict(volume.start)
+    assert await _failed_names(lost) == [], "a name was written without the move"
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"), choices=_failing("VA", 7))
+    assert done.advanced
+    assert await _failed_names(positions) == ["VA"], "the set moved past the failed cut without naming it"
+
+
+async def test_a_failed_name_is_pruned_once_the_cuts_full_lands_and_an_old_value_reads_as_no_names(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a failed cut's name outlives its full (a later change of the cut, standing below a set moved on as any
+    unnamed cut does, would be written whole again for nothing), or if a position value written before the names
+    existed does not read as naming none: VA fails, is answered BEHIND, its full lands and its record is cleared; the
+    next pass, naming S07 alone, reads VA's listing (one ``live.json``, no KV read) and drops VA's name in its write."""
+    read_position = _built("_read_position")
+    await _hold_at(positions, volume.start)
+    held = await read_position(cast(KvBucketLike, positions), set_position_key(_SET), tuple(SOURCES))
+    assert held[2] == frozenset(), "a value with no names field did not read as naming none"
+    await positions.delete(key=set_position_key(_SET))
+    await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    assert await _failed_names(positions) == ["VA"]
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    pin = _pin(volume)
+    await _full_at(volume, night_parts, "VA", pin, version=8)
+    await _failed("clear_failed")(cast(KvBucketLike, positions), CutKey(_SET, "VA"), upto=pin)
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert done.named == ("S07",) and done.advanced
+    assert await _failed_names(positions) == [], "the failed cut's name outlived its full"
+
+
+def test_a_position_naming_every_cut_of_a_night_size_set_stays_far_under_the_kv_value_limit() -> None:
+    """Flips if the position's value, with every cut of a night-size set named (the worst case: 51 states, the
+    national cut and the unscoped one, each failed), comes near the KV value limit (``_POSITION_VALUE_LIMIT``, NATS's
+    default ``max_payload``): its bound is the set's cuts, never rows."""
+    encoded = _built("_encoded")
+    limit = _built("_POSITION_VALUE_LIMIT")
+    cuts = frozenset([*(f"S{n:02d}" for n in range(51)), "US", UNSCOPED])
+    tables = {f"table_{n:02d}": f"incarnation-{n:04d}:{10**12 + n}@{10**9 + n}" for n in range(12)}
+    value = encoded(tables, cuts)
+    assert len(value) * 100 < limit, f"{len(value)} bytes against {limit}"

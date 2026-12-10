@@ -32,7 +32,7 @@ and `SampleAsks`, the writer's answer to a request for a lost file. Everything e
 | bundling | How a cut's files tier | `fan_out=10` files per bundle, `levels=1` (1 or 2), a new full once deltas reach `full_share=0.5` of the last full |
 | cut lease | Who writes a cut's next file | `KVLease` on `file-set-cut.<set>.<cut>`; TTL 30 s, renewed every 10 s |
 | set position | Where every cut of a set is at least | One NATS key, `file-set-position.<set segments>`, changed only by compare-and-set; bucket: memory storage, 3 replicas, no TTL |
-| failed cut's record | A cut whose own build failed: the set moves on past it | One NATS key a failed cut, `file_set_failed.<set segments>.<cut>`, in the same bucket as the set position (`failed_cuts.FailedCut`: version, code, pin, when, error). If you delete one by hand, delete its set's position too |
+| failed cut's record | A cut whose own build failed: the set moves on past it | One NATS key a failed cut, `file_set_failed.<set segments>.<cut>`, in the same bucket as the set position (`failed_cuts.FailedCut`: version, code, pin, when, error). The set position's value also names the cut (field `#failed`) until its full lands. Deleting a record by hand is safe: the cut is built whole at its next pass |
 | `absent` | Asked keys a keyed read did not find | Safe to treat as deleted: a held key is only ever in the part its rule names |
 | `MisshapenTableError` | The copy's parts are not the shape the rule names | The keys are refused, never answered absent |
 | `PartNotInKeyOrderError` | A part does not say it is in key order | The keys are refused; the part is never sorted on read |
@@ -146,10 +146,12 @@ or `CLAIM_READ`. Only the cut's own build is recorded as a failed cut (`threetea
 record is written under the cut's claim, the set's position moves on past the cut, and `CutUpdate.failed` carries the
 record. Any other failure holds the set's position, as does a cut another process holds. The other cuts' writes stand.
 
-A recorded cut named again whose listing stands below the set's position is answered `Wrote.BEHIND`, nothing written:
+A failed cut named again whose listing stands below the set's position is answered `Wrote.BEHIND`, nothing written:
 write its full after the pass, as for `Wrote.RESET`, then call `failed_cuts.clear_failed` with where its listing now
-stands. Compare `CutUpdate.failed.version` and `.code` with yours first: at the same version and code the build failed
-already, so leave it. When a full you write after the pass fails, call `failed_cuts.record_failed` under its claim.
+stands. A cut is failed here when it has a record or the set's position names it (the position keeps the name until
+the cut's full lands, so a record deleted by hand still gets the cut built whole). Compare `CutUpdate.failed.version`
+and `.code` with yours first: at the same version and code the build failed already, so leave it. With no record
+(`CutUpdate.failed` is None), write it whole. When a full you write after the pass fails, call `failed_cuts.record_failed` under its claim.
 Pass `code=` (your build's identity) to `update_set`, so a new deploy tries a failed cut again.
 
 To choose each cut's version yourself, pass `choices=` to `update_set`: an async function from the cut (`CutKey`) and

@@ -24,12 +24,16 @@ position, and the set moves on past the cut; the cut is built whole when its own
   leave a recorded cut out.
 - **New `Wrote.BEHIND`**: a recorded cut named again whose listing stands below the set's position is answered with
   nothing read or written; the caller writes its full, as for `Wrote.RESET`.
+- The set's position value now also names the cuts the set moved past while failed (field `#failed`, names only),
+  written by the same compare-and-set as the move and dropped once the cut's full lands. A cut so named is answered
+  `Wrote.BEHIND` even when its record is gone. A value without the field (written before this) names none. Anything
+  reading the position's JSON itself must ignore `#failed`.
 
 **Consumers (the reports product) must act:** handle `Wrote.BEHIND` as `Wrote.RESET` (write the cut whole), compare
 `CutUpdate.failed` with the cut's version and code before writing it whole, call `record_failed` when a full written
 after the pass fails and `clear_failed` when it lands, pass `code=` and the lease-stored `failed_prefix=` to
 `update_set` and `settle_set`, and prove an unnamed cut unchanged only when `read_failed` finds no record. Runbook: a
-record deleted by hand needs its set's position deleted too.
+record deleted by hand is safe: the cut is built whole at its next pass.
 
 ### core: `WriterDrops` runs a product's own let-go decision
 
