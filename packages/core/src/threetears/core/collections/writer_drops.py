@@ -18,7 +18,8 @@ statement (the owner's ruling: the per-group knowledge is not an L3 table read a
 - **The note**: what this writer's own earlier commits changed that its copy has not applied yet, kept in memory, one
   entry a commit token, each entry Arrow: the units a load wrote and dropped (:meth:`WriterDrops.committed`), and the
   rows the writer removed itself (:meth:`WriterDrops.removed`: the key prefixes its delete markers named, a scope it
-  cleared). Applied over the copy's held units in the log's order, each commit as its delta file applies: its removals
+  cleared). A load committing in several requests is noted once: its units and drops under its newest token noted,
+  its other tokens keeping their scopes and removals (:meth:`WriterDrops.committed`). Applied over the copy's held units in the log's order, each commit as its delta file applies: its removals
   first, then its units, then its drops. So a unit this writer removed is not held (it outranks nothing) until its copy
   applies the removal, and a unit it wrote again in a later commit is held again. Why removals too (the owner's ruling,
   2026-12-03): until the copy applies a removal its held units still show the unit, and a load of an older unit of the
@@ -115,7 +116,10 @@ shape, one mechanism, and less code than a second path beside it would be. Its b
   holders by the same group prefix. The built-in's are as above (its groups' held units; the let-go units' rows).
 - **The bound.** A note entry is sized by its commit (the write's own remembered rows and drops, never the copy's or
   the table's), and is released at the first call after the copy's mark passes its token with none of its scopes held
-  back. So the note holds the commits this writer made that its copy has not applied: in steady running one or two.
+  back. A load of many requests is one entry's rows, held at its newest token, each table handed to a decision once
+  (:meth:`WriterDrops.committed`). So the note holds the commits this writer made that its copy has not applied: in
+  steady running one or two. A caller loading back to back keeps it to about one load by leaving out a scope its own
+  earlier load of is still noted (:attr:`WriterDrops.remembering`) until the copy applies that load.
   Nothing in it grows with viewers or with the table's size. If the copy stops applying, nothing here caps the note: it
   grows by one commit's rows a write until the copy catches up or the process restarts (a restart starts a new object,
   whose scopes wait for the takeover head: the readiness skip). That is a stalled follower, which the copy's own lag
@@ -430,6 +434,8 @@ class _Noted:
     :ivar removed: the key prefixes it removed (``arrow_keys.prefix_table_schema`` of the unit's columns)
     :ivar cleared: the scopes it cleared, one column: the table's scope column
     :ivar every_scope: whether a removal spans every scope (a prefix not naming the scope column: the empty prefix)
+    :ivar load: the load whose remembered tables and drops this entry holds (:meth:`WriterDrops.committed`'s
+        ``named``), so a later request of the same load moves them to its own token; None for an entry holding none
     """
 
     remembered: Mapping[str, Any] = field(default_factory=lambda: EMPTY)
@@ -438,6 +444,7 @@ class _Noted:
     removed: Any = None
     cleared: Any = None
     every_scope: bool = False
+    load: NamedDrops | None = field(default=None, compare=False)
 
     def rows(self) -> int:
         """the rows it keeps, every table's."""
@@ -466,6 +473,13 @@ def _behind(applied: str | None, head: str) -> int:
     if mark is None or mark[0] != at[0]:
         return at[1]
     return max(at[1] - mark[1], 0)
+
+
+def _later(token: str, than: str) -> bool:
+    """whether ``token`` is after ``than`` in one log (both ``incarnation:sequence``; tokens of two incarnations are
+    not comparable: False)."""
+    at, other = split_generation_token(token), split_generation_token(than)
+    return at is not None and other is not None and at[0] == other[0] and at[1] > other[1]
 
 
 class WriterDrops:
@@ -560,6 +574,18 @@ class WriterDrops:
         :rtype: tuple[str, ...]
         """
         return tuple(self._ordered())
+
+    @property
+    def remembering(self) -> frozenset[str]:
+        """the scopes of the loads whose remembered rows the note holds: each a load of this writer its copy had not
+        applied at the last :meth:`ready` or :meth:`name` (each prunes the note first). A caller that loads a scope
+        only once its own earlier load of it is applied (reports' LSF pull leaves such a state out of a load, as it
+        leaves out a state :meth:`ready` does not answer) keeps the note to about one load across back-to-back loads.
+
+        :return: the scopes (:meth:`scope_of`)
+        :rtype: frozenset[str]
+        """
+        return frozenset(scope for noted in self._note.values() if noted.remembered for scope in noted.scopes)
 
     def scope_of(self, value: Any) -> str:
         """the scope a row whose scope column holds ``value`` belongs to, as :meth:`ready` takes it (``state:GA``).
@@ -750,10 +776,26 @@ class WriterDrops:
     def committed(self, named: NamedDrops, token: str) -> None:
         """note a commit of ``named``'s load (its token of the table) until the copy applies it: its drops and what the
         decision remembered of it (``named.remembered``; for the built-in decision, ``named.units`` when nothing else
-        is). A load committing in several requests is noted at each (or at its last, which carries the drops). A
-        removal noted at the same token (:meth:`removed`, either call first) is kept and applies before the load's
-        remembered rows, as the commit's delta file's cleared prefixes apply before its rows. A table of no row keeps
-        nothing.
+        is). A removal noted at the same token (:meth:`removed`, either call first) is kept and applies before the
+        load's remembered rows, as the commit's delta file's cleared prefixes apply before its rows. A table of no row
+        keeps nothing.
+
+        **A load committing in several requests is noted once** (the owner's ruling, 2026-12-09, from the backfill's
+        memory kill). The store calls this at each of the load's commits with the same ``named`` (``load_files
+        (on_commit=)``: about 20 requests a large load). The load's remembered tables and drops are kept under its
+        newest token noted so far only, moved there from the token before; every other token of the load keeps its
+        scopes (and any removal noted at it), so the prune still waits for each. Why the newest token: the load's rows
+        land over all its requests and its drops ride its last (``load_files``' "Rows dropped from the copy only"), so
+        the copy holds the whole load only once its mark passes the newest, and the entry there is the last of the
+        load's to go: kept there, the remembered rows count until exactly then, as when each token held them. The
+        overlay is unchanged but for repeats: each token held the same table, so every copy after the first added
+        rows already added (and a drop already taken out), and the note held, and every decision was handed, one copy
+        a request (3,276,624 noted rows for a load remembering 136,526, in 24 requests). A token older than the one
+        holding the load (a request whose commit is told late) adds its scopes alone. If the copy applied the token
+        holding the load before a later request is told, the later one notes the load whole, as a first. Why it was
+        noted at each before: the first form (2026-12-03) says only "noted at each (or at its last, which carries the
+        drops)". The store tells every commit and cannot tell which is the load's last, and the load must stay noted
+        until the copy applies its last request; noting it whole at each did that, at the cost above.
 
         :param named: the load's drops, as :meth:`name` answered
         :ptype named: NamedDrops
@@ -771,7 +813,18 @@ class WriterDrops:
         if undeclared:
             raise ValueError(f"{self._table}: the decision remembers no table named {undeclared}")
         self._noting(token)
-        noted = self._note.get(token, _Noted())
+        note = self._note
+        noted = note.get(token, _Noted())
+        # the token now holding this load's tables, if a request of it is noted already (a few entries: no rows read)
+        holder = next((at for at, entry in note.items() if entry.load is named and at != token), None)
+        if holder is not None and _later(holder, token):
+            # an earlier request of a load a later one holds: its scopes alone, so the prune waits for it too
+            self._note = with_entry(note, token, replace(noted, scopes=noted.scopes | named.scopes))
+            self._noted_changed()
+            return
+        if holder is not None:
+            # moved to this later request: the earlier keeps its scopes and any removal noted at it
+            note = with_entry(note, holder, replace(note[holder], remembered=EMPTY, drops=None, load=None))
         entry = replace(
             noted,
             remembered=frozen(
@@ -779,8 +832,9 @@ class WriterDrops:
             ),
             drops=named.drops if named.drops is not None and named.drops.num_rows else None,
             scopes=noted.scopes | named.scopes,
+            load=named,
         )
-        self._note = with_entry(self._note, token, entry)
+        self._note = with_entry(note, token, entry)
         self._noted_changed()
 
     def removed(self, token: str, *, prefixes: Sequence[Mapping[str, Any]] = (), scopes: Iterable[str] = ()) -> None:
