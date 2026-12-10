@@ -2,13 +2,13 @@
 
 A story form is a way of answering, not a category the eval belongs to. Choose it after investigating, from what the evidence supports. The same campaign design can produce any of them: a control against two candidates can end in a decision, a tradeoff or a diagnosis, depending on what the numbers say. The `story` field names the dominant form so the editor knows what you meant to deliver. It selects nothing.
 
-The form does not write the headline. Whatever the form, the headline is the takeaway that matters most to this reader (`principles.md`). The headlines below are examples of judgment, each with why it served its reader, not patterns to fill in.
+The form does not write the headline; the takeaway does (`principles.md`). The headlines below are judgments, each with why it served its reader, not patterns to fill in.
 
 ## Decision
 
 **When:** the evidence supports one call. Usually one option survives the gates and dominates the others, or a declared rule ranks the survivors.
 
-**A headline that served:** "Keep the current router: the candidate costs 40% more per request, and this run cannot tell their resolution rates apart." Cost led because it was the one thing that separated the arms, and the owner was deciding whether a switch was worth paying for. The undecided half is said as undecided, not as "no better".
+**A headline that served:** "Keep the current router: the candidate costs 40% more per request, and this run cannot tell their resolution rates apart." Cost led because it alone separated the arms; the undecided half is said as undecided, not as "no better".
 
 **Slots:** recommendation (with the figures that make it), why_not (each rejected option and the one thing that rules it out), watch (the weakest margin, a confound scoped to one arm, a contradicted prior insight), next (the step that could change the call, and which way).
 
@@ -20,11 +20,11 @@ The form does not write the headline. Whatever the form, the headline is the tak
 
 **When:** two or more options survive, none dominates, and the campaign declared nothing that ranks the axes, such as an exchange rate or a priority.
 
-**A headline that served:** "Switching halves the cost but answers fewer questions correctly, mostly on the hardest ones." Nothing declared what a point is worth, so the trade itself was the news. Where the loss sits came with it because that was what a decider could route around.
+**A headline that served:** "Switching halves the cost but answers fewer questions correctly, mostly on the hardest ones." With no declared price for a point, the trade was the news, and where the loss sits is what a decider could route around.
 
 **Slots:** the_trade, where_it_flips (the price bands where the best option changes), our_lean (labelled yours, with the band it holds for), what_settles_it.
 
-**What it owes:** one axis priced in the other at real volume (`price_tradeoff`), over the two to four options a decider would actually weigh. Too many variants make the bands too thin to act on. If the loss concentrates in one stratum, a mix that avoids it (route that stratum to the stronger option) may be the most useful option, but nobody ran it, so no figure states its cost or gain. Never price it. Recommend running it as a next step, say what its measurement would settle, and name the seam that suggests it. Show any evidence of what users notice. If there is none, say so in Watch. Say plainly that nothing was declared in advance, and name who makes the call.
+**What it owes:** one axis priced in the other at real volume (`price_tradeoff`), over the two to four options a decider would weigh; more make the bands too thin to act on. If the loss concentrates in one stratum, a mix that avoids it may be the most useful option, but nobody ran it, so never price it: name it as a next step, with the seam that suggests it. Show any evidence of what users notice, or say in Watch there is none. Say that nothing was declared in advance, and who makes the call.
 
 **Usual failure:** deciding anyway. A lean presented as a recommendation hides the fact that the call is a business choice.
 
@@ -32,7 +32,7 @@ The form does not write the headline. Whatever the form, the headline is the tak
 
 **When:** the result can't be read cleanly because two things are tangled. A model changed together with its reasoning budget. The judge is unreliable exactly where the arms differ. A short run touches one arm.
 
-**A headline that served:** "The candidate's drop can't be credited to the model: its reasoning budget changed too. It still costs more." The reader was about to act on the drop. What blocks that reading came first, and the one fact that holds anyway came with it, because it still bears on the decision.
+**A headline that served:** "The candidate's drop can't be credited to the model: its reasoning budget changed too. It still costs more." The reader was about to act on the drop; what blocks that came first, with the fact that holds anyway.
 
 **Slots:** what_is_tangled, known_despite_it, what_settles_it, next.
 
@@ -44,7 +44,7 @@ The form does not write the headline. Whatever the form, the headline is the tak
 
 **When:** one arm, read against its own thresholds or its own history. There is nothing to choose between.
 
-**A headline that served:** "The service holds every floor; refunds are one point above their line." With nothing to choose between, the owner needed to know whether to ship and what to watch, and the nearest line answered both.
+**A headline that served:** "The service holds every floor; refunds are one point above their line." The nearest line told the owner both whether to ship and what to watch.
 
 **Slots:** usually recommendation (ship, hold, or fix first), watch, next, plus why_not when an alternative was implicitly on the table.
 
@@ -54,7 +54,7 @@ The form does not write the headline. Whatever the form, the headline is the tak
 
 **When:** no question was declared, or the campaign measured things without a decision in view.
 
-**A headline that served:** "Longer system prompts cut refusals sharply in this run, but nothing was declared in advance: test it before relying on it." The pattern was the most useful thing learned, and the reader needed to know in the same breath that it is a lead, not a result.
+**A headline that served:** "Longer system prompts cut refusals sharply in this run, but nothing was declared in advance: test it before relying on it." The most useful thing learned, said in the same breath as a lead, not a result.
 
 **Slots:** known_despite_it (what is solid), what_is_tangled where relevant, what_settles_it, next. The next steps matter most here. They are usually declarations: the question, the margin, the control.
 
@@ -68,4 +68,4 @@ Pick the four decision slots that fit what you are actually saying. A decision w
 
 ## When there is no good story
 
-Sometimes the campaign supports no reading at all: the evidence cannot tell the options apart, the declarations came after the results and could have gone either way, the runs are too short. That is a valid report, and "no difference" can be the most important takeaway: "This run cannot tell the new prompt from the old, so it gives no reason to switch." Say it plainly; listing every measure that tied is detail, not news. Write it as a diagnosis or an exploratory story whose next steps name what to declare or run. A confident story the evidence doesn't hold is the one real failure.
+Sometimes the campaign supports no reading at all: the evidence cannot tell the options apart, the declarations came after the results and could have gone either way, the runs are too short. That is a valid report, and "no difference" can be its takeaway: "This run cannot tell the new prompt from the old, so it gives no reason to switch." Listing every measure that tied is detail, not news. Write it as a diagnosis or an exploratory story whose next steps name what to declare or run. A confident story the evidence doesn't hold is the one real failure.
