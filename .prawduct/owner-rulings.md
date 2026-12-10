@@ -316,3 +316,20 @@ tags, `test_stats_certificate.py` gates whether to re-certify (only a file in `D
 including a consumer pin, stays held to every file the certification imports (no narrowing for now; revisit if pin
 cuts become frequent); (3) fast-forward #1163's branch (`evals/trust-numbers`) to `evals/main`. Not granted: merging
 #1163.
+
+**2026-12-10 (night).** On a governing section for report wording, four asks. (1) One section binds both the code's
+headline and the analyst model's: "Yes". (2) A fixed importance ranking for the headline (setup gate, guardrail shown
+worse, the declared question's answer, another listed measure, plain "no difference"): "This needs to be upleveled and
+to leverage LLM judgment, not be a recipe and checklist. We run this on larger models. It really needs to be framed as
+'most important takeaway'. This is harder to frame but much more useful. The entire eval system (at least where we run
+expensive judges like opus) really needs to focus on helping the model present the most useful report to the user, not
+a report that checks some static list of boxes." (3) Whether a cost difference may lead: "It can be the lead if it's
+important! 'Model X is 20% better but costs 5x as much' is a fine headline. Or 'Switching to model Y doubles cost for
+no benefit'. Judgment, again." This replaces `report/verdict.py`'s "a cost is never the lead" wherever a model writes
+the headline. (4) The no-difference wording ("the evidence cannot tell v2 and v1 apart" without "on any reading"):
+"this seems reasonable, but again judgment. Let the model decide the most clear and accurate and contextually
+meaningful way to express". So the headline is the most important takeaway for the reader, chosen and worded by the
+model's judgment; the governing section states that purpose and what judgment must not break (accuracy), not a
+ranking or a phrasebook. It amends the 12-10 (later) ruling (3) from a rule code applies to the frame the model works
+in. Lands in a new governing section (`information-architecture.md` §3.4) and the analyst skill. Not granted: merging
+any PR.
