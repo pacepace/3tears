@@ -7,7 +7,7 @@ A report exists to leave its reader with the most useful understanding of the ca
 The choice weighs, in no order:
 
 - What the reader has to decide, and what in this campaign moves that decision most.
-- Size in the reader's terms, a gain beside its price where both matter. Cost leads when it is the takeaway: "Model X is 20% better but costs 5x as much".
+- Size in the reader's terms, a gain beside its price where both matter. Cost leads when it is the takeaway: "Model X is 20% better but costs 5x as much" and "Switching to model Y doubles cost for no benefit" (where the evidence shows no benefit, not only fails to show one).
 - Whether "no difference" is the news. Then say so plainly. A tie that is true but obvious is not worth naming when something else is the news.
 - The words that are clearest and most accurate in this campaign's context.
 

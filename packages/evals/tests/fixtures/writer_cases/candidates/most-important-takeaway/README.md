@@ -40,7 +40,7 @@ Every other file is the shipped skill's, byte for byte. The five edited modules 
 | Skill | Skill digest | Analyst text digest | Editor text digest |
 |---|---|---|---|
 | shipped | `be671b837e6622975580536072c94a1de3080401e1403722826c5670857d4843` | `aa5cc516f0ced277b7054819f67b1d679ebc9e94c27770f47be516d0dee32eee` | `5409446fa1296dd9b80669c4ba95a86c4d078e02bf103c4851eef12fd8025a70` |
-| most-important-takeaway | printed by the run | `c5d25e0c01a1a6316e7ee2c7b6a856a0f4083f5a4a2f58464123a748906ccec0` | `3f041b1b3d7496c485e9601743a838521bcec868e76b17d79b59f11ddad9362d` |
+| most-important-takeaway | printed by the run | `5743638d378bd8d5cb3557deae471e4815876e3a46bc1435f7564be0178ebf3d` | `3f041b1b3d7496c485e9601743a838521bcec868e76b17d79b59f11ddad9362d` |
 
 The candidate's skill digest covers this file, so this file cannot hold it: the acceptance readout prints it, and
 `acceptance.json` records it under `candidate_skill`. The analyst's text is read with no note withheld.
