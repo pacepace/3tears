@@ -355,3 +355,9 @@ listing already makes; Discodon is told. Not granted: merging any PR.
 $60, (c) Sonnet on 8: "yep a". So Chunk 03 runs Opus 5.5 as writer and editor on 6 held-out campaigns, hard cap $40,
 the writer on the promo-credit Anthropic keys with failover and the judge on OpenRouter (disclosed: the harness needs a
 judge of another family; under $1 expected). Not granted: spend past $40.
+
+**2026-12-10 (evening, after the live run).** The live run ($13.69) stopped most reports early on Opus's worst-case
+turn ceiling against a $2.50 budget; the drafted headlines of all six cases were shown side by side. Asked (1) to promote
+the most-important-takeaway candidate to the shipped skill now, on those headlines, rather than rerun at a $60 cap:
+"yes new defaults"; (2) to tell Discodon to check its analyst budget on Opus (and of the page's new moved-evidence
+line): "yes please do". Chunk 04 of `build-plan-evals-report-takeaway.md`. Not granted: merging any PR, further spend.
