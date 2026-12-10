@@ -693,7 +693,8 @@ def stamping_write(s_min: int | None, *, table: str | None = None) -> Iterator[N
 #:
 #: Each stamp is held in a :class:`BlockNamed`, open from its note until the advance that takes it (or a later note of
 #: the table that folds it in) closes it, and a closed one is never read again. WHY (cobalt dev hub, 2026-12-10, on
-#: 3tears 85100bb0a, which already held 69d760142): a long-lived task (the hub fence's tend pass, every 10 minutes)
+#: code whose commit-naming variables were already held this way): a long-lived task (the hub fence's tend pass,
+#: every 10 minutes)
 #: wrote ``nats_pod_connections`` through ``bypassing_write``, whose advance runs under ``asyncio.shield``, in a COPY
 #: of the task's context. A plain tuple taken there was cleared in the copy only, so the task kept its first stamp and
 #: named it on every later record: the log keeper flagged 21 such records, the stamp 600 s to 6,680 s below their
