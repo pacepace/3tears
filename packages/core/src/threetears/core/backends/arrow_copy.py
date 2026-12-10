@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import itertools
 import json
 import operator
 import struct
@@ -338,34 +339,103 @@ def _column_of(records: Sequence[Sequence[Any]], position: int, turns: _Turns) -
     return values
 
 
-def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
+def _one_object(values: Sequence[Any], turns: _Turns) -> bool:
+    """whether every value of a column is one and the same object, never ``None``, read a slice at a time with the
+    build's turns between: the identity alone, so no value is compared or converted.
+
+    :param values: the values
+    :ptype values: Sequence[Any]
+    :param turns: the build's turns
+    :ptype turns: _Turns
+    :return: whether they are
+    :rtype: bool
+    """
+    first = values[0] if values else None
+    same = first is not None
+    for start in range(0, len(values), _SLICE_VALUES):
+        if not same:
+            break
+        same = all(map(operator.is_, values[start : start + _SLICE_VALUES], itertools.repeat(first)))
+        turns.take()
+    return same
+
+
+def _kind_names(kinds: set[type]) -> str:
+    """the kinds of value a column held, by name, sorted: a slow path's detail (``"UUID"``, ``"int,str"``).
+
+    :param kinds: the kinds
+    :ptype kinds: set[type]
+    :return: their names, joined by commas
+    :rtype: str
+    """
+    return ",".join(sorted(kind.__name__ for kind in kinds))
+
+
+def _arrow_column(values: Sequence[Any], turns: _Turns, *, table: str = "", column: str = "") -> tuple[Any, bool]:
     """one column of a copy's rows as an Arrow array, and whether it is sent as JSON text.
+
+    **One object in every row** (never ``None``) is converted once, as the JSON request converts it
+    (``transport_param``), and laid out as that one value repeated: one Arrow value, or its JSON text where Arrow has
+    no kind for it. WHY: ``save_rows`` stamps every row with one datetime object (``date_created``, ``date_updated``:
+    the write's time), and this converted it once a row, counted as a slow path. Cobalt dev, 2026-12-10: one 4-row
+    ``save_rows`` per writer holding (the reports pod's ``state_fingerprints``) took ``arrow_copy.converted_column``
+    for its two stamp columns once per load. One object converts to one text, so the column is the one the conversion
+    a row gave, value for value and type for type (``test_arrow_copy``), on every hub: the hub casts it as before,
+    whichever engine it writes to. The identity is read only for a column bound for the slow path, so a column Arrow
+    lays out as it is costs nothing more.
 
     :param values: the column's values, as the caller gave them
     :ptype values: Sequence[Any]
     :param turns: the build's turns
     :ptype turns: _Turns
+    :param table: the table copied into, named in a slow path's log line; empty where the caller has none
+    :ptype table: str
+    :param column: the column, named in a slow path's log line
+    :ptype column: str
     :return: the array, and whether its values are their JSON text
     :rtype: tuple[pyarrow.Array, bool]
     """
     kinds = _kinds(values, turns)
-    if not kinds <= _ARROW_KINDS.keys() or len(kinds) > 1:
+    slow = not kinds <= _ARROW_KINDS.keys() or len(kinds) > 1
+    one = slow and _one_object(values, turns)
+    count = len(values)
+    if one:
+        values = [transport_param(values[0])]
+        kinds = {type(values[0])}
+    elif slow:
         # converted as the JSON request converts them; a UUID, datetime, Decimal or bytes column is then text
-        slow_path("arrow_copy.converted_column", len(values), "a column of mixed kinds or no arrow kind")
+        slow_path(
+            _CONVERTED,
+            count,
+            "a column of mixed kinds or no arrow kind",
+            detail={"table": table, "column": column, "kinds": _kind_names(kinds)},
+        )
         values = _converted(transport_param, values, turns)
         kinds = _kinds(values, turns)
     kind = next(iter(kinds)) if len(kinds) == 1 else str if not kinds else None
+    detail = {"table": table, "column": column, "kinds": _kind_names(kinds)}
     array: Any = None
     if kind in _ARROW_KINDS:
         try:
-            array = _sliced_array(values, _ARROW_KINDS[kind], turns)
+            array = (
+                pa.repeat(pa.scalar(values[0], _ARROW_KINDS[kind]), count, memory_pool=_POOL)
+                if one
+                else _sliced_array(values, _ARROW_KINDS[kind], turns)
+            )
         except OverflowError, UnicodeEncodeError, pa.ArrowException:
             # an integer past 64 bits, a string UTF-8 cannot hold: sent as its JSON text instead
-            slow_path("arrow_copy.json_column", len(values), "arrow refused the column's values")
+            slow_path("arrow_copy.json_column", count, "arrow refused the column's values", detail=detail)
             array = None
-    else:
-        slow_path("arrow_copy.json_column", len(values), "no arrow kind for the column after conversion")
-    return (array, False) if array is not None else (_json_text(values, turns), True)
+    elif not one:
+        slow_path("arrow_copy.json_column", count, "no arrow kind for the column after conversion", detail=detail)
+    # every column sent as JSON text was counted above, but one object's: its one text is laid out repeated
+    return (
+        (array, False)
+        if array is not None
+        else (pa.repeat(pa.scalar(_json_value(values[0]), pa.string()), count, memory_pool=_POOL), True)
+        if one
+        else (_json_text(values, turns), True)
+    )
 
 
 #: the slow-path site of a column converted value by value in Python before it is Arrow (:func:`_arrow_column`,
@@ -456,6 +526,7 @@ def copy_rows_arrow(
     *,
     loop: asyncio.AbstractEventLoop | None = None,
     text_cast: Mapping[str, str] | None = None,
+    table: str = "",
 ) -> ArrowCopyRows:
     """a copy's rows as an Arrow IPC stream, one column per copied column, named as they are.
 
@@ -474,6 +545,9 @@ def copy_rows_arrow(
         the Arrow ``string`` the hub casts (:data:`WRITE_ARROW_JSON_VECTOR_FIELD`, :func:`_text_cast_values`), never
         among the JSON columns; only to a hub that announced it
     :ptype text_cast: Mapping[str, str] | None
+    :param table: the table copied into, for the log line of a column that takes a slow path (never a metric label);
+        empty where the caller has none
+    :ptype table: str
     :return: the stream, its digest and its JSON columns
     :rtype: ArrowCopyRows
     :raises ImportError: without pyarrow
@@ -496,7 +570,9 @@ def copy_rows_arrow(
         values = _column_of(records, position, turns)
         kind = cast.get(columns[position])
         array, as_json = (
-            (_text_cast_values(values, kind, turns), False) if kind is not None else _arrow_column(values, turns)
+            (_text_cast_values(values, kind, turns), False)
+            if kind is not None
+            else _arrow_column(values, turns, table=table, column=columns[position])
         )
         turns.take()
         arrays.append(array)
