@@ -55,8 +55,8 @@ Discodon pins a commit writing it; learnings/core.md).
 
 - Item 1: `packages/evals/src/threetears/evals/analysis/bundle/measures.py` (the reportability filter's drop of a
   described, judge-graded host family becomes a named unreported observation; the existing quiet drops stay quiet).
-- Item 2: the campaign lead (`analysis/report/campaign/page.py` `_lead_blocks`) and the aspect verdict line
-  (`analysis/report/verdict.py`) it shares words with, so the page and the quick print agree.
+- Item 2: the campaign lead (`packages/evals/src/threetears/evals/analysis/report/campaign/page.py` `_lead_blocks`) and the aspect verdict line
+  (`packages/evals/src/threetears/evals/analysis/report/verdict.py`) it shares words with, so the page and the quick print agree.
 - Tests beside the existing ones for each surface: a 3-arm campaign with pass^k identical (0%) in every arm and a code
   measure that separates them leads on that measure and says the pass rule could not separate the arms; the same with a
   declared question; a rate that differs keeps today's lead; a judge-graded host measure is named in
