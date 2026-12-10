@@ -40,14 +40,17 @@ wants its own pictures reads the bundles. `report_read(format="json")` and the c
 ### The campaign's first screen
 
 What a campaign can decide depends on its arms ([the three kinds](concepts.md#campaign-kind)), and so does its
-first screen, which is the decision. It says what the page is, never what it lacks. Top to bottom, nothing above the
-title:
+first screen, which is the decision. It says what the page is, never what it lacks. Its lead is code's, and code has
+no judgment of importance: the lead states plainly what the evidence shows, never which reading matters most. It leads
+only this page: a campaign whose analysis has a report document this version reads is served the analyst's page
+whole, its headline the analyst's most important takeaway, and code's lead is not on it. Top to bottom, nothing above
+the title:
 
 | | A change (control and candidates) | A choice (arms, no control) | A measurement (one arm) |
 |---|---|---|---|
 | 1 | title and question | title and question | title and question |
 | 1a | the lead: one sentence per candidate on the first grader's measure (the question's measure, where one is declared; the next one listed where every arm ties on it, or plainly that nothing tells the arms apart), naming both arms | the lead: each pair's pass-rate reading | the lead: the arm's pass rate as its count |
-| 2 | where the report is, where it has one | where the report is, where it has one | where the report is, where it has one |
+| 2 | the report the page stands in for, where it stands in for one | the report the page stands in for, where it stands in for one | the report the page stands in for, where it stands in for one |
 | 3 | what warns: each arm missing a bar, each candidate breaking a floor, each arm a guardrail leaves unsafe | each arm missing a bar or left unsafe by a guardrail | the arm missing a bar |
 | 4 | each report-wide caveat, once | each report-wide caveat, once | each report-wide caveat, once |
 | 5 | the call, once one is recorded | the call, once one is recorded | the call, once one is recorded |
@@ -59,8 +62,9 @@ A comparison that asks no question says what it is in the question's place, once
 word linked to the glossary; its lead then reads without ", a lead". A measurement that asks none goes straight to
 its lead, its pass rate as a count: `reply passed 40 of 40 trials on 20 cases.` An eval that declares its question
 (`Eval(question=...)`) has it quoted there instead, and its readings read as answers; a reading it does not ask
-about is marked ", a lead". Where the report is takes one line, where the campaign has one: the report document it
-is stored as, or an analysis this version no longer reads or a retired writer wrote. A rate on the first screen
+about is marked ", a lead". The report the page stands in for takes one line, where it stands in for one: an
+analysis this version no longer reads or a retired writer wrote, or a report document read by its id that no longer
+reads. A rate on the first screen
 carries the count it is computed over, here and in the scorecard's matrix (`100 (40 of 40 trials, 20 cases)`).
 
 What warns is one bold line per arm and kind, under the answer and never above the title (in HTML each a
