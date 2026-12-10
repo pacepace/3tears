@@ -519,6 +519,38 @@ def test_a_shared_label_whose_records_name_no_arm_says_only_how_many() -> None:
     _printed_once(page, CAVEATS_TEMPLATE.format(labels=said), label)
 
 
+#: Why a measure in a host's judge-graded family is dropped, as its unreported observation names it: a reason holding a
+#: colon, the form ``analysis/bundle/measures.py`` writes.
+_JUDGED_DROP = "(a judge-graded host measure: only an engine claim criterion or rubric dim ranks; dropped, not pooled)"
+
+
+def test_an_unreported_observation_is_labelled_whole_its_name_in_words_and_its_reason_as_written() -> None:
+    """Discodon's grounding mini page labelled a judge-graded host measure's drop "Recorded but not reported: only an
+    engine claim criterion or rubric dim ranks; dropped, not pooled)": the text after the reason's colon, the measure's
+    name lost, and sixteen such drops read as one. Each is labelled by its observation whole: the name in words, the
+    reason in parentheses as written; two measures dropped for one reason keep two labels. A bare name reads as before."""
+    name = "prototype4/kairo"
+    held = _input(name)
+    dropped = [f"grounded_share {_JUDGED_DROP}", f"cited_share {_JUDGED_DROP}"]
+    unreported = [*held.caveats.unreported, *dropped]
+    reading = held.model_copy(update={"caveats": held.caveats.model_copy(update={"unreported": unreported})})
+    doc = _doc(name)
+    last = doc.method[-1]
+    landed = last.model_copy(update={"caveats": [*last.caveats, *(f"unreported:{each}" for each in dropped)]})
+    page = build(doc.model_copy(update={"method": [*doc.method[:-1], landed]}), reading, strict=True)
+
+    labels = page.method[-1].caveats
+    grounded = f"Recorded but not reported: grounded share {_JUDGED_DROP}"
+    cited = f"Recorded but not reported: cited share {_JUDGED_DROP}"
+    assert grounded in labels and cited in labels
+    assert "Recorded but not reported: input tokens" in labels
+    assert not any(label.startswith("Recorded but not reported: only") for label in labels)
+    # The HTML sets a hyphenated token in the reason as an id (``<span class="id">``); its words are the same.
+    written = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page)))
+    for form in (doc_page_markdown(page), doc_page_text(page), written):
+        assert grounded in form and cited in form
+
+
 def test_a_method_term_that_prints_a_caveat_s_own_words_does_not_label_it_again() -> None:
     """Discodon's re-shoot of host pass 5: Method's Latency term printed the latency caveat's own words
     (``{caveats.latency}``), then "Caveats: Latency is not compared." under them, the paragraph said twice. Code's
