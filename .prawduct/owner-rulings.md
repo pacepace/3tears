@@ -368,3 +368,9 @@ pin the judges to an older rubric, or (B) re-record that example's judge calls (
 OpenRouter, under $1) and update the docs to the new output: "yeah B is better". So the judges' rubric stays the
 shipped skill's, as designed; the example's judge recordings are re-recorded and the ladder doc shows what they now
 print. Not granted: spend past $1 on this, merging any PR.
+
+**2026-12-10 (night, close).** Two asks, "yes to both". (1) Force the verify pass on `evals/report-takeaway` over the 3
+inherited v0.96.7 failures (`test_api_surface` x2, `test_changelog_names_consumer_changes`), which fail identically on
+`evals/main` and `develop`, as on #1465. (2) Give the page-layout flake (`test_presentation_host_fit`, headless Chromium
+crashing or hanging on loaded Mac runners) a timeout on the render step and capture the browser's own logs on failure,
+on `fix/pool-load-flakes`. Not granted: merging any PR.
