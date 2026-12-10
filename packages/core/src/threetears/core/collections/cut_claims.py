@@ -14,6 +14,18 @@ reached.
 Then it reads the listing once more: the cut's listed ``reached`` must now be what the callback answered, or the
 advance failed. Then it lets the lease go.
 
+**Another replica's listing of the same version** (the owner, 2026-12-09; a dev cluster's first start). Two replicas
+can each build a cut's first file at one data version: the second read "no file" under its claim, and its write found
+the first's record of that version already there (the writer answers it as it stands, ``FileSetVersion.
+already_existed``), listed at the first's copy positions, which differ from the second's (each copy's marks are its
+own). That is not a failed advance: the cut's file exists and is current. So an advance that answers the version it
+wrote (:class:`ListedAt`) and finds the listing, read again, at that same version and at or past both its answer and
+the position the claim asked on every table (by token, :func:`reaches`) answers :attr:`Outcome.CURRENT`, the cut taken
+over, with the listing as found: no error, nothing recorded failed, and the landed note repaired to that version as
+any current claim's is. A listing of that version behind either, or of another version, is a failed advance as
+before (:class:`AdvanceNotListedError`); so is any listing that differs from a bare-position answer, which names no
+version.
+
 **A lost lease cancels the work.** The lease reports its loss (another pod took the key, or the renewals failed past
 the TTL); the work is cancelled at once and the outcome says so. What the callback had not listed stays unlisted: the
 3tears file-set writer lists a version only as its last step, and atomically (``file_set_files``: each file and the
@@ -110,6 +122,7 @@ __all__ = [
     "CutPosition",
     "CutStanding",
     "FailedBy",
+    "ListedAt",
     "ListingWithoutPositionsError",
     "NoFile",
     "Outcome",
@@ -185,6 +198,20 @@ class Recorded:
 CutStanding = NoFile | Recorded
 
 
+@dataclass(frozen=True, slots=True)
+class ListedAt:
+    """an advance's answer that names the version it wrote as well as the position it reached: what lets the claim
+    tell another replica's listing of that same version from a failed advance (module docstring, "Another replica's
+    listing of the same version"). An advance answering a bare position is held to it exactly, as before.
+
+    :ivar reached: per source table, the position the advance's version reaches (its own copy's)
+    :ivar version: the version the advance wrote (the caller's data version, the writer's version number)
+    """
+
+    reached: CutPosition
+    version: int
+
+
 class ListingWithoutPositionsError(ValueError):
     """a cut's listing names files but records no position per source table: no listing this system writes is so
     (every write passes ``reached=``), so one is a broken volume or a writer that is not this system's."""
@@ -196,8 +223,10 @@ class ListingWithoutPositionsError(ValueError):
 #: reached=<its answer>)``. ``start`` is where the cut stood when claimed, ``reached`` where the work reached.
 #: :class:`CutClaims` reads the listing after it and fails the advance when the listed ``reached`` is not its answer.
 #: None: the work listed nothing this pass, and says why in its own answer (nothing moved for the cut; a table that
-#: cannot be advanced by its keys): :attr:`Outcome.UNCHANGED`, the listing not read again
-Advance = Callable[[CutKey, CutStanding], Awaitable[CutPosition | None]]
+#: cannot be advanced by its keys): :attr:`Outcome.UNCHANGED`, the listing not read again. :class:`ListedAt`: the
+#: position and the version written, so a listing of that same version by another replica, at or past this one's
+#: position, is the cut taken over (:attr:`Outcome.CURRENT`), not a failed advance
+Advance = Callable[[CutKey, CutStanding], Awaitable[CutPosition | ListedAt | None]]
 
 
 def standing_of(positions: FileSetPositions | None) -> CutStanding:
@@ -228,7 +257,9 @@ class Outcome(StrEnum):
 
     #: this pod held the cut and the callback listed its next file
     ADVANCED = "advanced"
-    #: this pod held the cut and its listing already reached the position asked: nothing done
+    #: this pod held the cut and its listing already reached the position asked: nothing done. Also a cut taken over:
+    #: the advance wrote a version (:class:`ListedAt`) and found it listed by another replica, at or past this pod's
+    #: position (module docstring, "Another replica's listing of the same version"); nothing of this pod's listed
     CURRENT = "current"
     #: this pod held the cut, behind, and the work listed nothing (it answered None: nothing moved for the cut, or a
     #: table cannot be advanced by its keys); the listing stands as it was
@@ -369,6 +400,22 @@ def reaches(standing: CutStanding, wanted: CutPosition) -> bool:
     if not isinstance(standing, Recorded):
         return False
     return all(_covers(standing.reached.get(table), position) for table, position in wanted.items())
+
+
+def _taken_over(
+    listed: Recorded, version: int | None, reached: CutPosition, wanted: CutPosition, wrote: int | None
+) -> bool:
+    """whether a listing, read again after an advance, is another replica's listing of the very version the advance
+    wrote (``wrote``; None for a bare-position answer, which names none) at other positions that reach both the
+    advance's answer and the position the claim asked (the module's "Another replica's listing of the same
+    version")."""
+    return (
+        wrote is not None
+        and version == wrote
+        and dict(listed.reached) != dict(reached)
+        and reaches(listed, reached)
+        and reaches(listed, wanted)
+    )
 
 
 class CutClaims:
@@ -600,7 +647,7 @@ class CutClaims:
         standing, version = await self._read_listing(cut)
         outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing, version=version)
         if not reaches(standing, wanted):
-            outcome = await self._advanced(cut, standing, advance)
+            outcome = await self._advanced(cut, standing, wanted, advance)
         await self._announced(outcome)
         return outcome
 
@@ -632,7 +679,7 @@ class CutClaims:
                 extra={"set": outcome.cut.set_name, "cut": outcome.cut.cut, "version": outcome.version},
             )
 
-    async def _advanced(self, cut: CutKey, standing: CutStanding, advance: Advance) -> CutOutcome:
+    async def _advanced(self, cut: CutKey, standing: CutStanding, wanted: CutPosition, advance: Advance) -> CutOutcome:
         """the callback run from ``standing``, then the listing read once more to hold it to its answer; an answer of
         None (nothing listed) is :attr:`Outcome.UNCHANGED`, the listing not read again.
 
@@ -642,7 +689,7 @@ class CutClaims:
         if isinstance(standing, NoFile):
             log.info("file-set cut: the cut needs a full", extra={"extra_data": {**extra, "reason": standing.reason}})
         try:
-            reached = await advance(cut, standing)
+            answer = await advance(cut, standing)
         except CutFailure:
             raise
         except (
@@ -650,19 +697,42 @@ class CutClaims:
         ) as exc:  # prawduct:allow prawduct/broad-except -- re-raised typed with its source; the claim answers FAILED
             raise CutFailure(FailedBy.CUT_WORK, exc) from exc
         outcome = CutOutcome(cut, Outcome.UNCHANGED, standing=standing)
-        if reached is not None:
-            outcome = await self._held_to(cut, standing, reached)
+        if isinstance(answer, ListedAt):
+            outcome = await self._held_to(cut, standing, wanted, answer.reached, answer.version)
+        elif answer is not None:
+            outcome = await self._held_to(cut, standing, wanted, answer, None)
         return outcome
 
-    async def _held_to(self, cut: CutKey, standing: CutStanding, reached: CutPosition) -> CutOutcome:
-        """the listing read once more: an advance is :attr:`Outcome.ADVANCED` only when it lists what it answered.
+    async def _held_to(
+        self, cut: CutKey, standing: CutStanding, wanted: CutPosition, reached: CutPosition, wrote: int | None
+    ) -> CutOutcome:
+        """the listing read once more: an advance is :attr:`Outcome.ADVANCED` only when it lists what it answered, and
+        :attr:`Outcome.CURRENT` when another replica listed the very version it wrote (``wrote``, from a
+        :class:`ListedAt` answer; None for a bare position) at or past both its answer and ``wanted`` (the module's
+        "Another replica's listing of the same version").
 
         :raises ListingWithoutPositionsError: when the cut's listing then records no position
         """
         extra = {"set": cut.set_name, "cut": cut.cut}
         listed, version = await self._read_listing(cut)
         outcome = CutOutcome(cut, Outcome.ADVANCED, standing=standing, reached=reached, version=version)
-        if not isinstance(listed, Recorded) or dict(listed.reached) != dict(reached):
+        if isinstance(listed, Recorded) and _taken_over(listed, version, reached, wanted, wrote):
+            # another replica listed the very version this advance wrote, at or past this replica's own copy: the
+            # cut's file exists and is current, taken over (the module's "Another replica's listing of the same
+            # version"); nothing of this replica's is listed, so the outcome carries the listing as found
+            log.info(
+                "file-set cut: another replica listed this version first, at or past this copy; taken over",
+                extra={
+                    "extra_data": {
+                        **extra,
+                        "version": version,
+                        "answered": dict(reached),
+                        "listed": dict(listed.reached),
+                    }
+                },
+            )
+            outcome = CutOutcome(cut, Outcome.CURRENT, standing=listed, version=version)
+        elif not isinstance(listed, Recorded) or dict(listed.reached) != dict(reached):
             # the listing does not reach what the callback answered (it listed other positions, none, or a version
             # another writer listed first): the advance failed. The lease goes with the claim; no retry here, the
             # next pass (a data change's) tries the cut again
