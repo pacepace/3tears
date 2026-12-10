@@ -1121,12 +1121,22 @@ def _marker_parts(table: VersionedTable, row: str, read_as: str) -> tuple[str, s
     assert table.markers is not None
     schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
     texts = [prefix_text(column(name), kind) for name, kind in zip(table.key, table.texts, strict=False)]
-    prefixes = ", ".join(
-        f"array_to_string(ARRAY[{', '.join(texts[:length])}], chr({_PREFIX_SEPARATOR_CODE}))"
-        for length in range(table.scope_at + 1, len(texts) + 1)
-    )
+    prefixes = ", ".join(_prefix_texts(table, row))
     literal = "'" + table.name.replace("'", "''") + "'"
     return quoted_table(schema + table.markers), literal, texts[table.scope_at], prefixes, column(table.epoch)
+
+
+def _prefix_texts(table: VersionedTable, row: str) -> list[str]:
+    """each prefix of the key of ``table``'s row read as ``row`` that a run marker may name, as the marker's
+    ``prefix`` spells it: the key's leading columns' texts joined by the separator, from the scope's width to the
+    widest :attr:`VersionedTable.texts` names, shortest first."""
+    texts = [
+        prefix_text(f"{row}.{quote_identifier(name)}", kind) for name, kind in zip(table.key, table.texts, strict=False)
+    ]
+    return [
+        f"array_to_string(ARRAY[{', '.join(texts[:length])}], chr({_PREFIX_SEPARATOR_CODE}))"
+        for length in range(table.scope_at + 1, len(texts) + 1)
+    ]
 
 
 def _marker_join(table: VersionedTable, row: str, read_as: str) -> str:
@@ -1139,6 +1149,52 @@ def _marker_join(table: VersionedTable, row: str, read_as: str) -> str:
         f"LEFT JOIN {markers} AS gone_run ON gone_run.table_name = {literal} AND gone_run.scope = {scope} "
         f"AND gone_run.prefix IN ({prefixes}) AND gone_run.epoch > {epoch}"
     )
+
+
+#: the name a flagged newest relation reads its table's run markers by, each prefix's newest epoch (:func:`_marker_newest`)
+_NEWEST_MARKERS: Final = "gone_newest"
+
+
+def _marker_newest(table: VersionedTable, row: str, read_as: str) -> tuple[str, str, str]:
+    """the run markers judged on a row of ``table`` read as ``row`` so that the row is answered ONCE however many
+    markers are newer than it, for a read answering every key with whether it is live (:func:`_kept`'s ``flagged``):
+    the ``WITH`` naming the table's markers as their newest epoch a ``(scope, prefix)`` (:data:`_NEWEST_MARKERS`), one
+    ``LEFT JOIN`` of it a width of prefix (each matches at most once: ``(scope, prefix)`` is its key), and the condition
+    a row passes when no join matched (no marker of a prefix of its key newer than it).
+
+    WHY not :func:`_marker_join` here: it joins every marker newer than the row, so a key two clears hid came back
+    twice in a read that keeps hidden keys. With two clears and no reload between, a fold recovery's page of a
+    national table answered 1,242 rows for 621 keys and 2,000 for 1,000, over the rail's 1,000-row cap, cut on every
+    try until quiet cleanup removed the hidden versions (local replay, 2026-12). Its ``WHERE gone_run.table_name IS
+    NULL`` makes the unflagged read right (a hidden key's rows all go), so that one keeps it. WHY still a join of the
+    markers read once and not a ``NOT EXISTS`` or a ``LATERAL ... LIMIT 1`` a row: either is a storage request a row on
+    YugabyteDB (:func:`_marker_join`'s measure); the ``WITH`` reads the table's markers once, the same rows the hash
+    join read (its key's leading ``table_name`` bound), and each width hash-joins the few rows it groups to.
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param row: the alias the row is read by
+    :ptype row: str
+    :param read_as: the table as the read names it: its run markers are in its schema
+    :ptype read_as: str
+    :return: the ``WITH`` clause's one query (``name AS (...)``), the joins, and the condition
+    :rtype: tuple[str, str, str]
+    """
+    markers, literal, scope, _, epoch = _marker_parts(table, row, read_as)
+    newest = (
+        f"{_NEWEST_MARKERS} AS (SELECT gone_run.scope, gone_run.prefix, max(gone_run.epoch) AS epoch "
+        f"FROM {markers} AS gone_run WHERE gone_run.table_name = {literal} GROUP BY gone_run.scope, gone_run.prefix)"
+    )
+    joins: list[str] = []
+    clear: list[str] = []
+    for width, prefix in enumerate(_prefix_texts(table, row)):
+        joined = f"gone_{width}"
+        joins.append(
+            f"LEFT JOIN {_NEWEST_MARKERS} AS {joined} ON {joined}.scope = {scope} AND {joined}.prefix = {prefix} "
+            f"AND {joined}.epoch > {epoch}"
+        )
+        clear.append(f"{joined}.prefix IS NULL")
+    return newest, " ".join(joins), " AND ".join(clear)
 
 
 def marker_seek(table: VersionedTable, row: str, read_as: str) -> str:
@@ -1201,11 +1257,18 @@ def _live(table: VersionedTable, row: str, read_as: str) -> str:
 
 def _kept(table: VersionedTable, read_as: str, chosen: str, *, flagged: bool) -> str:
     """each key's chosen version (``chosen``, a relation answering one row a key) judged live: the live ones alone, or,
-    ``flagged``, every one with :data:`NEWEST_LIVE` saying which."""
-    joined = "" if table.markers is None else " " + _marker_join(table, "n", read_as)
-    if flagged:
-        return f"SELECT n.*, ({_live(table, 'n', read_as)}) AS {quote_identifier(NEWEST_LIVE)} FROM {chosen}{joined}"
-    return f"SELECT n.* FROM {chosen}{joined} WHERE {_live(table, 'n', read_as)}"
+    ``flagged``, every one with :data:`NEWEST_LIVE` saying which, still one row a key (:func:`_marker_newest`)."""
+    flag = quote_identifier(NEWEST_LIVE)
+    if flagged and table.markers is not None:
+        newest, joins, clear = _marker_newest(table, "n", read_as)
+        gone = f"NOT n.{quote_identifier(table.gone)}"
+        kept = f"WITH {newest} SELECT n.*, ({gone} AND {clear}) AS {flag} FROM {chosen} {joins}"
+    elif flagged:
+        kept = f"SELECT n.*, ({_live(table, 'n', read_as)}) AS {flag} FROM {chosen}"
+    else:
+        joined = "" if table.markers is None else " " + _marker_join(table, "n", read_as)
+        kept = f"SELECT n.* FROM {chosen}{joined} WHERE {_live(table, 'n', read_as)}"
+    return kept
 
 
 def newest_relation(
