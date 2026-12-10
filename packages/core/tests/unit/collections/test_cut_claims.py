@@ -34,7 +34,13 @@ import pytest
 from prometheus_client import REGISTRY
 from threetears.core.collections.delta_list import DeltaListPosition, PositionTextError, listed_at
 from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
-from threetears.core.collections.file_sets import FileSetPositions, FileSetSpec, FileSetTable, FileSetWriter
+from threetears.core.collections.file_sets import (
+    FileSetPositions,
+    FileSetSpec,
+    FileSetTable,
+    FileSetVersion,
+    FileSetWriter,
+)
 from threetears.core.coordination import KVLease
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.serialization import json_datetime, serialize_to_json
@@ -51,6 +57,7 @@ from threetears.core.collections.cut_claims import (
     CutOutcome,
     CutPosition,
     CutStanding,
+    ListedAt,
     ListingWithoutPositionsError,
     NoFile,
     Outcome,
@@ -589,3 +596,89 @@ def test_an_advance_not_listed_crosses_a_process_whole() -> None:
     assert type(back) is AdvanceNotListedError
     assert str(back) == str(error)
     assert (back.cut, dict(back.answered), back.listed) == (CutKey("races", "VT"), {"t": "7"}, None)
+
+
+# -- another replica's listing of the same version (the owner, 2026-12-09; the module's section of that name) ----------
+
+
+async def _second_claimant(
+    volume: _Volume, bucket: FakeKvBucket, cut: CutKey, own: CutPosition, version: int
+) -> tuple[CutOutcome, list[FileSetVersion]]:
+    """the second of two replicas that each build ``cut``'s first file at ``version``: its claim's first read of the
+    listing says "no file" (the first replica's listing not yet seen from here), so its advance writes the full at
+    ``version`` reaching its own copy's ``own``, and answers that version with it (:class:`ListedAt`). Answers the
+    claim's outcome and the records its write was given."""
+    writer = volume.writer()
+    real = writer.live_positions
+    reads = 0
+
+    async def first_read_stale(set_name: str, cut: str) -> FileSetPositions | None:
+        nonlocal reads
+        reads += 1
+        return None if reads == 1 else await real(set_name, cut)
+
+    writer.live_positions = first_read_stale  # type: ignore[method-assign]
+    claims = CutClaims(
+        KVLease(None, bucket=cast(KvBucketLike, bucket), pod_id="pod-b", expire_entries=True), listing=writer
+    )
+    given: list[FileSetVersion] = []
+
+    async def full(key: CutKey, standing: CutStanding) -> ListedAt:
+        assert standing == NoFile()
+        record = await writer.write_full(_spec(key), version, {"counts": _counts(version)}, data_time=_T0, reached=own)
+        given.append(record)
+        return ListedAt(reached=own, version=version)
+
+    (outcome,) = await claims.advance_behind([(cut, own)], concurrency=1, advance=full)
+    return outcome, given
+
+
+@in_virtual_time
+async def test_a_second_replica_finding_its_version_listed_by_the_first_at_or_past_it_takes_the_cut_over(
+    tmp_path: Path,
+) -> None:
+    """Flips if two replicas building one cut's first file at one version leave the second failed: the first listed
+    that version at copy positions at or past the second's, so the cut's file exists and is current. The second's
+    claim is the cut taken over (``CURRENT``, the listing as found), with no error, nothing counted failed, and the
+    lease let go, so the next claim anywhere finds the cut current."""
+    failed_before = _claims("failed")
+    async with _volume(tmp_path) as volume:
+        bucket = await _bucket()
+        first = _Pod("pod-a", bucket, volume)
+        (made,) = await first.pass_over({_cut("AK"): {"counts": "i:5", "geo": "g:2"}})
+        second, given = await _second_claimant(volume, bucket, _cut("AK"), {"counts": "i:5", "geo": "g:1"}, 0)
+        (again,) = await _Pod("pod-c", bucket, volume).pass_over({_cut("AK"): {"counts": "i:5", "geo": "g:1"}})
+    assert made.outcome is Outcome.ADVANCED and made.version == 0
+    assert [record.already_existed for record in given] == [True], "the second's write was not the first's record"
+    assert second.outcome is Outcome.CURRENT, second.error
+    assert (second.error, second.failed_by) == (None, None)
+    assert second.standing == Recorded(reached={"counts": "i:5", "geo": "g:2"}) and second.version == 0
+    assert _claims("failed") == failed_before
+    assert again.outcome is Outcome.CURRENT, "the second's claim was left held"
+    assert volume.positions(_cut("AK")) == FileSetPositions(reached={"counts": "i:5", "geo": "g:2"})
+
+
+@in_virtual_time
+async def test_a_second_replica_finding_its_version_listed_behind_it_still_fails(tmp_path: Path) -> None:
+    """Flips if a listing of the same version that stands behind the second replica's copy on any table is taken as
+    the cut taken over: the listed file does not hold what the second's copy does, so its advance failed."""
+    async with _volume(tmp_path) as volume:
+        bucket = await _bucket()
+        await _Pod("pod-a", bucket, volume).pass_over({_cut("AL"): {"counts": "i:5", "geo": "g:1"}})
+        second, _given = await _second_claimant(volume, bucket, _cut("AL"), {"counts": "i:5", "geo": "g:2"}, 0)
+    assert second.outcome is Outcome.FAILED
+    assert isinstance(second.error, AdvanceNotListedError), second.error
+    assert second.error.listed == {"counts": "i:5", "geo": "g:1"}
+
+
+@in_virtual_time
+async def test_a_second_replica_finding_another_version_listed_still_fails(tmp_path: Path) -> None:
+    """Flips if a listing at a version other than the one the second replica wrote is taken as the cut taken over,
+    however far its positions reach: only the same version is another replica's copy of the same file."""
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("AZ"), {"counts": "i:5"}, {"counts": "i:6"})
+        second, given = await _second_claimant(volume, await _bucket(), _cut("AZ"), {"counts": "i:4"}, 0)
+    assert [record.already_existed for record in given] == [True]
+    assert second.outcome is Outcome.FAILED
+    assert isinstance(second.error, AdvanceNotListedError), second.error
+    assert second.error.listed == {"counts": "i:6"}
