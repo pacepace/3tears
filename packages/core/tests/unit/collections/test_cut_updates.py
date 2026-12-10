@@ -19,6 +19,7 @@ exactly, in every shape the reports product meets.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -1481,9 +1482,12 @@ async def _set_up(volume: _Volume, night_parts: dict[str, pa.Table], cuts: Seque
 
 
 async def _stored(positions: FakeKvBucket) -> dict[str, str] | None:
-    """the set's position as its key holds it; None when absent."""
+    """the set's position as its key holds it, its tables' positions only (the failed names its value may carry
+    beside them are read by ``_failed_names``); None when absent."""
     entry = await positions.get_entry(key=set_position_key(_SET))
-    return None if entry is None else dict(json.loads(entry[0]))
+    if entry is None:
+        return None
+    return {table: at for table, at in json.loads(entry[0]).items() if table != _built("_FAILED_FIELD")}
 
 
 async def _hold_at(positions: FakeKvBucket, position: Mapping[str, str]) -> None:
@@ -2492,3 +2496,477 @@ async def test_a_state_new_to_a_set_with_a_position_gets_no_full_older_than_it_a
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[2])]], "VA's change after its full was skipped or doubled"
     assert _deltas(volume, "S07") == [] and _deltas(volume, "S01") == []
     assert done.reached is not None and reaches(Recorded(reached=done.reached), _pin(volume))
+
+
+# -- a failed cut's record (the owner, 2026-12-09) ---------------------------------------------------------------------
+#
+# The design: "A failed cut's record" in this module's subject, ``cut_updates``' module docstring. A cut whose own
+# build failed no longer holds its set's position: one key beside the position records it, the set moves on, and the
+# cut is built whole when its own data moves. The record's names are looked up when a test runs (``_failed``), so this
+# module imports before they exist.
+
+#: the caller's code identity every pass below runs as
+_CODE: Final = "build-1"
+
+
+def _failed(name: str) -> Any:
+    """a name of ``threetears.core.collections.failed_cuts``, looked up when the test runs: until it is built, the test
+    fails here, saying which."""
+    try:
+        module = importlib.import_module("threetears.core.collections.failed_cuts")
+    except ImportError:
+        pytest.fail("not built yet: threetears.core.collections.failed_cuts (a failed cut's record)")
+    found = getattr(module, name, None)
+    if found is None:
+        pytest.fail(f"not built yet: threetears.core.collections.failed_cuts.{name}")
+    return found
+
+
+def _counted(metric: str) -> float:
+    return REGISTRY.get_sample_value(metric) or 0.0
+
+
+async def _record_of(positions: FakeKvBucket, cut: str) -> Any:
+    """the cut's failed record as its key holds it (``read_failed``); None when absent."""
+    read_failed = _failed("read_failed")
+    return await read_failed(cast(KvBucketLike, positions), CutKey(_SET, cut))
+
+
+async def _code_pass(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    pod: str,
+    cuts: Sequence[str],
+    *,
+    choices: VersionChoices | None = None,
+    writer: FileSetWriter | None = None,
+) -> SetUpdate:
+    """a set's pass as a caller that names its code runs it (``update_set(code=)``)."""
+    at = _at(pool, lists, volume, copy)
+    with copy.store.lease(at.copy.version):
+        return await update_set(
+            cast(KvBucketLike, positions),
+            volume.lease(pod),
+            volume.writer() if writer is None else writer,
+            at,
+            [_spec(cut) for cut in cuts],
+            concurrency=2,
+            choices=choices,
+            code=_CODE,
+        )
+
+
+def _failing(cut: str, version: int) -> VersionChoices:
+    """choices under which ``cut``'s delta fails in its own work (its computed tables raise, after its rows are read)
+    at ``version``; every other cut takes the defaults."""
+
+    async def raising(moved: Any) -> ComputedTables:
+        raise LookupError("a group's inputs cannot be read by key")
+
+    async def choices(key: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(version=version, computed=raising) if key.cut == cut else VersionChoice()
+
+    return choices
+
+
+async def _va_failed(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> SetUpdate:
+    """VA and S07 at the volume's start, the set there; VA's change written by a pass whose VA build fails."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    return await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=_failing("VA", 7))
+
+
+async def test_a_failed_cuts_record_is_one_key_beside_the_sets_position_saying_cut_version_code_pin_and_why(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut whose own delta failed leaves no record, or one keyed or shaped other than the design says: its
+    key ``file_set_failed.<set segments>.<cut>`` in the positions bucket, its value the cut, the version it failed at,
+    the caller's code, the copy position the build was pinned at, when, and the failure's type name; counted once and
+    logged as an error."""
+    failed_cut_key = _failed("failed_cut_key")
+    assert failed_cut_key(CutKey("a/b", "VA")) == "file_set_failed.a.b.VA"
+    recorded = _counted("file_set_cut_failed_recorded_total")
+    done = await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    va = _by_cut(done)["VA"]
+    assert va.outcome.outcome is Outcome.FAILED and isinstance(va.error, LookupError)
+    assert va.outcome.failed_by == _failed_by("CUT_WORK")
+    entry = await positions.get_entry(key=failed_cut_key(CutKey(_SET, "VA")))
+    assert entry is not None, "no record for the failed cut"
+    value = json.loads(entry[0])
+    assert (value["cut"], value["version"], value["code"], value["error"]) == ("VA", 7, _CODE, "LookupError")
+    assert value["pinned"] == dict(_pin(volume)) and isinstance(value["when"], str)
+    assert len(entry[0]) < 512, "the record is not small"
+    record = await _record_of(positions, "VA")
+    assert (record.cut, record.version, record.code) == (CutKey(_SET, "VA"), 7, _CODE)
+    assert va.failed == record, "the pass's result does not carry the record it left"
+    assert _counted("file_set_cut_failed_recorded_total") - recorded == 1
+
+
+def _failed_by(name: str) -> Any:
+    from threetears.core.collections import cut_claims
+
+    source = getattr(cut_claims, "FailedBy", None)
+    if source is None:
+        pytest.fail("not built yet: threetears.core.collections.cut_claims.FailedBy")
+    return getattr(source, name)
+
+
+async def test_a_failed_cut_no_longer_holds_the_set_and_is_not_named_again_until_its_own_keys_move(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut with a record holds the set's position at the pass's start (every later pass would read the
+    range from before the failure again, sized by history), or is named again by a change that is not its own: the set
+    moves to the copy's position past VA's failed change; S07's change is then read alone, one key row, and VA is
+    neither named nor claimed."""
+    done = await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    assert done.advanced and done.reached is not None, "the failed cut held the set's position"
+    assert reaches(Recorded(reached=done.reached), _pin(volume))
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    after = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    assert after.named == ("S07",), "the failed cut was named by a change not its own"
+    assert after.read_costs.rows_read == 1, "the pass read past the new change: the range from before the failure"
+    assert after.read_costs.delta_files_read == 1
+    assert _deltas(volume, "VA") == [] and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert await _record_of(positions, "VA") is not None, "the record went without a success"
+
+
+async def test_a_failed_cut_whose_own_keys_move_is_answered_whole_and_its_successful_full_clears_the_record(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a failed cut below the set's position is served a delta from the set's read (it would skip its failed
+    change), or if its whole build's success leaves the record: VA's next change names it; the pass answers it
+    ``Wrote.BEHIND`` with nothing written and nothing read from the copy; the caller's full at its pin lands (rule 2
+    lets it) and ``clear_failed`` deletes the record, counted and logged; the next change of VA is a delta from the
+    full."""
+    clear_failed = _failed("clear_failed")
+    await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    named = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    va = _by_cut(named)["VA"]
+    assert va.write is not None and va.write.wrote is _built_wrote("BEHIND"), va.write
+    assert va.write.costs.rows_read == 0 and _files(volume, "VA", "d") == [], "a delta was served from the set's read"
+    assert va.failed is not None, "the record was not handed to the caller with the cut"
+    pin = _pin(volume)
+    assert await _checked(positions, "VA", await _standing(volume, "VA"), pin) is None
+    await _full_at(volume, night_parts, "VA", pin, version=8)
+    cleared = _counted("file_set_cut_failed_cleared_total")
+    assert await clear_failed(cast(KvBucketLike, positions), CutKey(_SET, "VA"), upto=pin)
+    assert await _record_of(positions, "VA") is None
+    assert _counted("file_set_cut_failed_cleared_total") - cleared == 1
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
+    then = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert _by_cut(then)["VA"].write is not None and _written(_by_cut(then)["VA"])
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[2])]]
+
+
+def _built_wrote(name: str) -> Wrote:
+    found = getattr(Wrote, name, None)
+    if found is None:
+        pytest.fail(f"not built yet: Wrote.{name}")
+    return cast(Wrote, found)
+
+
+async def test_a_record_whose_cut_later_reached_its_pin_is_stale_and_the_pass_deletes_it(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a record outlives a success it did not hear of (another replica's full, written without reading it):
+    VA's full at the copy's pin lands with the record left; the next pass naming VA finds its listing at or past the
+    record's pin, deletes the record and writes VA's change as a delta."""
+    await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    await _full_at(volume, night_parts, "VA", _pin(volume), version=8)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    cleared = _counted("file_set_cut_failed_cleared_total")
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    va = _by_cut(done)["VA"]
+    assert va.write is not None and va.write.wrote is Wrote.WRITTEN, va.write
+    assert await _record_of(positions, "VA") is None, "a stale record was kept"
+    assert va.failed is None
+    assert _counted("file_set_cut_failed_cleared_total") - cleared == 1
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[1])]]
+
+
+async def test_a_writer_refusal_or_a_listing_read_failure_writes_no_record_and_holds_the_set_as_today(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a failure that is not the cut's own build writes a record (so the set would move past a cut whose
+    state is unknown or that another replica has), or if the failure's source is not typed: a version the writer
+    refuses is ``FailedBy.WRITER_REFUSAL``, a listing that cannot be read under the claim ``FailedBy.CLAIM_READ``;
+    neither leaves a record, and the set stays where it was."""
+    spec = _spec("VA")
+    await volume.writer().write_full(
+        spec, 5, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=volume.start
+    )
+    await _set_up(volume, night_parts, ("S07",))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+
+    async def refused(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(version=3) if cut.cut == "VA" else VersionChoice()
+
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=refused)
+    va = _by_cut(done)["VA"]
+    assert va.outcome.outcome is Outcome.FAILED and isinstance(va.error, ValueError)
+    assert va.outcome.failed_by == _failed_by("WRITER_REFUSAL")
+    assert await _record_of(positions, "VA") is None and va.failed is None
+    assert await _stored(positions) == dict(volume.start), "a refused cut no longer holds the set"
+
+    class _Unreadable(_CountingWriter):
+        async def live_positions(self, set_name: str, cut: str) -> FileSetPositions | None:
+            if cut == "VA":
+                raise OSError("the volume is not readable")
+            return await super().live_positions(set_name, cut)
+
+    unread = _Unreadable(volume.root, workers=volume.writing, handoff=volume.store)
+    again = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), writer=unread)
+    va = _by_cut(again)["VA"]
+    assert va.outcome.outcome is Outcome.FAILED and va.outcome.failed_by == _failed_by("CLAIM_READ")
+    assert await _record_of(positions, "VA") is None
+    assert await _stored(positions) == dict(volume.start)
+
+
+async def test_two_replicas_failing_one_cut_at_one_version_leave_one_record_counted_once(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if a second replica's failure of the same cut at the same version and code replaces the first's record
+    (its ``when`` lost) or counts again, or if a newer version's failure does not replace it."""
+    record_failed = _failed("record_failed")
+    cut = CutKey(_SET, "VA")
+    pinned = {RESULTS_TABLE: "inc:3"}
+    recorded = _counted("file_set_cut_failed_recorded_total")
+    first, second = await asyncio.gather(
+        record_failed(cast(KvBucketLike, positions), cut, version=4, code=_CODE, pinned=pinned, error="E"),
+        record_failed(cast(KvBucketLike, positions), cut, version=4, code=_CODE, pinned=pinned, error="E"),
+    )
+    assert first == second, "two records for one failure"
+    assert _counted("file_set_cut_failed_recorded_total") - recorded == 1, "one failure counted twice"
+    kept = await _record_of(positions, "VA")
+    assert kept.when == first.when
+    newer = await record_failed(cast(KvBucketLike, positions), cut, version=5, code=_CODE, pinned=pinned, error="E")
+    assert newer.version == 5 and (await _record_of(positions, "VA")).version == 5
+    assert _counted("file_set_cut_failed_recorded_total") - recorded == 2
+
+
+async def test_rule_1_and_a_lost_position_skip_a_recorded_cut(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a recorded cut blocks the set's position or pulls it back: a cut whose first full failed (no file, a
+    record) does not stop ``settle_set`` creating the position from the other cuts; and a position lost after the set
+    moved past VA's failure is re-derived from the cuts with no record, never from VA's old listing (which would read
+    the range from before the failure again)."""
+    record_failed = _failed("record_failed")
+    await _set_up(volume, night_parts, ("S07", "S01"))
+    await record_failed(
+        cast(KvBucketLike, positions), CutKey(_SET, "VA"), version=1, code=_CODE, pinned=_pin(volume), error="E"
+    )
+    settled = await _settle(pool, lists, volume, copy, positions, ("VA", "S07", "S01"))
+    assert settled.created and settled.unfiled == (), "a recorded cut with no file blocked the position"
+    await positions.delete(key=set_position_key(_SET))
+    await positions.delete(key=_failed("failed_cut_key")(CutKey(_SET, "VA")))
+    # VA with a file at the start, failed past it; S07 and S01 moved on
+    await _full_at(volume, night_parts, "VA", volume.start)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    failed = await _code_pass(
+        pool, lists, volume, copy, positions, "pod-a", ("VA", "S07", "S01"), choices=_failing("VA", 7)
+    )
+    assert failed.advanced
+    moved_on = _pin(volume)
+    for cut in ("S07", "S01"):
+        await _full_at(volume, night_parts, cut, moved_on, version=2)
+    await positions.delete(key=set_position_key(_SET))
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    again = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07", "S01"))
+    assert again.rederived and again.start == moved_on, "re-derived back to the failed cut's old listing"
+    assert again.named == ("S07",) and again.read_costs.rows_read == 1
+
+
+async def test_a_lost_record_with_a_lost_position_falls_back_to_today_and_loses_nothing(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a NATS restart (the bucket memory: the record and the position lost together) loses VA's failed
+    change or proves anything past it: the position is re-derived from every listing, VA's included, so the next pass
+    reads from VA's listing, names VA again and, its build working now, writes the failed change with the new one."""
+    await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    positions.wipe()
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    assert done.rederived and done.start == dict(volume.start), "re-derived past the failed cut's listing"
+    assert done.named == ("VA", "S07")
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "the failed change was lost"
+    assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+
+
+async def test_a_lost_record_with_the_position_kept_never_serves_a_delta_from_the_sets_read(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a cut below the set's position with no record (lost alone, by hand) takes its keys from the set's read
+    (its failed change skipped, silently): it is answered ``Wrote.BEHIND``, nothing written, and with no record it
+    holds the set's position as today."""
+    done = await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    await positions.delete(key=_failed("failed_cut_key")(CutKey(_SET, "VA")))
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    after = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    va = _by_cut(after)["VA"]
+    assert va.write is not None and va.write.wrote is _built_wrote("BEHIND"), va.write
+    assert _files(volume, "VA", "d") == [], "a delta was served from the set's read"
+    assert not after.advanced and await _stored(positions) == done.reached, "a cut below the set with no record let go"
+
+
+async def test_a_pass_with_no_failed_cut_reads_one_record_key_a_named_cut_and_nothing_else_more(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if the record adds any read beyond the design's: a pass naming one cut of five reads the set's position
+    (once, then once more under the cut's claim) and the named cut's record key once; no other cut's record, no
+    listing of keys."""
+    failed_cut_key = _failed("failed_cut_key")
+    await _set_up(volume, night_parts)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    read: list[str] = []
+    original = positions.get_entry
+
+    async def counted(*, key: str) -> tuple[bytes, int] | None:
+        read.append(key)
+        return await original(key=key)
+
+    monkeypatch.setattr(positions, "get_entry", counted)
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
+    assert done.named == ("VA",)
+    position = set_position_key(_SET)
+    assert sorted(read) == sorted([position, position, failed_cut_key(CutKey(_SET, "VA"))]), read
+
+
+async def _failed_names(positions: FakeKvBucket) -> list[str]:
+    """the names of the cuts the set moved past with a failed record, as the set's position value holds them."""
+    field = _built("_FAILED_FIELD")
+    entry = await positions.get_entry(key=set_position_key(_SET))
+    assert entry is not None, "the set has no position"
+    return list(json.loads(entry[0]).get(field, []))
+
+
+async def test_the_move_past_a_failed_cut_and_its_name_are_one_compare_and_set(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if the set moves past a failed cut without naming it in the same write (a record lost later would leave
+    nothing saying the cut stands below the set), or names it without the move: a pass whose compare-and-set lands
+    writes the position past VA and VA's name together; a pass that loses every compare-and-set writes neither."""
+    lost = await FakeNatsClient().kv_bucket(name="file-set-positions-lost")
+    original = lost.update
+
+    async def losing(*, key: str, value: bytes, revision: int, ttl: timedelta | None = None) -> int | None:
+        if key == set_position_key(_SET):
+            return None
+        return await original(key=key, value=value, revision=revision, ttl=ttl)
+
+    monkeypatch.setattr(lost, "update", losing)
+    held = await _va_failed(pool, lists, volume, copy, lost, night_parts)
+    assert not held.advanced and await _stored(lost) == dict(volume.start)
+    assert await _failed_names(lost) == [], "a name was written without the move"
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"), choices=_failing("VA", 7))
+    assert done.advanced
+    assert await _failed_names(positions) == ["VA"], "the set moved past the failed cut without naming it"
+
+
+async def test_a_failed_name_is_pruned_once_the_cuts_full_lands_and_an_old_value_reads_as_no_names(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a failed cut's name outlives its full (a later change of the cut, standing below a set moved on as any
+    unnamed cut does, would be written whole again for nothing), or if a position value written before the names
+    existed does not read as naming none: VA fails, is answered BEHIND, its full lands and its record is cleared; the
+    next pass, naming S07 alone, reads VA's listing (one ``live.json``, no KV read) and drops VA's name in its write."""
+    read_position = _built("_read_position")
+    await _hold_at(positions, volume.start)
+    held = await read_position(cast(KvBucketLike, positions), set_position_key(_SET), tuple(SOURCES))
+    assert held[2] == frozenset(), "a value with no names field did not read as naming none"
+    await positions.delete(key=set_position_key(_SET))
+    await _va_failed(pool, lists, volume, copy, positions, night_parts)
+    assert await _failed_names(positions) == ["VA"]
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    await _code_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"))
+    pin = _pin(volume)
+    await _full_at(volume, night_parts, "VA", pin, version=8)
+    await _failed("clear_failed")(cast(KvBucketLike, positions), CutKey(_SET, "VA"), upto=pin)
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert done.named == ("S07",) and done.advanced
+    assert await _failed_names(positions) == [], "the failed cut's name outlived its full"
+
+
+def test_a_position_naming_every_cut_of_a_night_size_set_stays_far_under_the_kv_value_limit() -> None:
+    """Flips if the position's value, with every cut of a night-size set named (the worst case: 51 states, the
+    national cut and the unscoped one, each failed), comes near the KV value limit (``_POSITION_VALUE_LIMIT``, NATS's
+    default ``max_payload``): its bound is the set's cuts, never rows."""
+    encoded = _built("_encoded")
+    limit = _built("_POSITION_VALUE_LIMIT")
+    cuts = frozenset([*(f"S{n:02d}" for n in range(51)), "US", UNSCOPED])
+    tables = {f"table_{n:02d}": f"incarnation-{n:04d}:{10**12 + n}@{10**9 + n}" for n in range(12)}
+    value = encoded(tables, cuts)
+    assert len(value) * 100 < limit, f"{len(value)} bytes against {limit}"

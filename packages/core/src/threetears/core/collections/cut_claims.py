@@ -104,10 +104,12 @@ __all__ = [
     "Advance",
     "AdvanceNotListedError",
     "CutClaims",
+    "CutFailure",
     "CutKey",
     "CutOutcome",
     "CutPosition",
     "CutStanding",
+    "FailedBy",
     "ListingWithoutPositionsError",
     "NoFile",
     "Outcome",
@@ -240,6 +242,38 @@ class Outcome(StrEnum):
     FAILED = "failed"
 
 
+class FailedBy(StrEnum):
+    """where a failed claim's exception came from (:attr:`CutOutcome.failed_by`): typed where it is raised, never
+    read off its text. WHY (the owner, 2026-12-09, a failed cut's record in ``cut_updates``): only a cut's own build
+    failing is recorded as a failed cut; a refusal or an unreadable listing is not that cut's build."""
+
+    #: reading or checking the cut's listing under the lease (before the work, or once more after it): the cut's state
+    #: is unknown
+    CLAIM_READ = "claim_read"
+    #: the writer refused the version (another writer listed it or a later one first), or the listing, read again, does
+    #: not reach what the work answered (:class:`AdvanceNotListedError`)
+    WRITER_REFUSAL = "writer_refusal"
+    #: the cut's own work raised: its build failed
+    CUT_WORK = "cut_work"
+
+
+class CutFailure(PicklesWhole, Exception):
+    """an advance's failure that says where it came from (:class:`FailedBy`): raised by an advance whose failure is not
+    its own work (a writer's refusal, an unreadable listing). The claim answers :attr:`Outcome.FAILED` with
+    :attr:`error`, the exception as raised, never this wrapper: a caller's branch on its type is kept.
+
+    :param failed_by: where it came from
+    :ptype failed_by: FailedBy
+    :param error: the exception as raised
+    :ptype error: Exception
+    """
+
+    def __init__(self, failed_by: FailedBy, error: Exception) -> None:
+        super().__init__(f"{failed_by.value}: {error}")
+        self.failed_by = failed_by
+        self.error = error
+
+
 class AdvanceNotListedError(PicklesWhole, RuntimeError):
     """an advance answered a position its cut's listing, read again under the lease, does not reach (it listed other
     positions, none, or a version another writer listed first): the :attr:`CutOutcome.error` of that
@@ -287,6 +321,7 @@ class CutOutcome:
         its traceback kept (the log already holds it, and stripping it would change the caller's exception under it):
         it holds the failed pass's frames for as long as the caller holds the outcome, so keep the outcome for the
         pass, not past it
+    :ivar failed_by: for :attr:`Outcome.FAILED`, where :attr:`error` came from (:class:`FailedBy`); None otherwise
     """
 
     cut: CutKey
@@ -296,6 +331,7 @@ class CutOutcome:
     version: int | None = None
     wanted: CutPosition | None = None
     error: Exception | None = None
+    failed_by: FailedBy | None = None
 
 
 def cut_lease_key(cut: CutKey, prefix: str = CUT_LEASE_PREFIX) -> str:
@@ -541,9 +577,18 @@ class CutClaims:
             try:
                 outcome = work.result()
             except Exception as exc:  # prawduct:allow prawduct/broad-except -- one cut's failure must not stop the others; the next pass tries it again
-                contain(exc, log=log, what="file-set cut: making the cut's next file failed", extra=dict(extra))
-                # the exception rides on the outcome, so a caller can tell why without the log (``CutOutcome.error``)
-                outcome = CutOutcome(cut, Outcome.FAILED, error=exc)
+                failed_by, error = FailedBy.CUT_WORK, exc
+                if isinstance(exc, CutFailure):
+                    failed_by, error = exc.failed_by, exc.error
+                contain(
+                    error,
+                    log=log,
+                    what="file-set cut: making the cut's next file failed",
+                    extra={**extra, "failed_by": failed_by.value},
+                )
+                # the exception rides on the outcome, so a caller can tell why without the log (``CutOutcome.error``),
+                # and where it came from (``CutOutcome.failed_by``)
+                outcome = CutOutcome(cut, Outcome.FAILED, error=error, failed_by=failed_by)
         return outcome
 
     async def _held_work(self, cut: CutKey, wanted: CutPosition, advance: Advance) -> CutOutcome:
@@ -552,12 +597,21 @@ class CutClaims:
 
         :raises ListingWithoutPositionsError: when the cut's listing records no position
         """
-        standing, version = await self.listed(cut)
+        standing, version = await self._read_listing(cut)
         outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing, version=version)
         if not reaches(standing, wanted):
             outcome = await self._advanced(cut, standing, advance)
         await self._announced(outcome)
         return outcome
+
+    async def _read_listing(self, cut: CutKey) -> tuple[CutStanding, int | None]:
+        """the cut's listing read under the lease, a failure said as the claim's read (:attr:`FailedBy.CLAIM_READ`)."""
+        try:
+            return await self.listed(cut)
+        except (
+            Exception
+        ) as exc:  # prawduct:allow prawduct/broad-except -- re-raised typed with its source; the claim answers FAILED
+            raise CutFailure(FailedBy.CLAIM_READ, exc) from exc
 
     async def _announced(self, outcome: CutOutcome) -> None:
         """the cut's landed note raised to the version its listing names, still under the lease: on
@@ -587,7 +641,14 @@ class CutClaims:
         extra = {"set": cut.set_name, "cut": cut.cut}
         if isinstance(standing, NoFile):
             log.info("file-set cut: the cut needs a full", extra={"extra_data": {**extra, "reason": standing.reason}})
-        reached = await advance(cut, standing)
+        try:
+            reached = await advance(cut, standing)
+        except CutFailure:
+            raise
+        except (
+            Exception
+        ) as exc:  # prawduct:allow prawduct/broad-except -- re-raised typed with its source; the claim answers FAILED
+            raise CutFailure(FailedBy.CUT_WORK, exc) from exc
         outcome = CutOutcome(cut, Outcome.UNCHANGED, standing=standing)
         if reached is not None:
             outcome = await self._held_to(cut, standing, reached)
@@ -599,7 +660,7 @@ class CutClaims:
         :raises ListingWithoutPositionsError: when the cut's listing then records no position
         """
         extra = {"set": cut.set_name, "cut": cut.cut}
-        listed, version = await self.listed(cut)
+        listed, version = await self._read_listing(cut)
         outcome = CutOutcome(cut, Outcome.ADVANCED, standing=standing, reached=reached, version=version)
         if not isinstance(listed, Recorded) or dict(listed.reached) != dict(reached):
             # the listing does not reach what the callback answered (it listed other positions, none, or a version
@@ -621,6 +682,7 @@ class CutClaims:
                 standing=standing,
                 reached=reached,
                 error=AdvanceNotListedError(cut, reached, listed.reached if isinstance(listed, Recorded) else None),
+                failed_by=FailedBy.WRITER_REFUSAL,
             )
         return outcome
 

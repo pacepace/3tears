@@ -124,6 +124,18 @@ def _advance_not_listed(kind: Any) -> BaseException:
     return built
 
 
+def _cut_failure(kind: Any) -> BaseException:
+    cut_claims = importlib.import_module("threetears.core.collections.cut_claims")
+    built: BaseException = kind(cut_claims.FailedBy.CUT_WORK, ValueError("the cause"))
+    return built
+
+
+def _full_below_set(kind: Any) -> BaseException:
+    cut_claims = importlib.import_module("threetears.core.collections.cut_claims")
+    built: BaseException = kind(cut_claims.CutKey("a set", "a cut"), {"t": "inc:7"}, {"t": "inc:9"})
+    return built
+
+
 def _epoch_held(kind: Any) -> BaseException:
     built: BaseException = kind("a message", table="t", entry=None)
     return built
@@ -145,6 +157,8 @@ _BUILDS: Final[dict[str, _Build]] = {
     "threetears.langgraph.checkpoint.CheckpointPurgeIncompleteError": _purge_incomplete,
     "threetears.core.collections.copy_follower._PartlyStaged": _partly_staged,
     "threetears.core.collections.cut_claims.AdvanceNotListedError": _advance_not_listed,
+    "threetears.core.collections.cut_claims.CutFailure": _cut_failure,
+    "threetears.core.collections.cut_updates.FullBelowSetError": _full_below_set,
     "threetears.core.exceptions.CommittedEpochHeldError": _epoch_held,
     "threetears.core.exceptions.LoadCountMismatchError": _count_mismatch,
     **{

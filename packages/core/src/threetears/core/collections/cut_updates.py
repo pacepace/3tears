@@ -65,7 +65,7 @@ changes did not name is not claimed, its listing not read: nothing of the range 
 *Each named cut's version is the caller's* (``update_set(choices=)``): the :class:`VersionChoice` a caller gives
 :func:`write_cut_update` for one cut (its number, its time, a reset written whole, its computed tables), asked per cut
 under its claim with the cut's live record (read once there, and the version numbered from it), so a caller can pass a whole set with what it passed cut by cut. A cut answered :attr:`Wrote.RESET`
-holds the set's position, as a failed cut does: its full is the caller's, written after the pass.
+holds the set's position: its full is the caller's, written after the pass.
 
 *Each cut's own listed position stays the truth.* A named cut whose listing stands at or before the set's position
 takes its keys from the set's one read (nothing between named it, or the set's position would not have passed it),
@@ -74,8 +74,8 @@ another cut held the set back) skips what it already has: it reads its own range
 (:attr:`CutWrite.own_read`, counted). A cut at or past the copy's position is current and does nothing.
 
 *The set's position advances by compare-and-set* to the lowest position every named cut reached, per table: a cut
-another process holds, one whose work failed or was lost, one that cannot advance by its keys and one with no file
-hold it at the position the pass read; a table whose keys are unknown stays where it was; a table whose range stopped
+another process holds, one whose work failed with no record (below) or was lost, one that cannot advance by its keys
+and one with no file hold it at the position the pass read; a table whose keys are unknown stays where it was; a table whose range stopped
 short reaches its stop. A position is never lowered: when the compare-and-set finds another process's position, the
 two are merged by the higher position per table (each is a true "at least" on its own), and written again.
 
@@ -99,6 +99,85 @@ lands below the set's position and that cut's next pass, served from the set's r
   its listing. A pass never creates the key, nor merges its value over one found below its start (the key was lost and
   made again from the listings).
 
+**A failed cut's record** (the owner, 2026-12-09; :mod:`~threetears.core.collections.failed_cuts`). A cut whose build failed no longer holds its
+set's position: the set moves on, the cut stays failed, and it is built again, whole, only when its own data moves
+(or the code does). This replaces, for failed cuts alone, "a cut whose work failed holds the set's position" above; a
+cut held elsewhere, lost, that cannot advance by its keys, or with no file and no record still holds it as today.
+Without a durable record this cannot be met: listings alone cannot tell a failed cut from a slow one, so a lost
+position re-derives back to the failed cut's listing, rule 1 never creates a position while a failed first full
+leaves its cut with no file, and a replica that did not see the failure proves the cut unchanged (reports'
+``_set_walked``) or serves it a delta from the set's read (:func:`_own_start`) while it stands below the position.
+
+- *The key.* In the caller's positions bucket, beside the set's position (the same memory R3 bucket, no TTL), one
+  key a failed cut: ``<prefix>.<set segments>.<cut>`` under its own prefix (``FAILED_CUT_PREFIX``, the lease's
+  ``stored_key`` as the position's), so the set's position key never shares a name with it. Its value, a few dozen
+  bytes of JSON: the cut, the caller's version it failed at (``VersionChoice.version``, the data's), the caller's
+  code identity (a string the caller gives: a new deploy tries again, as the 2026-12-09 ruling says), the copy
+  position the build was pinned at, when (informational: never read for a decision), and the failure's type name.
+- *Written* under the cut's claim, before the claim is let go and before the pass's compare-and-set of the set's
+  position, by whoever ran the failed build: :func:`update_set` when the cut's own work in the pass raised (its
+  choice, its computed tables, its keyed read, its write: a failed delta as much as a failed full); the caller,
+  through one 3tears call (``record_failed``), when a full it writes after the pass (:attr:`Wrote.NO_FILE`,
+  :attr:`Wrote.RESET`) fails. Create-only; found, it is replaced by compare-and-set at its revision only when it
+  names an older version or another code, so two replicas failing the same cut at the same version leave one record
+  (the first, its ``when`` kept) and count it once.
+- *Not written* for: the writer refusing a version (``ValueError``: another replica wrote this version or a later
+  one; the cut is at or past it, nothing failed); a claim lost or held elsewhere (not this replica's build); a
+  failure reading or checking the listing before the work starts (``Outcome.FAILED`` from the claim, not the build:
+  infrastructure, the cut's state unknown, so it holds the position as today); :class:`FullBelowSetError` (rule 2:
+  the pin is old, the next move tries again with a newer one); ``CancelledError``. 3tears tells these apart by
+  where the exception came from (the claim's read, the writer's refusal, the cut's work), never by its text.
+- *Cleared* (``clear_failed``) by the replica whose whole build of the cut succeeds: after its full is listed, under
+  the same claim, delete at the revision read, once the listing reaches the record's pin on every table. A pass whose
+  delta for a recorded cut lands clears it the same way. A later success on another replica (a full written by a
+  replica that never read the record) is found by the next pass that reads the record: the cut's listing reaches the
+  record's pin, so the record is stale and that pass deletes it. WHY the record's pin and not the set's position: a
+  cut whose full failed after the pass held the position at its listing, so "at the set's position" would read a
+  record written a moment ago as stale.
+- *The failed names* (:data:`_FAILED_FIELD`): the set's position value names the cuts the set moved past while they
+  had a record, names only (the details stay in the record's key), written by the same compare-and-set that moves the
+  position past such a cut: the name and the move are one write, and a pass that loses the compare-and-set leaves no
+  name. A name is dropped at a position write once that cut's listing reaches the position the pass read (its full
+  landed); read from the named cut's pass, else from its ``live.json`` by name (no KV read: the value is read by the
+  pass already). A value written before the names existed reads as naming none. Bounded by the set's cuts (about
+  1.3 KB with every cut of a night-size set named, against NATS's 1 MiB value limit).
+- *Rule 1* (:func:`_settle`, :func:`settle_set`): a cut with no file and a record, or named in the position's value,
+  does not block the position; the lowest listing is taken over the other cuts. *A lost position* is re-derived the same way, so it is never
+  made again from the failed cut's old listing (no range read from before the failure).
+- *:func:`_held_at`*: a named cut with a record (read under its claim, or written in this pass) stands where the
+  read reached, not at the pass's start; every other hold is as today. The record is written before the
+  compare-and-set, so the position never passes a cut that has no record.
+- *Hole 1, a delta from the set's read* (:func:`update_set`, beside :func:`_own_start`): a named cut with a record
+  or named in the position's value, whose listing stands below the set's position on some table, is never served
+  from the set's read; it is answered :attr:`Wrote.BEHIND`, nothing read or written, and the caller writes its full
+  (as for :attr:`Wrote.RESET`). Decided by the record or the name, not the listing alone: every cut the changes did
+  not name stands below the set's position as the set moves on, so a listing below it says nothing by itself (the
+  design first said "the listing alone"; the code showed that wrong, 2026-12-09). A record lost while the position
+  stays (only a hand: NATS loses the two together) leaves the name, so the cut is still built whole; with no record
+  it holds the set's position as a cut with no record does. **Runbook: deleting a cut's record by hand is safe: the
+  cut is built whole at its next pass.**
+- *The caller's proof* (reports' ``_set_walked``, hole 2): an unnamed candidate whose version moved is proved
+  unchanged only when it has no record. With one, it is not proved: at the same version and code it stays failed
+  (said held), at another it is built whole.
+- *A lost record* (a NATS restart: the bucket is memory, R3) is lost with the set's position, which lives in the same
+  bucket, so the position is re-derived from every listing, the failed cut's included: the safe side. The cut holds
+  the position as today; nothing is proved unchanged past it and no delta is served from a read it stands below. The
+  cost is today's: each pass reads from the failed cut's old listing and names it again, until its next build. That
+  build either succeeds (nothing to record) or fails and writes the record again, and the set moves on: it heals
+  itself at the next failure or success, with nothing timed.
+- *Reads, every one by key.* :func:`update_set`: one KV get a named cut held by this process, under its claim (its
+  record's key), and none for a cut not named; a pass that names no cut reads nothing more than today; a pass with no
+  failed cut reads one key a named cut, finding none. The failed names come with the position's own read; dropping
+  one reads that cut's ``live.json`` when this pass did not name it. Rule 1 and a lost position's re-derivation: one get a cut of
+  the set, the ``live.json`` read only for a cut with no record. The caller's proof: one get an unnamed candidate whose version moved. Writes:
+  one create a failure, one delete a recovery. Nothing listed or scanned.
+- *Bounds.* At most one key a cut of the set; no timer, poll or TTL; nothing grows with viewers or rows.
+- *What an operator sees.* ``file_set_cut_failed_recorded_total`` (a record created or replaced) and
+  ``file_set_cut_failed_cleared_total`` (deleted on success), no labels, so the cuts failed now are the difference
+  summed over replicas (it skews across process restarts: each counts from zero; no gauge, which would need a listing
+  of the keys); one error log line a record written (set, cut, version, code, why) and one info line a record
+  cleared. A cut failed all night shows as a difference that does not return to zero.
+
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
 """
 
@@ -119,10 +198,12 @@ from threetears.core.arrow_keys import PREFIX_WIDTH
 from threetears.core.collections.cut_claims import (
     CUT_LEASE_PREFIX,
     CutClaims,
+    CutFailure,
     CutKey,
     CutOutcome,
     CutPosition,
     CutStanding,
+    FailedBy,
     Outcome,
     Recorded,
     reaches,
@@ -131,6 +212,13 @@ from threetears.core.collections.cut_claims import (
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, Making, making
 from threetears.core.collections.delta_list import RecordedPosition, delta_list_position, position_text
 from threetears.core.collections.epoch_change import EpochChangeReader
+from threetears.core.collections.failed_cuts import (
+    FAILED_CUT_PREFIX,
+    FailedCut,
+    clear_failed,
+    read_failed,
+    record_failed,
+)
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
@@ -157,7 +245,7 @@ from threetears.core.coordination import KVLease
 from threetears.core.frozen_state import EMPTY, frozen
 from threetears.core.process_workers import ProcessWorkers
 from threetears.nats.kv import KvBucketLike
-from threetears.observe import get_logger
+from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
 
 __all__ = [
@@ -190,7 +278,8 @@ log = get_logger(__name__)
 _PASSES = counter(
     "file_set_cut_passes_total",
     description="passes of a claimed file-set cut, by what they wrote (written, nothing_moved, cannot_advance: a "
-    "table cannot advance by its keys, nothing written; no_file: the cut needs its first full)",
+    "table cannot advance by its keys, nothing written; no_file: the cut needs its first full; behind: the cut stands "
+    "below the set's position, the caller writes it whole)",
     label_names=("wrote",),
 )
 
@@ -216,6 +305,10 @@ class Wrote(StrEnum):
     #: whole (``write_cut_update(whole_on_reset=True)``): nothing written here, no row read; the caller writes the cut's
     #: full from the copy, reaching :attr:`CutWrite.reached`
     RESET = "a table was reset: the caller writes the cut whole"
+    #: the cut's listing stands below the set's position on some table (a failed cut the set moved past): its keys are
+    #: never taken from the set's read, which would skip the changes between; nothing written here, no row read; the
+    #: caller writes the cut's full, as for :attr:`RESET` (``check_full`` lets a full at its pin land)
+    BEHIND = "the cut stands below the set's position: the caller writes the cut whole"
 
 
 class CannotAdvanceKind(StrEnum):
@@ -291,10 +384,14 @@ class CutUpdate:
         when the pass wrote nothing, ``HELD_ELSEWHERE`` with nothing read, ``CURRENT``, ``LOST``, ``FAILED``, its
         exception on ``CutOutcome.error``)
     :ivar write: the pass; None when none ran (held elsewhere, current) or it failed
+    :ivar failed: on a set's pass, the cut's failed record as the pass left it (read under its claim, or written for
+        its work failing in the pass; ``failed_cuts.FailedCut``): the caller compares its version and code before
+        writing the cut whole; None when it has none, or it was not read (held elsewhere, current)
     """
 
     outcome: CutOutcome
     write: CutWrite | None
+    failed: FailedCut | None = None
 
     @property
     def error(self) -> Exception | None:
@@ -439,17 +536,23 @@ async def _write(
         upserts = {**upserts, **computed.rows}
         cleared = {**cleared, **{name: tuple(prefixes) for name, prefixes in computed.cleared.items()}}
         written = spec if computed.spec is None else computed.spec
-    record = await writer.write_version(
-        written,
-        number,
-        upserts,
-        deletes,
-        data_time=data_time,
-        start=start,
-        reached=reached,
-        # only when some table clears: a version without one crosses to the writer as it always did
-        cleared=cleared or None,
-    )
+    try:
+        record = await writer.write_version(
+            written,
+            number,
+            upserts,
+            deletes,
+            data_time=data_time,
+            start=start,
+            reached=reached,
+            # only when some table clears: a version without one crosses to the writer as it always did
+            cleared=cleared or None,
+        )
+    except ValueError as exc:
+        # the writer refused the version (another writer listed it or a later one): not the cut's own build failing,
+        # so a set's pass records no failed cut for it (``cut_claims.FailedBy.WRITER_REFUSAL``); the claim answers the
+        # ``ValueError`` itself
+        raise CutFailure(FailedBy.WRITER_REFUSAL, exc) from exc
     return record, reached
 
 
@@ -723,6 +826,18 @@ async def write_cut_update(
     :raises BrokenProcessPool: when a worker died
     :raises LookupError: when the cut's listing went while it was claimed
     """
+    try:
+        return await _claimed_update(at, writer, spec, standing, choice)
+    except CutFailure as failure:
+        # a caller with no claims gets the writer's refusal as raised, as it always did
+        raise failure.error from None
+
+
+async def _claimed_update(
+    at: UpdatePass, writer: FileSetWriter, spec: FileSetSpec, standing: CutStanding, choice: VersionChoice | None
+) -> CutWrite:
+    """:func:`write_cut_update` under a claim: a writer's refusal raised as ``CutFailure``, its source typed for the
+    claim (``cut_claims.FailedBy.WRITER_REFUSAL``)."""
     cut = CutKey(spec.set_name, spec.cut)
     answer = CutWrite(cut, Wrote.NO_FILE, _NO_COSTS)
     if isinstance(standing, Recorded):
@@ -808,7 +923,7 @@ async def update_cuts(
     done: dict[CutKey, CutWrite] = {}
 
     async def advance(cut: CutKey, standing: CutStanding) -> CutPosition | None:
-        written = await write_cut_update(at, writer, specs[cut], standing)
+        written = await _claimed_update(at, writer, specs[cut], standing, None)
         done[cut] = written
         return _advanced_to(written)
 
@@ -857,6 +972,17 @@ SET_POSITION_PREFIX: Final = "file-set-position"
 #: is another process's newer position, merged in, so a second try nearly always lands; past this many the position
 #: stays as the other processes left it (each a true "at least") and the next pass, a data change's, moves it
 _POSITION_TRIES: Final = 8
+
+#: the field of the set's position value naming the cuts the set moved past while they had a failed record
+#: (``failed_cuts``): written by the same compare-and-set that moves the position past such a cut, so the name and the
+#: move are one write. Not a table's name: a table is an identifier, never ``#``-led. A value without it, written before
+#: the names existed, names none
+_FAILED_FIELD: Final = "#failed"
+#: the KV value limit the position's value is held far under: NATS's default ``max_payload`` (1 MiB). Worst case, every
+#: cut of a night-size set named (51 states, the national cut and the unscoped one) beside a dozen tables' positions:
+#: about 1.3 KB, near 800 times under it (``test_a_position_naming_every_cut_of_a_night_size_set_...``). Bounded by the
+#: set's cuts and tables, never by rows
+_POSITION_VALUE_LIMIT: Final = 1024 * 1024
 
 #: set positions found absent from their key and re-derived from the cuts' own listings (one ``live.json`` a cut)
 _REDERIVED = counter(
@@ -974,6 +1100,15 @@ class FullBelowSetError(RuntimeError):
             "(the set's position or the cut's listing); not written, try again with a newer pin"
         )
 
+    def __reduce__(self) -> tuple[Any, ...]:
+        """how the error pickles: rebuilt from its cut and its two positions as plain mappings (its held ones are
+        read-only views, which do not pickle), so it crosses a process as itself.
+
+        :return: the reduction
+        :rtype: tuple
+        """
+        return type(self), (self.cut, dict(self.reached), dict(self.floor))
+
 
 def _order(position: str, incarnation: str) -> tuple[bool, int, bool]:
     """a position's place among a table's positions (:meth:`RecordedPosition.rank`): one of another incarnation than
@@ -1034,29 +1169,36 @@ async def _cut_start(
     listing; else :func:`_own_start`."""
     if provisional:
         return None if _same(listed, position) else listed
-    found, _ = await _read_position(positions, key, tables)
+    found, _, _names = await _read_position(positions, key, tables)
     if found is None or _below(found, position):
         return listed
     return _own_start(listed, position)
 
 
-def _encoded(position: CutPosition) -> bytes:
-    return json.dumps(dict(sorted(position.items())), separators=(",", ":")).encode()
+def _encoded(position: CutPosition, failed: frozenset[str] = frozenset()) -> bytes:
+    """the set's position value: each table's position, and the failed names (:data:`_FAILED_FIELD`) when there are
+    any."""
+    value: dict[str, Any] = dict(sorted(position.items()))
+    if failed:
+        value[_FAILED_FIELD] = sorted(failed)
+    return json.dumps(value, separators=(",", ":")).encode()
 
 
 async def _read_position(
     positions: KvBucketLike, key: str, tables: Sequence[str]
-) -> tuple[CutPosition | None, int | None]:
-    """the set's position by its key (one KV read) and the entry's revision; the position None when the key is absent
-    or names no position for a table of the pass (a source table added to the set), the revision None when absent."""
+) -> tuple[CutPosition | None, int | None, frozenset[str]]:
+    """the set's position by its key (one KV read), the entry's revision and the failed names it holds; the position
+    None when the key is absent or names no position for a table of the pass (a source table added to the set), the
+    revision None when absent, the names empty when absent or written before they existed."""
     entry = await positions.get_entry(key=key)
     if entry is None:
-        return None, None
+        return None, None, frozenset()
     value, revision = entry
     held = json.loads(value)
+    names = frozenset(str(name) for name in held.get(_FAILED_FIELD, ()))
     if not all(isinstance(held.get(table), str) for table in tables):
-        return None, revision
-    return frozen({table: held[table] for table in tables}), revision
+        return None, revision, names
+    return frozen({table: held[table] for table in tables}), revision, names
 
 
 def _below(found: CutPosition, start: CutPosition) -> bool:
@@ -1118,9 +1260,10 @@ async def _settle(
     at: UpdatePass,
     set_name: str,
     cuts: Sequence[str],
-    held: tuple[CutPosition | None, int | None],
+    held: tuple[CutPosition | None, int | None, frozenset[str]],
     *,
     place: bool,
+    failed_prefix: str = FAILED_CUT_PREFIX,
 ) -> _Settle:
     """rule 1: the set's position created only once every given cut has a file. ``held`` is the key as already read
     (:func:`_read_position`); when it holds the position, nothing else is read. Otherwise one ``live.json`` a cut; with
@@ -1129,14 +1272,23 @@ async def _settle(
     the key's revision when it holds a value naming too few tables). A lost create returns the position found.
 
     WHY no claim: create-only is the compare-and-set, and no listing ever goes below what was read (rule 2 with its
-    clause ii; deltas only advance), so the lowest read stays a true "at least"."""
-    position, revision = held
+    clause ii; deltas only advance), so the lowest read stays a true "at least".
+
+    A cut with a failed record (``failed_cuts``, one KV read a cut, by key) is left out, its listing not read: it
+    neither blocks the position (a failed first full) nor pulls it back to its old listing (a failed cut the set moved
+    past), so a lost position is never re-derived to a range from before the failure."""
+    position, revision, named = held
     if position is not None:
         return _Settle(position, revision, False, (), None, None, 0, 0)
     tables = tuple(at.wanted)
     listed: list[CutPosition] = []
     unfiled: list[str] = []
+    read = 0
     for cut in cuts:
+        # a cut the set's value names as moved past while failed is left out as a recorded one is, its record unread
+        if cut in named or await read_failed(positions, CutKey(set_name, cut), failed_prefix) is not None:
+            continue
+        read += 1
         standing = standing_of(await writer.live_positions(set_name, cut))
         if isinstance(standing, Recorded):
             listed.append(standing.reached)
@@ -1148,9 +1300,9 @@ async def _settle(
         _UNSETTLED.inc()
         log.warning(
             "file set: no set position created; a cut of the set has no file yet",
-            extra={"extra_data": {"set": set_name, "key": key, "unfiled": unfiled, "listings_read": len(cuts)}},
+            extra={"extra_data": {"set": set_name, "key": key, "unfiled": unfiled, "listings_read": read}},
         )
-        return _Settle(None, revision, False, tuple(unfiled), filed, None, len(cuts), 0)
+        return _Settle(None, revision, False, tuple(unfiled), filed, None, read, 0)
     made = frozen(_lowest([filed, at.wanted], tables, at.wanted))
     placed = 0
     if place:
@@ -1161,9 +1313,9 @@ async def _settle(
         written = await positions.update(key=key, value=_encoded(made), revision=revision)
     if written is None:
         # another process wrote the key first: its position is as true, and its revision the one to advance from
-        found, revision = await _read_position(positions, key, tables)
-        return _Settle(found, revision, False, (), filed, made, len(cuts), placed)
-    return _Settle(made, written, True, (), filed, made, len(cuts), placed)
+        found, revision, _names = await _read_position(positions, key, tables)
+        return _Settle(found, revision, False, (), filed, made, read, placed)
+    return _Settle(made, written, True, (), filed, made, read, placed)
 
 
 async def settle_set(
@@ -1173,6 +1325,7 @@ async def settle_set(
     cuts: Sequence[FileSetSpec],
     *,
     position_prefix: str = SET_POSITION_PREFIX,
+    failed_prefix: str = FAILED_CUT_PREFIX,
 ) -> SetSettled:
     """rule 1 of the set position (the owner, 2026-12-08): create the set's position only once every cut of the set has
     a file. The caller runs it once a set at the end of every move that wrote a full; :func:`update_set` does the same
@@ -1200,6 +1353,9 @@ async def settle_set(
     :ptype cuts: Sequence[FileSetSpec]
     :param position_prefix: the set position's key's leading token (:func:`set_position_key`)
     :ptype position_prefix: str
+    :param failed_prefix: the failed records' keys' leading token (``failed_cuts.failed_cut_key``): a cut with a record
+        is left out
+    :ptype failed_prefix: str
     :return: the position as the key holds it, whether this call created it, and which cuts have no file
     :rtype: SetSettled
     :raises ValueError: when the cuts are not of one set
@@ -1209,7 +1365,17 @@ async def settle_set(
     set_name = _set_name(cuts)
     key = set_position_key(set_name, position_prefix)
     held = await _read_position(positions, key, tuple(at.wanted))
-    settled = await _settle(positions, key, writer, at, set_name, [spec.cut for spec in cuts], held, place=True)
+    settled = await _settle(
+        positions,
+        key,
+        writer,
+        at,
+        set_name,
+        [spec.cut for spec in cuts],
+        held,
+        place=True,
+        failed_prefix=failed_prefix,
+    )
     return SetSettled(
         set_name, settled.position, settled.created, settled.unfiled, settled.listings_read, settled.placed
     )
@@ -1318,12 +1484,23 @@ def _set_name(cuts: Sequence[FileSetSpec]) -> str:
     return next(iter(names))
 
 
-def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdate], wanted: CutPosition) -> CutPosition:
+def _held_at(
+    position: CutPosition,
+    moved: MovedKeys,
+    updates: Sequence[CutUpdate],
+    wanted: CutPosition,
+    recorded: frozenset[str] = frozenset(),
+) -> CutPosition:
     """the set's position after the pass: per table, the lowest of what the read reached (where the table stays put
     when its keys are unknown) and where each named cut stands in content. A cut advanced stands at its version's
     reach, one with nothing moved at its read's, a current one holds nothing back; a cut held elsewhere, lost, failed,
-    that cannot advance, that has no file or that was answered :attr:`Wrote.RESET` holds the table at the position the
-    pass read. Never below it."""
+    that cannot advance, that has no file or that was answered :attr:`Wrote.RESET` or :attr:`Wrote.BEHIND` holds the
+    table at the position the pass read. Never below it.
+
+    A named cut with a failed record (``recorded``: read under its claim, or written there for its work failing in
+    this pass) holds nothing back (the owner, 2026-12-09): it stands where the read reached, and is built whole when
+    its own data moves (:attr:`Wrote.BEHIND`). Its record is written before this compare-and-set, so the position
+    never passes a cut that has none."""
     stands: list[CutPosition] = [
         {
             name: position[name] if table.verdict is KeysVerdict.UNKNOWN else table.recorded
@@ -1333,7 +1510,7 @@ def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdat
     ]
     for update in updates:
         outcome = update.outcome.outcome
-        if outcome is Outcome.CURRENT:
+        if outcome is Outcome.CURRENT or update.outcome.cut.cut in recorded:
             continue
         write = update.write
         # a reset answered for a full (``whole_on_reset``) carries the positions its keys reached, but nothing is
@@ -1345,7 +1522,7 @@ def _held_at(position: CutPosition, moved: MovedKeys, updates: Sequence[CutUpdat
             outcome in (Outcome.ADVANCED, Outcome.UNCHANGED)
             and write is not None
             and write.reached is not None
-            and write.wrote is not Wrote.RESET
+            and write.wrote not in (Wrote.RESET, Wrote.BEHIND)
         )
         stands.append(write.reached if moved_on and write is not None and write.reached is not None else position)
     lowest = _lowest(stands, tuple(position), wanted)
@@ -1359,31 +1536,37 @@ async def _stored(
     start: CutPosition,
     reached: CutPosition,
     wanted: CutPosition,
+    names: tuple[frozenset[str], frozenset[str], frozenset[str]] = (frozenset(), frozenset(), frozenset()),
 ) -> tuple[CutPosition | None, bool]:
-    """the set's position written by compare-and-set at the revision the pass read; on a loss, merged with the position
-    found by the higher per table and written again, until it lands or the position found already holds it. The
+    """the set's position written by compare-and-set at the revision the pass read, with its failed names
+    (``names``: as read, as this pass leaves them, and those it pruned); on a loss the names found are kept, less those
+    this pass pruned, plus its own: dropping a name another process wrote would leave a failed cut below the set with
+    nothing saying so, and keeping one it pruned costs at most a whole write of a cut that did not need one. On a loss,
+    the position is merged with the one found by the higher per table and written again, until it lands or the position found already holds it. The
     position as the key now holds it (None when absent), and whether this pass wrote it.
 
     Clause iii of the set position's rules: a pass never creates the key (absent, it was lost while the pass ran, and
     the pass's value is made from the lost one: the next pass settles it from the listings), and never merges over a
     position found below its start (the key was lost and made again from the listings: the lower one stands)."""
     value, at = dict(reached), revision
-    if value == dict(start):
+    read, failed, pruned = names
+    if value == dict(start) and failed == read:
         return start, False
     for _ in range(_POSITION_TRIES):
         if at is None:
             return None, False
-        landed = await positions.update(key=key, value=_encoded(value), revision=at)
+        landed = await positions.update(key=key, value=_encoded(value, failed), revision=at)
         if landed is not None:
             return frozen(value), True
-        found, at = await _read_position(positions, key, tuple(value))
+        found, at, found_names = await _read_position(positions, key, tuple(value))
         if found is not None:
             if _below(found, start):
                 return found, False
             merged = _highest(value, found, wanted)
-            if merged == dict(found):
+            kept = (found_names - pruned) | failed
+            if merged == dict(found) and kept == found_names:
                 return found, False
-            value = merged
+            value, failed = merged, kept
     log.warning(
         "file set: the set's position lost every compare-and-set this pass; the next pass moves it",
         extra={"extra_data": {"key": key, "tries": _POSITION_TRIES}},
@@ -1398,7 +1581,8 @@ async def _start_of(
     set_name: str,
     specs: Mapping[str, FileSetSpec],
     at: UpdatePass,
-) -> tuple[CutPosition | None, int | None, _Settle | None]:
+    failed_prefix: str = FAILED_CUT_PREFIX,
+) -> tuple[CutPosition | None, int | None, frozenset[str], _Settle | None]:
     """the set's position the pass reads from and its key's revision: its key's (one KV read), or, absent, settled
     from the cuts' listings (rule 1, :func:`_settle`; another process's, when it created the key first), the settle
     returned too. With a cut that has no file nothing is created, and the start is the lowest listing of the cuts with
@@ -1408,8 +1592,10 @@ async def _start_of(
     listings' own text (``SetUpdate.start``), and the pass's own read places a bare token as it always did."""
     held = await _read_position(positions, key, tuple(at.wanted))
     if held[0] is not None:
-        return held[0], held[1], None
-    settled = await _settle(positions, key, writer, at, set_name, tuple(specs), held, place=False)
+        return held[0], held[1], held[2], None
+    settled = await _settle(
+        positions, key, writer, at, set_name, tuple(specs), held, place=False, failed_prefix=failed_prefix
+    )
     _REDERIVED.inc()
     position = settled.position if settled.position is not None else settled.made
     if settled.unfiled:
@@ -1426,7 +1612,101 @@ async def _start_of(
             }
         },
     )
-    return position, settled.revision, settled
+    return position, settled.revision, held[2], settled
+
+
+async def _pruned(
+    writer: FileSetWriter,
+    set_name: str,
+    names: frozenset[str],
+    updates: Sequence[CutUpdate],
+    start: CutPosition,
+) -> frozenset[str]:
+    """the failed names the pass drops: each cut whose listing now reaches the position the pass started from (its
+    full landed: rule 2 refuses a full below the set, so a listing at or past it is an ordinary cut's). A named cut's
+    listing as its pass left it; any other's read by name (one ``live.json`` a name, no KV read; none when the value
+    names no cut). A cut held elsewhere keeps its name, its listing unread."""
+    by_cut = {update.outcome.cut.cut: update for update in updates}
+    dropped: set[str] = set()
+    for name in sorted(names):
+        update = by_cut.get(name)
+        listed: CutPosition | None = None
+        if update is None:
+            standing = standing_of(await writer.live_positions(set_name, name))
+            listed = standing.reached if isinstance(standing, Recorded) else None
+        elif update.write is not None and update.write.wrote is Wrote.WRITTEN and update.write.reached is not None:
+            listed = update.write.reached
+        elif isinstance(update.outcome.standing, Recorded):
+            listed = update.outcome.standing.reached
+        if listed is not None and reaches(Recorded(reached=listed), start):
+            dropped.add(name)
+    return frozenset(dropped)
+
+
+def _reach(moved: MovedKeys) -> CutPosition:
+    """the positions the set's read reached, per table (``MovedTable.recorded``)."""
+    return frozen({name: table.recorded for name, table in moved.tables.items()})
+
+
+async def _claim_read[T](read: Awaitable[T]) -> T:
+    """a read under a named cut's claim before its work (its failed record, the set's position, its live record): a
+    failure is the claim's read (``cut_claims.FailedBy.CLAIM_READ``), never the cut's own build, so no record."""
+    try:
+        return await read
+    except (
+        Exception
+    ) as exc:  # prawduct:allow prawduct/broad-except -- re-raised typed with its source; the claim answers FAILED
+        raise CutFailure(FailedBy.CLAIM_READ, exc) from exc
+
+
+async def _failed_of(positions: KvBucketLike, cut: CutKey, standing: CutStanding, prefix: str) -> FailedCut | None:
+    """a named cut's failed record, read under its claim (one KV read, by key); a record whose pin the cut's listing
+    already reaches is stale (a success that did not read it) and is deleted here."""
+    found = await read_failed(positions, cut, prefix)
+    if found is not None and isinstance(standing, Recorded) and found.passed_by(standing.reached):
+        await _cleared(positions, cut, standing.reached, prefix)
+        return None
+    return found
+
+
+async def _recorded(
+    positions: KvBucketLike,
+    cut: CutKey,
+    version: int | None,
+    code: str,
+    pinned: CutPosition,
+    error: Exception,
+    prefix: str,
+) -> FailedCut | None:
+    """the cut's failed record written; None when the write itself failed (logged): the cut then holds the set's
+    position as before, the safe side."""
+    try:
+        return await record_failed(
+            positions, cut, version=version, code=code, pinned=pinned, error=error, prefix=prefix
+        )
+    except Exception as exc:  # prawduct:allow prawduct/broad-except -- with no record the cut holds the set's position, as before the record existed
+        contain(
+            exc,
+            log=log,
+            what="file set: a failed cut's record was not written; the cut holds the set's position",
+            extra={"set": cut.set_name, "cut": cut.cut},
+        )
+        return None
+
+
+async def _cleared(positions: KvBucketLike, cut: CutKey, upto: CutPosition, prefix: str) -> bool:
+    """the cut's failed record deleted once its listing reaches the record's pin; a failure to delete is logged and
+    the record stays (the next pass that reads it finds it stale)."""
+    try:
+        return await clear_failed(positions, cut, upto=upto, prefix=prefix)
+    except Exception as exc:  # prawduct:allow prawduct/broad-except -- the cut's files are listed; a stale record is deleted by the next pass that reads it
+        contain(
+            exc,
+            log=log,
+            what="file set: a failed cut's record was not cleared; the next pass reading it finds it stale",
+            extra={"set": cut.set_name, "cut": cut.cut},
+        )
+        return False
 
 
 async def update_set(
@@ -1441,6 +1721,8 @@ async def update_set(
     position_prefix: str = SET_POSITION_PREFIX,
     choices: VersionChoices | None = None,
     claims: CutClaims | None = None,
+    code: str = "",
+    failed_prefix: str = FAILED_CUT_PREFIX,
 ) -> SetUpdate:
     """one pass over a whole set: the set's position read by key, the new changes' keys read ONCE from it, the cuts
     they name claimed and written (each under its lease, at most ``concurrency`` at once, each from its own listing),
@@ -1498,6 +1780,11 @@ async def update_set(
     :param claims: the caller's long-lived claims, announcing to its landed notes and pushing skips to its follow;
         None builds claims over ``lease``
     :ptype claims: CutClaims | None
+    :param code: the caller's code identity, kept in a failed cut's record (``failed_cuts.FailedCut.code``): a build
+        at another code tries the cut again
+    :ptype code: str
+    :param failed_prefix: the failed records' keys' leading token (``failed_cuts.failed_cut_key``)
+    :ptype failed_prefix: str
     :return: what the pass read, named, wrote and left the set's position at
     :rtype: SetUpdate
     :raises ValueError: when the cuts are not of one set, the sources not of one cut rule, ``concurrency`` below one,
@@ -1513,7 +1800,7 @@ async def update_set(
     specs = {spec.cut: spec for spec in cuts}
     key = set_position_key(set_name, position_prefix)
     tables = tuple(at.wanted)
-    position, revision, settled = await _start_of(positions, key, writer, set_name, specs, at)
+    position, revision, names, settled = await _start_of(positions, key, writer, set_name, specs, at, failed_prefix)
     rederived = settled is not None
     listings = 0 if settled is None else settled.listings_read
     unfiled = () if settled is None else settled.unfiled
@@ -1540,21 +1827,61 @@ async def update_set(
         read_costs = made.costs(moved, [])
         named = _named(moved, specs, rule, at.every)
         done: dict[CutKey, CutWrite] = {}
+        # each named cut's failed record as the pass leaves it: read under its claim, or written there for its work
+        # failing (``failed_cuts``); a cut in it holds nothing back (:func:`_held_at`)
+        failed: dict[CutKey, FailedCut] = {}
 
         async def advance(cut: CutKey, standing: CutStanding) -> CutPosition | None:
+            found = await _claim_read(_failed_of(positions, cut, standing, failed_prefix))
+            if found is not None:
+                failed[cut] = found
             written = CutWrite(cut, Wrote.NO_FILE, _NO_COSTS)
-            if isinstance(standing, Recorded):
-                start = await _cut_start(positions, key, tables, standing.reached, position, provisional)
-                async with making(at.pool) as tally:
-                    shared = moved if start is None else None
-                    # the cut's own choice, asked inside its tally (whatever the caller runs to make it is the cut's
-                    # cost) and only now: held, behind and with a file, so a cut this pass never writes asks nothing.
-                    # Asked with the cut's live record, read here once and handed on to the write, which numbers the
-                    # version from it instead of reading it again. None keeps the defaults and the read at the write
-                    # (a cut that writes nothing then reads no record), the same path as a caller giving no choices
-                    live = None if choices is None else await _live_of(writer, set_name, cut.cut)
-                    choice = None if live is None or choices is None else await choices(cut, live)
-                    written = await _pass(at, writer, specs[cut.cut], cut, standing, tally, shared, start, choice, live)
+            choice: VersionChoice | None = None
+            try:
+                if (
+                    isinstance(standing, Recorded)
+                    and (found is not None or cut.cut in names)
+                    and _below(standing.reached, position)
+                ):
+                    # a failed cut the set moved past: its keys from the set's read would skip the changes between
+                    # its listing and the set's position (its failed change among them), so it is written whole.
+                    # WHY by its record or its name in the set's value, never by its listing alone: every cut the
+                    # changes did not name stands below the set's position as the set moves on, so a listing below
+                    # it says nothing by itself. The name, written by the compare-and-set that moved the set past
+                    # the cut and read with the position (no read of its own), holds when the record is lost or
+                    # deleted by hand: the cut is still written whole, never a delta from the set's read
+                    written = CutWrite(cut, Wrote.BEHIND, _NO_COSTS, reached=_reach(moved))
+                elif isinstance(standing, Recorded):
+                    start = await _claim_read(
+                        _cut_start(positions, key, tables, standing.reached, position, provisional)
+                    )
+                    async with making(at.pool) as tally:
+                        shared = moved if start is None else None
+                        # the cut's own choice, asked inside its tally (whatever the caller runs to make it is the
+                        # cut's cost) and only now: held, behind and with a file, so a cut this pass never writes
+                        # asks nothing. Asked with the cut's live record, read here once and handed on to the
+                        # write, which numbers the version from it instead of reading it again. None keeps the
+                        # defaults and the read at the write (a cut that writes nothing then reads no record), the
+                        # same path as a caller giving no choices
+                        live = None if choices is None else await _claim_read(_live_of(writer, set_name, cut.cut))
+                        choice = None if live is None or choices is None else await choices(cut, live)
+                        written = await _pass(
+                            at, writer, specs[cut.cut], cut, standing, tally, shared, start, choice, live
+                        )
+            except CutFailure:
+                raise
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- recorded and re-raised as itself; the claim answers FAILED
+                # the cut's own build failed: recorded under its claim before the claim is let go and before the
+                # set's compare-and-set, so the set moves on past it (the owner, 2026-12-09)
+                recorded = await _recorded(
+                    positions, cut, None if choice is None else choice.version, code, at.wanted, exc, failed_prefix
+                )
+                if recorded is not None:
+                    failed[cut] = recorded
+                raise
+            if written.wrote is Wrote.WRITTEN and cut in failed and written.reached is not None:
+                if await _cleared(positions, cut, written.reached, failed_prefix):
+                    del failed[cut]
             done[cut] = _logged(written)
             return _advanced_to(written)
 
@@ -1564,12 +1891,22 @@ async def update_set(
     finally:
         if moved.segment is not None:
             moved.segment.close()
-    updates = tuple(CutUpdate(outcome, done.get(outcome.cut)) for outcome in outcomes)
+    updates = tuple(CutUpdate(outcome, done.get(outcome.cut), failed.get(outcome.cut)) for outcome in outcomes)
     reached: CutPosition | None = None
     advanced = False
     if not provisional:
+        recorded = frozenset(cut.cut for cut in failed)
+        pruned = await _pruned(writer, set_name, names - recorded, updates, position)
         reached, advanced = await _stored(
-            positions, key, revision, position, _held_at(position, moved, updates, at.wanted), at.wanted
+            positions,
+            key,
+            revision,
+            position,
+            # a named cut whose record is gone is answered BEHIND and holds the position as a cut with no record
+            # does: the lost record falls to the safe side (the owner, 2026-12-09)
+            _held_at(position, moved, updates, at.wanted, recorded),
+            at.wanted,
+            (names, (names - pruned) | recorded, pruned),
         )
     log.info(
         "file set: one read for the set",
