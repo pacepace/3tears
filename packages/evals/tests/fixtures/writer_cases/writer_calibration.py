@@ -11,9 +11,10 @@ review of each round's page. This script turns those reviews into judge-kind cas
    (recording, round). The replay's open findings must match that review's, or the page is left out.
 3. **Absolute cases.** One :class:`~threetears.evals.kernel.AuthoredJudgeCase` per page and rubric item, on the
    gate's own criterion (``writer_scoring_rubric()[i]``, verbatim), its verdict the Opus score mapped 2 → 5, 1 → 3,
-   0 → 1, its note Opus's reason. A recorded score keeps the definition it was given under, so an item whose recorded
-   name the shipped rubric does not hold (item 1, "First screen", renamed by the 2026-12-10 promotion) is no case of
-   the gate's criterion: it is left out, and the readout says so in one line (:func:`items_left_out`).
+   0 → 1, its note Opus's reason. A recorded score keeps the definition it was given under, so an item recorded under
+   a name the rubric has retired (:data:`RENAMED_ITEMS`: item 1, "First screen", renamed by the 2026-12-10 promotion)
+   is no case of the gate's criterion: it is left out, and the readout says so in one line (:func:`items_left_out`).
+   Any other name the rubric does not hold is refused.
 4. **Pair cases.** Every two rounds of one recording, in both orders, on ``preference_rubric()``. The verdict comes
    from the Opus totals, Δ = total(B) − total(A): +2 or more → 5, +1 → 4, 0 → 3, −1 → 2, −2 or less → 1.
 5. **Freeze** both into one judge template, as the case sets ``writer-opus-abs`` and ``writer-opus-pair``.
@@ -179,6 +180,13 @@ class LeftOut:
     why: str
 
 
+#: The rubric items recorded under a name the shipped rubric has since retired, by number and recorded name: item 1
+#: was "First screen" until the 2026-12-10 promotion renamed it "Most important takeaway". A recorded score keeps the
+#: definition it was given under, so it is no case of the renamed criterion. Any other name the rubric does not hold
+#: is refused.
+RENAMED_ITEMS: Final = frozenset({(1, "First screen")})
+
+
 @dataclass(frozen=True)
 class ItemLeftOut:
     """A rubric item the recorded reviews score under a name the shipped rubric does not hold, and so no case.
@@ -197,7 +205,7 @@ class ItemLeftOut:
         """The readout's line for it."""
         return (
             f"Item {self.n}, {self.name!r}, is left out of {ABSOLUTE_SET} on {self.pages} pages: the shipped rubric "
-            "holds no item of that name, and a recorded score keeps the definition it was given under."
+            "has renamed it, and a recorded score keeps the definition it was given under."
         )
 
 
@@ -299,15 +307,14 @@ def absolute_cases(found: Sequence[Page]) -> list[AuthoredJudgeCase]:
     :return: The cases, page by page, in the rubric's order.
     """
     rubric = writer_scoring_rubric()
-    held = {dim.name for dim in rubric}
     cases: list[AuthoredJudgeCase] = []
     for page in found:
         items = sorted(page.review["items"], key=lambda item: int(item["n"]))
         if len(items) != len(rubric):
             raise ValueError(f"{page.run} round {page.round}'s review scores {len(items)} items, not {len(rubric)}")
         for dim, item in zip(rubric, items, strict=True):
-            if _dim_name(item) not in held:
-                continue  # an item the shipped rubric does not hold (items_left_out says which)
+            if _renamed(item):
+                continue  # recorded under its retired name: items_left_out says so
             if dim.name != _dim_name(item):
                 raise ValueError(
                     f"{page.run} round {page.round}'s item {item['n']} is {item['name']!r}, not {dim.name}"
@@ -331,18 +338,19 @@ def _dim_name(item: dict[str, Any]) -> str:
     return f"{WRITER_KIND}.{str(item['name']).lower().replace(' ', '_')}"
 
 
+def _renamed(item: dict[str, Any]) -> bool:
+    """Whether a recorded review item is one :data:`RENAMED_ITEMS` names."""
+    return (int(item["n"]), str(item["name"])) in RENAMED_ITEMS
+
+
 def items_left_out(found: Sequence[Page]) -> list[ItemLeftOut]:
-    """Each item the pages' reviews score under a name the shipped rubric does not hold, with how many pages score it.
+    """Each item the pages' reviews score under a retired name (:data:`RENAMED_ITEMS`), with how many pages score it.
 
     :param found: The pages.
     :return: One per item number and recorded name, in item order.
     """
-    held = {dim.name for dim in writer_scoring_rubric()}
     counted = Counter(
-        (int(item["n"]), str(item["name"]))
-        for page in found
-        for item in page.review["items"]
-        if _dim_name(item) not in held
+        (int(item["n"]), str(item["name"])) for page in found for item in page.review["items"] if _renamed(item)
     )
     return [ItemLeftOut(n, name, pages) for (n, name), pages in sorted(counted.items())]
 
