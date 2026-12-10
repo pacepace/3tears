@@ -19,6 +19,23 @@ Rows were already keyed by their tenant column before the advance, so no record 
 
 **Consumers:** nothing to change.
 
+### core: a reset naming no file that the full already holds is history to the delta list
+
+**Fixed** (dev, a line's first start, 2026-12-09). A delta list begun at the log's front walks every record the log
+still holds, older than the full. Its first walk met whole-table resets naming no file that an older line wrote and the
+full already covered; each was judged a fault (`FilelessResetError`), so 14 tables were held fileless by one replica
+and its first load failed. Now the list's walk judges such a record against the floor its holding's start walked the
+log from (the full's oldest part, from the manifest the start already read): at or below it, the record is listed as
+history, the table is not marked and nothing is handed on. One above the floor stays the fault it is. Nothing more is
+read.
+
+**Fixed** with it: the fileless mark ends with the holding that met it. It was a per-process set never cleared, so one
+meeting skipped the table's commits, confirmed files and quiet passes in every later holding of that process until it
+restarted. Each start now clears it, and its walk of the log from the full marks again any table whose reset naming no
+file is past the full.
+
+**Consumers must act:** nothing.
+
 ### core: `WriterDrops` notes a load committed in several requests once; `WriterDrops.remembering`
 
 **Fixed** (reports' backfill, 2026-12-09: a decision's worker killed past 7 GiB). The store tells
@@ -951,6 +968,7 @@ elsewhere.
 
 **Consumers:** nothing to change.
 
+
 ### core: a failed load that replaced a prefix no longer leaves copies holding the prefix's old rows
 
 When a load replaced a prefix (cleared it, then wrote its rows) and failed part way, its clear had committed in L3, but
@@ -1132,6 +1150,7 @@ versions to remove are now ordered by key, then epoch oldest first, so each key'
 statement or an earlier one (owner's ruling 2026-12-05). No statement or read is added.
 
 **Consumers:** nothing to change.
+
 
 ### core, epoch: a record the epoch log dropped is lost, never a wait
 
@@ -3244,6 +3263,7 @@ model again. Both are logged at WARNING.
 
 **Consumers:** nothing to change.
 
+
 ### langgraph, models: a summary backlog no longer locks a conversation out, nor its key
 
 **Fixed:** `RollingSummaryMiddleware` sent every unfolded message to the summarizer in one call. A backlog that built
@@ -4560,6 +4580,7 @@ pass's walk holds it back too.
 
 **Consumers:** nothing to change.
 
+
 ### core: a running writer recovers a quiet table's full after its change log was replaced
 
 **Fixed:** after NATS lost the epoch change log, a running writer recovered a table's full only at its own start or
@@ -4569,6 +4590,7 @@ key (`delta_fold_recoveries_total{why="new_incarnation"}`), run right after the 
 files read from L3, none when nothing is unfolded. Never a whole read.
 
 **Consumers:** nothing to change.
+
 
 ### core: no pod pages a restored change log's record
 
@@ -4715,6 +4737,7 @@ passes neither keeps time exactly as before. The lease tests now drive both, wit
 clock: their 1-3 s leases ran on wall time and lapsed whenever a loaded CI runner stalled the process that long.
 
 **Consumers:** nothing to change.
+
 
 ### scrape: a listing's links are found in a worker process, off the event loop
 
