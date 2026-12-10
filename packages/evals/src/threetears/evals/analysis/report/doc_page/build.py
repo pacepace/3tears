@@ -304,6 +304,15 @@ def _late_name(rest: str, look: PageLook, report_input: ReportInput) -> str:
     )
 
 
+def _unreported_name(observation: str) -> str:
+    """An unreported observation as its label names it, whole: the measure's name in words, then its reason in
+    parentheses as written, where it has one (``grounded share (a judge-graded host measure: ...; dropped, not
+    pooled)``). The reason is free text that may hold a colon, so nothing after the name is cut or reworded, and two
+    measures dropped for one reason keep two labels."""
+    name, opened, reason = observation.partition(" (")
+    return f"{humanize('dimension', name)}{opened}{reason}"
+
+
 def _code_label(caveat: Caveat | ImpliedCaveat, look: PageLook, report_input: ReportInput) -> str:
     """A caveat code assigns, labelled by its kind, naming what its id names as a reader is shown it."""
     rest = caveat.id.partition(":")[2]
@@ -312,7 +321,11 @@ def _code_label(caveat: Caveat | ImpliedCaveat, look: PageLook, report_input: Re
         name = look.reader(named, rest)
     elif caveat.kind == "late":
         name = _late_name(rest, look, report_input)
+    elif caveat.kind == "unreported":
+        name = _unreported_name(rest)
     else:
+        # The other kinds' ids name an identifier, a confound's or an apparatus dimension's namespaced
+        # (``world:scan_quality``, ``observed:reasoning_ratio``): the namespace is no part of what a reader is shown.
         name = humanize("dimension", rest.rsplit(":", 1)[-1])
     label = CAVEAT_LABELS.get(caveat.kind, humanize("dimension", caveat.kind)).format(name=name)
     return label_case(label)
