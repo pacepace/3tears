@@ -40,6 +40,16 @@ is the subject of its figures and the interval says what it allows (:func:`inter
 the table's header states. Each measure and guardrail is named as the page names it, and a cost is never the lead
 (:func:`_is_cost`).
 
+**A reading every arm ties on is never the lead, and is not named there** (owner, 2026-12-09 and 2026-12-10): the
+lead is the campaign's most important conclusion, and a tie is true but obvious, worth no more than saying no arm met
+the bar. Where each arm passed the same count of the same graded trials (:func:`arms_tie_on_pass_rate`), or reads a
+grader's measure, check or judged dimension the same over the same cases (:func:`arms_tie_on`), no contrast on it can
+separate them, so the line leads on the next reading listed; where none separates them, it says the evidence cannot
+tell the arms apart, plainly, never listing what was compared. A tied reading stays in the tables, as data. A tie a
+margin settles is none: it answers the question. The advice above the line is never moved by a tie: it reads the
+reading fixed in advance (:func:`advised_verdicts`), and where that one ties it says its action alone
+(``Advice: keep v1.``).
+
 **No pass count where nothing graded can fail a trial.** An arm whose aspect declares no check and no judged dimension
 that counts (:func:`~threetears.evals.analysis.bundle.trials.holds_a_check`, each reading by its declared kind, never the eval's kind nor the values a reading
 took) states how many it ran and
@@ -50,15 +60,19 @@ here says pass or fail; too few cases to call a difference.``
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, get_args
 
 from threetears.evals.analysis.bundle.schema import (
+    SEPARATED_VERDICTS,
+    TRIAL_PASS_NAME,
     AnalysisContextBundle,
     ArmExclusions,
     ArmScoreboard,
     FailCause,
+    FamilyComparison,
 )
 from threetears.evals.analysis.bundle.trials import (
     PassCount,
@@ -70,8 +84,14 @@ from threetears.evals.analysis.bundle.trials import (
 )
 from threetears.evals.analysis.quantities import is_money
 from threetears.evals.analysis.cells import split_arms, unread_arms
-from threetears.evals.analysis.completeness import SETUP_GATE_SHARE, lost_share, setup_failed, unfinished_opening
-from threetears.evals.analysis.floors import definitions_moved
+from threetears.evals.analysis.completeness import (
+    SETUP_GATE_SHARE,
+    bundle_stopped_short,
+    lost_share,
+    setup_failed,
+    unfinished_opening,
+)
+from threetears.evals.analysis.floors import definitions_moved, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import cannot_tell_apart, measure_name
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
@@ -372,9 +392,10 @@ class VerdictLine:
         the bet read is not one: it says where the arm stands and how strong the evidence is (``graded``).
     :ivar graded: Whether a decision ``text`` says leaves a contrast the bet read undecided, so its words say where the
         arm stands and grade the evidence, and a page links the evidence's definition.
-    :ivar advice: What to do, said above ``text`` (the proof) on every first screen: the advice line over the led
-        contrasts (:func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_advice`); empty where there is
-        none to say.
+    :ivar advice: What to do, said above ``text`` (the proof) on every first screen: the advice line over the
+        contrasts on the reading fixed in advance (:func:`advised_verdicts`,
+        :func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_advice`), whatever ``text`` leads on; empty
+        where there is none to say.
     """
 
     rule: VerdictRule
@@ -442,6 +463,97 @@ def passed_clause(arm: str, count: PassCount, *, verb: str = "passed") -> str:
     if count.ran == count.cases:
         return f"{said}; {lost} {were} not graded"
     return f"{said}; {lost} trial{'' if lost == 1 else 's'} {were} not graded"
+
+
+def arms_tie_on_pass_rate(bundle: AnalysisContextBundle) -> bool:
+    """Whether every arm ties on the pass rate: each passed the same count of the same graded trials on the same cases,
+    so no contrast or pair on it can separate them, and no headline leads on it or names it (owner, 2026-12-09 and
+    2026-12-10, a declared campaign and an exploratory one alike). The rule the campaign's lead and an aspect's fold
+    ask of the pass rate; :func:`arms_tie_on` asks it of a grader's reading.
+
+    Not a tie, so the rate keeps its place: a count differs, however little; a margin settles it (an arm's pass rate is
+    shown no worse than the control's by more than the margin, the reading a change's row calls ``within_margin``,
+    :func:`~threetears.evals.analysis.floors.margin_held`, or a contrast on it reads separated or equivalent), which
+    answers the question asked; nothing graded can fail a trial; or the arms are not compared at all
+    (:func:`_arms_compared`).
+
+    :param bundle: The aspect's evidence.
+    :return: True where every arm ties on it.
+    """
+    # Each arm's pooled count is one figure only where its cells are read as one arm against the control.
+    if not _arms_compared(bundle) or _not_read(bundle):
+        return False
+    if not holds_a_check(bundle) or _settled(bundle, "trial", TRIAL_PASS_NAME):
+        return False
+    boards = bundle.scoreboard
+    counts = [pass_count(bundle, board) for board in boards]
+    if any(count.graded == 0 for count in counts):
+        return False
+    if len({(count.passed, count.graded, count.graded_cases) for count in counts}) > 1:
+        return False
+    control = _control_key(bundle)
+    return control is None or not any(
+        margin_held(bundle, control, board.variant_key) for board in boards if board.variant_key != control
+    )
+
+
+def arms_tie_on(bundle: AnalysisContextBundle, measure: str) -> bool:
+    """Whether every arm ties on a grader's measure, check or judged dimension: every contrast on it reads both its arms
+    the same over the same cases, every arm in one of them (on a check, equal counts over equal graded trials), so no
+    contrast on it can separate them and no headline leads on it or names it (owner, 2026-12-10). The rule a verdict
+    line's lead asks of each reading it could lead on (:func:`_lead_measure`); :func:`arms_tie_on_pass_rate` asks it of
+    the pass rate.
+
+    Not a tie, so the reading keeps its place: a mean differs, however little (only a reading that cannot vary is
+    passed over, never one that differs by noise); a contrast on it reads separated or equivalent, which answers the
+    question asked; or the arms are not compared at all (:func:`_arms_compared`).
+
+    :param bundle: The aspect's evidence.
+    :param measure: The reading's key.
+    :return: True where every arm ties on it.
+    """
+    if not _arms_compared(bundle) or _not_read(bundle) or _settled(bundle, None, measure):
+        return False
+    comparisons = _compared_on(bundle, None, measure)
+    compared = {cell.variant_key for comparison in comparisons for cell in (comparison.control, comparison.contrast)}
+    return compared == {board.variant_key for board in bundle.scoreboard} and all(map(_reads_alike, comparisons))
+
+
+def _arms_compared(bundle: AnalysisContextBundle) -> bool:
+    """Whether the aspect's arms are compared at all, which a tie needs before it can be one: two or more ran, every run
+    finished (:func:`~threetears.evals.analysis.completeness.bundle_stopped_short`), the test setup did not fail and
+    every arm has the case floor. Each predicate asks too, itself, that every arm is read against the control
+    (:func:`_not_read`: none split across cells, under another test setup, or answering no graded trial)."""
+    boards = bundle.scoreboard
+    if len(boards) < 2 or bundle_stopped_short(bundle) is not None or setup_failed(bundle):
+        return False
+    return all(board.usable_cases >= MIN_CASES for board in boards)
+
+
+def _compared_on(bundle: AnalysisContextBundle, reading: str | None, name: str) -> list[FamilyComparison]:
+    """Every contrast on one reading, across the aspect's families: ``trial`` the pass rate, None any grader's."""
+    return [
+        comparison
+        for family in bundle.multiple_comparisons.families
+        for comparison in family.comparisons
+        if comparison.name == name and (comparison.reading == "trial") is (reading == "trial")
+    ]
+
+
+def _settled(bundle: AnalysisContextBundle, reading: str | None, name: str) -> bool:
+    """Whether a contrast on one reading reads separated or equivalent (:data:`SEPARATED_VERDICTS`): what it settles
+    answers the question asked, so it is no tie."""
+    return any(comparison.verdict in SEPARATED_VERDICTS for comparison in _compared_on(bundle, reading, name))
+
+
+def _reads_alike(comparison: FamilyComparison) -> bool:
+    """Whether a contrast reads both its arms the same over the same cases, every case either carries read: a mean
+    equal to within the float error of summing the same values in another order, never a sampling difference, since a
+    count that differs by one moves a mean by far more."""
+    ours, theirs = comparison.control, comparison.contrast
+    if ours.mean is None or theirs.mean is None or ours.n_left_out or theirs.n_left_out:
+        return False
+    return ours.n_cases == theirs.n_cases and math.isclose(ours.mean, theirs.mean, rel_tol=1e-9, abs_tol=1e-12)
 
 
 #: How a recorded error names the function under test, and the word the package's docs teach for it.
@@ -586,10 +698,12 @@ def _is_cost(measure: str, bundle: AnalysisContextBundle) -> bool:
     return described is not None and (described.merit_axis == "cost" or is_money(described.unit or ""))
 
 
-def _lead_measure(bundle: AnalysisContextBundle, tested: Iterable[str], order: Sequence[str]) -> str | None:
-    """The measure a result leads on: the first ``order`` lists (an aspect design's ``measure_order``, which an eval
-    files in the order it lists its graders) that a contrast tested and that is no cost; with no order listed, the
-    classifier's accuracy where no question is asked of the aspect; None where neither names one.
+def _first_listed(bundle: AnalysisContextBundle, tested: Iterable[str], order: Sequence[str]) -> str | None:
+    """The reading fixed before any result is seen: the first ``order`` lists (an aspect design's ``measure_order``,
+    which an eval files in the order it lists its graders) that a contrast tested and that is no cost; with no order
+    listed, the classifier's accuracy where no question is asked of the aspect; None where neither names one. The
+    advice always reads it (:func:`advised_verdicts`), so its promise (it says switch at most one time in three on an
+    arm that is not better) is a promise about a reading chosen in advance.
 
     :param bundle: The aspect's evidence.
     :param tested: The measures a contrast tested, by key (never the pass rate, ``trial``).
@@ -598,8 +712,21 @@ def _lead_measure(bundle: AnalysisContextBundle, tested: Iterable[str], order: S
     """
     held = set(tested)
     if not order:
-        return None if bundle.question_declared else ACCURACY_MEASURE
+        return None if bundle.question_declared or ACCURACY_MEASURE not in held else ACCURACY_MEASURE
     return next((name for name in order if name in held and not _is_cost(name, bundle)), None)
+
+
+def _lead_measure(bundle: AnalysisContextBundle, tested: Iterable[str], order: Sequence[str]) -> str | None:
+    """The measure a result leads on: the first listed (:func:`_first_listed`) of those every arm does not tie on
+    (:func:`arms_tie_on`), so a tied one is passed over for the next one listed. Never the advice's reading where they
+    differ: that one is fixed in advance, this one is chosen after a tie is seen, which only a lead may do.
+
+    :param bundle: The aspect's evidence.
+    :param tested: The measures a contrast tested, by key (never the pass rate, ``trial``).
+    :param order: The graders' measures, in the order listed; empty where none is listed.
+    :return: The measure's key, or None.
+    """
+    return _first_listed(bundle, [name for name in set(tested) if not arms_tie_on(bundle, name)], order)
 
 
 def led_sentences(
@@ -627,7 +754,7 @@ def led_sentences(
     :param also: What else the evidence tells apart, said after the last arm's decision, before its figures.
     :return: One decision per arm, each with its closing stop and its figures after it.
     """
-    led = led_verdicts(bundle, verdicts, order)
+    led = _led_verdicts(bundle, verdicts, order)
     said = []
     for index, verdict in enumerate(led):
         decision = (
@@ -654,11 +781,19 @@ def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     )
 
 
-def led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
+def _led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
     """The contrast verdicts on the measure a result leads on (:func:`_lead_measure`)."""
     contrasts = [verdict for verdict in verdicts if verdict.kind == "contrast" and verdict.reading != "trial"]
     lead = _lead_measure(bundle, (verdict.name for verdict in contrasts), order)
     return [verdict for verdict in contrasts if verdict.name == lead]
+
+
+def advised_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
+    """The contrast verdicts the advice reads: those on the reading fixed in advance (:func:`_first_listed`), whatever
+    the lead passes over as tied. Every surface that advises reads these, never :func:`_led_verdicts`."""
+    contrasts = [verdict for verdict in verdicts if verdict.kind == "contrast" and verdict.reading != "trial"]
+    fixed = _first_listed(bundle, (verdict.name for verdict in contrasts), order)
+    return [verdict for verdict in contrasts if verdict.name == fixed]
 
 
 def verdict_line(
@@ -683,8 +818,9 @@ def verdict_line(
         comparison's line leads on the first of (:func:`_lead_measure`).
     :param evidence: The figures each lead verdict rests on, said after its decision (:func:`led_sentences`); None
         says the decision alone.
-    :param advice: The advice over the lead verdicts, said above the line (:attr:`VerdictLine.advice`); None, or one
-        that says none, leaves the line without.
+    :param advice: The advice over the contrasts on the reading fixed in advance (:func:`advised_verdicts`), said above
+        the line (:attr:`VerdictLine.advice`) whatever the line leads on; None, or one that says none, leaves the line
+        without.
     :return: The rule and its sentences.
     """
     boards = bundle.scoreboard
@@ -734,8 +870,11 @@ def verdict_line(
         return VerdictLine(rule="too_small", text=lead + _too_small(bundle, arm) + ungraded)
     rule: VerdictRule = "declared" if declared_question else "exploratory"
     prefix = "" if declared_question else "Exploratory: "
+    # The advice reads the reading fixed in advance, whatever the lead below passes over as tied.
+    advised = advised_verdicts(bundle, verdicts, order)
+    advised_said = (advice(advised) or "") if advice is not None and advised else ""
     if verdicts:
-        if led := led_verdicts(bundle, verdicts, order):
+        if led := _led_verdicts(bundle, verdicts, order):
             others = _also(bundle, verdicts, {verdict.heading for verdict in led})
             result = " ".join(led_sentences(bundle, verdicts, order, asked=declared_question, evidence=evidence))
             text = " ".join(
@@ -754,7 +893,7 @@ def verdict_line(
                     verdict.outcome == "not_separated" and not graded_contrast(bundle, verdict) for verdict in led
                 ),
                 graded=any(verdict.outcome == "not_separated" and graded_contrast(bundle, verdict) for verdict in led),
-                advice=(advice(led) or "") if advice is not None else "",
+                advice=advised_said,
             )
     said = (
         _told_apart(bundle, verdicts, asked=declared_question)
@@ -803,6 +942,7 @@ def verdict_line(
         lead=f"{result}.",
         decisions=(result,),
         undecided=undecided,
+        advice=advised_said,
     )
 
 
@@ -1341,12 +1481,14 @@ __all__ = [
     "guardrail_name",
     "interval_words",
     "led_sentences",
-    "led_verdicts",
+    "advised_verdicts",
     "loss_words",
     "measured_nothing",
     "unfinished_line",
     "lost_share",
     "passed_clause",
+    "arms_tie_on",
+    "arms_tie_on_pass_rate",
     "not_graded_words",
     "ungraded_sentence",
     "ungraded_sentences",

@@ -6,6 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
+
+**Fixed:** a reading every arm ties on is never a campaign's lead nor an aspect's verdict line's, and is not named
+there, declared or exploratory (owner, 2026-12-09 and 2026-12-10): the pass rate where each arm passed the same count
+of the same graded trials, and a grader's measure, check or judged dimension every arm reads the same over the same
+cases (a quick eval's check at 0 of 15 in every arm no longer leads with `Sourced score: Bad level with C`). The lead
+passes over it to the next grader listed, or to what separates the arms (`Reply cites policy check: Bad worse than C.`
+where every arm passes 0 of 60 trials); where nothing does, it says so plainly in the undecided words (`The evidence cannot tell same and current
+apart on any reading.`), never listing what was compared. A choice whose arms tie on the pass rate, which it reads them
+on alone, leads on and folds under `The evidence cannot tell C, R-ground and Bad apart.` A change whose arms tie on the
+pass rate folds, and is listed among several aspects, under what its lead says. No surface says "the pass rule could
+not separate the arms": true but obvious. The tied rows and pairs stay in the scorecard and the aspect's tables, as
+data. One rule decides a tie for every surface (`verdict.arms_tie_on_pass_rate`, `verdict.arms_tie_on`): none where a
+margin settles it (an arm shown no worse than the margin, the reading a row calls `within_margin`, or a contrast read
+separated or equivalent), where the arms are not read against each other (split across cells, under different
+definitions or setups, or one answered nothing), or where the run stopped short or measured its test setup. A reading
+that differs in any arm keeps today's lead. The advice is never moved by a tie: it reads the reading fixed in advance
+(the question's measure, else the first grader), so its promise holds, and where that reading ties it says its action
+alone (`Advice: keep v1.`, no longer `Advice: keep v1. v2 is level with it.`).
+
+**Fixed:** a number in a family the host declared `graded_by="judge"` is named in the bundle's
+`unreported_observations` (`<name> (a judge-graded host measure: only an engine claim criterion or rubric dim ranks;
+dropped, not pooled)`), where it was dropped with no word. It still never ranks. Its text (a rationale, a label), an
+undescribed string, a directionless count and the engine's own judged families stay quiet.
+
 ### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
 
 **Added:** three diagnostic readings of a claim criterion, none of which ranks (owner, 2026-12-09: displayed only, for
