@@ -302,3 +302,6 @@ in a headline." So the headline states the campaign's single most important conc
 arm ties on never leads and is not named there; where nothing separates the arms, the headline says so plainly without
 listing what was compared. (4) The testament cache sweep waits for testament#1470: "Agree wait". Built on
 `evals/headline-signal` (build plan `build-plan-evals-headline-signal.md`, Chunk 02). Not granted: merging any PR.
+
+**2026-12-10 (evening).** Asked whether to fast-forward #1163's branch (`evals/trust-numbers`, 16 commits behind) to
+`evals/main` after #1465 landed there (17f6b9dea): "Yes". Done as a plain fast-forward push. Not granted: merging #1163.
