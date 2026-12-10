@@ -652,6 +652,23 @@ class BlindSheet(EvalDocumentModel):
     next: str | None = Field(default=None, description="The first unanswered item in order; None when all are.")
 
 
+class BlindSittingSheet(EvalDocumentModel):
+    """The blinded view of several reads sat together: one sheet, their items interleaved.
+
+    A renderer keeps the :class:`BlindSheet`'s four rules. The sitting is named by its reads (``read_ids``), and no
+    item says which read holds it: an answer names its item. Answering from the top answers the first items of every
+    read's own order, so each read's sample stays random.
+    """
+
+    read_ids: list[str] = Field(min_length=2, description="The reads sat together, sorted: what names the sitting.")
+    name: str = Field(min_length=1)
+    instructions: str = Field(min_length=1)
+    criteria: list[SheetCriterion] = Field(description="The criteria every read of the sitting asks, as worded.")
+    items: list[SheetItem]
+    answered: list[str] = Field(default_factory=list, description="The items the rater named has answered.")
+    next: str | None = Field(default=None, description="The first unanswered item in order; None when all are.")
+
+
 __all__ = [
     "BlindAgreement",
     "BlindReviewerCheck",
@@ -668,6 +685,7 @@ __all__ = [
     "BlindReadReport",
     "BlindReview",
     "BlindSheet",
+    "BlindSittingSheet",
     "BlindSlot",
     "BlindSample",
     "BlindVerdict",

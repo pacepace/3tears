@@ -14,9 +14,7 @@ are proven whole and the server's side never shows up in what the test measures.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import time
 import tracemalloc
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -27,18 +25,14 @@ import pytest
 from threetears.nats import NatsClient, Subject, set_default_namespace
 from threetears.nats.errors import PayloadTooLargeError, PublishError
 
-from threetears.core.testing.loop_lateness import HostTicker, Tick, trusted
+from threetears.core.testing.loop_lateness import turn_holds
 
 from .byte_server import ByteServer, byte_server
-
-#: the most the host's idle loop may be late over the timed rounds: the turn the judgement allows (CPython's switch
-#: interval)
-_HOST_MAY_BE_LATE = 0.005
 
 #: the size of the Arrow copy that showed the stall
 _COPY_BYTES = 12 * 1024 * 1024
 
-#: large enough that the old one-``bytes`` copy holds a loop well past a turn on any host
+#: large enough that a copy of it on the loop is many bounded sends' worth
 _TIMED_BYTES = 64 * 1024 * 1024
 
 _REQUEST_TIMEOUT = timedelta(seconds=30)
@@ -136,60 +130,60 @@ async def test_a_bad_subject_is_still_refused_on_the_unjoined_publish() -> None:
     assert server.answered == []
 
 
-async def _worst_tick(until: asyncio.Future[bytes] | None, seconds: float) -> float:
-    """the longest the loop went between 0.5 ms sleeps, until ``until`` is done or for ``seconds``.
+#: one bounded ``sendmsg``'s worth (``SEND_BOUND_BYTES``): a request this size is sent in about one turn on either
+#: publish, so its heaviest turn is what one send costs on this host at this moment
+_ONE_SEND_BYTES = 1024 * 1024
 
-    :param until: the work to watch; None to watch an idle window
-    :ptype until: asyncio.Future[bytes] | None
-    :param seconds: how long an idle window lasts
-    :ptype seconds: float
-    :return: the worst lag past the sleep asked for, in seconds
-    :rtype: float
+#: how many times one send's heaviest turn the large request's heaviest turn may spend. The unjoined publish's large
+#: request is sent a bounded send a turn, so its heaviest turn is about one send's (1.0-1.5x measured); nats-py's own
+#: publish copies all 64 MB in the turn that publishes, 64 sends' worth and more
+_TIMES_ONE_SEND = 8
+
+
+async def _heaviest_turn(client: NatsClient, payload: bytes, *, rounds: int) -> tuple[float, str]:
+    """the loop thread's CPU in the heaviest turn while ``payload`` is requested ``rounds`` times, and what ran in it.
+
+    :param client: a connected client
+    :ptype client: NatsClient
+    :param payload: the request's payload
+    :ptype payload: bytes
+    :param rounds: requests sent
+    :ptype rounds: int
+    :return: the heaviest turn's CPU seconds and its handle
+    :rtype: tuple[float, str]
     """
-    worst = 0.0
-    end = time.perf_counter() + seconds
-    while (until is not None and not until.done()) or (until is None and time.perf_counter() < end):
-        start = time.perf_counter()
-        await asyncio.sleep(0.0005)
-        worst = max(worst, time.perf_counter() - start - 0.0005)
-    return worst
+    with turn_holds() as holds:
+        for _ in range(rounds):
+            await client.request_raw(subject=Subject.raw("3tears.copy"), payload=payload, timeout=_REQUEST_TIMEOUT)
+    heaviest, what = max(holds)
+    return heaviest, str(what)
 
 
+# bounds its own time on the host (turn_holds): run apart, never beside other work (tests/timing_suite.py)
 @pytest.mark.loop_timing
-async def test_a_large_request_holds_the_loop_no_longer_than_its_idle_jitter_and_a_turn() -> None:
-    """each round: idle window, a 64 MB request, idle window; the request's worst tick against the idle ones.
+async def test_no_turn_of_the_loop_grows_with_a_large_requests_payload() -> None:
+    """Flips if a 64 MB request's heaviest turn of the loop spends more than 8x the heaviest turn of a request one
+    bounded send long, both timed on the loop thread's CPU clock in the same run, taken turn about.
 
-    The judgement is the Arrow copy's: 5 ms (CPython's switch interval) plus twice the worse idle window either side.
-    nats-py's one-``bytes`` copy of 64 MB holds the loop for the whole memcpy in one tick.
+    nats-py's one-``bytes`` publish copies the whole payload in the turn that publishes: that turn grows with the
+    payload, 64x the one-send request's. The unjoined publish copies none of it on the loop and offers each
+    ``sendmsg`` at most ``SEND_BOUND_BYTES``, so no turn grows with the payload. Both sides are measured the same way on
+    the same host at the same moment, so neither a loaded host's preemption (a CPU clock skips it) nor a host whose
+    kernel sends dearly against its memory copies (brooks-14th-mbp: a 1 MB ``sendmsg`` 5.0 ms against a 64 MB copy's
+    2.0 ms, which failed the half-a-copy bound this replaced) moves the judgement. Measured 2026-12-02 (Linux x86_64,
+    Python 3.14): the large request's heaviest turn 0.55-0.62 ms against one send's 0.39-0.45 ms; with a copy of the
+    payload put back on the loop, 65-73 ms against 0.2-0.6 ms.
     """
-    payload = _payload(_TIMED_BYTES)
-
-    async def measure() -> tuple[list[tuple[float, float, float]], list[Tick], list[Tick]]:
-        rounds: list[tuple[float, float, float]] = []
-        with HostTicker() as host:
-            first = time.perf_counter()
-            async with _connected("large-request-loop") as (client, _server):
-                await client.flush()
-                for _ in range(3):
-                    before = await _worst_tick(None, 0.2)
-                    request = asyncio.ensure_future(
-                        client.request_raw(
-                            subject=Subject.raw("3tears.copy"), payload=payload, timeout=_REQUEST_TIMEOUT
-                        )
-                    )
-                    during = await _worst_tick(request, 0.0)
-                    await request
-                    after = await _worst_tick(None, 0.2)
-                    rounds.append((before, during, after))
-            last = time.perf_counter()
-        return rounds, [(first, last)], host.ticks
-
-    # judged only when the host's own idle loop, in a process of its own, was on time within the turn the judgement
-    # allows: a host as late as the code may be leaves nothing to judge
-    rounds, _, _ = await trusted(measure, lambda taken: (taken[1], taken[2]), host_may_be_late=_HOST_MAY_BE_LATE)
-    held = [
-        f"round {index}: {during * 1000:.1f} ms against idle {max(before, after) * 1000:.1f} ms"
-        for index, (before, during, after) in enumerate(rounds)
-        if during >= 0.005 + 2 * max(before, after)
-    ]
-    assert not held, held
+    large, small = _payload(_TIMED_BYTES), _payload(_ONE_SEND_BYTES)
+    async with _connected("large-request-loop") as (client, _server):
+        await client.flush()
+        sides: dict[str, list[tuple[float, str]]] = {"small": [], "large": []}
+        for _ in range(3):
+            sides["small"].append(await _heaviest_turn(client, small, rounds=2))
+            sides["large"].append(await _heaviest_turn(client, large, rounds=1))
+    one_send, _ = min(sides["small"])
+    heaviest, what = min(sides["large"])
+    assert heaviest <= one_send * _TIMES_ONE_SEND, (
+        f"a {_TIMED_BYTES}-byte request's heaviest turn spent {heaviest * 1000:.2f} ms of the loop's CPU, against"
+        f" {one_send * 1000:.2f} ms for a {_ONE_SEND_BYTES}-byte one (bound {_TIMES_ONE_SEND}x): {what}"
+    )

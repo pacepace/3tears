@@ -519,10 +519,12 @@ async def cheap(case: Mapping[str, Any]) -> Answer:
 
 
 async def dear(case: Mapping[str, Any]) -> Answer:
-    """``cheap``'s answers, at ten times the price."""
+    """``cheap``'s answers, at ten times the price, but the first ticket filed nowhere: one case missed, so no graded
+    reading ties across the arms, and the one a line leads on is never passed over as a tie."""
     answered = await cheap(case)
     assert answered.cost_usd is not None
-    return Answer(answered.value, model="m-2", cost_usd=answered.cost_usd * 10)
+    value = answered.value if case["text"] != PAIRED[0]["text"] else {**answered.value, "queue": ""}
+    return Answer(value, model="m-2", cost_usd=answered.cost_usd * 10)
 
 
 @grader(guard=0.05)
@@ -647,7 +649,12 @@ async def test_three_arms_lead_on_the_classifier_for_every_arm_tested() -> None:
 
 async def test_a_lead_with_nothing_else_told_apart_says_the_lead_alone() -> None:
     async def twin(case: Mapping[str, Any]) -> Answer:
-        return await cheap(case)
+        """``cheap``'s answers, but the first ticket filed nowhere: one case missed, so the arms do not tie on the
+        queue's accuracy, which leads, and the line has nothing to say beside it."""
+        answered = await cheap(case)
+        if case["text"] != PAIRED[0]["text"]:
+            return answered
+        return Answer({**answered.value, "queue": ""}, model="m-1", cost_usd=answered.cost_usd)
 
     result = await Eval(PAIRED, {"cheap": cheap, "twin": twin}, [QUEUE], k=2, name="cheap vs twin").run(
         store=":memory:", scope=SCOPE

@@ -4,12 +4,16 @@ The watchdog's thread and the loop's heartbeat both run for real; only the time 
 test's. The clock stands still unless the test moves it, so a loop that keeps running is silent
 however slowly the machine runs, and a hold is a stall of exactly the length the test gave it. Each
 step of a hold waits until the watchdog has looked at the moved clock, so what the watchdog logs
-depends only on the steps, never on how the threads were scheduled.
+depends only on the steps, never on how the threads were scheduled. A collection the test forces
+takes exactly as long as the test says on that clock too (:meth:`Watched.collect`), so whether
+the watchdog calls it slow depends on the length given, never on how big the process's heap is
+or how loaded the host is.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 from typing import Any
 
@@ -107,6 +111,35 @@ class Watched:
         for step in steps:
             self.clock.advance(step)
             self.looked()
+
+    def collect(self, generation: int, seconds: float) -> None:
+        """run a real collection of ``generation`` on the calling thread that takes ``seconds`` on the clock.
+
+        the clock moves by ``seconds`` once the collection has started, from a :data:`gc.callbacks` entry that
+        follows the watchdog's own: the watchdog stamps the start before the move and the end after it, so the
+        collection it times is exactly ``seconds`` long. Collections the interpreter runs by itself meanwhile do
+        not move the clock and take no time at all. Called on the loop, it holds the loop for those ``seconds``
+        as a real collection would. Only after :meth:`LoopWatchdog.start`, which puts the watchdog's entry first.
+
+        :param generation: the generation collected, as :func:`gc.collect` takes it
+        :ptype generation: int
+        :param seconds: how far the clock moves while it runs
+        :ptype seconds: float
+        """
+        moved = False
+
+        def lasts(phase: str, info: dict[str, Any]) -> None:
+            nonlocal moved
+            if phase == "start" and not moved and info["generation"] == generation:
+                moved = True
+                self.clock.advance(seconds)
+
+        gc.callbacks.append(lasts)
+        try:
+            gc.collect(generation)
+        finally:
+            gc.callbacks.remove(lasts)
+        assert moved, "the collection never started"
 
     async def runs(self, steps: int, step: float) -> None:
         """the loop keeps running while the clock moves ``steps`` times by ``step``, beating after each.

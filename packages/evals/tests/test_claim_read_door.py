@@ -253,6 +253,51 @@ async def test_the_draw_takes_no_seed_and_a_second_draw_over_the_same_claims_tak
     assert first["excluded"] == {"redefined": 2}, "the cells of another definition are left out, counted"
 
 
+async def test_a_campaign_read_names_one_aspect_and_draws_over_that_aspect_s_runs_alone() -> None:
+    host, fixture, _ = _world()
+    first, second = fixture.campaign.run_ids
+    created = await _call(
+        host,
+        "campaign_create",
+        name="two passes",
+        subject_id=fixture.campaign.subject_id,
+        behavior=fixture.campaign.behavior,
+        aspects=[
+            {"label": "score", "run_ids": [first]},
+            {"label": "second", "short_name": "Second pass", "run_ids": [second]},
+        ],
+        exploratory=True,
+    )
+    assert not created.is_error, created.text
+    campaign = created.structured["id"]
+
+    whole = await _call(host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign)
+    narrowed = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="Second pass"
+    )
+    by_campaign_name = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="two passes"
+    )
+    unknown = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, campaign_id=campaign, read_aspect="third"
+    )
+    no_campaign = await _call(
+        host, "claim_read_create", claim_criterion=CRITERION.name, run_ids=[second], read_aspect="second"
+    )
+
+    assert not whole.is_error and not narrowed.is_error, (whole.text, narrowed.text)
+    assert {item.run_id for item in _stored(host, whole.structured["read_id"]).items} == {first, second}
+    read = _stored(host, narrowed.structured["read_id"])
+    assert [run_id for arm in read.arms for run_id in arm.run_ids] == [second]
+    assert {item.run_id for item in read.items} == {second}
+    assert read.name.endswith("aspect second"), "named by the aspect's label, however the caller named it"
+    # An engine-given label with no short name is printed as the campaign's name, which reaches it too.
+    assert not by_campaign_name.is_error, by_campaign_name.text
+    assert {item.run_id for item in _stored(host, by_campaign_name.structured["read_id"]).items} == {first}
+    assert unknown.is_error and "no aspect 'third'" in unknown.text and "'score', 'second'" in unknown.text
+    assert no_campaign.is_error and "an aspect is part of a campaign" in no_campaign.text, no_campaign.text
+
+
 async def test_a_plan_per_stratum_is_fixed_before_the_draw_and_one_past_its_stratum_is_refused() -> None:
     host, fixture, _ = _world()
 
@@ -278,6 +323,7 @@ async def test_a_plan_per_stratum_is_fixed_before_the_draw_and_one_past_its_stra
     assert planned == {"contradicted": 3, "true_ungrounded": 0, "unverifiable": 0, "supported": 4}
     assert past.is_error and "planned past" in past.text, past.text
     assert both.is_error and "one of the two" in both.text, both.text
+    assert "(claim_items) or per stratum (per_stratum)" in both.text, "the parameters the action takes"
     assert unknown.is_error and "holds a stored grade" in unknown.text, unknown.text
 
 
@@ -464,6 +510,7 @@ async def test_a_repeat_stores_each_judges_reading_on_the_read_and_ledgers_each_
     assert {spend.purpose for spend in spends} == {"judge", "second_judge"}
     assert all(spend.priced_ceiling_usd is not None for spend in spends), "every call priced as it was sent"
     assert again.is_error and "already" in again.text, "a judge that repeated every item is not asked again"
+    assert "(repeat_judge)" in again.text, "the remedy names the parameter the action takes"
 
 
 async def test_a_judges_repeat_enters_a_read_only_from_its_own_repeat_job() -> None:

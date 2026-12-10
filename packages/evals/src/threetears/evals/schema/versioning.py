@@ -578,7 +578,13 @@ CORE_SCHEMA_VERSION: int = 15
 #:   no measure; ``MeasureRemeasure`` gains ``cuts_recorded`` and ``recut`` (left out while 0). In no identity, key, label key or digest. An
 #:   older build reads such a result under its newer-minor tolerance and keeps the field, and pools it as it always did.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 26
+#: - **v15.27** — a claim tally records how many asserted world claims read true: ``ClaimTally.asserted_true`` (default
+#:   None, left out while unset, so a tally stored before it is stored byte for byte as before), which the true,
+#:   undetermined and decided-false readings need and no other count gives; a tally without it carries none of the
+#:   three. In no identity, key, label key or digest. An older build reads such a result under its newer-minor
+#:   tolerance and keeps the field.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 27
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

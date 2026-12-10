@@ -46,7 +46,7 @@ title:
 | | A change (control and candidates) | A choice (arms, no control) | A measurement (one arm) |
 |---|---|---|---|
 | 1 | title and question | title and question | title and question |
-| 1a | the lead: one sentence per candidate on the first grader's measure (the question's measure, where one is declared), naming both arms | the lead: each pair's pass-rate reading | the lead: the arm's pass rate as its count |
+| 1a | the lead: one sentence per candidate on the first grader's measure (the question's measure, where one is declared; the next one listed where every arm ties on it, or plainly that nothing tells the arms apart), naming both arms | the lead: each pair's pass-rate reading | the lead: the arm's pass rate as its count |
 | 2 | where the report is, where it has one | where the report is, where it has one | where the report is, where it has one |
 | 3 | what warns: each arm missing a bar, each candidate breaking a floor, each arm a guardrail leaves unsafe | each arm missing a bar or left unsafe by a guardrail | the arm missing a bar |
 | 4 | each report-wide caveat, once | each report-wide caveat, once | each report-wide caveat, once |
@@ -262,7 +262,7 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   call, so every trial was lost.` when every arm's run failed having measured nothing); one arm (`triage passed 70 of
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else
   `case N`, N its place in the list of cases from 1); which arm passed more, when an arm is under the case floor; a comparison's contrasts on the measure its
-  first grader reads: on the quick path, where the arm stands (`Accuracy: v2 behind v1, proof pending.` on the question's own reading), its change
+  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Accuracy: v2 behind v1, proof pending.` on the question's own reading), its change
   over the paired cases (`Over 30 paired cases, v2 is 1 point behind v1.`), what the interval allows it to be (`The
   interval allows v2 to be as much as 14 points worse or 12 better.`, its level the table's header), how strong the
   evidence is (`The evidence that v2 is worse is weak (1.2).`) and what the measure was on each arm, in its own verb
@@ -465,7 +465,9 @@ A comparison run by `Eval` reads fairly at any size, a handful of cases included
 questions, each on its own line: what to do (the advice), then what is proven (the proof).
 
 **The advice comes first.** `Advice: switch to v2. At worst it is 25 points behind v1.` or `Advice: keep v1. v2 is
-ahead, but a switch needs evidence of 3 and this is weak (1.4).` It reads the first grader's reading, asked or not:
+ahead, but a switch needs evidence of 3 and this is weak (1.4).` It reads the first grader's reading, asked or not,
+fixed before anything runs: where every arm reads it alike, the advice still reads it and says its action alone
+(`Advice: keep v1.`), while the proof below moves on to the next reading:
 
 - **Switch** once the evidence that v2 is better has reached moderate (3), while v2 is still ahead and the evidence
   against it has not reached 3. On a question with a margin (`Eval(..., margin=0.05)`, is v2 no worse?), the

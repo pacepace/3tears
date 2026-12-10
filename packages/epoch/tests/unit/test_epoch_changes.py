@@ -47,6 +47,7 @@ from threetears.core.collections import (
 from threetears.core.collections.change_notes import NotedChange, NotedKeysCursor, NotedKeysPage
 from threetears.core.collections.epoch_change import (
     EPOCH_CHANGE_MAX_AGE,
+    RESET_REASON,
     ChangedRow,
     EpochChange,
     EpochWalk,
@@ -374,6 +375,24 @@ class TestAWholeTableChangeIsTheChange:
         assert not reading.exists_in_cache_sync("m1")
         assert not reading.exists_in_cache_sync("m2")
         assert not follower.registry.behind_on(_TABLE)
+
+    async def test_an_announced_migration_is_recorded_as_a_reset(self, bus: _Lossy) -> None:
+        """Flips if a migration's announcement records the whole-table form naming no reach (a writer older than
+        0.95.0's), whose read path (legacy_whole_record) is deleted after the roll: it is a reset, which every follower
+        of 0.95.0 on reads as the table's cold start (Pace, 2026-12-02)."""
+        _, follower, reading = await _two_pods(bus)
+        labels = {"table": _TABLE, "why": "reset"}
+        drops = REGISTRY.get_sample_value("collection_whole_table_drops_total", labels) or 0.0
+        tokens = await announce_unheard_writes(follower.source, [_TABLE])
+        record = await EpochGenerationReader(bus).change(_TABLE, tokens[_TABLE])
+        assert record is not None
+        assert (record.whole_table, record.reason) == (True, RESET_REASON)
+        assert not record.prefixes and not record.partition, "a reset names the whole table"
+        assert await follower.tick() == 1
+        assert not reading.exists_in_cache_sync("m1")
+        assert REGISTRY.get_sample_value("collection_whole_table_drops_total", labels) == drops + 1, (
+            "the follower dropped the table as a reset"
+        )
 
 
 class TestFirstSight:

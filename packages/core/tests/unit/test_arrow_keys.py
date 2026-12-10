@@ -13,6 +13,7 @@ import pytest
 
 from threetears.core.arrow_keys import (
     distinct_keys,
+    greatest_rows,
     key_codes,
     last_rows,
     rows_named,
@@ -119,6 +120,28 @@ def test_last_rows_are_the_last_row_of_each_key_in_row_order(seed: int) -> None:
 def test_last_rows_of_unique_keys_are_every_row() -> None:
     held = pa.table({"a": ["x", "y", None], "b": [1, 1, 1]})
     assert last_rows(held, ("a", "b")).tolist() == [0, 1, 2]
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_greatest_rows_are_the_rows_acero_max_and_join_back_keep(seed: int) -> None:
+    """each key's rows of its greatest value, ties all, nulls and NaNs never greatest: the rows the Acero
+    ``group_by(key).aggregate(max)``, joined back and filtered on equal, kept (copy_parts.newest_runs' old plan)."""
+    rng = np.random.default_rng(seed)
+    held = _rows(rng, 300, chunks=3)
+    numbers = rng.integers(0, 4, held.num_rows).astype(np.float64)
+    numbers[rng.random(held.num_rows) < 0.1] = np.nan
+    values = pa.array(numbers, mask=rng.random(held.num_rows) < 0.1)
+    indexed = held.append_column("__v", values).append_column("__row", pa.array(np.arange(held.num_rows)))
+    joined = indexed.join(indexed.group_by(list(KEY), use_threads=False).aggregate([("__v", "max")]), list(KEY))
+    expected = joined.filter(pc.equal(joined["__v"], joined["__v_max"]))["__row"].to_numpy()
+    assert greatest_rows(held, KEY, values).tolist() == sorted(expected.tolist())
+    assert greatest_rows(held.slice(0, 0), KEY, values.slice(0, 0)).tolist() == []
+
+
+def test_greatest_rows_keep_every_tie_and_skip_a_key_of_nulls_alone() -> None:
+    held = pa.table({"k": ["a", "a", "a", "b", "c", "c"]})
+    values = pa.array([2.0, 5.0, 5.0, None, float("nan"), 1.0])
+    assert greatest_rows(held, ("k",), values).tolist() == [1, 2, 5]
 
 
 #: instants as the rail, change records, files and hand-typed keys spell them, and text that is no instant: each held

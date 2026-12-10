@@ -6,7 +6,9 @@ only when at least two apps need it, extracted from code already proven in one o
 
 | Package | What it does |
 |---|---|
+| [`@3tears/web-chat`](packages/chat/) | A chat's turns as ordered parts (reasoning, answer text, tool calls, the app's own) from stream events and stored history, with stable ids so nothing shown is replaced or moved; a React hook; the app draws every part |
 | [`@3tears/web-pwa`](packages/pwa/) | Installable web apps: manifest and head tags, a shell-only service worker, update prompt, Web Push, notification routing, Media Session, wake lock, display mode, safe areas |
+| [`@3tears/web-suggest`](packages/suggest/) | Suggestions while typing: the contract, the session and a picker, with their specification, cases and a checker for a host's route. A pre-release, and an exception to the rule above: several apps need it, and it is not extracted from one |
 
 **Versioning:** in lockstep with the Python family. Every `@3tears/*` package has the family's
 version; `./scripts/bump-version.sh` moves them with the rest (`npm-lockstep-files` in the root

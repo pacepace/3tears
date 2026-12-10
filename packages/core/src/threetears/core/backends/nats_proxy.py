@@ -53,6 +53,7 @@ from threetears.core.backends.arrow_copy import (
     write_request_rows,
 )
 from threetears.core.backends.arrow_reply import arrow_schema_text, read_reply, reply_rows
+from threetears.core.backends.json_in_turns import loads_in_turns
 from threetears.core.backends.broker_generation import (
     CHANGED_ROWS_FIELD,
     CLEANUP_DELETE_FIELD,
@@ -575,9 +576,11 @@ def _rows_reply(
     """a reply's JSON and, when it succeeded, its rows each read as :func:`deserialize_row` reads it; pure, for a
     thread, the thread's turns taken between rows as they are decoded and as they are read.
 
-    The decode is one C call: on a thread, a megabyte's 3.5 ms held the loop as long, under load 8.5 ms (2026-11-16).
-    An ``object_hook`` brings each decoded object back to Python, the object itself unchanged, where the thread takes
-    its turn.
+    ``json.loads`` decodes in one C call: on a thread, a megabyte's 3.5 ms held the loop as long, under load 8.5 ms
+    (2026-11-16), and first makes the whole reply text in one more (a 12 MB reply's 3-9 ms, 26-30 ms with every core
+    busy, 2026-12-02). On a thread the reply is made text and decoded a piece at a time
+    (:func:`~threetears.core.backends.json_in_turns.loads_in_turns`), and an ``object_hook`` brings each decoded object
+    back to Python, the object itself unchanged, where the thread takes its turn.
 
     The reply's ``rows`` become the rows read (when any are), and the rows as decoded are freed here, on the thread
     when there is one: a 10,000-row reply's decoded rows freed as the caller dropped the reply held the loop 5 ms
@@ -603,7 +606,10 @@ def _rows_reply(
         return value
 
     try:
-        response: dict[str, Any] = json.loads(reply) if turns is None else json.loads(reply, object_hook=decoded)
+        # on a thread, made text and decoded a piece at a time: json.loads makes a 12 MB reply text in one C call
+        response: dict[str, Any] = (
+            json.loads(reply) if turns is None else loads_in_turns(reply, turns, object_hook=decoded)
+        )
     except ValueError as exc:
         raise DataLayerUnavailableError(f"NATS request failed: subject={subject}: {exc}") from exc
     if not response.get("success", False):

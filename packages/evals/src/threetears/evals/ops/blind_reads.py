@@ -35,7 +35,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
-from typing import Final, Literal
+from typing import Final, Literal, NamedTuple
 
 from pydantic import Field
 
@@ -43,12 +43,15 @@ from threetears.evals.analysis.blind_read import (
     BLIND_READ_SEED,
     agreed_pairs,
     blind_sheet,
+    blind_sitting,
     check_answer,
     close_blind_read,
     draw_blind_read,
     read_preference,
     read_sample,
+    share_cases,
     shares_family,
+    sitting_order,
 )
 from threetears.evals.analysis.report.blind_rates import StatedRate, blind_rates
 from threetears.evals.analysis.service import assemble_campaign_bundle
@@ -68,7 +71,7 @@ from threetears.evals.kernel.out_of_run import OutOfRunBudget
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import ACTION_JOB_PREFIX, AdmittedJob, JobsStarted, job_poll, start_job
-from threetears.evals.ops.runs import attested_person
+from threetears.evals.ops.runs import aspect_labels, attested_person, campaign_read_runs
 from threetears.evals.run.blind_review import REVIEWER_PURPOSE, answer_score, answer_sheet, plan_review
 from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.run.ratings import rate_result
@@ -83,6 +86,7 @@ from threetears.evals.schema.blind_read import (
     BlindReview,
     BlindReviewerCheck,
     BlindSheet,
+    BlindSittingSheet,
     BlindVerdict,
     BlindVerdictTable,
 )
@@ -92,6 +96,7 @@ from threetears.evals.schema.models import (
     CalibrationRating,
     EvalResult,
     EvalRun,
+    JudgeEvidence,
     RubricDim,
     RubricScale,
 )
@@ -102,6 +107,10 @@ log = get_logger(__name__)
 #: The catalogue action that records a person's blind-read answer: its ``Action`` name, and the ``operation`` the host's
 #: ``attests_person`` check is asked about.
 BLIND_READ_ANSWER_ACTION: Final[PersonOperation] = "blind_read_answer"
+
+#: The catalogue action that records a person's answer to an item of a sitting (several reads on one sheet), and the
+#: ``operation`` the host's check is asked about: a host vouches for it apart from a single read's answer.
+BLIND_READ_SITTING_ANSWER_ACTION: Final[PersonOperation] = "blind_read_sitting_answer"
 
 #: Where a caller finds a read's id.
 FIND_BLIND_READ: Final = "blind_reads_list names this scope's blind reads"
@@ -491,16 +500,28 @@ def _runs(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> list[EvalRun
     return runs
 
 
-def _campaign_arms(
-    host: EvalHost, campaign_id: str, scope_id: str, candidate: str | None
-) -> tuple[list[BlindArm], list[EvalResult]]:
-    """The campaign's control (and the named candidate) as arms, each with the runs holding its results. An
-    exploratory campaign's reference stands where a control would: it is the arm the screen reads the others beside,
-    and a pair read of a candidate against it is how a person judges what the screen kept.
+class _Drawn(NamedTuple):
+    """What a campaign read is drawn over: its arms and their results, the aspect's label where one was named, and
+    the remedy a read over runs of more than one template gives (name an aspect, where the campaign has several)."""
 
+    arms: list[BlindArm]
+    results: list[EvalResult]
+    aspect: str | None
+    one_template: str
+
+
+def _campaign_arms(
+    host: EvalHost, campaign_id: str, scope_id: str, candidate: str | None, aspect: str | None
+) -> _Drawn:
+    """The campaign's control (and the named candidate) as arms, each with the runs holding its results, over every
+    run of the campaign or over the named aspect's. An exploratory campaign's reference stands where a control would:
+    it is the arm the screen reads the others beside, and a pair read of a candidate against it is how a person judges
+    what the screen kept.
+
+    :return: The arms, their results, the aspect's label, and the remedy for runs of more than one template.
     :raises NotFoundError: No such campaign, or a run it names is gone.
     :raises ValidationFailedError: It names no control or reference; the candidate is none of its arms, or is that
-        arm; a run holds results of both arms.
+        arm; no aspect of the name; a run holds results of both arms; an arm has no run.
     """
     campaign = host.storage.load_campaign(campaign_id, scope_id)
     if campaign is None:
@@ -527,7 +548,8 @@ def _campaign_arms(
         chosen.append((arm, "candidate"))
     results: list[EvalResult] = []
     runs_of: dict[str, list[str]] = {arm.variant_key: [] for arm, _ in chosen}
-    for run in _runs(host, campaign.run_ids, scope_id):
+    label, run_ids = campaign_read_runs(campaign, aspect)
+    for run in _runs(host, run_ids, scope_id):
         held = host.storage.query_eval_results_by_run(run.id, scope_id)
         holders = {arm.variant_key for arm, _ in chosen if any(r.variant_key in _arm_keys(arm) for r in held)}
         if len(holders) > 1:
@@ -542,12 +564,19 @@ def _campaign_arms(
     arms = []
     for arm, role in chosen:
         if not runs_of[arm.variant_key]:
+            where = f" on aspect {label!r}" if label is not None else ""
             raise ValidationFailedError(
-                f"arm {arm.label} of campaign {campaign_id} has no run holding its results",
-                remedy="add the arm's runs to the campaign (campaign_runs_add), then draw",
+                f"arm {arm.label} of campaign {campaign_id} has no run holding its results{where}",
+                remedy=f"add the arm's runs to the campaign{where} (campaign_runs_add), then draw",
             )
         arms.append(BlindArm(key=arm.variant_key, role=role, run_ids=runs_of[arm.variant_key]))
-    return arms, results
+    several = label is None and len(campaign.aspects) > 1
+    remedy = (
+        f"name one of the campaign's aspects (read_aspect): {aspect_labels(campaign)}"
+        if several
+        else "draw over runs of one template"
+    )
+    return _Drawn(arms, results, label, remedy)
 
 
 def _run_arm(host: EvalHost, run_ids: Sequence[str], scope_id: str) -> tuple[list[BlindArm], list[EvalResult]]:
@@ -574,10 +603,12 @@ def _criteria(
     results: Sequence[EvalResult],
     scope_id: str,
     named: Sequence[str] | None,
+    one_template: str,
 ) -> list[RubricDim]:
     """The criteria asked, as the runs' one template words them, or else the scope's criteria catalogue.
 
-    Named, those; else every criterion the results were judged on.
+    Named, those; else every criterion the results were judged on. ``one_template`` is the remedy when the runs ran
+    more than one template: over a campaign of several aspects, to name one.
 
     :raises ValidationFailedError: The runs ran more than one template; a criterion is worded by neither; or nothing
         was judged.
@@ -588,7 +619,7 @@ def _criteria(
     if len(templates) > 1:
         raise ValidationFailedError(
             f"the read's runs ran {len(templates)} templates, and a read asks one rubric's criteria",
-            remedy="draw over runs of one template",
+            remedy=one_template,
         )
     rubric: dict[str, RubricDim] = {}
     if templates:
@@ -630,6 +661,7 @@ def blind_read_create(
     campaign_id: str | None = None,
     run_ids: Sequence[str] | None = None,
     candidate: str | None = None,
+    aspect: str | None = None,
     criteria: Sequence[str] | None = None,
     planned_items: int | None = None,
     name: str | None = None,
@@ -649,13 +681,16 @@ def blind_read_create(
         ``run_ids``.
     :param run_ids: Runs of one arm, for a read of their outputs alone; or None with ``campaign_id``.
     :param candidate: The candidate arm of the campaign, by label or variant key, for a pair read; None for singles.
+    :param aspect: The one aspect of the campaign the read is over, by label or printed short name; None for every
+        run of the campaign. An aspect is one template, so a read over one asks one rubric.
     :param criteria: The criteria asked, by dimension; None for every criterion of the runs' rubric.
     :param planned_items: The items the preference is read over; None for the population, up to 30.
     :param name: What the read is called; None names it after the campaign or the runs.
     :param reviewer: A model to read the sheet as a reference reviewer, by id; None for none.
     :return: The read as stored.
-    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; a candidate without a
-        campaign; the arms or criteria cannot be read (see the helpers); no case where every arm has a judged answer
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; a candidate or an aspect
+        without a campaign; no aspect of the name; runs of more than one template (over a campaign of several aspects,
+        the remedy names them); the arms or criteria cannot be read (see the helpers); no case where every arm has a judged answer
         with stored evidence; the reviewer is the judge's own model.
     :raises NotFoundError: A campaign, run or template named is not stored.
     :raises ConflictError: Another read over the same population was drawn at the same moment; ask again.
@@ -663,20 +698,67 @@ def blind_read_create(
     if (campaign_id is None) == (run_ids is None):
         raise ValidationFailedError(
             "a blind read is drawn over a campaign (campaign_id) or over runs (run_ids), one of the two",
-            remedy="name the campaign, and a candidate for a pair read; or the runs of one arm",
+            remedy=(
+                "name the campaign, a candidate for a pair read and an aspect to read one of its aspects; or the runs "
+                "of one arm"
+            ),
         )
     if campaign_id is None and candidate is not None:
         raise ValidationFailedError(
             "a candidate is an arm of a campaign, and the read names none",
             remedy="name the campaign (campaign_id) with the candidate",
         )
+    if campaign_id is None and aspect is not None:
+        raise ValidationFailedError(
+            "an aspect is part of a campaign, and the read names none",
+            remedy="name the campaign (campaign_id) with the aspect, or the runs alone",
+        )
     if campaign_id is not None:
-        arms, results = _campaign_arms(host, campaign_id, scope_id, candidate)
+        drawn = _campaign_arms(host, campaign_id, scope_id, candidate, aspect)
     else:
         assert run_ids is not None
-        arms, results = _run_arm(host, run_ids, scope_id)
-    runs = _runs(host, [run_id for arm in arms for run_id in arm.run_ids], scope_id)
-    asked = _criteria(host, runs, results, scope_id, criteria)
+        drawn = _Drawn(*_run_arm(host, run_ids, scope_id), None, "draw over runs of one template")
+    asked, evidence = _asked(host, scope_id, [drawn], criteria, reviewer)
+    on = f", aspect {drawn.aspect}" if drawn.aspect is not None else ""
+    label = name or (f"blind read of campaign {campaign_id}{on}" if campaign_id else "blind read")
+    read, earlier = _draw_over(
+        host,
+        scope_id,
+        _mine(drawn),
+        evidence,
+        asked,
+        drawn.arms,
+        created_by=created_by,
+        name=label,
+        campaign_id=campaign_id,
+        planned_items=planned_items,
+        reviewer=reviewer,
+    )
+    host.storage.save_blind_read(read, create_only=True)
+    log.info("eval.blind_read_create read=%s scope=%s by=%s cases=%d", read.id, scope_id, created_by, len(read.items))
+    return _line(read, earlier)
+
+
+def _mine(drawn: _Drawn) -> list[EvalResult]:
+    """The results of the drawn arms' runs."""
+    return [result for result in drawn.results if any(result.eval_run_id in arm.run_ids for arm in drawn.arms)]
+
+
+def _asked(
+    host: EvalHost,
+    scope_id: str,
+    draws: Sequence[_Drawn],
+    criteria: Sequence[str] | None,
+    reviewer: str | None,
+) -> tuple[list[RubricDim], Mapping[str, JudgeEvidence]]:
+    """The criteria asked over every drawn arm's runs, and the stored evidence of their results.
+
+    :raises ValidationFailedError: The criteria cannot be read (:func:`_criteria`); the reviewer is the judge's own
+        model, whose answers would repeat the judge and check nothing.
+    """
+    results = list({result.id: result for drawn in draws for result in _mine(drawn)}.values())
+    runs = _runs(host, [run_id for drawn in draws for arm in drawn.arms for run_id in arm.run_ids], scope_id)
+    asked = _criteria(host, runs, results, scope_id, criteria, draws[0].one_template)
     judges = {run.judge_model for run in runs} | {
         score.served_model
         for result in results
@@ -688,19 +770,38 @@ def blind_read_create(
             f"{reviewer} is the judge's own model, so its answers would repeat the judge and check nothing",
             remedy="declare a reviewer of another model, or none",
         )
-    mine = [result for result in results if any(result.eval_run_id in arm.run_ids for arm in arms)]
-    evidence = host.storage.load_judge_evidence([result.id for result in mine], scope_id)
-    label = name or (f"blind read of campaign {campaign_id}" if campaign_id else "blind read")
+    return asked, host.storage.load_judge_evidence([result.id for result in results], scope_id)
+
+
+def _draw_over(
+    host: EvalHost,
+    scope_id: str,
+    results: Sequence[EvalResult],
+    evidence: Mapping[str, JudgeEvidence],
+    asked: Sequence[RubricDim],
+    arms: Sequence[BlindArm],
+    *,
+    created_by: str,
+    name: str,
+    campaign_id: str | None,
+    planned_items: int | None,
+    reviewer: str | None,
+) -> tuple[BlindRead, int]:
+    """Draw a read over ``results`` under the seed its population, arms and earlier draws give; not stored.
+
+    :return: The read, and how many reads were drawn over the same population before.
+    :raises ValidationFailedError: No case has a judged answer with stored evidence from every arm.
+    """
 
     def draw(seed: int) -> BlindRead:
         return draw_blind_read(
-            mine,
+            results,
             evidence,
             asked,
             arms,
             scope_id=scope_id,
             created_by=created_by,
-            name=label,
+            name=name,
             seed=seed,
             campaign_id=campaign_id,
             planned_items=planned_items,
@@ -718,9 +819,7 @@ def blind_read_create(
     read = draw(_seed(probe.draw.population_digest, arms, earlier))
     if reviewer is not None:
         read = read.model_copy(update={"reviewer": reviewer})
-    host.storage.save_blind_read(read, create_only=True)
-    log.info("eval.blind_read_create read=%s scope=%s by=%s cases=%d", read.id, scope_id, created_by, len(read.items))
-    return _line(read, earlier)
+    return read, earlier
 
 
 # --- the sheet and a person's answer ---------------------------------------------------------------------------
@@ -790,6 +889,40 @@ def blind_read_answer(
         unchecked_remedy=_UNCHECKED_REMEDY,
         refused_remedy=_REFUSED_REMEDY,
     )
+    answered = _record_answer(
+        host,
+        read_id,
+        scope_id,
+        canonical=canonical,
+        collected_by=collected_by,
+        item=item,
+        verdicts=verdicts,
+        prefer=prefer,
+        skipped=skipped,
+        reason=reason,
+    )
+    return _line_of(host, answered)
+
+
+def _record_answer(
+    host: EvalHost,
+    read_id: str,
+    scope_id: str,
+    *,
+    canonical: str,
+    collected_by: str,
+    item: str,
+    verdicts: Mapping[str, str] | None,
+    prefer: BlindPreferenceAnswer | None,
+    skipped: bool,
+    reason: str,
+) -> BlindRead:
+    """Write an attested person's answer to one item, replacing their earlier one, and return the read as stored.
+
+    :raises NotFoundError: No such read.
+    :raises ConflictError: The read is closed; or other answers kept landing as this one was written.
+    :raises ValidationFailedError: The answer is not one the item asks.
+    """
 
     def apply(read: BlindRead) -> BlindRead:
         _refuse_closed(read, "answer")
@@ -816,7 +949,241 @@ def blind_read_answer(
         ]
         return read.model_copy(update={"answers": [*kept, answer]})
 
-    return _line_of(host, _rewrite(host, read_id, scope_id, apply))
+    return _rewrite(host, read_id, scope_id, apply)
+
+
+# --- a sitting: one sheet over several reads -------------------------------------------------------------------
+
+
+class BlindSittingProgress(EvalBaseModel):
+    """Where a person stands in a sitting after an answer: how far, and the next item. It names no read per item."""
+
+    read_ids: list[str] = Field(description="The reads sat together, sorted.")
+    person: str = Field(description="Whose progress it is, as the host names them.")
+    answered: int = Field(ge=0, description="The sitting's items this person has answered, skips included.")
+    items: int = Field(ge=0, description="The sitting's items.")
+    next: str | None = Field(description="The first item in the sitting's order this person has not answered.")
+
+
+def _sat(host: EvalHost, read_ids: Sequence[str], scope_id: str) -> list[BlindRead]:
+    """The reads of a sitting, read together into one sheet. A closed read stays in the sitting, and its items leave
+    the sheet.
+
+    :raises NotFoundError: A read named is not stored.
+    :raises ValidationFailedError: The reads cannot be sat together (:func:`sitting_order`).
+    """
+    reads = [_loaded(host, read_id, scope_id)[0] for read_id in read_ids]
+    try:
+        sitting_order(reads)
+    except ValueError as refused:
+        raise ValidationFailedError(
+            str(refused),
+            remedy=(
+                "sit together the reads one sitting drew (blind_read_sitting_create): they share no case and ask the "
+                "same criteria"
+            ),
+        ) from refused
+    return reads
+
+
+class BlindSittingDrawn(EvalBaseModel):
+    """A sitting as drawn: its reads, one per candidate, each over its own share of the cases."""
+
+    read_ids: list[str] = Field(description="The reads sat together, sorted: what names the sitting.")
+    reads: list[BlindReadLine] = Field(description="Each candidate's read, in the order the candidates were named.")
+
+
+def blind_read_sitting_create(
+    host: EvalHost,
+    scope_id: str,
+    *,
+    created_by: str,
+    campaign_id: str,
+    candidates: Sequence[str],
+    aspect: str | None = None,
+    criteria: Sequence[str] | None = None,
+    planned_items: int | None = None,
+    name: str | None = None,
+    reviewer: str | None = None,
+) -> BlindSittingDrawn:
+    """Draw a sitting: one pair read of the control (or reference) against each named candidate, each over its own
+    disjoint share of the cases every candidate can be read on, and store them.
+
+    The shares are what keep the sitting blind: sat together, reads over one population would show a case once per
+    candidate beside the same control output, and a rater who recognised the repeated text would know which slot is
+    the control. So each case is shown once in the sitting, and each candidate is read on about ``1/k`` of the cases
+    (:func:`~threetears.evals.analysis.blind_read.share_cases`: a seeded, balanced deal, so each share is a random
+    sample). Each read is an ordinary pair read with its own seed, planned length, preference and close.
+
+    :param host: The host whose store holds the runs.
+    :param scope_id: The caller's scope.
+    :param created_by: Who drew it.
+    :param campaign_id: The campaign whose control or reference the candidates are read against.
+    :param candidates: Two or more candidate arms, by label or variant key.
+    :param aspect: The one aspect of the campaign, by label or printed name; None for every run.
+    :param criteria: The criteria asked, by dimension; None for every criterion of the runs' rubric.
+    :param planned_items: The items each candidate's preference is read over; None for its share, up to 30.
+    :param name: What the reads are called; None names them after the campaign. One name for all, so the sheet's
+        name says nothing of the candidates.
+    :param reviewer: A model to read every read's sheet as a reference reviewer, by id; None for none.
+    :return: The reads drawn.
+    :raises ValidationFailedError: Fewer than two candidates, or one named twice; the arms or criteria cannot be read
+        (as :func:`blind_read_create`); fewer cases every candidate can be read on than candidates.
+    :raises NotFoundError: A campaign, run or template named is not stored.
+    :raises ConflictError: Another read over the same population was drawn at the same moment; ask again.
+    """
+    draws = [_campaign_arms(host, campaign_id, scope_id, candidate, aspect) for candidate in candidates]
+    keys = [drawn.arms[1].key for drawn in draws]
+    if len(draws) < 2 or len(set(keys)) < len(keys):
+        raise ValidationFailedError(
+            f"a sitting reads two candidates or more, each once; {len(set(keys))} distinct were named",
+            remedy="name two or more candidate arms, or draw one pair read (blind_read_create, candidate)",
+        )
+    asked, evidence = _asked(host, scope_id, draws, criteria, reviewer)
+    on = f", aspect {draws[0].aspect}" if draws[0].aspect is not None else ""
+    label = name or f"blind sitting of campaign {campaign_id}{on}"
+    common: set[str] | None = None
+    for drawn in draws:
+        probe = draw_blind_read(
+            _mine(drawn), evidence, asked, drawn.arms, scope_id=scope_id, created_by=created_by, seed=BLIND_READ_SEED
+        )
+        held = {item.case_id for item in probe.items}
+        common = held if common is None else common & held
+    assert common is not None
+    try:
+        shares = share_cases(common, len(draws), "|".join([campaign_id, *sorted(keys), *sorted(common)]))
+    except ValueError as refused:
+        raise ValidationFailedError(
+            f"{refused}: each case is shown once in a sitting, so each candidate needs cases of its own",
+            remedy="name fewer candidates, or judge more cases on every candidate's runs",
+        ) from refused
+    reads = []
+    for drawn, share in zip(draws, shares, strict=True):
+        cases = set(share)
+        read, earlier = _draw_over(
+            host,
+            scope_id,
+            [result for result in _mine(drawn) if result.test_case_id in cases],
+            evidence,
+            asked,
+            drawn.arms,
+            created_by=created_by,
+            name=label,
+            campaign_id=campaign_id,
+            planned_items=planned_items,
+            reviewer=reviewer,
+        )
+        reads.append((read, earlier))
+    for read, _ in reads:
+        host.storage.save_blind_read(read, create_only=True)
+    log.info(
+        "eval.blind_read_sitting_create reads=%s scope=%s by=%s cases=%d",
+        ",".join(read.id for read, _ in reads),
+        scope_id,
+        created_by,
+        sum(len(read.items) for read, _ in reads),
+    )
+    return BlindSittingDrawn(
+        read_ids=sorted(read.id for read, _ in reads), reads=[_line(read, earlier) for read, earlier in reads]
+    )
+
+
+def blind_read_sitting(
+    host: EvalHost, read_ids: Sequence[str], scope_id: str, *, rater: str | None = None
+) -> BlindSittingSheet:
+    """One sheet over several reads, for one person to answer in one sitting: their items interleaved so that
+    answering from the top answers the first items of every read's own order, under the criteria they share.
+
+    What it shows is what each read's own sheet shows, and no read per item. The reads are a sitting's
+    (:func:`blind_read_sitting_create`): the control against each candidate, over disjoint shares of the cases, so
+    one person reads every candidate in one sitting and no case comes back. Each read keeps its own planned length,
+    preference and close.
+
+    :param host: The host whose store holds the reads.
+    :param read_ids: The reads sat together.
+    :param scope_id: The caller's scope.
+    :param rater: Whose progress to give (``answered``, ``next``), as their answers name them; None for none.
+    :return: The sitting's sheet; a closed read's items are left out.
+    :raises NotFoundError: A read is not stored.
+    :raises ValidationFailedError: Fewer than two reads; a read named twice; criteria asked or worded differently; a
+        case two reads show.
+    """
+    return blind_sitting(_sat(host, read_ids, scope_id), rater=rater, label_keys=False)
+
+
+def blind_read_sitting_answer(
+    host: EvalHost,
+    read_ids: Sequence[str],
+    scope_id: str,
+    *,
+    collected_by: str,
+    person: str,
+    item: str,
+    verdicts: Mapping[str, str] | None = None,
+    prefer: BlindPreferenceAnswer | None = None,
+    skipped: bool = False,
+    reason: str = "",
+) -> BlindSittingProgress:
+    """Record a person's answer to one item of a sitting, on the read that holds it, relayed by a caller the host
+    attests for them: as :func:`blind_read_answer` records it, under this action's own name.
+
+    It returns the person's progress through the sitting, never the read's line: the line names the read's arms, so
+    after each answer it would tell which candidate that item paired with the control.
+
+    :param host: The host whose check attests the person.
+    :param read_ids: The reads sat together, as the sitting's sheet names them.
+    :param scope_id: The caller's scope.
+    :param collected_by: The calling identity relaying the answer, as the host resolved it.
+    :param person: Whose answer it is, in the caller's spelling.
+    :param item: The item answered, as the sitting's sheet names it.
+    :param verdicts: As :func:`blind_read_answer`.
+    :param prefer: Of a pair: the better slot, or tie.
+    :param skipped: The person passed on the item; then no verdict or preference.
+    :param reason: The person's own words for the answer, where given.
+    :return: The person's progress through the sitting.
+    :raises EvalServiceError: Status 403: the host does not attest this caller for this person; nothing is written.
+    :raises NotFoundError: A read is not stored.
+    :raises ConflictError: The read holding the item is closed; or other answers kept landing as this one was written.
+    :raises ValidationFailedError: The reads cannot be sat together; no read of the sitting holds the item; or the
+        answer is not one the item asks.
+    """
+    canonical = attested_person(
+        host,
+        scope_id=scope_id,
+        collected_by=collected_by,
+        person=person,
+        operation=BLIND_READ_SITTING_ANSWER_ACTION,
+        what="blind-read answer",
+        unchecked_remedy=_UNCHECKED_REMEDY,
+        refused_remedy=_REFUSED_REMEDY,
+    )
+    reads = _sat(host, read_ids, scope_id)
+    holder = next((read for read in reads if any(each.item == item for each in read.items)), None)
+    if holder is None:
+        raise ValidationFailedError(
+            f"no read of the sitting holds item {item!r}",
+            remedy="answer an item as the sitting's sheet names it (blind_read_sitting)",
+        )
+    answered = _record_answer(
+        host,
+        holder.id,
+        scope_id,
+        canonical=canonical,
+        collected_by=collected_by,
+        item=item,
+        verdicts=verdicts,
+        prefer=prefer,
+        skipped=skipped,
+        reason=reason,
+    )
+    sheet = blind_sitting([answered if read.id == holder.id else read for read in reads], rater=canonical)
+    return BlindSittingProgress(
+        read_ids=sheet.read_ids,
+        person=canonical,
+        answered=len(sheet.answered),
+        items=len(sheet.items),
+        next=sheet.next,
+    )
 
 
 def _verdicts(read: BlindRead, labels: Mapping[str, str], reason: str) -> list[BlindVerdict]:
@@ -1221,13 +1588,19 @@ def blind_reads_list(host: EvalHost, scope_id: str, *, campaign_id: str | None =
 
 __all__ = [
     "BLIND_READ_ANSWER_ACTION",
+    "BLIND_READ_SITTING_ANSWER_ACTION",
     "BlindReadLine",
     "BlindReadListing",
+    "BlindSittingDrawn",
+    "BlindSittingProgress",
     "blind_read_answer",
     "blind_read_close",
     "blind_read_create",
     "blind_read_get",
     "blind_read_review",
     "blind_read_sheet",
+    "blind_read_sitting",
+    "blind_read_sitting_answer",
+    "blind_read_sitting_create",
     "blind_reads_list",
 ]

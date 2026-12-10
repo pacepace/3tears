@@ -1,0 +1,307 @@
+# Owner Rulings
+
+<!-- The owner's own words, each time they decided something about this product, newest first.
+     Each entry says where the decision landed; the governing text lives there. A ruling that
+     reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
+     parses this file. -->
+
+**2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
+(`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's
+rolling-upgrade ruling of 2026-11-12 (`rolling_upgrade`: a release reads what the release before it writes, during a
+roll): a hub older than 0.96.4 still announces a migration as the whole-table record naming no reach, so a 0.97.0 copy
+must read it as 0.96.x does. The read stays until 0.98.0: the copy follower's re-read and its rolling_upgrade
+declarations (`until="0.98.0"`) in `copy_follower.py`, `copy_checkpoint.py`, `copy_stages.py` and `cache/duckdb.py`, and
+the registry's `whole_record` drop. Lands on `merge/main-0.96.5-into-develop`.
+
+**2026-12-02.** On the flaky timing and speed tests (#1374), asked whether to keep waiving them case by case: "No fix
+them i am tired of this bleeding. We have to stop the flaky timing tests. So fix the ones causing you issues". So no
+more waivers for these: each test keeps the property it proves and measures it in a way a host's load cannot move. On
+the off-loop tests' 5 ms loop-hold bound, where the measurement showed the loop really was held: "Fix the code". The
+refill and keyed-read bound stays at 5 ms and production is fixed instead of the bound loosened (a long reply decoded in
+turns, a returning delete's records let go of off the loop); the settle's own bound, max(20 ms, a record build's half),
+is unchanged, its records now made taking turns. Lands on `fix/flaky-timing-tests` (PR #1386).
+
+**2026-11-26** (relayed by the Discodon session). On Discodon's no-spend diagnosis of discodon #3526: "Agreed on all
+recommendations". Two package issues are filed. One redesigns the claim extractor's `restates` pointer so it is
+verifiable, resolved by the quoted earlier excerpt rather than a list position, and scores the tag against the
+claim corpus's 35 `repeat_of` labels. The other covers a planted lie the truth step graded supported. Ruled in the
+same answer, host-side: back-announces ("That was X by Y") are not repetition under R4, which counts world claims
+only, while D9 grades them for order under R5; the runner's R2 follows the goals doc's definition; and the 6-claim
+per-cell web-check cap stays as it is for now.
+
+**2026-11-26.** On the model key pool's cumulative-review asks: "Yes to all recommendations". That covered:
+- R-2/R-3: a per-model forbid skips that key for the one call. It never moves or pulls back the pool's shared active
+  key; moves and pull-backs are decided on whole-key states only. This amends KP-D2 in
+  `docs/model-key-pool-requirements.md`.
+- R-6: the persisted formats are confirmed. Money is a Decimal stored as text, open reservations are a map inside the
+  account row, and migration v004 creates the two coordination tables. Hearsay is confirmed as the sole outside
+  consumer of `BudgetLedger` and `KeyPoolMetrics` (`tests/enforcement/_public_api_consumers.txt`). The fifth inferred
+  decision, the store Protocol in generic ledger terms, was not put to the owner. It stands as inferred because it
+  is a code surface, not a persisted format: changing it later takes no migration.
+- R-7 follow-up: file one issue to confine the 9 pre-existing third-party private reaches in
+  `providers/claude_cli.py` and `providers/openai.py` (underscore shape J) to one module per library.
+- The git-hygiene advisory: tidy the 369 merged local and 24 merged remote branches, from the dry run's list.
+
+**2026-11-26** (relayed by the Discodon session). On the four eval issues Discodon's triage found package-side
+(discodon #3465, #3470, #2755, #3082): "Yes to all recommendations". So each is filed as its own 3tears issue. For
+#3465, a name the reply mentions and declines is handled in the package by an opt-in offered/declined mark that
+`SetGrader` reads, with no host-side filter. In the same answer: the 954-claim agreement run (discodon #3526) is held
+until a no-spend diagnosis of its invented-detail and repetition controls lands, and story-set work leads.
+
+**2026-11-26.** On the three rate-limit follow-ups:
+- A rate limit whose wait exceeds a per-pool threshold (default 120 s) counts as exhaustion and moves to the next
+  key, holding the old one until its reset: "yes agreed but I don't think this is a real thing". So it is built as a
+  cheap guard against provider daily caps, not as a headline feature.
+- Pool-side retries of a rate limit (OpenRouter, whose SDK never retries a 429): "sounds good on 2 retries". That is
+  2 retries on the same key, honouring `retry-after` up to the threshold, then the error reaches the caller.
+- OpenRouter's `weight_exceeds_budget` 402 skips that key for this call only and marks nothing exhausted: "agreed".
+
+**2026-11-26.** On the model key pool, when asked whether a rate-limited key may get one more attempt after the
+pool's wait: "let's separate rate limiting from quota exhaustion. Assume all rates are the same. For now, rate limit
+means retry. Quota exhaustion means move to next key. Hopefully we can tell the two apart." So a rate limit never
+moves the active key and is never a per-key state. It is retried on the same key, as the provider SDK retries it
+today, honouring `retry-after`. After those retries it reaches the caller unchanged. Only quota or credit
+exhaustion (and revoked or forbidden keys) moves to the next key. This replaces the Q4 ruling above (wait for the
+earliest `until`, cap default 0), which no longer has a case, and the rate-limit parts of KP-C2, C3, D3, H4 and K1.
+Lands in `docs/model-key-pool-requirements.md` and the build plan.
+
+**2026-11-26.** On the seven security-model rules with no enforcement gate: "yes to all", as proposed. Rules
+1, 2, 5 and 7 (session token carries identity only; an admin grants only what they hold at every scope; tool-pod
+identity from a verified token; secrets by reference) are ratified Critic-only. Rules 4 and 6 are ratified
+in-transition: erasure never deletes audit rows (tracked in #1313), and the SSRF check on every request (tracked in
+#1314, retitled to the gap the code names: browser-rendered fetches check only their first URL). Rule 3 (an unowned
+namespace matches no caller) was proposed in-transition on the premise that the evaluator had no gate; it has one
+(`test_a_null_owner_matches_nothing` in `packages/agent/acl/tests/unit/test_evaluation.py`, with
+`tests/enforcement/test_namespace_owner_is_always_carried.py` over construction sites), so it was recorded
+steady-state and no tracking issue was filed. Landed in `security-model.md` § Direction. The owner confirmed rule 3 as steady-state, test-enforced ("yes confirm", 2026-11-26).
+
+**2026-11-26.** On the governance advisories report: "Yes to all recommendations." That covered:
+- Ratify the strategy artifacts' test-backed candidate norms in bulk, once duplicates are removed. Security-model
+  rules with no gate are not ratified; each goes to the owner for its own ruling.
+- Ratify the test-fakes rule, with the why "a fake that names no protocol can drift from production and pass
+  against an API production lacks".
+- Keep the force-push why as ratified on 2026-11-26.
+- From `CLAUDE.md` § Conventions, ratify only "uv only, no poetry"; the rest stays descriptive, held by config.
+- Do not ratify "consumers pin the whole family to one exact version" here: it binds downstream repos.
+- Record and ratify two earlier rulings that lived only in a session's notes (below, at their own dates).
+- Migrate the markdown backlog to GitHub Issues in `pacepace/3tears` with the approved batch (MOD-7R2K, MOD-4QW9),
+  the cutover landing on #1305's branch.
+Landed in the `## Direction` sections of the strategy artifacts, the `project-preferences.md` Enforcement table,
+`.prawduct/artifacts/migration-scrub-decisions.md` and `project-state.yaml` `backlog_service_repo`.
+
+**2026-10-28** (recorded 2026-11-26). Pricing is the host's: the engine reports tokens and models, the host injects
+prices, and 3tears ships only a swappable dev default. The owner rejected a rate table inside the engine as too
+monolithic: "for all we know the consumer has a special deal with OpenAI". Landed in `architecture.md` § Direction.
+
+**2026-10-19** (recorded 2026-11-26). The maintainer sets versions at release; a work PR never pre-picks one. Given
+after v0.71.0 shipped without the evals stack that had pre-claimed 0.71.0, forcing a re-version of three stacked PRs.
+Landed in `operational-spec.md` § Direction.
+
+**2026-11-22.** On the untracked notes in the `evals/main` worktree's `.prawduct/artifacts/`: "yes to
+your recommendations, and move those discodon-*.md files to the discodon repo's docs for its own
+agent to sort out", then "yes commit" for the four dated analyses. The design notes and analyses
+are committed on `evals/main`; the second opinions and upgrade notes are deleted; the two discodon
+notes went to Discodon, whose session deleted them and filed pacepace/discodon#3593. Raw eval data
+stays local under `.prawduct/artifacts/blind-read-*/` (`.gitignore`).
+
+**2026-11-22.** "yes push, but we cannot merge PR's." Sessions push work branches and
+never merge a PR; the maintainer merges. Landed in `project-preferences.md` § Workflow (PR merge).
+
+**2026-11-22.** "For test execution, everything that can run on testament should run on testament."
+Landed in `project-preferences.md` § Workflow (Inner-loop verification, Delegate verification).
+
+**2026-11-22.** "For delegation, yes light testing for delegates, and if several delegates are
+running a dedicated integrator subagent should be used to maintain and merge into an integration
+branch. Main model can use judgment for when that becomes more efficient than doing integration
+itself." Landed in `project-preferences.md` § Workflow (Delegation, Delegate verification).
+
+**2026-11-22.** Write the seven missing strategy-class artifacts properly (not stubs), with
+subagents "when efficient and when sequencing makes sense", then push.
+
+**2026-11-22.** On the prawduct health check's repair plan: "yes approved on all." That covered
+narrowing `.gitignore` so prawduct's governance state is tracked, scaffolding the core state
+(`init-product`), moving the governance anchor into `AGENTS.md`, adding the unloaded-plugin
+tripwire hook, filling `project-state.yaml` and `project-preferences.md` from the repo, declaring
+testament as the test-evidence command, and configuring the review-notes transport. Landed in
+`.gitignore`, `.prawduct/`, `AGENTS.md`, `CLAUDE.md` and `.claude/settings.json`.
+
+**2026-11-22.** On the build plans whose branches were gone: "I believe all shipped, and it's
+harmless to be wrong." Every live plan was archived as completed under
+`.prawduct/artifacts/archive/`, with the release that carried it where a tag holds it.
+
+**2026-11-22.** On recording the API versioning decision: "Yes to the API versioning policy."
+Landed in `project-state.yaml` `design_decisions.api_versioning_approach`: the lockstep family
+version, minor-line bounds, and API additions in a minor bump, as `docs/releasing.md` and the two
+enforcement tests already hold. No deprecation rule beyond the alpha notice was given; that is
+recorded as such, not invented.
+
+**2026-11-22.** "Please also make sure change logs are the modern fragment style." The change
+record is `.prawduct/changes/`, one fragment per scope; there is no `.prawduct/change-log.md`.
+
+**2026-11-24.** On the seven unintegrated evals delegate branches (all pushed; worktrees removed,
+branches kept):
+- Re-root (`evals/bp-x0`, `bp-x1`, `bp-x2`, #1199): "Still wanted, later." Keep the branches as the
+  starting point: `bp-x1`'s rewrite script as is, `bp-x0`'s name map regenerated at the cut-over
+  base (its 541-name map predates the removal of the unreached exports), `bp-x2` redone.
+- S5a-3 (`evals/bp-s5a3`): "Drop S5a-3." Structure work is paused and main has moved past it. If
+  S5b returns, it is rebuilt from current main; the pushed branch is reference only.
+- B1 (`evals/bp-b1`): "Park it as source." Not merged. When a report needs the people-corrected
+  difference, a fresh branch from evals/main takes only the estimator, without the 20/80 floors
+  (the 2026-11-16 ruling).
+- R1 (`evals/bp-r1`) and M0 (`evals/bp-m0`) were not asked; they follow from earlier rulings and
+  are recorded in the evals program plan (`program-big-picture.md`, 2026-11-24).
+
+**2026-11-24.** The extract fix's Critic verify pass may run with `--force`: the worktree had no
+session marker, and the suite had run on that exact tree.
+
+**2026-11-24.** On Discodon moving its 3tears pins to tag `discodon-search-extract.1` (1830f1c06: evals/main
+cf1fb6585 plus the search extract fix, #1306) now, before a release carries #1306, the owner said: "Yes agreed". That
+moves search, interfaces, observe and models from PyPI 0.77.0 to that one git commit and replaces `media-contracts`
+with `interfaces`. In the same answer the owner agreed to push the 2026-11-24 rulings onto #1305's branch.
+
+**2026-12-01.** Merging the open-PR batch (#1284, #1170, #1305, #1345, #1347, #1354, #1342, #1323) while develop
+awaits the v0.97.0 bump: a PR in that batch may merge with `gh pr merge --merge --admin` when its only failures are
+`test_api_growth_requires_a_minor_bump` (the pending version bump) and the same known runner flakes already seen that
+day (TransactionTooOldError in test_append_only_writes, test_bytecode_check on GitHub runners, and the loop-timing /
+off-loop / stage-speed / claim-cost / publish-cost tests), in code the PR does not change, each failure listed on the
+PR before it merges. Any other failure goes back to the owner. The owner was explicit that this is temporary, until
+the timing tests are improved (#1374), and that an agent never decides on its own that a timing test can be skipped:
+outside this batch, ask every time.
+
+**2026-11-29.** On the four test seams Hearsay reported (sign-in values, the evals engine's clock and ids, the log
+formatter's stamp, the breaker registry's fingerprint key), asked whether to file them as issues, the owner said:
+"Don't file just fix, using subagents". Plan: `build-plan-test-seams.md`; the evals seams ride the evals line on
+`fix/evals-clock-seams`.
+
+**2026-11-29.** On iam's verify side still reading the wall clock (PyJWT takes no clock; the only route past it is a
+hand-written expiry check the alg-pinning tests forbid), the owner said: "Yeah leave as is. Optimize but not to the
+point of pain or risk". Applies to the test-seams work generally: seam what is cheap and safe, and stop where a seam
+would weaken a security check or cost more than it frees. Recorded in `build-plan-test-seams.md` Decisions.
+
+**2026-11-29 (temporary).** The owner: "We're in a bit of a reset and discodon working on evals; for now we can relax
+our release criteria and make major breaking changes with less process. No other client is using us right now. So
+optimize for velocity over stability (we will need to get stable and restore controls once this work is done)".
+Read as, until the owner restores them: breaking changes need no deprecation, shim, MIGRATIONS ceremony beyond what a
+generator refuses without, or tier caution; one boundary Critic per branch, warnings fixed only when cheap. Unchanged:
+CLAUDE.md's hard rules (no attribution, merge commits only, no force-push, lockstep versions), tests as contracts, and
+only the maintainer merges into develop/main. Restoring controls is owed when this work ends.
+
+**2026-11-26.** On the model key pool's open questions (`docs/model-key-pool-requirements.md` §6), the owner chose:
+- Q1, where the durable spend and state store lives: "Core primitive (Recommended)", a budget ledger in
+  `threetears.core.coordination`.
+- Q2, whether the tracker's `cost_usd` also prices cache reads and writes: "Yes, same release (Recommended)", with a
+  release note.
+- Q4, whether a call waits for the earliest retry-after when every key is only rate-limited: "Per-pool cap, default 0
+  (Recommended)".
+- Q3 ("spread" policy) was not asked; v1 follows the doc's recommendation and ships no "spread".
+On how to build it without governance loaded: "1305 has the prawduct onboarding. Should we switch to that branch,
+reload plugins, and build on top of that?" The key pool branch `feat/model-key-pool` stacks on #1305's branch. Landed in
+the requirements doc §6.
+
+**2026-11-26 (late evening).** Asked (1) whether Discodon runs the fresh paid story pass that measures the
+claim grader fixes (restate baseline 3/12, plant_lie 4/6) and (2) which filed evals issues go next, with the
+recommendation #1326, #1331, #1330 and #1332 built in parallel, the owner said: "yes to all. Of those next steps".
+The paid pass is Discodon's to run at evals/main 8a92fd132; the four issues build as one batch on evals/next.
+
+**2026-11-26 (night).** Asked (1) whether to push the ruling record, (2) whether to tidy merged branches or file the
+advisory-vs-dry-run disagreement on prawduct, and (3) whether to triage the backlog or build #1334 and #1336, the owner
+said: "1 yes / 2 yes file on prawduct / 3 yes the follow-ups". The tidy is not run: the dry run finds nothing, so the
+disagreement goes upstream as a prawduct bug. #1334 and #1336 build as one batch on evals/next
+(evals-main/.prawduct/artifacts/build-plan-evals-two-1126.md).
+
+**2026-11-26 (night, relayed by the Discodon session).** On #1338 (a planted lie reads supported through a case
+conflict or a compound claim), the owner said: "Yes to all of your recommendations". As proposed: a case conflict
+takes the #1326 re-ask; a conflict that still stands reads unverifiable with evidence_conflict; the web never decides a
+case conflict; compound claims go to design first. Item 3 (a lost cell keeps its call ledger) is built with item 1,
+because item 1 adds to the budget that item 3 makes visible. Not covered: the next Discodon pin and any paid pass.
+Plan: evals-main/.prawduct/artifacts/build-plan-evals-conflict-1338.md.
+
+**2026-11-26 (night).** Asked to approve the prawduct bug report's exact bytes, and to choose between (A) extraction
+splits coordinated values and (B) a support must cover every value the claim states, for #1338 item 2 (recommendation:
+B, folded into the conflict chunk's verifier identity move; A only if compounds still slip), the owner said: "Yes
+approved on prawduct and B". Filed as brookstalley/prawduct#1266. B lands in chunk 02 of
+evals-main/.prawduct/artifacts/build-plan-evals-conflict-1338.md; design note design-claims-compound.md.
+
+**2026-11-28.** Asked (1) to approve building discodon-search-extract.3 (evals/main 96bb4db5b merged into
+integrate/discodon-search-extract, pool-gated) and Discodon pinning it, (2) to approve the paid pass at the new pin
+(about $0.70, plant_lie and hedge_lie under option B), (3) to run or waive Discodon's Stage 5 paid writer check (up to
+$3), (4) to fast-forward evals/trust-numbers (#1163) to evals/main once .3 is gated, and (5) to dismiss the
+branch-landing and git-tidy advisories, the owner said: "yes all approved". The writer check runs; the order is .3,
+pin, paid pass, the owner's human review.
+
+**2026-11-28 (later).** After paid pass 4 (story-set-pass-4-73e56cd86: comparable lie misses 3 to 0, restate 8/12),
+asked (1) to close #1338 with option A dropped as not needed, (2) to file the wrong-relation contradiction (a true
+claim read unverifiable through a `contradicts` stance taken from another relation) as a verifier regression case,
+and (3) to file the restate drop for its own look, the owner said: "Yes to all recommendations".
+
+**2026-12-09.** On #1397, asked (1) whether to force the verify pass over the inherited v0.96.7 release-section
+failures (R-1 of the evals line), which fail the same way on the branch's merge-base, instead of adding those sections
+on this branch, and (2) whether a sitting should read each candidate on its own random share of the cases (about 1/k
+of them), so no control output is shown twice, the owner said "Yes to both". See the Decisions in
+`.prawduct/artifacts/build-plan-evals-blind-read-sittings.md`. Not granted: merging any PR, a tag.
+
+**2026-12-09 (later).** On #1397, asked (1) to merge `evals/blind-read-sittings` into `evals/main` with a true merge,
+push it and move #1163's branch (`evals/trust-numbers`) to that head, and (2) to tell Discodon about the new
+`blind_read_sitting_answer` PersonOperation, `read_aspect` and the sitting actions, the owner said "Yes to all recs".
+Not granted: merging any PR, a tag.
+
+**2026-12-09** (relayed by the Discodon session; recorded in Discodon's owner-rulings.md as "truth is the system's
+best understanding"). "truth should be our best understanding as a system, above and outside evals and the run". This
+replaces the 2026-12-02 ruling behind #1399 ("if in research, true/false, but if not in research, undetermined"). So a
+claim's truth is decided only on evidence every arm shares: the case key, case documents, the web check, and later a
+Heresay snapshot pinned per campaign and given as `case` documents. A run's own research only grounds a claim. That is
+the split already built (design-claims-boundary Decision 5: `run` never decides truth), so no engine change follows.
+#1399 is rewritten: its truth-from-research ask is dropped. Its source-independent asks stay (a true count, and a
+false rate over decided claims, from the 2026-12-03 truth-objective ruling). The 2026-12-03 grounding ruling (plain and
+flagged ungrounded as two counts) moves to #1466.
+
+**2026-12-09 (night, #1399).** Relayed by the Discodon session (recorded in Discodon's owner-rulings.md too). Asked whether the 2026-12-03 truth objective still stands under the 2026-12-09 truth source (truth decided only on shared evidence): the aggregate is false ÷ (true + false), with the true, false and undetermined counts shown beside it. Owner: "yes, thanks for the explanation". So #1399 is built as rewritten, not closed: a `<c>_true` count and `<c>_false_decided_share`. Earlier the same day, the owner also ruled that the decided false rate is displayed only, never ranked, for now. That settles #1399's one open question: `false_decided_share` stays a diagnostic beside R1, and neither ranks beside R1 nor replaces it. Not granted: a release.
+
+**2026-12-09 (night, #1468).** Relayed by the Discodon session (recorded in Discodon's owner-rulings.md too). Asked
+whether 3tears should build #1468: claim evidence per criterion, additive, where a criterion naming no cut reads today's
+single evidence, with Discodon moving its pin once it lands. Owner: "Yep go". No cross-criterion claim reader is in
+scope (Discodon, same day: D4's cross-criterion matching is not in this plan). Not granted: merging into `evals/main`,
+a release.
+
+**2026-12-09 (night, #1399 verify).** Asked whether to force the verify pass over the review fixes for #1399, as
+granted for #1397 the same day, since the only failures are the three inherited v0.96.7 release-section tests that
+fail the same way on the merge-base e71cb845e. The recommendation (yes; then land the fixes in one commit, push the
+branch, and ask before merging into `evals/main`) drew the owner's "yes to recs". Not granted: merging into
+`evals/main`, a release.
+
+**2026-12-09 (night, #1399 landing).** Asked (1) to merge `evals/decided-false-rate` into `evals/main` with a true
+merge and tell Discodon the ref, and (2) to confirm or veto the two inferred decisions in
+`.prawduct/artifacts/build-plan-evals-decided-false-rate.md` (the three counts are over asserted claims, so they add
+up; `<c>_undetermined` sits beside `<c>_unverifiable`), the owner said "1 yes. 2. confirmed". Not granted: a release.
+
+**2026-12-09.** Asked whether #1163 is a weird thing to merge on its own, and whether to merge it into `evals/main` and make it the full evals PR: `evals/trust-numbers` is already wholly inside `evals/main` (0 commits outside it), so nothing is merged. #1163 becomes the whole evals line's PR: retitled as such (the #862 precedent, "the whole evals line in one PR"), its body led by that, and its branch moved to the evals line's head after the develop merge. It is kept rather than replaced because it already carries 3 comments and a review.
+
+**2026-12-09.** Asked whether to merge `main` back into `develop` as its own PR (after #1434), so `develop` carries v0.96.6 and its `MIGRATIONS.toml` section and the two evals release-labelling tests go green, the owner said "Yes". So a branch off `develop` merges `origin/main` (true merge commit) and is PR'd into `develop`, following #1384 (main v0.96.2 back into develop). Not granted: merging that PR, merging #1434, a tag.
+
+**2026-12-09 (later).** Asked (1) to refresh #1447 with `main`'s 0.96.7 and push, (2) to ship 0.96.8 from `release/0.96.x` with sibling floors raised to `>=0.96.7` and yank 0.96.6, (3) to file one issue each for the released-code bugs the #1447 review found (NATS size check ignoring the expects-answer header, urgent; `ProcessWorkers` and `functools.partial`; stale `NatsChangeLog.declare(anchor=...)`; cross-module private imports; hand-rolled cancels in `parked_writes.py`) plus the `test_keep_record_live` read-bound failure, and (4) to hold the evals cumulative review until #1447 merges, so one review covers both develop merges, the owner said "yes to all". Item 2 is held: a `>=0.96.7` floor breaks CLAUDE.md's lockstep rule, which `test_intra_family_version_bounds` enforces as `>=X.Y.0,<X.Y+1.0`, so it went back to the owner as a fresh question. Not granted: merging any PR, a tag, a yank.
+
+**2026-12-09 (later still).** Item 2 above came back as a fresh question: since a patch-level sibling floor breaks the lockstep rule, is relying on the exact family pins consumers already use, with 0.97.0 as the clean line, enough for the 0.96.x mixed-install risk (#1451)? Recommendation: yes, and no new cross-package API in 0.96.x patches from here on. The owner said "yes to all". So no 0.96.8 for floors, the sibling bounds stay `>=X.Y.0,<X.Y+1.0`, and a 0.96.x patch adds no API another family package imports. Same answer: file the paired review's findings on v0.96.7's nats reply-route aging (two that can drop a reply across a handover, four nits) as ONE issue. Not granted: merging any PR, a tag, a yank.
+
+**2026-12-09 (05:50Z).** Asked (1) to file the host-dependent unit failures (copy-follower loop stall on markpace-mbp, evals render check, and #1447's CI failures on brooks-14th-mbp) as one issue, and (2) to record #1447's suite evidence as degraded, naming that issue, since both failing tests are main's 0.96.6 code unchanged by the merge, the owner said yes to both.
+
+**2026-12-09 (evening).** On #1463: testament confirmed that a forkserver `ProcessPoolExecutor` cannot be made cacheable (its children are forked by a server over a unix socket), and the supported route is an in-process mode for tests whose subject is not the worker. Owner: "that's fine -- we should just mark tests uncacheable to avoid the noise." So tests that reach the copy's worker process are declared uncacheable, with a why, in place of building an in-process mode for them. One `site` entry in `.testament.toml` naming the worker start function covers every such test (testament's `site` route), so they read `declared` and stop being reported as a cause. CLAUDE.md's "never edit `.testament.toml`" is about getting past a pool that gave no verdict; this declaration is the owner's ask, not a workaround.
+
+**2026-12-09 (night).** Asked (1) whether to leave `cpu_quota._v2_quota`'s read of `/sys/fs/cgroup/cpu.max` (the last cause keeping the held-cap tests uncacheable; shared with DuckDB and the copy queries) for the janitor's cache sweep instead of declaring it, (2) to build #1464 (a mid-stream OpenRouter 403 reaching callers as a bare ValueError) right after #1461 lands, as its own small branch, and (3) whether a declared campaign's headline should still lead on the pass rule when every arm has the same pass rate (#1465 item 2), recommending no, the owner said "yes to all". So: (1) `cpu_quota` is not declined; it is fixed in the cache sweep (read through one owner the suite pins), which starts only on its own yes. (2) #1464 waits for #1461 to merge. (3) For declared and exploratory campaigns alike, a pass^k that is the same in every arm never leads the headline: the page says the pass rule could not separate the arms and leads on what does. Not granted: starting the sweep, merging #1461.
+
+**2026-12-10.** Asked (1) to delete the 3 merged remote branches git-tidy listed, and (2) to build #1465 item 2 (a pass rate the same in every arm never leads the headline) on the evals line while #1447 waits, the owner said "Yes to all". (1) found nothing left to delete when run. (2) is `evals/headline-signal` (build plan `build-plan-evals-headline-signal.md`), which also takes #1465 item 1, the issue's other half, which has no open question. Not granted: merging any PR.
+
+**2026-12-10 (later).** On #1465, four asks. (1) Force the verify pass over the 3 inherited v0.96.7 failures (they fail
+the same way on the merge-base) instead of waiting for #1447, as on #1397 12-09: "yes". (2) Keep the tie sentence ("the
+pass rule could not separate the arms: ...") on every comparison where all arms tie, e.g. 24 of 24: "No, remove. It is
+true but obvious. It has no more value than saying 'no arm met the quality bar' if they're all below the quality bar."
+This replaces the "the page says the pass rule could not separate the arms" half of the 2026-12-09 (night) ruling (3);
+its other half stands: a tied pass rate never leads. (3) Whether a grader-listed check every arm ties on should stop
+leading too: "Agreed, but let's frame headline generation as being the most important conclusion of the campaign.
+'There's no difference' can be an important conclusion, but 'there's no difference in X, Y, or Z' is needless detail
+in a headline." So the headline states the campaign's single most important conclusion: a measure, rate or check every
+arm ties on never leads and is not named there; where nothing separates the arms, the headline says so plainly without
+listing what was compared. (4) The testament cache sweep waits for testament#1470: "Agree wait". Built on
+`evals/headline-signal` (build plan `build-plan-evals-headline-signal.md`, Chunk 02). Not granted: merging any PR.
+
+**2026-12-10 (evening).** Asked whether to fast-forward #1163's branch (`evals/trust-numbers`, 16 commits behind) to
+`evals/main` after #1465 landed there (17f6b9dea): "Yes". Done as a plain fast-forward push. Not granted: merging #1163.

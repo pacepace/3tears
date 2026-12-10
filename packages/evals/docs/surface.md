@@ -298,7 +298,7 @@ operator invokes the action by name; a host's code may also call the function.
 - `ops.scope_history`: One measure over time for each contestant in the scope, with its regressions flagged.
 - `ops.templates_list`: The scope's templates, each with its revision: a reset template's older revisions are archived, so the active listing shows each name once, at the revision a launch by name runs.
 
-## The action catalogue: 107 actions an agent calls
+## The action catalogue: 110 actions an agent calls
 
 `actions.eval_catalogue()` holds them; `transports.fastmcp.mount_fastmcp` serves them over MCP. An agent or
 an operator invokes each by its name, with no Python, and the action does the work.
@@ -370,7 +370,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `scope_export`: Export the scope's observations as flat rows, CSV or JSON, for analysis elsewhere.
 - `campaign_export`: Export a campaign's stored documents, its host's profile and a manifest: what a writer case is minted from.
 
-### Curate (30)
+### Curate (33)
 
 - `cases_rename`: Rename a stored case: the name the report calls it by, and nothing else about it.
 - `run_archive`: Archive a run (or restore it): out of every cohort, nothing destroyed.
@@ -384,6 +384,9 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `blind_read_create`: Draw a blind read: a campaign's judged outputs in a seeded random order, for people to answer.
 - `blind_read_sheet`: Read a blind read's sheet: the items in order, content and criteria only, for a rater to answer.
 - `blind_read_answer`: Record a person's answer to one item of a blind read, relayed by a caller the host attests.
+- `blind_read_sitting_create`: Draw a sitting: the control against each of several candidates, each case shown once.
+- `blind_read_sitting`: Read one sheet over several blind reads, interleaved, for one person to answer in one sitting.
+- `blind_read_sitting_answer`: Record a person's answer to one item of a sitting, on the read that holds it.
 - `blind_read_review`: Have a blind read's declared reviewer model answer its sheet, priced and capped, as a job.
 - `blind_read_close`: Close a blind read: its answers become ratings, and what they say of the judge is read.
 - `blind_read_get`: Read one blind read: what was drawn, who has answered how far, and once closed what it found.

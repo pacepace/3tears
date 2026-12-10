@@ -156,11 +156,44 @@ def test_moderate_evidence_switches_where_easy_and_keeps_where_hard_to_undo() ->
 
 
 def test_a_level_arm_keeps_the_control_and_never_says_there_is_not_enough_to_say() -> None:
+    """Each arm passes 5 of 10 cases: the advice keeps the control and says its action alone, since where v2 stands is
+    the tie, true but obvious; the proof under it leads on no tied reading, so it says plainly that nothing tells the
+    arms apart (owner, 2026-12-10)."""
     level = [1, 0, 0, 1, 0, 1, 1, 0, 1, 0]
     result = asyncio.run(_eval(_HALF, level, "level", question=_QUESTION).run(store=":memory:"))
-    first = result.render().splitlines()[0]
-    assert first == "level: Advice: keep v1. v2 is level with it."
+    first, second = result.render().splitlines()[:2]
+    assert first == "level: Advice: keep v1."
+    assert second == "level: The evidence cannot tell v2 and v1 apart on any reading the question asks."
     assert "not enough" not in result.render()
+
+
+def test_a_tied_first_grader_still_gives_the_advice_while_the_lead_moves_on() -> None:
+    """The advice reads the reading fixed in advance, the first grader listed, whatever the lead passes over: every arm
+    ties on it, so the advice keeps v1, its action alone, while the lead moves on to the later grader v2 wins on every
+    case. Moving the advice there after seeing the tie would pick its reading off the data, which its promise (switch
+    at most one time in three on an arm that is not better) rules out."""
+    cases = [{"id": f"c{index:02d}", "a": index % 2} for index in range(20)]
+
+    def v1(case: dict[str, Any]) -> dict[str, int]:
+        return {"first": int(case["a"]), "right": 0}
+
+    def v2(case: dict[str, Any]) -> dict[str, int]:
+        return {"first": int(case["a"]), "right": 1}
+
+    def passed(case: dict[str, Any], out: dict[str, int]) -> bool:
+        return out["first"] == 1
+
+    def right(case: dict[str, Any], out: dict[str, int]) -> bool:
+        return out["right"] == 1
+
+    result = asyncio.run(
+        Eval(cases, {"v1": v1, "v2": v2}, [passed, right], k=1, name="fixed", question=_QUESTION).run(store=":memory:")
+    )
+    first, second = result.render().splitlines()[:2]
+
+    assert first == "fixed: Advice: keep v1."
+    assert second.startswith("fixed: Right score: v2 ahead of v1")
+    assert [row["advice"] for row in result.contrasts("right")] == [None], "the later grader is never advised on"
 
 
 def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() -> None:
@@ -168,9 +201,11 @@ def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() ->
     result = asyncio.run(
         _eval(same, same, "gate", question="Is v2 no worse than v1?", margin=0.05).run(store=":memory:")
     )
-    assert result.render().splitlines()[0] == (
-        "gate: Advice: switch to v2. At worst it is 10 points behind v1, past the 5 points you allow."
-    )
+    first, second = result.render().splitlines()[:2]
+    assert first == "gate: Advice: switch to v2. At worst it is 10 points behind v1, past the 5 points you allow."
+    # The arms read alike on the measure the bet reads, and the margin settles nothing: a switch the bet advises is
+    # no proof, so the line after the advice says the evidence cannot tell them apart, never that one leads.
+    assert second == "gate: The evidence cannot tell v2 and v1 apart on any reading the question asks."
 
 
 def test_the_gate_stays_on_the_proof_whatever_the_advice_says() -> None:

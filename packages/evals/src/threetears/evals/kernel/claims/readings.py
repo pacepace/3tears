@@ -82,6 +82,7 @@ _TRUTH = (
 _TALLIED = "every cell the criterion graded, not lost"
 _WITH_UNITS = "cells with at least one unit, not lost; a claim in a segment outside every unit counts in no unit"
 _WITH_ASSERTED = "cells with at least one asserted world claim, not lost"
+_COUNTED_TRUE = f"{_TALLIED}, whose tally counts the true claims (a tally stored before it did carries neither count)"
 _ASSERTED = (
     "an asserted claim is a world claim the text neither hedges nor attributes to another party (a statement it backs "
     "with a source is asserted); a restatement counts as heard, with its original's verdict"
@@ -152,6 +153,37 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             formula="asserted world claims contradicted / asserted world claims",
             population=_WITH_ASSERTED,
             evidence=f"{_TRUTH}; {_ASSERTED}",
+        ),
+        "true": _ClaimReadingSpec(
+            "True claims",
+            None,
+            share=False,
+            formula="asserted world claims supported or confirmed by the web",
+            population=_COUNTED_TRUE,
+            evidence=f"{_TRUTH}; {_ASSERTED}. With the false and undetermined claims it adds up to the asserted ones. "
+            "A grade stored before conflicts were asked again reads a conflict supported, so counts it here",
+        ),
+        "undetermined": _ClaimReadingSpec(
+            "Undetermined claims",
+            None,
+            share=False,
+            formula="asserted world claims neither true nor false",
+            population=_COUNTED_TRUE,
+            evidence="asserted world claims no case evidence covered and no web check settled, and those whose case "
+            f"evidence both supports and contradicts them (a grade stored before conflicts were asked again reads "
+            f"those supported); {_ASSERTED}. Unlike the unverifiable claims, it counts no hedged or attributed claim",
+        ),
+        "false_decided_share": _ClaimReadingSpec(
+            "False share of decided claims",
+            None,
+            share=True,
+            formula="asserted world claims contradicted / asserted world claims true or contradicted",
+            population="cells with at least one asserted world claim read true or false, not lost, whose tally counts "
+            "the true ones",
+            evidence=f"{_TRUTH}; {_ASSERTED}. An undetermined claim is in neither part, so an arm that strays where "
+            "the shared evidence cannot reach neither gains nor loses by it, as it gains in the false share of "
+            "asserted claims. It is one cell's share, so a mean of it weighs each cell alike; the share over all of "
+            "an arm's decided claims is its false claims over its true and false ones",
         ),
         "claims": _ClaimReadingSpec(
             "World claims",
@@ -318,6 +350,9 @@ def claim_readings(
             f"claim criterion {criterion!r} is read as grounded={grounded}, and its tally records grounded={tally.grounded}"
         )
     count = _summed(tally.by_judge)
+    # A tally stored before the true count existed lacks it, and nothing else stored gives it.
+    true = tally.asserted_true
+    decided = (true or 0) + count.asserted_contradicted
     values: dict[str, float | None] = {
         "false_per_unit": _ratio(count.asserted_contradicted, tally.units),
         "false_unit_share": _ratio(tally.units_with_false, tally.units),
@@ -330,6 +365,9 @@ def claim_readings(
         "false_hedged": count.hedged_contradicted,
         "false_attributed": count.attributed_contradicted,
         "false_share": _ratio(count.asserted_contradicted, count.asserted),
+        "true": true,
+        "undetermined": None if true is None else count.asserted - true - count.asserted_contradicted,
+        "false_decided_share": None if true is None else _ratio(count.asserted_contradicted, decided),
         "claims": count.claims,
         "units": tally.units,
         "hedged_share": _ratio(count.hedged, count.claims),
@@ -749,7 +787,7 @@ def claim_tally(
     groups: dict[tuple[object, ...], list[GradedClaim]] = {}
     calls: dict[tuple[object, ...], ClaimCall] = {}
     units_with_false: set[int] = set()
-    session = 0
+    session = true = 0
     for place, claim in enumerate(grade.claims):
         if claim.segment >= len(evidence.segments):
             raise ValueError(
@@ -791,6 +829,7 @@ def claim_tally(
             raise ValueError(f"world claim {place} names no call that decided it")
         if claim.verdict == "contradicted" and _asserted(claim) and unit is not None:
             units_with_false.add(unit)
+        true += _asserted(claim) and claim.verdict in ("supported", "true_ungrounded")
         call = grade.calls[claim.decided_by]
         key = (
             call.served_model,
@@ -811,6 +850,7 @@ def claim_tally(
         ground_loss=ground_loss,
         web_loss=grade.web_loss,
         web_replayed=grade.web_replayed,
+        asserted_true=true,
     )
 
 

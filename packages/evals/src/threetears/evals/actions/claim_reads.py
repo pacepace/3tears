@@ -17,7 +17,7 @@ from pydantic import Field
 
 from threetears.evals.actions import render
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
-from threetears.evals.actions.params import CampaignId
+from threetears.evals.actions.params import CampaignId, ReadAspect
 from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
 from threetears.evals.kernel.claims.grading import grade_tally
@@ -69,6 +69,7 @@ class ClaimReadCreateParams(EvalBaseModel):
         list[str] | None,
         Field(description="Runs, by id, as runs_list names them; every one in the caller's scope."),
     ] = None
+    read_aspect: Annotated[str | None, get_args(ReadAspect)[1]] = None
     questions: Annotated[
         list[ClaimQuestion] | None,
         Field(
@@ -149,6 +150,7 @@ async def _create(host: OpsHost, caller: Caller, params: ClaimReadCreateParams) 
             criterion=params.claim_criterion,
             campaign_id=params.campaign_id,
             run_ids=params.run_ids,
+            aspect=params.read_aspect,
             questions=params.questions,
             stratify_by=params.stratify_by,
             planned_items=params.claim_items,
@@ -350,7 +352,7 @@ def claim_read_actions(workflow: str) -> tuple[Action, ...]:
             render=render.render_model,
             example={"claim_criterion": "answers.claims", "campaign_id": "0193a1b2-campaign", "claim_items": 200},
             detail=(
-                "Over a campaign's runs or named runs, one arm per variant key. Each stratum of the grader's answer "
+                "Over a campaign's runs (or one aspect's, read_aspect) or named runs, one arm per variant key. Each stratum of the grader's answer "
                 "is drawn at its planned rate, at most two claims a cell. There is no seed: it is derived from the "
                 "claims, the stratifier, the questions and how many reads were drawn over them before, which "
                 "earlier_reads states."

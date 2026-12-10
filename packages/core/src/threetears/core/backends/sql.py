@@ -8,7 +8,7 @@ Implements **both** L3-tier protocols:
 - :class:`~threetears.core.backends.protocol.DurableStore` — the structured ops, by
   *generating* parameterized SQL (``fetch_one`` → SELECT, ``upsert`` →
   INSERT…ON CONFLICT, ``delete`` → DELETE, ``scan`` → SELECT…WHERE). This is the
-  reference SQL implementation of the same structured contract a ``GitL3Backend``
+  reference SQL implementation of the same structured contract the git store (``GitDurableStore``)
   satisfies with file read/write/delete + commit.
 
 **Schema awareness.** A :class:`~threetears.core.collections.schema_backed.SchemaBackedCollection`
@@ -71,7 +71,7 @@ from threetears.core.backends.protocol import (
     parse_rowcount,
 )
 from threetears.core.declared import whole_read
-from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
+from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, emptied_in_turns, stepped
 from threetears.core.ddl.ddl_lock import database_ddl_lock
 from threetears.core.ddl.row_epoch import (
     EPOCH_COLUMN,
@@ -1100,7 +1100,14 @@ def _key_led_groups(
             token = json.dumps(list(fixed), default=schema_sql.json_default, sort_keys=True)
             groups.setdefault(token, (fixed, []))[1].append(key[index])
         if best is None or len(groups) < len(best[1]):
+            if best is not None and turns is not None:
+                emptied_in_turns([best[1]], turns)
             best = (index, list(groups.values()))
+        if turns is not None:
+            # the column's grouping let go of a slice at a time: its texts (and, for a column not kept, its groups)
+            # are this pass's alone, and dropped whole at the next column 33,786 keys' held the loop 6 ms on a busy
+            # host (2026-12-02)
+            emptied_in_turns([groups], turns)
     if best is None:
         raise ValueError(f"{schema.name}: no key column of {schema.pk_columns} has an array form to delete by")
     return best
@@ -2929,22 +2936,12 @@ class SqlL3Backend:
           ``build_insert_sql``. Unchanged, and still what ``cas=None`` selects on
           every schema that has not opted in.
 
-        ``cas_null_safe`` is read through ``getattr`` because this module reads the
-        schema duck-typed (see the ``schema_sql`` module docstring); a non-
-        ``TableSchema`` descriptor without the attribute keeps the old behaviour.
+        The choice is :func:`~threetears.core.backends.schema_sql.build_upsert_statement`'s, the one rule
+        every SQL store (this one and the SQLite store) writes by.
         """
-        cas_declared = schema.cas_column is not None and schema.on_conflict == "update"
-        fenced = cas_declared and cas is not None
-        if fenced:
-            assert cas is not None  # narrow: fenced
-            sql = schema_sql.build_cas_update_sql(schema, data)
-            params = schema_sql.build_cas_params(schema, data, cas)
-        elif cas_declared and getattr(schema, "cas_null_safe", False):
-            sql = schema_sql.build_cas_upsert_sql(schema, data)
-            params = schema_sql.build_cas_upsert_params(schema, data, cas)
-        else:
-            sql = schema_sql.build_insert_sql(schema, data)
-            params = schema_sql.build_insert_params(schema, data)
+        sql, params = schema_sql.build_upsert_statement(schema, data, cas)
+        # the fenced UPDATE is the shape build_upsert_statement picks for a declared fence with a value read
+        fenced = schema.cas_column is not None and schema.on_conflict == "update" and cas is not None
         return await self._write_noting_moves(schema, data, sql, params, fenced=fenced, conn=conn)
 
     async def _write_noting_moves(

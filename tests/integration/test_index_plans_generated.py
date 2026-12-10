@@ -40,6 +40,48 @@ async def test_idx_audit_events_type(engine_conn: Any) -> None:
     assert plan_uses_index(plan, "idx_audit_events_type"), json.dumps(plan.plan)
 
 
+async def test_idx_conv_request_deliveries_claimed(engine_conn: Any) -> None:
+    """Flips if packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.claims_of's read stops reading idx_conv_request_deliveries_claimed."""
+    plan = await explain_index_read(engine_conn, _ENTRIES["idx_conv_request_deliveries_claimed"])
+    assert plan_uses_index(plan, "idx_conv_request_deliveries_claimed"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_request_deliveries_pending(engine_conn: Any) -> None:
+    """Flips if packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.pending_deliveries's read stops reading idx_conv_request_deliveries_pending."""
+    plan = await explain_index_read(engine_conn, _ENTRIES["idx_conv_request_deliveries_pending"])
+    assert plan_uses_index(plan, "idx_conv_request_deliveries_pending"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_request_deliveries_unread(engine_conn: Any) -> None:
+    """Flips if packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.unread_deliveries's read stops reading idx_conv_request_deliveries_unread."""
+    plan = await explain_index_read(engine_conn, _ENTRIES["idx_conv_request_deliveries_unread"])
+    assert plan_uses_index(plan, "idx_conv_request_deliveries_unread"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_requests_addressed(engine_conn: Any) -> None:
+    """Flips if packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.addressed_to; packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests's read stops reading idx_conv_requests_addressed."""
+    plan = await explain_index_read(engine_conn, _ENTRIES["idx_conv_requests_addressed"])
+    assert plan_uses_index(plan, "idx_conv_requests_addressed"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_requests_due(engine_conn: Any) -> None:
+    """Flips if packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.due's read stops reading idx_conv_requests_due."""
+    plan = await explain_index_read(engine_conn, _ENTRIES["idx_conv_requests_due"])
+    assert plan_uses_index(plan, "idx_conv_requests_due"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_requests_open(engine_conn: Any) -> None:
+    """Flips if packages/conversations/src/threetears/conversations/requests/collections.py::CollectionRequestStore.open_requests's read stops reading idx_conv_requests_open."""
+    plan = await explain_index_read(engine_conn, _ENTRIES["idx_conv_requests_open"])
+    assert plan_uses_index(plan, "idx_conv_requests_open"), json.dumps(plan.plan)
+
+
+async def test_idx_conv_waiting_messages_order(engine_conn: Any) -> None:
+    """Flips if packages/conversations/src/threetears/conversations/turnline/collections.py::WaitingMessagesCollection.read_conversation's read stops reading idx_conv_waiting_messages_order."""
+    plan = await explain_index_read(engine_conn, _ENTRIES["idx_conv_waiting_messages_order"])
+    assert plan_uses_index(plan, "idx_conv_waiting_messages_order"), json.dumps(plan.plan)
+
+
 async def test_idx_folders_user(engine_conn: Any) -> None:
     """Flips if packages/conversations/src/threetears/conversations/folder_collection.py::FolderCollection.find_by_user's read stops reading idx_folders_user."""
     plan = await explain_index_read(engine_conn, _ENTRIES["idx_folders_user"])

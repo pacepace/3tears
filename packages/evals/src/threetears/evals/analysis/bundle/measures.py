@@ -44,6 +44,7 @@ from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
     CONFUSION_CELL_MEASURE,
     MATCH_MEASURE,
+    ENGINE_FAMILIES,
     AttributionScope,
     ClassifierStatistic,
     MeasurePopulation,
@@ -777,9 +778,26 @@ class _Slot(NamedTuple):
     unit: str
     #: What a surface does with it when the result is in its population.
     verdict: _Verdict
-    #: How its value contradicts its descriptor's data type (:func:`measure_value_misfit`); None for a value that fits
-    #: or a leaf left unreported for another reason.
-    misfit: str | None
+    #: Why it is dropped, where the drop is named with its reason: how its value contradicts its descriptor's data type
+    #: (:func:`measure_value_misfit`), or that a host's judge grades it (:data:`_JUDGED_HOST_DROP`). None for a leaf
+    #: that pools, or one left unreported or quiet for another reason.
+    reason: str | None
+
+
+#: The reason a measure in a host's judge-graded family is dropped, as its unreported-observation entry names it.
+_JUDGED_HOST_DROP = "a judge-graded host measure: only an engine claim criterion or rubric dim ranks"
+
+
+def _judged_host_measure(descriptor: MetricDescriptor, measures: MeasureRegistry) -> bool:
+    """Whether a measure is in a family the host declared, and declared judge-graded.
+
+    The engine's own judged families (``rubric``, ``dual_axis``, ``claims``, ``composite``) are not: each ranks, or is
+    built, on its own surface, so leaving them off this one drops nothing.
+    """
+    if descriptor.family is None or descriptor.family in ENGINE_FAMILIES:
+        return False
+    declared = measures.family(descriptor.family)
+    return declared is not None and declared.graded_by == "judge"
 
 
 def _verdict(
@@ -795,15 +813,22 @@ def _verdict(
     drop is named with its reason (``MeasureCollection.unreported_observations``), never coerced. The check runs on a
     reportable measure only, so a measure declaring no data type is quiet here whatever its value; the runner refuses
     text or a ``bool`` under one where the result is written.
+
+    A number in a family the HOST declared judge-graded is dropped with its reason named too: the host registered it
+    and the results carry it, so silence would read as nothing measured, when the bundle in fact declined to rank a
+    judge's number (a judge-derived reading ranks only through the engine's claim criterion or a rubric dim). Its text
+    (a rationale, a label) stays quiet, as an undescribed string does: it could never have ranked.
     """
     if not _is_reportable(descriptor, measures):
+        if _judged_host_measure(descriptor, measures) and not isinstance(value, str):
+            return "unreported", _JUDGED_HOST_DROP
         # An undescribed NUMBER from a telemetry source is the loss worth reporting: a
         # measurement the code emits that the registry cannot explain. Three things stay
         # quiet, each for its own reason — an undescribed string (almost always an
         # identifier: a trace id, a role, a price source), a measure a deliberate filter
-        # excluded (a directionless count, a judged family), and anything from the
-        # result's lineage fields, where "undescribed" means "not a measure" rather than
-        # "a measure nobody described".
+        # excluded (a directionless count, or one of the engine's judged families, which
+        # rank on the judged namespace), and anything from the result's lineage fields,
+        # where "undescribed" means "not a measure" rather than "a measure nobody described".
         if report_gaps and descriptor.family is None and not isinstance(value, str):
             return "unreported", None
         return "quiet", None
@@ -900,7 +925,7 @@ class _WalkMemo:
     def slot_id(self, slot: _Slot) -> int:
         """``slot``'s index in :attr:`slots`, interned on first sight."""
         # The descriptor by identity: it is held in `slots`, so its id is not reused while the memo lives.
-        key = (slot.source, slot.name, id(slot.descriptor), slot.carrier, slot.unit, slot.verdict, slot.misfit)
+        key = (slot.source, slot.name, id(slot.descriptor), slot.carrier, slot.unit, slot.verdict, slot.reason)
         found = self._slot_ids.get(key)
         if found is None:
             found = len(self.slots)
@@ -964,8 +989,8 @@ def walk_leaves(result: ResultView, describe: Describer) -> Iterator[tuple[_Slot
     )
     for report_gaps, leaves in outer:
         for name, value, descriptor in leaves:
-            verdict, misfit = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
-            yield _Slot("outer", name, descriptor, None, PER_RESULT, verdict, misfit), value
+            verdict, reason = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
+            yield _Slot("outer", name, descriptor, None, PER_RESULT, verdict, reason), value
     inner: tuple[tuple[_LeafSource, Iterable[tuple[str, float | str, bool, str, str]]], ...] = (
         ("carrier", chain(_carrier_leaves(result, describe=describe), _derived_leaves(result))),
         ("verdict", chain(_goal_check_leaves(result), _accuracy_leaves(result))),
@@ -973,8 +998,8 @@ def walk_leaves(result: ResultView, describe: Describer) -> Iterator[tuple[_Slot
     for source, carried in inner:
         for name, value, report_gaps, carrier, unit in carried:
             descriptor = describe(name)
-            verdict, misfit = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
-            yield _Slot(source, name, descriptor, carrier, unit, verdict, misfit), value
+            verdict, reason = _verdict(descriptor, value, report_gaps=report_gaps, measures=measures)
+            yield _Slot(source, name, descriptor, carrier, unit, verdict, reason), value
 
 
 def _result_walks(results: Iterable[ResultView], measures: MeasureRegistry) -> Iterator[tuple[_WalkMemo, _CompactWalk]]:
@@ -1000,10 +1025,11 @@ class _MeasurePool(NamedTuple):
     units: dict[str, str]
     #: Names the walk reached but could not pool: undescribed numbers, ambiguous carriers.
     unreported: set[str]
-    #: One entry per measure and reason for values whose type contradicts their descriptor, each dropped: the name with
-    #: its reason in parentheses, the form ``unreported_observations`` reads. Named even where the measure pooled other
-    #: values, since the dropped ones are still missing from its statistics.
-    misfits: set[str]
+    #: One entry per measure and reason for values dropped with a named reason — a type that contradicts the descriptor,
+    #: or a host's judge-graded family: the name with its reason in parentheses, the form ``unreported_observations``
+    #: reads. Named even where the measure pooled other values, since the dropped ones are still missing from its
+    #: statistics.
+    named_drops: set[str]
 
 
 def measure_collection(
@@ -1038,7 +1064,7 @@ def pool_measures(
     outer: dict[str, PooledMeasure] = {}
     inner: dict[str, PooledMeasure] = {}
     unreported: set[str] = set()
-    misfits: set[str] = set()
+    named_drops: set[str] = set()
     carriers_by_name: dict[str, set[str]] = {}
     inner_units: dict[str, str] = {}
 
@@ -1049,7 +1075,7 @@ def pool_measures(
         members = walk.members
         values = iter(walk.values)
         for slot_id in walk.slots:
-            source, name, descriptor, carrier, unit, verdict, misfit = slots[slot_id]
+            source, name, descriptor, carrier, unit, verdict, reason = slots[slot_id]
             # A value is held for every leaf a surface can pool, so it is read off in step whether or not this one does.
             value = next(values) if verdict == "pooled" else None
             # Outside its population before anything else: a faulted result is not an observation of a
@@ -1064,8 +1090,8 @@ def pool_measures(
                     )
                     pooled_values.append(value)
                     cases.append(case_id)
-                elif misfit is not None:
-                    misfits.add(f"{name} ({misfit}; dropped, not pooled)")
+                elif reason is not None:
+                    named_drops.add(f"{name} ({reason}; dropped, not pooled)")
                 elif verdict == "unreported":
                     unreported.add(name)
             if source != "outer":
@@ -1094,7 +1120,7 @@ def pool_measures(
     # under it. Names dropped along the way (unreportable, ambiguous) are excluded, so the
     # map is exactly the collection's own vocabulary.
     units = {**inner_units, **dict.fromkeys(outer, PER_RESULT)}
-    return _MeasurePool(pooled, {name: units[name] for name in pooled}, unreported, misfits)
+    return _MeasurePool(pooled, {name: units[name] for name in pooled}, unreported, named_drops)
 
 
 def _summarised_by_mean(descriptor: MetricDescriptor) -> bool:
@@ -1231,7 +1257,7 @@ def collect_measures(
         absent_scopes=[scope for scope in _ATTRIBUTION_SCOPES if scope not in present],
         unreported_observations=sorted(
             (pool.unreported - set(pooled))
-            | pool.misfits
+            | pool.named_drops
             | set(_withheld_derived(results, pooled))
             | set(_undeclarable_host_entries(results))
         ),

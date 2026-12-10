@@ -168,6 +168,11 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             # position is unchanged.
             Column("parent_type", STRING_TYPE, nullable=True),
             Column("parent_id", UUID_TYPE, nullable=True),
+            # v016: the yolo switch -- who turned it on (an address) and
+            # when; both NULL (off) or both set (the v016 CHECK). declared
+            # last so every earlier bind position is unchanged.
+            Column("yolo_by", STRING_TYPE, nullable=True),
+            Column("yolo_since", DATETIMETZ_TYPE, nullable=True),
         ],
         cas_column="date_updated",
         indexes=(

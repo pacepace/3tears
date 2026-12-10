@@ -64,10 +64,11 @@ from threetears.core.backends.git.errors import (
     DivergedError,
     GitStoreError,
     HandEditPendingError,
+    NewerLayoutFormatError,
     NotTheWriterError,
 )
 from threetears.core.backends.git.git import Author, CommitEntry, FileChange, Git, GitError
-from threetears.core.backends.git.layout import Layout, locate
+from threetears.core.backends.git.layout import FormatMigration, FormatVersioned, Layout, locate
 from threetears.core.backends.git.tail import PendingTail
 from threetears.core.backends.git.wire import (
     ForwardedRequest,
@@ -102,6 +103,9 @@ __all__ = [
 ]
 
 log = get_logger(__name__)
+
+#: the file, relative to the root, that records the layout format the repository's files are written in
+_FORMAT_FILE: Final = ".threetears/layout-format"
 
 _T = TypeVar("_T")
 
@@ -464,6 +468,8 @@ class GitRepo:
         self._last_push_error: str | None = None
         self._last_push_at: datetime | None = None
         self._opened = False
+        #: set while the repository records a newer layout format than this layout reads: every read refuses
+        self._newer_format: NewerLayoutFormatError | None = None
         self._log = {"key": config.key, "branch": config.branch}
         self._tails: Mapping[str | None, PendingTail] = frozen()
         #: each tail's files written and not yet committed; per tail folder, replaced whole on the loop
@@ -486,6 +492,7 @@ class GitRepo:
         if self._opened:
             return
         await asyncio.to_thread(self._ensure_checkout)
+        await asyncio.to_thread(self._format_gate)
         self._seen_head = await asyncio.to_thread(self._recorded_head)
         self._opened = True
         if self._nats is None:
@@ -738,7 +745,141 @@ class GitRepo:
                 ahead, _ = await asyncio.to_thread(self.git.ahead_behind, self.config.branch)
                 if ahead:
                     await self._push_locked(explicit=False)
+            # the lease is held but the process is not the writer yet (it is once takeover returns), so the
+            # migration commits as the rest of takeover writes: under this lock, with no writer check
+            await self._migrate_format()
         log.info("git_store.takeover: the working tree is current", extra={"extra_data": self._log})
+
+    def _format_of_layout(self) -> tuple[int, FormatMigration | None]:
+        """the format this repository's layout writes, and its migration: ``(0, None)`` for a layout naming none.
+
+        :return: the declared version and the migration
+        :rtype: tuple[int, FormatMigration | None]
+        """
+        layout = self.layout
+        if isinstance(layout, FormatVersioned):
+            return int(layout.format_version), layout.migrate_format
+        return 0, None
+
+    def _stored_format(self) -> int | None:
+        """the layout format the working tree records (``.threetears/layout-format``); ``None`` when it records none.
+
+        :return: the version, or ``None``
+        :rtype: int | None
+        :raises GitStoreError: when the file holds something that is not a version
+        """
+        path = self.config.work_tree / _FORMAT_FILE
+        if not path.is_file():
+            return None
+        text = path.read_text().strip()
+        if not (text.isascii() and text.isdigit()):
+            raise GitStoreError(f"{_FORMAT_FILE} in {self.config.key!r} holds {text!r}, not a format version")
+        return int(text)
+
+    def _format_gate(self) -> None:
+        """refuse a working tree written under a newer layout format than this layout reads. BLOCKING.
+
+        Run wherever the working tree may have moved to commits this process did not write: when it opens, after
+        every HEAD move it notices (a follower's fast-forward, a takeover's catch-up, a hand commit), and before a
+        migration. While the tree records a newer format every read refuses; a later move back to a format this
+        layout reads lets reads through again.
+
+        :return: None
+        :rtype: None
+        :raises NewerLayoutFormatError: when the tree records a newer format
+        """
+        declared, _ = self._format_of_layout()
+        stored = self._stored_format()
+        if stored is None or stored <= declared:
+            if self._newer_format is not None:
+                log.info(
+                    "git_store.format.readable: the repository is at a format this layout reads again",
+                    extra={"extra_data": {**self._log, "stored": stored, "declared": declared}},
+                )
+            self._newer_format = None
+            return
+        refusal = NewerLayoutFormatError(self.config.key, stored, declared)
+        if self._newer_format is None:
+            log.error(
+                "git_store.format.newer: the repository was migrated to a newer layout format; this process "
+                "refuses every read and write of it until a release that reads that format runs",
+                extra={"extra_data": {**self._log, "stored": stored, "declared": declared}},
+            )
+        self._newer_format = refusal
+        raise refusal
+
+    def _refuse_reads_of_a_newer_format(self) -> None:
+        """refuse a read, or a change built under this layout, while the working tree records a newer layout format.
+
+        :return: None
+        :rtype: None
+        :raises NewerLayoutFormatError: when it does
+        """
+        if self._newer_format is not None:
+            raise self._newer_format
+
+    def _holds_rows(self, head: str | None) -> bool:
+        """whether the repository holds any row at ``head``. BLOCKING.
+
+        :param head: the commit
+        :ptype head: str | None
+        :return: whether a file there is a row of the layout
+        :rtype: bool
+        """
+        if head is None:
+            return False
+        layout = self.layout
+        for change in self.git.changed(None, head):
+            if change.path == _FORMAT_FILE:
+                continue
+            path = PurePosixPath(change.path)
+            data = self.git.show(head, change.path) if layout.reads_content else None
+            if layout.identify(path, data) is not None:
+                return True
+        return False
+
+    async def _migrate_format(self) -> None:
+        """on taking the writer's role, bring a repository recorded under an older layout format to this layout's,
+        with its ``migrate_format``, as ONE commit that also records the new version. Called under the lock, from
+        takeover: the lease is held, and the commit is made as takeover's other writes are, with no writer check.
+
+        A repository that holds no row and records no format is new: it is stamped with this layout's format, with
+        no migration (there is nothing to migrate). A repository at a newer format is refused.
+
+        :return: None
+        :rtype: None
+        :raises NewerLayoutFormatError: when the repository records a newer format
+        :raises GitStoreError: when the format is older and the layout has no ``migrate_format``
+        """
+        await asyncio.to_thread(self._format_gate)
+        declared, migrate = self._format_of_layout()
+        recorded = await asyncio.to_thread(self._stored_format)
+        stored = 0 if recorded is None else recorded
+        if stored >= declared:
+            return
+        head = await asyncio.to_thread(self.git.head)
+        if recorded is None and not await asyncio.to_thread(self._holds_rows, head):
+            files: dict[str, bytes | None] = {}
+            why = f"layout format {declared} (a new repository)"
+        elif migrate is None:
+            log.error(
+                "git_store.format.unmigrated: the repository is at an older layout format and the layout has no "
+                "migrate_format",
+                extra={"extra_data": {**self._log, "stored": stored, "declared": declared}},
+            )
+            raise GitStoreError(
+                f"repository {self.config.key!r} is at layout format {stored}; this layout writes format {declared} "
+                f"and has no migrate_format to bring it there"
+            )
+        else:
+            files = dict(await migrate(self, stored))
+            why = f"layout format {stored} -> {declared}"
+        files[_FORMAT_FILE] = f"{declared}\n".encode()
+        result = await self._commit_files_locked(files, why, self.config.committer, None, takeover=True)
+        log.info(
+            "git_store.format: the repository was brought to its layout's format",
+            extra={"extra_data": {**self._log, "from": stored, "to": declared, "sha": result.sha}},
+        )
 
     async def _catch_up_with_origin(self) -> None:
         """fetch origin and fast-forward to it when this branch is only behind; never merge or force.
@@ -1167,6 +1308,8 @@ class GitRepo:
         :raises ChangeConflictError: when a row changed since it was read; nothing was written
         :raises HandEditPendingError: when a file to write has an uncommitted hand edit
         :raises NotTheWriterError: when no writer could take the change
+        :raises ForwardTooLargeError: on a process that is not the writer, when the changes are over the broker's
+            ``max_payload`` as one request; nothing was sent
         """
         full = _message_with_trailers(message, trailers)
         request = ForwardedRequest(op="commit", changes=tuple(changes), message=full, author=author, date=date)
@@ -1177,6 +1320,13 @@ class GitRepo:
     ) -> CommitResult:
         """commit files someone edited by hand, so the change counts and every cache drops the old rows.
 
+        Each adopted row file of a table with a version column gets a new version (now, or just past the one HEAD
+        holds), so a copy loaded before the edit fails its compare-and-swap. The file is decoded and written again
+        through the layout's codec to stamp it, in the working tree, before the commit: what the person wrote is
+        kept, its formatting is the codec's (a JSON row comes back in the codec's indentation and spacing). Should
+        the commit then fail, the rewritten file stays, uncommitted; the next ``commit_paths`` versions it again. A
+        row file the codec cannot read refuses the whole call, naming the file, and nothing is committed.
+
         :param paths: the files, relative to the root; ``None`` for every changed file
         :ptype paths: Sequence[str] | None
         :param message: the commit message
@@ -1186,6 +1336,7 @@ class GitRepo:
         :return: the commit; ``sha`` is ``None`` when none of the files differed from HEAD
         :rtype: CommitResult
         :raises ValueError: for a path outside the working tree
+        :raises GitStoreError: when a hand-edited row file cannot be read by its layout's codec (named)
         :raises NotTheWriterError: when no writer could take it
         """
         checked = None if paths is None else tuple(_checked_paths(paths))
@@ -1202,11 +1353,16 @@ class GitRepo:
         base: str | None = None,
         moves: Mapping[str, str] | None = None,
     ) -> CommitResult:
-        """write these files' bytes (``None`` removes one) and commit them as one commit, on the writer.
+        """write these files (``None`` removes one) and commit them as one commit, on the writer.
 
         For files that aren't rows (a log, a note) and for a hand edit made on a clone of its own: that
         clone can't commit for itself (its commit would race the writer's pushes), so it sends the bytes.
         Rows among the files are reported like any commit's, so every cache drops them.
+
+        A file that isn't a row is committed with the bytes sent. A row file of a table with a version column is a
+        hand edit adopted: it gets a new version (now, or just past the one HEAD holds) and is written through the
+        layout's codec, so the committed bytes are the codec's encoding of the row sent, not the bytes sent. A moved
+        file keeps its version and its bytes. A row file the codec cannot read refuses the whole call, naming it.
 
         ``moves`` renames files in the same commit: each new path gets the old one's bytes as the writer's tree
         holds them, saved edits of a pending tail included (they ride along, with the tail's trailer), and the old
@@ -1226,7 +1382,8 @@ class GitRepo:
         :return: the commit; ``sha`` is ``None`` when every file already had those bytes
         :rtype: CommitResult
         :raises ValueError: for a path outside the working tree, or a move that also appears in ``files``
-        :raises GitStoreError: for a move from a file that isn't there, or onto one that is
+        :raises GitStoreError: for a move from a file that isn't there, or onto one that is, or a row file its
+            layout's codec cannot read (named); nothing was written
         :raises FileConflictError: when a file changed since ``base``; nothing was written
         :raises HandEditPendingError: when the writer's tree has an uncommitted edit of one of them
         :raises NotTheWriterError: when no writer could take it
@@ -1328,7 +1485,13 @@ class GitRepo:
         :return: the result
         :rtype: CommitResult
         :raises NotTheWriterError: when no process is the writer and this one could not become it
+        :raises ForwardTooLargeError: when the request is over the broker's ``max_payload``; nothing was sent
+        :raises NewerLayoutFormatError: while this clone has met a newer layout format: its rows are built under the
+            older layout, so neither it nor the writer commits them (a pull is let through: following origin is how a
+            repository back at a format this layout reads is met again)
         """
+        if request.op != "pull":
+            self._refuse_reads_of_a_newer_format()
         if self.is_writer:
             return await local()
         assert self._role is not None  # is_writer is True without a role
@@ -1362,7 +1525,9 @@ class GitRepo:
         :ptype pk: Mapping[str, Any]
         :return: the row, or ``None``
         :rtype: dict[str, Any] | None
+        :raises NewerLayoutFormatError: while the repository records a newer layout format
         """
+        self._refuse_reads_of_a_newer_format()
         root = self.config.work_tree
         path = locate(self.layout, root, table, pk)
         if path is None:
@@ -1381,7 +1546,9 @@ class GitRepo:
         :ptype filters: Mapping[str, Any] | None
         :return: the rows, in path order
         :rtype: list[dict[str, Any]]
+        :raises NewerLayoutFormatError: while the repository records a newer layout format
         """
+        self._refuse_reads_of_a_newer_format()
         layout = self.layout
         root = self.config.work_tree
         wanted = dict(filters or {})
@@ -1456,6 +1623,7 @@ class GitRepo:
         :return: the row, or ``None``
         :rtype: dict[str, Any] | None
         """
+        self._refuse_reads_of_a_newer_format()
         if self._reads_from_writer():
             rows = await self._read_via_writer("fetch", table, pk)
             if rows is not None:
@@ -1472,6 +1640,7 @@ class GitRepo:
         :return: the rows
         :rtype: list[dict[str, Any]]
         """
+        self._refuse_reads_of_a_newer_format()
         if self._reads_from_writer():
             rows = await self._read_via_writer("scan", table, filters)
             if rows is not None:
@@ -1667,7 +1836,14 @@ class GitRepo:
         return _Plan(writes=frozen(writes), rows=tuple(rows), conflicts=tuple(conflicts))
 
     async def _write_and_commit(
-        self, plan: _Plan, message: str, author: Author, date: datetime | None, *, moving: set[str] | None = None
+        self,
+        plan: _Plan,
+        message: str,
+        author: Author,
+        date: datetime | None,
+        *,
+        moving: set[str] | None = None,
+        takeover: bool = False,
     ) -> tuple[str, list[str]]:
         """refuse a hand edit in the way, then journal, write, stage and commit the plan's files, with the saved
         edits of every pending tail whose folder they touch (and its trailers).
@@ -1682,6 +1858,9 @@ class GitRepo:
         :ptype date: datetime | None
         :param moving: files being moved away: their saved edits travel with the move, so they may be removed
         :ptype moving: set[str] | None
+        :param takeover: written by takeover, which holds the lease before this process counts as the writer: no
+            writer check before the commit
+        :ptype takeover: bool
         :return: the new commit, and the saved files of pending tails it took along
         :rtype: tuple[str, list[str]]
         :raises HandEditPendingError: when a file to write differs from HEAD
@@ -1709,7 +1888,8 @@ class GitRepo:
             removed = [path for path in removed if path in known]
             everything = sorted({*paths, *taken} - untracked)
             await self._retrying(lambda: self.git.stage(written, removed))
-            self._require_writer()
+            if not takeover:
+                self._require_writer()
             sha = await self._retrying(
                 lambda: self.git.commit(everything, message, author=author, committer=self.config.committer, date=date)
             )
@@ -1897,9 +2077,10 @@ class GitRepo:
             full = _with_trailers(message, trailers)
             targets = sorted({*hand, *taken})
             root = self.config.work_tree
+            head_before = await asyncio.to_thread(self.git.head)
+            await asyncio.to_thread(self._version_hand_edits_in_tree, hand, head_before)
             written = [path for path in targets if (root / path).exists()]
             removed = [path for path in targets if not (root / path).exists()]
-            head_before = await asyncio.to_thread(self.git.head)
             committer = self.config.committer
 
             async def stage_and_commit() -> str:
@@ -1973,41 +2154,80 @@ class GitRepo:
         """
         async with self._lock:
             self._require_writer()
-            await self._notice_head()
-            head_before = await asyncio.to_thread(self.git.head)
-            if base is not None and base != head_before:
-                if await asyncio.to_thread(self.git.rev_parse, base) is None:
-                    raise GitStoreError(f"the writer of {self.config.lease_key} has no commit {base}")
-                moved = {change.path for change in await asyncio.to_thread(self.git.changed, base, head_before or base)}
-                stale = sorted(moved & {*files, *(moves or {})})
-                if stale:
-                    raise FileConflictError(stale)
-            if moves:
-                files = {**files, **await self._moved_bytes(moves)}
+            return await self._commit_files_locked(files, message, author, base, moves)
 
-            def differing() -> dict[str, bytes | None]:
-                current = {path: None if head_before is None else self.git.show(head_before, path) for path in files}
-                # a moved file's source is always removed, also one HEAD never had (saved in a tail, not yet committed:
-                # scriob's create-then-rename), whose removal "equals" HEAD and would otherwise be dropped as no change
-                return {path: data for path, data in files.items() if current[path] != data or path in (moves or {})}
+    async def _commit_files_locked(
+        self,
+        files: dict[str, bytes | None],
+        message: str,
+        author: Author | None,
+        base: str | None,
+        moves: dict[str, str] | None = None,
+        *,
+        takeover: bool = False,
+    ) -> CommitResult:
+        """:meth:`_commit_files_local`'s work, under the lock the caller holds.
 
-            writes = await asyncio.to_thread(differing)
-            if not writes:
-                return CommitResult(sha=None)
-            sha, taken = await self._uninterrupted(
-                self._write_and_commit(
-                    _Plan(writes=frozen(writes)),
-                    message,
-                    author or self.config.committer,
-                    None,
-                    moving=set(moves or {}),
-                )
+        :param files: each path with its new bytes, or ``None`` to remove it
+        :ptype files: dict[str, bytes | None]
+        :param message: the whole message
+        :ptype message: str
+        :param author: the author
+        :ptype author: Author | None
+        :param base: the commit the sender read them at; ``None`` for no check
+        :ptype base: str | None
+        :param moves: old path -> new path
+        :ptype moves: dict[str, str] | None
+        :param takeover: committed by takeover, which holds the lease before this process counts as the writer:
+            no writer check. Takeover commits only a layout-format migration, whose files are not hand edits, so no
+            version is stamped on them either (HEAD's rows are still under the older format)
+        :ptype takeover: bool
+        :return: the commit
+        :rtype: CommitResult
+        """
+        await self._notice_head()
+        head_before = await asyncio.to_thread(self.git.head)
+        if base is not None and base != head_before:
+            if await asyncio.to_thread(self.git.rev_parse, base) is None:
+                raise GitStoreError(f"the writer of {self.config.lease_key} has no commit {base}")
+            moved = {change.path for change in await asyncio.to_thread(self.git.changed, base, head_before or base)}
+            stale = sorted(moved & {*files, *(moves or {})})
+            if stale:
+                raise FileConflictError(stale)
+        if moves:
+            files = {**files, **await self._moved_bytes(moves)}
+
+        def differing() -> dict[str, bytes | None]:
+            current = {path: None if head_before is None else self.git.show(head_before, path) for path in files}
+            # a moved file's source is always removed, also one HEAD never had (saved in a tail, not yet committed:
+            # a product's create-then-rename), whose removal "equals" HEAD and would otherwise be dropped as no change
+            return {path: data for path, data in files.items() if current[path] != data or path in (moves or {})}
+
+        writes = await asyncio.to_thread(differing)
+        if not writes:
+            return CommitResult(sha=None)
+        if not takeover:
+            # the files sent are hand edits made in another tree; a moved file (its destination: the source is a
+            # removal) keeps the version and the bytes it had. A format migration's files are not hand edits: they
+            # keep the versions they hold (HEAD's rows are still under the older format, which this layout may not read)
+            moved_to = set((moves or {}).values())
+            sent = {path: data for path, data in writes.items() if path in files and path not in moved_to}
+            writes = {**writes, **await asyncio.to_thread(self._versioned_hand_edits, sent, head_before)}
+        sha, taken = await self._uninterrupted(
+            self._write_and_commit(
+                _Plan(writes=frozen(writes)),
+                message,
+                author or self.config.committer,
+                None,
+                moving=set(moves or {}),
+                takeover=takeover,
             )
-            changes = await asyncio.to_thread(self.git.changed, head_before, sha)
-            rows = await asyncio.to_thread(self._rows_of, changes, head_before, sha, True)
-            await self._reported(sha, rows)
-            pushed = await self._push_after_commit()
-            paths = tuple(sorted({*writes, *taken}))
+        )
+        changes = await asyncio.to_thread(self.git.changed, head_before, sha)
+        rows = await asyncio.to_thread(self._rows_of, changes, head_before, sha, True)
+        await self._reported(sha, rows)
+        pushed = await self._push_after_commit()
+        paths = tuple(sorted({*writes, *taken}))
         log.info(
             "git_store.commit_files: files were committed",
             extra={"extra_data": {**self._log, "sha": sha, "files": len(paths), "pushed": pushed}},
@@ -2075,6 +2295,71 @@ class GitRepo:
                     extra={**self._log, "error": f"{type(exc).__name__}: {exc}"},
                 )
 
+    def _versioned_hand_edits(self, files: Mapping[str, bytes | None], head: str | None) -> dict[str, bytes | None]:
+        """each hand-edited row file with a version newer than any the store held for it. BLOCKING.
+
+        A row's version (its table's ``version_column``, ``date_updated``) is what a save's compare-and-swap reads.
+        A person editing a file rarely changes it, and an edit pasted from an old copy can move it back; adopted
+        as it was, a copy loaded before the edit would pass the compare-and-swap and write over the edit. So each
+        adopted row gets ``now``, or one microsecond past the version HEAD holds when that is later. A file that is
+        not a row, a removed one, or a row of a table without a version is left as it is.
+
+        :param files: path -> the edited bytes (``None`` for a removal)
+        :ptype files: Mapping[str, bytes | None]
+        :param head: the commit the edits are made over; ``None`` before the first
+        :ptype head: str | None
+        :return: the files whose bytes changed, with their new bytes
+        :rtype: dict[str, bytes | None]
+        :raises GitStoreError: when a row file, as edited or as HEAD holds it, is one the layout's codec cannot read
+            (bad JSON, a version that is not an instant, an instant without a zone), naming the file
+        """
+        layout = self.layout
+        now = datetime.now(UTC)
+        versioned: dict[str, bytes | None] = {}
+        for path, data in files.items():
+            if data is None:
+                continue
+            where = PurePosixPath(path)
+            found = layout.identify(where, data)
+            column = None if found is None else layout.version_column(found[0])
+            if found is None or column is None:
+                continue
+            table = found[0]
+            try:
+                row = layout.decode(table, where, data)
+                version = now
+                held = None if head is None else self.git.show(head, path)
+                if held is not None:
+                    before = layout.decode(table, where, held).get(column)
+                    if isinstance(before, datetime) and before >= version:
+                        version = before + timedelta(microseconds=1)
+            except (ValueError, TypeError, KeyError) as exc:
+                raise GitStoreError(
+                    f"cannot adopt the hand edit of {path}: its layout cannot read it as a {table!r} row "
+                    f"({type(exc).__name__}: {exc}); fix the file and commit again",
+                ) from exc
+            row[column] = version
+            versioned[path] = layout.encode(table, row)
+        return versioned
+
+    def _version_hand_edits_in_tree(self, paths: Sequence[str], head: str | None) -> None:
+        """give the hand-edited row files in the working tree their new versions (:meth:`_versioned_hand_edits`),
+        in place, before they are staged. BLOCKING.
+
+        :param paths: the hand-edited files, relative to the root
+        :ptype paths: Sequence[str]
+        :param head: the commit the edits are made over
+        :ptype head: str | None
+        :return: nothing
+        :rtype: None
+        """
+        root = self.config.work_tree
+        edited = {path: (root / path).read_bytes() if (root / path).is_file() else None for path in paths}
+        for path, data in self._versioned_hand_edits(edited, head).items():
+            assert data is not None  # noqa: S101 -- only a row's bytes are versioned
+            # the person's file keeps its mode
+            atomic_write_sync(root / path, data, mode=(root / path).stat().st_mode & 0o777)
+
     def _rows_of(self, changes: Sequence[FileChange], old: str | None, new: str, local: bool) -> list[RowChange]:
         """the rows a set of changed files hold. BLOCKING when the layout reads content.
 
@@ -2141,6 +2426,9 @@ class GitRepo:
                 extra={"extra_data": {**self._log, "old": old, "head": head, "error": str(exc)}},
             )
             changes = []
+        # commits this process did not write may have migrated the files to a newer format: refused before any of
+        # their rows is decoded under this layout and reported
+        await asyncio.to_thread(self._format_gate)
         rows = await asyncio.to_thread(self._rows_of, changes, old, head, False)
         log.info(
             "git_store.head_moved: commits made elsewhere were noticed",

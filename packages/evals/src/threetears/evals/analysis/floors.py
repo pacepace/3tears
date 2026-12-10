@@ -1130,8 +1130,7 @@ def floor_readings(
             *cost.case_values, paired=cost.test == "paired", confidence=looks_confidence(confidence, planned)
         )
     )
-    if planned is not None and planned > 1:
-        rates = [replace(rate, looks=planned) for rate in rates]
+    rates = [_looked(bundle, rate) for rate in rates]
     return FloorReadings(
         rates=tuple(rates),
         control_cost=ours.reply_cost_usd,
@@ -1200,6 +1199,68 @@ def aspect_pass_rate(
     if control not in boards or candidate not in boards or _answer_split(bundle, control, candidate):
         return None
     return _trials_rate(bundle, boards[control], boards[candidate], confidence=confidence)
+
+
+def margin_reading(
+    readings: FloorReadings,
+    rate: RateReading,
+    *,
+    aspect: str,
+    margin: float,
+    control: str,
+    candidate: str,
+    confidence: float = INTERVAL_LEVEL,
+) -> FloorVerdict:
+    """The pass rate read against a drop of the aspect's margin: the floor's own reading (:func:`read_floor` on
+    :class:`~threetears.evals.kernel.declaration.RateDrop`) of ``rate`` alone, at ``confidence``. The one reading a
+    change's row calls no worse than the margin where it reads ``held`` (``within_margin``), and a tie on the pass rate
+    is settled by, so the two can never disagree.
+
+    :param readings: The candidate's floor readings, whose usable cases the floor reads.
+    :param rate: The pass rate, its interval at ``confidence``.
+    :param aspect: The aspect's label.
+    :param margin: The margin, in points.
+    :param control: What the reason calls the control.
+    :param candidate: What the reason calls the candidate.
+    :param confidence: The level the rate's interval is read at.
+    :return: The floor's verdict: ``broken``, ``held`` or ``unclear``, and why.
+    """
+    floor = Floor(aspect=aspect, clause=RateDrop(max_points=margin))
+    alone = replace(readings, rates=(rate,), confidence=confidence)
+    return read_floor(floor, alone, control=control, candidate=candidate)
+
+
+def margin_held(bundle: AnalysisContextBundle, control: str, candidate: str) -> bool:
+    """Whether the candidate's pass rate is shown no worse than the control's by more than the aspect's declared
+    margin (the declaration the bundle carries, the aspect's a change's row reads), at the nominal level: the reading a
+    change's row calls ``within_margin`` (:func:`margin_reading`), on the pass rate alone, every other floor reading
+    left uncomputed. False with no margin declared, or no interval to read.
+
+    :param bundle: The aspect's evidence, whose declaration holds the margin.
+    :param control: The control's variant key.
+    :param candidate: The candidate's variant key.
+    :return: True where the floor reads ``held``.
+    """
+    margin = bundle.declared.margin if bundle.declared is not None else None
+    if margin is None:
+        return False
+    boards = {board.variant_key: board for board in bundle.scoreboard}
+    if control not in boards or candidate not in boards or _answer_split(bundle, control, candidate):
+        return False
+    ours, theirs = boards[control], boards[candidate]
+    rate = _looked(bundle, _trials_rate(bundle, ours, theirs, confidence=INTERVAL_LEVEL))
+    if rate.interval is None:
+        return False
+    readings = FloorReadings(rates=(rate,), control_cases=ours.usable_cases, candidate_cases=theirs.usable_cases)
+    verdict = margin_reading(readings, rate, aspect=bundle.aspect, margin=margin, control=control, candidate=candidate)
+    return verdict.outcome == "held"
+
+
+def _looked(bundle: AnalysisContextBundle, rate: RateReading) -> RateReading:
+    """``rate`` under the looks the aspect's design plans: a claim that a candidate is no worse holds its tail over
+    every one of them whose size was fixed before its data (over planner-sized extends, not shown)."""
+    planned = bundle.reading_scope.looks.planned if bundle.reading_scope.looks is not None else None
+    return replace(rate, looks=planned) if planned is not None and planned > 1 else rate
 
 
 def _trials_rate(
@@ -1527,6 +1588,8 @@ __all__ = [
     "FloorOutcome",
     "FloorReadings",
     "FloorVerdict",
+    "margin_held",
+    "margin_reading",
     "NeedKind",
     "RateReading",
     "RateVerdict",

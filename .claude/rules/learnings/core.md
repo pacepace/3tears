@@ -1,0 +1,8 @@
+# Learnings — core
+
+**Apply a rule below where it bears on the decision in front of you, and cite it where it changed what you did.**
+
+Each rule is one line of at most 250 characters. This file is capped, so a new rule is paid for by merging or retiring one.
+- Delegate briefs: worktrees are cut from `develop`, so name the tip to reset to; add the enforcement tests a change can trip to the light run (build_once, import-randomness, and `test_public_api_has_a_caller` when a public name loses a caller).
+- After merging develop into a stale branch, run `./scripts/typecheck.sh` (sources and tests) on the merged tree before pushing: a green CI from the old base never saw develop's newer gates.
+- A schema minor is shipped once any consumer pins a commit that writes it (Discodon pins evals-line SHAs, not releases): never reshape it, add the next minor. "No release shipped it" is the wrong test.

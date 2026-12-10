@@ -75,6 +75,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import ctypes
 import enum
 import fcntl
 import functools
@@ -611,6 +612,56 @@ def _write_file(
     return os.stat(path)
 
 
+#: the bytes :func:`_copy_file` passes through at a time: a chunk's room asked before it is written, as a batch's is
+_COPY_CHUNK_BYTES: Final = 8 << 20
+
+
+def _copy_file(
+    path: Path,
+    body: Any,
+    room: Callable[[], int],
+    *,
+    what: str,
+    full: Callable[[Path, int, str], Path] | None = None,
+    seen: Callable[[memoryview], object] | None = None,
+) -> os.stat_result:
+    """write ``body``'s bytes to ``path`` as they are, a chunk at a time, refusing a chunk that would pass ``room`` as
+    :func:`_write_file` refuses a batch (``full`` moves the open file where there is more).
+
+    :param path: the file
+    :ptype path: Path
+    :param body: the bytes
+    :ptype body: pyarrow.Buffer
+    :param room: the bytes it may take, now
+    :ptype room: Callable[[], int]
+    :param what: what it holds, for an error
+    :ptype what: str
+    :param full: moves the open file to more room and returns its new path, or raises; None to refuse at once
+    :ptype full: Callable[[Path, int, str], Path] | None
+    :param seen: shown each chunk as it is written
+    :ptype seen: Callable[[memoryview], object] | None
+    :return: the file written, as ``os.stat`` reads it
+    :rtype: os.stat_result
+    :raises SharedArrowFullError: when it would take more than ``room``
+    """
+    view = memoryview(body)
+    size = len(view)
+    with open(path, "wb") as sink:
+        at = 0
+        while at < size:
+            chunk = view[at : at + _COPY_CHUNK_BYTES]
+            while at + len(chunk) > room():
+                if full is None:
+                    raise SharedArrowFullError(f"{what} would pass the bytes it may take")
+                # the open file moves (a rename keeps the descriptor writing it), the room then is its new place's
+                path = full(path, at + len(chunk), what)
+            sink.write(chunk)
+            if seen is not None:
+                seen(chunk)
+            at += len(chunk)
+    return os.stat(path)
+
+
 def _file_schema(path: Path) -> Any:
     """the columns of an Arrow IPC file.
 
@@ -726,6 +777,39 @@ class WriteStep:
         :rtype: bool
         """
         return bool(self._names)
+
+    def copy(self, name: str, body: Any, seen: Callable[[memoryview], object] | None = None) -> int:
+        """write ``body``, the bytes of an Arrow IPC file (an uncompressed one, a table's or a part's whole), as the
+        table ``name`` byte for byte: no row decoded or re-encoded, the bytes passed through a chunk at a time, each
+        chunk shown to ``seen`` (a hash, say) as it is written; refused, as a table's write is, past the place's room.
+
+        Why (Pace, 2026-12-02): a full's part the writer wrote as the store holds one part is that part; decoded and
+        written again, every start re-encoded every row of every table. Its bytes still cross once: the store is this
+        pod's memory, the part's file a network disk's, and a hard link cannot cross the two.
+
+        :param name: the table's name in the result
+        :ptype name: str
+        :param body: the file's bytes (a ``pyarrow.Buffer``, mapped)
+        :ptype body: pyarrow.Buffer
+        :param seen: called with each chunk as it is written; None for none
+        :ptype seen: Callable[[memoryview], object] | None
+        :return: the bytes written
+        :rtype: int
+        :raises SharedArrowFullError: when they would take more than the place's room
+        :raises ValueError: when the step wrote ``name`` already, or it is not a plain name
+        """
+        _valid_name(name, "table")
+        _once_each(self._names, {name: None})
+        stat = _copy_file(
+            self._place.file(f"{name}{_TABLE_SUFFIX}"),
+            body,
+            self._place.left,
+            what=f"table {name!r}",
+            full=self._place.full,
+            seen=seen,
+        )
+        self._place.wrote(stat.st_size)
+        return int(stat.st_size)
 
     def mapped(self, name: str) -> Any:
         """a table this step wrote whole, mapped read-only: call it right after the step that wrote it (a piece's
@@ -1454,9 +1538,42 @@ def _map_pinned(path: str, pin: _Pin | None) -> Any:
     return ipc.open_file(pa.BufferReader(whole)).read_all()
 
 
-def _free_in_turns(held: list[Any]) -> None:
-    """let go of ``held``'s tables one at a time, last first, emptying the list, the thread handing the interpreter
-    lock over whenever it has held it its share (:class:`~threetears.core.loop_turns.LoopTurns`).
+def _serving_loop() -> asyncio.AbstractEventLoop | None:
+    """the event loop running on the calling thread; None off any loop.
+
+    :return: the loop, or None
+    :rtype: asyncio.AbstractEventLoop | None
+    """
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        # NOSILENT: a let-go off any loop (a script, a worker) has no loop to hand its turns to; it sleeps them
+        return None
+
+
+def _turns_with(loop: asyncio.AbstractEventLoop | None) -> LoopTurns:
+    """the turns a let-go takes with ``loop``: handed to it from any other thread; slept on its own thread, which a
+    turn handed to itself would only stall (it waits for a callback its own thread cannot run meanwhile).
+
+    :param loop: the serving loop, or None
+    :ptype loop: asyncio.AbstractEventLoop | None
+    :return: the turns
+    :rtype: LoopTurns
+    """
+    return LoopTurns(None if loop is None or _serving_loop() is loop else loop)
+
+
+#: the C library's ``malloc_trim``, where it has one (glibc), called through ``ctypes.CDLL``, which lets the interpreter
+#: lock go for the call; None elsewhere (musl, macOS), where :func:`_free_in_turns` frees without it
+_MALLOC_TRIM: Final[Any] = getattr(ctypes.CDLL(None), "malloc_trim", None)
+
+#: the tables :func:`_free_in_turns` frees between two of its allocator reliefs (:data:`_MALLOC_TRIM`)
+_TABLES_A_RELIEF: Final = 64
+
+
+def _free_in_turns(held: list[Any], loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """let go of ``held``'s tables one at a time, last first, emptying the list, the thread handing the serving loop
+    a turn whenever it has held the interpreter lock its share (:class:`~threetears.core.loop_turns.LoopTurns`).
 
     Freeing a table frees every array it is the last to hold in one cascade of deallocations in C, during which no
     other thread runs; a dictionary of tables freed whole is one cascade for all of them, as long as every array of a
@@ -1468,14 +1585,31 @@ def _free_in_turns(held: list[Any]) -> None:
     the loop 20-31 ms past the host's own lateness, each free 0.05 ms (a 10-core Apple host, 2026-11-21; the bound is
     20 ms). Handed over every half millisecond, no stretch of the let-go held it past 8 ms there.
 
+    WHY the loop (2026-11-26): with no loop to hand to, a turn is a 0.2 ms sleep that only offers the lock, which a
+    loaded host often does not schedule the loop's thread within (:class:`~threetears.core.loop_turns.LoopTurns`). A
+    let-go run on another thread than the loop it serves passes that loop (``MappedTables.close(loop=)``) and each
+    turn is handed: the let-go waits for the loop to have run.
+
+    WHY the allocator's relief (2026-11-26): the frees' small blocks wait in glibc's fast bins, and a later free that
+    needs them merged merges all of them at once, inside the free, the interpreter lock held: one table of an idle
+    reader's 2237 lent ones took 25-117 ms to free (one near the end, whichever it is), so the let-go held the loop
+    19-33 ms past the host's on every runner the pool scheduled it on (Linux containers on arm64 and x86 hosts), and
+    109 ms on a 24-core x86 host, against the 20 ms bound of the in-process reader's let-go test (a reader since
+    removed; the frees are every let-go's). ``malloc_trim`` every :data:`_TABLES_A_RELIEF` tables merges them a few at a time, the lock let go:
+    measured 1.0-3.3 ms past the host, the let-go's whole time a third longer.
+
     :param held: the tables, the one to free first last; emptied
     :ptype held: list[pa.Table]
+    :param loop: the serving loop to hand the turns to; None to sleep them (no loop to hand to)
+    :ptype loop: asyncio.AbstractEventLoop | None
     :return: nothing
     :rtype: None
     """
-    turns = LoopTurns()
+    turns = _turns_with(loop)
     while held:
         held.pop()
+        if _MALLOC_TRIM is not None and len(held) % _TABLES_A_RELIEF == 0:
+            _MALLOC_TRIM(ctypes.c_size_t(0))
         turns.take()
 
 
@@ -1601,9 +1735,11 @@ class MappedTables:
             connection.execute(f"CREATE VIEW {qualified} AS SELECT * FROM {_quoted(registered)}")
         return connection
 
-    def close(self) -> None:
+    def close(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """unmap the files and let the lock go.
 
+        :param loop: the serving loop the tables' let-go hands its turns to (:func:`_free_in_turns`); None for none
+        :ptype loop: asyncio.AbstractEventLoop | None
         :return: nothing
         :rtype: None
         """
@@ -1612,7 +1748,7 @@ class MappedTables:
         held = [*self._by_inode.values(), *self.tables.values()]
         self.tables = EMPTY
         self._by_inode = EMPTY
-        _free_in_turns(held)
+        _free_in_turns(held, loop)
         for mapped in self._maps:
             mapped.close()
         self._maps = []
@@ -2621,14 +2757,16 @@ class MappedSegment(MappedTables):
             {entry.name[: -len(_TABLE_SUFFIX)]: entry for entry in path.iterdir() if entry.name.endswith(_TABLE_SUFFIX)}
         )
 
-    def close(self) -> None:
+    def close(self, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
         """let the result go: its files are removed at once when no table taken from it is held, else by the first
         sweep after the last is freed. Harmless twice.
 
+        :param loop: the serving loop the tables' let-go hands its turns to; None for none
+        :ptype loop: asyncio.AbstractEventLoop | None
         :return: nothing
         :rtype: None
         """
-        super().close()
+        super().close(loop=loop)
         on_close, self._on_close = self._on_close, None
         if on_close is not None:
             on_close(self.name)
@@ -4842,6 +4980,23 @@ def _run_job(
     return value, error, watch.peak(), os.getpid(), (after_hits - hits, after_misses - misses)
 
 
+def _process_exists(pid: int) -> bool:
+    """whether process ``pid`` is still there (running, or dead and not yet reaped): a signal 0 finds it.
+
+    :param pid: the process id
+    :ptype pid: int
+    :return: whether it is
+    :rtype: bool
+    """
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def _spawned() -> int:
     """a fresh worker's first task, which makes the pool start it before any job: its process id.
 
@@ -5184,6 +5339,10 @@ class SharedArrowPool:
         #: job holds up no other pool's shutdown. never taken under ``_lock``. These four are held weakly and replaced
         #: whole under ``_reaping_lock``.
         self._shutdown_locks: FrozenWeakKeys[ProcessPoolExecutor, threading.Lock] = FrozenWeakKeys()
+        #: the current pool and its workers' process ids, as each worker's first task answered them
+        #: (:meth:`_worker_started`); replaced whole under ``_reaping_lock``. A worker whose process is gone is a death
+        #: the executor may not have heard yet (:meth:`_current`)
+        self._worker_pids: tuple[ProcessPoolExecutor | None, frozenset[int]] = (None, frozenset())
         self._reaping_lock = threading.Lock()
         self._jobs = 0
         self._replaced = 0
@@ -5267,7 +5426,8 @@ class SharedArrowPool:
         :raises ValueError: when both ``result_bytes`` and ``result_pieces`` are named
         :raises Exception: what the job raised; ``BrokenProcessPool`` when its worker died (the pool is replaced).
             A pool whose worker died before the job was given to it (idle between jobs, or killed by another's job)
-            refuses it: it is replaced then, and the job given to the fresh one
+            refuses it, or, its process gone before the executor heard of it, is found broken: it is replaced then,
+            and the job given to the fresh one
         """
         if result_bytes is not None and result_pieces is not None:
             raise ValueError("a job's result is one slot (result_bytes) or pieces (result_pieces), not both")
@@ -5434,6 +5594,13 @@ class SharedArrowPool:
             pool = self._pool
             with self._reaping_lock:
                 broken = pool in self._reaping
+                owner, pids = self._worker_pids
+            if not broken and owner is pool and not all(map(_process_exists, pids)):
+                # a worker died between jobs and its process is gone, but the executor hears a death on a thread of
+                # its own and may not have yet: a job submitted now would be failed with the worker it never reached.
+                # Its death is said here instead, and the job goes to a fresh pool
+                self._broken(pool)
+                broken = True
             if broken or self._stale:
                 if not broken:
                     try:
@@ -5455,10 +5622,30 @@ class SharedArrowPool:
             )
             with self._reaping_lock:
                 self._shutdown_locks = self._shutdown_locks.with_entry(self._pool, threading.Lock())
+                self._worker_pids = (self._pool, frozenset())
             self._stale = False
             for _ in range(self._workers):
-                self._pool.submit(_spawned)
+                self._pool.submit(_spawned).add_done_callback(functools.partial(self._worker_started, self._pool))
         return self._pool
+
+    def _worker_started(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
+        """a worker's first task's callback: its process id, kept while ``pool`` is the current one (:meth:`_current`
+        asks whether each is still there).
+
+        :param pool: the pool the task was given to
+        :ptype pool: ProcessPoolExecutor
+        :param future: the task's future, done
+        :ptype future: Future[Any]
+        :return: nothing
+        :rtype: None
+        """
+        if future.cancelled() or future.exception() is not None:
+            return
+        pid = future.result()
+        with self._reaping_lock:
+            owner, pids = self._worker_pids
+            if owner is pool:
+                self._worker_pids = (pool, pids | {pid})
 
     def _reap_if_broken(self, pool: ProcessPoolExecutor, future: Future[Any]) -> None:
         """a job's (or a retiring pool's probe's) future's callback: when its worker died, say so, and sweep once

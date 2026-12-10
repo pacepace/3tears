@@ -82,8 +82,8 @@ from threetears.evals.analysis.floors import (
     case_cost_usd,
     evaluate_floor,
     floor_readings,
+    margin_reading,
     project_rate,
-    read_floor,
 )
 from threetears.evals.analysis.significance import looks_alpha, looks_confidence
 from threetears.evals.analysis.said import Said, SaidFigure
@@ -98,7 +98,7 @@ from threetears.evals.analysis.stats import (
 from threetears.evals.analysis.style import code, measure_name
 from threetears.evals.kernel.analysis_measures import BarDecision, BarVerdict
 from threetears.evals.kernel.campaign import EvalCampaign
-from threetears.evals.kernel.declaration import CampaignArm, Floor, RateDrop
+from threetears.evals.kernel.declaration import CampaignArm
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.kernel.metrics import goal_check_of
 from threetears.evals.schema.base import EvalDocumentModel
@@ -907,18 +907,24 @@ class _Row:
         return rate.interval[1] < 0 and rate.drop_bounds()[0] > 0
 
     def drop_verdict(self, confidence: float) -> tuple[FloorOutcome, Said]:
-        """The drop against the margin at ``confidence``, and the reason: the floor's own reading
-        (:func:`~threetears.evals.analysis.floors.read_floor`) on the pass rate alone, at that level.
+        """The drop against the margin at ``confidence``, and the reason: the floor's own reading on the pass rate
+        alone, at that level (:func:`~threetears.evals.analysis.floors.margin_reading`, which a tie on the pass rate
+        reads too).
         ``broken`` is the drop shown past the margin, ``held`` the drop shown within it, ``unclear`` neither; with no
         margin, ``unclear`` with no reason. The reason's figures are held as numbers
         (:class:`~threetears.evals.analysis.said.Said`)."""
         if self.margin is None:
             return "unclear", Said()
         if confidence not in self.drops:
-            rate = self.at(confidence)
-            readings = replace(self.base, rates=(rate,), confidence=confidence)
-            floor = Floor(aspect=self.aspect, clause=RateDrop(max_points=self.margin))
-            verdict = read_floor(floor, readings, control=self.control_label, candidate=self.arm_label)
+            verdict = margin_reading(
+                self.base,
+                self.at(confidence),
+                aspect=self.aspect,
+                margin=self.margin,
+                control=self.control_label,
+                candidate=self.arm_label,
+                confidence=confidence,
+            )
             self.drops[confidence] = (verdict.outcome, verdict.reason)
         return self.drops[confidence]
 

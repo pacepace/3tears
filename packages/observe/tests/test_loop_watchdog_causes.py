@@ -2,9 +2,12 @@
 while the loop was held -- even when whatever held it kept the interpreter lock throughout, so no Python thread could
 look.
 
-these run on the real clock: the held-loop dump is written by ``faulthandler``'s own timer, which no test clock moves.
-each hold is several times the bound, and the loop that is not held is held to a bound far above any scheduling
-hiccup, so a slow machine cannot make or break a stall.
+the collector's tests run on a clock the test moves (:mod:`.loop_watchdog_test_support`): a forced collection lasts
+exactly as long as the test says, so neither the process's heap (a full suite's is far bigger than one file's) nor a
+loaded host can make a quick collection slow, or a running loop a stalled one. the held-loop dump's tests run on the
+real clock: the dump is written by ``faulthandler``'s own timer, which no test clock moves. each of their holds is
+sized on the loop thread's CPU clock to several times the bound, so preemption can only lengthen it, and a stall the
+host's load makes on its own is never the one a test waits for.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ import pytest
 
 from threetears.observe.loop_watchdog import LoopWatchdog
 
-from packages.observe.tests.loop_watchdog_test_support import HANG_SECONDS, Log
+from packages.observe.tests.loop_watchdog_test_support import HANG_SECONDS, Log, Watched
 
 #: pytest-timeout's default method is SIGALRM, the signal the held-loop dump owns: a test holding it would leave the
 #: watchdog no dump to take (it leaves an alarm someone else handles alone), so these tests time out on a thread
@@ -45,13 +48,17 @@ _LINUX_DUMP = pytest.mark.skipif(sys.platform != "linux", reason="the held-loop 
 
 
 def _calibrated(work: Callable[[int], object], size: int, seconds: float) -> int:
-    """the size of ``work`` that takes about ``seconds``, from its fastest of three runs at ``size``, scaled up (linear
-    work); the fastest, so a cold first run does not make the hold short."""
+    """the size of ``work`` that spends about ``seconds`` of CPU, from its fastest of three runs at ``size``, scaled up
+    (linear work); the fastest, so a cold first run does not make the hold short.
+
+    timed on the calling thread's CPU clock, never the wall clock: a loaded host preempting a run would stretch its
+    wall time, make the work look slow and the hold it sizes short of the bound. a hold of ``seconds`` of CPU lasts at
+    least ``seconds`` on the wall, however loaded the host."""
     took = []
     for _ in range(3):
-        began = time.perf_counter()
+        began = time.thread_time()
         work(size)
-        took.append(time.perf_counter() - began)
+        took.append(time.thread_time() - began)
     return max(size, int(size * seconds / max(min(took), 1e-6)))
 
 
@@ -120,61 +127,51 @@ def _cyclic_garbage(n: int) -> None:
         a.append(b)
 
 
-def _timed_collection(n: int) -> float:
-    """how long a full collection takes with ``n`` more containers alive for it to walk."""
-    kept: list[list[Any]] = [[] for _ in range(n)]
-    began = time.perf_counter()
-    gc.collect()
-    took = time.perf_counter() - began
-    del kept
-    return took
-
-
-@_DELIBERATE_HOLD
 async def test_a_forced_collection_is_timed_and_names_the_stall_it_caused() -> None:
     logged = Log()
-    # enough containers for a full collection of about 80 ms, four times the bound below; a cap keeps it small
-    size = min(4_000_000, int(500_000 * 0.08 / max(_timed_collection(500_000), 1e-4)))
-    kept: list[list[Any]] = [[] for _ in range(size)]
-    watchdog = LoopWatchdog(stall_seconds=0.02, gc_slow_seconds=0.01, logger=logged)
-    watchdog.start()
+    watched = Watched(stall_seconds=0.02, gc_slow_seconds=0.01, logger=logged)
+    watched.watchdog.start()
     try:
-        await asyncio.sleep(0.05)
+        await watched.ran_again()
         # no automatic collection between making the garbage and collecting it, to free some of it first
         gc.disable()
         try:
             _cyclic_garbage(1000)
-            gc.collect()
+            # a full collection of 80 ms on the loop: four times the stall bound, eight the collector's
+            watched.collect(2, 0.08)
         finally:
             gc.enable()
-        slow = await _until(logged, lambda message, data: "garbage collection" in message and data["collected"] >= 2000)
-        stalls = await _until(logged, _with_the_collector)
-        health = watchdog.health()
+        await watched.ran_again()
+        health = watched.watchdog.health()
     finally:
-        watchdog.stop()
-        del kept
+        watched.watchdog.stop()
+    slow = [data for message, data in logged.warnings if "garbage collection" in message]
+    stalls = [data for message, data in logged.warnings if _with_the_collector(message, data)]
+    assert len(slow) == 1 and len(stalls) == 1, logged.warnings
     collection = slow[0]
-    assert collection["generation"] == 2 and collection["ms"] >= 10 and collection["collected"] >= 2000, collection
+    assert collection["generation"] == 2 and collection["ms"] == 80 and collection["collected"] >= 2000, collection
     stall = stalls[0]
-    assert stall["cause"].startswith("gc gen 2, "), stall
-    assert stall["gc"]["longest"][0]["generation"] == 2 and stall["gc"]["ms"] >= stall["stalled_seconds"] * 500
-    assert health["slow_collections"] >= 1 and health["longest_collection_ms"] >= 10
+    assert stall["stalled_seconds"] == 0.08 and stall["cause"].startswith("gc gen 2, 80.0 ms"), stall
+    assert stall["gc"]["longest"][0]["generation"] == 2 and stall["gc"]["ms"] == 80
+    assert health["slow_collections"] == 1 and health["longest_collection_ms"] == 80 and health["stalls"] == 1
 
 
 async def test_a_loop_that_runs_and_collects_quickly_logs_nothing() -> None:
+    """Flips if the watchdog logs a loop that beats within its bound or a collection shorter than the collector's
+    bound: here each beat comes 70 ms after the last (the bound 250 ms) and each collection lasts 50 ms (the bound
+    100 ms), exactly, on the clock the test moves."""
     logged = Log()
-    watchdog = LoopWatchdog(stall_seconds=0.25, gc_slow_seconds=0.1, logger=logged)
-    watchdog.start()
+    watched = Watched(stall_seconds=0.25, gc_slow_seconds=0.1, logger=logged)
+    watched.watchdog.start()
     try:
+        await watched.ran_again()
         for _ in range(30):
             _cyclic_garbage(100)
-            gc.collect(0)
-            await asyncio.sleep(0.01)
-        # a look after the last beat, so nothing is still on its way to the log
-        await asyncio.sleep(0.05)
-        health = watchdog.health()
+            watched.collect(0, 0.05)
+            await watched.runs(1, 0.02)
+        health = watched.watchdog.health()
     finally:
-        watchdog.stop()
+        watched.watchdog.stop()
     assert logged.warnings == [] and logged.records == []
     assert health["stalls"] == 0 and health["slow_collections"] == 0
 

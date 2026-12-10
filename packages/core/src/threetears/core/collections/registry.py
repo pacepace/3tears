@@ -174,15 +174,14 @@ WHOLE_TABLE_DROPS: Final = WholeReads(
     subject="tables a process dropped whole from its caches",
     whys={
         "reset": "an operator's reset (SchemaBackedCollection.reset), here or in an epoch record naming reason='reset'",
-        # TODO(3tears 0.97.0 contract step, dated 2026-11-09): zero once no 0.94-or-older writer is left to record one
-        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: an older writer's",
+        # TODO(3tears 0.98.0 contract step, dated 2026-11-09): zero once no hub older than 0.96.4 is left to record one;
+        # a 0.97.0 process still drops for it (a release reads what the release before it writes, during a roll)
+        "whole_record": "an epoch record naming the whole table with no key prefix and no reason: a migration a hub "
+        "older than 0.96.4 announced mid-roll (from 0.96.4 an announcement records a reset)",
         "local": "this process dropped it itself, for a change it made (a schema migration, a failed reset)",
     },
     expected={"reset", "local"},
 )
-
-# TODO(3tears 0.97.0 contract step, dated 2026-11-10): WHOLE_TABLE_DROPS.whys, kept one release for its importers
-WHOLE_TABLE_DROP_WHYS: Final[Mapping[str, str]] = WHOLE_TABLE_DROPS.whys
 
 
 def _tables_behind() -> Any:
@@ -199,7 +198,7 @@ def _as_l3_backend(l3_pool: L3PoolLike | None) -> L3Backend | DurableStore | Non
     :class:`~threetears.core.backends.protocol.DurableStore` ops, so the resolved
     ``l3_pool`` must expose them. A backend that already satisfies ``DurableStore``
     (the named :class:`~threetears.core.backends.sql.SqlL3Backend`, or a non-SQL
-    backend such as scriob's ``GitL3Backend``) is returned **unchanged**. A raw
+    backend such as the git store's ``GitDurableStore``) is returned **unchanged**. A raw
     transport that only speaks raw SQL (a bare asyncpg ``Pool`` or the
     ``NatsProxyL3Backend``) is wrapped in a ``SqlL3Backend`` so it gains the
     structured ops (which generate SQL). ``None`` passes through.
@@ -464,6 +463,12 @@ class DerivedCacheRegistration:
         row a key, its key columns' values as text in key order, named ``k0``, ``k1``, ...; the epoch is the one each
         row message would have carried. A copy keeps it as it is: never a Python object a key (decision 35). ``None``
         is told each key by ``on_row``
+    :ivar on_file_read: called with the file and the epoch when the registry applies an epoch from its delta file (a
+        load's, a clear's or a commit too big to list), before anything of it is told: a copy waiting for that file
+        under an earlier epoch (a load's intent record, named unconfirmed) ends that wait there, as the writer's
+        ``superseded`` would, so the changes the later record brings are never held behind a file it applies itself
+        (0.96.4, cobalt prod 2026-12-02: lsf_feed_why's wait for an intent's file counted its own later record's keys,
+        and the back fill's next two loads', past the held cap, and reloaded 46 states whole). ``None`` is told nothing
     """
 
     on_row: Callable[[CacheInvalidationMessage], None]
@@ -475,6 +480,7 @@ class DerivedCacheRegistration:
     on_file_prefixes: Callable[[Sequence[Mapping[str, str]], str], None] | None = None
     on_file_wanted: Callable[[WantedFile], None] | None = None
     on_keys: Callable[[Any, str | None], None] | None = None
+    on_file_read: Callable[[str, str], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1446,6 +1452,7 @@ class CollectionRegistry:
                 },
             )
             return False
+        self._tell_file_read(change)
         # the table's own caches drop the load's reach; a copy is told the prefixes the file clears, then its keys
         await self._drop_reach(
             change.table,
@@ -1502,8 +1509,23 @@ class CollectionRegistry:
                 },
             )
             return False
+        self._tell_file_read(change)
         await self._tell_keys(change.table, change.token, reach)
         return True
+
+    def _tell_file_read(self, change: EpochChange) -> None:
+        """tell each cache derived from the change's table that takes it (``on_file_read``) that the epoch is applied
+        from its delta file, before anything of it is told.
+
+        :param change: the record, naming its delta file
+        :ptype change: EpochChange
+        :return: nothing
+        :rtype: None
+        """
+        assert change.delta_file is not None  # noqa: S101 -- the callers' condition
+        for registration in self._derived_caches.get(change.table, ()):
+            if registration.on_file_read is not None:
+                registration.on_file_read(change.delta_file, change.token)
 
     def _key_batch_takers(self, table_name: str) -> list[DerivedCacheRegistration]:
         """the caches derived from ``table_name`` told an epoch's keys as one Arrow batch (``on_keys``).
@@ -1878,7 +1900,7 @@ class CollectionRegistry:
         :ptype table_name: str
         :param reason: why, for the log
         :ptype reason: str
-        :param why: a :data:`WHOLE_TABLE_DROP_WHYS` key, as ``collection_whole_table_drops_total`` counts it. A reset
+        :param why: a ``WHOLE_TABLE_DROPS`` why, as ``collection_whole_table_drops_total`` counts it. A reset
             tells each derived cache that takes one (``on_table_reset``) in place of dropping it
         :ptype why: str
         :param token: a reset's generation token, when the record that told it names one: what ``on_table_reset`` is
@@ -2042,6 +2064,7 @@ class CollectionRegistry:
         on_file_prefixes: Callable[[Sequence[Mapping[str, str]], str], None] | None = None,
         on_file_wanted: Callable[[WantedFile], None] | None = None,
         on_keys: Callable[[Any, str | None], None] | None = None,
+        on_file_read: Callable[[str, str], None] | None = None,
     ) -> Callable[[], None]:
         """tell a cache derived from ``table_name`` about each row that changes, and when to drop it all.
 
@@ -2093,6 +2116,9 @@ class CollectionRegistry:
         :param on_keys: told, in place of ``on_row`` a key, an epoch's keys as one Arrow batch (an epoch record's rows,
             a delta file's keys) and the epoch (:class:`DerivedCacheRegistration`); ``None`` is told each by ``on_row``
         :ptype on_keys: Callable[[pyarrow.Table, str | None], None] | None
+        :param on_file_read: told the file and the epoch when an epoch is applied from its delta file, before anything
+            of it (:class:`DerivedCacheRegistration`); ``None`` is told nothing
+        :ptype on_file_read: Callable[[str, str], None] | None
         :return: a call that removes the registration
         :rtype: Callable[[], None]
         """
@@ -2106,6 +2132,7 @@ class CollectionRegistry:
             on_file_prefixes=on_file_prefixes,
             on_file_wanted=on_file_wanted,
             on_keys=on_keys,
+            on_file_read=on_file_read,
         )
         self._derived_caches = with_entry(
             self._derived_caches, table_name, (*self._derived_caches.get(table_name, ()), registration)

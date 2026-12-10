@@ -172,7 +172,7 @@ dev-dependencies = [
     "defusedxml>=0.7",
     # the FastMCP transport of 3tears-evals is behind its `fastmcp` extra; installed in dev so the
     # transport's in-process client test runs rather than skipping. Same bounds as the extra.
-    "fastmcp>=3.4.2,<5",
+    "fastmcp>=4.0,<5",
 ]
 
 # The 3tears family is exempt from the cooldown above. That window exists to
@@ -223,6 +223,7 @@ dev-dependencies = [
 "3tears-scheduled-jobs" = "PT0S"
 "3tears-scrape" = "PT0S"
 "3tears-search" = "PT0S"
+"3tears-tool-contract" = "PT0S"
 "3tears-tool-schema" = "PT0S"
 # A fixed date, not a span: it admits langchain-openrouter 0.2.9 (published 2026-09-22T04:15Z),
 # the first release that surfaces OpenRouter's served `provider` in response_metadata, and admits
@@ -240,7 +241,8 @@ target-version = "py314"
 # scripts/integration_marks.py runs under whatever python3 is on PATH (3.11 or later), not the
 # workspace's 3.14: the formatter must not write 3.14-only syntax there (unparenthesised
 # multi-exception `except`). tests/test_integration_marks_script.py parses it as 3.11.
-per-file-target-version = { "scripts/integration_marks.py" = "py311" }
+# web/packages/suggest/spec/check.py is vendored by hosts and runs under theirs (3.12 or later), so the same holds of it.
+per-file-target-version = { "scripts/integration_marks.py" = "py311", "web/packages/suggest/spec/check.py" = "py312" }
 
 [tool.ruff.lint]
 # F as well as SLF, enabled 2026-07-27 after an undefined name reached a RUNNING container.
@@ -351,6 +353,9 @@ ignore = ["N818", "N811"]
 # the one owner of the mcp SDK private member the CLI pool needs (a copied server's own handler
 # table under mcp 2.x); its entries are in tests/enforcement/_underscore_exemptions.txt
 "packages/models/src/threetears/models/_mcp_sdk_internals.py" = ["SLF001"]
+# the one owner of the mcp SDK private member 3tears-mcp needs (a request session's connection, for
+# pushing list changes and dropping a closed session); its entry is in tests/enforcement/_underscore_exemptions.txt
+"packages/mcp/src/threetears/mcp/_mcp_sdk_internals.py" = ["SLF001"]
 # NOT a per-file ignore for the sidecar: `packages/scrape/sidecar/ruff.toml` is a
 # nested config and therefore a FULL override, so ruff never reads a root key for a
 # path beneath it. The key that used to sit here was inert from the moment that file
@@ -529,6 +534,7 @@ mypy_path = [
     "packages/scheduled-jobs/src",
     "packages/scrape/src",
     "packages/search/src",
+    "packages/tool-contract/src",
     "packages/tool-schema/src",
     "packages/geo/src",
     "packages/iam/src",
@@ -572,6 +578,7 @@ files = [
     "packages/scheduled-jobs/src",
     "packages/scrape/src",
     "packages/search/src",
+    "packages/tool-contract/src",
     "packages/tool-schema/src",
 ]
 exclude = [

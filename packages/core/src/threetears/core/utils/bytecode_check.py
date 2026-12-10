@@ -59,7 +59,7 @@ def main(argv: list[str]) -> int:
         sys.stderr.write(
             f"{len(missing)} imported modules have no compiled bytecode, so every process compiles them at start:\n"
         )
-        for source in missing[:20]:
+        for source in missing:
             sys.stderr.write(f"  {source}\n")
         sys.stderr.write("compile at build: uv --compile-bytecode / UV_COMPILE_BYTECODE=1, python -m compileall\n")
         return 1

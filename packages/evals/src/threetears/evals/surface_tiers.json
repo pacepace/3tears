@@ -45,6 +45,7 @@
 "threetears.evals.schema.BlindReviewerCheck": "provisional",
 "threetears.evals.schema.BlindSample": "provisional",
 "threetears.evals.schema.BlindSheet": "provisional",
+"threetears.evals.schema.BlindSittingSheet": "provisional",
 "threetears.evals.schema.BlindSlot": "provisional",
 "threetears.evals.schema.BlindVerdict": "provisional",
 "threetears.evals.schema.BlindVerdictTable": "provisional",

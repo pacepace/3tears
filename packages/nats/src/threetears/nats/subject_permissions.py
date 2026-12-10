@@ -46,6 +46,12 @@ scope to ``{owner_scope}.{table}.>`` -- never the agent's whole scope, which als
 conversations and memory. It may also hold one :attr:`JsCapability.KV_BUCKET_KEYS` record per
 granted coordination bucket of that agent (:class:`AgentBucketGrant`): the WHOLE named bucket
 ``{ns}-{owner_scope}-{suffix}``, through key-addressed calls only.
+
+A tool pod publishes its OWN events (``{ns}.tools.events.{pod}.{event}``, :mod:`threetears.nats.tool_events`) under
+its verified id alone, into the ``{ns}-tool-events`` stream the registry declares. No principal subscribes the
+family: an agent pod an operator granted a pod's events (``build_permissions(..., tool_pod_event_grants=...)``)
+holds one :attr:`JsCapability.STREAM_CONSUMER` record per granted pod, filtered to that pod's subtree, and reads
+nothing else from the stream.
 """
 
 from __future__ import annotations
@@ -60,6 +66,7 @@ from uuid import UUID
 
 from threetears.nats.result_delivery import result_stream_name
 from threetears.nats.subjects import Subjects, get_default_namespace, sanitize_subject_segment
+from threetears.nats.tool_events import tool_events_consumer_name, tool_events_stream_name
 
 __all__ = [
     "AGENT_POD_PLATFORM_BUCKET_SUFFIXES",
@@ -406,6 +413,12 @@ class JsResource:
         consumers must filter on -- inside the holder's own subjects; ``None`` for every other
         capability
     :ptype filter_subject: str | None
+    :param consumer_name: the ONE consumer name a :attr:`JsCapability.STREAM_CONSUMER` holder may create
+        under ``filter_subject``, or ``None`` for any name. A durable consumer's name is predictable, and a
+        create on an existing name updates it -- its filter and its delivery included -- so a grant open to
+        any name lets another holder take a durable over; pinning the name makes it the holder's alone.
+        ``None`` for every other capability
+    :ptype consumer_name: str | None
     """
 
     name: str
@@ -415,6 +428,7 @@ class JsResource:
     writable: bool
     table: str | None = None
     filter_subject: str | None = None
+    consumer_name: str | None = None
 
     def __post_init__(self) -> None:
         """refuse a record whose scope, table and capability disagree.
@@ -428,6 +442,13 @@ class JsResource:
             does not narrow to one, or if a consumer filter is missing, could widen, or is given
             to a capability that is not a consumer grant
         """
+        if self.consumer_name is not None and (
+            self.capability is not JsCapability.STREAM_CONSUMER or not _CONSUMER_NAME.fullmatch(self.consumer_name)
+        ):
+            raise ValueError(
+                f"resource {self.name!r} pins consumer name {self.consumer_name!r}; a pinned name belongs to a "
+                f"{JsCapability.STREAM_CONSUMER.value} grant and is one subject token matching {_CONSUMER_NAME.pattern}"
+            )
         if self.capability is JsCapability.STREAM_CONSUMER:
             _validate_consumer_filter(self.name, self.filter_subject)
         elif self.filter_subject is not None:
@@ -693,7 +714,7 @@ class JsResource:
         return cls(name=name, kind=JsResourceKind.STREAM, capability=JsCapability.FULL, scope=None, writable=False)
 
     @classmethod
-    def stream_consumer(cls, name: str, *, filter_subject: str) -> JsResource:
+    def stream_consumer(cls, name: str, *, filter_subject: str, consumer_name: str | None = None) -> JsResource:
         """declare a pod's collection of its OWN messages from one plain stream another identity declared.
 
         ``filter_subject`` is keyword-only and has no default: a consumer grant is a read, and a
@@ -704,9 +725,13 @@ class JsResource:
         :ptype name: str
         :param filter_subject: the subject pattern the holder's consumers filter on
         :ptype filter_subject: str
+        :param consumer_name: the one consumer name the holder may create, or ``None`` for any name; pin it
+            for a durable consumer, whose name another holder could otherwise re-create
+        :ptype consumer_name: str | None
         :return: the resource record, at :attr:`JsCapability.STREAM_CONSUMER`
         :rtype: JsResource
-        :raises ValueError: if the filter could widen (see :func:`_validate_consumer_filter`)
+        :raises ValueError: if the filter could widen (see :func:`_validate_consumer_filter`), or the name is
+            not one subject token
         """
         return cls(
             name=name,
@@ -715,7 +740,12 @@ class JsResource:
             scope=None,
             writable=False,
             filter_subject=filter_subject,
+            consumer_name=consumer_name,
         )
+
+
+#: what a pinned consumer name may be: one subject token nats-server accepts as a consumer name
+_CONSUMER_NAME: Final[re.Pattern[str]] = re.compile(r"[-_a-zA-Z0-9]+")
 
 
 def _validate_consumer_filter(stream: str, filter_subject: str | None) -> None:
@@ -1357,6 +1387,7 @@ def build_permissions(
     object_store: bool = False,
     delta_files: bool = False,
     epoch_change_grants: Sequence[EpochChangeGrant] | None = None,
+    tool_pod_event_grants: Sequence[str | UUID] | None = None,
 ) -> PrincipalPermissions:
     """resolve the concrete allow-list for one connecting principal.
 
@@ -1420,17 +1451,27 @@ def build_permissions(
         host that does not yet name them. Ignored for every other principal: the platform services read
         every tenant
     :ptype epoch_change_grants: Sequence[EpochChangeGrant] | None
+    :param tool_pod_event_grants: the ``tool_pods.id`` of each tool pod whose own events this agent reads -- the
+        operator's declaration on the agent's registry row, resolved by the auth callout exactly as
+        ``coordination_buckets`` is, and never derived from anything a pod sends. Each becomes one
+        :attr:`JsCapability.STREAM_CONSUMER` record on the ``{ns}-tool-events`` stream, filtered to
+        ``{ns}.tools.events.{pod}.*``; see :func:`_tool_pod_event_resources`. Only a :attr:`Principal.AGENT_POD`
+        may hold it. Omitting it grants none, which is what every pre-existing caller gets
+    :ptype tool_pod_event_grants: Sequence[str | UUID] | None
     :return: the resolved permissions
     :rtype: PrincipalPermissions
-    :raises ValueError: when ``object_store`` or ``delta_files`` is asked for another principal, when a required id for the principal is missing, when a declared
+    :raises ValueError: when ``object_store``, ``delta_files`` or ``tool_pod_event_grants`` is asked for another
+        principal, when a required id for the principal is missing, when a declared
         coordination bucket suffix is malformed or the declaration exceeds
-        :data:`MAX_COORDINATION_BUCKETS`, or when one agent table or one agent bucket is granted
-        twice
+        :data:`MAX_COORDINATION_BUCKETS`, when one agent table or one agent bucket is granted
+        twice, or when a granted tool pod id is not a uuid
     """
     if object_store and principal is not Principal.TOOL_POD:
         raise ValueError(f"only a tool pod may hold an Object Store of its own, not a {principal.value}")
     if delta_files and principal is not Principal.TOOL_POD:
         raise ValueError(f"only a tool pod may ask and serve delta-file recreates, not a {principal.value}")
+    if tool_pod_event_grants and principal is not Principal.AGENT_POD:
+        raise ValueError(f"only an agent pod may be granted a tool pod's events, not a {principal.value}")
     permissions = _RESOLVERS[principal](
         agent_id=agent_id,
         pod_id=pod_id,
@@ -1446,7 +1487,55 @@ def build_permissions(
         permissions = _with_delta_file_recreates(permissions)
     if epoch_change_grants is not None and principal in (Principal.AGENT_POD, Principal.TOOL_POD):
         permissions = _with_epoch_change_grants(permissions, epoch_change_grants)
+    if tool_pod_event_grants:
+        permissions = dataclasses.replace(
+            permissions,
+            # LAST, so a reader sees the agent's fixed grants and its declared ones before these
+            js_resources=(
+                *permissions.js_resources,
+                *_tool_pod_event_resources(
+                    _require(agent_id, name="agent_id", principal=principal), tool_pod_event_grants
+                ),
+            ),
+        )
     return permissions
+
+
+def _tool_pod_event_resources(agent_id: str, grants: Sequence[str | UUID]) -> tuple[JsResource, ...]:
+    """one consumer grant on the tool-events stream per tool pod whose events an agent was granted.
+
+    Each filter is the pod's own subtree, ``{ns}.tools.events.{pod}.*``, built by the same builder as the pod's
+    publish grant, so the two cannot name different subtrees. The pod id is canonicalised there; one that is not
+    a uuid is refused rather than rendered, because a token rendered from anything else -- a ``*`` above all --
+    would read every pod's events.
+
+    Each grant also pins the consumer's NAME to :func:`~threetears.nats.tool_events.tool_events_consumer_name` of
+    the AUTHENTICATED agent and the pod. A durable consumer is what lets an agent catch up, and its name is
+    predictable; a create on an existing name updates that consumer, filter and delivery subject included, so a
+    grant open to any name would let one agent re-create another's durable and take its events.
+
+    :param agent_id: the authenticated agent's id
+    :ptype agent_id: str
+    :param grants: the granted pods' ``tool_pods.id``
+    :ptype grants: Sequence[str | UUID]
+    :return: one :attr:`JsCapability.STREAM_CONSUMER` record per distinct pod, in declaration order
+    :rtype: tuple[JsResource, ...]
+    :raises ValueError: if a granted id is not a uuid
+    """
+    stream = tool_events_stream_name()
+    pinned: dict[str, str] = {}
+    for pod in grants:
+        try:
+            pinned[str(Subjects.tool_pod_events_pod_wildcard(pod))] = tool_events_consumer_name(agent_id, pod)
+        except ValueError as exc:
+            raise ValueError(
+                f"a tool pod's events are granted by its tool_pods.id, a uuid; got {pod!r}. a token rendered from "
+                f"anything else is not provably one pod's"
+            ) from exc
+    return tuple(
+        JsResource.stream_consumer(stream, filter_subject=filter_subject, consumer_name=consumer_name)
+        for filter_subject, consumer_name in pinned.items()
+    )
 
 
 def _with_epoch_change_grants(
@@ -1832,6 +1921,10 @@ def _agent_pod(
         # reason ``tools.internal.{a}.>`` is: the in-process pod-id is the ``{agent_id}.{instance}``
         # composite, and no agent may deliver a result under a peer's identity.
         str(Subjects.tools_result_agent_subtree(a)),
+        # the in-process tool server's updates (progress and log entries) for a call that asked for them: core
+        # publishes under the AUTHENTICATED agent's own subtree, for the reason its results are, and only the
+        # registry reads them
+        str(Subjects.tools_progress_agent_subtree(a)),
         # the in-process tool server emits the baseline ``tool.call`` audit envelope on every
         # dispatch (mirrors ``_tool_pod``); audit non-repudiation is required, so the grant is
         # mandatory -- without it an agent-served tool call's actor/audit row is silently dropped.
@@ -1864,6 +1957,10 @@ def _agent_pod(
         # calls. the ``{instance}`` tail keeps replicas of the same agent independently routable.
         str(Subjects.tools_internal_agent_subtree(a)),  # proxied calls to its own in-process tools
         str(Subjects.tools_probe_agent_subtree(a)),  # the registry's reachability probe for its own pods
+        # a call this agent makes through the registry with updates asked for: the registry relays the tool's
+        # progress and log entries here, on the agent's OWN subtree, named with the AUTHENTICATED agent id (never the
+        # connect-name pod id), and refuses a caller-supplied subject that names anyone else
+        str(Subjects.tools_updates_caller_subtree(a)),
         # nothing publishes the acl invalidation subjects any more (epoch-task-06 contract: the access
         # tables' row broadcasts and write generations are the only invalidation). Still granted to an
         # agent pod, and to nobody else, for one reason: an SDK pod a release back still subscribes at
@@ -2111,6 +2208,15 @@ def _tool_pod(
         # tree (``_INBOX_registry_*.>``) was not: that one would have let any tool pod forge a reply
         # into any other pod's in-flight call.
         str(Subjects.tools_result_pod_wildcard(p)),
+        # the pod's updates (progress and log entries) for a call that asked for them, under its OWN id as its
+        # results are, so no pod can push an update into another pod's call. Core NATS and best effort; only the
+        # registry subscribes, and it relays to the caller
+        str(Subjects.tools_progress_pod_wildcard(p)),
+        # the pod's OWN events, outside any call, into the ``{ns}-tool-events`` stream the registry declares: a
+        # JetStream publish is a core publish acknowledged on this pod's inbox, so it needs no JetStream grant.
+        # Under its VERIFIED id alone, so no pod can publish an event under another pod's id; and no consumer
+        # grant on the stream, since a tool pod reads no pod's events, its own included
+        str(Subjects.tool_pod_events_pod_wildcard(p)),
         # a tool pod gets no hub handshake, so it learns its credential's lifetime from the server
         # that will end the connection at expiry. A pod that guessed longer than the hub minted
         # renewed after the server had already closed it, and crash-looped.
@@ -2134,6 +2240,9 @@ def _tool_pod(
         f"{inbox}.>",
         str(Subjects.tools_internal(p)),  # own pod's proxied calls only
         str(Subjects.tools_probe(p)),  # own pod's liveness probes only
+        # a call this pod makes through the registry (``ToolCallClient``) with updates asked for: the registry
+        # relays them here, onto the pod's OWN subtree, and refuses a subject naming anyone else
+        str(Subjects.tools_updates_caller_subtree(p)),
         CROSS_PLATFORM_CACHE_INVALIDATE,  # learns of a peer replica's write; see the publish half
         *hitl_sessions,  # own authorized tools' session control plane only
         *pipe_up,  # own authorized tools' streams, own pod id, caller's half only
@@ -2251,6 +2360,9 @@ def _registry(
         # primitive is enforced in the proxy, not here: it publishes only to a subject naming the
         # call's VERIFIED agent id (re-stamped from the identity token, never the claimed envelope).
         str(Subjects.tools_reply_wildcard()),
+        # a call's updates relayed to its caller. the same wildcard justification as the reply family above; the
+        # proxy relays only to a subject naming the call's VERIFIED caller
+        str(Subjects.tools_updates_wildcard()),
         # the hub's ``registry_identity`` factory, loaded into this process, takes a hub-minted token
         # for the registry's own reads; the RBAC stack and the hub's ``registry_auth`` factories then
         # read L3 through the broker (``NatsProxyL3Backend``), which checks that token at its door.
@@ -2269,6 +2381,9 @@ def _registry(
         str(Subjects.tools_discover()),  # queue-grouped: registry
         str(Subjects.tools_register()),
         str(Subjects.tools_heartbeat_wildcard()),
+        # each forwarded call's updates, one exact subject per call that asked for them; the family, because one
+        # registry connection fronts every pod
+        str(Subjects.tools_progress_wildcard()),
         CROSS_PLATFORM_CACHE_INVALIDATE,
     )
     return PrincipalPermissions(
@@ -2314,6 +2429,9 @@ def _registry(
             # permits -- a live conflict with the narrowing above, and the reason capability is a
             # per-resource decision rather than a per-principal one.
             JsResource.stream(result_stream_name()),
+            # the tool pods' own events: the registry DECLARES this stream at startup, as it declares the result
+            # stream, and reads nothing from it -- each event is for the consumers an operator granted its pod
+            JsResource.stream(tool_events_stream_name()),
         ),
     )
 

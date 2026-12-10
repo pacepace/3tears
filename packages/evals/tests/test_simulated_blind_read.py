@@ -9,6 +9,7 @@
 | A prefix is a random sample | 120 cases valued by their position in the store; prefixes of 10 to 40 over 600 seeds | The prefix mean is within four standard errors of the population's; every case is in the first 10 at the rate 10/120 within 4.5 standard errors. The first rows in store order miss the mean by 40 or more |
 | A skip that follows content biases what is read | The same population; a rater who skips the upper half of the values | The answered prefix's mean misses the population's by more than 25: which is why a standing carries its skips |
 | Slot balance | Every prefix of ``2m`` pair items, 200 seeds | Exactly ``m`` with the control in slot A |
+| A sitting is dealt at random and keeps every read's sample random | 48 cases dealt into three shares, a pair read over each, sat together; 300 seeds; a rater who answers the sitting from the top and stops after every item | Each case lands in the first share at the rate a third within 4.5 standard errors; each read's answered items are the first of its own order at every stop (``read_sample`` says ``random``); each read opens a round at the rate a third within four standard errors |
 | A catch rate's exact interval covers the truth | A judge that catches a reader's failures at a true rate of 0.02 to 0.98, over 2 to 40 failures; 2,000 reads a cell | The exact (Clopper-Pearson) 95% interval served beside the rate misses the true rate at most 5% (plus four standard errors) in every cell |
 
 Every draw is through :func:`~threetears.evals.analysis.blind_read.draw_blind_read`. The stopping row reads its
@@ -31,6 +32,8 @@ from threetears.evals.analysis.blind_read import (
     draw_blind_read,
     exact_sign_test_p,
     read_sample,
+    share_cases,
+    sitting_order,
 )
 from threetears.evals.schema import (
     EvalResult,
@@ -254,6 +257,45 @@ def test_every_prefix_of_two_m_pairs_holds_m_with_the_control_in_slot_a() -> Non
         lean += control_in_a[0]
     # The first slot of a block is a fair coin across seeds: within four standard errors of a half.
     assert abs(lean / 200 - 0.5) <= 4 * math.sqrt(0.25 / 200)
+
+
+def test_a_sitting_deals_random_shares_and_answering_it_from_the_top_answers_a_random_sample_of_every_read() -> None:
+    results, evidence, declared = _population(48, arms=2)
+    cases = sorted({result.test_case_id for result in results})
+    dealt = dict.fromkeys(cases, 0)
+    opened = {0: 0, 1: 0, 2: 0}
+    rounds = 0
+    for seed in range(300):
+        shares = share_cases(cases, 3, f"sim-{seed}")
+        for case in shares[0]:
+            dealt[case] += 1
+        reads = [
+            draw_blind_read(
+                [result for result in results if result.test_case_id in set(share)],
+                evidence,
+                [DIM],
+                declared,
+                scope_id="sim",
+                created_by="sim",
+                seed=seed * 3 + at,
+            )
+            for at, share in enumerate(shares)
+        ]
+        ordered = sitting_order(reads)
+        given: dict[str, list[BlindAnswer]] = {read.id: [] for read in reads}
+        for stop, (read, item) in enumerate(ordered, start=1):
+            given[read.id].append(BlindAnswer(item=item.item, rater="sim", skipped=True))
+            # Only the read just answered moves; every other keeps the sample it had.
+            sample = read_sample(read.model_copy(update={"answers": given[read.id]}), "sim")
+            assert sample.sample == "random", (seed, stop, read.id)
+        for at in range(0, 48, 3):
+            rounds += 1
+            opened[[read.id for read in reads].index(ordered[at][0].id)] += 1
+    # Each case lands in the first share at the rate a third, within 4.5 standard errors (48 cases checked).
+    for count in dealt.values():
+        assert abs(count / 300 - 1 / 3) <= 4.5 * math.sqrt((1 / 3) * (2 / 3) / 300), dealt
+    for count in opened.values():
+        assert abs(count / rounds - 1 / 3) <= 4 * math.sqrt((1 / 3) * (2 / 3) / rounds), opened
 
 
 @pytest.mark.parametrize("rate", [0.02, 0.1, 0.3, 0.5, 0.8, 0.98])

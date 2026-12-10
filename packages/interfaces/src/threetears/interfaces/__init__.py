@@ -6,6 +6,8 @@ One module per domain:
   ``3tears-iam`` (who a caller is) and ``3tears-agent-acl`` (what they may do) both name.
 - :mod:`threetears.interfaces.media` -- the media capability Protocols shared by media
   providers (``3tears-models``, ``3tears-object-store``) and consumers (``3tears-agent-tools``).
+- :mod:`threetears.interfaces.confirmation` -- a gated tool's confirmation rule, which
+  ``3tears-agent-tools`` declares on a tool and ``3tears-conversations`` reads.
 
 The rule: Protocols, the value types and enums that cross them, and pure helpers over those
 types. No implementations, no third-party imports, no dependencies. A package that speaks

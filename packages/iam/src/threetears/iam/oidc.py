@@ -32,6 +32,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -212,6 +213,7 @@ def verify_id_token(
     audience: str,
     algorithms: Sequence[str] = DEFAULT_SIGNING_ALGORITHMS,
     clock_skew_seconds: int = 60,
+    now: datetime | None = None,
 ) -> Mapping[str, Any]:
     """Verify an ``id_token``'s signature, issuer, audience, and expiry.
 
@@ -231,6 +233,9 @@ def verify_id_token(
     :ptype algorithms: Sequence[str]
     :param clock_skew_seconds: leeway on expiry.
     :ptype clock_skew_seconds: int
+    :param now: the instant ``exp``, ``nbf`` and ``iat`` are judged at; the current time by
+        default. Supplied, verification reads no clock.
+    :ptype now: datetime | None
     :return: the verified claims.
     :rtype: Mapping[str, Any]
     :raises OidcTokenError: on any failure, with ``reason`` naming which check it was.
@@ -254,7 +259,7 @@ def verify_id_token(
         raise OidcTokenError(f"id_token could not be decoded ({type(exc).__name__}).", reason="signature") from exc
 
     registry = jose_jwt.JWTClaimsRegistry(
-        now=int(time.time()),
+        now=int(time.time()) if now is None else int(now.timestamp()),
         leeway=clock_skew_seconds,
         iss={"essential": True, "value": issuer},
         aud={"essential": True, "value": audience},
