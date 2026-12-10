@@ -350,3 +350,8 @@ line under the analyst's headline is withdrawn, and `information-architecture.md
 on `evals/report-takeaway`, an analyst page served over evidence that has since moved: the page itself says so in one
 line at its top (e.g. "Written before 3 more runs finished; regenerate to include them"), reusing the check the
 listing already makes; Discodon is told. Not granted: merging any PR.
+
+**2026-12-10 (night, last).** On the before-and-after run's writer and size, (a) Opus on 6 campaigns, (b) Opus on 8 at
+$60, (c) Sonnet on 8: "yep a". So Chunk 03 runs Opus 5.5 as writer and editor on 6 held-out campaigns, hard cap $40,
+the writer on the promo-credit Anthropic keys with failover and the judge on OpenRouter (disclosed: the harness needs a
+judge of another family; under $1 expected). Not granted: spend past $40.
