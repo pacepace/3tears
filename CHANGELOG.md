@@ -6,19 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### evals: the headline leads on what separates the arms, and a judged host measure is named (#1465)
+### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
 
-**Fixed:** a pass rate every arm ties on (the same count of the same graded trials) is never a campaign's lead,
-declared or exploratory (owner, 2026-12-09). With no graders' order, the page leads on the aspect's own verdict line,
-which names what does separate the arms and then says `The pass rule could not separate the arms: every arm passed 0
-of 60 trials on 20 cases.` A choice, which reads its arms on the pass rate alone, leads on that sentence, set in bold
-as its decision. Wherever the arms tie, whatever the lead reads, the aspect's verdict line (its page and the quick
-print) and the campaign's lead say the tie after the decision and its figures, and an aspect's fold and a listing's
-verdict say it in place of the tied rows or pairs. One rule decides a tie for every surface: none where a margin
-settles it (an arm shown no worse than the margin, or the pass rate's equivalence test separated), where the arms are
-not read against each other (split across cells, under different definitions or setups, or one answered nothing), or
-where the run stopped short or measured its test setup. Why a gate failed names the decision, never the tie. A rate
-that differs in any arm keeps today's lead.
+**Fixed:** a reading every arm ties on is never a campaign's lead nor an aspect's verdict line's, and is not named
+there, declared or exploratory (owner, 2026-12-09 and 2026-12-10): the pass rate where each arm passed the same count
+of the same graded trials, and a grader's measure, check or judged dimension every arm reads the same over the same
+cases (a quick eval's check at 0 of 15 in every arm no longer leads with `Sourced score: Bad level with C`). The lead
+passes over it to the next grader listed, or to what separates the arms (`Reply cites policy check: Bad worse than C.`
+where every arm passes 0 of 60 trials); where nothing does, it says so plainly in the undecided words (`The evidence cannot tell same and current
+apart on any reading.`), never listing what was compared. A choice whose arms tie on the pass rate, which it reads them
+on alone, leads on and folds under `The evidence cannot tell C, R-ground and Bad apart.` No surface says "the pass rule
+could not separate the arms": true but obvious. The tied rows and pairs stay in the scorecard and the aspect's tables,
+as data. One rule (`verdict.arms_tie`) decides a tie for every surface: none where a margin settles it (an arm shown no
+worse than the margin, a contrast read separated or equivalent, or the bet advising a switch), where the arms are not
+read against each other (split across cells, under different definitions or setups, or one answered nothing), or where
+the run stopped short or measured its test setup. A reading that differs in any arm keeps today's lead.
 
 **Fixed:** a number in a family the host declared `graded_by="judge"` is named in the bundle's
 `unreported_observations` (`<name> (a judge-graded host measure: only an engine claim criterion or rubric dim ranks;
