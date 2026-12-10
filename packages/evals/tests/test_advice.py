@@ -201,9 +201,11 @@ def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() ->
     result = asyncio.run(
         _eval(same, same, "gate", question="Is v2 no worse than v1?", margin=0.05).run(store=":memory:")
     )
-    assert result.render().splitlines()[0] == (
-        "gate: Advice: switch to v2. At worst it is 10 points behind v1, past the 5 points you allow."
-    )
+    first, second = result.render().splitlines()[:2]
+    assert first == "gate: Advice: switch to v2. At worst it is 10 points behind v1, past the 5 points you allow."
+    # The arms read alike on the measure the bet reads, and the margin settles nothing: a switch the bet advises is
+    # no proof, so the line after the advice says the evidence cannot tell them apart, never that one leads.
+    assert second == "gate: The evidence cannot tell v2 and v1 apart on any reading the question asks."
 
 
 def test_the_gate_stays_on_the_proof_whatever_the_advice_says() -> None:
