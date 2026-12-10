@@ -5,6 +5,15 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-10.** On how tests stop reading the live clock and randomness, the owner turned from `threetears.ambient`:
+"I have become deeply skeptical of ambient, mainly for the new package it requires. I don't think the maintainer will
+accept, and I think he'd be right to not structure packages to satisfy a test tool", then "let's pivot to the new
+approach to cacheability". The new approach: testament pins the wall clock and entropy per test, in its recorder and in
+a pytest plugin that runs off the pool too, with a `pin` fixture for tests and a `[suites.<s>.pin]` manifest table
+(brookstalley/testament#1470). 3tears' product code and package graph do not change for it. This replaces the
+2026-12-03 rulings that created `3tears-ambient` and made `ambient.real_now()` the exception route; `feat/ambient` is
+not landed.
+
 **2026-12-09.** Asked whether to decline caching for the `loop_timing` suite, whose verdict measures the host rather
 than the code, the owner said "yes to all". Landed in `.testament.toml` as `uncacheable` on the three exclusive timing
 suites (`loop_timing`, and `integration_timing` / `integration_yugabyte_timing`, which run the same `loop_timing`-marked
