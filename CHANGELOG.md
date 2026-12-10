@@ -29,6 +29,22 @@ its form, so stuck cuts advance on their next pass with no data touched. An olde
 (it reads the metadata by key and ignores the word: keys unknown as today). The format's version stays 4; rolling
 upgrades work in either order.
 
+### core: a commit's naming reaches only its own settle, never a task it spawned that writes later
+
+**Fixed** (a dev cluster's hub: the log keeper's scrub flagged 6 records of `nats_pod_connections` whose `s_min` was 40
+and 70 minutes older than the records). A commit's settle and its `after_commit` steps run inside the commit's naming
+(`naming_commit_s_min`, `naming_delta_files`, ...), and a task created there copied that context: a long-lived one (the
+hub fence's retry task) named that commit's `s_min` on the epoch record of every write it made for the rest of its life,
+since `advance_for_write` prefers the commit's `s_min` to the write's own stamp. The rows were stamped fresh; only the
+records named the old stamp, so the scrub raised false margin violations. A write of a table the commit named a delta
+file for would have named that commit's file too. Now each naming holds only while its block is open
+(`broker_generation.BlockNamed`, `naming_in_block`, `named_in_block`): a task started inside reads it while the block
+runs and the default once it has ended. A transaction's settle enters its naming inside the shielded task, so a settle
+that runs on after its caller is cancelled still names its commit. The commit's own records, and writes the settle
+awaits, name the commit as before.
+
+**Consumers:** nothing to change.
+
 ### core: a collection's own advance keys its records by its own tenancy, whatever name its instance is bound to
 
 **Fixed** (the hub's logs on a dev cluster: `audit_events` reported undeclared once a process). A collection's

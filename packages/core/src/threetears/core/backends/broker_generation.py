@@ -69,6 +69,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final, Protocol, TypedDict, runtime_checkable
 
 from threetears.core.backends.protocol import LoadAnswer, LoadOutcome
@@ -99,6 +100,7 @@ __all__ = [
     "HUB_CAPABILITIES_FIELD",
     "STAMPS_EPOCH_FIELD",
     "STAMP_S_MIN_FIELD",
+    "BlockNamed",
     "BrokerGenerationSource",
     "CopyPrefixesEntry",
     "GenerationReader",
@@ -107,6 +109,7 @@ __all__ = [
     "committed_generations_record",
     "forget_reply_generations",
     "named_changed_rows",
+    "named_in_block",
     "named_commit_generation",
     "named_commit_s_max",
     "named_commit_s_min",
@@ -121,6 +124,7 @@ __all__ = [
     "naming_commit_scopes",
     "naming_copy_prefixes",
     "naming_delta_files",
+    "naming_in_block",
     "naming_unconfirmed_delta_files",
     "note_load_answer",
     "note_advanced_generation",
@@ -189,8 +193,67 @@ DELTA_FILES_FIELD: Final = "delta_files"
 LOAD_LANE_FIELD: Final = "lane"
 LOAD_WRITE_VERSION_FIELD: Final = "write_version"
 
+
+class BlockNamed[T]:
+    """what one naming block (``naming_delta_files``, ``naming_commit_s_min``, ...) named, read only while that block is
+    open: :func:`naming_in_block` closes it as the block ends, and :func:`named_in_block` then reads the default.
+
+    WHY (a dev hub's log keeper, 2026-12-09): a task created inside a block copies the context, so before this a
+    long-lived task spawned during a commit's settle (the hub fence's retry task) went on naming that commit's ``s_min``
+    on the epoch record of every write it made for the rest of its life: records 40 and 70 minutes younger than the
+    stamp, which the scrub flagged as below a later mark's restore floor. A write of a table the commit named a delta
+    file for would have named that commit's file. A task spawned inside the block that writes while it is open (the
+    settle's own ``asyncio.gather``) is part of the commit and still reads it. No timer: the block's own end closes it.
+    The one field written after creation is ``open``, once, by the block that made it.
+    """
+
+    __slots__ = ("open", "value")
+
+    def __init__(self, value: T) -> None:
+        self.value = value
+        self.open = True
+
+
+@contextmanager
+def naming_in_block[T](var: ContextVar[BlockNamed[T] | None], value: T) -> Iterator[None]:
+    """name ``value`` in ``var`` for this block only (:class:`BlockNamed`): replaces what an enclosing block named, and a
+    task started inside the block reads it only until the block ends.
+
+    :param var: the naming's context variable
+    :ptype var: ContextVar[BlockNamed[T] | None]
+    :param value: what the block names
+    :ptype value: T
+    :return: a context in which it is named
+    :rtype: Iterator[None]
+    """
+    held = BlockNamed(value)
+    token = var.set(held)
+    try:
+        yield
+    finally:
+        held.open = False
+        var.reset(token)
+
+
+def named_in_block[T](var: ContextVar[BlockNamed[T] | None], default: T) -> T:
+    """what the open block named in ``var`` (:func:`naming_in_block`); ``default`` outside one, or once the block that
+    named it in this context has ended.
+
+    :param var: the naming's context variable
+    :ptype var: ContextVar[BlockNamed[T] | None]
+    :param default: what no open block names
+    :ptype default: T
+    :return: the named value, or ``default``
+    :rtype: T
+    """
+    held = var.get()
+    return held.value if held is not None and held.open else default
+
+
 #: the delta files of the commit being made in this context, by table (:func:`naming_delta_files`)
-_DELTA_FILES: ContextVar[Mapping[str, str]] = ContextVar("threetears_commit_delta_files", default={})
+_DELTA_FILES: ContextVar[BlockNamed[Mapping[str, str]] | None] = ContextVar(
+    "threetears_commit_delta_files", default=None
+)
 
 
 @contextmanager
@@ -205,11 +268,8 @@ def naming_delta_files(files: Mapping[str, str]) -> Iterator[None]:
     :return: a context in which the commit names them
     :rtype: Iterator[None]
     """
-    token = _DELTA_FILES.set(dict(files))
-    try:
+    with naming_in_block(_DELTA_FILES, MappingProxyType(dict(files))):
         yield
-    finally:
-        _DELTA_FILES.reset(token)
 
 
 def named_delta_files() -> dict[str, str]:
@@ -218,7 +278,8 @@ def named_delta_files() -> dict[str, str]:
     :return: table -> its delta file's name; empty when the commit names none
     :rtype: dict[str, str]
     """
-    return dict(_DELTA_FILES.get())
+    named: Mapping[str, str] = named_in_block(_DELTA_FILES, EMPTY)
+    return dict(named)
 
 
 #: the request field naming, for each table a commit dropped key prefixes of from the COPY only, those prefixes and the
@@ -310,7 +371,9 @@ def read_copy_prefixes(value: Any) -> dict[str, CopyPrefixesEntry]:
 
 
 #: the copy prefixes of the commit being made in this context, by table (:func:`naming_copy_prefixes`)
-_COPY_PREFIXES: ContextVar[Mapping[str, CopyPrefixesEntry]] = ContextVar("threetears_commit_copy_prefixes", default={})
+_COPY_PREFIXES: ContextVar[BlockNamed[Mapping[str, CopyPrefixesEntry]] | None] = ContextVar(
+    "threetears_commit_copy_prefixes", default=None
+)
 
 
 @contextmanager
@@ -323,11 +386,8 @@ def naming_copy_prefixes(entries: Mapping[str, CopyPrefixesEntry]) -> Iterator[N
     :return: a context in which the commit names them
     :rtype: Iterator[None]
     """
-    token = _COPY_PREFIXES.set(dict(entries))
-    try:
+    with naming_in_block(_COPY_PREFIXES, MappingProxyType(dict(entries))):
         yield
-    finally:
-        _COPY_PREFIXES.reset(token)
 
 
 def named_copy_prefixes() -> dict[str, CopyPrefixesEntry]:
@@ -337,12 +397,15 @@ def named_copy_prefixes() -> dict[str, CopyPrefixesEntry]:
     :return: table -> its entry; empty when the commit names none
     :rtype: dict[str, CopyPrefixesEntry]
     """
-    return dict(_COPY_PREFIXES.get())
+    named: Mapping[str, CopyPrefixesEntry] = named_in_block(_COPY_PREFIXES, EMPTY)
+    return dict(named)
 
 
 #: the tokens the broker's reply to the commit being settled in this context named, by table
 #: (:func:`naming_commit_generations`): read-only, replaced whole by each block
-_COMMIT_GENERATIONS: ContextVar[Mapping[str, str]] = ContextVar("threetears_commit_generations", default=EMPTY)
+_COMMIT_GENERATIONS: ContextVar[BlockNamed[Mapping[str, str]] | None] = ContextVar(
+    "threetears_commit_generations", default=None
+)
 
 
 @contextmanager
@@ -362,11 +425,8 @@ def naming_commit_generations(tokens: Mapping[str, str]) -> Iterator[None]:
     :return: a context in which they are named
     :rtype: Iterator[None]
     """
-    token = _COMMIT_GENERATIONS.set(frozen(tokens))
-    try:
+    with naming_in_block(_COMMIT_GENERATIONS, frozen(tokens)):
         yield
-    finally:
-        _COMMIT_GENERATIONS.reset(token)
 
 
 def named_commit_generation(table_name: str) -> str | None:
@@ -378,7 +438,7 @@ def named_commit_generation(table_name: str) -> str | None:
     :return: the token; None outside a settle, or when the reply named none for the table
     :rtype: str | None
     """
-    return _COMMIT_GENERATIONS.get().get(table_name)
+    return named_in_block(_COMMIT_GENERATIONS, EMPTY).get(table_name)
 
 
 #: the request field naming the scopes a commit's transaction touched (the states, ``state:CA``, as the writer's
@@ -391,7 +451,9 @@ def named_commit_generation(table_name: str) -> str | None:
 COMMIT_SCOPES_FIELD: Final = "scopes"
 
 #: the unconfirmed delta files of the advance being made in this context, by table (:func:`naming_unconfirmed_delta_files`)
-_UNCONFIRMED_DELTA_FILES: ContextVar[Mapping[str, str]] = ContextVar("threetears_unconfirmed_delta_files", default={})
+_UNCONFIRMED_DELTA_FILES: ContextVar[BlockNamed[Mapping[str, str]] | None] = ContextVar(
+    "threetears_unconfirmed_delta_files", default=None
+)
 
 
 @contextmanager
@@ -407,11 +469,8 @@ def naming_unconfirmed_delta_files(files: Mapping[str, str]) -> Iterator[None]:
     :return: a context in which the advance names them unconfirmed
     :rtype: Iterator[None]
     """
-    token = _UNCONFIRMED_DELTA_FILES.set(dict(files))
-    try:
+    with naming_in_block(_UNCONFIRMED_DELTA_FILES, MappingProxyType(dict(files))):
         yield
-    finally:
-        _UNCONFIRMED_DELTA_FILES.reset(token)
 
 
 def named_unconfirmed_delta_files() -> dict[str, str]:
@@ -420,7 +479,8 @@ def named_unconfirmed_delta_files() -> dict[str, str]:
     :return: table -> its unconfirmed delta file's name; empty when none is named
     :rtype: dict[str, str]
     """
-    return dict(_UNCONFIRMED_DELTA_FILES.get())
+    named: Mapping[str, str] = named_in_block(_UNCONFIRMED_DELTA_FILES, EMPTY)
+    return dict(named)
 
 
 #: where an ``l3.load_files`` request made in this context notes the broker's answer: the rows the broker says it
@@ -467,7 +527,7 @@ def note_load_answer(rows: int, *, files: tuple[int, ...] | None = None, outcome
 
 
 #: the scopes the commit being made in this context touched (:func:`naming_commit_scopes`)
-_COMMIT_SCOPES: ContextVar[tuple[str, ...]] = ContextVar("threetears_commit_scopes", default=())
+_COMMIT_SCOPES: ContextVar[BlockNamed[tuple[str, ...]] | None] = ContextVar("threetears_commit_scopes", default=None)
 
 
 @contextmanager
@@ -481,11 +541,8 @@ def naming_commit_scopes(scopes: Sequence[str]) -> Iterator[None]:
     :return: a context in which the commit names them
     :rtype: Iterator[None]
     """
-    token = _COMMIT_SCOPES.set(tuple(scopes))
-    try:
+    with naming_in_block(_COMMIT_SCOPES, tuple(scopes)):
         yield
-    finally:
-        _COMMIT_SCOPES.reset(token)
 
 
 def named_commit_scopes() -> tuple[str, ...]:
@@ -494,7 +551,7 @@ def named_commit_scopes() -> tuple[str, ...]:
     :return: the scopes; empty when the commit names none
     :rtype: tuple[str, ...]
     """
-    return _COMMIT_SCOPES.get()
+    return named_in_block(_COMMIT_SCOPES, ())
 
 
 #: the request field naming the lowest row epoch a commit's transaction stamped (``s_min``; the row epoch's hybrid
@@ -506,7 +563,7 @@ def named_commit_scopes() -> tuple[str, ...]:
 COMMIT_S_MIN_FIELD: Final = "s_min"
 
 #: the lowest row epoch the commit being made in this context stamped (:func:`naming_commit_s_min`)
-_COMMIT_S_MIN: ContextVar[int | None] = ContextVar("threetears_commit_s_min", default=None)
+_COMMIT_S_MIN: ContextVar[BlockNamed[int | None] | None] = ContextVar("threetears_commit_s_min", default=None)
 
 
 @contextmanager
@@ -520,11 +577,8 @@ def naming_commit_s_min(s_min: int | None) -> Iterator[None]:
     :return: a context in which the commit names it
     :rtype: Iterator[None]
     """
-    token = _COMMIT_S_MIN.set(s_min)
-    try:
+    with naming_in_block(_COMMIT_S_MIN, s_min):
         yield
-    finally:
-        _COMMIT_S_MIN.reset(token)
 
 
 def named_commit_s_min() -> int | None:
@@ -533,7 +587,7 @@ def named_commit_s_min() -> int | None:
     :return: the stamp; None when the commit names none
     :rtype: int | None
     """
-    return _COMMIT_S_MIN.get()
+    return named_in_block(_COMMIT_S_MIN, None)
 
 
 #: the request field naming the highest row epoch a commit's transaction stamped (``s_max``), sent on ``l3.tx.commit``
@@ -545,7 +599,7 @@ def named_commit_s_min() -> int | None:
 COMMIT_S_MAX_FIELD: Final = "s_max"
 
 #: the highest row epoch the commit being made in this context stamped (:func:`naming_commit_s_max`)
-_COMMIT_S_MAX: ContextVar[int | None] = ContextVar("threetears_commit_s_max", default=None)
+_COMMIT_S_MAX: ContextVar[BlockNamed[int | None] | None] = ContextVar("threetears_commit_s_max", default=None)
 
 
 @contextmanager
@@ -559,11 +613,8 @@ def naming_commit_s_max(s_max: int | None) -> Iterator[None]:
     :return: a context in which the commit names it
     :rtype: Iterator[None]
     """
-    token = _COMMIT_S_MAX.set(s_max)
-    try:
+    with naming_in_block(_COMMIT_S_MAX, s_max):
         yield
-    finally:
-        _COMMIT_S_MAX.reset(token)
 
 
 def named_commit_s_max() -> int | None:
@@ -572,7 +623,7 @@ def named_commit_s_max() -> int | None:
     :return: the stamp; None when the commit names none
     :rtype: int | None
     """
-    return _COMMIT_S_MAX.get()
+    return named_in_block(_COMMIT_S_MAX, None)
 
 
 #: the request field saying whether the write a request carries stamps row epochs: ``true`` for rows of a table that
