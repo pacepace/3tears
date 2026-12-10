@@ -29,13 +29,10 @@ import pytest
 
 pa = pytest.importorskip("pyarrow")
 
-from threetears.core.collections import delta_list  # noqa: E402
 from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_list import (  # noqa: E402
     DeltaListPosition,
-    _read_reach,
-    _record_reach_job,
     append_delta_list_job,
     delta_file_ranges_at,
     delta_list_entry,
@@ -71,6 +68,12 @@ _NIGHT_RECORDS = 100_000
 def _reach_path(root: Path, table: str, incarnation: str = _INC) -> Path:
     """where the list keeps how far the walk reached, by its layout: beside the blocks, by name."""
     return root / table / "records" / incarnation / "reached.json"
+
+
+def _write_point(root: Path, table: str, reached: str, position: int) -> None:
+    """a writer's recorded point, in the reach file's own form (format 1: the token the list holds every record
+    through, the list position of its newest entry at or before it), as a fold's list round leaves it."""
+    _reach_path(root, table).write_text(json.dumps({"format": 1, "reached": reached, "position": position}))
 
 
 class _Log:
@@ -455,19 +458,21 @@ class _Here(ProcessWorkers):
 
 
 def _writer_between_the_reads(monkeypatch: pytest.MonkeyPatch, write: Callable[[], None]) -> list[str]:
-    """``write`` runs once, just before the reader's first read of the writer's reach file: after its read of the
-    list's blocks, as a writer on another worker lands there. The reach is then read as the code reads it. Answers the
-    reads of the reach file, in order, each named by when it came (``after the writer``)."""
-    real = _read_reach
+    """``write`` runs once, just before the reader's first read of the writer's reach file (``reached.json``, one small
+    file read by name): after its read of the list's blocks, as a writer on another worker lands there. The file is
+    then read as the code reads it. Answers the reads of the reach file, in order, each named by when it came (``after
+    the writer``)."""
+    real = Path.read_bytes
     reads: list[str] = []
 
-    def between(directory: Path, incarnation: str) -> tuple[str, int] | None:
-        if not reads:
-            write()
-        reads.append("after the writer")
-        return real(directory, incarnation)
+    def between(path: Path) -> bytes:
+        if path.name == "reached.json":
+            if not reads:
+                write()
+            reads.append("after the writer")
+        return real(path)
 
-    monkeypatch.setattr(delta_list, "_read_reach", between)
+    monkeypatch.setattr(Path, "read_bytes", between)
     return reads
 
 
@@ -480,7 +485,7 @@ def _quiet_list_then_a_round_between_the_reads(root: Path) -> tuple[_Log, str, C
     token = log.commit(_QUIET, f"{_QUIET}/v1-a1.arrow")
     as_the_pool(append_delta_list_job, str(root), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
     log.others(4)
-    as_the_pool(_record_reach_job, str(root), ((_QUIET, _INC, f"{_INC}:{log.seq}", 1),))
+    _write_point(root, _QUIET, f"{_INC}:{log.seq}", 1)
     old_head = log.seq
     late = log.commit(_QUIET, f"{_QUIET}/v2-a2.arrow")
     log.others(2)
@@ -489,7 +494,7 @@ def _quiet_list_then_a_round_between_the_reads(root: Path) -> tuple[_Log, str, C
     def round_() -> None:
         entry = delta_list_entry(2, log.records[int(late.rpartition(":")[2])])
         as_the_pool(append_delta_list_job, str(root), _QUIET, _INC, f"{_INC}:0", (entry,))
-        as_the_pool(_record_reach_job, str(root), ((_QUIET, _INC, f"{_INC}:{log.seq}", 2),))
+        _write_point(root, _QUIET, f"{_INC}:{log.seq}", 2)
 
     return log, token, round_
 
@@ -547,7 +552,7 @@ async def test_a_point_ahead_of_the_list_the_reader_sees_is_not_trusted(tmp_path
     token = log.commit(_QUIET, f"{_QUIET}/v1-a1.arrow")
     as_the_pool(append_delta_list_job, str(tmp_path), _QUIET, _INC, f"{_INC}:0", (delta_list_entry(1, log.records[1]),))
     log.others(4)
-    _reach_path(tmp_path, _QUIET).write_text(json.dumps({"format": 1, "reached": f"{_INC}:{log.seq}", "position": 2}))
+    _write_point(tmp_path, _QUIET, f"{_INC}:{log.seq}", 2)
     log.age_out()
     seen = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(token, 1), f"{_INC}:{log.seq}")
     assert (seen.span.outcome, seen.span.reason) == ("incomplete", "list_behind_log")
