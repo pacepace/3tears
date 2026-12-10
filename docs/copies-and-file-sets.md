@@ -110,16 +110,25 @@ async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) ->
         wanted={TABLE: shop.log.head()},
         data_time=AT,
     )
+    lease = KVLease(None, bucket=leases, pod_id="pod-a", expire_entries=True)
     with shop.store.lease(version):
         return await update_set(
             positions,
-            KVLease(None, bucket=leases, pod_id="pod-a", expire_entries=True),
+            lease,
             shop.writer,
             at,
             [cut_spec(region) for region in REGIONS],
             concurrency=2,
+            # the set's keys are the caller's: led by its lease's scope, the one its grant covers
+            position_prefix=lease.stored_key(SET_POSITION_PREFIX),
+            failed_prefix=lease.stored_key(FAILED_CUT_PREFIX),
         )
 ```
+
+`position_prefix=` and `failed_prefix=` are required, and so is `prefix=` on every `failed_cuts` call: pass your
+lease's stored form of `cut_updates.SET_POSITION_PREFIX` and `failed_cuts.FAILED_CUT_PREFIX`, as above. A pod's grant
+on a shared bucket covers only its own scope, so a bare prefix is a key the pod is refused (each refused read waits out
+the KV call's deadline).
 
 The sample's change upserts two `east` orders, upserts one `west` order and deletes another `west` order. The pass
 writes into those two cuts only:
@@ -148,7 +157,7 @@ record. Any other failure holds the set's position, as does a cut another proces
 
 A failed cut named again whose listing stands below the set's position is answered `Wrote.BEHIND`, nothing written:
 write its full after the pass, as for `Wrote.RESET`, then call `failed_cuts.clear_failed` with where its listing now
-stands. A cut is failed here when it has a record or the set's position names it (the position keeps the name until
+stands (and the same `prefix=` as the pass's `failed_prefix=`). A cut is failed here when it has a record or the set's position names it (the position keeps the name until
 the cut's full lands, so a record deleted by hand still gets the cut built whole). Compare `CutUpdate.failed.version`
 and `.code` with yours first: at the same version and code the build failed already, so leave it. With no record
 (`CutUpdate.failed` is None), write it whole. When a full you write after the pass fails, call `failed_cuts.record_failed` under its claim.

@@ -31,7 +31,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.cut_updates import SetUpdate, UpdatePass, update_set
+from threetears.core.collections.cut_updates import SET_POSITION_PREFIX, SetUpdate, UpdatePass, update_set
 from threetears.core.collections.delta_files import TableDelta, read_delta_key_rows, write_delta_file
 from threetears.core.collections.delta_list import (
     append_delta_list_job,
@@ -42,6 +42,7 @@ from threetears.core.collections.delta_list import (
     position_text,
 )
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange, EpochWalk, delta_range_keys
+from threetears.core.collections.failed_cuts import FAILED_CUT_PREFIX
 from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, FileSetWriter
 from threetears.core.collections.keyed_parts import MisshapenTableError
 from threetears.core.collections.moved_keys import DELETED_COLUMN, MovedSource
@@ -230,14 +231,18 @@ async def one_pass(shop: Shop, positions: KvBucketLike, leases: KvBucketLike) ->
         wanted={TABLE: shop.log.head()},
         data_time=AT,
     )
+    lease = KVLease(None, bucket=leases, pod_id="pod-a", expire_entries=True)
     with shop.store.lease(version):
         return await update_set(
             positions,
-            KVLease(None, bucket=leases, pod_id="pod-a", expire_entries=True),
+            lease,
             shop.writer,
             at,
             [cut_spec(region) for region in REGIONS],
             concurrency=2,
+            # the set's keys are the caller's: led by its lease's scope, the one its grant covers
+            position_prefix=lease.stored_key(SET_POSITION_PREFIX),
+            failed_prefix=lease.stored_key(FAILED_CUT_PREFIX),
         )
 
 

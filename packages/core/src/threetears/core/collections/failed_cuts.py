@@ -6,6 +6,13 @@ The key lives in the caller's positions bucket (memory storage, three replicas, 
 position, so a NATS restart loses both together and the position is re-derived from every listing: the safe side.
 Every read and write is by the one key; nothing here lists or scans. At most one key a cut of the set.
 
+**The key's prefix is the caller's, always given** (``prefix=``, no default; 2026-12-09). WHY: a pod's grant on a shared
+bucket covers only its own owner scope (``<scope>.>``, ``subject_permissions.kv_owner_keys``), so the one prefix that
+reaches the record is the caller's lease-stored form (``KVLease.stored_key(FAILED_CUT_PREFIX)``). A default of the bare
+:data:`FAILED_CUT_PREFIX` read outside every pod's grant: on a real pod each such read was refused and cost the KV call's
+whole deadline, while every test bucket (no grant) passed it. Required, a caller that forgets it fails at type-check
+and at the call, never on a live pod.
+
 Nothing here knows who reads a page: a record is written by a build that failed and cleared by one that succeeded.
 """
 
@@ -53,12 +60,13 @@ _CLEARED = counter(
 )
 
 
-def failed_cut_key(cut: CutKey, prefix: str = FAILED_CUT_PREFIX) -> str:
+def failed_cut_key(cut: CutKey, *, prefix: str) -> str:
     """the key holding a cut's failed record: ``<prefix>.<set segments>.<cut>`` (the set's ``/`` as the key's ``.``).
 
     :param cut: the cut
     :ptype cut: CutKey
-    :param prefix: the key's leading token (:data:`FAILED_CUT_PREFIX`, or the caller's lease-stored form of it)
+    :param prefix: the key's leading token: the caller's lease-stored form of :data:`FAILED_CUT_PREFIX`
+        (``KVLease.stored_key``), required because the caller's grant covers only its own scope (module docstring)
     :ptype prefix: str
     :return: the key
     :rtype: str
@@ -129,20 +137,21 @@ def _decoded(set_name: str, value: bytes) -> FailedCut:
 
 
 async def _read(positions: KvBucketLike, cut: CutKey, prefix: str) -> tuple[FailedCut | None, int | None]:
-    entry = await positions.get_entry(key=failed_cut_key(cut, prefix))
+    entry = await positions.get_entry(key=failed_cut_key(cut, prefix=prefix))
     if entry is None:
         return None, None
     return _decoded(cut.set_name, entry[0]), entry[1]
 
 
-async def read_failed(positions: KvBucketLike, cut: CutKey, prefix: str = FAILED_CUT_PREFIX) -> FailedCut | None:
+async def read_failed(positions: KvBucketLike, cut: CutKey, *, prefix: str) -> FailedCut | None:
     """the cut's failed record, by its key (one KV read); None when it has none.
 
     :param positions: the bucket the sets' positions are kept in
     :ptype positions: KvBucketLike
     :param cut: the cut
     :ptype cut: CutKey
-    :param prefix: the record key's leading token (:func:`failed_cut_key`)
+    :param prefix: the record key's leading token (:func:`failed_cut_key`): the caller's own, scoped as its grant
+        is; required (module docstring)
     :ptype prefix: str
     :return: the record, or None
     :rtype: FailedCut | None
@@ -159,7 +168,7 @@ async def record_failed(
     code: str,
     pinned: CutPosition,
     error: BaseException | str,
-    prefix: str = FAILED_CUT_PREFIX,
+    prefix: str,
 ) -> FailedCut:
     """record that the cut's own build failed: run under the cut's claim, by whoever ran the build (a set's pass for
     the cut's work in it; the caller for a full it writes after the pass), before the claim is let go.
@@ -181,7 +190,8 @@ async def record_failed(
     :ptype pinned: CutPosition
     :param error: the failure (its type name is kept), or that name
     :ptype error: BaseException | str
-    :param prefix: the record key's leading token (:func:`failed_cut_key`)
+    :param prefix: the record key's leading token (:func:`failed_cut_key`): the caller's own, scoped as its grant
+        is; required (module docstring)
     :ptype prefix: str
     :return: the record as its key holds it after the call
     :rtype: FailedCut
@@ -195,7 +205,7 @@ async def record_failed(
         when=datetime.now(UTC).isoformat(),
         error=name,
     )
-    key = failed_cut_key(cut, prefix)
+    key = failed_cut_key(cut, prefix=prefix)
     found, revision = await _read(positions, cut, prefix)
     for _ in range(_TRIES):
         if found is not None and not mine.supersedes(found):
@@ -234,7 +244,7 @@ async def clear_failed(
     cut: CutKey,
     *,
     upto: CutPosition,
-    prefix: str = FAILED_CUT_PREFIX,
+    prefix: str,
 ) -> bool:
     """delete the cut's failed record once its listing reaches the record's pin (:meth:`FailedCut.passed_by`): by the
     replica whose whole build succeeded, under the same claim, or by a pass that finds the record stale. One KV read and
@@ -247,7 +257,8 @@ async def clear_failed(
     :ptype cut: CutKey
     :param upto: where the cut's listing now stands, per table
     :ptype upto: CutPosition
-    :param prefix: the record key's leading token (:func:`failed_cut_key`)
+    :param prefix: the record key's leading token (:func:`failed_cut_key`): the caller's own, scoped as its grant
+        is; required (module docstring)
     :ptype prefix: str
     :return: whether this call deleted the record
     :rtype: bool
@@ -259,7 +270,7 @@ async def clear_failed(
 
 
 async def _deleted(positions: KvBucketLike, found: FailedCut, revision: int, prefix: str) -> bool:
-    gone = await positions.delete(key=failed_cut_key(found.cut, prefix), revision=revision)
+    gone = await positions.delete(key=failed_cut_key(found.cut, prefix=prefix), revision=revision)
     if gone:
         _CLEARED.inc()
         log.info(
