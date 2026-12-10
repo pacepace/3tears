@@ -51,9 +51,8 @@ proves needed, stop and say so: a schema minor is shipped once Discodon pins a c
   without one, so a campaign never shows two headlines. Chunk 02 shrinks to the docstring, the docs note and the stale
   "report document it is stored as" row. My earlier recommendation to the owner assumed the two pages coexisted |
   reported to the owner]
-- [OPEN (owner, asked 2026-12-10): an analyst page over evidence that has since moved is served as the campaign's
-  page with no signal on the page itself (only the listing's `why_regenerate`, `ops/analysis.py:954 _runs_moved`).
-  That breaks T2. Build the page marker here, or file it]
+- [DECISION (owner, 2026-12-10 night, last): an analyst page over evidence that has since moved says so in one line
+  at its top; built here as Chunk 05]
 - [DECISION (inferred): the judge of the before-and-after run is the harness's scoring and pairwise judge as run 5
   ran it; its spend counts against the $40 cap. If it cannot run on a promo-credit Anthropic key, the OpenRouter
   judge is used as run 5 did (owner: "openrouter and all", 2026-11-09) and the readout says so | reversible]
@@ -88,8 +87,8 @@ proves needed, stop and say so: a schema minor is shipped once Discodon pins a c
   true; its line leads only the code-only page). `packages/evals/docs/reading-reports.md` says the same and drops the
   stale "report document it is stored as" row. No behaviour change, so no changelog fragment.
 - **Acceptance:** no behaviour change; `test_doc_blocks.py` and `test_stats_certificate.py` stay green.
-- **Open:** ruling (1)'s second half (code's sentence under the analyst's headline as the plain facts) is not built;
-  asked of the owner 2026-12-10 (Critic R-1).
+- **Settled:** ruling (1)'s second half (code's sentence under the analyst's headline) withdrawn by the owner,
+  2026-12-10 (night, last); §3.4 amended to match (Critic R-1).
 - **Refs:** §3.4; `packages/evals/src/threetears/evals/analysis/service.py` (`campaign_report`); ruling 2026-12-10
   (night, later) (1).
 - **Verification:** the touched test files only, plus `test_public_api_has_a_caller` if a public name moves.
@@ -108,3 +107,14 @@ proves needed, stop and say so: a schema minor is shipped once Discodon pins a c
 - **Delivers:** the candidate's files become the shipped skill; tests naming the first rubric item move to
   "Most important takeaway"; the shipped digests recorded; changelog fragment.
 - **Critic mode:** final, then cumulative before any PR.
+
+### Chunk 05: an analyst page over moved evidence says so
+- **Delivers:** where `campaign_report` serves the analyst's page and the campaign's evidence has moved since the report
+  was written (the listing's own check, `packages/evals/src/threetears/evals/ops/analysis.py` `_runs_moved` and
+  `_finished_since`, moved to one owner both read), the page opens with one line saying so and how (e.g. "Written before
+  3 more runs finished; regenerate to include them"), in HTML, markdown and text alike. A changelog entry with a Hosts
+  line; Discodon told.
+- **Acceptance:** moved evidence shows the line on every page form; current evidence and the code-only page are
+  unchanged; the listing's `why_regenerate` reads the same owner and still says what it said.
+- **Refs:** §3.4 (T2); owner ruling 2026-12-10 (night, last) (2).
+- **Critic mode:** chunk.

@@ -342,3 +342,11 @@ to this reader, and is it true?); the 11-of-14 pass bar stays for now, revisited
 Live spend approved: about 8 campaigns, each written under the old and the new analyst skill, on the promo-credit
 Anthropic keys, hard cap $40. Lands in `information-architecture.md` §3.4 and `build-plan-evals-report-takeaway.md`
 on `evals/report-takeaway`. Not granted: merging any PR, spend past $40.
+
+**2026-12-10 (night, last).** Two asks, both "yes". (1) Drop the second half of the (night, later) ruling (1): code's
+sentence is not put on the analyst's page. The analyst's page already replaces the code page wherever a readable report
+exists (`analysis/service.py` `campaign_report`), so a campaign shows one headline; the half that would have set code's
+line under the analyst's headline is withdrawn, and `information-architecture.md` §3.4 is amended to match. (2) Fix,
+on `evals/report-takeaway`, an analyst page served over evidence that has since moved: the page itself says so in one
+line at its top (e.g. "Written before 3 more runs finished; regenerate to include them"), reusing the check the
+listing already makes; Discodon is told. Not granted: merging any PR.

@@ -252,8 +252,10 @@ its reader. None is asserted as an exact string.
 **Where code writes the words.** Code has no judgment of importance, so a code-written first screen states what the
 evidence shows plainly and makes no claim about what matters most. The rules in `report/verdict.py` hold that line;
 they are not a model for the analyst, and they grow only to keep a code sentence true (T1 to T5), never to rank.
-Where an analyst report exists for the campaign, its headline is the code-written page's headline too, and code's
-sentence follows it as the plain facts (owner, 2026-12-10 night, later).
+Where the campaign's analysis has a readable report document, the campaign is served the analyst's page whole, so
+its headline is the campaign's one headline and code's line is not on it (owner, 2026-12-10 night, last, withdrawing
+the half of the night-later ruling that set code's sentence under it). A report written over evidence that has since
+moved says so at the top of its page (T2).
 
 ## 4. One state model for "can this be trusted"
 
