@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a full's table says the floor it holds its log through (`FullTable.floor`)
+
+**Added.** `FullTable.floor()`: the table's incarnation and the oldest position of its parts of that incarnation (its
+own version's with no such part; None when its version is no token). It was the fold's private `_full_floor`, which the
+writer's start and the delta list's walk read; they now read it here, unchanged. Public so an operator's read-only check
+of a retained log can judge a whole-table reset naming no file against the same floor the fold judges it by: at or
+below it, history; above it, a fault that fails the start (reports' `scripts/check-fileless-resets.sh`). Nothing more
+is read: the floor is computed from the manifest's entry.
+
+**Consumers:** nothing to change. Reports' fileless-reset check reads it.
+
 ### core: a collection's own advance keys its records by its own tenancy, whatever name its instance is bound to
 
 **Fixed** (the hub's logs on a dev cluster: `audit_events` reported undeclared once a process). A collection's
