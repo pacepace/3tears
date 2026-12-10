@@ -475,8 +475,9 @@ class FileSetWriter:
         :ptype reached: Mapping[str, str] | None
         :return: the version's record
         :rtype: FileSetVersion
-        :raises ValueError: when the version is not after the live one, the time is naive, or a position is not a
-            short string (:func:`_crossing_positions`)
+        :raises VersionOvertakenError: (a ``ValueError``, from
+            :mod:`~threetears.core.collections.file_set_files`) when the version is not after the live one
+        :raises ValueError: when the time is naive, or a position is not a short string (:func:`_crossing_positions`)
         """
         stamp = file_set_time(data_time)
         _check_known(spec, rows)
@@ -550,8 +551,9 @@ class FileSetWriter:
         :return: the version's record
         :rtype: FileSetVersion
         :raises LookupError: when the cut has no full yet
-        :raises ValueError: when the version is not after the live one, the time is naive, a position is not a
-            short string, ``start`` names a source ``reached`` does not, or a cleared
+        :raises VersionOvertakenError: (a ``ValueError``, from
+            :mod:`~threetears.core.collections.file_set_files`) when the version is not after the live one
+        :raises ValueError: when the time is naive, a position is not a short string, ``start`` names a source ``reached`` does not, or a cleared
             prefix's columns are not a leading slice of its table's key or it holds a null
             (:class:`~threetears.core.arrow_keys.KeyPrefixError` for the first)
         """

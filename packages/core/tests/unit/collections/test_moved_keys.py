@@ -17,6 +17,7 @@ will never be rebuilt; a commit too big to list is known from its file, and quie
 from __future__ import annotations
 
 import asyncio
+import pickle
 
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -87,9 +88,11 @@ from threetears.core.collections.moved_keys import (
     STOPPED_FILE_UNREAD,
     STOPPED_OWED,
     STOPPED_UNCONFIRMED,
+    DeltaKeyMismatchError,
     KeysVerdict,
     MovedKeys,
     MovedSource,
+    MovedTable,
     UnknownReason,
     WaitReason,
     clears_of_cut,
@@ -232,6 +235,55 @@ async def test_several_commits_coalesce_to_distinct_keys(
         assert rows is not None and rows.num_rows == 3
     finally:
         _close(moved)
+
+
+async def test_a_file_keyed_otherwise_than_its_table_is_refused_as_a_key_mismatch_with_its_keys(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a delta file whose key is not the table's declared key is refused as a plain ``ValueError`` (a caller
+    cannot tell a definition that does not match the writer from any other refusal but by the text), if it loses the
+    table, the file and both keys on its way back from the worker, or if it stops being a ``ValueError``."""
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    file = written_file(root, results_commit([("VA", 1)]), "v1-a")
+    log.commit(RESULTS_TABLE, file)
+    declared = MovedSource(table=RESULTS_TABLE, key=("geo_id",), scope_column=SCOPE_COLUMN, cuts=CUT_RULE)
+    with pytest.raises(DeltaKeyMismatchError) as raised:
+        await _moved(pool, lists, log, root, [declared], {RESULTS_TABLE: start})
+    refused = raised.value
+    assert isinstance(refused, ValueError)
+    assert (refused.table, refused.file) == (RESULTS_TABLE, file)
+    assert (refused.found, refused.declared) == ((SCOPE_COLUMN, "geo_id"), ("geo_id",))
+    again = pickle.loads(pickle.dumps(refused))
+    assert type(again) is DeltaKeyMismatchError and again.args == refused.args
+    assert (again.table, again.file, again.found, again.declared) == (
+        refused.table,
+        refused.file,
+        refused.found,
+        refused.declared,
+    )
+
+
+def test_another_refusal_of_moved_keys_is_not_a_key_mismatch() -> None:
+    """Flips if a refusal that is not a file keyed otherwise is raised as :class:`DeltaKeyMismatchError`: a table's
+    keys said known with a reason they are unknown stays a plain ``ValueError``."""
+    with pytest.raises(ValueError, match="with reason") as raised:
+        MovedTable(
+            source=RESULTS,
+            verdict=KeysVerdict.KNOWN,
+            why=None,
+            start="a",
+            upto="b",
+            reached="b",
+            stopped_by=None,
+            rows=None,
+            prefixes=None,
+            files_read=0,
+            key_rows_read=0,
+            reason=UnknownReason.FILE_UNREAD,
+        )
+    assert not isinstance(raised.value, DeltaKeyMismatchError)
 
 
 async def test_a_delete_and_a_prefix_clear_are_carried(

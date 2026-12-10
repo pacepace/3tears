@@ -14,6 +14,7 @@ import hashlib
 import itertools
 import json
 import os
+import pickle
 import random
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta, timezone
@@ -36,6 +37,7 @@ from threetears.core.collections.file_sets import (
 from threetears.core.collections import file_set_files
 from threetears.core.collections.delta_files import DeltaFileUnreadableError
 from threetears.core.collections.file_set_files import (
+    VersionOvertakenError,
     file_set_dir,
     file_set_time,
     read_live_merged,
@@ -647,6 +649,48 @@ async def test_a_delta_before_any_full_or_out_of_order_is_refused(writer: FileSe
     await writer.write_full(spec, 5, night.tables(), data_time=_at(5))
     with pytest.raises(ValueError, match="not after"):
         await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
+
+
+async def test_a_version_not_after_the_live_one_is_refused_as_overtaken_with_its_facts(writer: FileSetWriter) -> None:
+    """Flips if a full's or a delta's write at or below the live version is refused as a plain ``ValueError`` (a
+    caller cannot tell "another writer got there first" from any other refusal but by the text), if it loses the
+    versions offered and live on its way back from the worker, or if it stops being a ``ValueError``."""
+    spec = _spec("overtaken")
+    night = _Night(7)
+    await writer.write_full(spec, 5, night.tables(), data_time=_at(5))
+    with pytest.raises(VersionOvertakenError) as delta:
+        await writer.write_version(spec, 3, *night.step(), data_time=_at(3))
+    with pytest.raises(VersionOvertakenError) as full:
+        await writer.write_full(spec, 4, night.tables(), data_time=_at(4))
+    for refused, offered in ((delta.value, 3), (full.value, 4)):
+        assert isinstance(refused, ValueError)
+        assert (refused.set_name, refused.cut, refused.version, refused.live) == ("overtaken", "TX", offered, 5)
+        assert str(refused) == f"file set overtaken/TX: version {offered} is not after the live 5"
+
+
+def test_another_refusal_of_the_same_writes_is_not_overtaken(root: Path) -> None:
+    """Flips if a refusal that is not "a newer version is live" is raised as :class:`VersionOvertakenError` (a caller
+    catching it would hand a broken write to the index as another writer's): a delta clearing prefixes of a table it
+    names no change to, and a full of a set whose name is not well formed, stay plain ``ValueError``."""
+    spec = _spec("not-overtaken")
+    stamp = file_set_time(_at(0))
+    write_file_set_full_job(str(root), spec.set_name, spec.cut, 0, stamp, spec.plans(), (), None)
+    with pytest.raises(ValueError, match="which no change names") as cleared:
+        write_file_set_version_job(
+            str(root), spec.set_name, spec.cut, 1, stamp, spec.plans(), (), 10, 2, 0.5, None, clears=(("counts", ()),)
+        )
+    with pytest.raises(ValueError, match="segments") as named:
+        write_file_set_full_job(str(root), "a/b/c/d/e", spec.cut, 6, stamp, spec.plans(), (), None)
+    for refused in (cleared.value, named.value):
+        assert not isinstance(refused, VersionOvertakenError), refused
+
+
+def test_an_overtaken_refusal_round_trips_a_pickle_whole() -> None:
+    """Flips if the error cannot cross a worker as itself with its facts (the pool's result thread rebuilds it)."""
+    error = VersionOvertakenError("a", "TX", 3, 5)
+    again = pickle.loads(pickle.dumps(error))
+    assert type(again) is VersionOvertakenError
+    assert (again.set_name, again.cut, again.version, again.live, again.args) == ("a", "TX", 3, 5, error.args)
 
 
 async def test_a_key_both_deleted_and_written_in_one_version_ends_written(writer: FileSetWriter, root: Path) -> None:

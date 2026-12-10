@@ -26,6 +26,22 @@ up to the decision's own stated bound. `threetears.core.collections.writer_drops
 **Consumers (reports) must act:** state `most_bytes` on `race_run_decision`'s `WriterDecision`, and type the pool
 handed to `WriterDrops` (`CountyDrops`' `pool`) as `SharedArrowPool`.
 
+### core: "overtaken" and a key mismatch are refused as their own types; a lent result is let go by `aclose()`
+
+- **New `file_set_files.VersionOvertakenError(ValueError)`**: a full's or a delta's write whose version is not after
+  the cut's live one (another writer listed it or a later one first; `FileSetWriter.write_full`, `write_version`).
+  Carries `set_name`, `cut`, `version` (offered) and `live`; same text as before. A first view's refusal for a version
+  that is not the live one stays a plain `ValueError`.
+- **New `moved_keys.DeltaKeyMismatchError(ValueError)`**: a delta file in range keyed by other columns than the
+  table's declared key. Carries `table`, `file`, `found` and `declared`; same text as before.
+- Both cross a worker whole (`PicklesWhole`). Code catching `ValueError` still catches them.
+- **New `MappedSegment.aclose()`**: `close()` from the event loop, run on a thread and handed the running loop for the
+  tables' let-go turns. Harmless twice; a failed close is raised to the awaiting caller.
+
+**Consumers (reports):** `pod/browser_files.py` catches `VersionOvertakenError` (not any `ValueError`) where a write
+another replica overtook is handed to the index, and lets go of lent results with `await segment.aclose()` in place
+of handing `close` to a thread itself.
+
 ### core: a replica hears an announced record change
 
 **New.** `VersionedAnswers.on_announced(listener) -> remove`: `listener(scope)` is called whenever the scope's
