@@ -350,6 +350,10 @@ class CannotAdvance:
     :ivar upto: the copy's position for the table (``MovedTable.upto``), for the log line
     :ivar reason: the reason, typed where the stage decided it (``moved_rows.CannotAdvanceReason``: ``MovedTable.reason``
         or ``CutTableRows.reason``): what ``CutUpdateCosts.cannot_advance`` counts by
+    :ivar token: the epoch whose record made the keys unknown (``MovedTable.decided_by``, 3tears
+        ``DeltaRangeKeys.token``), said in the pass's log line; None when the range itself decided it, or the copy
+        refused. Why (reports dev round 1, 2026-12-09): 565 cuts logged "keys unknown" with no record named, and the
+        record (a load's) had to be found by hand
     """
 
     cut: CutKey
@@ -358,6 +362,7 @@ class CannotAdvance:
     why: str
     upto: str
     reason: CannotAdvanceReason
+    token: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,6 +473,7 @@ def _unknown(cut: CutKey, moved: MovedKeys) -> tuple[CannotAdvance, ...]:
             why=table.why or table.reason,
             upto=table.upto,
             reason=table.reason,
+            token=table.decided_by,
         )
         for table in moved.tables.values()
         if table.reason is not None
@@ -800,7 +806,8 @@ def _logged(answer: CutWrite) -> CutWrite:
                     "why": answer.wrote.value,
                     "tables": [stuck.table for stuck in answer.cannot_advance],
                     "cannot_advance": [
-                        f"{stuck.table} ({stuck.kind.value}): {stuck.why}; held back from {stuck.upto}"
+                        f"{stuck.table} ({stuck.kind.value}): {stuck.why}"
+                        f"{'' if stuck.token is None else f' at record {stuck.token}'}; held back from {stuck.upto}"
                         for stuck in answer.cannot_advance
                     ],
                     "waiting": dict(answer.costs.waiting),

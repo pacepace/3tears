@@ -24,7 +24,9 @@ cannot be advanced by its keys this pass, and nothing republishes, rebuilds or r
 cure is at the cause. It is unknown when the list can never give the range as things stand, by its typed reason
 (:data:`FINAL_REASONS`: never by age), or a record in it is a reset, names no file, names a file the writer recreated
 only in part (``recreated_partial``), or reaches the whole table by a reach its file does not name
-(``unnamed_reach``). A file the writer recreated whole is taken as the original (its key set is the commit's).
+(``unnamed_reach``); a load's file is not that: its rows are its whole change (``DeltaKeyRows.load``). A file the
+writer recreated whole is taken as the original (its key set is the commit's). The record that made a table's keys
+unknown is named (:attr:`MovedTable.decided_by`), so the pass's log line says which record to look at.
 
 **The prefixes a commit cleared** (every row under a key prefix gone; the empty prefix of a reset) are carried as
 ``read_delta_key_rows`` reads them (:attr:`MovedTable.prefixes`, typed Arrow of ``arrow_keys.prefix_table_schema``)
@@ -441,6 +443,8 @@ class TableWalk:
         None when none
     :ivar clears_unplaced: of :attr:`prefixes`, those naming a locator value whose scope the range's keys do not say, filed
         under :data:`EVERY_CUT` (:attr:`MovedTable.clears_unplaced`)
+    :ivar decided_by: the record whose answer made its keys unknown (3tears ``DeltaRangeKeys.token``); None when known,
+        or when the range itself decided it
     """
 
     reached: str
@@ -458,6 +462,7 @@ class TableWalk:
     prefix_cuts: pa.Array | None = None
     clears_unplaced: int = 0
     word: str | None = None
+    decided_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -525,6 +530,9 @@ class MovedTable:
         :attr:`verdict` is unknown; what every count and label of an unknown table is by
     :ivar answered: :attr:`asked` read once (``recreate_answers.recreate_answer``): the writer's typed outcome and its
         detail; None when none was asked
+    :ivar decided_by: the record whose answer made the keys unknown (3tears ``DeltaRangeKeys.token``, or the unread
+        file's record): what the pass's "nothing written" line names, so the next such failure names its record. None
+        when known, or when the list's range itself decided it
     :raises ValueError: when :attr:`reason` is set for known keys, or missing for unknown ones
     """
 
@@ -551,6 +559,7 @@ class MovedTable:
     clears_unplaced: int = 0
     reason: UnknownReason | None = None
     answered: RecreateAnswer | None = None
+    decided_by: str | None = None
 
     def __post_init__(self) -> None:
         """refuse a reason that does not match the verdict: an unknown table always carries its typed reason.
@@ -1200,6 +1209,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     stopped_why: WaitReason | None = None
     unread: str | None = None
     why: str | None = None
+    decided_by: str | None = None
     for record in span.records:
         skipped = record.superseded or record.cleanup
         if record.file is not None and not skipped and record.file not in tried:
@@ -1219,7 +1229,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
             stopped_by, stopped_why, unread = record.token, WaitReason.FILE_UNREAD, record.file
             break
         if answer.outcome == "unknown":
-            why = answer.why
+            why, decided_by = answer.why, answer.token
             break
         if record.file is not None and not skipped:
             taken[record.file] = None
@@ -1260,6 +1270,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
         prefix_cuts=filed.cuts,
         clears_unplaced=filed.unplaced,
         word=why,
+        decided_by=decided_by,
     )
     return distinct, walk, filed.tables
 
@@ -1401,8 +1412,10 @@ async def moved_keys(
         assert isinstance(walk, TableWalk), "a table not walked by the job was decided from the list"
         text, answer = asked.get(source.table, (None, None))
         reason, why = walk.why, walk.word
+        decided_by = walk.decided_by
         if answer is not None and answer.outcome in _NEVER_REBUILT:
             reason, why = UnknownReason.FILE_UNREAD, f"{STOPPED_FILE_UNREAD}: {text}"
+            decided_by = walk.stopped_by
         if reason is not None:
             _UNKNOWN.labels(table=source.table, reason=reason.value).inc()
         elif walk.stopped_why is not None:
@@ -1435,6 +1448,7 @@ async def moved_keys(
             clears_named=named if reason is None and walk.clears is not None else None,
             prefix_cuts=walk.prefix_cuts if reason is None else None,
             clears_unplaced=walk.clears_unplaced if reason is None else 0,
+            decided_by=decided_by if reason is not None else None,
         )
     return MovedKeys(tables=moved, segment=segment, list_costs=list_costs)
 

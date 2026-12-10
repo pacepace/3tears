@@ -5168,6 +5168,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         if drops is not None:
             # applied after the request's rows, its own under them too: no statement, L3 keeps them
             table_delta.copy_clears(drops.copy_only_prefixes, scope=drops.copy_only_scope)
+        # the file says its rows (and its copy-only clears) are its record's whole change (delta_files._LOAD_METADATA):
+        # the request only inserts, and what it makes obsolete leaves by the replaced prefixes' own commit or by those
+        # clears. Its record names the load's reach (a prefix a state), which the file never clears: clearing it would
+        # drop every other run of each state. Without the word, the keys reader answered unnamed_reach for each load and
+        # 565 browser cuts of reports dev round 1 (2026-12-09; 3 loads of lsf_projections, 10,445 rows) froze for good
+        table_delta.loaded = True
         # the load's row constant is its highest row epoch: its copy-only clears take it as their stamp (owner's ruling,
         # 2026-12-05), so they cover exactly the load's rows and every later writer stays above it
         return await save_delta_files(

@@ -1405,8 +1405,10 @@ class DeltaFileRecord:
         :attr:`superseded`
     :ivar superseded: a load's intent record that a later record in the same range names the file of
         (:func:`superseded_intents`): that later record alone applies it, so a reader skips this one and waits for nobody
-    :ivar whole_table: the record reaches the whole table: a reset, or a load's or a clear's key prefixes (which its
-        file names, as :attr:`~threetears.core.collections.delta_files.DeltaKeyRows.prefixes`)
+    :ivar whole_table: the record reaches the whole table: a reset, a clear's key prefixes (which its file names, as
+        :attr:`~threetears.core.collections.delta_files.DeltaKeyRows.prefixes`), or a load's reach, which its file never
+        names: a load only inserts, so its file's rows are its whole change
+        (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.load`; :func:`delta_range_keys`)
     :ivar reset: the record is an operator's reset (:data:`RESET_REASON`), or an older writer's whole table naming no
         reach: the table's old files no longer describe it. When it names its file (:attr:`file`), that file says the
         clear (the empty prefix) and the rows written after it, and a reader applies it as any change; when it names
@@ -1615,7 +1617,19 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
     - a recreated file marked partial (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.recreated_partial`:
       the log could not show where its commit's records start or end): unknown, its keys may be fewer than the
       commit's;
-    - a whole-table record whose file names no prefix: unknown, its reach is not in the file;
+    - a load request's file (:attr:`~threetears.core.collections.delta_files.DeltaKeyRows.load`, or a file without that
+      word in the form only a load's takes, :attr:`~threetears.core.collections.delta_files.DeltaKeyRows.load_form`):
+      known from its rows, whatever its whole-table record's reach. A load from files only inserts (a ``COPY`` with no
+      conflict clause, ``SchemaBackedCollection.load_files``; the hub's ``l3.load_files``), and the rows it makes
+      obsolete leave by a commit of their own whose file names them (``LoadDelta.replaces``) or by the copy-only clears
+      its last file names, so its rows are its record's whole change. The record names the load's reach (a prefix a
+      state) and the file never clears it: clearing it would drop every other run of each state. Why the unmarked form
+      is a load's alone: every other whole-table record that names a file and is not a reset is a clear's, whose file
+      names its prefixes (``CallerTransaction.record_prefixes``), a copy-only drop's (its file names them), a reset's,
+      or an owed or keys-only file's (never this form). Reports dev round 1 (2026-12-09): answered unknown before, three
+      loads of ``lsf_projections`` (10,445 rows) froze 565 browser cuts for good;
+    - any other whole-table record whose file names no prefix: unknown, its reach is not in the file (a recreated file
+      of a record naming no prefix, a hand-made shape no writer makes);
     - a keys-only file (:attr:`DeltaFileRecord.keys_only`, lost-write recovery's or a log restore's): known, as any
       file: it names every key the change moved and the prefixes it cleared, perhaps more keys than moved, which is
       harmless, since a reader decides upsert or delete from each key's current row (its delete flags are all false,
@@ -1666,7 +1680,10 @@ def delta_range_keys(span: DeltaFileRange, reads: Mapping[str, DeltaKeyRows]) ->
             return DeltaRangeKeys(outcome="unknown", why="file_unread", token=record.token)
         if read.recreated_partial:
             return DeltaRangeKeys(outcome="unknown", why="recreated_partial", token=record.token)
-        if record.whole_table and not read.prefixes.num_rows:
+        if record.whole_table and not read.prefixes.num_rows and not (read.load or read.load_form):
+            # a load's file names its rows and never its reach: known from them (read.load, read.load_form), never
+            # unknown. Before, every load's record stopped here: reports dev round 1 (2026-12-09), 3 loads of
+            # lsf_projections froze 565 browser cuts, which held their position for good
             return DeltaRangeKeys(outcome="unknown", why="unnamed_reach", token=record.token)
     return DeltaRangeKeys(outcome="known")
 
