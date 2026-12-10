@@ -83,8 +83,9 @@ runners instead (testament 0.45.1 or later: an older client refuses the manifest
 where `testament status --json` names the pool's `coordinator_version`), and none of the above applies. Testament distributes the tests itself, and a run
 there leaves out the integration and `loop_timing` tests, and the `docker` and `secrets` ones
 (`.testament.toml` selects `-m "not integration and not loop_timing and not docker and not
-secrets"`; the `loop_timing` tests have their own suite, one batch a runner, which `test.sh` runs after
-a whole package's unit run, and CI runs them serially on its own runner). `docker` marks a test that drives a
+secrets and not release_tags"`; the `loop_timing` tests have their own suite, one batch a runner, which `test.sh` runs after
+a whole package's unit run, and CI runs them serially on its own runner; the `release_tags` tests have theirs too,
+below). `docker` marks a test that drives a
 Docker daemon itself, which the pool's image has none of, and `secrets` one that reads a
 credential, which never ships to a runner; both run on this machine
 (`tests/enforcement/test_docker_marker.py` and `test_secrets_marker.py` hold them to it). A
@@ -101,6 +102,32 @@ with how to run it. A run gated by an environment variable (`RECORD`, `THREETEAR
 live Tavily test runs: `TAVILY_API_KEY=... ./scripts/test.sh search packages/search/tests/test_embedded_smoke.py`. Any other run goes local only with
 `TESTAMENT=off` and a stated reason, `TESTAMENT_OFF_REASON="..."`, which `test.sh` prints; without
 the reason it refuses and exits 2.
+
+### test.sh's verdict over the suites it ran
+
+One pool run of `test.sh` can send a selection to up to three suites: the unit suite (`default`), a package's
+`loop_timing` suite, and the `release` suite (the `release_tags` tests, which the unit suite deselects). It is one
+pytest session split across suites, so it answers as pytest answers a session, from each suite's status, by the
+first row that holds:
+
+| The suites' statuses | `test.sh` exits |
+|---|---|
+| any suite failed (1, or any status but 0, 2, 5 and 75) | that status, 1 for a test failure |
+| otherwise, any suite gave no verdict (2, or testament's 75) | 2: "testament gave no verdict", stop and tell the person |
+| otherwise, every suite collected nothing (5) | 5: your selection collected nothing |
+| otherwise | 0 |
+
+A suite that collected nothing beside one that ran tests is no failure, as pytest's own session collecting the
+same tests would not be: naming only release-tag tests leaves the unit suite nothing, and a package with no
+wall-clock test leaves `loop_timing` nothing.
+
+What the release suite is sent: every marked file a named file or directory reaches (or a package's, or on a whole
+run the suite's own list), and the node ids named into marked files, as given. An `--area` or `--not-area` keeps the
+marked files in the areas it selects (`[suites.default.areas]`); the release suite has no areas of its own.
+
+One function in `scripts/test.sh` (`suite_verdict`) computes the table, and `tests/test_test_sh_script.py` runs it a
+row at a time. A run with more than one suite prints each status first ("default suite exit 5, release suite exit
+75").
 
 ### When the pool is down
 
@@ -173,8 +200,8 @@ CI's unit + enforcement suite takes one of two routes, and `check` is green only
 that ran to a verdict passed:
 
 - **The testament pool**, one job, `unit (testament pool)`, running
-  `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's
-  runner only waits.
+  `./scripts/ci-unit-pool.sh run` (the unit suite, then the `release` suite; one outcome for both) and then
+  `./scripts/ci-unit-pool.sh run loop_timing`. GitHub's runner only waits.
 - **The GitHub shards** (above), otherwise.
 
 The `route` job chooses, with `./scripts/ci-unit-pool.sh route`. It takes the shards, without
@@ -217,9 +244,9 @@ against each row.
 **What the pool runs.** `testament run --suite default --fresh --no-cache --no-fallback -- -m "not
 loop_timing"`. `.testament.toml`'s unit suite, `default` (the manifest is version 3, one table per
 suite; `test.sh` names it too), selects `packages/` and `tests/` with `-m "not integration and not loop_timing
-and not docker and not secrets"`: the tests `ci-unit-tests.sh` partitions, less the `loop_timing`
-ones (below), which this `-m`
-names again. `--fresh` runs every batch in a container started cold from the project's image (one
+and not docker and not secrets and not release_tags"`: the tests `ci-unit-tests.sh` partitions, less the `loop_timing`
+ones and the `release_tags` ones (both below), which their own pool suites run; this `-m`
+names `loop_timing` again. `--fresh` runs every batch in a container started cold from the project's image (one
 per runner, removed when the run ends), so nothing an earlier run left in a warm container reaches
 the required check; it costs a cold start and a full `[setup]` (`uv sync`) on each runner it
 reaches. `--fresh` does not turn off the cache, so `--no-cache` makes every test run rather than
@@ -234,7 +261,10 @@ serving an earlier passing result on the same tree. Every difference from the sh
   with rather than replacing it, and the same `unit (testament pool)` job then runs
   `./scripts/ci-unit-pool.sh run loop_timing`: `testament run --suite loop_timing --fresh
   --no-cache --no-fallback`, every package's and `tests/`' loop_timing tests, each batch alone on a
-  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. It runs after
+  quiet runner (`exclusive`), where the loop-stall guard holds them to exactly 0.25 s. The three timing suites
+  (`loop_timing`, `integration_timing`, `integration_yugabyte_timing`) also decline caching whole
+  (`uncacheable`): a verdict measures how quiet the host was, which no tree keys, so testament never reuses
+  one, even on a run without `--no-cache`. It runs after
   a unit verdict, passed or failed, so one failure does not hide the other; when the pool is lost
   during the unit run it is skipped, since the shards run these tests in `rest`.
   Why not GitHub's runner (2026-11-30): the tests are calibrated for a quiet host, and on GitHub's
@@ -247,6 +277,10 @@ serving an earlier passing result on the same tree. Every difference from the sh
   the job's. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
   unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
   pass.
+- **`release_tags`** runs in its own pool suite, `release`, the one that ships the release tags (above):
+  `testament run --suite release --fresh --no-cache --no-fallback`, after the unit suite's verdict, passed or failed.
+  `run`'s outcome is both suites': failed when either failed, `unreachable` when the unit suite passed and the release
+  suite gave no verdict (the shards then run every test, these among them, from a full-history checkout).
 - **`docker` and `secrets`** are left out on the pool; the shards collect them. Every `docker` test
   is also an integration test, so the shards leave it out too. The `secrets` tests outside the
   integration set (the live Claude CLI batch, the live Tavily call) skip on the shards, which have
@@ -337,6 +371,20 @@ red says the limit it was held to: `the limit is 0.450 s on this host: 0.250 s x
 1.80: the probe took 7.02 ms ...)`. `tests/enforcement/test_exclusive_suites_are_loop_timing.py`
 holds `.testament.toml` to it: every `exclusive = true` suite selects `loop_timing` tests, every
 other suite drops them.
+
+**The tests that read release tags have a suite of their own, `release`.** A runner's checkout has the tree and no
+history; the tags a suite names under `[git] tags` reach it as refs to their trees. That tag set joins the suite's
+environment key, so a new release tag would start the whole unit suite's cache over, and a laptop a release behind
+would share no results with CI. So the project ships no tags, and only `[suites.release]` does
+(`[suites.release.git] tags = ["v[0-9]*"]`). Its tests are the ones marked `release_tags`: the API-growth gate, the
+public-API ledger, the evals surface's records and judge pins, all read at a release's tree. Every other suite
+deselects the mark. `test.sh` runs the release suite after the unit suite wherever the run's selection holds a marked
+file (a package's, named files, or a whole run, cut to an `--area`'s files), and
+`./scripts/test.sh --suite release` runs it alone; CI's pool run folds it into the unit verdict (below). A test that
+reads a tag of this checkout, through `public_surface.py`'s git reads or `threetears.enforcement.release`'s
+`release_tags` with this checkout's root, carries `@pytest.mark.release_tags`, and the suite's `default_selection` lists
+its file: `tests/enforcement/test_release_tag_readers_are_marked.py` fails until both hold. Off the pool, a local run
+reads this checkout's own tags, so `git fetch --tags` first.
 
 `platform` names its packages one by one rather than ending in a catch-all `packages/**`: a
 catch-all overlaps every area above it, and `areas check --strict` reports each overlap. A new

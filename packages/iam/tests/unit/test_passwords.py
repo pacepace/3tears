@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+import os
 import unicodedata
 
 import bcrypt
@@ -193,3 +195,19 @@ async def test_async_wrappers_match_their_sync_counterparts() -> None:
     assert (await verify_password_async(_GOOD, stored)).matched
     assert not (await verify_password_async("wrong", stored)).matched
     await equalize_verify_cost_async()
+
+
+def test_importing_the_module_reads_no_randomness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """the timing-equalization hash is built at import, and with a fixed salt: a random one would make every process
+    that imports the module read ``os.urandom`` before any test or request runs. The module is executed afresh as a
+    module of its own, never put in ``sys.modules``, so nothing else in the process sees a second copy."""
+
+    def refused(size: int) -> bytes:
+        raise AssertionError(f"os.urandom({size}) read while importing threetears.iam.passwords")
+
+    spec = importlib.util.find_spec("threetears.iam.passwords")
+    assert spec is not None and spec.loader is not None
+    fresh = importlib.util.module_from_spec(spec)
+    monkeypatch.setattr(os, "urandom", refused)
+    spec.loader.exec_module(fresh)
+    assert fresh.DEFAULT_MAX_PASSWORD_LENGTH == DEFAULT_MAX_PASSWORD_LENGTH

@@ -55,13 +55,15 @@ async def world(pg_url: str) -> AsyncIterator[tuple[asyncpg.Connection, uuid.UUI
     await runner.apply_for_agent_schema(AsyncpgStore(conn))
     agents = [uuid.uuid4() for _ in range(3)]
     users = [uuid.uuid4() for _ in range(300)]
+    # the seeded folders, each named 'folder <i>': folder i belongs to agent i % 3
+    folders = [uuid.uuid4() for _ in range(300)]
     # folder i is agent i % 3's, so conversation g (agent g % 3) is filed in a folder of its own agent
     await conn.execute(
         "INSERT INTO folders (agent_id, folder_id, customer_id, user_id, name, date_created, date_updated)"
         " SELECT ($1::uuid[])[1 + g % 3], ($2::uuid[])[1 + g], gen_random_uuid(), ($3::uuid[])[1 + g],"
         " 'folder ' || g, now(), now() FROM generate_series(0, 299) g",
         agents,
-        _FOLDERS,
+        folders,
         users,
     )
     await conn.execute(
@@ -73,7 +75,7 @@ async def world(pg_url: str) -> AsyncIterator[tuple[asyncpg.Connection, uuid.UUI
         f" FROM generate_series(1, {_ROWS}) g",
         agents,
         users,
-        _FOLDERS,
+        folders,
     )
     await conn.execute("ANALYZE conversations")
     try:
@@ -94,10 +96,6 @@ async def test_conv_user(world: tuple[asyncpg.Connection, uuid.UUID, uuid.UUID])
 
 #: the hub's person erasure statement (``aibots.hub.customers.person_erasure.OWNED_CONVERSATIONS_SQL``)
 _OWNED_CONVERSATIONS_SQL = "SELECT conversation_id FROM conversations WHERE user_id = $1"
-
-
-#: the seeded folders: folder i belongs to agent i % 3
-_FOLDERS = [uuid.uuid4() for _ in range(300)]
 
 
 def _captured_collection() -> tuple[ConversationsCollection, CapturedL3]:
@@ -257,7 +255,7 @@ async def test_conv_agent_folder_created(world: tuple[asyncpg.Connection, uuid.U
     (each would read every conversation of the agent)."""
     conn, _agent, _user = world
     # folder 1 is agent 1's, as the world's agent is
-    agent, folder = await conn.fetchrow("SELECT agent_id, folder_id FROM folders WHERE folder_id = $1", _FOLDERS[1])
+    agent, folder = await conn.fetchrow("SELECT agent_id, folder_id FROM folders WHERE name = 'folder 1'")
     collection, asked = _captured_collection()
     await collection.find_by_folder(agent, folder)
     await collection.count_by_folder(agent, folder)

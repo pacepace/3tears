@@ -258,11 +258,13 @@ build_state:
 coverage_required: false
 
 # The exact suite invocation, when it isn't `python -m pytest` over tests/.
-# Evidence comes from the testament unit suite, the same run ./scripts/test.sh hands off to.
-test_command: testament run --suite default --junit-xml {junit_xml}
+# Evidence comes from testament's unit suite and its release suite (the tests that read release tags, which the unit
+# suite deselects), merged into one report: the suites a whole ./scripts/test.sh run hands off to.
+test_command: testament run --suite default --suite release --junit-xml {junit_xml}
 # test_commands:    (several environments; instead of test_command)
 # tests_dirs: tests
-# test_rerun_command: pytest --junit-xml={junit_xml} {pytest_node_ids}
+# Retries only the failed ids, through the same two suites; each suite's marker expression keeps the ids that are its own.
+test_rerun_command: testament run --suite default --suite release --junit-xml {junit_xml} -- {pytest_node_ids}
 # test_rerun_commands:    (one per test_commands)
 # flaky_policy: warn
 # Paths your tests read as data:

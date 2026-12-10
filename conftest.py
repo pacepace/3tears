@@ -33,7 +33,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 
 import pytest
-from hypothesis import HealthCheck, settings
+from hypothesis import HealthCheck, is_hypothesis_test, settings
 
 # No test reaches the Hugging Face Hub. ``huggingface_hub`` (loaded through ``voyageai`` and ``tokenizers``) fetches
 # its agent-harness registry from huggingface.co the first time ``huggingface_hub.cli`` is imported, unless a copy
@@ -71,8 +71,12 @@ warnings.filterwarnings(
 # both become bounds on the runner's load rather than the code: a property test failed "Input generation is slow"
 # beside other work while its property held (#1278). Neither says anything about the behaviour under test, so the
 # workspace's profile turns both off; every property and example a test states still runs.
+#
+# It also keeps no example database (``database=None``): Hypothesis would otherwise save the examples a run found under
+# ``.hypothesis/`` and replay them in later runs, so a test's result would hang on what earlier runs left behind. A
+# failing example worth keeping is pinned on its test with ``@example``, where review sees it.
 # tests/test_hypothesis_profile.py holds every Hypothesis test to it.
-settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow])
+settings.register_profile("workspace", deadline=None, suppress_health_check=[HealthCheck.too_slow], database=None)
 settings.load_profile("workspace")
 
 # ``tests.contain_tripwire`` fails a test whose code under test contained a programming error
@@ -241,16 +245,28 @@ def _package_of(nodeid: str) -> str:
 #: the longest test id the suite accepts (the longest in it today is about 650)
 _MAX_TEST_ID_LENGTH = 1024
 
+#: why no Hypothesis test's result is reused (testament's ``uncacheable`` mark; measured on the pool, 2026-12-03)
+_HYPOTHESIS_UNCACHEABLE = (
+    "Hypothesis reads the wall clock on every @given run (StateForActualGivenExecution's start timestamp, "
+    "unconditional in 6.168), seeds random per example and reads its cache of the source's constants; no setting "
+    "turns these off"
+)
+
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """put every test of one package on one xdist worker, in its usual order.
+    """put every test of one package on one xdist worker, in its usual order, and declare every Hypothesis test
+    uncacheable.
 
     under ``--dist loadgroup`` a package's tests run in one process exactly as they do serially, so
     a test meets no neighbour from its own package it would not meet in a serial run, and two tests
     of one package never hold a shared resource at once. packages share nothing at runtime, so
     splitting the suite at that boundary is the conservative cut. it is also faster than spreading
     single tests, because each worker imports fewer packages. without xdist the marker is inert.
+
+    a Hypothesis test reads the clock, seeds ``random`` and reads Hypothesis's constants cache on every run
+    (:data:`_HYPOTHESIS_UNCACHEABLE`), so testament could never reuse its result; the ``uncacheable`` mark says so on
+    purpose, with why, rather than leaving it a cause to fix.
 
     :param items: the collected tests
     :ptype items: list[pytest.Item]
@@ -268,3 +284,5 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
         )
     for item in items:
         item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
+        if isinstance(item, pytest.Function) and is_hypothesis_test(item.obj):
+            item.add_marker(pytest.mark.uncacheable(_HYPOTHESIS_UNCACHEABLE))

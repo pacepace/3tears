@@ -5,6 +5,48 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-10.** On how tests stop reading the live clock and randomness, the owner turned from `threetears.ambient`:
+"I have become deeply skeptical of ambient, mainly for the new package it requires. I don't think the maintainer will
+accept, and I think he'd be right to not structure packages to satisfy a test tool", then "let's pivot to the new
+approach to cacheability". The new approach: testament pins the wall clock and entropy per test
+(brookstalley/testament#1470). As testament's owner settled it the same day: off by default, on per suite with
+`[suites.<s>.pin]`, applied only when testament runs the suite (never on plain pytest, so laptop and GitHub runs stay on
+the real clock and no test may assert the anchor's date); the clock starts at the anchor and keeps running; a test that
+needs exact stamps, or must compare with an outside clock, takes a marker the project registers, which freezes the clock
+or turns the pin off for that test; no fixture and no published plugin. 3tears' product code and package graph do not change for it. This replaces the
+2026-12-03 rulings that created `3tears-ambient` and made `ambient.real_now()` the exception route. Then: "just kill
+ambient, it will only confuse people": `feat/ambient` and its working branches were deleted unpushed, and the
+uncommitted `uuid-utils` removal with them.
+
+**2026-12-09.** Asked whether to decline caching for the `loop_timing` suite, whose verdict measures the host rather
+than the code, the owner said "yes to all". Landed in `.testament.toml` as `uncacheable` on the three exclusive timing
+suites (`loop_timing`, and `integration_timing` / `integration_yugabyte_timing`, which run the same `loop_timing`-marked
+tests over the integration services), held by `tests/enforcement/test_exclusive_suites_are_loop_timing.py`. The same
+answer approved filing testament's per-test clock and entropy pin as a testament issue, in place of a 3tears package.
+
+**2026-12-03.** On the five items left after phase 0 and phase 1 were built: "Yes to all". (1) Open the phase-0 PR
+(`chore/test-cacheability`) now. (2) Confirmed: every package that reads through `threetears.ambient` declares
+`3tears-ambient` in its dependency floor, and `ambient.real_now()` is the standard's one exception route, for an instant
+an outside party compares with its own clock (`build-plan-ambient.md`, `architecture.md` § Direction). (3) The 14
+Hypothesis `@given` tests stay declared uncacheable rather than converted to fixed draws (`build-plan-test-cacheability.md`).
+(4) iam's timing-equalisation hash keeps its fixed salt (`packages/iam/src/threetears/iam/passwords.py`). (5) Acknowledged:
+the maintainer registers `3tears-ambient`'s PyPI trusted publisher before the release that first ships it
+(`docs/releasing.md`).
+
+**2026-12-03.** On where the ambient-source owners live: "Yes to ambient". A new zero-dependency family package,
+`3tears-ambient` (`threetears.ambient`), owns the wall clock, ids, non-secret randomness and host facts. It is released
+in lockstep like every family member; the maintainer registers the new name on PyPI. Lands in the build plan on
+`feat/ambient` and that package's README.
+
+**2026-12-03.** On test cacheability, after the testament and prawduct sessions answered: "Yes phase 0 and 1 now, but also
+consider how large and sprawling 3tears is ... no hacks, aim for plumbing testability, standards for low level
+clock/random/other access through in order to enable caching and simplicity." Scope: phase 0 (process-wide and
+import-time reads, a suite of its own for the tests that read release tags, hypothesis) and phase 1 (owners for the clock
+and randomness in production code, pinned per test). The bar is a family-wide standard for how code reaches the clock,
+randomness and other ambient sources, not per-site patches. Phases 2 and 3 (the tests' own reads; turning on the
+`Test caching` switch) wait for a measured rerun. Phase 0 lands in `build-plan-test-cacheability.md` on
+`chore/test-cacheability`; phase 1, the family-wide standard, in `build-plan-ambient.md` on `feat/ambient`.
+
 **2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
 (`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's
 rolling-upgrade ruling of 2026-11-12 (`rolling_upgrade`: a release reads what the release before it writes, during a
