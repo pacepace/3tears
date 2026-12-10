@@ -250,7 +250,7 @@ from threetears.core.collections.volume_fulls import (
     StagedFull,
     StatesNotSplitError,
     VolumeFulls,
-    current_full_manifest,
+    acurrent_full_manifest,
     state_groups,
     take_segment,
     FINGERPRINT_CHECK_SECONDS,
@@ -5387,7 +5387,7 @@ class CopyFollower:
         :return: the manifest taken (pinned when the copy beats), or None when none is published
         :rtype: FullManifest | None
         """
-        manifest = await asyncio.to_thread(current_full_manifest, root)
+        manifest = await acurrent_full_manifest(root)
         beats = self._beats
         while manifest is not None and beats is not None:
             try:
@@ -5399,7 +5399,7 @@ class CopyFollower:
                 contain(exc, log=log, what="a copy could not pin the full it reads; it reads it unpinned")
                 return manifest
             try:
-                now = await asyncio.to_thread(current_full_manifest, root)
+                now = await acurrent_full_manifest(root)
             except BaseException:
                 await self._let_full_go(manifest)
                 raise
@@ -8345,7 +8345,7 @@ class CopyFollower:
         # a part still on the volume was planned again from the current full
         present = set(await asyncio.to_thread(files_on_volume, fulls.root, files))
         gone = [file for file in files if file not in present]
-        manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
+        manifest = await acurrent_full_manifest(fulls.root)
         entry = None if manifest is None else manifest.tables.get(name)
         kept = [plan.filter(pc.invert(pc.is_in(plan.column("file"), value_set=pa.array(gone, pa.string()))))]
         waiting = 0
@@ -8632,7 +8632,7 @@ class CopyFollower:
                     "this copy, and each waiting state's part is planned as before, whole when not ranged by run",
                     extra={"extra_data": {"answers": dict(answers), "waiting": len(self._range_waits)}},
                 )
-            manifest = await asyncio.to_thread(current_full_manifest, fulls.root)
+            manifest = await acurrent_full_manifest(fulls.root)
             moved: list[tuple[tuple[str, str], Any]] = []  # function-local: one a waiting state
             given: list[dict[str, Any]] = []  # function-local: one a state given up on, for its one WARNING
             for (table, scope), lost in sorted(self._range_waits.items(), key=lambda item: item[0]):
@@ -13304,7 +13304,7 @@ class CopyFollower:
         if self._fulls is None or self._backfill or self._range_waits:
             # a start's back fill still loading older runs: no state of a per-run table is its part's whole yet
             return {}
-        manifest = await asyncio.to_thread(current_full_manifest, self._fulls.root)
+        manifest = await acurrent_full_manifest(self._fulls.root)
         if manifest is None:
             return {}
         outcomes: dict[tuple[str, str | None], str] = {}

@@ -274,6 +274,7 @@ from threetears.core.collections.volume_fulls import (
     FullPiece,
     FullTable,
     StaleTermError,
+    acurrent_full_manifest,
     current_full_manifest,
     deletable_full_files,
     other_columns_parts,
@@ -1764,7 +1765,7 @@ class DeltaFolds:
         :rtype: None
         :raises GenerationUnavailableError: when the log cannot be read
         """
-        current = await asyncio.to_thread(current_full_manifest, self.root)
+        current = await acurrent_full_manifest(self.root)
         if current is None or self._term is None or current.term > self._term:
             return  # no full to continue (the rebuild publishes one), or a later writer's
         # the owner's own queue, which nothing else changes across the walk's awaits: a commit told meanwhile waits
@@ -2139,7 +2140,7 @@ class DeltaFolds:
         :rtype: tuple[str, ...]
         :raises ValueError: when the current manifest does not read back
         """
-        current = await asyncio.to_thread(current_full_manifest, self.root)
+        current = await acurrent_full_manifest(self.root)
         return _lacking(current, self.tables)
 
     async def full_owed(self, table: str) -> bool:
@@ -2249,7 +2250,7 @@ class DeltaFolds:
         if self._range_set(asked):
             _RANGE_ASKS.labels(table=table, outcome="shared").inc()
             return "ranging"
-        current = await asyncio.to_thread(current_full_manifest, self.root)
+        current = await acurrent_full_manifest(self.root)
         entry = None if current is None else current.tables.get(table)
         part = None if entry is None else next((held for held in entry.parts if held.scope == scope), None)
         if part is None:
@@ -3929,7 +3930,7 @@ class DeltaFolds:
         """
         term = self._term
         assert term is not None  # noqa: S101 -- set by start() before any round looks
-        current = await asyncio.to_thread(current_full_manifest, self.root)
+        current = await acurrent_full_manifest(self.root)
         owed: dict[str, str] = {
             name: "cold_start" for name in self.tables if current is None or name not in current.tables
         }
@@ -4582,7 +4583,7 @@ class DeltaFolds:
             why = owed.why
             if name in self._fresh:
                 continue  # owed a rebuild from L3 (a reset): it holds every change, and drops the recovery
-            current = await asyncio.to_thread(current_full_manifest, self.root)
+            current = await acurrent_full_manifest(self.root)
             if current is None or name not in current.tables:
                 # no full holds the table: the rebuild reads it whole, the one cold start, before the next round
                 self._recover = without_entry(self._recover, name)
@@ -5028,7 +5029,7 @@ class DeltaFolds:
         """
         assert table.scope is not None  # noqa: S101 -- _table_scopes answers None only for a scoped table
         column, prefix = table.scope
-        current = await asyncio.to_thread(current_full_manifest, self.root)
+        current = await acurrent_full_manifest(self.root)
         entry = current.tables.get(table.name) if current is not None else None
         held = {part.scope for part in entry.parts if part.scope is not None} if entry is not None else set()
         values = await keyset_scope_values(

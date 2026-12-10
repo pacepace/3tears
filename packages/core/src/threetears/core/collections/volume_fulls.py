@@ -173,6 +173,7 @@ __all__ = [
     "StaleTermError",
     "StatesNotSplitError",
     "VolumeFulls",
+    "acurrent_full_manifest",
     "current_full_manifest",
     "deletable_full_files",
     "fingerprint_columns",
@@ -1853,6 +1854,19 @@ def current_full_manifest(root: Path) -> FullManifest | None:
     return manifest
 
 
+async def acurrent_full_manifest(root: Path) -> FullManifest | None:
+    """:func:`current_full_manifest` awaited from the event loop: its directory listing and file read run on a thread
+    here, the one place that does so, so no caller (in 3tears or a consumer) starts a thread of its own for it.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :return: the manifest
+    :rtype: FullManifest | None
+    :raises ValueError: when the current manifest does not read back
+    """
+    return await asyncio.to_thread(current_full_manifest, root)
+
+
 def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTable]) -> FullManifest:
     """publish a full: a manifest of ``tables`` at ``term``, the next sequence in it, naming the current manifest as
     its previous; written under a temporary name, flushed, renamed into place. Blocking: run it on a thread.
@@ -2348,7 +2362,7 @@ class VolumeFulls:
         """
         loaded = MappingProxyType({}) if loaded is None else loaded
         if manifest is None:
-            manifest = await asyncio.to_thread(current_full_manifest, self.root)
+            manifest = await acurrent_full_manifest(self.root)
         if manifest is None:
             return FullAbsent("no full on the volume yet; the writer publishes one", lacking=tuple(sorted(self.tables)))
         missing = sorted(set(self.tables) - set(manifest.tables) - set(loaded))
