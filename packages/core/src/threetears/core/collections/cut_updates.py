@@ -142,6 +142,7 @@ from threetears.core.collections.moved_keys import (
     KeysVerdict,
     MovedKeys,
     MovedSource,
+    UnknownReason,
     moved_keys,
 )
 from threetears.core.collections.moved_rows import (
@@ -911,6 +912,11 @@ class SetUpdate:
         no read when the set was already at the copy's position
     :ivar unfiled: the key was absent and these cuts have no file, in the order given: the pass ran provisionally from
         the lowest listing of the cuts with a file and stored nothing (rule 1); empty otherwise
+    :ivar keys_unknown: each table whose changed keys the set's read could not give, by name, with why
+        (``MovedTable.reason``): no cut is named for it, and the set's position stays where it was for it. The same
+        tables :attr:`read_costs` counts by reason (``CutUpdateCosts.cannot_advance``), named so a caller can say
+        which table failed. Bounded by the set's tables, never by rows; empty when the read gave every table's keys
+        or none was read
     """
 
     set_name: str
@@ -923,6 +929,7 @@ class SetUpdate:
     advanced: bool
     read_costs: CutUpdateCosts
     unfiled: tuple[str, ...] = ()
+    keys_unknown: Mapping[str, UnknownReason] = EMPTY
 
 
 @dataclass(frozen=True, slots=True)
@@ -1281,6 +1288,14 @@ def _named(moved: MovedKeys, specs: Mapping[str, FileSetSpec], rule: CutRule, ev
     return tuple(name for name in specs if name in names)
 
 
+def _keys_unknown(moved: MovedKeys) -> Mapping[str, UnknownReason]:
+    """each table whose moved keys are unknown, by name, with its typed reason (``MovedTable.reason``): read off the
+    read's own tables, one entry a table."""
+    return frozen(
+        sorted((table.source.table, table.reason) for table in moved.tables.values() if table.reason is not None)
+    )
+
+
 def _rule(at: UpdatePass) -> CutRule:
     """the set's one cut rule (every source's ``MovedSource.cuts``).
 
@@ -1569,4 +1584,16 @@ async def update_set(
             }
         },
     )
-    return SetUpdate(set_name, position, rederived, listings, named, updates, reached, advanced, read_costs, unfiled)
+    return SetUpdate(
+        set_name,
+        position,
+        rederived,
+        listings,
+        named,
+        updates,
+        reached,
+        advanced,
+        read_costs,
+        unfiled,
+        keys_unknown=_keys_unknown(moved),
+    )
