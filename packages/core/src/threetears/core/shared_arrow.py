@@ -77,7 +77,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import collections
 import contextlib
 import contextvars
 import ctypes
@@ -104,7 +103,7 @@ from pathlib import Path
 from types import MappingProxyType, TracebackType
 from typing import Any, Final, Protocol, cast
 
-from threetears.core.frozen_state import EMPTY, frozen, with_entries, without_entries
+from threetears.core.frozen_state import EMPTY, SortedMap, frozen, sorted_map, with_entries, with_entry, without_entries
 from threetears.core.held_files import HeldFiles, directory_bytes, directory_files, files_batch, files_bytes
 from threetears.core.eviction import (
     BUDGET_BYTES,
@@ -5997,6 +5996,20 @@ def job_kind(kind: JobKind) -> Iterator[None]:
         _JOB_KIND.reset(token)
 
 
+@dataclass(frozen=True, slots=True)
+class _Turn:
+    """one job's turn at a worker (:meth:`_Turns.ask`): what it waits on, and where it waits.
+
+    :ivar future: done once a worker is the job's
+    :ivar label: the queue it waits in: ``reader`` or a :class:`JobKind`'s value
+    :ivar ticket: its place in that queue, oldest lowest; -1 for a turn given at once
+    """
+
+    future: Future[None]
+    label: str
+    ticket: int
+
+
 class _Turns:
     """a pool's workers handed out one job at a time: a reader's job takes the next free worker ahead of every
     background job waiting, an ordinary background job ahead of every whole rewrite's (:class:`JobKind`), first come
@@ -6008,8 +6021,10 @@ class _Turns:
     worklist 2026-11-02: a client's first read queued behind the passes). A turn given is never taken back: a job
     running keeps its worker until it ends, whatever arrives meanwhile.
 
-    Each queue is an ordered mapping, oldest first: the first waiting is taken, and a turn whose caller stopped waiting
-    is taken out, at the same cost however many wait, so each queue's length is its waiting jobs (:meth:`waiting`).
+    Each queue is a :class:`~threetears.core.frozen_state.SortedMap` of turns by ticket (the order they asked in),
+    replaced whole under the lock as a turn joins or leaves: the oldest is first, a turn whose caller stopped waiting
+    is taken out by its ticket, each at log n however many wait, so each queue's length is its waiting jobs
+    (:meth:`waiting`).
 
     :param workers: the turns there are
     :ptype workers: int
@@ -6020,52 +6035,61 @@ class _Turns:
     def __init__(self, workers: int, name: str) -> None:
         self._free = workers
         self._lock = threading.Lock()
+        #: the tickets handed out: the next turn to wait takes this one
+        self._asked = 0
+        empty: SortedMap[int, Future[None]] = sorted_map()
         #: each queue by its label, in the order a free turn is offered: readers, ordinary jobs, a rewrite's
-        self._waiting: dict[str, collections.OrderedDict[Future[None], None]] = {
-            label: collections.OrderedDict() for label in (_READER, *(kind.value for kind in JobKind))
-        }
-        self._gauges = {label: _JOBS_WAITING.labels(pool=name, kind=label) for label in self._waiting}
+        self._waiting: Mapping[str, SortedMap[int, Future[None]]] = frozen(
+            (label, empty) for label in (_READER, *(kind.value for kind in JobKind))
+        )
+        self._gauges: Mapping[str, Any] = frozen(
+            (label, _JOBS_WAITING.labels(pool=name, kind=label)) for label in self._waiting
+        )
 
-    def ask(self, reader: bool, kind: JobKind = JobKind.BACKGROUND) -> Future[None]:
-        """a turn: done once a worker is the job's. A caller that stops waiting withdraws it (:meth:`withdraw`), and
-        gives it back if it was given meanwhile (:meth:`give_back`).
+    def ask(self, reader: bool, kind: JobKind = JobKind.BACKGROUND) -> _Turn:
+        """a turn: its future done once a worker is the job's. A caller that stops waiting withdraws it
+        (:meth:`withdraw`), and gives it back if it was given meanwhile (:meth:`give_back`).
 
         :param reader: whether the job is a reader's (ahead of every kind)
         :ptype reader: bool
         :param kind: a background job's kind; read only when ``reader`` is False
         :ptype kind: JobKind
         :return: the turn
-        :rtype: Future[None]
+        :rtype: _Turn
         """
-        turn: Future[None] = Future()
+        future: Future[None] = Future()
+        label = _READER if reader else kind.value
         with self._lock:
             if self._free > 0:
                 self._free -= 1
-                given = turn.set_running_or_notify_cancel()
+                turn = _Turn(future=future, label=label, ticket=-1)
+                given = future.set_running_or_notify_cancel()
             else:
-                label = _READER if reader else kind.value
-                self._waiting[label][turn] = None
-                self._gauges[label].set(len(self._waiting[label]))
+                turn = _Turn(future=future, label=label, ticket=self._asked)
+                self._asked += 1
+                queue = self._waiting[label].set(turn.ticket, future)
+                self._waiting = with_entry(self._waiting, label, queue)
+                self._gauges[label].set(len(queue))
                 given = False
         if given:
-            turn.set_result(None)
+            future.set_result(None)
         return turn
 
-    def withdraw(self, turn: Future[None]) -> bool:
+    def withdraw(self, turn: _Turn) -> bool:
         """a turn whose caller stopped waiting: cancelled and out of its queue, unless it was given meanwhile.
 
         :param turn: the turn (:meth:`ask`)
-        :ptype turn: Future[None]
+        :ptype turn: _Turn
         :return: whether it was withdrawn; False when it was given, and so is the caller's to give back
         :rtype: bool
         """
         with self._lock:
-            withdrawn = turn.cancel()
-            if withdrawn:
-                for label, waiting in self._waiting.items():
-                    if turn in waiting:
-                        del waiting[turn]
-                        self._gauges[label].set(len(waiting))
+            withdrawn = turn.future.cancel()
+            queue = self._waiting[turn.label]
+            if withdrawn and turn.ticket in queue:
+                queue = queue.unset(turn.ticket)
+                self._waiting = with_entry(self._waiting, turn.label, queue)
+                self._gauges[turn.label].set(len(queue))
         return withdrawn
 
     def give_back(self) -> None:
@@ -6078,15 +6102,16 @@ class _Turns:
         """
         given: Future[None] | None = None
         with self._lock:
-            for label, waiting in self._waiting.items():
-                taken = False
-                while waiting and given is None:
-                    turn, _ = waiting.popitem(last=False)
-                    taken = True
-                    if turn.set_running_or_notify_cancel():
-                        given = turn
-                if taken:
-                    self._gauges[label].set(len(waiting))
+            for label, queue in self._waiting.items():
+                left = queue
+                while left and given is None:
+                    ticket, future = next(iter(left.items()))
+                    left = left.unset(ticket)
+                    if future.set_running_or_notify_cancel():
+                        given = future
+                if left is not queue:
+                    self._waiting = with_entry(self._waiting, label, left)
+                    self._gauges[label].set(len(left))
             if given is None:
                 self._free += 1
         if given is not None:
@@ -6099,8 +6124,8 @@ class _Turns:
         :rtype: dict[str, int]
         """
         with self._lock:
-            counts = {label: len(waiting) for label, waiting in self._waiting.items()}
-        return counts
+            held = self._waiting
+        return {label: len(queue) for label, queue in held.items()}
 
 
 class _Run:
@@ -6576,7 +6601,7 @@ class SharedArrowPool:
             # (job_kind's block, or the task it started inside one) is read here, before any thread hop
             turn = self._turns.ask(reader, _JOB_KIND.get())
             try:
-                await asyncio.wrap_future(turn)
+                await asyncio.wrap_future(turn.future)
             except asyncio.CancelledError:
                 if not self._turns.withdraw(turn):
                     self._turns.give_back()
