@@ -50,7 +50,9 @@ from threetears.core.collections.complete_copy import Unsettled  # noqa: E402
 from threetears.core.collections.registry import BEHIND_REASONS, CacheInvalidationMessage  # noqa: E402
 from threetears.core.collections.copy_checkpoint import Checkpoint, CopyCheckpoints  # noqa: E402
 from threetears.core.backends.broker_generation import GENERATION_BY_EPOCH  # noqa: E402
-from threetears.core.collections.scope_epochs import ScopeEpochs  # noqa: E402
+from threetears.core.collections.caller_transaction import CallerTransaction  # noqa: E402
+from threetears.core.collections.scope_epochs import ScopeEpochs, WriterLease  # noqa: E402
+from packages.core.tests.unit.collections.scope_epochs_db import EpochsCollection, EpochsDb  # noqa: E402
 import threetears.core.collections.copy_follower as copy_follower  # noqa: E402
 from threetears.core.collections.copy_queries import CopyQueries, CopyVersion  # noqa: E402
 from threetears.core.collections.copy_key_work import INLINE_KEYS  # noqa: E402
@@ -1436,6 +1438,67 @@ async def test_a_new_replica_is_ready_during_a_long_write_for_every_scope_it_can
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
     assert l3.rows_read == 5  # IL alone, as a key range: never the table again
+
+
+class _HeldLease:
+    """the writers' lease, held throughout: a holding that died mid-write was followed at once by the next holding of
+    the same key (reports' pod replaced under the same pod id, 2026-12-09)."""
+
+    async def held(self, key: str) -> str:
+        return "pod-a"
+
+
+async def test_a_copy_started_beside_a_dead_write_comes_current_at_the_next_holding_s_begin() -> None:
+    """Flips if a replica's copy, started from a full beside a write in progress whose holding died (its lease key taken
+    at once by the next holding, so no reader abandons it), stays behind on the scopes that write touched until the next
+    holding's own write commits. The next holding's first begin abandons the dead write (owner ruling 2026-12-09), so
+    the copy applies those scopes while the next write is still in progress. Real ``ScopeEpochs`` over a real epochs
+    table (``scope_epochs_db``); reports' local replay of 2026-12-09 waited 30 s on its own commit and failed the round."""
+    db = EpochsDb()
+    writers = {"ap": WriterLease(_HeldLease(), "ap-writer")}  # type: ignore[arg-type]
+
+    def holding() -> ScopeEpochs:
+        return ScopeEpochs(EpochsCollection(db), lanes=("ap",), writers=writers)  # type: ignore[arg-type]
+
+    async def begin(epochs: ScopeEpochs) -> int:
+        conn = db.connection()
+        async with CallerTransaction(conn):
+            return await epochs.begin(conn=conn, lane="ap")
+        raise AssertionError("the caller's transaction swallowed what begin raised")
+
+    async def touch(epochs: ScopeEpochs, version: int, *scopes: str) -> None:
+        conn = db.connection()
+        async with CallerTransaction(conn):
+            await epochs.touch(version, scopes, conn=conn, lane="ap")
+
+    reader = ScopeEpochs(EpochsCollection(db), writers=writers)  # type: ignore[arg-type]
+    l3, log, backend, follower = _scoped_world(SimpleNamespace(settled=reader.settled))  # type: ignore[arg-type]
+    first = holding()
+    version = await begin(first)
+    await touch(first, version, "state:VA", "state:IL")
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        await first.commit(version, (), conn=conn, lane="ap")
+    # the next holding writes IL part way and dies; the copy starts from a full beside its write
+    dead_holding = holding()
+    dead = await begin(dead_holding)
+    await touch(dead_holding, dead, "state:IL")
+    l3.put([("IL", i, 50) for i in range(5)])
+    log.commit([("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    assert _of(backend, "VA") == _l3_of(l3, "VA")
+    assert follower.stamp is not None and follower.stamp.held == frozenset({"state:IL"}), "the case: IL is held"
+
+    successor = holding()
+    running = await begin(successor)
+    assert await follower.catch_up()
+
+    assert isinstance(await reader.settled(), Unsettled), "the successor's write is still in progress"
+    assert _copy(backend) == l3.held(), "the copy waits on the dead write's scope behind the successor's begin"
+    assert follower.stamp.held == frozenset()
+    assert dead <= follower.stamp.epoch("state:IL") < running
 
 
 def _encode_scoped(stamp: Any) -> Any:

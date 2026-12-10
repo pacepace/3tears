@@ -353,6 +353,181 @@ async def test_abandon_of_one_lane_leaves_the_other_lane_s_write_intact() -> Non
     assert await _commit(db, epochs, ap, AP) > snapshot.epoch("lsf:state:VA")
 
 
+# -- a new holding clears the write the one before it left (owner ruling 2026-12-09) --------------------------------
+# WHY (reports, local replay 2026-12-09): a pod stopped mid-write left AP write v17 in progress; its replacement kept the
+# pod id, so the same lease key, and took the lease at once. A reader asks only whether the lease is held, so it never
+# abandoned v17; its 390 pending scopes held a fresh copy at 0 until the new writer's own commit, which waited on them.
+
+
+def _leased_writers(lease: _Lease) -> dict[str, WriterLease]:
+    return {AP: WriterLease(lease, "ap-writer"), LSF: WriterLease(lease, "lsf-writer")}  # type: ignore[arg-type]
+
+
+async def _settle_then_die(db: EpochsDb, writers: dict[str, WriterLease], *, withheld: bool = False) -> tuple[int, int]:
+    """one AP write committed whole, then a second begun and touched by a holding that dies mid-write (its lease is
+    never let go: the next holding takes the same key): the settled commit epoch, and the dead write's version."""
+    first = _epochs(db, writers=writers)
+    version = await _begin(db, first, AP)
+    await _write(db, first, version, ["state:VA", "state:GA", "state:TX"], AP)
+    settled = await _commit(db, first, version, AP)
+    dead_holding = _epochs(db, writers=writers)
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        dead = await dead_holding.begin(conn=conn, lane=AP, withheld=withheld)
+    await _write(db, dead_holding, dead, ["state:VA", "state:GA"], AP)
+    return settled, dead
+
+
+def _undated(db: EpochsDb) -> dict[str, dict[str, Any]]:
+    """every row, its dates left out."""
+    return {
+        scope: {name: value for name, value in row.items() if not name.startswith("date_")}
+        for scope, row in db.rows().items()
+    }
+
+
+async def test_a_new_holding_s_first_begin_abandons_the_write_the_holding_before_it_left() -> None:
+    """Flips if a writer's first begin of a lane, under the lease another holding of the same key held, only supersedes
+    the write in progress that holding left: its scopes stay pending until the new write's own commit (the copy waits on
+    them), rather than settling at once as an abandon settles them."""
+    db, lease = EpochsDb(), _Lease(held={"ap-writer"})
+    writers = _leased_writers(lease)
+    _, dead = await _settle_then_die(db, writers)
+    reader = _epochs(db, lanes=(), writers=writers)
+    before = await reader.settled()
+    assert isinstance(before, Unsettled) and before.pending == {"state:VA", "state:GA"}, (
+        "the case: the lease is held, so a reader leaves the dead write standing"
+    )
+
+    successor = _epochs(db, writers=writers)
+    version = await _begin(db, successor, AP)
+
+    settled = await reader.settled()
+    assert isinstance(settled, Unsettled), "the successor's own write is in progress"
+    assert settled.writes == {AP: version}, "the dead write is still in progress beside the successor's"
+    assert settled.pending == frozenset(), "the dead write's scopes still hold a copy behind the successor's begin"
+    snapshot = await reader.snapshot()
+    abandoned = snapshot.epoch("state:VA")
+    assert abandoned == snapshot.epoch("state:GA") >= dead and abandoned < version
+    with pytest.raises(ValueError, match="not the write in progress"):
+        await _commit(db, successor, dead, AP)
+    # the successor's write goes on as any write: its commit moves what it touches
+    await _write(db, successor, version, ["state:TX"], AP)
+    assert (await reader.snapshot()).pending == {"state:TX"}
+    committed = await _commit(db, successor, version, AP)
+    assert (await reader.snapshot()).epoch("state:TX") == committed > abandoned
+
+
+@pytest.mark.parametrize("withheld", [False, True])
+async def test_the_begin_s_abandon_leaves_exactly_the_rows_a_reader_s_abandon_leaves(withheld: bool) -> None:
+    """Flips if the abandon a new holding's begin makes moves, keeps or withholds anything other than what a reader's
+    abandon of the same dead write does once the lease is free, the next write then begun: every row of the table the
+    same (epochs, previous epochs, pending marks and withholds, the lanes' counter, ``last_epoch``), dates aside. Begun
+    withheld, no scope moves and every scope it touched stays withheld."""
+    db, lease = EpochsDb(), _Lease(held={"ap-writer"})
+    writers = _leased_writers(lease)
+    settled, dead = await _settle_then_die(db, writers, withheld=withheld)
+    twin, twin_lease = EpochsDb(), _Lease(held={"ap-writer"})
+    twin_writers = _leased_writers(twin_lease)
+    assert await _settle_then_die(twin, twin_writers, withheld=withheld) == (settled, dead)
+
+    version = await _begin(db, _epochs(db, writers=writers), AP)
+    # today's case: the lease lapsed, a reader abandons, and the next holding begins on a lane with no write in progress
+    twin_lease.held_keys.clear()
+    assert not isinstance(await _epochs(twin, lanes=(), writers=twin_writers).settled(), Unsettled)
+    twin_lease.held_keys.add("ap-writer")
+    assert await _begin(twin, _epochs(twin, writers=twin_writers), AP) == version
+
+    assert _undated(db) == _undated(twin)
+    snapshot = await _epochs(db, lanes=()).snapshot()
+    if withheld:
+        assert snapshot.withheld == {"state:VA", "state:GA"}
+        assert snapshot.epoch("state:VA") == snapshot.epoch("state:GA") == settled, "an abandon moved a withheld scope"
+    else:
+        assert snapshot.withheld == frozenset() and snapshot.epoch("state:VA") >= dead > settled
+
+
+async def test_a_writer_s_begin_still_only_supersedes_its_own_write_in_progress() -> None:
+    """Flips if a writer abandons a write it began itself when it begins again (today it supersedes it: the scopes the
+    earlier write touched stay pending, moving at the next commit), as a holding that re-took its own lease after a blip
+    begins again over its own write."""
+    db, lease = EpochsDb(), _Lease(held={"ap-writer"})
+    writers = _leased_writers(lease)
+    epochs = _epochs(db, writers=writers)
+    old = await _begin(db, epochs, AP)
+    await _write(db, epochs, old, ["state:VA"], AP)
+    new = await _begin(db, epochs, AP)
+
+    reader = _epochs(db, lanes=(), writers=writers)
+    held = await reader.settled()
+    assert isinstance(held, Unsettled) and held.writes == {AP: new}
+    assert held.pending == {"state:VA"}, "the writer's own earlier write was abandoned, not superseded"
+    assert (await reader.snapshot()).epoch("state:VA") == 0
+    committed = await _commit(db, epochs, new, AP)
+    assert (await reader.snapshot()).epoch("state:VA") == committed
+
+
+async def test_a_reader_never_abandons_a_live_write_and_a_lane_s_begin_never_the_other_lane_s() -> None:
+    """Flips if a reader abandons a write whose lease is held, or a lane's first begin by a new holding abandons the
+    other lane's live write in progress (each lane's write on its own lease and record)."""
+    db, lease = EpochsDb(), _Lease(held={"ap-writer", "lsf-writer"})
+    writers = _leased_writers(lease)
+    live = _epochs(db, writers=writers)
+    lsf = await _begin(db, live, LSF)
+    await _write(db, live, lsf, ["lsf:state:VA"], LSF)
+    reader = _epochs(db, lanes=(), writers=writers)
+    assert isinstance(await reader.settled(), Unsettled)
+
+    ap = await _begin(db, _epochs(db, writers=writers), AP)
+
+    held = await reader.settled()
+    assert isinstance(held, Unsettled) and held.writes == {LSF: lsf, AP: ap}
+    assert held.pending == {"lsf:state:VA"}
+    await _write(db, live, lsf, ["lsf:state:GA"], LSF)
+    assert await _commit(db, live, lsf, LSF) > 0
+
+
+async def test_a_begin_without_a_writers_lease_supersedes_as_today() -> None:
+    """Flips if a writer that declares no lease (so nothing says the write in progress is not a live writer's) abandons
+    another writer's write at its begin, rather than superseding it as it always did."""
+    db = EpochsDb()
+    first = _epochs(db)
+    old = await _begin(db, first, AP)
+    await _write(db, first, old, ["state:VA"], AP)
+    new = await _begin(db, _epochs(db), AP)
+    held = await _epochs(db, lanes=()).settled()
+    assert isinstance(held, Unsettled) and held.writes == {AP: new} and held.pending == {"state:VA"}
+
+
+async def test_a_new_holding_s_begin_abandons_the_default_lane_s_dead_write_too() -> None:
+    """Flips if the default lane's first begin by a new holding leaves the write the holding before it left pending."""
+    db, lease = EpochsDb(), _Lease(held={"writer"})
+    writer = WriterLease(lease, "writer")  # type: ignore[arg-type]
+    dead_holding = ScopeEpochs(EpochsCollection(db), writer=writer)  # type: ignore[arg-type]
+    dead = await _begin(db, dead_holding, None)
+    await _write(db, dead_holding, dead, ["race:1"], None)
+
+    version = await _begin(db, ScopeEpochs(EpochsCollection(db), writer=writer), None)  # type: ignore[arg-type]
+
+    held = await ScopeEpochs(EpochsCollection(db)).settled()  # type: ignore[arg-type]
+    assert isinstance(held, Unsettled) and held.writes == {None: version} and held.pending == frozenset()
+    assert held.epochs is not None and held.epochs["race:1"] == dead < version
+
+
+async def test_a_new_holding_s_begin_is_refused_behind_the_dead_write_s_open_data_transaction() -> None:
+    """Flips if the begin abandons a write with a data transaction still open (its writer may yet write): it is refused
+    at once, as every begin behind one is, and the write stands."""
+    db, lease = EpochsDb(), _Lease(held={"ap-writer"})
+    writers = _leased_writers(lease)
+    holding = _epochs(db, writers=writers)
+    dead = await _begin(db, holding, AP)
+    async with _open_write(db, holding, dead, ["state:VA"], AP):
+        with pytest.raises(EpochRecordBusyError):
+            await _begin(db, _epochs(db, writers=writers), AP)
+    held = await _epochs(db, lanes=()).settled()
+    assert isinstance(held, Unsettled) and held.writes == {AP: dead}
+
+
 # -- every interleaving read by its change alone --------------------------------------------------------------
 
 

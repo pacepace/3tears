@@ -66,6 +66,20 @@ is a commit of what the write left: every scope it touched, and the data's versi
 clears. A writer that comes back is refused by the fence, as one a later write superseded. Without a
 lease nothing is abandoned, and readers keep what they hold until the next write commits.
 
+**A new holding clears the write the holding before it left** (owner ruling 2026-12-09). A reader asks only whether the
+lease is held, so a holding that died mid-write and was followed at once by another holding of the same key (a pod
+replaced under the same pod id) leaves its write in progress for as long as the lease stays held: its pending scopes
+hold every copy at their last committed epoch until the next holding's own write commits (reports' local replay,
+2026-12-09: 390 scopes, a load waiting on its own commit). So a writer's ``begin`` that finds its lane's record naming a
+write in progress this writer did not begin abandons it first, in the begin's own transaction, under the record's lock
+it already takes, exactly as a reader's abandon would once the lease is free (the same commit, the same withholds); then
+it begins. Only where a lease is given (``writer=``, ``writers=``): every writer holds it from before its ``begin``, so
+a write in progress another writer began, met at this writer's begin, is a holding's that is gone. A write this writer
+began itself is superseded as before, never abandoned (a holding that re-took its own lease after a blip, beginning
+again). A data transaction still open refuses the begin, as it always did, and the write stands. WHY at the begin and
+not by a token on the record: the begin already holds the record and knows its own writes, so no column, no record
+format and no read of the lease is added, and a record an older release wrote reads as it did.
+
 **A reader reads only what changed.** :meth:`ScopeEpochs.snapshot` keeps the snapshot it last read and, after its
 first, reads only the rows of a change: :data:`WHOLE`, every scope still pending, and every scope whose epoch passed
 the version it last read. That is every row a write can have changed since: a touch marks a scope pending, and a
@@ -115,9 +129,10 @@ its version), and then:
 - *its own commit* moves every scope it touched, as any commit does;
 - *an abandon of it* withholds every scope its lane's marks hold (each mark's ``pending`` set to the version negated,
   the mark a commit's withhold leaves) and then commits it, so it moves no scope: readers keep what they hold;
-- *a later begin of its lane*, superseding it while it is still in progress (its writer gone, the lease taken by the
-  next writer before any reader abandoned it), withholds the same marks first, so the next commit moves only the scopes
-  that write touches again.
+- *a later begin of its lane*, by another writer under the writers' lease, abandons it (the module's "A new holding
+  clears the write the holding before it left"), so its marks are withheld as above; by the same writer, or with no
+  lease given, it supersedes it while it is still in progress and withholds the same marks first. Either way the next
+  commit moves only the scopes that write touches again.
 
 - *a load of it still landing* after that (a hub's ``load_files`` request in flight when its pod died: a load's touch
   has no fence) marks its scopes withheld too (``ddl.row_epoch.touch_lane_marks``), and a lane's commit leaves
@@ -996,7 +1011,7 @@ class ScopeEpochs:
         :return: True only when the lease was read and is free
         :rtype: bool
         """
-        writer = self._writers.get(lane, self._writer) if lane is not None else self._writer
+        writer = self._lease_of(lane)
         if writer is None:
             return False
         try:
@@ -1004,6 +1019,16 @@ class ScopeEpochs:
         except Exception as exc:  # a lease that cannot be read proves nothing about its writer: the write stands
             contain(exc, log=log, what="the writers' lease could not be read; the write in progress stands")
             return False
+
+    def _lease_of(self, lane: str | None) -> WriterLease | None:
+        """the lease ``lane``'s writers hold: its own when it has one, else the writers'.
+
+        :param lane: the lane; None the default one
+        :ptype lane: str | None
+        :return: the lease, or None when none was given
+        :rtype: WriterLease | None
+        """
+        return self._writers.get(lane, self._writer) if lane is not None else self._writer
 
     async def _abandon(self, version: int, *, lane: str | None = None) -> bool:
         """abandon write ``version`` of ``lane``, whose writer is gone: commit what it left, in a transaction of its own.
@@ -1032,19 +1057,9 @@ class ScopeEpochs:
                     lock=Lock.UPDATE_NOWAIT,
                 )
                 if row is not None and row["writing"] is not None and int(row["writing"]) == version:
-                    if lane is not None and _begun_withheld(row) == version:
-                        # begun withheld (the module's "A write begun withheld"): every scope it touched stays
-                        # withheld, and the commit below moves none of them
-                        await self._withhold_left(version, lane, conn=conn, why="abandoned")
-                    else:
-                        log.warning(
-                            "a write in progress is abandoned: its writer's lease is free, so no writer writes it; the "
-                            "scopes it touched move to its version, and its writer, should it come back, is refused",
-                            extra={
-                                "extra_data": {"table": self._collection.table_name, "version": version, "lane": lane}
-                            },
-                        )
-                    await self.commit(version, (), conn=conn, lane=lane)
+                    await self._commit_left(
+                        version, lane, row, conn=conn, why="its writer's lease is free, so no writer writes it"
+                    )
                     abandoned = True
         except asyncpg.exceptions.LockNotAvailableError:
             # NOSILENT: logged at info; a data transaction still open holds the row, so its writer may yet write
@@ -1054,12 +1069,47 @@ class ScopeEpochs:
             )
         return abandoned
 
+    async def _commit_left(
+        self, version: int, lane: str | None, record: Mapping[str, Any], *, conn: Any, why: str
+    ) -> None:
+        """abandon write ``version`` of ``lane`` in the caller's transaction, which holds the lane's record (``record``,
+        as read under its lock): one begun withheld has every scope it touched withheld first (the module's "A write
+        begun withheld"); then what it left is committed. A reader's abandon and a new holding's begin both abandon so.
+
+        :param version: the write in progress, the record's ``writing``
+        :ptype version: int
+        :param lane: its lane; None the default one
+        :ptype lane: str | None
+        :param record: the lane's record as read, ``writing`` (and a lane's ``pending``) among its columns
+        :ptype record: Mapping[str, Any]
+        :param conn: the caller's connection, holding the record
+        :ptype conn: Any
+        :param why: why its writer is gone, for the log
+        :ptype why: str
+        :return: nothing
+        :rtype: None
+        """
+        if lane is not None and _begun_withheld(record) == version:
+            # begun withheld (the module's "A write begun withheld"): every scope it touched stays withheld, and the
+            # commit below moves none of them
+            await self._withhold_left(version, lane, conn=conn, why="abandoned")
+        else:
+            log.warning(
+                "a write in progress is abandoned: "
+                + why
+                + "; the scopes it touched move to its version, and its writer, should it come back, is refused",
+                extra={"extra_data": {"table": self._collection.table_name, "version": version, "lane": lane}},
+            )
+        await self.commit(version, (), conn=conn, lane=lane)
+
     async def begin(self, *, conn: Any, lane: str | None = None, withheld: bool = False) -> int:
         """take the next version for a write, and record the write as in progress.
 
         Under the row's lock, taken without waiting: a ``begin`` racing another, or behind a data
         transaction still open, is refused at once, so two writes never share a number. The latest
-        supersedes any write still in progress (only it may commit). The number is above both
+        supersedes any write still in progress (only it may commit); one this writer did not begin, under the writers'
+        lease, it abandons first (the module's "A new holding clears the write the holding before it left"). The number
+        is above both
         the last committed version and any write begun before, so no number a partial write may have
         stamped rows with is used again. Commit the caller's transaction before the write's first
         data row: until then a reader cannot tell the write has begun.
@@ -1109,7 +1159,19 @@ class ScopeEpochs:
                 f"holds the version row{'' if lane is None else f' of lane {lane}'}; no write may begin until it ends"
             ) from exc
         superseded = _begun_withheld(held)
-        if lane is not None and superseded is not None:
+        left = None if held is None or held["writing"] is None else int(held["writing"])
+        if left is not None and left != self._open.get(lane) and self._lease_of(lane) is not None:
+            # a write in progress this writer did not begin, met under the lease every writer holds from before its
+            # begin: the holding that began it is gone (the module's "A new holding clears the write the holding before
+            # it left"), so it is abandoned here as a reader abandons one whose lease is free
+            await self._commit_left(
+                left,
+                lane,
+                held,
+                conn=conn,
+                why="a writer holding the writers' lease began this lane and did not begin it, so its holding is gone",
+            )
+        elif lane is not None and superseded is not None:
             await self._withhold_left(superseded, lane, conn=conn, why="superseded")
         if lane is None and not self._laned():
             row = await conn.fetchrow(

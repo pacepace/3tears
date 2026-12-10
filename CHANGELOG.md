@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a new lease holding clears the write the holding before it left
+
+**Fixed** (reports' local replay, 2026-12-09; owner ruling the same day). A pod stopped mid-write left its AP write in
+progress; its replacement kept the pod id, so the same lease key, and took the writers' lease at once. A reader's
+`ScopeEpochs.settled()` abandons a write only when that lease is free, so it never abandoned this one: its 390 pending
+scopes held a copy fresh from a full at 0 until the new writer's own commit, and the new writer's load waited on that.
+Now `ScopeEpochs.begin`, where a lease is given (`writer=` / `writers=`), abandons a write in progress of its lane that
+this writer did not begin, in the begin's own transaction and under the record lock it already takes, before taking its
+own version. The abandon is the one a reader makes once the lease is free: the same commit of what the write left (a
+write begun withheld has its scopes withheld, none moved), the same epochs and marks. Unchanged: a write this writer
+began itself is superseded as before (a holding that re-took its own lease after a blip), a begin behind a data
+transaction still open is refused (`EpochRecordBusyError`) and the write stands, a reader never abandons a write whose
+lease is held, and a writer with no lease given supersedes as before. No column, record format, lease read, timer or
+TTL is added: a record an older release wrote reads as it did.
+
 ### core: a writer's decision states its result's bound, and its result grows to it
 
 **Fixed** (reports' first LSF pull of a large state, 2026-12-09). `WriterDrops.name` ran a decision's job with 1 MiB
