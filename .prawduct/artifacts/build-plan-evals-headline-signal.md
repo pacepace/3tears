@@ -28,6 +28,11 @@ lower on 4 of 5 cases). The page's headline said "cannot tell them apart ... Bad
 - A pass rate / pass^k that is the same in every arm is never the headline lead, on declared and exploratory campaigns
   alike. The page says the pass rule could not separate the arms, and leads on what does separate them.
 
+- (2026-12-10 later, owner) The headline states the campaign's single most important conclusion. A measure, rate or
+  check every arm ties on never leads and is not named there, and no "the pass rule could not separate the arms"
+  sentence is said (true but obvious). Where nothing separates the arms, the headline says so plainly, without listing
+  what was compared ("no difference in X, Y, or Z" is needless detail).
+
 **Out of scope:** ranking a judge-graded host measure (design-claims-boundary.md: a judge-derived count ranks only through
 the engine's `ClaimCriterion`); the grounding counts (#1466); arm naming (#1438). No version bump: the evals line bumps
 at merge. No stored-schema change is expected; if one proves needed, stop and say so (a schema minor is shipped once
@@ -55,6 +60,15 @@ Discodon pins a commit writing it; learnings/core.md).
   superiority question; alpha and beta 30 of 60 each on refunds); the ruling changes that contract, so the first moves
   to 7 against 6 (still undecided) and the second expects the tie sentence | reversible]
 
+- [DECISION (owner, 2026-12-10 later): the tie sentence is removed from every surface (`VerdictLine.tie`, the
+  campaign lead, the fold, the several-aspect listing, the quick print); this replaces the 12-09 "the page says the pass
+  rule could not separate the arms" and the Chunk 01 decisions that built it. A tied rate still never leads.]
+- [DECISION (owner, 2026-12-10 later): a grader-listed check (or any measure) every arm ties on never leads, on the same
+  footing as the pass rate: equal counts over equal graded trials | reversible]
+- [DECISION (inferred, Chunk 02): tied rows stay in the scorecard and the aspect page's tables, as data; only the
+  headline/lead and the verdict line drop them. A tied choice, which compares nothing else, leads on the plain
+  no-difference conclusion in the existing undecided words | reversible | user can veto]
+
 ## Chunks
 
 ### Chunk 01 -- the headline does not lead on a pass rule that cannot vary, and a judge-graded host measure is named (#1465)
@@ -69,4 +83,18 @@ Discodon pins a commit writing it; learnings/core.md).
   `unreported_observations`, and an undescribed string or a directionless count stays quiet.
 
 **Acceptance:** the issue's two checkboxes; the touched surfaces' unit tests and the goldens green.
+**Critic mode:** final.
+
+### Chunk 02 -- the headline is the campaign's most important conclusion: no tie sentence, no tied check leads (#1465)
+
+- Remove the tie sentence from every surface; delete what only it needed (`pass_rule_tie_sentence`, `VerdictLine.tie`,
+  `PASS_RULE_TIED` if nothing else reads them), keeping the one predicate that decides a tie for the lead.
+- Generalise the tie predicate from the pass rate to any grader-listed check (the quick Eval path: e.g. "Sourced score:
+  Bad level with C" at 0 of 15 each must not lead); the lead goes to the first thing that does separate the arms.
+- Where nothing separates the arms, the lead says the arms could not be told apart in the existing undecided words,
+  with no list of the measures or checks compared.
+- Tests: Chunk 01's tie tests move to the new contract (no tie sentence anywhere; the lead is what separates); a tied
+  check never leads on the quick Eval path; nothing separating gives the plain conclusion with no measure list.
+
+**Acceptance:** the touched surfaces' unit tests and the goldens green; the statistics certificate re-certified.
 **Critic mode:** final.
