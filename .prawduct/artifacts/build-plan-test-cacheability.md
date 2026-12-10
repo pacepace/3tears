@@ -21,7 +21,7 @@ governed_by:
       - "every NATS receiver declares its sender posture → inapplicable because no chunk adds a receiver"
       - "no code bypasses epochs or degrades quietly → inapplicable because no epoch path changes; only a test's constant time moves to a fixed offset"
       - "every tier hands back what was written → inapplicable because no chunk changes what a tier stores"
-      - "every persisted entity id is a UUIDv7, never a uuid4 → conforms: no production id source changes (that is build-plan-ambient.md); the tests' new literal ids are principals and a built-in role, fixed as production's built-in roles are"
+      - "every persisted entity id is a UUIDv7, never a uuid4 → conforms: no production id source changes (pinning ids is testament's per-test pin, brookstalley/testament#1470); the tests' new literal ids are principals and a built-in role, fixed as production's built-in roles are"
       - "a package imports only what its pyproject declares → conforms: no import crosses a package boundary; the encode-splice test's cryptography import is core's own dependency"
       - "pricing is the host's → inapplicable because this plan touches no pricing"
   - artifact: security-model
@@ -48,8 +48,9 @@ partition: "serial, main session (Opus): three small chunks sharing .testament.t
 ## Goals
 
 **Response taken:** Ask, in one batch. The owner answered on 2026-12-03 (`.prawduct/owner-rulings.md`): "Yes phase 0 and
-1 now ... no hacks, aim for plumbing testability". This plan is phase 0. Phase 1, the ambient owners, is
-`build-plan-ambient.md` on `feat/ambient`.
+1 now ... no hacks, aim for plumbing testability". This plan is phase 0. Phase 1 was
+an ambient-owner package; the owner dropped it on 2026-12-10, and testament's per-test pin (brookstalley/testament#1470)
+replaces it.
 
 **Product:** Remove the causes that block caching for every test in a process, and the one setting that splits the
 cache key for every suite. The sources:
@@ -62,8 +63,8 @@ cache key for every suite. The sources:
   cache over, and two machines with different tags share nothing. Only the tests that read this checkout's release
   tags get them, in a suite of their own; no other suite ships tags (testament guide, "A suite with its own tags").
 - **Import-time reads.** A read at import or in a hook moves into the fixture or test that needs it.
-  - It does not route through `threetears.ambient`: that lands in phase 1. Moving the read out of process scope is
-    the fix here; pinning it is phase 1's.
+  - Moving the read out of process scope is the fix here; pinning it inside a test is testament's per-test pin
+    (brookstalley/testament#1470).
   - *Inferred:* the src-side import-time reads named by the report are lazy-initialisation fixes. One example is the
     argon2 dummy hash at import of `threetears.iam.passwords`.
 - **Hypothesis.** Its example database moves out of the checkout (P6). Testament warns that hypothesis seeds
@@ -71,8 +72,8 @@ cache key for every suite. The sources:
   converting anything.
 
 **Out of scope:**
-- everything in `build-plan-ambient.md`;
-- the 62 P3 sites (fakes and helpers reading the clock), which are phase 2 on the ambient owners;
+- pinning the clock and randomness inside a test (testament's per-test pin, brookstalley/testament#1470);
+- the 62 P3 sites (fakes and helpers reading the clock), which move onto that pin's fixture in phase 2;
 - the loop-stall guard's thread clock, a testament recorder fix.
 
 **Decisions made mid-build:**
@@ -101,7 +102,7 @@ cache key for every suite. The sources:
   passed, 0 failed) gives, by `testament cacheability --offline`, 11,151 of 64,517 cacheable and 19 declared. The
   baseline at b29d875aa was 6,715 of 64,446. The largest remaining cause is the loop-stall guard's thread CPU clock
   (process scope, frees 10,822 alone), a testament recorder fix that ships after testament v0.88.0. The rest is evals
-  (out of scope: the ambient plan's follow-up) and phase 2's long tail.
+  (out of scope: the evals line's follow-up, #1408) and phase 2's long tail.
 
 **Level:** High. Each cause is named with its site, and testament's guide gives the tags syntax.
 

@@ -11,8 +11,9 @@ accept, and I think he'd be right to not structure packages to satisfy a test to
 approach to cacheability". The new approach: testament pins the wall clock and entropy per test, in its recorder and in
 a pytest plugin that runs off the pool too, with a `pin` fixture for tests and a `[suites.<s>.pin]` manifest table
 (brookstalley/testament#1470). 3tears' product code and package graph do not change for it. This replaces the
-2026-12-03 rulings that created `3tears-ambient` and made `ambient.real_now()` the exception route; `feat/ambient` is
-not landed.
+2026-12-03 rulings that created `3tears-ambient` and made `ambient.real_now()` the exception route. Then: "just kill
+ambient, it will only confuse people": `feat/ambient` and its working branches were deleted unpushed, and the
+uncommitted `uuid-utils` removal with them.
 
 **2026-12-09.** Asked whether to decline caching for the `loop_timing` suite, whose verdict measures the host rather
 than the code, the owner said "yes to all". Landed in `.testament.toml` as `uncacheable` on the three exclusive timing
