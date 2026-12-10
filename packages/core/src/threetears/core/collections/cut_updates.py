@@ -91,7 +91,8 @@ lands below the set's position and that cut's next pass, served from the set's r
   create-only.
 - *Rule 2: a full older than the set's position, or than the cut's own listing, is refused* (:func:`check_full`, run
   under the full's claim before any row of it is read): :class:`FullBelowSetError`, nothing written; the replica tries
-  again with a newer pin on its next move.
+  again with a newer pin on its next move. "Older" is per table and, given the epoch log, only past a record of the
+  table's own: a floor that is only a quiet mark past the table's newest record is the same rows, never a refusal.
 - *A lost key.* :func:`update_set` finding the key absent settles it from the cuts' listings, counted
   (``file_set_position_rederived_total``, :attr:`SetUpdate.rederived`); while a cut has no file it runs provisionally
   (:attr:`SetUpdate.unfiled`), its start the lowest listing of the cuts with a file, and stores nothing. Under each
@@ -222,8 +223,8 @@ from threetears.core.collections.cut_claims import (
     standing_of,
 )
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, Making, making
-from threetears.core.collections.delta_list import RecordedPosition, delta_list_position, position_text
-from threetears.core.collections.epoch_change import EpochChangeReader
+from threetears.core.collections.delta_list import RecordedPosition, delta_list_position, position_text, quiet_past
+from threetears.core.collections.epoch_change import EpochChangeReader, EpochLogNewest
 from threetears.core.collections.failed_cuts import (
     FailedCut,
     clear_failed,
@@ -1425,6 +1426,7 @@ async def check_full(
     reached: CutPosition,
     *,
     position_prefix: str,
+    reader: EpochLogNewest | None = None,
 ) -> None:
     """rule 2 of the set position (the owner, 2026-12-08): refuse a cut's full older than the set's position or than
     the cut's own listing (clause ii). Run under the full's claim, before any of its rows is read.
@@ -1432,6 +1434,15 @@ async def check_full(
     One KV read of the set's key. Per table of ``reached``, the full is older when the set's position, or the cut's
     listing (``standing``, as the claim read it), is strictly past it (:meth:`RecordedPosition.is_past`: the token's
     count within one incarnation; the list place never counts). With the key absent only the listing is compared.
+
+    **A floor that is only a quiet mark** (cobalt dev round 3, 2026-12-10: 251 fulls refused on one replica at a start,
+    no row differing). A copy marks a quiet table at a record of another table (the writer's quiet advance moves its
+    marks with no record of the table's own), so two replicas can hold the same rows of a table at different tokens.
+    Given ``reader``, a table whose floor is past the pin counts only when the log may hold a record of the table's own
+    past the pin (:func:`~threetears.core.collections.delta_list.quiet_past`, the rule the list's walk uses for a quiet
+    table marked past the reach): when its newest record is at or before the pin, the pin reaches the same rows as the
+    floor and the table does not refuse the full. A newest record past the pin refuses as before, whether or not it lies
+    before the floor (the read names only the newest, never a walk). Without ``reader`` every table counts, as before.
 
     :param positions: the bucket the sets' positions are kept in
     :ptype positions: KvBucketLike
@@ -1445,8 +1456,12 @@ async def check_full(
         lease-stored form of :data:`SET_POSITION_PREFIX` (``KVLease.stored_key``), required because the caller's grant
         on a shared bucket covers only its own scope ("The keys' prefixes" in the module docstring)
     :ptype position_prefix: str
+    :param reader: the epoch log, to tell a floor that is only a quiet mark from one past a record of the table's own;
+        None counts every floor past the pin
+    :ptype reader: EpochLogNewest | None
     :raises FullBelowSetError: when the full is older; nothing may be written, and the replica tries again with a newer
         pin on its next move
+    :raises GenerationUnavailableError: when ``reader`` is given and the log cannot be read
     """
     entry = await positions.get_entry(key=set_position_key(spec.set_name, prefix=position_prefix))
     held: Mapping[str, Any] = EMPTY if entry is None else json.loads(entry[0])
@@ -1458,6 +1473,16 @@ async def check_full(
         ]
         if past:
             floor[table] = max(past, key=lambda each: RecordedPosition.parse(each).count)
+    if floor and reader is not None:
+        # WHY: on cobalt dev 2026-12-10 one replica's copy held quiet tables at the mark it loaded (594275) while the
+        # writer advanced their marks past them with no record of their own (594419); the other replica's cuts lifted
+        # the sets to 594419, and 251 fulls were refused on the first though no row differed. Read only on this
+        # refusing path, by key: one ``newest_epochs`` of the floor's tables (the log's state, then the last record of
+        # each table's keys; one more state read only when the log holds none of one), no walk, no record of another
+        # table. Rows touched: none
+        pins = {table: RecordedPosition.parse(reached[table]) for table in floor}
+        quiet = await quiet_past(reader, {table: (pin.token, pin.count) for table, pin in pins.items()})
+        floor = {table: above for table, above in floor.items() if table not in quiet}
     if floor:
         cut = CutKey(spec.set_name, spec.cut)
         _REFUSED_FULLS.inc()

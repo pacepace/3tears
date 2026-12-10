@@ -212,6 +212,7 @@ __all__ = [
     "listed_at",
     "position_text",
     "delta_list_position",
+    "quiet_past",
     "thin_delta_list_job",
 ]
 
@@ -1046,19 +1047,64 @@ async def _found_the_newest(
     :raises GenerationUnavailableError: when the log cannot be read
     """
     low, high = split_generation_token(start), split_generation_token(upto)
-    vouched = False
-    if low is not None and high is not None and low[0] == high[0]:
-        found = max([low[1], *(_seq(change.token) for change in changes)])
-        if found < high[1]:
-            # key: the table's own keys in the log; the log's state, then each key's last record
-            state, newest = await reader.newest_epochs((table,))
-            own = newest.get(table, 0)
-            vouched = state is not None and state.incarnation == low[0] and own <= found
-            if vouched and own == 0:
-                # the log holds none of the table: its front, read after, must not have passed the walk's start
-                later, _ = await reader.newest_epochs(())
-                vouched = later is not None and later.incarnation == low[0] and later.first_seq <= low[1] + 1
-    return vouched
+    if low is None or high is None or low[0] != high[0]:
+        return False
+    found = max([low[1], *(_seq(change.token) for change in changes)])
+    if found >= high[1]:
+        return False
+    return table in await quiet_past(reader, {table: (start, found)})
+
+
+async def quiet_past(reader: EpochLogNewest, marks: Mapping[str, tuple[str, int]]) -> frozenset[str]:
+    """the tables of ``marks`` the log can hold no record of past what their reader already has (module docstring, "A
+    quiet table marked past the reach"): the one rule, shared by the list's walk (:func:`_found_the_newest`) and a
+    full's check against a newer floor (``cut_updates.check_full``).
+
+    ``marks`` gives, per table, where its reading started (a token) and the count of the newest record of the table
+    already read (the start's own count when none). A table is quiet past it when the log's state is of the start's
+    incarnation and the table's newest record the log holds is at or before that count; when the log holds none of the
+    table, the log's front, read once more after, must not have passed the start (no record after it can have left the
+    log unheard: the writer's own rule for its reach, ``DeltaFolds._heard``).
+
+    WHY this proves nothing is missing: records leave this log only from its front (retention; discard-new evicts
+    nothing) or by a reset's rollup, which leaves a newer record of its key. So no record of a table can be missing
+    after its newest one held.
+
+    Reads, by key: one ``newest_epochs`` of the named tables (the log's state, then the last record of each table's
+    keys: one read a key, never a record of another table, never a walk); one more read of the log's state only when
+    it holds none of some table. Nothing when ``marks`` names no table with a valid token.
+
+    :param reader: the epoch log
+    :ptype reader: EpochLogNewest
+    :param marks: per table, its reading's start token and the count of the newest of its records already read
+    :ptype marks: Mapping[str, tuple[str, int]]
+    :return: the tables nothing of which the log can hold past their mark
+    :rtype: frozenset[str]
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    starts = {
+        table: (split, found) for table, (start, found) in marks.items() if (split := split_generation_token(start))
+    }
+    if not starts:
+        return frozenset()
+    # key: the tables' own keys in the log; the log's state, then each key's last record
+    state, newest = await reader.newest_epochs(tuple(starts))
+    if state is None:
+        return frozenset()
+    quiet = {
+        table
+        for table, ((incarnation, _), found) in starts.items()
+        if state.incarnation == incarnation and newest.get(table, 0) <= found
+    }
+    held_none = [table for table in quiet if newest.get(table, 0) == 0]
+    if held_none:
+        # the log holds none of these tables: its front, read after, must not have passed each one's start
+        later, _ = await reader.newest_epochs(())
+        for table in held_none:
+            incarnation, start = starts[table][0]
+            if later is None or later.incarnation != incarnation or later.first_seq > start + 1:
+                quiet.discard(table)
+    return frozenset(quiet)
 
 
 def _walk_detail(walk: EpochWalk, start: str, list_end: str, reach: str | None, upto: str) -> str:

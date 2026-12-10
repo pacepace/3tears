@@ -85,6 +85,7 @@ from threetears.core.collections.cut_updates import (
     SET_POSITION_PREFIX,
     CannotAdvanceKind,
     ComputedTables,
+    FullBelowSetError,
     CutUpdate,
     SetUpdate,
     UpdatePass,
@@ -99,7 +100,10 @@ from threetears.core.collections.cut_updates import (
 )
 from threetears.core.collections.failed_cuts import FAILED_CUT_PREFIX
 
+from threetears.nats.change_log import ChangeLogState
+
 from packages.core.tests.unit.collections.moved_keys_world import (
+    INCARNATION,
     RESULTS_TABLE,
     SCOPE_COLUMN,
     SCOPES,
@@ -2565,6 +2569,111 @@ async def test_a_state_new_to_a_set_with_a_position_gets_no_full_older_than_it_a
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[2])]], "VA's change after its full was skipped or doubled"
     assert _deltas(volume, "S07") == [] and _deltas(volume, "S01") == []
     assert done.reached is not None and reaches(Recorded(reached=done.reached), _pin(volume))
+
+
+# -- a floor that is only a quiet mark (cobalt dev round 3, 2026-12-10) ------------------------------------------------
+#
+# One replica's copy held quiet tables at the mark it loaded while the writer advanced their marks past them with no
+# record of their own; the other replica's cuts lifted the sets to the newer mark, and 251 fulls were refused on the
+# first though no row differed. Given the epoch log, ``check_full`` counts a floor past the pin only when the table may
+# have a record of its own past the pin.
+
+#: a table outside the set: its records move the log's head past the set's quiet tables
+_ELSEWHERE: Final = "elsewhere"
+
+
+class _NewestLog:
+    """the epoch log's keyed read of each table's newest record (``EpochLogNewest``) over a ``MovedLog``, each read's
+    tables recorded."""
+
+    def __init__(self, log: MovedLog) -> None:
+        self.log = log
+        self.reads: list[tuple[str, ...]] = []
+
+    async def newest_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
+        self.reads.append(tuple(tables))
+        state = ChangeLogState(
+            first_seq=self.log.first, last_seq=self.log.seq, bytes=0, max_bytes=None, incarnation=INCARNATION
+        )
+        newest = {
+            table: max((seq for seq, record in self.log.records.items() if record.table == table), default=0)
+            for table in tables
+        }
+        return state, newest
+
+
+def _quiet_set() -> tuple[MovedLog, dict[str, str], dict[str, str]]:
+    """a log with one record of each set table, a replica's pin at its head, then two records of a table outside the
+    set: the set's position the other replica lifted every table to (a quiet mark, no record of the tables' own)."""
+    log = MovedLog()
+    for table in SOURCES:
+        log.add(table, rows=[ChangedRow(ids=["x"])])
+    pin = dict.fromkeys(SOURCES, log.head())
+    log.add(_ELSEWHERE, rows=[ChangedRow(ids=["x"])])
+    log.add(_ELSEWHERE, rows=[ChangedRow(ids=["x"])])
+    return log, pin, dict.fromkeys(SOURCES, log.head())
+
+
+async def _checked_by_log(
+    positions: FakeKvBucket, reached: Mapping[str, str], reader: _NewestLog
+) -> FullBelowSetError | None:
+    """rule 2's check with the epoch log, for VA with no file: None when the full may be written, else the refusal."""
+    try:
+        await _cut_updates.check_full(
+            cast(KvBucketLike, positions),
+            _spec("VA"),
+            NoFile(),
+            dict(reached),
+            position_prefix=SET_POSITION_PREFIX,
+            reader=reader,
+        )
+    except FullBelowSetError as error:
+        return error
+    return None
+
+
+async def test_a_full_pinned_below_a_quiet_mark_with_no_record_of_its_tables_between_is_accepted(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if a full whose pin is below the set's position only by a quiet mark is refused: every set table's newest
+    record is at the pin, the set's position past it by records of another table alone. One keyed read of the floor's
+    tables, nothing else. Fails on the code before it: 251 such fulls refused on cobalt dev 2026-12-10."""
+    log, pin, floor = _quiet_set()
+    await _hold_at(positions, floor)
+    reader = _NewestLog(log)
+    assert await _checked_by_log(positions, pin, reader) is None, "a full reaching the same rows was refused"
+    assert reader.reads == [tuple(SOURCES)], "not one keyed read of the floor's tables"
+
+
+async def test_a_full_pinned_below_a_record_of_its_table_is_still_refused(positions: FakeKvBucket) -> None:
+    """Flips if the floor stops counting where the table has a record of its own between the pin and the floor: a
+    record of LSF between them refuses LSF's full exactly as before, its floor named."""
+    log, pin, _ = _quiet_set()
+    lsf_pin = {LSF_TABLE: pin[LSF_TABLE]}
+    log.add(LSF_TABLE, rows=[ChangedRow(ids=["x"])])
+    log.add(_ELSEWHERE, rows=[ChangedRow(ids=["x"])])
+    floor = {LSF_TABLE: log.head()}
+    await _hold_at(positions, floor)
+    refused = await _checked_by_log(positions, lsf_pin, _NewestLog(log))
+    _refusal(refused, "VA")
+    assert isinstance(refused, FullBelowSetError)
+    assert dict(refused.floor) == floor and dict(refused.reached) == lsf_pin
+
+
+async def test_a_refusal_over_quiet_and_moved_tables_names_only_the_table_with_a_record_between(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if a quiet table is named in a refusal, or a table with a record of its own between pin and floor is let
+    through beside it: results has a record between, the other set tables none; refused, results alone named."""
+    log, pin, _ = _quiet_set()
+    log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    log.add(_ELSEWHERE, rows=[ChangedRow(ids=["x"])])
+    floor = dict.fromkeys(SOURCES, log.head())
+    await _hold_at(positions, floor)
+    refused = await _checked_by_log(positions, pin, _NewestLog(log))
+    _refusal(refused, "VA")
+    assert isinstance(refused, FullBelowSetError)
+    assert dict(refused.floor) == {RESULTS_TABLE: floor[RESULTS_TABLE]}, refused.floor
 
 
 # -- a failed cut's record (the owner, 2026-12-09) ---------------------------------------------------------------------
