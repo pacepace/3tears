@@ -60,7 +60,6 @@ from threetears.evals.analysis.report.campaign.scorecard import (
     pair_blocks,
     pairs_words,
     reads_undecided,
-    tied_pass_rule,
     row_figures,
     row_sentence,
     settle_blocks,
@@ -92,6 +91,9 @@ from threetears.evals.analysis.report.verdict import (
     graded_contrast,
     led_sentences,
     led_verdicts,
+    PASS_RULE_TIED,
+    pass_rule_tie,
+    pass_rule_tie_sentence,
     unfinished_line,
     ungraded_sentence,
     ungraded_sentences,
@@ -342,7 +344,7 @@ def _lead_blocks(
     one its question asks, where it asks one. Where it lists none, the lead is the classifier's accuracy where the
     aspect reads one and no question is asked of it; else the question's measure, the aspect's pass rate (``Pass rate:
     v2 against v1 shown better.``), or with no question the pass rate as every grader's reading together. A pass rate
-    every arm ties on (:func:`~.scorecard.tied_pass_rule`) is never the lead, declared or exploratory: the aspect's own
+    every arm ties on (:func:`~threetears.evals.analysis.report.verdict.pass_rule_tie`) is never the lead, declared or exploratory: the aspect's own
     verdict line is, which leads on what does separate the arms and says the pass rule could not (``Reply cites policy
     check: Bad worse than C. The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20
     cases.``); a choice, which reads its arms on the pass rate alone, says only that the pass rule could not. A reading
@@ -399,6 +401,10 @@ def _lead_blocks(
             )
             sentences += [advised] if advised and not several else []
             sentences += led
+            # Where every arm ties on the pass rate, the line says the pass rule could not separate them after its
+            # figures, as the aspect's fold and the quick print say it.
+            if tie := pass_rule_tie_sentence(report.bundle):
+                sentences.append(f"On {names(aspect.label)}, {tie[:1].lower()}{tie[1:]}" if several else tie)
             decisions += [
                 decision.removesuffix(".")
                 for decision in led_sentences(report.bundle, report.verdicts, order, asked=asked, on=on)
@@ -426,11 +432,19 @@ def _lead_blocks(
             if not line.lead:
                 # The whole line says the trials nothing graded already.
                 continue
-        elif (tied := tied_pass_rule(readings, aspect.label, report.bundle)) is not None and readings.kind == "choice":
+        elif (tied := pass_rule_tie(report.bundle)) is not None and readings.kind == "choice":
             # Every arm passed the same count of the same trials, so no pair on the pass rate can separate them and the
             # lead never reads one (owner, 2026-12-09). A choice reads its arms on nothing else, so the lead says the
-            # pass rule could not separate them, as the aspect's fold does.
-            sentences.append(f"On {names(aspect.label)}, {tied}." if several else f"{tied[:1].upper()}{tied[1:]}.")
+            # pass rule could not separate them, as the aspect's fold does: that is its decision, set in bold, the
+            # count after it regular. It leaves nothing undecided in the glossary's sense (no arm is said to be one the
+            # evidence cannot tell apart), so the undecided term is not linked for it.
+            decision = (
+                f"On {names(aspect.label)}, {PASS_RULE_TIED}"
+                if several
+                else PASS_RULE_TIED[:1].upper() + PASS_RULE_TIED[1:]
+            )
+            sentences.append(f"{decision}{tied.removeprefix(PASS_RULE_TIED)}.")
+            decisions.append(decision)
         elif tied is not None:
             # As a choice's, the pass rate cannot lead: the lead is the aspect's own verdict line, which leads on what
             # does separate the arms and says the pass rule could not, as its page and the quick print say it.
@@ -446,7 +460,7 @@ def _lead_blocks(
             capital = line.lead.startswith("the evidence ")
             said = line.lead[:1].upper() + line.lead[1:] if capital else line.lead
             opened = f"On {names(aspect.label)}: " if several else ""
-            sentences.append(f"{opened}{said}")
+            sentences.append(f"{opened}{said} {line.tie}".rstrip())
             decisions += [
                 decision[:1].upper() + decision[1:] if capital and index == 0 else decision
                 for index, decision in enumerate(line.decisions)

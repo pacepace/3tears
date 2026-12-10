@@ -452,10 +452,11 @@ def _three_arms(passing: tuple[int, int, int], *, control: bool, question: str) 
 
 
 def _aspect_line_lead(shape: Any) -> str:
-    """The lead of the aspect's own verdict line, as its page and the quick print say it."""
+    """The lead of the aspect's own verdict line and its tie, as its page and the quick print say them."""
     (label,) = shape.reports
     line = aspect_verdict(shape.bundles[label], arm_labels=shape.readings.arm_labels())
-    return line.lead[:1].upper() + line.lead[1:]
+    assert f"{line.lead} {line.tie}" in line.text, "the print says the decision, then the tie"
+    return f"{line.lead[:1].upper()}{line.lead[1:]} {line.tie}"
 
 
 @pytest.mark.parametrize("question", ["", QUESTION], ids=["exploratory", "declared"])
@@ -536,6 +537,52 @@ def test_a_tie_a_margin_settles_is_no_tie_to_say() -> None:
     )
 
     assert pass_rule_tie(settled) is None
+
+
+def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_on_the_page_or_the_aspect_line() -> None:
+    """Both arms pass all 20 cases under a 20-point margin: the row reads no worse than the margin, which answers the
+    question, while the equivalence test on the pass rate does not separate. One rule decides it for every surface:
+    the page leads on the row, and neither it, the fold nor the aspect's own line says the pass rule could not."""
+    shape = shape_of(
+        "margin",
+        [AspectTrials("billing", [ArmTrials("production", passing=20), ArmTrials("v2", passing=20)], margin=20.0)],
+        control=True,
+    )
+    (row,) = shape.readings.readings
+    trial = [
+        comparison.verdict
+        for family in shape.bundles["billing"].multiple_comparisons.families
+        for comparison in family.comparisons
+        if comparison.reading == "trial"
+    ]
+    assert row.reading == "within_margin" and trial == ["not_separated"], "the control"
+
+    page = shape.page()
+    (lead,) = _warned(page.blocks, "verdict")
+    line = aspect_verdict(shape.bundles["billing"], arm_labels=shape.readings.arm_labels())
+
+    assert lead.startswith("Pass rate: v2 against production no worse than the margin.")
+    assert "pass rule could not" not in lead and "pass rule could not" not in line.text
+    assert page.aspects[0].shows == "v2 no worse than the margin"
+
+
+async def test_a_tie_beside_a_graders_order_is_said_by_the_print_the_fold_and_the_page_alike() -> None:
+    """With a graders' order the lead reads the first grader; where both arms also pass the same 20 of 30, the fold
+    says the pass rule could not separate them, and so do the quick print's line and the page's lead, after it."""
+    result = await Eval(
+        _THIRTY,
+        {"current": _answering(misses=10, leaks=0), "same": _answering(misses=10, leaks=0)},
+        [_right],
+        k=1,
+        name="current vs same",
+    ).run(store=":memory:")
+    tie = "The pass rule could not separate the arms: every arm passed 20 of 30 cases."
+    (fold,) = result.page.aspects
+    assert fold.shows == tie[:1].lower() + tie[1:-1]
+
+    (lead,) = _warned(result.page.blocks, "verdict")
+    assert "Right score: " in lead and lead.endswith(tie)
+    assert tie in result.render()
 
 
 async def test_a_page_no_guardrail_warns_on_still_leads_on_its_first_grader() -> None:

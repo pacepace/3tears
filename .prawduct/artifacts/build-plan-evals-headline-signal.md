@@ -45,6 +45,12 @@ Discodon pins a commit writing it; learnings/core.md).
   that sentence alone; a fold and a several-aspect listing say the clause in place of the tied rows or pairs | reversible]
 - [DECISION (inferred, 2026-12-10, Chunk 01): a tie a margin settles (a row no worse than the margin, or a `trial`
   comparison read equivalent) is no tie to say: it answers the question asked, so it keeps today's lead | reversible]
+- [DECISION (inferred, 2026-12-10, Chunk 01 fix round): one predicate, `verdict.pass_rule_tie`, decides a tie for
+  the lead, the fold and the verdict line. A margin settles a tie through `floors.margin_held`, the floor reading a
+  change's row reads `within_margin` from, so no surface reads the row and none the bundle alone. The tie is
+  `VerdictLine.tie`, said in `text` and never in `lead`, so why a gate failed cites the decision alone. A tied choice's
+  lead sets "the pass rule could not separate the arms" in bold as its decision and leaves `undecided` unset: it says
+  no arm is one the evidence cannot tell apart, so the glossary's undecided term has nothing to link | reversible]
 - [DECISION (inferred, 2026-12-10, Chunk 01): two existing tests asserted a tied rate as the lead (6 of 20 each under a
   superiority question; alpha and beta 30 of 60 each on refunds); the ruling changes that contract, so the first moves
   to 7 against 6 (still undecided) and the second expects the tie sentence | reversible]

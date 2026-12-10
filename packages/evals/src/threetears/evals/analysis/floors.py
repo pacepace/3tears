@@ -1202,6 +1202,30 @@ def aspect_pass_rate(
     return _trials_rate(bundle, boards[control], boards[candidate], confidence=confidence)
 
 
+def margin_held(bundle: AnalysisContextBundle, control: str, candidate: str) -> bool:
+    """Whether the candidate's pass rate is shown no worse than the control's by more than the aspect's declared
+    margin: the floor's own reading of the pass rate against a drop of the margin (:func:`read_floor` on
+    :class:`~threetears.evals.kernel.declaration.RateDrop`), at the nominal level, on :func:`floor_readings`' rate. It
+    is the reading a change's row calls no worse than the margin (``within_margin``). False with no margin declared,
+    or no interval to read.
+
+    :param bundle: The aspect's evidence, whose declaration holds the margin.
+    :param control: The control's variant key.
+    :param candidate: The candidate's variant key.
+    :return: True where the floor reads ``held``.
+    """
+    margin = bundle.declared.margin if bundle.declared is not None else None
+    if margin is None:
+        return False
+    readings = floor_readings(bundle, control, candidate)
+    rate = readings.pass_rate()
+    if rate is None or rate.interval is None:
+        return False
+    floor = Floor(aspect=bundle.aspect, clause=RateDrop(max_points=margin))
+    held = replace(readings, rates=(rate,))
+    return read_floor(floor, held, control=control, candidate=candidate).outcome == "held"
+
+
 def _trials_rate(
     bundle: AnalysisContextBundle, ours: ArmScoreboard, theirs: ArmScoreboard, *, confidence: float
 ) -> RateReading:
@@ -1527,6 +1551,7 @@ __all__ = [
     "FloorOutcome",
     "FloorReadings",
     "FloorVerdict",
+    "margin_held",
     "NeedKind",
     "RateReading",
     "RateVerdict",

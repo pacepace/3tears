@@ -43,6 +43,7 @@ from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.model import ChartBlock, Report
+from threetears.evals.analysis.report.verdict import pass_rule_tie
 from threetears.evals.analysis.caveats import caveat_list
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_input_build import report_input
@@ -220,6 +221,17 @@ def test_two_one_run_arms_under_different_definitions_share_no_setup_and_read_no
         "measure_definition",
         False,
     )
+
+
+def test_two_arms_that_share_no_setup_are_never_said_to_tie_on_the_pass_rule() -> None:
+    """Each arm passes 1 of its 6 cases, but under different definitions: two instruments' counts, never compared, so
+    no line says the pass rule could not separate them."""
+    read = _Read({_CONTROL: [_BEFORE], _CANDIDATE: [_AFTER]})
+    counts = {board.variant_key: (board.usable, board.usable_cases) for board in read.bundle.scoreboard}
+    assert len(set(counts.values())) == 1 and len(counts) == 2, "the control: both arms ran the same trials"
+
+    assert pass_rule_tie(read.bundle) is None
+    assert "pass rule could not" not in read.page()
 
 
 def test_two_one_run_arms_whose_definitions_went_unrecorded_share_no_setup_either() -> None:

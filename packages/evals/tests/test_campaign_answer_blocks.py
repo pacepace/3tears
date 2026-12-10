@@ -97,6 +97,18 @@ async def test_a_call_that_keeps_the_control_overrides_nothing() -> None:
     assert "Called: keep production" in first_screen_markdown(page) and not any("overrides" in line for line in called)
 
 
+async def test_a_choice_aspect_led_by_a_tie_sets_the_tie_in_bold_as_the_other_aspects_decisions() -> None:
+    """On a page of several aspects each aspect's decision is bold; refunds, where alpha and beta tie, decides that the
+    pass rule could not separate them, so that is bold too, its count regular."""
+    page = await kind_page_of("billing", "refunds")
+    (lead,) = [block for block in page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"]
+
+    assert lead.emphasis == [
+        "On billing, the evidence cannot tell alpha and beta apart",
+        "On refunds, the pass rule could not separate the arms",
+    ]
+
+
 def _unbolded(markup: str) -> str:
     """``markup`` without its bold tags, so a sentence reads as one string whatever of it the page sets in bold."""
     return markup.replace("<strong>", "").replace("</strong>", "")

@@ -9,17 +9,21 @@ packages (bumped in lock-step).
 ### evals: the headline leads on what separates the arms, and a judged host measure is named (#1465)
 
 **Fixed:** a pass rate every arm ties on (the same count of the same graded trials) is never a campaign's lead,
-declared or exploratory (owner, 2026-12-09). The page leads on the aspect's own verdict line, which names what does
-separate the arms and then says `The pass rule could not separate the arms: every arm passed 0 of 60 trials on 20
-cases.`; the quick print's first line says it too. A choice, which reads its arms on the pass rate alone, leads on
-that sentence, and an aspect's fold and a listing's verdict say it in place of the tied rows or pairs. A tie a margin
-reads as no worse than the margin keeps its reading: it answers the question asked. A rate that differs in any arm
-keeps today's lead.
+declared or exploratory (owner, 2026-12-09). With no graders' order, the page leads on the aspect's own verdict line,
+which names what does separate the arms and then says `The pass rule could not separate the arms: every arm passed 0
+of 60 trials on 20 cases.` A choice, which reads its arms on the pass rate alone, leads on that sentence, set in bold
+as its decision. Wherever the arms tie, whatever the lead reads, the aspect's verdict line (its page and the quick
+print) and the campaign's lead say the tie after the decision and its figures, and an aspect's fold and a listing's
+verdict say it in place of the tied rows or pairs. One rule decides a tie for every surface: none where a margin
+settles it (an arm shown no worse than the margin, or the pass rate's equivalence test separated), where the arms are
+not read against each other (split across cells, under different definitions or setups, or one answered nothing), or
+where the run stopped short or measured its test setup. Why a gate failed names the decision, never the tie. A rate
+that differs in any arm keeps today's lead.
 
-**Fixed:** a host measure in a family the host declared `graded_by="judge"` is named in the bundle's
+**Fixed:** a number in a family the host declared `graded_by="judge"` is named in the bundle's
 `unreported_observations` (`<name> (a judge-graded host measure: only an engine claim criterion or rubric dim ranks;
-dropped, not pooled)`), where it was dropped with no word. It still never ranks. An undescribed string, a
-directionless count and the engine's own judged families stay quiet.
+dropped, not pooled)`), where it was dropped with no word. It still never ranks. Its text (a rationale, a label), an
+undescribed string, a directionless count and the engine's own judged families stay quiet.
 
 ### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
 

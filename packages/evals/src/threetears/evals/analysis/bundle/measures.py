@@ -814,12 +814,13 @@ def _verdict(
     reportable measure only, so a measure declaring no data type is quiet here whatever its value; the runner refuses
     text or a ``bool`` under one where the result is written.
 
-    A measure in a family the HOST declared judge-graded is dropped with its reason named too: the host registered it
+    A number in a family the HOST declared judge-graded is dropped with its reason named too: the host registered it
     and the results carry it, so silence would read as nothing measured, when the bundle in fact declined to rank a
-    judge's number (a judge-derived reading ranks only through the engine's claim criterion or a rubric dim).
+    judge's number (a judge-derived reading ranks only through the engine's claim criterion or a rubric dim). Its text
+    (a rationale, a label) stays quiet, as an undescribed string does: it could never have ranked.
     """
     if not _is_reportable(descriptor, measures):
-        if _judged_host_measure(descriptor, measures):
+        if _judged_host_measure(descriptor, measures) and not isinstance(value, str):
             return "unreported", _JUDGED_HOST_DROP
         # An undescribed NUMBER from a telemetry source is the loss worth reporting: a
         # measurement the code emits that the registry cannot explain. Three things stay

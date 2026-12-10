@@ -391,7 +391,16 @@ def _judged_profile() -> HostProfile:
     return HostProfile(
         host_id="judged",
         host_sweepables=SHARED_CORE,
-        measures=MeasureRegistry((judged, _measure("tool_calls_made", "numeric")), families=(_TABLE_FEEL,)),
+        measures=MeasureRegistry(
+            (
+                judged,
+                _measure("rationale", "text").model_copy(
+                    update={"family": _TABLE_FEEL.name, "transferability_class": "judge_mediated"}
+                ),
+                _measure("tool_calls_made", "numeric"),
+            ),
+            families=(_TABLE_FEEL,),
+        ),
     )
 
 
@@ -416,19 +425,25 @@ def test_a_judge_graded_host_measure_is_named_with_its_reason_and_never_pooled()
 
 
 def test_the_other_filtered_measures_stay_quiet_beside_a_named_judged_one() -> None:
-    """An undescribed string, a directionless count and the engine's own judged rubric dims are each filtered on
-    purpose and named nowhere; only the host's judged family is."""
+    """An undescribed string, a directionless count, the engine's own judged rubric dims and a judged host family's
+    text (a rationale, which could never have ranked) are each filtered on purpose and named nowhere; only the judged
+    host family's number is."""
     results = [
         make_eval_result(
             test_case_id=f"c{i}",
-            host_measures={"grounded_share": 0.5, "tool_calls_made": 3.0, "trace_ref": "t-1"},
+            host_measures={
+                "grounded_share": 0.5,
+                "rationale": "every claim cites a page",
+                "tool_calls_made": 3.0,
+                "trace_ref": "t-1",
+            },
             goal_state_outcomes=[],
         )
         for i in range(2)
     ]
     assert all(result.rubric_scores for result in results), "the control: the engine's judged rubric dims are read"
 
-    filtered = {"grounded_share", "tool_calls_made", "trace_ref"} | {
+    filtered = {"grounded_share", "rationale", "tool_calls_made", "trace_ref"} | {
         score.dim for result in results for score in result.rubric_scores
     }
 

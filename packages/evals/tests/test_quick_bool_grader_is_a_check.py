@@ -257,6 +257,34 @@ async def test_a_comparison_gates_on_a_bool_grader_with_no_annotation() -> None:
     )
 
 
+async def test_why_a_gate_failed_names_the_decision_never_the_pass_rule_s_tie() -> None:
+    """Both arms pass every case, so the pass rule cannot separate them and the verdict line says so; the gate fails on
+    the nearness score, and why it failed reads the decision alone, so "it" is that decision."""
+    cases = [{"id": f"c{index}", "want": "p", "n": index} for index in range(30)]
+
+    async def good(case: Mapping[str, Any]) -> str:
+        return "p"
+
+    async def loose(case: Mapping[str, Any]) -> str:
+        return "pq"
+
+    @grader(range=(0.0, 1.0))
+    def nearness(case: Mapping[str, Any], out: Any) -> float:
+        """How near the answer is to the one wanted."""
+        return (0.9 if out == case["want"] else 0.4) + 0.002 * float(case["n"])
+
+    result = await Eval(cases, {"good": good, "loose": loose}, [nearness, starts], k=1, name="gated").run(
+        store=":memory:"
+    )
+    tie = "The pass rule could not separate the arms: every arm passed 30 of 30 cases."
+    assert result.exit_code() == 4 and tie in result.render(), "the control: a tie, and a failed gate"
+
+    why = result.why_failed()
+
+    assert why is not None and tie not in why
+    assert why.startswith("Nearness score: loose worse than good") and why.endswith(" The gate failed on it.")
+
+
 async def test_a_result_stored_as_a_number_reads_back_as_a_check_through_the_bool_grader() -> None:
     store = InMemoryDocumentStore()
 

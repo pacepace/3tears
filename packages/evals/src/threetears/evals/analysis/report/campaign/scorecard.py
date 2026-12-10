@@ -130,7 +130,6 @@ __all__ = [
     "measured_figure",
     "pair_blocks",
     "pairs_words",
-    "tied_pass_rule",
     "settle_blocks",
     "table_blocks",
 ]
@@ -1540,7 +1539,7 @@ def aspect_shows(readings: CampaignReadings, aspect: str, *, bundle: AnalysisCon
                 said.append(passed_clause(label, count, verb="answered"))
         answered_some = any(not pass_count(bundle, board).none_answered for board in bundle.scoreboard)
         return "; ".join([*said, *(["no grader here says pass or fail"] if answered_some or not said else [])])
-    if bundle is not None and (tied := tied_pass_rule(readings, aspect, bundle)) is not None:
+    if bundle is not None and (tied := pass_rule_tie(bundle)) is not None:
         # Every arm passed the same count of the same trials: no row or pair on the pass rate can separate them, so
         # none is what the aspect shows (owner, 2026-12-09); its verdict line says what does separate them.
         return tied
@@ -1565,22 +1564,6 @@ def aspect_shows(readings: CampaignReadings, aspect: str, *, bundle: AnalysisCon
     if not rows:
         return "not compared"
     return _rows_sentence(rows, readings.control_label)
-
-
-def tied_pass_rule(readings: CampaignReadings, aspect: str, bundle: AnalysisContextBundle) -> str | None:
-    """``the pass rule could not separate the arms: every arm passed 0 of 60 trials on 20 cases``, where every arm on
-    the aspect ties on the pass rate (:func:`~threetears.evals.analysis.report.verdict.pass_rule_tie`) and no row reads
-    the tie as a decision: a row no worse than the margin answers the question asked, so it keeps the lead. None
-    otherwise.
-
-    :param readings: What code read off the campaign.
-    :param aspect: The aspect's label.
-    :param bundle: The aspect's evidence.
-    :return: The clause, with no closing stop, or None.
-    """
-    if any(row.reading == "within_margin" for row in readings.on_aspect(aspect)):
-        return None
-    return pass_rule_tie(bundle)
 
 
 def _rows_sentence(rows: Sequence[AspectReading], control: str) -> str:

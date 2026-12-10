@@ -239,7 +239,10 @@ class MeasureCollection(EvalDocumentModel):
         default_factory=list,
         description=(
             "Observations the walk reached but could not summarise — an undescribed numeric name, "
-            "a value of any type whose Python type contradicts its descriptor, or a DERIVED measure "
+            "a value of any type whose Python type contradicts its descriptor, a number in a family the "
+            "host declared judge-graded (never ranked: a judge-derived reading ranks only through an "
+            "engine claim criterion or rubric dim), a key a host kind or a covariate carried that only "
+            "the engine measures, or a DERIVED measure "
             "every result withheld because an input it is computed from was unmeasured. Names a gap "
             "that absent_scopes cannot: a subsystem with undescribed telemetry still measures "
             "nothing, while one described phase timing keeps its scope off the absent list. An "
