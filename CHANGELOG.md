@@ -6,6 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a failed cut's record lets its set move on; a new `Wrote.BEHIND`
+
+A cut whose own build failed held its set's position, so every later pass read the range from before the failure
+again and named the failed cut again. Now (the owner, 2026-12-09) the failure is recorded in one key beside the set's
+position, and the set moves on past the cut; the cut is built whole when its own data or the code moves.
+
+- New module `threetears.core.collections.failed_cuts`: `FAILED_CUT_PREFIX`, `FailedCut`, `failed_cut_key`,
+  `read_failed`, `record_failed` (create-only, replaced by compare-and-set only for a newer version or another code)
+  and `clear_failed` (deletes once the cut's listing reaches the record's pin). Counted
+  `file_set_cut_failed_recorded_total` and `file_set_cut_failed_cleared_total`.
+- `cut_claims`: `CutOutcome.failed_by` (`FailedBy.CUT_WORK`, `WRITER_REFUSAL`, `CLAIM_READ`) says where a failure came
+  from; `CutFailure` carries it from an advance. `CutOutcome.error` is still the exception as raised.
+- `update_set(code=, failed_prefix=)`: a named cut's own build failing writes its record under its claim and no longer
+  holds the set's position; a writer's refusal, a listing read failing, a lost or held claim still hold it.
+  `CutUpdate.failed` carries the record. Rule 1 (`settle_set(failed_prefix=)`) and a lost position's re-derivation
+  leave a recorded cut out.
+- **New `Wrote.BEHIND`**: a recorded cut named again whose listing stands below the set's position is answered with
+  nothing read or written; the caller writes its full, as for `Wrote.RESET`.
+
+**Consumers (the reports product) must act:** handle `Wrote.BEHIND` as `Wrote.RESET` (write the cut whole), compare
+`CutUpdate.failed` with the cut's version and code before writing it whole, call `record_failed` when a full written
+after the pass fails and `clear_failed` when it lands, pass `code=` and the lease-stored `failed_prefix=` to
+`update_set` and `settle_set`, and prove an unnamed cut unchanged only when `read_failed` finds no record. Runbook: a
+record deleted by hand needs its set's position deleted too.
+
 ### core: `WriterDrops` runs a product's own let-go decision
 
 **New** (the owner's ruling of 2026-12-09: extend `WriterDrops`, build no second mechanism). A table whose let-go rule
