@@ -121,8 +121,9 @@ leaves its cut with no file, and a replica that did not see the failure proves t
   :attr:`Wrote.RESET`) fails. Create-only; found, it is replaced by compare-and-set at its revision only when it
   names an older version or another code, so two replicas failing the same cut at the same version leave one record
   (the first, its ``when`` kept) and count it once.
-- *Not written* for: the writer refusing a version (``ValueError``: another replica wrote this version or a later
-  one; the cut is at or past it, nothing failed); a claim lost or held elsewhere (not this replica's build); a
+- *Not written* for: the writer refusing a version (``VersionOvertakenError`` alone: another replica wrote this
+  version or a later one; the cut is at or past it, nothing failed; any other ``ValueError`` from the write is the
+  cut's own failed write, recorded); a claim lost or held elsewhere (not this replica's build); a
   failure reading or checking the listing before the work starts (``Outcome.FAILED`` from the claim, not the build:
   infrastructure, the cut's state unknown, so it holds the position as today); :class:`FullBelowSetError` (rule 2:
   the pin is old, the next move tries again with a newer one); ``CancelledError``. 3tears tells these apart by
@@ -219,6 +220,7 @@ from threetears.core.collections.failed_cuts import (
     read_failed,
     record_failed,
 )
+from threetears.core.collections.file_set_files import VersionOvertakenError
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
@@ -548,10 +550,12 @@ async def _write(
             # only when some table clears: a version without one crosses to the writer as it always did
             cleared=cleared or None,
         )
-    except ValueError as exc:
+    except VersionOvertakenError as exc:
         # the writer refused the version (another writer listed it or a later one): not the cut's own build failing,
         # so a set's pass records no failed cut for it (``cut_claims.FailedBy.WRITER_REFUSAL``); the claim answers the
-        # ``ValueError`` itself
+        # error itself. Any other ``ValueError`` from the write (a change to a table the set does not declare, say) is
+        # the cut's own write failing: it is raised as it is, the claim's ``FailedBy.CUT_WORK``, a failed cut recorded
+        # as any build failure is (the owner, 2026-12-09: told by its type, never by ``ValueError``)
         raise CutFailure(FailedBy.WRITER_REFUSAL, exc) from exc
     return record, reached
 

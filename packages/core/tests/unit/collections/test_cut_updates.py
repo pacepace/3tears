@@ -47,7 +47,12 @@ from threetears.core.collections.cut_claims import (
 )
 from threetears.core.collections.landed_cuts import LandedCuts
 from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
-from threetears.core.collections.file_set_files import file_set_dir, read_live_merged, read_live_positions
+from threetears.core.collections.file_set_files import (
+    VersionOvertakenError,
+    file_set_dir,
+    read_live_merged,
+    read_live_positions,
+)
 from threetears.core.collections.file_sets import (
     FileSetPositions,
     FileSetSpec,
@@ -2758,6 +2763,58 @@ async def test_a_writer_refusal_or_a_listing_read_failure_writes_no_record_and_h
     assert va.outcome.outcome is Outcome.FAILED and va.outcome.failed_by == _failed_by("CLAIM_READ")
     assert await _record_of(positions, "VA") is None
     assert await _stored(positions) == dict(volume.start)
+
+
+class _FailingOtherwise(_CountingWriter):
+    """3tears' writer, but VA's version write fails with a ``ValueError`` that is not "overtaken" (a change to a table
+    the set does not declare, say): the cut's own write failing, not another replica's."""
+
+    async def write_version(self, *args: Any, **kwargs: Any) -> FileSetVersion:
+        spec = args[0] if args else kwargs["spec"]
+        if spec.cut == "VA":
+            raise ValueError("a change to table 'undeclared', which the set does not declare")
+        return await super().write_version(*args, **kwargs)
+
+
+async def test_only_an_overtaken_version_is_the_writers_refusal_any_other_value_error_is_the_cuts_failure(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if the writer's refusal is told by ``ValueError`` and not by ``VersionOvertakenError``: a version another
+    replica overtook is ``FailedBy.WRITER_REFUSAL`` and leaves no record, while any other ``ValueError`` from the
+    version write is the cut's own failed build (``FailedBy.CUT_WORK``), recorded as a failed cut as any build failure
+    is. Before 2026-12-09 every ``ValueError`` was read as the refusal, so a write that failed for another reason
+    recorded nothing and the cut was named again at every pass."""
+    spec = _spec("VA")
+    await volume.writer().write_full(
+        spec, 5, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=volume.start
+    )
+    await _set_up(volume, night_parts, ("S07",))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+
+    async def refused(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(version=3) if cut.cut == "VA" else VersionChoice()
+
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=refused)
+    va = _by_cut(done)["VA"]
+    assert va.outcome.outcome is Outcome.FAILED and isinstance(va.error, VersionOvertakenError), va.error
+    assert va.outcome.failed_by == _failed_by("WRITER_REFUSAL")
+    assert await _record_of(positions, "VA") is None and va.failed is None
+
+    otherwise = _FailingOtherwise(volume.root, workers=volume.writing, handoff=volume.store)
+    again = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), writer=otherwise)
+    va = _by_cut(again)["VA"]
+    assert va.outcome.outcome is Outcome.FAILED, va.outcome
+    assert isinstance(va.error, ValueError) and not isinstance(va.error, VersionOvertakenError), va.error
+    assert va.outcome.failed_by == _failed_by("CUT_WORK"), "a writer error that is not an overtake was read as one"
+    record = await _record_of(positions, "VA")
+    assert record is not None, "the cut's failed write left no record"
+    assert va.failed == record
 
 
 async def test_two_replicas_failing_one_cut_at_one_version_leave_one_record_counted_once(
