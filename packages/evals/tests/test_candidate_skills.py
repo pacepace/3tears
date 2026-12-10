@@ -42,7 +42,9 @@ from packages.evals.tests.fixtures.writer_cases.writer_acceptance import (
 )
 from packages.evals.tests.offline_support import Connect, assert_no_connects, refuse_connects
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
+from threetears.evals.ops.report_writer.rubric import editor_rubric
 from threetears.evals.ops.report_writer.writer_contract import BOUNCES_MEASURE, MUST_FIX_OPEN_MEASURE
+from threetears.evals.schema.turns import TurnText
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion
 
 #: Where the candidate skills sit.
@@ -50,6 +52,9 @@ CANDIDATES: Final = Path(__file__).resolve().parent / "fixtures" / "writer_cases
 
 #: The first candidate: the editor's rubric carrying the owner's 2026-11-06 reading.
 HEADLINE_ANSWERS: Final = CANDIDATES / "headline-answers"
+
+#: The candidate whose editor renames rubric item 1 ("Most important takeaway", owner 2026-12-10).
+MOST_IMPORTANT_TAKEAWAY: Final = CANDIDATES / "most-important-takeaway"
 
 #: Every file ``headline-answers`` changes: its README names each; every other file is the shipped skill's.
 HEADLINE_ANSWERS_CHANGES: Final = [
@@ -359,3 +364,15 @@ def test_a_live_run_is_refused_by_name_before_its_directory_is_made(
     with pytest.raises(SystemExit, match=r"candidate skill short is missing writing\.md"):
         writer_acceptance.main(["--candidate-skill", str(short), "--cap-usd", "12", "--out", str(out)])
     assert not out.exists()
+
+
+def test_a_dry_editor_names_each_item_as_its_arms_own_editor_text_does() -> None:
+    """An arm whose editor renames an item is scripted with its own names, or the loop refuses every review."""
+    skill = AnalystSkill.at(MOST_IMPORTANT_TAKEAWAY)
+    sessions = writer_acceptance.dry_sessions({"headline": "a takeaway"}, model="writer", skill=skill)
+    (block,) = sessions["editor-1"][0].content
+    assert isinstance(block, TurnText)
+    review = json.loads(block.text.split("```json\n", 1)[1].split("\n```", 1)[0])
+    names = [item["name"] for item in review["items"]]
+    assert names == [item.name for item in editor_rubric(skill.editor().text).items]
+    assert names[0] == "Most important takeaway"

@@ -75,22 +75,23 @@ proves needed, stop and say so: a schema minor is shipped once Discodon pins a c
     "is this the most useful takeaway for this reader, and is it true?"; the 11-of-14 bar and the must-fix list kept.
   - `README.md`: the candidate's record in the `headline-answers` README's form (files changed, rules, digests).
 - **Acceptance:** the candidate loads (`writer_acceptance --dry --candidate-skill <dir>` completes);
-  `test_candidate_skills.py` passes. No file under `src/` changes.
-- **Refs:** §3.4; `candidates/headline-answers/README.md` (the form); owner rulings 2026-12-10 (night).
+  `test_candidate_skills.py` passes. No file under packages/evals/src changes.
+- **Refs:** §3.4; `packages/evals/tests/fixtures/writer_cases/candidates/headline-answers/README.md` (the form); owner
+  rulings 2026-12-10 (night).
 - **Verification:** `./scripts/test.sh packages/evals/tests/test_candidate_skills.py` and the dry run.
 - **Critic mode:** chunk.
 
 ### Chunk 02: one headline per campaign on the code page
-- **Delivers:** where the campaign has a finished analyst report over its current evidence, the code-written campaign
-  page leads with that report's headline (marked as the analyst's), and code's verdict line follows as the plain facts;
-  otherwise the page is unchanged. `report/verdict.py`'s module docstring states §3.4's code paragraph (code ranks
-  nothing by importance; it changes only to keep its sentences true) in place of the "most important conclusion"
-  framing. `docs/reading-reports.md` describes the page as it now reads. A changelog fragment with a Hosts line
-  (a rendered-page change Discodon's tests may pin).
-- **Acceptance:** tests at the cheapest level that observes each: finished-and-current leads with the analyst's
-  headline; a draft, a report over earlier evidence, and no report each leave today's page as it is.
-- **Refs:** §3.4; `report/build.py` (the listing already prints a report document's headline beside code's lines);
-  ruling 2026-12-10 (night, later) (1).
+- **Delivers (as shrunk 2026-12-10, see Decisions):** the analyst's page already replaces the code page wherever a
+  readable report document exists, so no page change. `packages/evals/src/threetears/evals/analysis/report/verdict.py`'s
+  module docstring states §3.4's code paragraph (code ranks nothing by importance; it changes only to keep its sentences
+  true; its line leads only the code-only page). `packages/evals/docs/reading-reports.md` says the same and drops the
+  stale "report document it is stored as" row. No behaviour change, so no changelog fragment.
+- **Acceptance:** no behaviour change; `test_doc_blocks.py` and `test_stats_certificate.py` stay green.
+- **Open:** ruling (1)'s second half (code's sentence under the analyst's headline as the plain facts) is not built;
+  asked of the owner 2026-12-10 (Critic R-1).
+- **Refs:** §3.4; `packages/evals/src/threetears/evals/analysis/service.py` (`campaign_report`); ruling 2026-12-10
+  (night, later) (1).
 - **Verification:** the touched test files only, plus `test_public_api_has_a_caller` if a public name moves.
 - **Critic mode:** chunk.
 
