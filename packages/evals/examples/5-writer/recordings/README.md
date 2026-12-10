@@ -4,11 +4,11 @@
 
 | What | Recorded |
 |---|---|
-| On | 2026-11-03, at head `28efc1fd1`, the writer's turns; the judge's calls on 2026-11-14, over the pages built at `67c222242`; re-keyed by inputs on 2026-11-15, $0 |
+| On | 2026-11-03, at head `28efc1fd1`, the writer's turns; the judge's calls on 2026-12-10, over the pages built at `d5c145895`, after the shipped rubric renamed item 1 "Most important takeaway" |
 | Reports | 14: 2 arms x 7 held-out cases, once each, about 12.4 writer turns a report |
 | Writer | `claude-sonnet-5-5` at effort `medium`, analyst and editor: $6.90 |
-| Judge | `google/gemini-3.8-flash`: 112 calls, the pairwise pass's 14 among them, $0.28 |
-| Total | $7.18 |
+| Judge | `google/gemini-3.8-flash`: 112 calls, the pairwise pass's 14 among them, $0.64 |
+| Total | $7.54 |
 
 The judge reads each report's page as the package lays it out, but each of its calls is keyed by what the page was
 rendered from, not by the page's text: the report document the writer stored, the snapshot it was written over, its
@@ -27,12 +27,9 @@ inputs, its key, and each input that differs from the nearest recorded call, by 
 (`evidence.pair[0].document`). If you meant the change, record the judge again with the `RECORD=1` command below, and
 re-pin the tests that read its shares, saying why.
 
-The recording was keyed by each call's prompt until 2026-11-15, when
-`packages/evals/scripts/rekey_judge_recording.py` re-keyed its 112 lines in place: it replayed the rung at a commit
-whose pages matched every stored key, proved each line's request by recording it again (with no network) to its stored
-key, and wrote the key of its inputs. Only `key`, `recorder_version` and the added `inputs` changed; every response,
-cell and index is as recorded. Each line's old key was then kept as its `prompt_key`, taken line for line from the
-format-3 file in git, for $0.
+The judge was recorded again on 2026-12-10 with the `RECORD=1` command below, its writer turns replayed: the shipped
+editor rubric renamed item 1 from "First screen" to "Most important takeaway", which changed every scoring prompt for
+that item and the pairwise pass's prompt.
 
 A file deleted or gone stale is refused by name, with the key that would record it: `judge.jsonl` and
 `OPENROUTER_API_KEY`, or the writer's first turn file and `ANTHROPIC_API_KEY`.
