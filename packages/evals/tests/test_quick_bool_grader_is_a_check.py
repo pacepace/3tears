@@ -261,7 +261,8 @@ async def test_a_comparison_gates_on_a_bool_grader_with_no_annotation() -> None:
 async def test_a_check_every_arm_ties_on_never_leads_and_the_next_grader_does() -> None:
     """The first grader listed is a check no answer passes, so every arm reads it 0 of 15 and it cannot separate them:
     it never leads, nor is it named in the lead (owner, 2026-12-10). The next grader, which tells Bad apart from C,
-    leads the printed line and the page alike."""
+    leads the printed line and the page alike. The advice above still reads the first grader, the reading fixed in
+    advance, and says its action alone."""
     cases = [{"id": f"c{index}", "want": "p", "n": index} for index in range(15)]
 
     async def reference(case: Mapping[str, Any]) -> str:
@@ -285,14 +286,14 @@ async def test_a_check_every_arm_ties_on_never_leads_and_the_next_grader_does() 
     (tied,) = result.contrasts("sourced")
     assert tied["control_mean"] == tied["arm_mean"] == 0.0, "the control: the check is compared, 0 of 15 each"
 
-    lines = result.render().splitlines()
-    line = lines[1] if lines[0].startswith("tied: Advice: ") else lines[0]
+    advised, line = result.render().splitlines()[:2]
     (lead,) = [
         block.text for block in result.page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"
     ]
 
+    assert advised == "tied: Advice: keep C."
     assert line.startswith("tied: Exploratory: Nearness score: Bad worse than C")
-    assert "Nearness score: Bad worse than C" in lead
+    assert lead.startswith("Advice: keep C. Nearness score: Bad worse than C")
     assert "Sourced" not in line and "Sourced" not in lead
 
 

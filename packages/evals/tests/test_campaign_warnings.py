@@ -16,11 +16,13 @@ from threetears.evals.analysis.report.serialize_md import campaign_report_markdo
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name
 from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict
-from threetears.evals.analysis.report.campaign.scorecard import READING_WORDS, aspect_shows, pairs_words
+from threetears.evals.analysis.report.campaign.scorecard import READING_WORDS, pairs_words
 from threetears.evals.analysis.report.campaign.warnings import guardrail_warnings
 from threetears.evals.analysis.report.campaign_page import build_campaign_report, campaign_warnings
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.verdict import arms_tie
+from threetears.evals.analysis.report.build import analysis_lead
+from threetears.evals.analysis.report.verdict import arms_tie_on_pass_rate
+from threetears.evals.analysis.style import as_sentence
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     TableBlock,
@@ -37,6 +39,8 @@ from packages.evals.tests.campaign_support import (
     CANDIDATE_LABEL,
     QUESTION,
 )
+from packages.evals.tests.campaign_bundle_support import campaign_bundle
+from packages.evals.tests.factories import analysed_aspect, make_analysis
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.report_shapes_support import SHAPES, ArmTrials, AspectTrials, shape_of
 
@@ -431,31 +435,28 @@ def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int
     assert "no worse than the margin" not in markdown and "No margin was declared" not in markdown
 
 
-def _three_arms(passing: tuple[int, int, int], *, control: bool, question: str) -> Any:
+def _grounding(passing: tuple[int, int, int], label: str = "grounding") -> AspectTrials:
     """Three arms, ``C`` ``R-ground`` and ``Bad``, three runs per case, with no graders' order: each passes the first
     check on ``passing`` cases, and the second on 15, 16 and 3 cases, so the second check tells Bad apart from C."""
-    return shape_of(
-        "grounding",
+    return AspectTrials(
+        label,
         [
-            AspectTrials(
-                "grounding",
-                [
-                    ArmTrials(label, k=3, passing=passed, second=second)
-                    for label, passed, second in zip(("C", "R-ground", "Bad"), passing, (15, 16, 3), strict=True)
-                ],
-                margin=None,
-            )
+            ArmTrials(arm, k=3, passing=passed, second=second)
+            for arm, passed, second in zip(("C", "R-ground", "Bad"), passing, (15, 16, 3), strict=True)
         ],
-        control=control,
-        question=question,
+        margin=None,
     )
+
+
+def _three_arms(passing: tuple[int, int, int], *, control: bool, question: str) -> Any:
+    """The grounding aspect (:func:`_grounding`) as a campaign of its own."""
+    return shape_of("grounding", [_grounding(passing)], control=control, question=question)
 
 
 def _aspect_line_lead(shape: Any) -> str:
     """The lead of the aspect's own verdict line, as its page and the quick print say it."""
     (label,) = shape.reports
-    line = aspect_verdict(shape.bundles[label], arm_labels=shape.readings.arm_labels())
-    return f"{line.lead[:1].upper()}{line.lead[1:]}"
+    return as_sentence(aspect_verdict(shape.bundles[label], arm_labels=shape.readings.arm_labels()).lead)
 
 
 @pytest.mark.parametrize("question", ["", QUESTION], ids=["exploratory", "declared"])
@@ -464,8 +465,8 @@ def test_a_pass_rate_every_arm_ties_on_is_never_the_lead_and_the_lead_is_the_rea
 ) -> None:
     """Every arm passes none of its 60 trials, so no contrast on the pass rate can separate them: the lead is the
     campaign's most important conclusion, the check that tells Bad apart from C, as the aspect's own verdict line says
-    it, and names no tie (owner, 2026-12-10), on a declared campaign and an exploratory one alike. The tied rows stay in
-    the scorecard, as data, and the fold reads them."""
+    it, and names no tie (owner, 2026-12-10), on a declared campaign and an exploratory one alike. The aspect's fold
+    shows that lead too, never the tied rows, which stay in the scorecard as data."""
     shape = _three_arms((0, 0, 0), control=True, question=question)
     assert all(row.arm_passed == 0 and row.control_passed == 0 for row in shape.readings.readings), "the control"
 
@@ -475,7 +476,29 @@ def test_a_pass_rate_every_arm_ties_on_is_never_the_lead_and_the_lead_is_the_rea
     assert lead == "Reply cites policy check: Bad worse than C."
     assert lead == _aspect_line_lead(shape), "the page and the quick print say one thing"
     (fold,) = page.aspects
-    assert fold.shows == aspect_shows(shape.readings, "grounding"), "the fold reads the tied rows as any rows"
+    assert fold.shows == "Reply cites policy check: Bad worse than C"
+    assert len(shape.readings.readings) == 2, "the tied rows stay, as data"
+
+
+def test_a_listing_of_several_aspects_reads_a_tied_aspect_by_what_separates_its_arms() -> None:
+    """A stored analysis of two aspects is listed by what code read on each; on grounding every arm passes none of its
+    trials, so it is listed by the check that tells Bad apart from C, as its fold and the page's lead say it, never by
+    the tied pass-rate rows."""
+    shape = shape_of("two", [_grounding((0, 0, 0)), _grounding((9, 11, 2), label="tone")], control=True, question="")
+    bundle = campaign_bundle(*shape.bundles.values(), arms=shape.arms, readings=shape.readings.readings)
+    stored = make_analysis(
+        campaign_id=bundle.campaign_id,
+        scope_id=bundle.scope_id,
+        aspects=[analysed_aspect(aspect) for aspect in bundle.aspects],
+        campaign_bundle=bundle.frame(),
+        observation_refs=bundle.run_ids,
+    )
+
+    verdict = analysis_lead(stored, bundle=bundle).verdict
+
+    grounding, tone = verdict.split("; tone: ")
+    assert grounding == "grounding: Reply cites policy check: Bad worse than C"
+    assert "Reply cites" not in tone, "an aspect whose rate differs reads its rows"
 
 
 def test_a_choice_every_arm_ties_on_leads_on_the_plain_conclusion_never_its_pairs() -> None:
@@ -510,7 +533,7 @@ def test_a_tie_a_margin_settles_is_no_tie() -> None:
         control=True,
     )
     bundle = shape.bundles["billing"]
-    assert arms_tie(bundle), "the control: 6 of 20 each, not settled"
+    assert arms_tie_on_pass_rate(bundle), "the control: 6 of 20 each, not settled"
     families = [
         family.model_copy(
             update={
@@ -529,7 +552,7 @@ def test_a_tie_a_margin_settles_is_no_tie() -> None:
         update={"multiple_comparisons": bundle.multiple_comparisons.model_copy(update={"families": families})}
     )
 
-    assert not arms_tie(settled)
+    assert not arms_tie_on_pass_rate(settled)
 
 
 def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead() -> None:
@@ -553,15 +576,16 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert not arms_tie(shape.bundles["billing"])
+    assert not arms_tie_on_pass_rate(shape.bundles["billing"])
     assert lead.startswith("Pass rate: v2 against production no worse than the margin.")
     assert page.aspects[0].shows == "v2 no worse than the margin"
 
 
 async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothing_compared() -> None:
     """Both arms answer alike, so they tie on the first grader's check (20 of 30 each) and on the pass rate, and
-    nothing separates them: the page's lead and the quick print's line say plainly that the evidence cannot tell them
-    apart, naming no measure or check compared (owner, 2026-12-10)."""
+    nothing separates them: under the advice, which keeps the control and says its action alone, the page's lead and
+    the quick print's line say plainly that the evidence cannot tell them apart, naming no measure or check compared
+    (owner, 2026-12-10)."""
     result = await Eval(
         _THIRTY,
         {"current": _answering(misses=10, leaks=0), "same": _answering(misses=10, leaks=0)},
@@ -573,10 +597,11 @@ async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothin
 
     (lead,) = _warned(result.page.blocks, "verdict")
 
-    assert lead == "The evidence cannot tell same and current apart on any reading."
-    assert result.render().splitlines()[0] == (
-        "current vs same: Exploratory: the evidence cannot tell same and current apart on any reading."
-    )
+    assert lead == "Advice: keep current. The evidence cannot tell same and current apart on any reading."
+    assert result.render().splitlines()[:2] == [
+        "current vs same: Advice: keep current.",
+        "current vs same: Exploratory: the evidence cannot tell same and current apart on any reading.",
+    ]
 
 
 async def test_a_page_no_guardrail_warns_on_still_leads_on_its_first_grader() -> None:

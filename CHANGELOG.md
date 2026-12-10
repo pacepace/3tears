@@ -15,12 +15,16 @@ cases (a quick eval's check at 0 of 15 in every arm no longer leads with `Source
 passes over it to the next grader listed, or to what separates the arms (`Reply cites policy check: Bad worse than C.`
 where every arm passes 0 of 60 trials); where nothing does, it says so plainly in the undecided words (`The evidence cannot tell same and current
 apart on any reading.`), never listing what was compared. A choice whose arms tie on the pass rate, which it reads them
-on alone, leads on and folds under `The evidence cannot tell C, R-ground and Bad apart.` No surface says "the pass rule
-could not separate the arms": true but obvious. The tied rows and pairs stay in the scorecard and the aspect's tables,
-as data. One rule (`verdict.arms_tie`) decides a tie for every surface: none where a margin settles it (an arm shown no
-worse than the margin, a contrast read separated or equivalent, or the bet advising a switch), where the arms are not
-read against each other (split across cells, under different definitions or setups, or one answered nothing), or where
-the run stopped short or measured its test setup. A reading that differs in any arm keeps today's lead.
+on alone, leads on and folds under `The evidence cannot tell C, R-ground and Bad apart.` A change whose arms tie on the
+pass rate folds, and is listed among several aspects, under what its lead says. No surface says "the pass rule could
+not separate the arms": true but obvious. The tied rows and pairs stay in the scorecard and the aspect's tables, as
+data. One rule decides a tie for every surface (`verdict.arms_tie_on_pass_rate`, `verdict.arms_tie_on`): none where a
+margin settles it (an arm shown no worse than the margin, the reading a row calls `within_margin`, or a contrast read
+separated or equivalent), where the arms are not read against each other (split across cells, under different
+definitions or setups, or one answered nothing), or where the run stopped short or measured its test setup. A reading
+that differs in any arm keeps today's lead. The advice is never moved by a tie: it reads the reading fixed in advance
+(the question's measure, else the first grader), so its promise holds, and where that reading ties it says its action
+alone (`Advice: keep v1.`, no longer `Advice: keep v1. v2 is level with it.`).
 
 **Fixed:** a number in a family the host declared `graded_by="judge"` is named in the bundle's
 `unreported_observations` (`<name> (a judge-graded host measure: only an engine claim criterion or rubric dim ranks;

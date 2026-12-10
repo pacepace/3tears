@@ -52,7 +52,7 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.report.number_forms.printed import Printed
 from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE
-from threetears.evals.analysis.report.verdict import MIN_CASES, VerdictLine, verdict_line
+from threetears.evals.analysis.report.verdict import MIN_CASES, VerdictLine, arms_tie_on, verdict_line
 from threetears.evals.analysis.report.words import (
     NO_ADVICE_SENTENCE,
     advice_decided_words,
@@ -220,8 +220,9 @@ def contrast_evidence(
 def contrast_advice(
     bundle: AnalysisContextBundle, *, forms: PageForms | None = None
 ) -> Callable[[Sequence[Verdict]], str | None]:
-    """The advice line over ``bundle``'s led contrasts, said above their proof: what to do, read off each contrast's
-    stored ``advice`` (:func:`~threetears.evals.analysis.stats.advice_path`), in the advice's words
+    """The advice line over ``bundle``'s contrasts on the reading fixed in advance
+    (:func:`~threetears.evals.analysis.report.verdict.advised_verdicts`), said above their proof: what to do, read off
+    each contrast's stored ``advice`` (:func:`~threetears.evals.analysis.stats.advice_path`), in the advice's words
     (:func:`~threetears.evals.analysis.report.words.advice_words`) with at most one caveat, the one that matters most:
 
     - **switch**, to the arm advised whose estimate is best: how far behind the control it could be at worst (the
@@ -229,13 +230,14 @@ def contrast_advice(
     - **keep**, where no arm is advised: on a question with a margin, how far past it the leading arm could be at worst;
       otherwise where the leading arm stands, and, where it is ahead, the bar a switch needs beside its evidence.
 
-    Never "not enough to say": with a control in place a tie keeps it. A led contrast that no bet read, on a question
-    (an engine campaign's), says there is no advice and why (:data:`NO_ADVICE_SENTENCE`); one with neither says
-    nothing.
+    Never "not enough to say": with a control in place a tie keeps it, and where every arm reads the advised reading
+    alike (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on`), the action is said alone (``Advice: keep
+    v1.``), with no caveat saying the tie. A contrast that no bet read, on a question (an engine campaign's), says there
+    is no advice and why (:data:`NO_ADVICE_SENTENCE`); one with neither says nothing.
 
     :param bundle: The aspect's evidence.
     :param forms: The aspect page's forms, built once for the page; None builds the bundle's own.
-    :return: The advice over the led verdicts given, or None where there is none to say.
+    :return: The advice over the verdicts given, or None where there is none to say.
     :raises ValueError: ``forms`` were built from another bundle.
     """
     page = forms if forms is not None else PageForms.of_bundle(bundle)
@@ -310,6 +312,10 @@ def contrast_advice(
             caveat = advice_worst_words(side, verdict.arm, verdict.control, worst, allowed=allowed)
             return f"{action} {caveat}"
         action = advice_words("keep", verdict.arm, verdict.control)
+        if arms_tie_on(bundle, comparison.name):
+            # Every arm reads the advised reading alike: where an arm stands beside the control is the tie, true but
+            # obvious (owner, 2026-12-10), so the action is said alone.
+            return action
         if past and low is not None:
             caveat = advice_worst_words(
                 "behind", verdict.arm, verdict.control, size(comparison, abs(low)), allowed=allowed, keep=True

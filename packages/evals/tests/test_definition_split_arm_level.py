@@ -43,7 +43,7 @@ from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.model import ChartBlock, Report
-from threetears.evals.analysis.report.verdict import arms_tie
+from threetears.evals.analysis.report.verdict import arms_tie_on_pass_rate
 from threetears.evals.analysis.caveats import caveat_list
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_input_build import report_input
@@ -230,7 +230,7 @@ def test_two_arms_that_share_no_setup_never_tie_on_the_pass_rate() -> None:
     counts = {board.variant_key: (board.usable, board.usable_cases) for board in read.bundle.scoreboard}
     assert len(set(counts.values())) == 1 and len(counts) == 2, "the control: both arms ran the same trials"
 
-    assert not arms_tie(read.bundle)
+    assert not arms_tie_on_pass_rate(read.bundle)
 
 
 def test_two_one_run_arms_whose_definitions_went_unrecorded_share_no_setup_either() -> None:

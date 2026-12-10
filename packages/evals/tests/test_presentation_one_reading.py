@@ -42,7 +42,13 @@ from threetears.evals.analysis.report.words import (
 )
 from threetears.evals.analysis.report.model import DisclosureBlock, ReportBlock, TableBlock
 from threetears.evals.analysis.report.parts.words import reading_words
-from threetears.evals.analysis.style import CANNOT_TELL_APART, EVIDENCE_TERM, cannot_tell_apart, lint_prose
+from threetears.evals.analysis.style import (
+    CANNOT_TELL_APART,
+    EVIDENCE_TERM,
+    cannot_tell_any_apart,
+    cannot_tell_apart,
+    lint_prose,
+)
 from threetears.evals import Eval
 from threetears.evals.quick.files import load_evals
 from threetears.evals.quick.result import Result
@@ -353,6 +359,12 @@ def test_the_sentence_form_names_every_arm_and_the_control_last() -> None:
     assert cannot_tell_apart(["v2"], "v1") == "the evidence cannot tell v2 and v1 apart"
     assert cannot_tell_apart(["v2", "v3"], "v1") == "the evidence cannot tell v2 or v3 apart from v1"
     assert cannot_tell_apart(["b", "c", "d"], "a") == "the evidence cannot tell b, c or d apart from a"
+
+
+def test_the_form_with_no_control_names_every_arm_and_needs_two() -> None:
+    assert cannot_tell_any_apart(["C", "R-ground", "Bad"]) == "the evidence cannot tell C, R-ground and Bad apart"
+    with pytest.raises(ValueError, match="two or more"):
+        cannot_tell_any_apart(["C"])
 
 
 # --- one name per guardrail and measure ------------------------------------------------------------------------------

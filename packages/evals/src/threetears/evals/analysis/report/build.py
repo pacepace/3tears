@@ -83,7 +83,7 @@ from threetears.evals.analysis.report.model import (
     TableBlock,
     TrialDetail,
 )
-from threetears.evals.analysis.report.verdict import unfinished_line, verdict_line
+from threetears.evals.analysis.report.verdict import arms_tie_on_pass_rate, unfinished_line, verdict_line
 from threetears.evals.analysis.report.words import input_arm_tags, reader_arm_labels
 from threetears.evals.analysis.style import CANNOT_TELL_APART, EVIDENCE_TERM
 from threetears.evals.kernel.campaign import EvalAnalysis
@@ -311,7 +311,21 @@ def analysis_lead(analysis: EvalAnalysis, *, bundle: CampaignBundle | None = Non
         unfinished = {aspect.aspect for aspect in stopped}
         finished = [aspect.label for aspect in analysis.aspects if aspect.label not in unfinished]
         held = {aspect.aspect: aspect for aspect in campaign.aspects}
-        said = [campaign_verdict(readings, finished, names, bundles=held)] if finished else []
+        # An aspect whose arms tie on the pass rate is listed by what its own verdict line decides, as its fold and the
+        # campaign's lead say it, never by its tied rows; read over its graders' order and its page's forms.
+        tied = [label for label in finished if arms_tie_on_pass_rate(held[label])]
+        orders = {
+            declared.label: declared.design.measure_order if declared.design is not None else []
+            for declared in campaign.declaration.aspects
+        }
+        forms = PageForms.of_aspects(campaign.aspects, readings) if tied else {}
+        lines = {
+            label: aspect_verdict(
+                held[label], measure_order=orders.get(label, []), arm_labels=arm_labels, forms=forms[label]
+            )
+            for label in tied
+        }
+        said = [campaign_verdict(readings, finished, names, bundles=held, lines=lines)] if finished else []
         verdict = " ".join([*opened, *said])
     else:
         aspect = campaign.aspects[0]

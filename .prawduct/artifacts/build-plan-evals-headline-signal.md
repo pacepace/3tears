@@ -26,7 +26,8 @@ lower on 4 of 5 cases). The page's headline said "cannot tell them apart ... Bad
   form the other drops use: e.g. `<name> (a judge-graded host measure: only an engine claim criterion or rubric dim
   ranks; dropped, not pooled)`.
 - A pass rate / pass^k that is the same in every arm is never the headline lead, on declared and exploratory campaigns
-  alike. The page says the pass rule could not separate the arms, and leads on what does separate them.
+  alike. The page leads on what does separate them. (Superseded by the 2026-12-10 (later) ruling: the page no longer
+  says the pass rule could not separate the arms; see the bullet below.)
 
 - (2026-12-10 later, owner) The headline states the campaign's single most important conclusion. A measure, rate or
   check every arm ties on never leads and is not named there, and no "the pass rule could not separate the arms"
@@ -69,6 +70,12 @@ Discodon pins a commit writing it; learnings/core.md).
   headline/lead and the verdict line drop them. A tied choice, which compares nothing else, leads on the plain
   no-difference conclusion in the existing undecided words | reversible | user can veto]
 
+- [DECISION (inferred, Chunk 02 fix round): the advice always reads the reading fixed in advance (the question's
+  measure, else the first listed grader), whatever the lead skips as tied, so its "switch at most one time in three"
+  promise holds; picking a later grader after seeing a tie would add switches. Where that reading ties, the advice says
+  its action alone (`Advice: keep v1.`), without the "level with it" clause, which is the tie the owner called obvious.
+  The lead after it still skips tied readings | reversible | user can veto]
+
 ## Chunks
 
 ### Chunk 01 -- the headline does not lead on a pass rule that cannot vary, and a judge-graded host measure is named (#1465)
@@ -78,7 +85,7 @@ Discodon pins a commit writing it; learnings/core.md).
 - Item 2: the campaign lead (`packages/evals/src/threetears/evals/analysis/report/campaign/page.py` `_lead_blocks`) and the aspect verdict line
   (`packages/evals/src/threetears/evals/analysis/report/verdict.py`) it shares words with, so the page and the quick print agree.
 - Tests beside the existing ones for each surface: a 3-arm campaign with pass^k identical (0%) in every arm and a code
-  measure that separates them leads on that measure and says the pass rule could not separate the arms; the same with a
+  measure that separates them leads on that measure (and, until Chunk 02, said the pass rule could not separate the arms); the same with a
   declared question; a rate that differs keeps today's lead; a judge-graded host measure is named in
   `unreported_observations`, and an undescribed string or a directionless count stays quiet.
 

@@ -103,7 +103,13 @@ from threetears.evals.analysis.report.model import (
 )
 from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count, reads_answered
 from threetears.evals.analysis.cells import unread_arms
-from threetears.evals.analysis.report.verdict import arms_tie, interval_words, not_graded_words, passed_clause
+from threetears.evals.analysis.report.verdict import (
+    VerdictLine,
+    arms_tie_on_pass_rate,
+    interval_words,
+    not_graded_words,
+    passed_clause,
+)
 from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition
 from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE
@@ -111,7 +117,7 @@ from threetears.evals.analysis.report.words import PASS_RATE, label_case, reason
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
-from threetears.evals.analysis.style import CANNOT_TELL_APART, cannot_tell_any_apart, cannot_tell_apart
+from threetears.evals.analysis.style import CANNOT_TELL_APART, as_clause, cannot_tell_any_apart, cannot_tell_apart
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import RateDrop
 from threetears.evals.analysis.style import measure_name_of
@@ -1505,18 +1511,29 @@ def _settle_note(sizings: Sequence[_Sizing], forms: PageForms, words: RateWords 
 # =============================================================================
 
 
-def aspect_shows(readings: CampaignReadings, aspect: str, *, bundle: AnalysisContextBundle | None = None) -> str:
+def aspect_shows(
+    readings: CampaignReadings,
+    aspect: str,
+    *,
+    bundle: AnalysisContextBundle | None = None,
+    line: VerdictLine | None = None,
+) -> str:
     """What code read on one aspect, beside its fold's heading, by the campaign's kind: ``v2 shown worse``, ``alpha
-    ahead of beta``, ``alpha misses a bar``, ``reply passed 40 of 40 trials on 20 cases``; a choice whose arms all tie
-    on the pass rate (:func:`~threetears.evals.analysis.report.verdict.arms_tie`) plainly, ``the evidence cannot tell C,
-    R-ground and Bad apart``.
+    ahead of beta``, ``alpha misses a bar``, ``reply passed 40 of 40 trials on 20 cases``. Where every arm ties on the
+    pass rate (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on_pass_rate`) no tied row or pair is what it
+    shows, as none is the lead: a choice, read on the pass rate alone, shows plainly that nothing separates its arms
+    (``the evidence cannot tell C, R-ground and Bad apart``); a change shows what the aspect's own verdict line decides,
+    the campaign's lead on it (``Reply cites policy check: Bad worse than C``).
 
     :param readings: What code read off the campaign.
     :param aspect: The aspect's label.
     :param bundle: The aspect's evidence, which a measurement's pass count is read off
-        (:func:`measured_figure`), and whether a choice's arms tie; a measurement's words need it.
+        (:func:`measured_figure`), and whether the arms tie on the pass rate; a measurement's words need it.
+    :param line: The aspect's own verdict line, as its page and the campaign's lead read it (``aspect_verdict`` over
+        its graders' order), which a change whose arms tie on the pass rate shows; None elsewhere.
     :return: The words.
-    :raises ValueError: A measurement's words asked for with no ``bundle``.
+    :raises ValueError: A measurement's words asked for with no ``bundle``, or a change whose arms tie on the pass rate
+        asked for with no ``line``.
     """
     if (
         bundle is not None
@@ -1545,7 +1562,7 @@ def aspect_shows(readings: CampaignReadings, aspect: str, *, bundle: AnalysisCon
         paired = [
             label for pair in readings.pairs if pair.aspect == aspect for label in (pair.first_label, pair.second_label)
         ]
-        if bundle is not None and arms_tie(bundle) and paired:
+        if bundle is not None and arms_tie_on_pass_rate(bundle) and paired:
             # Every arm passed the same count of the same trials, and a choice reads its arms on nothing else: no pair
             # can separate them, so the aspect shows that plainly, each pair staying in its table as data.
             return cannot_tell_any_apart(list(dict.fromkeys(paired)))
@@ -1568,6 +1585,14 @@ def aspect_shows(readings: CampaignReadings, aspect: str, *, bundle: AnalysisCon
     rows = readings.on_aspect(aspect)
     if not rows:
         return "not compared"
+    if bundle is not None and arms_tie_on_pass_rate(bundle):
+        if line is None:
+            raise ValueError(
+                f"a change whose arms tie on the pass rate on {aspect!r} shows its verdict line's decisions"
+            )
+        # No tied row is what the aspect shows, as none is its lead: what its verdict line decides, as a clause.
+        if line.decisions:
+            return "; ".join(as_clause(decision) for decision in line.decisions)
     return _rows_sentence(rows, readings.control_label)
 
 
@@ -1598,6 +1623,7 @@ def campaign_verdict(
     names: AspectNames,
     *,
     bundles: Mapping[str, AnalysisContextBundle] | None = None,
+    lines: Mapping[str, VerdictLine] | None = None,
 ) -> str:
     """The verdict line of a campaign of several aspects, as code writes it: what code read on each aspect, as the
     campaign's page says it beside that aspect's fold, in the campaign's order — ``billing: v2 shown worse; tone: v2
@@ -1607,11 +1633,16 @@ def campaign_verdict(
     :param aspects: The campaign's aspects' labels, in its order.
     :param names: What the page calls each aspect.
     :param bundles: Each aspect's evidence, by its label, which a measurement's words need (:func:`aspect_shows`).
+    :param lines: Each aspect's own verdict line, by its label, which a change whose arms tie on the pass rate shows
+        (:func:`aspect_shows`); an aspect with none reads its rows.
     :return: The verdict line.
+    :raises ValueError: A change whose arms tie on the pass rate has no line.
     """
     held = bundles or {}
+    said = lines or {}
     return "; ".join(
-        f"{names(aspect)}: {aspect_shows(readings, aspect, bundle=held.get(aspect))}" for aspect in aspects
+        f"{names(aspect)}: {aspect_shows(readings, aspect, bundle=held.get(aspect), line=said.get(aspect))}"
+        for aspect in aspects
     )
 
 

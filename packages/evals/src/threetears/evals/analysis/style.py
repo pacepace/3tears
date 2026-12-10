@@ -605,6 +605,12 @@ def evidence_grade(evidence: float) -> str:
     )
 
 
+#: How the undecided reading opens in each of its forms (:func:`cannot_tell_apart`, :func:`cannot_tell_any_apart`): the
+#: one owner of those words, so whether a sentence opening on them is capitalised (:func:`as_sentence`) never rests on a
+#: copy of them that a rewording would leave behind.
+_UNDECIDED_OPENING = "the evidence cannot tell "
+
+
 def cannot_tell_apart(arms: Sequence[str], control: str) -> str:
     """The undecided reading as a sentence says it, each arm by name and the control last: ``the evidence cannot tell
     v2 and v1 apart``; with several arms ``the evidence cannot tell v2 or v3 apart from v1``.
@@ -617,9 +623,9 @@ def cannot_tell_apart(arms: Sequence[str], control: str) -> str:
     :return: The clause, with no closing stop.
     """
     if len(arms) == 1:
-        return f"the evidence cannot tell {arms[0]} and {control} apart"
+        return f"{_UNDECIDED_OPENING}{arms[0]} and {control} apart"
     named = f"{', '.join(arms[:-1])} or {arms[-1]}"
-    return f"the evidence cannot tell {named} apart from {control}"
+    return f"{_UNDECIDED_OPENING}{named} apart from {control}"
 
 
 def cannot_tell_any_apart(arms: Sequence[str]) -> str:
@@ -629,9 +635,34 @@ def cannot_tell_any_apart(arms: Sequence[str]) -> str:
 
     :param arms: The arms, as the page names them; at least two.
     :return: The clause, with no closing stop.
+    :raises ValueError: Fewer than two arms: there is nothing to tell apart.
     """
+    if len(arms) < 2:
+        raise ValueError(f"telling arms apart needs two or more, and {len(arms)} were given")
     *first, last = arms
-    return f"the evidence cannot tell {', '.join(first)} and {last} apart"
+    return f"{_UNDECIDED_OPENING}{', '.join(first)} and {last} apart"
+
+
+def as_sentence(said: str) -> str:
+    """``said`` as it opens a sentence: the undecided reading's opening word capitalised (``The evidence cannot tell v2
+    and v1 apart``), anything else as given, since an arm's name or a reading's heading opens a sentence as written.
+    The one rule every lead, fold and bold decision capitalises by.
+
+    :param said: A clause.
+    :return: The clause, sentence-cased where it opens on the undecided reading.
+    """
+    return said[:1].upper() + said[1:] if said.startswith(_UNDECIDED_OPENING) else said
+
+
+def as_clause(said: str) -> str:
+    """``said`` as it stands inside a sentence, the inverse of :func:`as_sentence`: the undecided reading's opening word
+    in lower case (``the evidence cannot tell v2 and v1 apart``), anything else as given.
+
+    :param said: A clause, maybe sentence-cased.
+    :return: The clause.
+    """
+    opening = _UNDECIDED_OPENING[:1].upper() + _UNDECIDED_OPENING[1:]
+    return said[:1].lower() + said[1:] if said.startswith(opening) else said
 
 
 #: Every term of art a page may use, in one plain sentence each.
@@ -962,6 +993,8 @@ __all__ = [
     "arm_name",
     "cannot_tell_apart",
     "cannot_tell_any_apart",
+    "as_sentence",
+    "as_clause",
     "evidence_grade",
     "check_definition",
     "check_held",
