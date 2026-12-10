@@ -1912,7 +1912,12 @@ class BaseCollection(ABC, Generic[EntityT]):
             return None
         try:
             token = await advance_for_write(
-                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+                source,
+                self.table_name,
+                self._with_tenants(changed),
+                schema=self._l3_schema_named(),
+                tenancy=self._own_tenancy(),
+                **_reach_kw(reach),
             )
             if token is None:
                 # a source that advanced nothing (a pod whose broker names no generation for the
@@ -1986,6 +1991,21 @@ class BaseCollection(ABC, Generic[EntityT]):
         if self.tenancy.kind == "undeclared":
             _note_undeclared_tenancy(self.table_name)
         return rows_with_tenants(self.tenancy, changed)
+
+    def _own_tenancy(self) -> Tenancy | None:
+        """the tenancy this collection's own advance keys its records by: its class's declaration, never a lookup.
+
+        WHY: the registry lookup (:func:`~threetears.core.collections.generation.tenancy_of_table`) finds a
+        declaration by the name a class gives its table, and an instance may be bound to another: the hub's audit
+        collection declares ``platform_audit.audit_events`` and each instance writes ``<schema>_audit.audit_events``,
+        answering ``audit_events``. Asked by the bound name, the lookup found no class, took its undeclared fallback
+        and reported the table undeclared (once a process on the hub, 2026-12-09), a fallback that becomes a refusal.
+        The collection holds its own declaration; the lookup is only for a writer that holds none.
+
+        :return: the class's tenancy; ``None`` when it declares none, for the lookup (and its report) as before
+        :rtype: Tenancy | None
+        """
+        return None if self.tenancy.kind == "undeclared" else self.tenancy
 
     def _l3_schema_named(self) -> str | None:
         """the schema this collection's L3 writes land in, as its registry names it (``set_l3_schema``).
@@ -2091,7 +2111,12 @@ class BaseCollection(ABC, Generic[EntityT]):
         rows = 1 if changed is None else len(changed)
         try:
             token = await advance_for_write(
-                source, self.table_name, self._with_tenants(changed), schema=self._l3_schema_named(), **_reach_kw(reach)
+                source,
+                self.table_name,
+                self._with_tenants(changed),
+                schema=self._l3_schema_named(),
+                tenancy=self._own_tenancy(),
+                **_reach_kw(reach),
             )
         except GenerationNotCommittedError as exc:
             # the commit did not land (a rolled-back transaction settling): nothing to advance
