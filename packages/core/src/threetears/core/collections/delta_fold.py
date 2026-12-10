@@ -1419,7 +1419,7 @@ class DeltaFolds:
         #: files and quiet passes skipped) by that process for every later holding until it restarted
         self._fileless: frozenset[str] = frozenset()
         #: each table's position the full held every record through when this holding's start judged the log from it
-        #: (:func:`_full_floor` of the manifest :meth:`_relearn` read): a whole-table reset naming no file at or below
+        #: (:meth:`FullTable.floor` of the manifest :meth:`_relearn` read): a whole-table reset naming no file at or below
         #: it is history to the list's walk (:meth:`_fileless_past_full`). Replaced whole; reset by each start
         self._judged_floors: Mapping[str, tuple[str, int]] = MappingProxyType({})
         #: the errors a running writer met (:meth:`_advance_list`) not yet raised by :meth:`wait`, in order: each is
@@ -1790,7 +1790,7 @@ class DeltaFolds:
                 GenerationUnavailableError
             ):  # NOSILENT: never written since its store was made; the round of its first commit looks
                 continue
-            held, at = _full_floor(entry), split_generation_token(now)
+            held, at = entry.floor(), split_generation_token(now)
             if held is None or at is None:
                 continue
             if held[0] != at[0]:
@@ -5274,34 +5274,6 @@ class _LostReach:
     detail: str = ""
     fallback: tuple[str, ...] = ()
     fallback_every: bool = False
-
-
-def _full_floor(entry: FullTable) -> tuple[str, int] | None:
-    """the position the full's ``entry`` holds every record of its table through: its incarnation, and the oldest
-    position of its parts of that incarnation (its version with no such part). What a restarted writer walks the log
-    from (:meth:`DeltaFolds._relearn`), and what a reset naming no file is judged history against
-    (:meth:`DeltaFolds._fileless_past_full`).
-
-    :param entry: the table's entry in the current full
-    :ptype entry: FullTable
-    :return: (incarnation, position), or None when its version is no token
-    :rtype: tuple[str, int] | None
-    """
-    held = split_generation_token(entry.version)
-    floor = None
-    if held is not None:
-        floor = (
-            held[0],
-            min(
-                (
-                    parsed[1]
-                    for parsed in (split_generation_token(part.version) for part in entry.parts)
-                    if parsed is not None and parsed[0] == held[0]
-                ),
-                default=held[1],
-            ),
-        )
-    return floor
 
 
 def _fileless_reset(changes: Sequence[EpochChange]) -> str | None:

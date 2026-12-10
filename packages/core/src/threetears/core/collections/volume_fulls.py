@@ -958,6 +958,32 @@ class FullTable:
         version = delta_file_version(file)
         return version is not None and version < self.folded_below and file not in self.open
 
+    def floor(self) -> tuple[str, int] | None:
+        """the position this table holds every record of its table through: its incarnation, and the oldest position
+        of its parts of that incarnation (its version with no such part). What a restarted writer walks the log from
+        (``DeltaFolds._relearn``), what a reset naming no file is judged history against
+        (``DeltaFolds._fileless_past_full``), and what an operator's read-only check of a retained log judges such a
+        record by (reports' ``scripts/check-fileless-resets.sh``).
+
+        :return: (incarnation, position), or None when its version is no token
+        :rtype: tuple[str, int] | None
+        """
+        held = split_generation_token(self.version)
+        floor = None
+        if held is not None:
+            floor = (
+                held[0],
+                min(
+                    (
+                        parsed[1]
+                        for parsed in (split_generation_token(part.version) for part in self.parts)
+                        if parsed is not None and parsed[0] == held[0]
+                    ),
+                    default=held[1],
+                ),
+            )
+        return floor
+
     def encode(self) -> dict[str, Any]:
         """the table as the manifest's JSON holds it.
 
