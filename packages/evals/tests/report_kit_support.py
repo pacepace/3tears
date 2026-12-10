@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +37,7 @@ __all__ = [
     "MARKED_CHARTS",
     "Marked",
     "PLEX_FONTS",
+    "bounded_run",
     "chromium_unavailable",
     "render_checked",
     "rendered",
@@ -113,39 +116,185 @@ def _launch_failure() -> str | None:
     return errors[-1] if errors else f"exit code {probe.returncode}: {probe.stderr.strip()[-300:]}"
 
 
+#: The most one probe render (:func:`rendered`: one page at one width) may take. A whole test of five such renders
+#: passed in at most 47 s on the pool in the 30 days to 2026-12-10, loaded runners included, so a render still running
+#: at this bound is a browser that stopped, not a slow one; and Chromium's own 30 s navigation timeout reports first.
+RENDER_TIMEOUT_S = 90
+
+#: The most one ``check.py`` run (:func:`render_checked`: eight renders and their screenshots) may take. A test of two
+#: such runs passed in at most 154 s on the pool in the 30 days to 2026-12-10 (brooks-nas, loaded): about 77 s a run,
+#: and this is over twice that.
+CHECK_TIMEOUT_S = 200
+
+#: The most of a failed render's stdout, and of its stderr, a failure message carries: their ends, where the failure is.
+TAIL_CHARS = 6000
+
+#: The most of Chromium's own lines (its crash events, the browser process's output) a failure message carries.
+BROWSER_LINES = 40
+
+#: How the probe runner starts each step's line on its stderr, with the seconds since it began.
+_STEP = "step "
+
+
+def _tail(text: str) -> str:
+    return text if len(text) <= TAIL_CHARS else f"[{len(text) - TAIL_CHARS} characters before]\n{text[-TAIL_CHARS:]}"
+
+
+def _text(output: str | bytes | None) -> str:
+    return output.decode(errors="replace") if isinstance(output, bytes) else output or ""
+
+
+def _browser_lines(stderr: str) -> list[str]:
+    """Chromium's own lines in a render's stderr: the crash and disconnect events the runners write (``chromium:``),
+    and the browser process's output and exit, which playwright writes under ``DEBUG=pw:browser``."""
+    lines = [line for line in stderr.splitlines() if line.startswith("chromium:") or "pw:browser" in line]
+    return lines[-BROWSER_LINES:]
+
+
+def _last_step(stdout: str, stderr: str) -> str:
+    """The last step a render reported: the probe runner's last step line, else the last line ``check.py`` printed (one
+    a render), else none."""
+    steps = [line[len(_STEP) :] for line in stderr.splitlines() if line.startswith(_STEP)]
+    printed = [line.strip() for line in stdout.splitlines() if line.strip()]
+    return steps[-1] if steps else f"after {printed[-1]!r}" if printed else "none reported"
+
+
+def _failure(what: str, said: str, stdout: str, stderr: str) -> str:
+    browser = _browser_lines(stderr)
+    return "\n".join(
+        [
+            f"{what} {said}; last step: {_last_step(stdout, stderr)}",
+            f"--- Chromium's own lines ({len(browser)}, the last {BROWSER_LINES} at most) ---",
+            *browser,
+            "--- stdout ---",
+            _tail(stdout),
+            "--- stderr ---",
+            _tail(stderr),
+        ]
+    )
+
+
+def bounded_run(
+    args: Sequence[str], *, what: str, timeout: float, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    """``args`` run to its end in a process group of its own, playwright writing the browser's own output to its
+    stderr (``DEBUG=pw:browser``): the run, whatever its exit code.
+
+    Past ``timeout`` seconds the whole group is killed (the process, playwright's driver and whatever else it started
+    there) and the run fails naming what it was, the seconds it ran, the last step it reported, Chromium's own lines
+    and the ends of its output. Unbounded, a browser that stopped answering on a loaded Apple-silicon runner hung its
+    test until the run's own limit killed it (300 or 600 s), with no word of where. A run a signal ended fails the same
+    way.
+
+    :param args: the command
+    :ptype args: Sequence[str]
+    :param what: what the run is, for the failure message
+    :ptype what: str
+    :param timeout: the most seconds it may take
+    :ptype timeout: float
+    :param stdin: the text written to its stdin; None for none
+    :ptype stdin: str | None
+    :return: the run
+    :rtype: subprocess.CompletedProcess[str]
+    :raises AssertionError: when it ran past ``timeout``, or a signal ended it
+    """
+    env = dict(os.environ)
+    env["DEBUG"] = ",".join(filter(None, (env.get("DEBUG"), "pw:browser")))
+    started = time.monotonic()
+    with subprocess.Popen(
+        list(args),
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(stdin, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired as still:
+                # something outside the group still holds the pipes: what was read before it is all there is
+                stdout, stderr = _text(still.output), _text(still.stderr)
+            said = f"gave no answer in {time.monotonic() - started:.0f} s (bound {timeout:.0f} s) and was killed"
+            raise AssertionError(_failure(what, said, stdout, stderr)) from None
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+    if process.returncode < 0:
+        said = f"was ended by signal {-process.returncode} after {time.monotonic() - started:.0f} s"
+        raise AssertionError(_failure(what, said, stdout, stderr))
+    return subprocess.CompletedProcess(list(args), process.returncode, stdout, stderr)
+
+
 def render_checked(page: Path, shots: Path) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     """``scripts/check.py`` run on ``page``, its screenshots in ``shots`` and its fonts from :data:`PLEX_FONTS`: the run,
-    and its line for each of the eight renders (1200, 1104, 688 and 390 px, light and dark)."""
-    checked = run_script("check.py", page, Path("--out"), shots, Path("--fonts"), PLEX_FONTS)
+    and its line for each of the eight renders (1200, 1104, 688 and 390 px, light and dark).
+
+    The run's own verdict (exit 1 for a page that fails a check) is the caller's to read. A run that raised instead
+    (Chromium closed under it, a navigation that timed out) fails here with Chromium's own lines, and one past
+    :data:`CHECK_TIMEOUT_S` in :func:`bounded_run`. The run's stderr, which holds the browser's own output, is
+    returned as its end only (:data:`TAIL_CHARS`).
+    """
+    what = f"check.py on {page.name}"
+    script = KIT / "scripts" / "check.py"
+    checked = bounded_run(
+        [sys.executable, "-I", "-u", str(script), str(page), "--out", str(shots), "--fonts", str(PLEX_FONTS)],
+        what=what,
+        timeout=CHECK_TIMEOUT_S,
+    )
+    if "Traceback (most recent call last)" in checked.stderr:
+        raise AssertionError(_failure(what, f"raised (exit code {checked.returncode})", checked.stdout, checked.stderr))
     runs = [line for line in checked.stdout.splitlines() if "px" in line and "scrollWidth=" in line]
-    return checked, runs
+    return subprocess.CompletedProcess(checked.args, checked.returncode, checked.stdout, _tail(checked.stderr)), runs
 
 
 #: Loads a page in headless Chromium at a width (1200 px unless given), its fonts answered as ``check.py --fonts``
 #: answers them, waits as ``check.py`` does for its fonts to load and its script to draw, runs a probe (a JavaScript
 #: function's source, from stdin) and prints its result with every console error and page error.
 _PROBE_RUNNER = """
-import asyncio, json, pathlib, re, sys
+import asyncio, json, pathlib, re, sys, time
 page_path, width, fonts, scripts = pathlib.Path(sys.argv[1]), int(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
 sys.dont_write_bytecode = True  # importing check.py leaves no __pycache__ in the kit
 sys.path.insert(0, scripts)
 from check import offline, settle
 from playwright.async_api import async_playwright
 
+began = time.monotonic()
+
+def step(name):
+    print(f"step {name} at {time.monotonic() - began:.1f} s", file=sys.stderr, flush=True)
+
+def said(event):
+    print(f"chromium: {event} at {time.monotonic() - began:.1f} s", file=sys.stderr, flush=True)
+
 async def main(probe):
     errors = []
+    step("start playwright")
     async with async_playwright() as p:
+        step("launch")
         browser = await p.chromium.launch(args=["--disable-dev-shm-usage"])
+        browser.on("disconnected", lambda b: said("the browser disconnected"))
+        step("new page")
         page = await browser.new_page(viewport={"width": width, "height": 900})
+        page.on("crash", lambda pg: said("the page crashed"))
         page.on("pageerror", lambda e: errors.append(str(e)))
         page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
         blocked = []
         await page.route(re.compile(r"^https?://"), offline(fonts, blocked))
+        step("goto")
         await page.goto(page_path.resolve().as_uri())
+        step("settle")
         errors += await settle(page)
+        step("probe")
         result = await page.evaluate(probe)
         errors += [f"blocked: {url}" for url in blocked]
+        step("close")
         await browser.close()
+    step("done")
     return {"result": result, "errors": errors}
 
 print(json.dumps(asyncio.run(main(sys.stdin.read()))))
@@ -155,14 +304,15 @@ print(json.dumps(asyncio.run(main(sys.stdin.read()))))
 def rendered(page: Path, probe: str, *, width: int = 1200) -> tuple[Any, list[str]]:
     """``page`` as headless Chromium draws it at ``width`` px: what the JavaScript function ``probe`` returns once the
     page's script has run, and every console error and page error it logged."""
-    run = subprocess.run(
+    what = f"the render of {page.name} at {width} px"
+    run = bounded_run(
         [sys.executable, "-I", "-c", _PROBE_RUNNER, str(page), str(width), str(PLEX_FONTS), str(KIT / "scripts")],
-        input=probe,
-        capture_output=True,
-        text=True,
-        check=False,
+        what=what,
+        timeout=RENDER_TIMEOUT_S,
+        stdin=probe,
     )
-    assert run.returncode == 0, run.stderr
+    if run.returncode != 0:
+        raise AssertionError(_failure(what, f"failed (exit code {run.returncode})", run.stdout, run.stderr))
     out = json.loads(run.stdout)
     return out["result"], out["errors"]
 

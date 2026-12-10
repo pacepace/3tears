@@ -324,10 +324,18 @@ async def run(page_path, out_dir, fonts=None):
     async with async_playwright() as p:
         # Chromium's shared memory goes to /tmp: in a container /dev/shm is 64 MB, too small for a full-page render
         browser = await p.chromium.launch(args=["--disable-dev-shm-usage"])
+        # Chromium's own failures, on stderr as they happen: a run that then raises or hangs says what the browser did
+        browser.on("disconnected", lambda b: print("chromium: the browser disconnected", file=sys.stderr, flush=True))
         for width in (1200, 1104, 688, 390):
             for scheme in ("light", "dark"):
                 pg = await browser.new_page(viewport={"width": width, "height": 900}, color_scheme=scheme)
                 errors = []
+                pg.on(
+                    "crash",
+                    lambda c, at=f"{width}px {scheme}": print(
+                        f"chromium: the page crashed at {at}", file=sys.stderr, flush=True
+                    ),
+                )
                 pg.on("pageerror", lambda e: errors.append(str(e)))
                 pg.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
                 blocked = []
