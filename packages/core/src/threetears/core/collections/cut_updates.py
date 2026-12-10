@@ -99,6 +99,69 @@ lands below the set's position and that cut's next pass, served from the set's r
   its listing. A pass never creates the key, nor merges its value over one found below its start (the key was lost and
   made again from the listings).
 
+**A failed cut's record (DESIGN, not built: the owner, 2026-12-09).** A cut whose build failed no longer holds its
+set's position: the set moves on, the cut stays failed, and it is built again, whole, only when its own data moves
+(or the code does). This replaces, for failed cuts alone, "a cut whose work failed holds the set's position" above; a
+cut held elsewhere, lost, that cannot advance by its keys, or with no file and no record still holds it as today.
+Without a durable record this cannot be met: listings alone cannot tell a failed cut from a slow one, so a lost
+position re-derives back to the failed cut's listing, rule 1 never creates a position while a failed first full
+leaves its cut with no file, and a replica that did not see the failure proves the cut unchanged (reports'
+``_set_walked``) or serves it a delta from the set's read (:func:`_own_start`) while it stands below the position.
+
+- *The key.* In the caller's positions bucket, beside the set's position (the same memory R3 bucket, no TTL), one
+  key a failed cut: ``<prefix>.<set segments>.<cut>`` under its own prefix (``FAILED_CUT_PREFIX``, the lease's
+  ``stored_key`` as the position's), so the set's position key never shares a name with it. Its value, a few dozen
+  bytes of JSON: the cut, the caller's version it failed at (``VersionChoice.version``, the data's), the caller's
+  code identity (a string the caller gives: a new deploy tries again, as the 2026-12-09 ruling says), the copy
+  position the build was pinned at, when (informational: never read for a decision), and the failure's type name.
+- *Written* under the cut's claim, before the claim is let go and before the pass's compare-and-set of the set's
+  position, by whoever ran the failed build: :func:`update_set` when the cut's own work in the pass raised (its
+  choice, its computed tables, its keyed read, its write: a failed delta as much as a failed full); the caller,
+  through one 3tears call (``record_failed``), when a full it writes after the pass (:attr:`Wrote.NO_FILE`,
+  :attr:`Wrote.RESET`) fails. Create-only; found, it is replaced by compare-and-set at its revision only when it
+  names an older version or another code, so two replicas failing the same cut at the same version leave one record
+  (the first, its ``when`` kept) and count it once.
+- *Not written* for: the writer refusing a version (``ValueError``: another replica wrote this version or a later
+  one; the cut is at or past it, nothing failed); a claim lost or held elsewhere (not this replica's build); a
+  failure reading or checking the listing before the work starts (``Outcome.FAILED`` from the claim, not the build:
+  infrastructure, the cut's state unknown, so it holds the position as today); :class:`FullBelowSetError` (rule 2:
+  the pin is old, the next move tries again with a newer one); ``CancelledError``. 3tears tells these apart by
+  where the exception came from (the claim's read, the writer's refusal, the cut's work), never by its text.
+- *Cleared* by the replica whose whole build of the cut succeeds: after its full is listed (rule 2 has refused any
+  full below the set's position, so the cut's listing then stands at or past it), under the same claim, delete at the
+  revision read. A later success on another replica (a delta written after the record was replaced, a full written
+  by a replica that never read it) clears it the same way: any pass that reads the record of a cut whose listing
+  stands at or past the set's position on every table deletes it, the record then being stale.
+- *Rule 1* (:func:`_settle`, :func:`settle_set`): a cut with no file and a record does not block the position; the
+  lowest listing is taken over the cuts with no record. *A lost position* is re-derived the same way, so it is never
+  made again from the failed cut's old listing (no range read from before the failure).
+- *:func:`_held_at`*: a named cut with a record (read under its claim, or written in this pass) stands where the
+  read reached, not at the pass's start; every other hold is as today. The record is written before the
+  compare-and-set, so the position never passes a cut that has no record.
+- *:func:`_own_start`* (hole 1): a named cut whose listing stands below the set's position on some table is never
+  served from the set's read; it is answered whole (a new :class:`Wrote` value the caller writes as a full, as
+  :attr:`Wrote.RESET`). Decided from the listing and the position alone, record or not: if a record were ever lost
+  while the position stayed, this still holds.
+- *The caller's proof* (reports' ``_set_walked``, hole 2): an unnamed candidate whose version moved is proved
+  unchanged only when it has no record. With one, it is not proved: at the same version and code it stays failed
+  (said held), at another it is built whole.
+- *A lost record* (a NATS restart: the bucket is memory, R3) is lost with the set's position, which lives in the same
+  bucket, so the position is re-derived from every listing, the failed cut's included: the safe side. The cut holds
+  the position as today; nothing is proved unchanged past it and no delta is served from a read it stands below. The
+  cost is today's: each pass reads from the failed cut's old listing and names it again, until its next build. That
+  build either succeeds (nothing to record) or fails and writes the record again, and the set moves on: it heals
+  itself at the next failure or success, with nothing timed.
+- *Reads, every one by key.* :func:`update_set`: one KV get a named cut, under its claim (its record's key), and
+  none for a cut not named; a pass that names no cut reads nothing more than today; a pass with no failed cut reads
+  one key a named cut, finding none. Rule 1 and a lost position's re-derivation: one get a cut of the set, beside
+  the ``live.json`` each already reads. The caller's proof: one get an unnamed candidate whose version moved. Writes:
+  one create a failure, one delete a recovery. Nothing listed or scanned.
+- *Bounds.* At most one key a cut of the set; no timer, poll or TTL; nothing grows with viewers or rows.
+- *What an operator sees.* ``file_set_cut_failed_recorded_total`` (a record created or replaced) and
+  ``file_set_cut_failed_cleared_total`` (deleted on success), no labels, so the cuts failed now are the difference
+  summed over replicas; one error log line a record written (set, cut, version, code, why) and one info line a record
+  cleared. A cut failed all night shows as a difference that does not return to zero.
+
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
 """
 
