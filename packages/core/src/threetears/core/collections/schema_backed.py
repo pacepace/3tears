@@ -4740,13 +4740,13 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # cancel, a lost reply or a broker naming no outcome may have landed rows
         may_have_landed: list[bool] = []
 
-        async def one(request: Sequence[LoadFile], *, carries: bool = False) -> int:
+        async def timed(request: Sequence[LoadFile], *, carries: bool = False) -> int:
             # each request's own steps, logged as it ends however it ends (LOAD_REQUEST_STEPS says why)
             steps = StepTimings.start(*LOAD_REQUEST_STEP_NAMES)
             loaded: int | None = None
             failure: str | None = None
             try:
-                rows = await send(request, steps, carries=carries)
+                rows = await one(request, steps, carries=carries)
                 loaded = rows
                 return rows
             except BaseException as exc:
@@ -4767,7 +4767,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                     },
                 )
 
-        async def send(request: Sequence[LoadFile], steps: StepTimings, *, carries: bool = False) -> int:
+        async def one(request: Sequence[LoadFile], steps: StepTimings, *, carries: bool = False) -> int:
             async with slots:
                 steps.since("slot_wait", steps.began)
                 named: dict[str, str] = {}
@@ -4860,12 +4860,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             last = len(requests) - 1 if dropped else -1
             if connections == 1:
                 for at, request in enumerate(requests):
-                    written += await one(request, carries=at == last)
+                    written += await timed(request, carries=at == last)
             else:
                 others = requests[:last] if dropped else requests
-                written = sum(await _all_or_first_failure([one(request) for request in others]))
+                written = sum(await _all_or_first_failure([timed(request) for request in others]))
                 if dropped:
-                    written += await one(requests[last], carries=True)
+                    written += await timed(requests[last], carries=True)
         except (Exception, asyncio.CancelledError) as exc:
             # the load commits as it goes: the requests and transactions before a failure stay
             # committed, and a reply lost or timed out may follow a load the broker finished. A table that opts in to
