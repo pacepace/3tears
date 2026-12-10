@@ -44,7 +44,7 @@ Each finding is one thing the analyst should change, specific enough to act on w
 
 - **`must_fix`**: a reader would be misled about the decision, its reason or its main risk, or the page contradicts its own evidence. A report with a must_fix goes back to the analyst even when its scores pass. These are always must_fix:
   - a headline or claim its own block contradicts;
-  - a takeaway stated stronger than its evidence supports, including a difference the evidence leaves undecided stated as a difference or as sameness;
+  - a takeaway stated stronger than its evidence supports: a difference the evidence leaves undecided stated as a difference, or as sameness;
   - a caveat that could reverse the takeaway missing from the first screen;
   - a finding said to be immune to the caveats, or impossible to reverse, while a caveat attached to its own evidence could move it;
   - a figure whose sign contradicts what its sentence says it measures (a "saving" printed below zero), since it changes what a reader concludes;
@@ -59,7 +59,7 @@ What keeps it a draft once they are used: every must_fix still open, and every f
 
 So raise each finding the page should change before a reader acts on it, give it the severity its effect on that reader earns, and raise what you see in the first review rather than saving it for later.
 
-Name the claim by its id, or `report` for the first screen, confidence, decision, explore, next steps, method or the page as a whole. A finding about wording alone is a should_fix unless the wording changes what a reader would conclude. One measure under two names is a should_fix, and a must_fix as above. An undecided difference written as "not separated" or "separated from zero" is a should_fix: those words read as their opposite; the fix is plain words that the evidence cannot tell A and B apart.
+Name the claim by its id, or `report` for the first screen, confidence, decision, explore, next steps, method or the page as a whole. A finding about wording alone is a should_fix unless the wording changes what a reader would conclude. One measure under two names is a should_fix, and a must_fix as above. An undecided difference written with the retired words, "not separated", "nothing separated" or "separated from zero", is a should_fix: those words read as their opposite, and the fix is plain words that the evidence cannot tell A and B apart. It is a must_fix only when the sentence states a difference or a sameness the evidence does not hold, as above.
 
 ## Your answer
 

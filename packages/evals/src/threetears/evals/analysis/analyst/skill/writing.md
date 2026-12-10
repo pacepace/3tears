@@ -23,7 +23,7 @@ These come from the owner's review of earlier reports. Each serves the reader fo
 - **A section header names a place or a question** ("Cost", "Where the loss lives"), short enough for one line at phone width, because readers scan headers as contents; the finding goes in the claim's sentence.
 - **No meta-commentary** ("this report shows"); it delays the thing itself.
 - **Human text:** "cost per 1,000 requests", never `cost_per_1k=0.42`, and nothing about the tools, blocks or review rounds, which change nothing the reader does.
-- **Define a term of art once, or replace it:** "may be up to 15 points worse" needs no definition. "Not separated" and "separated from zero" read as their opposite; say the evidence cannot tell the arms apart.
+- **Define a term of art once, or replace it:** "may be up to 15 points worse" needs no definition. Never "not separated", "nothing separated" or "separated from zero": they read as their opposite; say the evidence cannot tell the arms apart.
 - **Statistics as one clause:** "clearly worse (the interval excludes zero)"; method and correction go in Method.
 - **Measured facts stated flatly:** "costs 28% more". Uncertainty lives in the interval; "seems" reads as doubt about the measuring.
 - **A volume says what it counts** (calls, conversations, tasks), or that the input doesn't say, since a unit can change a monthly figure by any factor.

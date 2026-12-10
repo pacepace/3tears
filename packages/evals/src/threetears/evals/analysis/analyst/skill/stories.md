@@ -8,7 +8,7 @@ The form does not write the headline; the takeaway does (`principles.md`). The h
 
 **When:** the evidence supports one call. Usually one option survives the gates and dominates the others, or a declared rule ranks the survivors.
 
-**A headline that served:** "Keep the current router: the candidate costs 40% more per request, and this run cannot tell their resolution rates apart." Cost led because it alone separated the arms; the undecided half is said as undecided, not as "no better".
+**A headline that served:** "Keep the current router: the candidate costs 40% more per request, and this run cannot tell their resolution rates apart." Cost led because it alone told the arms apart; the undecided half is said as undecided, not as "no better".
 
 **Slots:** recommendation (with the figures that make it), why_not (each rejected option and the one thing that rules it out), watch (the weakest margin, a confound scoped to one arm, a contradicted prior insight), next (the step that could change the call, and which way).
 

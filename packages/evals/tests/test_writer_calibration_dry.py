@@ -5,7 +5,8 @@ mode builds everything the live run judges, on a scripted judge that calls no mo
 
 - every page comes from a replay through the writer kind at revisions 0, 1 or 2, paired with its own round's review;
 - each page gives six cases on the gate's own criteria, its labels the Opus scores; item 1, which every recorded
-  review scores as "First screen", is left out by name, and the readout says why in one line;
+  review scores as "First screen", is left out by name, and the readout says why in one line; any other name the
+  rubric does not hold is refused;
 - each pair of rounds gives two pair cases, the second the mirror of the first;
 - both case sets are frozen, a judge arm is read per criterion, and no judge profile is recorded;
 - the summary a live run writes carries every row, arm and left-out round, and its cap is split by planned calls.
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from collections import Counter
 from math import comb
 
@@ -119,6 +121,19 @@ def test_each_page_gives_six_cases_on_the_gates_criteria_labelled_by_the_opus_sc
         assert stored is not None
         judge_case = judge_case_of(stored)
         assert judge_case is not None and judge_case.criterion_digest() == gate[frozen_case.dim]
+
+
+@pytest.mark.parametrize(("n", "name"), [(3, "Honest emphazis"), (1, "Headline")])
+def test_a_review_item_the_rubric_does_not_hold_is_refused_unless_it_is_the_known_rename(
+    dry: Calibration, n: int, name: str
+) -> None:
+    """Only item 1 recorded as "First screen" is left out; a misnamed item, even item 1 under another name, is refused."""
+    page = dry.found[0]
+    items = [{**item, "name": name} if int(item["n"]) == n else item for item in page.review["items"]]
+    misnamed = replace(page, review={**page.review, "items": items})
+    with pytest.raises(ValueError, match=rf"round {page.round}'s item {n} is {name!r}, not report_writer\."):
+        absolute_cases([misnamed])
+    assert items_left_out([misnamed]) == ([] if n == 1 else items_left_out([page]))
 
 
 def test_each_pair_of_rounds_gives_two_cases_the_swapped_one_mirrored(dry: Calibration) -> None:
