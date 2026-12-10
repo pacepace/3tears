@@ -754,7 +754,7 @@ def led_sentences(
     :param also: What else the evidence tells apart, said after the last arm's decision, before its figures.
     :return: One decision per arm, each with its closing stop and its figures after it.
     """
-    led = led_verdicts(bundle, verdicts, order)
+    led = _led_verdicts(bundle, verdicts, order)
     said = []
     for index, verdict in enumerate(led):
         decision = (
@@ -781,7 +781,7 @@ def graded_contrast(bundle: AnalysisContextBundle, verdict: Verdict) -> bool:
     )
 
 
-def led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
+def _led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
     """The contrast verdicts on the measure a result leads on (:func:`_lead_measure`)."""
     contrasts = [verdict for verdict in verdicts if verdict.kind == "contrast" and verdict.reading != "trial"]
     lead = _lead_measure(bundle, (verdict.name for verdict in contrasts), order)
@@ -790,7 +790,7 @@ def led_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], ord
 
 def advised_verdicts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], order: Sequence[str]) -> list[Verdict]:
     """The contrast verdicts the advice reads: those on the reading fixed in advance (:func:`_first_listed`), whatever
-    the lead passes over as tied. Every surface that advises reads these, never :func:`led_verdicts`."""
+    the lead passes over as tied. Every surface that advises reads these, never :func:`_led_verdicts`."""
     contrasts = [verdict for verdict in verdicts if verdict.kind == "contrast" and verdict.reading != "trial"]
     fixed = _first_listed(bundle, (verdict.name for verdict in contrasts), order)
     return [verdict for verdict in contrasts if verdict.name == fixed]
@@ -874,7 +874,7 @@ def verdict_line(
     advised = advised_verdicts(bundle, verdicts, order)
     advised_said = (advice(advised) or "") if advice is not None and advised else ""
     if verdicts:
-        if led := led_verdicts(bundle, verdicts, order):
+        if led := _led_verdicts(bundle, verdicts, order):
             others = _also(bundle, verdicts, {verdict.heading for verdict in led})
             result = " ".join(led_sentences(bundle, verdicts, order, asked=declared_question, evidence=evidence))
             text = " ".join(
@@ -1481,7 +1481,6 @@ __all__ = [
     "guardrail_name",
     "interval_words",
     "led_sentences",
-    "led_verdicts",
     "advised_verdicts",
     "loss_words",
     "measured_nothing",
