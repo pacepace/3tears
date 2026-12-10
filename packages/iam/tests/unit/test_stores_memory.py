@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from datetime import timedelta
 
@@ -303,34 +304,74 @@ async def test_the_attempt_limiter_resets_a_lapsed_window_after_other_keys_write
 _OPS_A_TURN = 1_000
 
 
-async def test_fifty_thousand_puts_then_takes_stay_cheap_per_operation() -> None:
-    """50,000 live keys written then taken: amortised well under 25 us per operation.
+#: live keys in the small store the cost test sets the large one beside: few enough that copying them all is cheap
+_FEW_KEYS = 500
 
-    Measured on an M-series laptop: about 4 us per operation (layered, log-structured merges).
-    A store that rebuilt one frozen map per write copies every live key each time -- about
-    25,000 keys per write on average here, hundreds of microseconds each -- and fails this.
-    """
-    clock = _Clock()
-    store = MemoryStateStore(clock=clock)
+#: live keys in the large store: a store copying every live key per write copies 25,000 a write on average here
+_MANY_KEYS = 50_000
+
+#: rounds of the cost test, small then large each round, each side judged on its cheapest round
+_COST_ROUNDS = 3
+
+#: the most an operation on the large store may cost, as a multiple of one on the small store
+_MOST_TIMES = 4
+
+
+async def _cpu_per_operation(live: int, operations: int, *, budget: float = math.inf) -> float:
+    """Seconds of this thread's CPU per operation: ``live`` keys written then taken, in fresh stores until
+    ``operations`` have run; ``inf`` once they have spent ``budget`` seconds between them, past which they cannot
+    pass. The thread's CPU clock, never the wall clock: a host's other work stops the thread without spending its
+    CPU."""
+    keys = [f"state-{n}" for n in range(live)]
+    written_then_taken = [*keys, *keys]
     ttl = timedelta(minutes=5)
-    keys = [f"state-{n}" for n in range(50_000)]
     payload = {"n": 1}
+    spent = 0.0
+    done = 0
+    while done < operations:
+        store = MemoryStateStore(clock=_Clock())
+        started = time.thread_time()
+        for n, key in enumerate(written_then_taken, 1):
+            if n <= live:
+                await store.put(key, payload, ttl=ttl)
+            else:
+                assert await store.take(key) == payload
+            # The loop let go every _OPS_A_TURN operations, as a service's callers do (each request its own turn): the
+            # store never suspends, so 100,000 operations in one turn held the loop 0.65 s, past the stall guard's
+            # limit.
+            if n % _OPS_A_TURN == 0:
+                if spent + time.thread_time() - started > budget:
+                    return math.inf
+                await asyncio.sleep(0)
+        spent += time.thread_time() - started
+        assert await store.get(keys[0]) is None
+        done += 2 * live
+    return spent / done
 
-    # The loop let go every _OPS_A_TURN operations, as a service's callers do (each request its own turn): the
-    # store never suspends, so 100,000 operations in one turn held the loop 0.65 s, past the stall guard's limit.
-    started = time.perf_counter()
-    for n, key in enumerate(keys, 1):
-        await store.put(key, payload, ttl=ttl)
-        if n % _OPS_A_TURN == 0:
-            await asyncio.sleep(0)
-    for n, key in enumerate(keys, 1):
-        assert await store.take(key) == payload
-        if n % _OPS_A_TURN == 0:
-            await asyncio.sleep(0)
-    per_op = (time.perf_counter() - started) / (2 * len(keys))
 
-    assert await store.get(keys[0]) is None
-    assert per_op < 25e-6, f"{per_op * 1e6:.1f} us per operation over 50,000 puts and takes"
+async def test_fifty_thousand_puts_then_takes_stay_cheap_per_operation() -> None:
+    """50,000 live keys written then taken cost each operation under 4x what 500 keys' cost it: amortised O(log n).
+
+    Measured in a Linux container on Apple silicon: 1.2x to 1.6x (about 8 us an operation at 50,000 keys, 5 to 6 us
+    at 500). A store that rebuilt one frozen map per write copies every live key each time, and costs each operation
+    about 10x more at 5,000 keys than at 500 and about 100x more at 50,000. Judged as a ratio of the thread's CPU,
+    the two sides taken in turns and each on its cheapest round: a host's load stops the thread without spending its
+    CPU, and a slower or shared core slows both sides alike. At 500 keys' 5 us, 4x is 20 us an operation, inside the
+    25 us budget this test held on the wall clock. A large round stops once it has spent 4x the small store's cost
+    of all its operations, so a store that copies every key fails within a minute, not after the minutes each of its
+    rounds would take.
+    """
+    few: list[float] = []
+    many: list[float] = []
+    for _ in range(_COST_ROUNDS):
+        few.append(await _cpu_per_operation(_FEW_KEYS, 2 * 20 * _FEW_KEYS))
+        operations = 2 * _MANY_KEYS
+        many.append(await _cpu_per_operation(_MANY_KEYS, operations, budget=_MOST_TIMES * min(few) * operations))
+    ratio = min(many) / min(few)
+    assert ratio < _MOST_TIMES, (
+        f"{min(many) * 1e6:.1f} us per operation at {_MANY_KEYS:,} keys against {min(few) * 1e6:.1f} us at "
+        f"{_FEW_KEYS:,} ({ratio:.1f}x; inf: every round spent {_MOST_TIMES}x the small store's cost before it ended)"
+    )
 
 
 async def test_a_shorter_rewrite_does_not_let_the_longer_first_write_show_through() -> None:

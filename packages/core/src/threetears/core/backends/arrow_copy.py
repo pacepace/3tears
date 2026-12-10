@@ -37,6 +37,7 @@ from typing import Any, Final
 
 from threetears.core.backends.schema_sql import json_default, transport_param
 from threetears.core.loop_turns import LoopTurns as _Turns
+from threetears.core.loop_turns import emptied_in_turns
 from threetears.observe import slow_path
 
 try:
@@ -227,7 +228,10 @@ def _json_text(values: Sequence[Any], turns: _Turns) -> Any:
     :return: the column
     :rtype: pyarrow.Array
     """
-    return _sliced_array(_converted(_json_value, values, turns), pa.string(), turns)
+    texts = _converted(_json_value, values, turns)
+    array = _sliced_array(texts, pa.string(), turns)
+    emptied_in_turns([texts], turns)  # the texts are the build's alone: freed a slice at a time, never at once
+    return array
 
 
 def _sliced_array(values: Sequence[Any], arrow_type: Any, turns: _Turns) -> Any:
@@ -250,7 +254,13 @@ def _sliced_array(values: Sequence[Any], arrow_type: Any, turns: _Turns) -> Any:
     for start in range(0, len(values), _SLICE_VALUES):
         slices.append(pa.array(values[start : start + _SLICE_VALUES], arrow_type, memory_pool=_POOL))
         turns.take()
-    return pa.concat_arrays(slices, memory_pool=_POOL) if slices else pa.array([], arrow_type, memory_pool=_POOL)
+    if not slices:
+        return pa.array([], arrow_type, memory_pool=_POOL)
+    array = pa.concat_arrays(slices, memory_pool=_POOL)
+    # the slices, freed as the function returns, after a turn: the join and the frees in one stretch were the build's
+    # longest, 0.3-0.45 ms of its CPU on a busy host
+    turns.take()
+    return array
 
 
 #: the Arrow type a column of one kind of value is sent as
@@ -308,10 +318,11 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
     :rtype: tuple[pyarrow.Array, bool]
     """
     kinds = _kinds(values, turns)
+    converted: list[Any] = []
     if not kinds <= _ARROW_KINDS.keys() or len(kinds) > 1:
         # converted as the JSON request converts them; a UUID, datetime, Decimal or bytes column is then text
         slow_path("arrow_copy.converted_column", len(values), "a column of mixed kinds or no arrow kind")
-        values = _converted(transport_param, values, turns)
+        values = converted = _converted(transport_param, values, turns)
         kinds = _kinds(values, turns)
     kind = next(iter(kinds)) if len(kinds) == 1 else str if not kinds else None
     array: Any = None
@@ -324,7 +335,10 @@ def _arrow_column(values: Sequence[Any], turns: _Turns) -> tuple[Any, bool]:
             array = None
     else:
         slow_path("arrow_copy.json_column", len(values), "no arrow kind for the column after conversion")
-    return (array, False) if array is not None else (_json_text(values, turns), True)
+    column = (array, False) if array is not None else (_json_text(values, turns), True)
+    # the converted values are the build's alone: freed a slice at a time, never at once as the function returns
+    emptied_in_turns([converted], turns)
+    return column
 
 
 def copy_rows_arrow(
@@ -363,6 +377,9 @@ def copy_rows_arrow(
         # for its length, and the caller's event loop runs between them
         values = _column_of(records, position, turns)
         array, as_json = _arrow_column(values, turns)
+        # the column's values let go a slice at a time: dropped at once, as the next column's rebinding drops them,
+        # 16,000 references held the lock 0.4-0.6 ms of the build's CPU on a busy host, their headers out of cache
+        emptied_in_turns([values], turns)
         turns.take()
         arrays.append(array)
         if as_json:

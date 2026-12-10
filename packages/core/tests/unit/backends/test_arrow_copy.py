@@ -14,12 +14,12 @@ What the pod sends is the contract the hub's broker implements (its ``test_copy_
 from __future__ import annotations
 
 import asyncio
+import inspect
 import itertools
 import json
 import math
 import threading
 import time
-import traceback
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -44,6 +44,7 @@ from threetears.core.backends.arrow_copy import (
 from threetears.core.backends.broker_generation import STAMPS_EPOCH_FIELD
 from threetears.core.backends.nats_proxy import NatsProxyL3Backend
 from threetears.core.backends.schema_sql import json_default, transport_param
+from threetears.core.loop_turns import LoopTurns
 from threetears.core.security import (
     PopKey,
     build_jwks,
@@ -60,7 +61,6 @@ from threetears.core.testing.loop_lateness import (
     added_lateness,
     hold_the_loop,
     latest,
-    quietly,
     ticks_while,
     trusted,
 )
@@ -307,56 +307,108 @@ async def test_a_build_hands_its_turns_to_the_callers_loop_and_waits_for_each() 
     assert loop.waited[0] >= 0.02, loop.waited
 
 
-class _TimedLoop:
-    """the caller's loop as a build sees it: each handed turn runs after the lock is let go for a moment (the loop's
-    turn), and the stretch the build ran before handing it is timed on the build thread's own CPU clock, with the
-    build's step that handed it."""
+class _CountingLoop:
+    """the caller's loop as a build sees it: counts the turns handed it, each run after the lock is let go for a moment
+    (the loop's turn), as a real loop's turn lets it go."""
 
     def __init__(self) -> None:
-        self.stretches: list[tuple[float, str]] = []
-        self._since = time.thread_time()
+        self.handed = 0
 
     def is_closed(self) -> bool:
         return False
 
     def call_soon_threadsafe(self, callback: Any) -> None:
-        held = time.thread_time() - self._since
-        step = next(
-            frame.name for frame in reversed(traceback.extract_stack(limit=6)) if frame.name not in _TURN_FRAMES
-        )
-        self.stretches.append((held, step))
-        time.sleep(0.0002)  # the loop's turn: the lock let go, as a real loop's turn lets it go
+        self.handed += 1
+        time.sleep(0.0002)
         callback()
+
+
+class _TimedPieces:
+    """a build's pieces, each the build thread's CPU between two of its looks at its turn (:meth:`LoopTurns.take`)
+    with the step that looked, and the CPU before each turn it handed without looking (Arrow's IPC write, run with the
+    lock released). Installed on :class:`LoopTurns` for the test; :meth:`build` times one build."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.spent: list[float] = []
+        self.steps: list[str] = []
+        self.written: list[float] = []
         self._since = time.thread_time()
+        self._looking = False
+        take, hand = LoopTurns.take, LoopTurns.hand
+
+        def timed_take(turns: LoopTurns) -> None:
+            self.spent.append(time.thread_time() - self._since)
+            looked = inspect.currentframe()
+            self.steps.append(looked.f_back.f_code.co_name if looked is not None and looked.f_back else "?")
+            self._looking = True
+            take(turns)
+            self._looking = False
+            self._since = time.thread_time()
+
+        def timed_hand(turns: LoopTurns) -> None:
+            if self._looking:  # a look that hands the turn: its piece is counted by the look
+                hand(turns)
+                return
+            self.written.append(time.thread_time() - self._since)
+            hand(turns)
+            self._since = time.thread_time()
+
+        monkeypatch.setattr(LoopTurns, "take", timed_take)
+        monkeypatch.setattr(LoopTurns, "hand", timed_hand)
+
+    def build(self, records: list[tuple[Any, ...]]) -> tuple[list[float], list[str], list[float], int]:
+        """one 12 MB build: its pieces, the steps that ended them, its written pieces, the turns its loop was handed."""
+        self.spent, self.steps, self.written = [], [], []
+        loop = _CountingLoop()
+        self._since = time.thread_time()
+        rows = copy_rows_arrow([f"c{n}" for n in range(42)], records, loop=loop)  # type: ignore[arg-type]
+        assert len(rows.ipc) > 10_000_000
+        return self.spent, self.steps, self.written, loop.handed
 
 
-#: the frames of the turn itself and of the fake loop, not the build's step that took it
-_TURN_FRAMES = frozenset({"call_soon_threadsafe", "hand", "take"})
+#: builds timed: each piece judged on its cheapest build
+_BUILDS = 5
+
+#: the most CPU one piece of the build may cost its thread: :class:`LoopTurns` hands the caller's loop a turn once the
+#: build has held the lock half a millisecond, so a stretch between two turns is that and at most one piece more
+_PIECE_SECONDS = 0.0005
 
 
 @pytest.mark.loop_timing
-def test_the_build_holds_the_lock_under_1_ms_between_turns() -> None:
-    """every stretch the build runs holding the interpreter lock, between two of its turns, costs its thread under
-    1 ms of CPU over a 12 MB copy. On a loaded host the OS can stop the build mid-stretch, and the caller's loop is late
-    by that stop only when its tick falls inside a stretch: 1 ms stretches left it 47.5 ms late at worst on a Linux
-    container with every CPU busy. The build thread's own CPU time is counted, never the wall clock, so a host's load
-    cannot stretch a stretch past its work. The one stretch ending in the IPC write is Arrow's, with the lock
-    released (it hands a turn the moment it returns), and is not a hold."""
+def test_the_build_holds_the_lock_under_1_ms_between_turns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """every stretch the build runs holding the interpreter lock, between two of its turns, costs under 1 ms over a
+    12 MB copy. On a loaded host the OS can stop the build mid-stretch, and the caller's loop is late by that stop only
+    when its tick falls inside a stretch: 1 ms stretches left it 47.5 ms late at worst on a Linux container with every
+    CPU busy.
+
+    A stretch is the half millisecond :class:`LoopTurns` lets the build hold the lock before it hands a turn, and at
+    most one piece of work past it: the work between two looks at the turn. So each piece is held under half a
+    millisecond of the build thread's CPU, and every build hands its turns to the caller's loop. The build's looks are
+    the same in every build of the same rows, so each piece is judged on its cheapest of five builds: a host's load
+    stops or slows a piece in one build, never the same piece in all five. Measured in a Linux container on Apple
+    silicon: 0.11 ms at most, and 0.3-0.4 ms with eight memory-bound processes busy on its ten CPUs (a column's
+    join, one C call). A stretch timed whole, between turns the wall clock decides, measured the host as well: the
+    same code's stretches ran 0.6 to 6.7 ms of the thread's CPU on a busy virtual machine, whose stolen time the
+    thread is charged.
+
+    Every array of the build is allocated from the system allocator, never pyarrow's default (mimalloc): under
+    mimalloc a quarter of the builds held the lock 5-15 ms in one piece (a slice's conversion or a column's join), a
+    hold no build's cheapest piece would show, so the allocator is held to it directly.
+
+    The one piece ending in the IPC write is Arrow's, with the lock released (it hands a turn the moment it returns),
+    and is not a hold."""
     records = _wide_records(16_000)
-
-    def measure() -> _TimedLoop:
-        loop = _TimedLoop()
-        rows = copy_rows_arrow([f"c{n}" for n in range(42)], records, loop=loop)  # type: ignore[arg-type]
-        assert len(rows.ipc) > 10_000_000
-        return loop
-
-    # thread CPU time is still stretched by a busy sibling core or a throttled one: judged only when a spin on one
-    # thread ran at the host's best around it
-    loop = quietly(measure, host_may_be_late=0.020, threads=1)
-    written = [held for held, step in loop.stretches if step == "_ipc_stream"]
-    holds = sorted((held, step) for held, step in loop.stretches if step != "_ipc_stream")
-    assert len(written) == 1 and len(holds) > 20
-    assert holds[-1][0] < 0.001, holds[-5:]
+    timed = _TimedPieces(monkeypatch)
+    mimalloc = pa.mimalloc_memory_pool()
+    allocated = mimalloc.total_bytes_allocated()
+    builds = [timed.build(records) for _ in range(_BUILDS)]
+    assert mimalloc.total_bytes_allocated() - allocated < 1_000_000, "the build allocated from mimalloc"
+    assert len({len(spent) for spent, _, _, _ in builds}) == 1, "a build of the same rows looked at its turn as often"
+    for _, _, written, handed in builds:
+        assert len(written) == 1 and handed > 20, (len(written), handed)
+    cheapest = [min(piece) for piece in zip(*(spent for spent, _, _, _ in builds), strict=True)]
+    worst = sorted(zip(cheapest, builds[0][1], strict=True))[-5:]
+    assert worst[-1][0] < _PIECE_SECONDS, worst
 
 
 def test_a_request_that_is_not_one_is_not_split() -> None:

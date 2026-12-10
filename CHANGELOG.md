@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: an Arrow copy's build lets go of each column in turns
+
+**Fixed:** `copy_rows_arrow` dropped each column's 16,000 values in one stretch as it moved to the next column (and a
+converted column's values, and its JSON texts, as each function returned), holding the interpreter lock 0.4-0.6 ms of
+the build's CPU on a busy host, past the half millisecond the build otherwise holds it between the caller's turns.
+They are now let go a slice at a time with the build's turns between (`emptied_in_turns`), and a column's join takes
+a turn before its slices are freed. The rows, their order and the request's bytes are unchanged.
+
+**Consumers:** nothing to change.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
