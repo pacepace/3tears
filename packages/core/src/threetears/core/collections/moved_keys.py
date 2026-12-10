@@ -92,6 +92,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome, recreate_answer
 from threetears.core.process_workers import JobCost, ProcessWorkers
 from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter
 
@@ -106,6 +107,7 @@ __all__ = [
     "STOPPED_UNCONFIRMED",
     "CLEARED_COLUMNS",
     "CutRule",
+    "DeltaKeyMismatchError",
     "FileAsk",
     "JobPool",
     "KeysVerdict",
@@ -324,6 +326,28 @@ class KeysVerdict(StrEnum):
 
     KNOWN = "keys known"
     UNKNOWN = "keys unknown"
+
+
+class DeltaKeyMismatchError(PicklesWhole, ValueError):
+    """a delta file in a table's range keyed by other columns than the table's declared key: the definition does not
+    match the writer's, so the moved keys are refused whole, never answered as unknown. A ``ValueError``, so a caller
+    catching that still catches it; a caller telling this from any other refusal catches it alone, never by the text.
+    Raised in the worker walking the range and crosses back whole (:class:`~threetears.interfaces.errors.PicklesWhole`).
+
+    :ivar table: the table
+    :ivar file: the delta file, relative to the delta files' root
+    :ivar found: the file's key columns, in key order
+    :ivar declared: the table's declared key columns (:attr:`MovedSource.key`)
+    """
+
+    def __init__(self, table: str, file: str, found: tuple[str, ...], declared: tuple[str, ...]) -> None:
+        super().__init__(
+            f"{table}: the delta file {file} is keyed by {list(found)}, the definition by {list(declared)}"
+        )
+        self.table = table
+        self.file = file
+        self.found = found
+        self.declared = declared
 
 
 @dataclass(frozen=True, slots=True)
@@ -1087,8 +1111,8 @@ def _read_file(root: Path, file: str, source: MovedSource) -> DeltaKeyRows | Non
     """one delta file's keys, scopes and delete flags; None when it is gone or unreadable (3tears' rule then answers
     ``file_unread`` for its record: the range stops there and the file is asked for by name).
 
-    :raises ValueError: when the file's key is not the table's declared key (a definition that does not match the
-        writer: raised, never answered as unknown keys)
+    :raises DeltaKeyMismatchError: (a ``ValueError``) when the file's key is not the table's declared key (a
+        definition that does not match the writer: raised, never answered as unknown keys)
     """
     found: DeltaKeyRows | None = None
     try:
@@ -1098,10 +1122,8 @@ def _read_file(root: Path, file: str, source: MovedSource) -> DeltaKeyRows | Non
             "moved keys: a delta file in range could not be read; it is asked for, and read on the next pass",
             extra={"extra_data": {"table": source.table, "file": file, "error": f"{type(exc).__name__}: {exc}"}},
         )
-    if found is not None and found.key != source.key:
-        raise ValueError(
-            f"{source.table}: the delta file {file} is keyed by {list(found.key)}, the definition by {list(source.key)}"
-        )
+    if found is not None and tuple(found.key) != tuple(source.key):
+        raise DeltaKeyMismatchError(source.table, file, tuple(found.key), tuple(source.key))
     return found
 
 
@@ -1165,7 +1187,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
     :return: its moved keys (None when unknown or none were taken), its walk, and its cleared prefixes' tables by
         their names in the walk (:attr:`TableWalk.clears`)
     :rtype: tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]]
-    :raises ValueError: when a file's key is not the table's declared key
+    :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
     """
     source, span = read.source, read.span
     reads: dict[str, DeltaKeyRows] = {}
@@ -1265,7 +1287,7 @@ def read_moved_keys(
     :ptype reads: Sequence[TableRead]
     :return: per read, in order: its moved keys (None when unknown or none), its walk and its cleared prefixes' tables
     :rtype: tuple[tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]], ...]
-    :raises ValueError: when a file's key is not the table's declared key
+    :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
     """
     base = Path(root)
     return tuple(_walk_table(base, read) for read in reads)

@@ -170,6 +170,7 @@ from typing import Any, Final, Literal
 from threetears.core.collections.delta_files import DeltaFileUnreadableError
 from threetears.core.shared_arrow import HandedTables, SegmentTables
 from threetears.core.utils.atomic_write import atomic_write_sync
+from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import get_logger
 
 try:
@@ -196,6 +197,7 @@ __all__ = [
     "MergeKind",
     "PositionPairs",
     "TablePlan",
+    "VersionOvertakenError",
     "file_set_dir",
     "file_set_gzip_path",
     "file_set_time",
@@ -1327,7 +1329,7 @@ def write_file_set_full_job(
     :return: the version's record, JSON, with the cut's time index under ``times`` as ``live.json`` holds it after
         the job (the module's "A write answers the index it left")
     :rtype: str
-    :raises ValueError: when a newer version is live already
+    :raises VersionOvertakenError: (a ``ValueError``) when a newer version is live already
     """
     _require_arrow()
     directory = file_set_dir(Path(root), set_name, cut)
@@ -1337,7 +1339,7 @@ def write_file_set_full_job(
     live = _read_json(directory / _LIVE)
     previous = None if live is None else int(live["live"]["version"])
     if previous is not None and version <= previous:
-        raise ValueError(f"file set {set_name}/{cut}: version {version} is not after the live {previous}")
+        raise VersionOvertakenError(set_name, cut, version, previous)
     rules = _rules(plans)
     with _given(handoff, lent) as given:
         named = dict(tables)
@@ -1496,8 +1498,9 @@ def write_file_set_version_job(
         the job (the module's "A write answers the index it left")
     :rtype: str
     :raises LookupError: when the cut has no full yet (write one first)
-    :raises ValueError: when the version is not after the live one, or a change does not fit its table (a prefix
-        that is no leading slice of the key or holds a null included)
+    :raises VersionOvertakenError: (a ``ValueError``) when the version is not after the live one
+    :raises ValueError: when a change does not fit its table (a prefix that is no leading slice of the key or holds a
+        null included)
     """
     _require_arrow()
     directory = file_set_dir(Path(root), set_name, cut)
@@ -1509,7 +1512,7 @@ def write_file_set_version_job(
         raise LookupError(f"file set {set_name}/{cut} has no full yet: write one before its deltas")
     previous = int(live["live"]["version"])
     if version <= previous:
-        raise ValueError(f"file set {set_name}/{cut}: version {version} is not after the live {previous}")
+        raise VersionOvertakenError(set_name, cut, version, previous)
     rules = _rules(plans)
     chain: list[dict[str, Any]] = list(live["live"]["files"])
     cleared = dict(clears)
@@ -1830,6 +1833,26 @@ _STAGED: Final = ".staged"
 _REMOVING: Final = ".removing-"
 #: what :func:`remove_cut` did: renamed the cut's directory aside and deleted it; or found no directory there
 CutRemovalState = Literal["removed", "absent"]
+
+
+class VersionOvertakenError(PicklesWhole, ValueError):
+    """a full's or a delta's write refused: the cut's live version is at or past the one offered, so another writer
+    listed this version or a later one first. Nothing is written; the cut stands as that writer left it. A
+    ``ValueError``, so a caller catching that still catches it; a caller telling "overtaken" from any other refusal
+    catches this alone, never by the text. Crosses a worker whole (:class:`~threetears.interfaces.errors.PicklesWhole`).
+
+    :ivar set_name: the set
+    :ivar cut: the cut
+    :ivar version: the version offered
+    :ivar live: the version live when it was refused, at or past :attr:`version`
+    """
+
+    def __init__(self, set_name: str, cut: str, version: int, live: int) -> None:
+        super().__init__(f"file set {set_name}/{cut}: version {version} is not after the live {live}")
+        self.set_name = set_name
+        self.cut = cut
+        self.version = version
+        self.live = live
 
 
 class FileSetImportDigestError(ValueError):

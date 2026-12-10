@@ -1083,8 +1083,10 @@ class FullBelowSetError(RuntimeError):
     the cut's own listing, is past the position the full would reach. Written, the cut's next pass would be served from
     the set's read and skip the changes between. Nothing is written; the replica tries again with a newer pin.
 
-    WHY not a ``ValueError``: a consumer reads a ``ValueError`` from a full's write as "another replica wrote this
-    version" (reports' ``_land``); this is a different answer.
+    WHY not a ``ValueError``: "another replica wrote this version or a later one" is the writer's
+    :class:`~threetears.core.collections.file_set_files.VersionOvertakenError` (a ``ValueError``), which a consumer
+    catches alone (reports' ``_land``); a consumer that still catches any ``ValueError`` as that answer would misread
+    this one, which is a different answer.
 
     :ivar cut: the cut
     :ivar reached: the positions the full would reach (the replica's pin)

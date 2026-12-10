@@ -3333,6 +3333,28 @@ class MappedSegment(MappedTables):
         if on_close is not None:
             on_close(self.name)
 
+    async def aclose(self) -> None:
+        """:meth:`close` from the event loop: run on a thread, handed the running loop so the tables' let-go gives it
+        its turns (:func:`_free_in_turns`), so the loop runs while the files are unmapped and removed. Harmless twice.
+
+        WHY here (2026-12-09): a consumer lets go of results inside its own passes, and its rule keeps the hand-off of
+        a close to a thread out of its product code; the let-go is the store's, run as the store's own closes are.
+
+        A close that fails is raised here. A caller cancelled while it runs leaves it to finish on its thread, and a
+        failure then is logged and counted (nobody is left to raise it to), as an abandoned result's discard is.
+
+        :return: nothing
+        :rtype: None
+        """
+        closing = asyncio.ensure_future(asyncio.to_thread(self.close, loop=asyncio.get_running_loop()))
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            closing.add_done_callback(
+                functools.partial(_said_if_failed, what="a cancelled shared Arrow result's let-go failed")
+            )
+            raise
+
 
 def query_batches(
     cursor: Any, sql: str, params: Sequence[Any] = (), *, batch_rows: int = DEFAULT_BATCH_ROWS
