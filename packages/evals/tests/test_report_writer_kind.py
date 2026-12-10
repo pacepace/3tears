@@ -471,7 +471,10 @@ def test_the_scoring_rubric_is_the_editor_rubrics_seven_items_in_the_shipped_wor
     rubric, items = writer_scoring_rubric(), shipped_rubric().items
 
     assert len(rubric) == len(items) == 7
-    assert [dim.name for dim in rubric][:2] == [f"{WRITER_KIND}.first_screen", f"{WRITER_KIND}.coherent_story"]
+    assert [dim.name for dim in rubric][:2] == [
+        f"{WRITER_KIND}.most_important_takeaway",
+        f"{WRITER_KIND}.coherent_story",
+    ]
     for dim, item in zip(rubric, items, strict=True):
         assert dim.description == f"{item.name}. {item.definition}"
         assert dim.scale == "ordinal" and dim.judge == "builtin"
@@ -570,7 +573,7 @@ def test_a_campaign_scored_by_one_judge_on_one_rubric_is_admitted() -> None:
     [
         ({"judge_model": "judge/other"}, "2 judges: model judge/flash"),
         ({"judge_temperature": 0.7}, "2 judges"),
-        ({"judge_config_ids": {f"{WRITER_KIND}.first_screen": "cfg-2"}}, "2 judges"),
+        ({"judge_config_ids": {f"{WRITER_KIND}.most_important_takeaway": "cfg-2"}}, "2 judges"),
         ({"template_digest": "b" * 64}, "2 rubric revisions"),
         ({"template_id": "another-writer-template"}, "2 templates"),
         ({"template_digest": None}, "run arm-b recorded no template digest"),

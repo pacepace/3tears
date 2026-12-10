@@ -4,7 +4,8 @@
 mode builds everything the live run judges, on a scripted judge that calls no model. These tests hold that:
 
 - every page comes from a replay through the writer kind at revisions 0, 1 or 2, paired with its own round's review;
-- each page gives seven cases on the gate's own criteria, its labels the Opus scores;
+- each page gives six cases on the gate's own criteria, its labels the Opus scores; item 1, which every recorded
+  review scores as "First screen", is left out by name, and the readout says why in one line;
 - each pair of rounds gives two pair cases, the second the mirror of the first;
 - both case sets are frozen, a judge arm is read per criterion, and no judge profile is recorded;
 - the summary a live run writes carries every row, arm and left-out round, and its cap is split by planned calls.
@@ -29,6 +30,7 @@ from packages.evals.tests.fixtures.writer_cases.writer_calibration import (
     REPORT_DOCS,
     Calibration,
     absolute_cases,
+    items_left_out,
     calibration,
     pair_cases,
     arm_caps,
@@ -84,12 +86,18 @@ def test_every_page_is_a_replay_at_revisions_0_1_or_2_paired_with_its_own_rounds
     assert sum(1 for page in dry.found if page.run.startswith("prototype5/")) == 21
 
 
-def test_each_page_gives_seven_cases_on_the_gates_criteria_labelled_by_the_opus_scores(dry: Calibration) -> None:
+def test_each_page_gives_six_cases_on_the_gates_criteria_labelled_by_the_opus_scores(dry: Calibration) -> None:
     rubric = writer_scoring_rubric()
+    # Every recorded review scores item 1 as "First screen", its name before the 2026-12-10 promotion renamed it "Most
+    # important takeaway". A recorded score keeps the definition it was given under, so item 1 is no case of the gate's
+    # criterion: it is left out by name, and items 2 to 7 are the cases.
+    (left,) = items_left_out(dry.found)
+    assert (left.n, left.name, left.pages) == (1, "First screen", len(dry.found))
+    assert rubric[0].name == "report_writer.most_important_takeaway"
     cases = absolute_cases(dry.found)
-    assert len(cases) == 7 * len(dry.found)
+    assert len(cases) == 6 * len(dry.found)
     for index, case in enumerate(cases):
-        page, item = dry.found[index // 7], index % 7
+        page, item = dry.found[index // 6], index % 6 + 1
         scored = sorted(page.review["items"], key=lambda each: each["n"])[item]
         assert case.criterion == rubric[item]
         assert case.expected == {2: 5, 1: 3, 0: 1}[scored["score"]]
@@ -101,7 +109,7 @@ def test_each_page_gives_seven_cases_on_the_gates_criteria_labelled_by_the_opus_
             page.evidence.case_material.strip(),
         )
     # Frozen, each case carries the gate's criterion digest.
-    gate = {dim.name: judge_criterion_digest(dim.name, dim.scale, dim) for dim in rubric}
+    gate = {dim.name: judge_criterion_digest(dim.name, dim.scale, dim) for dim in rubric[1:]}
     frozen = dry.frozen[ABSOLUTE_SET]
     assert len(frozen.cases) == len(cases) and not frozen.skipped
     per_dim = Counter(case.dim for case in frozen.cases)
@@ -155,7 +163,7 @@ def test_both_case_sets_are_frozen_and_listed_by_name(dry: Calibration) -> None:
 
 def test_the_dry_judge_arm_is_read_per_criterion_and_no_profile_is_recorded(dry: Calibration) -> None:
     by_dim = {reading.rubric_dim: reading for reading in dry.readings.readings}
-    assert set(by_dim) == {dim.name for dim in writer_scoring_rubric()} | {preference_rubric().name}
+    assert set(by_dim) == {dim.name for dim in writer_scoring_rubric()[1:]} | {preference_rubric().name}
     assert not dry.readings.unread
     for dim, reading in by_dim.items():
         assert reading.cases == (42 if dim == preference_rubric().name else len(dry.found))
@@ -167,21 +175,25 @@ def test_the_dry_judge_arm_is_read_per_criterion_and_no_profile_is_recorded(dry:
 def test_the_summary_the_live_run_writes_carries_every_arm_row_and_left_out_round(dry: Calibration) -> None:
     summary = json.loads(json.dumps(dry.summary(dry=True)))
     assert summary["case_sets"] == {
-        ABSOLUTE_SET: {"version": 1, "cases": 7 * len(dry.found)},
+        ABSOLUTE_SET: {"version": 1, "cases": 6 * len(dry.found)},
         PAIR_SET: {"version": 1, "cases": 42},
     }
     assert [(arm["case_set"], arm["cases"], arm["trials"], arm["stopped"]) for arm in summary["arms"]] == [
-        (ABSOLUTE_SET, 7 * len(dry.found), 7 * len(dry.found), None),
+        (ABSOLUTE_SET, 6 * len(dry.found), 6 * len(dry.found), None),
         (PAIR_SET, 42, 42, None),
     ]
     rows = summary["agreement_with_the_opus_editor"]
-    assert len(rows) == 8 and {row["judge"] for row in rows} == {DRY_JUDGE}
+    assert len(rows) == 7 and {row["judge"] for row in rows} == {DRY_JUDGE}
     assert len(summary["pages"]) == len(dry.found) and len(summary["left_out"]) == len(_UNREPLAYED)
     lines = summary["readout"].splitlines()
     assert lines[0].startswith("Agreement with the Opus editor")
+    # The item left out is said once, in one line, and the summary carries it.
+    (left,) = items_left_out(dry.found)
+    assert lines.count(left.why) == 1 and left.why.startswith("Item 1, 'First screen', is left out of writer-opus-abs")
+    assert summary["items_left_out"] == [{"n": 1, "name": "First screen", "pages": len(dry.found), "why": left.why}]
     # One table row per reading and per arm, each as wide as its header.
     agreement = [line for line in lines if line.startswith(f"| {DRY_JUDGE} | report_writer.")]
-    assert len(agreement) == 8 and all(line.count("|") == 9 for line in agreement)
+    assert len(agreement) == 7 and all(line.count("|") == 9 for line in agreement)
     assert sum(1 for line in lines if line.startswith(f"| {DRY_JUDGE} | writer-opus-")) == 2
     assert all(f"| {run} round {round_} |" in summary["readout"] for run, round_ in _UNREPLAYED)
     # The anchor a later reread compares with: the pair arm's trials alone, the absolute set's left out, one row per
@@ -198,5 +210,5 @@ def test_the_summary_the_live_run_writes_carries_every_arm_row_and_left_out_roun
 def test_a_live_runs_cap_is_split_by_the_calls_each_arm_plans(dry: Calibration) -> None:
     caps = arm_caps(dry.frozen, ["one", "two"], 10.0)
     assert sum(caps.values()) == pytest.approx(5.0)
-    # 196 absolute calls against 42 pair calls that read two pages each.
-    assert caps[ABSOLUTE_SET] / caps[PAIR_SET] == pytest.approx(7 * len(dry.found) / (2 * 42))
+    # 168 absolute calls against 42 pair calls that read two pages each.
+    assert caps[ABSOLUTE_SET] / caps[PAIR_SET] == pytest.approx(6 * len(dry.found) / (2 * 42))

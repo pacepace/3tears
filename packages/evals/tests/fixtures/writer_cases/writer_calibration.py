@@ -11,7 +11,9 @@ review of each round's page. This script turns those reviews into judge-kind cas
    (recording, round). The replay's open findings must match that review's, or the page is left out.
 3. **Absolute cases.** One :class:`~threetears.evals.kernel.AuthoredJudgeCase` per page and rubric item, on the
    gate's own criterion (``writer_scoring_rubric()[i]``, verbatim), its verdict the Opus score mapped 2 → 5, 1 → 3,
-   0 → 1, its note Opus's reason.
+   0 → 1, its note Opus's reason. A recorded score keeps the definition it was given under, so an item whose recorded
+   name the shipped rubric does not hold (item 1, "First screen", renamed by the 2026-12-10 promotion) is no case of
+   the gate's criterion: it is left out, and the readout says so in one line (:func:`items_left_out`).
 4. **Pair cases.** Every two rounds of one recording, in both orders, on ``preference_rubric()``. The verdict comes
    from the Opus totals, Δ = total(B) − total(A): +2 or more → 5, +1 → 4, 0 → 3, −1 → 2, −2 or less → 1.
 5. **Freeze** both into one judge template, as the case sets ``writer-opus-abs`` and ``writer-opus-pair``.
@@ -42,6 +44,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -176,6 +179,28 @@ class LeftOut:
     why: str
 
 
+@dataclass(frozen=True)
+class ItemLeftOut:
+    """A rubric item the recorded reviews score under a name the shipped rubric does not hold, and so no case.
+
+    :ivar n: The item's number in the recorded reviews.
+    :ivar name: Its name there.
+    :ivar pages: How many pages' reviews score it.
+    """
+
+    n: int
+    name: str
+    pages: int
+
+    @property
+    def why(self) -> str:
+        """The readout's line for it."""
+        return (
+            f"Item {self.n}, {self.name!r}, is left out of {ABSOLUTE_SET} on {self.pages} pages: the shipped rubric "
+            "holds no item of that name, and a recorded score keeps the definition it was given under."
+        )
+
+
 def recordings() -> list[Path]:
     """Every recorded run of :data:`PROTOTYPES`, in order."""
     return [path.parent for name in PROTOTYPES for path in sorted((REPORT_DOCS / name).glob(f"*/{REPLAY}"))]
@@ -274,13 +299,16 @@ def absolute_cases(found: Sequence[Page]) -> list[AuthoredJudgeCase]:
     :return: The cases, page by page, in the rubric's order.
     """
     rubric = writer_scoring_rubric()
+    held = {dim.name for dim in rubric}
     cases: list[AuthoredJudgeCase] = []
     for page in found:
         items = sorted(page.review["items"], key=lambda item: int(item["n"]))
         if len(items) != len(rubric):
             raise ValueError(f"{page.run} round {page.round}'s review scores {len(items)} items, not {len(rubric)}")
         for dim, item in zip(rubric, items, strict=True):
-            if dim.name != f"{WRITER_KIND}.{str(item['name']).lower().replace(' ', '_')}":
+            if _dim_name(item) not in held:
+                continue  # an item the shipped rubric does not hold (items_left_out says which)
+            if dim.name != _dim_name(item):
                 raise ValueError(
                     f"{page.run} round {page.round}'s item {item['n']} is {item['name']!r}, not {dim.name}"
                 )
@@ -296,6 +324,27 @@ def absolute_cases(found: Sequence[Page]) -> list[AuthoredJudgeCase]:
                 )
             )
     return cases
+
+
+def _dim_name(item: dict[str, Any]) -> str:
+    """The scoring rubric's dimension a recorded review item names."""
+    return f"{WRITER_KIND}.{str(item['name']).lower().replace(' ', '_')}"
+
+
+def items_left_out(found: Sequence[Page]) -> list[ItemLeftOut]:
+    """Each item the pages' reviews score under a name the shipped rubric does not hold, with how many pages score it.
+
+    :param found: The pages.
+    :return: One per item number and recorded name, in item order.
+    """
+    held = {dim.name for dim in writer_scoring_rubric()}
+    counted = Counter(
+        (int(item["n"]), str(item["name"]))
+        for page in found
+        for item in page.review["items"]
+        if _dim_name(item) not in held
+    )
+    return [ItemLeftOut(n, name, pages) for (n, name), pages in sorted(counted.items())]
 
 
 def preferred(delta: int) -> int:
@@ -542,11 +591,19 @@ def _cell(value: Any) -> str:
     return str(value)
 
 
-def readout(rows: Sequence[dict[str, Any]], arms: Sequence[Arm], left: Sequence[LeftOut]) -> Iterator[str]:
-    """The printed readout: agreement with the Opus editor per judge and criterion, each arm's trials, then every
-    round left out."""
+def readout(
+    rows: Sequence[dict[str, Any]],
+    arms: Sequence[Arm],
+    left: Sequence[LeftOut],
+    items: Sequence[ItemLeftOut] = (),
+) -> Iterator[str]:
+    """The printed readout: agreement with the Opus editor per judge and criterion, a line for each rubric item left
+    out, each arm's trials, then every round left out."""
     yield "Agreement with the Opus editor (an agent's labels; no judge profile is recorded from them)."
     yield ""
+    for item in items:
+        yield item.why
+        yield ""
     yield "| Judge | Criterion | Cases | Parse rate | κ | Weighted κ | Weighted κ bounds | Self κ |"
     yield "|---|---|---|---|---|---|---|---|"
     for row in rows:
@@ -597,6 +654,10 @@ class Calibration:
             "read_at": _iso(self.read_at),
             "pages": [{"run": p.run, "round": p.round, "total": p.total, "author": p.author} for p in self.found],
             "left_out": [{"run": out.run, "round": out.round, "why": out.why} for out in self.left],
+            "items_left_out": [
+                {"n": item.n, "name": item.name, "pages": item.pages, "why": item.why}
+                for item in items_left_out(self.found)
+            ],
             "case_sets": {
                 name: {"version": report.case_set.version if report.case_set else None, "cases": len(report.cases)}
                 for name, report in self.frozen.items()
@@ -607,7 +668,7 @@ class Calibration:
             ],
             "agreement_with_the_opus_editor": rows,
             "anchor": anchor_rows(self.results, self.frozen[PAIR_SET], self.found),
-            "readout": "\n".join(readout(rows, self.arms, self.left)),
+            "readout": "\n".join(readout(rows, self.arms, self.left, items_left_out(self.found))),
         }
 
 

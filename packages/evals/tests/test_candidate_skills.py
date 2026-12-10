@@ -1,21 +1,21 @@
-"""Candidate skills: whole skills under ``tests/fixtures/writer_cases/candidates/``, each run by the acceptance script's
-``--candidate-skill`` door against the shipped skill.
+"""Candidate skills: whole skill directories, each run by the acceptance script's ``--candidate-skill`` door against
+the shipped skill. Each test builds its candidate from the shipped skill's files in a temporary directory, so no
+checked-in copy drifts as the shipped skill moves; a promoted candidate's record is ``PROMOTIONS.toml``.
 
-Mutations that turn this file red: a candidate directory missing a file of the shipped skill, or holding one it does
-not; the door accepting such a directory, both ``--variant`` and ``--candidate-skill``, a directory named for the
-control, or the shipped skill byte for byte; ``headline-answers`` changing a file its README does not name, or its
-README's diff or digests drifting from the files; a candidate's arm not named for its directory, or the record not
-naming it by its skill digest; the criterion asking a candidate skill to read worse; with two editors, bounces left
-uncompared, an editor's own reading (must-fix findings open, report finished) deciding, the read's keep standing in for
-the readings it folds in, or the preference over the pairs both finished deciding the gate, or printed without its
-pair count (a disclosure since the owner's ruling of 2026-11-09); a live run's refusal coming after
-its directory is made; the shipped skill as its own candidate reading anything but cannot tell apart.
+Mutations that turn this file red: the door accepting a directory missing a file of the shipped skill or holding one
+it does not, both ``--variant`` and ``--candidate-skill``, a directory named for the control, or the shipped skill byte
+for byte; the files a candidate changes not read as the ones differing, or a changed editor refused; a candidate's arm
+not named for its directory, or the record not naming it by its skill digest; a dry editor naming an item as the
+shipped text does where the arm's own editor names it otherwise; the criterion asking a candidate skill to read worse;
+with two editors, bounces left uncompared, an editor's own reading (must-fix findings open, report finished) deciding,
+the read's keep standing in for the readings it folds in, or the preference over the pairs both finished deciding the
+gate, or printed without its pair count (a disclosure since the owner's ruling of 2026-11-09); a live run's refusal
+coming after its directory is made; the shipped skill as its own candidate reading anything but cannot tell apart.
 """
 
 from __future__ import annotations
 
 import asyncio
-import difflib
 import json
 import re
 from collections.abc import Iterator
@@ -47,29 +47,15 @@ from threetears.evals.ops.report_writer.writer_contract import BOUNCES_MEASURE, 
 from threetears.evals.schema.turns import TurnText
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion
 
-#: Where the candidate skills sit.
-CANDIDATES: Final = Path(__file__).resolve().parent / "fixtures" / "writer_cases" / "candidates"
+#: The candidate the mechanism tests run: its role file gains a line, and its editor names item 1 by the name it had
+#: before the 2026-12-10 promotion, so its editor's text and every review it asks for differ from the shipped ones.
+RENAMED: Final = "renamed-first-item"
 
-#: The first candidate: the editor's rubric carrying the owner's 2026-11-06 reading.
-HEADLINE_ANSWERS: Final = CANDIDATES / "headline-answers"
+#: The line the candidate's role file gains.
+_ANALYST_LINE = "Candidate rule: lead with the arm a reader would ship."
 
-#: The candidate whose editor renames rubric item 1 ("Most important takeaway", owner 2026-12-10).
-MOST_IMPORTANT_TAKEAWAY: Final = CANDIDATES / "most-important-takeaway"
-
-#: Every file ``headline-answers`` changes: its README names each; every other file is the shipped skill's.
-HEADLINE_ANSWERS_CHANGES: Final = [
-    "README.md",
-    "SKILL.md",
-    "editor.md",
-    "exemplars/kairo-round2.md",
-    "exemplars/r1-model-selection.md",
-    "exemplars/r2-config-sweep.md",
-    "exemplars/r3-classifier.md",
-    "exemplars/r4-tradeoff.md",
-    "principles.md",
-    "stories.md",
-    "writing.md",
-]
+#: The files the candidate changes, as ``files_differing`` lists them.
+RENAMED_CHANGES: Final = ["README.md", "SKILL.md", "editor.md"]
 
 #: The variables a live run reads its keys from: a dry run reads neither.
 KEYS: Final = ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
@@ -105,50 +91,31 @@ def like_against_like(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tupl
         )
 
 
-def _readme_section(heading: str) -> str:
-    readme = (HEADLINE_ANSWERS / "README.md").read_text(encoding="utf-8")
-    return readme.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+def _renamed(directory: Path) -> Path:
+    """A candidate in ``directory`` (named :data:`RENAMED`): the shipped skill with a line added to ``SKILL.md`` and
+    rubric item 1 renamed in ``editor.md``."""
+    candidate = _shipped_copy(directory / RENAMED)
+    (candidate / "README.md").write_text("A candidate built for the mechanism tests.\n", encoding="utf-8")
+    role = candidate / "SKILL.md"
+    role.write_text(f"{role.read_text(encoding='utf-8')}\n{_ANALYST_LINE}\n", encoding="utf-8")
+    editor = candidate / "editor.md"
+    shipped_first = f"1. **{editor_rubric(load_skill().editor().text).items[0].name}.**"
+    text = editor.read_text(encoding="utf-8")
+    assert text.count(shipped_first) == 1
+    editor.write_text(text.replace(shipped_first, "1. **First screen.**"), encoding="utf-8")
+    return candidate
 
 
-def test_every_candidate_holds_the_shipped_skills_file_set() -> None:
+def test_a_candidate_differs_in_the_files_it_changes_and_the_door_allows_its_own_editor(tmp_path: Path) -> None:
     shipped = load_skill()
-    found = sorted(path for path in CANDIDATES.iterdir() if path.is_dir())
-    assert HEADLINE_ANSWERS in found
-    for directory in found:
-        assert candidate_files(directory) == set(shipped.files), directory.name
-        assert set(read_candidate_skill(directory, shipped).files) == set(shipped.files), directory.name
-
-
-def test_headline_answers_differs_only_in_the_files_its_readme_names() -> None:
-    shipped, candidate = load_skill(), AnalystSkill.at(HEADLINE_ANSWERS)
-    named = re.findall(r"^\| `([^`]+)` \|", _readme_section("Files changed"), re.M)
-    assert sorted(named) == files_differing(shipped, candidate) == HEADLINE_ANSWERS_CHANGES
+    directory = _renamed(tmp_path)
+    candidate = read_candidate_skill(directory, shipped)
+    assert candidate_files(directory) == set(shipped.files) == set(candidate.files)
+    assert files_differing(shipped, candidate) == RENAMED_CHANGES
     # Both texts a session reads changed; the editor is no longer the control's instrument, and the door allows it.
     assert candidate.analyst().digest != shipped.analyst().digest
     assert candidate.editor().digest != shipped.editor().digest
-    refuse_unlike_editors(shipped, candidate, candidate_variant(HEADLINE_ANSWERS, shipped))
-
-
-def test_the_readmes_diff_and_digests_are_the_files_own() -> None:
-    shipped, candidate = load_skill(), AnalystSkill.at(HEADLINE_ANSWERS)
-    (pasted,) = re.findall(r"```diff\n(.*?)```", _readme_section("The diff"), re.S)
-    diff = "".join(
-        "".join(
-            difflib.unified_diff(
-                shipped.files[name].splitlines(keepends=True),
-                candidate.files[name].splitlines(keepends=True),
-                f"a/{name}",
-                f"b/{name}",
-            )
-        )
-        for name in HEADLINE_ANSWERS_CHANGES
-        if name != "README.md"
-    )
-    assert [line.rstrip() for line in pasted.splitlines()] == [line.rstrip() for line in diff.splitlines()]
-    digests = _readme_section("Digests")
-    assert f"| shipped | `{shipped.digest}` | `{shipped.analyst().digest}` | `{shipped.editor().digest}` |" in digests
-    assert f"| headline-answers | printed by the run | `{candidate.analyst().digest}` | " in digests
-    assert f"`{candidate.editor().digest}` |" in digests
+    refuse_unlike_editors(shipped, candidate, candidate_variant(directory, shipped))
 
 
 def test_the_door_refuses_by_name_a_directory_missing_a_file_or_holding_an_extra_one(tmp_path: Path) -> None:
@@ -172,7 +139,7 @@ def test_the_door_refuses_the_shipped_skill_itself_a_control_name_and_two_candid
     with pytest.raises(SystemExit, match="not named 'shipped'"):
         candidate_variant(named)
     with pytest.raises(SystemExit):
-        writer_acceptance.main(["--dry", "--variant", "hollow", "--candidate-skill", str(HEADLINE_ANSWERS)])
+        writer_acceptance.main(["--dry", "--variant", "hollow", "--candidate-skill", str(_renamed(tmp_path))])
     with pytest.raises(SystemExit, match="not both"):
         asyncio.run(
             acceptance(dry=True, cases_dir=None, cap_usd=DRY_CAP_USD, out=None, variant="hollow", candidate_skill=named)
@@ -198,27 +165,25 @@ def test_the_shipped_skill_as_its_own_candidate_reads_not_separated(
     assert "PASS means the fixed judge prefers" not in text and "| Analyst rounds |" not in text
 
 
-def test_headline_answers_runs_dry_and_the_record_names_it_by_its_digest(
+def test_a_candidate_runs_dry_and_the_record_names_it_by_its_digest(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     attempts = _offline(monkeypatch)
-    out = tmp_path / "out"
-    assert writer_acceptance.main(["--dry", "--candidate-skill", str(HEADLINE_ANSWERS), "--out", str(out)]) == 0
+    directory, out = _renamed(tmp_path), tmp_path / "out"
+    assert writer_acceptance.main(["--dry", "--candidate-skill", str(directory), "--out", str(out)]) == 0
     printed = capsys.readouterr().out
     assert_no_connects(attempts)
-    digest = AnalystSkill.at(HEADLINE_ANSWERS).digest
+    digest = AnalystSkill.at(directory).digest
     record = json.loads((out / "acceptance.json").read_text(encoding="utf-8"))
-    assert record["variant"] == "headline-answers"
-    assert record["candidate_skill"] == {
-        "directory": "headline-answers",
-        "path": str(HEADLINE_ANSWERS),
-        "digest": digest,
-    }
-    assert record["skills"] == {SHIPPED: load_skill().digest, "headline-answers": digest}
+    assert record["variant"] == RENAMED
+    assert record["candidate_skill"] == {"directory": RENAMED, "path": str(directory), "digest": digest}
+    assert record["skills"] == {SHIPPED: load_skill().digest, RENAMED: digest}
     assert record["readout"] == printed.rstrip("\n")
-    assert f"| headline-answers | candidate | {digest[:12]} | {', '.join(HEADLINE_ANSWERS_CHANGES)} | " in printed
+    assert f"| {RENAMED} | candidate | {digest[:12]} | {', '.join(RENAMED_CHANGES)} | " in printed
+    # Its editor renames an item, and every case still has both pages: each arm's dry editor answers in its own names.
+    assert f"| both arms stored a page on every case | {SHIPPED} 7 of 7; {RENAMED} 7 of 7 | yes |" in printed
     assert (
-        "The headline-answers arm's editor.md differs from the control's, so with two editors a keep may be an "
+        f"The {RENAMED} arm's editor.md differs from the control's, so with two editors a keep may be an "
         "instrument difference rather than a verdict on the writing." in printed
     )
     # Two editors: bounces, counted before any editor sees a page, are compared; each editor's own readings are not,
@@ -245,10 +210,10 @@ def test_headline_answers_runs_dry_and_the_record_names_it_by_its_digest(
     )
     assert "7 of 7 pairs had both pages stored finished." in after
     assert "| Arm | Bounces | Analyst rounds | Reports |" in after
-    assert f"| {SHIPPED} | 0 | 7 | 7 |" in after and "| headline-answers | 0 | 7 | 7 |" in after
-    assert "Bounces for headline-answers: cannot tell apart, read beside each arm's analyst rounds" in after
+    assert f"| {SHIPPED} | 0 | 7 | 7 |" in after and f"| {RENAMED} | 0 | 7 | 7 |" in after
+    assert f"Bounces for {RENAMED}: cannot tell apart, read beside each arm's analyst rounds" in after
     # Each arm's recordings are keyed by its own skill digest.
-    assert f"recordings/headline-answers-{digest[:12]}-" in printed
+    assert f"recordings/{RENAMED}-{digest[:12]}-" in printed
     assert f"recordings/{SHIPPED}-{load_skill().digest[:12]}-" in printed
     assert re.search(r"^(PASS|FAIL): ", printed, re.M)
 
@@ -366,13 +331,13 @@ def test_a_live_run_is_refused_by_name_before_its_directory_is_made(
     assert not out.exists()
 
 
-def test_a_dry_editor_names_each_item_as_its_arms_own_editor_text_does() -> None:
+def test_a_dry_editor_names_each_item_as_its_arms_own_editor_text_does(tmp_path: Path) -> None:
     """An arm whose editor renames an item is scripted with its own names, or the loop refuses every review."""
-    skill = AnalystSkill.at(MOST_IMPORTANT_TAKEAWAY)
+    skill = AnalystSkill.at(_renamed(tmp_path))
     sessions = writer_acceptance.dry_sessions({"headline": "a takeaway"}, model="writer", skill=skill)
     (block,) = sessions["editor-1"][0].content
     assert isinstance(block, TurnText)
     review = json.loads(block.text.split("```json\n", 1)[1].split("\n```", 1)[0])
     names = [item["name"] for item in review["items"]]
     assert names == [item.name for item in editor_rubric(skill.editor().text).items]
-    assert names[0] == "Most important takeaway"
+    assert names[0] == "First screen" != editor_rubric(load_skill().editor().text).items[0].name
