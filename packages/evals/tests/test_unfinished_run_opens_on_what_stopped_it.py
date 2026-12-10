@@ -583,6 +583,9 @@ def _listed_then_finished(host: EvalHost, campaign_id: str, analysis_id: str | N
 
     listed = line()
     assert listed.report is not None and listed.report_state == "written"
+    # While the run stands unfinished, the page it is served says what stopped it, and nothing has moved.
+    served = campaign_report(host, campaign_id, TOYHOST_SCOPE).doc_page
+    assert served is not None and served.stopped and served.moved == ""
     assert f" was cancelled{NO_VERDICT}{REASON_SAID}" in listed.report.headline
     assert listed.outcome_short == "Did not finish"
     assert listed.verdict_short is not None and listed.verdict_short.removeprefix("Draft: ") == "No call"
@@ -595,3 +598,22 @@ def _listed_then_finished(host: EvalHost, campaign_id: str, analysis_id: str | N
     assert finished.report.why_regenerate is not None and "has since finished" in finished.report.why_regenerate
     assert finished.report.headline.startswith("Needs regeneration: ")
     assert "was cancelled" not in finished.report.headline
+
+    # The page it is served says so too, off the same check, right after what stopped the run, in every form.
+    report = campaign_report(host, campaign_id, TOYHOST_SCOPE)
+    page = report.doc_page
+    assert page is not None
+    assert (
+        page.moved == "Written before 1 of its runs finished; regenerate the report to read the campaign as it stands."
+    )
+    markdown = campaign_report_markdown(report).splitlines()
+    said = markdown.index(f"**{page.moved}**")
+    stopped = next(i for i, text in enumerate(markdown) if " was cancelled" in text)
+    assert stopped < said < next(i for i, text in enumerate(markdown) if text.startswith("# "))
+    text = doc_page_text(page).splitlines()
+    stopped = next(i for i, t in enumerate(text) if " was cancelled" in t)
+    assert stopped < text.index(page.moved) < next(i for i, t in enumerate(text) if t.startswith("# "))
+    page_html = doc_page_html(page)
+    callout = page_html.index('<p class="callout warn" data-part="moved">')
+    assert page_html.index('data-part="stopped"') < callout < page_html.index('class="bluf"')
+    assert page_html[callout:].startswith(f'<p class="callout warn" data-part="moved">{html.escape(page.moved)}</p>')

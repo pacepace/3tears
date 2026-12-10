@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: an analyst's page over evidence that has since moved says so
+
+**Fixed:** the analyst's page a campaign is served (`campaign_report`, `report_read`) no longer reads as the
+campaign's current takeaway once its evidence has moved since the report was written. Where the campaign holds other
+runs than the report read, or a run it read unfinished has since finished, been archived or left the campaign, the
+page opens with one line under its masthead, after what stopped a run and before a draft's line, in HTML
+(`<p class="callout warn" data-part="moved">`), Markdown and text alike, every count from the data: `Written before 1
+of its runs finished; regenerate the report to read the campaign as it stands.` One check decides it
+(`threetears.evals.analysis.evidence_moved`), and the campaign listing's `why_regenerate` reads the same one, its
+words unchanged. A report over the campaign's current evidence, the code-only page, and a version read by its id
+(`report_doc_id`) are as they were.
+
+**Hosts:** the served page of a campaign whose evidence moved since its report gains that first line (a rendered-page
+change; a host pinning page strings or the HTML's first callouts sees it). `ReportDocument.needs_regeneration` and the
+JSON form are unchanged.
+
 ### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
 
 **Fixed:** a reading every arm ties on is never a campaign's lead nor an aspect's verdict line's, and is not named
