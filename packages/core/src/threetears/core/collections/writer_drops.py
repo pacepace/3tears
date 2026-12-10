@@ -120,6 +120,19 @@ shape, one mechanism, and less code than a second path beside it would be. Its b
   grows by one commit's rows a write until the copy catches up or the process restarts (a restart starts a new object,
   whose scopes wait for the takeover head: the readiness skip). That is a stalled follower, which the copy's own lag
   measures say; the note's size is a gauge here (``threetears_writer_drops_noted_rows``, by table) so it is seen.
+- **The result's bound** (reports' first LSF pull of a large state, 2026-12-09: ``ResultFileTooBigError: table
+  'kept_index' needs 1147872 bytes, more than one piece of 1048576 bytes``, on every retry). The job's result is
+  written in pieces of 1 MiB; one table that passes a piece it is the only file of grows the piece, by the mechanism a
+  copy's apply jobs use (``SharedArrowPool.run(result_grow_to=)``), up to what the decision states
+  (:attr:`WriterDecision.most_bytes`). The product states it from its own write: the most rows one write of the table
+  holds times its remembered bytes a row (reports: one remembered row a long row written, at most one load's 720,000
+  rows). The built-in decision remembers one row a unit and states 1 MiB (``_BUILT_IN_MOST_BYTES``). A stated bound
+  past a quarter of the pool's store (``shared_arrow.result_grow_to``: 2 GiB of reports' 8 GiB) is refused by
+  :meth:`WriterDrops.name` before the job runs, saying how to fix it; a table past its stated bound fails the write,
+  naming the bound. **Memory** (pods have no scratch disk: every result is shared memory): a grown table holds what it
+  needs and an eighth more, from the job's end for as long as the note keeps its commit (until the copy's mark passes
+  the commit's token: in steady running one or two commits), and each later decision of the table before then is
+  handed a copy of it (``tables=``: a hand-off written by the serving process, freed when that job ends).
 - **Page writes as well as file loads.** :meth:`WriterDrops.name` takes the write's rows as Arrow, whatever wrote
   them: a load of an export's files (``LoadDelta(copy_only_prefixes=)``) or a page's transaction
   (``CallerTransaction.record_copy_only_prefixes``); its commit then notes it the same way.
@@ -156,7 +169,7 @@ try:
     )
     from threetears.core.collections.keep_units import held_units_of, held_units_schema, units_let_go
     from threetears.core.collections.shared_copy import keyed_version_prefix_rows, recorded_rule
-    from threetears.core.shared_arrow import version_files
+    from threetears.core.shared_arrow import ResultFileTooBigError, result_grow_to, version_files
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the arrow extra is optional; every call refuses without it, saying so
@@ -164,10 +177,9 @@ except ImportError:  # NOSILENT: the arrow extra is optional; every call refuses
 
 if TYPE_CHECKING:
     from threetears.core.collections.keyed_parts import PrefixRows
-    from threetears.core.collections.moved_keys import JobPool
     from threetears.core.collections.moved_rows import CopyAt
     from threetears.core.collections.schema_backed import TableSchema
-    from threetears.core.shared_arrow import JobContext, VersionFile
+    from threetears.core.shared_arrow import JobContext, SharedArrowPool, VersionFile
 
 __all__ = [
     "Decided",
@@ -195,8 +207,15 @@ _KEPT: Final = "kept_"
 _UNITS: Final = "units"
 #: the result's tables: the units let go, and each remembered table (``kept_<name>``)
 _DROPS: Final = "drops"
-#: a result piece's bytes: a load's units and its drops are a few rows a group
+#: a result piece's bytes, reserved for every decision's job: a load's units and its drops are a few rows a group. A
+#: table of the result past it grows its piece, up to the decision's own stated bound (:attr:`WriterDecision.most_bytes`)
 _RESULT_PIECE_BYTES: Final = 1 << 20
+
+#: the built-in decision's stated bound on one table of its result (:attr:`WriterDecision.most_bytes`): its one
+#: remembered table is the load's held units, one row a unit (for reports' county projections, a race's run), and its
+#: drops are fewer. A 40-run backfill of the largest state's every race is about 50 KB (reports' order 1b diagnosis,
+#: 2026-12-09), so 1 MiB is twenty times that: no growth, as before
+_BUILT_IN_MOST_BYTES: Final = _RESULT_PIECE_BYTES
 
 _SKIPPED = gauge(
     "threetears_keep_units_scope_skipped",
@@ -368,12 +387,19 @@ class WriterDecision:
         identifier), each with its declared Arrow schema (``pyarrow.Schema``): every table the job remembers is cast to
         it in the worker, and a name not declared is refused
     :ivar arguments: small plain values the job is handed (pickled): a rule, a table's name
+    :ivar most_bytes: the most bytes one table of the job's result (its drops, or one remembered table) may take, as
+        the product bounds it from its own write (the most rows one write of the table holds, times its remembered
+        bytes a row): the module's "The result's bound". The job's result piece is reserved at 1 MiB and grows only
+        for a table that needs it, up to this. A table past it fails the write, naming this bound; a bound past a
+        quarter of the pool's store is refused by :meth:`WriterDrops.name` before the job runs. 1 MiB (no growth)
+        unless stated
     """
 
     job: Callable[[Deciding], Decided]
     unit: tuple[str, ...]
     remembered: Mapping[str, Any]
     arguments: tuple[Any, ...] = ()
+    most_bytes: int = _RESULT_PIECE_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -465,8 +491,9 @@ class WriterDrops:
     :param schema: the table's schema: it declares its state scope, and its rule (``delta_keep_units``) unless a
         decision is handed
     :ptype schema: TableSchema
-    :param pool: the pod's worker pool (``ComputeWorkers.pool``), over the copy's store
-    :ptype pool: JobPool
+    :param pool: the pod's worker pool (``ComputeWorkers.pool``), over the copy's store: its store's bound
+        (``SharedArrowPool.max_bytes``) bounds what a decision's result may grow to
+    :ptype pool: SharedArrowPool
     :param head: the change log's head for the table, read from NATS (the writer's generation source): read once, the
         takeover head
     :ptype head: LogHead
@@ -475,11 +502,11 @@ class WriterDrops:
     :ptype decision: WriterDecision | None
     :raises ValueError: for a table declaring no rule as data and handed no decision, or both; for no state scope; for
         a decision whose unit is not a leading slice of the key holding the scope column, whose job is not a module
-        function, or whose remembered names are not identifiers
+        function, whose remembered names are not identifiers, or whose stated bound is not positive
     """
 
     def __init__(
-        self, schema: TableSchema, *, pool: JobPool, head: LogHead, decision: WriterDecision | None = None
+        self, schema: TableSchema, *, pool: SharedArrowPool, head: LogHead, decision: WriterDecision | None = None
     ) -> None:
         if schema.delta_state_scope is None:
             raise ValueError(f"{schema.name}: the writer names drops per scope: the table declares delta_state_scope")
@@ -648,6 +675,9 @@ class WriterDrops:
             wider than the unit replaces part of a unit, whose other rows may still hold it)
         :raises ScopeNotReadyError: when the rows hold a scope :meth:`ready` has not answered
         :raises LookupError: when the copy's version holds no held-units table of the table
+        :raises ValueError: also for a decision stating a result bound (:attr:`WriterDecision.most_bytes`) past what a
+            result may grow to in the pool's store (a quarter of it), before the job runs
+        :raises ResultFileTooBigError: when one table of the job's result passes the decision's stated bound
         """
         _require_arrow()
         if not rows.num_rows:
@@ -668,21 +698,32 @@ class WriterDrops:
                 handed[f"{_NOTE}{at}{_KEPT}{name}"] = table
             kept.append(tuple(sorted(noted.remembered)))
         decision = self._decision
-        done = await self._pool.run(
-            let_go_job,
-            decision.job,
-            decision.arguments,
-            dict(decision.remembered),
-            copy.copy.root,
-            copy.copy.version,
-            self._table,
-            self._unit,
-            self._scope,
-            tuple(kept),
-            read=False,
-            tables=handed,
-            result_pieces=_RESULT_PIECE_BYTES,
-        )
+        grow_to = self._grow_to()
+        try:
+            done = await self._pool.run(
+                let_go_job,
+                decision.job,
+                decision.arguments,
+                dict(decision.remembered),
+                copy.copy.root,
+                copy.copy.version,
+                self._table,
+                self._unit,
+                self._scope,
+                tuple(kept),
+                read=False,
+                tables=handed,
+                result_pieces=_RESULT_PIECE_BYTES,
+                result_grow_to=grow_to,
+            )
+        except ResultFileTooBigError as exc:
+            raise ResultFileTooBigError(
+                f"{self._table}: the writer's decision states at most {decision.most_bytes} bytes a result table "
+                "(WriterDecision.most_bytes: state the product's true bound for one write, or remember less a write), "
+                "and one table of this write's result",
+                exc.needs,
+                exc.bound,
+            ) from exc
         answer: _Answer = done.value
         segment = done.segment
         if segment is None:
@@ -851,6 +892,25 @@ class WriterDrops:
         )
         return table, touched, every_scope
 
+    def _grow_to(self) -> int:
+        """the most one table of the decision's result may grow its piece to: the decision's stated bound, refused
+        here, before any job runs, when it passes what a pool job's result may grow to in the pool's store
+        (``shared_arrow.result_grow_to``: a quarter of it). The module's "The result's bound".
+
+        :raises ValueError: for a stated bound past that
+        """
+        most = self._decision.most_bytes
+        store = self._pool.max_bytes
+        bound = result_grow_to(store, _RESULT_PIECE_BYTES)
+        if most > bound:
+            raise ValueError(
+                f"{self._table}: the writer's decision states {most} bytes a result table (WriterDecision.most_bytes), "
+                f"more than a pool job's result may grow to in this pod's store: {bound} bytes, a quarter of its "
+                f"{store}. To fix: remember less a write (fewer or narrower remembered columns, or a smaller write), or "
+                "give the pod's shared-memory store more room (its maxBytes)"
+            )
+        return max(most, _RESULT_PIECE_BYTES)
+
     def _noting(self, token: str) -> None:
         """refuse a token not of the log; take its incarnation when none is known yet."""
         at = split_generation_token(token)
@@ -885,6 +945,7 @@ def _keep_newest_decision(schema: TableSchema) -> WriterDecision:
         unit=tuple(rule.unit),
         remembered={_UNITS: units},
         arguments=(rule.plain(), KeepNewestUnits.held_name(schema.name)),
+        most_bytes=_BUILT_IN_MOST_BYTES,
     )
 
 
@@ -904,6 +965,10 @@ def _check_decision(schema: TableSchema, decision: WriterDecision) -> None:
     for name in decision.remembered:
         if not name.isidentifier():
             raise ValueError(f"{schema.name}: a decision's remembered table is named by an identifier, not {name!r}")
+    if decision.most_bytes <= 0:
+        raise ValueError(
+            f"{schema.name}: a decision's result bound is a positive count of bytes, not {decision.most_bytes}"
+        )
 
 
 # -- in a worker --------------------------------------------------------------------------------------------------------

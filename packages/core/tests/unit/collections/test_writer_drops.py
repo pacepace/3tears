@@ -47,7 +47,7 @@ from threetears.core.collections.writer_drops import (
     WriterDecision,
     WriterDrops,
 )
-from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore, read_version
+from threetears.core.shared_arrow import Parts, ResultFileTooBigError, SharedArrowPool, SharedArrowStore, read_version
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
 
@@ -1042,6 +1042,72 @@ async def test_a_product_decision_refuses_what_it_cannot_decide(world: _World) -
     stray = NamedDrops((), None, None, None, frozenset(), DropCounts(), remembered={"other": HELD_SCHEMA.empty_table()})
     with pytest.raises(ValueError):
         writer.committed(stray, "inc:4")
+
+
+#: a remembered table of one wide column: a decision's result as large as the test asks
+_WIDE = pa.schema([("text", pa.string())])
+#: each remembered row's text: 1,000 bytes
+_WIDE_ROW = 1_000
+
+
+def _wide(rows: int) -> pa.Table:
+    return pa.table({"text": pa.array([f"{at:08d}".ljust(_WIDE_ROW, "x") for at in range(rows)], pa.string())})
+
+
+def _remembers_wide(deciding: Deciding) -> Decided:
+    """a decision naming nothing and remembering ``rows`` rows of 1,000 bytes (its one argument), counting the rows
+    the note hands it back of earlier writes as its noted units. A module function: a worker runs it."""
+    (rows,) = deciding.arguments
+    noted = sum(table.num_rows for table in deciding.noted("wide"))
+    return Decided(
+        drops=pa.table({"state": pa.array([], pa.string()), "run_id": pa.array([], pa.int64())}),
+        remembered={"wide": _wide(rows)},
+        counts=DropCounts(noted_units=noted),
+    )
+
+
+#: past one 1 MiB piece: 1,500 rows of 1,000 bytes (about 1.5 MB, as reports' first LSF pull of a large state was
+#: 1,147,872 bytes); stated at 4 MiB
+_WIDE_ROWS = 1_500
+WIDE = WriterDecision(
+    job=_remembers_wide, unit=_RUN, remembered={"wide": _WIDE}, arguments=(_WIDE_ROWS,), most_bytes=4 << 20
+)
+
+
+async def test_a_decision_remembering_more_than_a_piece_grows_its_result_to_its_stated_bound(world: _World) -> None:
+    """Flips if a decision's remembered table past one 1 MiB result piece fails the write (``ResultFileTooBigError``,
+    reports' first LSF pull of a large state, 2026-12-09) when the decision states a bound it is within, is read back
+    other than written, or is not handed back whole to the next decision from the note."""
+    await world.apply(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    writer = WriterDrops(PRODUCT_SCHEMA, pool=world.pool, head=_Head("inc:3"), decision=WIDE)
+    named = await _named(writer, world, _A, "inc:3")
+    remembered = named.remembered["wide"]
+    assert remembered.nbytes > 1 << 20, "past one piece"
+    assert remembered.equals(_wide(_WIDE_ROWS))
+    writer.committed(named, "inc:4")
+    again = await _named(writer, world, _B, "inc:3")
+    assert again.counts.noted_units == _WIDE_ROWS, "the noted table handed back whole"
+
+
+async def test_a_decision_result_past_its_stated_bound_or_the_store_is_refused_saying_how_to_fix(world: _World) -> None:
+    """Flips if a result table past the decision's stated bound (1 MiB unstated, as before) does not fail the write
+    naming the bound, or a stated bound past a quarter of the pool's store (1 GiB here: 256 MiB) is not refused before
+    the job runs with what to do about it."""
+    await world.apply(_races(1, "2026-11-03T20:00:00Z", "r", "s"))
+    unstated = replace(WIDE, most_bytes=WriterDecision(job=_remembers_wide, unit=_RUN, remembered={}).most_bytes)
+    for decision in (unstated, replace(WIDE, arguments=(5_000,))):
+        writer = WriterDrops(PRODUCT_SCHEMA, pool=world.pool, head=_Head("inc:3"), decision=decision)
+        with pytest.raises(ResultFileTooBigError, match=r"states at most \d+ bytes a result table .*WriterDecision"):
+            await _named(writer, world, _A, "inc:3")
+    assert world.pool.max_bytes == 1 << 30
+    past = replace(WIDE, most_bytes=(1 << 28) + 1)
+    writer = WriterDrops(PRODUCT_SCHEMA, pool=world.pool, head=_Head("inc:3"), decision=past)
+    jobs = world.pool.jobs
+    with pytest.raises(ValueError, match=r"a quarter of its 1073741824\. To fix: remember less a write"):
+        await _named(writer, world, _A, "inc:3")
+    assert world.pool.jobs == jobs, "refused before the job runs"
+    with pytest.raises(ValueError, match="positive"):
+        WriterDrops(PRODUCT_SCHEMA, pool=world.pool, head=_Head("inc:3"), decision=replace(WIDE, most_bytes=0))
 
 
 def _whole_runs_expected(kept: pa.Table, load: pa.Table) -> set[tuple[Any, ...]]:

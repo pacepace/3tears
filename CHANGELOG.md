@@ -6,6 +6,26 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer's decision states its result's bound, and its result grows to it
+
+**Fixed** (reports' first LSF pull of a large state, 2026-12-09). `WriterDrops.name` ran a decision's job with 1 MiB
+result pieces and no growth, so a decision remembering more (reports' `lsf_projections`: about one row a long row
+written; 1,147,872 bytes for one state's first pull) failed the write with `ResultFileTooBigError` on every retry. Now a
+result table past its piece grows it, by the mechanism a copy's apply jobs use (`SharedArrowPool.run(result_grow_to=)`),
+up to the decision's own stated bound. `threetears.core.collections.writer_drops`:
+
+- `WriterDecision(..., most_bytes=1 MiB)`: the most bytes one table of the job's result may take, as the product
+  bounds it from its own write (the most rows one write holds, times its remembered bytes a row). Unstated, 1 MiB (no
+  growth, as before); the built-in `KeepNewestUnits` decision states 1 MiB.
+- `WriterDrops.name` refuses, before the job runs, a stated bound past what a pool job's result may grow to in the
+  pool's store (`result_grow_to`: a quarter of it), with a `ValueError` saying how to fix it; a result table past its
+  stated bound fails the write with a `ResultFileTooBigError` naming the bound.
+- `WriterDrops(pool=)` is typed `SharedArrowPool` (was `moved_keys.JobPool`): it reads the store's bound from the new
+  `SharedArrowPool.max_bytes`.
+
+**Consumers (reports) must act:** state `most_bytes` on `race_run_decision`'s `WriterDecision`, and type the pool
+handed to `WriterDrops` (`CountyDrops`' `pool`) as `SharedArrowPool`.
+
 ### core: a replica hears an announced record change
 
 **New.** `VersionedAnswers.on_announced(listener) -> remove`: `listener(scope)` is called whenever the scope's
