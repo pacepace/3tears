@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the keeper's margin check reads only the marks its batch needs
+
+**Fixed** (cobalt dev, 2026-12-10: the hub's serving loop stalled 0.05 to 0.08 s once a minute while the scrub caught
+up, the stacks at `_check_margins`). Each scrub pass read every keeper mark of the log (600 and more, one every 30 s
+across the log's window) and built, for each of up to 1,000 records, a list over all of them: about 600,000 comparisons
+a pass on the loop, growing with the window. It now reads the newest mark before the batch and the marks inside it, both
+by the marks' position index (`(log_incarnation, seq)`), and finds each record's mark by bisect. Every record is judged
+against exactly the mark and floor it was before. A 1,000-record batch on a 600-mark log reads 11 marks in place of 600.
+
+**Changed.** `LogKeeper.check_margins` (was `_check_margins`) and `LogKeeper.marks_around` are public, as the keeper's
+other mark reads are; `LogKeeper.marks_past` takes `below=` (a position the marks are before) and `anchored=` (the newest
+mark at or before the floor too, first). Calls without them read as before.
+
 ### core: the keeper's scrub judges a record's table by its schema and name
 
 **Fixed** (cobalt dev, 2026-12-10: `aibots_audit.audit_events` reported on every scrub as "a table a restore cannot
