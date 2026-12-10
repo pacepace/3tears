@@ -33,6 +33,7 @@ Contracts held here (``threetears.evals.ops.campaigns_list``, ``CampaignLine``):
 
 from __future__ import annotations
 
+import html
 from collections.abc import Sequence
 from typing import Any
 
@@ -49,7 +50,9 @@ from packages.evals.tests.ops_support import (
 )
 import pytest
 
-from threetears.evals.analysis.service import assemble_campaign_bundle
+from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_report
+from threetears.evals.analysis.report.doc_page.text import doc_page_text
+from threetears.evals.analysis.report.serialize import serialize_report
 from threetears.evals.analysis.campaigns import list_campaigns
 from threetears.evals.analysis.campaign_readings import (
     AspectReading,
@@ -88,6 +91,31 @@ from threetears.evals.analysis.campaign_title import campaign_title
 def _line(lines: list[CampaignLine], campaign_id: str) -> CampaignLine:
     (line,) = [line for line in lines if line.id == campaign_id]
     return line
+
+
+def _opening(host: EvalHost, campaign_id: str) -> tuple[str, str, str, str]:
+    """The campaign's served page (an analyst's) as its markdown, HTML and text forms print it, and its moved line."""
+    page = campaign_report(host, campaign_id, TOYHOST_SCOPE)
+    assert page.doc_page is not None, "a written report is served as the analyst's page"
+    return (
+        serialize_report(page, "markdown"),
+        serialize_report(page, "html", static=True),
+        doc_page_text(page.doc_page),
+        page.doc_page.moved,
+    )
+
+
+def _opens_with(line: str, markdown: str, html_page: str, text: str) -> None:
+    """``line`` is said once in every form, before the headline, and before a draft's line where there is one."""
+    md_lines = markdown.splitlines()
+    assert md_lines.index(f"**{line}**") < next(i for i, said in enumerate(md_lines) if said.startswith("# "))
+    text_lines = text.splitlines()
+    assert text_lines.index(line) < next(i for i, said in enumerate(text_lines) if said.startswith("# "))
+    callout = html_page.index('<p class="callout warn" data-part="moved">')
+    assert html_page.count('data-part="moved"') == 1 and callout < html_page.index('class="bluf"')
+    assert html_page[callout:].startswith(f'<p class="callout warn" data-part="moved">{html.escape(line)}</p>')
+    if 'data-part="draft"' in html_page:
+        assert callout < html_page.index('data-part="draft"'), "what moved is said before a draft's line"
 
 
 def _declared_aspect(campaign: EvalCampaign) -> dict[str, Any]:
@@ -171,6 +199,10 @@ def _written_then_stale(host: EvalHost, campaign_id: str, analysis_id: str | Non
     expected_cost = attempt.token_cost if attempt.unpriced_calls == 0 else None
     assert (line.report.cost_usd, line.report.unpriced_calls) == (expected_cost, attempt.unpriced_calls)
 
+    # Over the campaign's current evidence the served page says nothing of it.
+    markdown, html_page, text, said = _opening(host, campaign_id)
+    assert said == "" and 'data-part="moved"' not in html_page and "Written before" not in markdown + text
+
     stored = host.storage.load_campaign(campaign_id, TOYHOST_SCOPE)
     assert stored is not None
     first = stored.aspects[0]
@@ -179,7 +211,20 @@ def _written_then_stale(host: EvalHost, campaign_id: str, analysis_id: str | Non
     moved = _line(campaigns_list(host, TOYHOST_SCOPE).campaigns, campaign_id)
 
     assert moved.report_state == "needs_regeneration" and moved.report is not None
-    assert moved.report.why_regenerate is not None and "other runs" in moved.report.why_regenerate
+    assert moved.report.why_regenerate == (
+        "the campaign holds other runs than the report was written over; generate it again (analysis_generate)"
+    )
+    # The page the campaign is served says so too, first, in every form, off the same check.
+    markdown, html_page, text, said = _opening(host, campaign_id)
+    assert said == "Written before 1 run left the campaign; regenerate the report to read the campaign as it stands."
+    _opens_with(said, markdown, html_page, text)
+
+    # A run joining it is counted as one that joined.
+    more = first.model_copy(update={"run_ids": [*first.run_ids, "joined-since"]})
+    host.storage.save_campaign(stored.model_copy(update={"aspects": [more, *stored.aspects[1:]]}))
+    assert _opening(host, campaign_id)[3] == (
+        "Written before 1 more run joined the campaign; regenerate the report to read the campaign as it stands."
+    )
 
 
 def test_an_exploratory_campaign_names_the_declared_campaign_holding_its_runs() -> None:

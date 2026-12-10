@@ -23,7 +23,7 @@ this package may not import, so that composition is the host's.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from threetears.evals.analysis.bundle.assemble import CampaignReadStore, assemble_context_bundle
@@ -33,6 +33,7 @@ from threetears.evals.analysis.campaign_bundle import (
     build_campaign_bundle,
 )
 from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.evidence_moved import evidence_moved
 from threetears.evals.analysis.caveats import call_read, disposition_read
 from threetears.evals.schema.reading_states import Maker
 from threetears.evals.analysis.campaigns import campaign_arms_spelled
@@ -1118,7 +1119,10 @@ def campaign_report(
       (``basis="analysis"``, :attr:`~threetears.evals.analysis.report.CampaignReport.doc_page`), read as a stored
       document is, so it degrades rather than refuses
       (:func:`~threetears.evals.analysis.report.doc_page.store.read_report_doc`), its made line at its foot; the campaign's
-      readings and folds are read off that snapshot's bundle, as the JSON form carries them;
+      readings and folds are read off that snapshot's bundle, as the JSON form carries them. Where the campaign's
+      evidence has moved since it was written (other runs, or a run it read unfinished has finished since), the page
+      opens with code's one line saying what moved and to regenerate
+      (:func:`~threetears.evals.analysis.evidence_moved.evidence_moved`, the check the campaign's listing reads too);
     - a retired writer's (``memo``, the memo writer's, or ``plan``, the report planner's): the code-only page with the
       retired writer's line on its first screen
       (:func:`~threetears.evals.analysis.report.campaign.answer_blocks.retired_generation`,
@@ -1160,7 +1164,15 @@ def campaign_report(
             return _stands_in(host, campaign, missing.message, trials=trials, unread_analysis_id=reported.id, lead=lead)
         except RefusedInput as unread:
             return _stands_in(host, campaign, unread.fault, trials=trials, unread_analysis_id=reported.id, lead=lead)
-        return _doc_page(host, campaign, read, analysis_id=reported.id, trials=trials, lead=lead)
+        return _doc_page(
+            host,
+            campaign,
+            read,
+            analysis_id=reported.id,
+            trials=trials,
+            lead=lead,
+            observation_refs=reported.observation_refs,
+        )
     # An analysis that links no report document was written by a retired writer (EvalAnalysis holds exactly one of a
     # memo, a plan and a document), so nothing of what it stored is read: code's page stands in for it.
     line = retired_generation(reported.basis) or NO_LONGER_READS
@@ -1230,6 +1242,7 @@ def _doc_page(
     analysis_id: str | None,
     trials: TrialDetail,
     lead: Sequence[ReportBlock] | None = None,
+    observation_refs: Collection[str] | None = None,
 ) -> CampaignReport:
     """A stored report document's page, its readings and folds off its snapshot's bundle laid out over the campaign as
     that bundle declared it (what the document was written against, which its analysis's ``design_snapshot`` copies);
@@ -1237,9 +1250,20 @@ def _doc_page(
     no longer lays out (a bundle of any shape but this build's among them: it is refused, and regenerated). With
     ``trials="all"`` the folds follow the document, each failed or lost trial's record in them, as the code-only page
     draws them. A caller's ``lead`` shows only on the code-only page standing in: the document's page holds no blocks
-    of its own."""
+    of its own.
+
+    Served as the campaign's report (``observation_refs`` given: the runs its analysis read), the page opens with
+    code's line saying so where the campaign's evidence has moved since
+    (:func:`~threetears.evals.analysis.evidence_moved.evidence_moved`, the check its listing line reads too). A
+    version read by its id is read as it was written, and says nothing of the campaign since. Blocking."""
     try:
-        return _doc_laid_out(campaign, read, analysis_id=analysis_id, trials=trials)
+        return _doc_laid_out(
+            campaign,
+            read,
+            analysis_id=analysis_id,
+            trials=trials,
+            moved=None if observation_refs is None else (host.storage, observation_refs),
+        )
     except RefusedInput as unread:
         if analysis_id is None:
             return _stands_in(
@@ -1249,11 +1273,18 @@ def _doc_page(
 
 
 def _doc_laid_out(
-    campaign: EvalCampaign, read: StoredReportPage, *, analysis_id: str | None, trials: TrialDetail
+    campaign: EvalCampaign,
+    read: StoredReportPage,
+    *,
+    analysis_id: str | None,
+    trials: TrialDetail,
+    moved: tuple[EvalStorage, Collection[str]] | None,
 ) -> CampaignReport:
     """A stored report document's page (:func:`_doc_page`'s), refused where its snapshot holds no bundle or its bundle
     no longer lays out over ``campaign``.
 
+    :param moved: Where the campaign's runs are read and the runs the report's analysis read, for the page served as
+        the campaign's report, which says where its evidence has moved since; None for a version read by its id.
     :raises RefusedInput: The snapshot holds no bundle, or its bundle no longer lays out; the remedy is to regenerate.
     """
     snapshot = read.snapshot
@@ -1272,13 +1303,15 @@ def _doc_laid_out(
         folds_alone=True,
         writer=IN_THE_WRITTEN_REPORT,
     )
+    # Read against the campaign as it stands, never as the bundle declared it.
+    said = evidence_moved(moved[0], moved[1], campaign, bundle).line if moved is not None else ""
     return CampaignReport.model_validate(
         {
             **dict(page),
             "basis": "analysis",
             "analysis_id": analysis_id,
             "blocks": [],
-            "doc_page": read.page,
+            "doc_page": read.page if not said else read.page.model_copy(update={"moved": said}),
             "report_doc": read.summary(),
             "doc_trials": trials == "all",
         }

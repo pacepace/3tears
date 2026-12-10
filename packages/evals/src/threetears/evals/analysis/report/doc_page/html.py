@@ -6,7 +6,9 @@ The page is the kit's, as the retired planned page laid it out,
 with no class, style or script of its own:
 
 - ``.page`` > ``.mast``, the campaign's name its first line; on a page read from evidence of an earlier shape this
-  build reads as stored, code's one line saying so, as a ``.callout`` (``data-part="stored-shape"``), first after the masthead; on a draft, code's one line
+  build reads as stored, code's one line saying so, as a ``.callout`` (``data-part="stored-shape"``), first after the masthead; on the
+  page the campaign is served, where its evidence has moved since the document was written, code's one line saying
+  what moved and to regenerate, as a ``.callout.warn`` (``data-part="moved"``), after what stopped a run; on a draft, code's one line
   saying its editor's review left findings open, as a ``.callout.warn`` (``data-part="draft"``); on a finished page
   with findings open, code's
   one line counting them, as a ``.callout`` (``data-part="open"``) linked to where they are listed; where part of a
@@ -330,6 +332,7 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
         '<article data-page="doc">',
         _masthead(page.masthead, page.title),
         *([f'<p class="callout warn" data-part="stopped">{escape(page.stopped)}</p>'] if page.stopped else []),
+        *([f'<p class="callout warn" data-part="moved">{escape(page.moved)}</p>'] if page.moved else []),
         *([f'<p class="callout warn" data-part="draft">{escape(draft_line(page))}</p>'] if page.draft else []),
         *(
             [f'<p class="callout" data-part="open"><a href="#findings">{escape(opened)}</a></p>']

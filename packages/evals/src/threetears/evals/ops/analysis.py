@@ -52,6 +52,7 @@ from threetears.evals.analysis.analyst.skill import load_skill
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings
 from threetears.evals.analysis.doc_analysis import DocAnalysis, doc_analysis
+from threetears.evals.analysis.evidence_moved import evidence_moved
 from threetears.evals.analysis.generation_tally import GenerationTally
 from threetears.evals.analysis.service import (
     AnalysisGenerationEstimate,
@@ -836,15 +837,6 @@ FINISHED_SINCE = (
 )
 
 
-def _finished_since(host: EvalHost, campaign: EvalCampaign, frozen: CampaignBundle) -> bool:
-    """Whether every run the report's frozen evidence names as unfinished has since completed, been archived or left
-    the campaign: read off the store, one batch read of those runs, and only for a report written over one."""
-    unfinished = {run_id for aspect in frozen.aspects for run_id in aspect.incomplete_runs}
-    held = unfinished & set(campaign.run_ids)
-    runs = host.storage.load_eval_runs(sorted(held), campaign.scope_id) if held else []
-    return not any(run.status != "completed" and not run.archived for run in runs)
-
-
 #: What a listing line says the evidence shows where a run its report was written over did not finish
 #: (:attr:`CampaignLine.outcome_short`): no reading in a few words, since a verdict over such a run is none.
 DID_NOT_FINISH = "Did not finish"
@@ -951,20 +943,6 @@ def _whole_question(question: str) -> str:
 DRAFT_HEADLINE = "Draft: {headline}"
 
 
-def _runs_moved(analysis: EvalAnalysis, campaign: EvalCampaign, frozen: CampaignBundle) -> bool:
-    """Whether the campaign holds other runs than its report was written over.
-
-    The report's ``observation_refs`` are the runs it read: the ones that resolved, not archived. The runs the campaign
-    held then are those and the ones its frozen bundle names as not resolving or archived
-    (``unresolved_run_ids``, ``archived_run_ids``), so a run id that no longer resolves never reads as a move. Compared
-    against what the campaign holds now, off the bundle the line already put back together: no store read. Curating a
-    run in or out since is not a change of what the campaign holds, and does not read as one."""
-    held_then = set(analysis.observation_refs)
-    for aspect in frozen.aspects:
-        held_then |= {*aspect.unresolved_run_ids, *aspect.archived_run_ids}
-    return held_then != set(campaign.run_ids)
-
-
 def _with_report(
     host: EvalHost, line: CampaignLine, analysis: EvalAnalysis, campaign: EvalCampaign, read: _Frozen
 ) -> CampaignLine:
@@ -981,13 +959,19 @@ def _with_report(
     why = listed.needs_regeneration
     if why is None and unread is not None:
         why = f"{NO_LONGER_READS} ({unread})"
-    if why is None and read.bundle is not None and _runs_moved(analysis, campaign, read.bundle):
+    # What moved since the report was written, decided once for the listing and the page alike (evidence_moved).
+    moved = (
+        evidence_moved(host.storage, analysis.observation_refs, campaign, read.bundle)
+        if read.bundle is not None
+        else None
+    )
+    if why is None and moved is not None and moved.runs_moved:
         why = "the campaign holds other runs than the report was written over; generate it again (analysis_generate)"
     # Written over a run that did not finish. While that run still stands unfinished the line says so; once every such
     # run has finished or left the campaign, the report's frozen evidence is no longer the campaign's, and the line
     # says to generate it again, never that a run now finished did not finish.
     stopped = reading.lead is not None and reading.lead.stopped
-    finished_since = stopped and read.bundle is not None and _finished_since(host, campaign, read.bundle)
+    finished_since = stopped and moved is not None and moved.finished_since
     if finished_since:
         if why is None:
             why = FINISHED_SINCE

@@ -907,6 +907,7 @@ Top to bottom, simplest first:
 | Part | Whose | What it says |
 |---|---|---|
 | Masthead | code's | what kind of eval it is, the system under test, its counts and when it ran |
+| Moved line | code's | only where the campaign's evidence has moved since the report was written: what moved and to regenerate |
 | Draft line | code's | on a draft only: that its editor's review left findings open, and how many |
 | Headline, lede, flag | the analyst's | the finding, in a sentence; the flag only for what a reader must know first |
 | Confidence | both | the form in code's words, then each caveat: the analyst's clause for what would make it matter, or code's line that it was checked and cannot change the call |
@@ -927,6 +928,13 @@ needs one), with the price source, the provider that served it and the share of
 calls priced. A partly unpriced arm says how many calls were priced, and never shows a smaller total. Prices are the
 host's ([who sets the prices](cost-and-budgets.md#who-sets-the-prices)). Monthly figures appear only where the
 campaign declares a volume.
+
+**A report over evidence that has since moved says so.** A report reads the evidence frozen when it was written. Once
+the campaign holds other runs, or a run the report read unfinished has finished, the page the campaign is served opens
+with one line under the masthead (after what stopped a run, before a draft's line), every count from the data:
+`Written before 1 of its runs finished; regenerate the report to read the campaign as it stands.`, or `Written before
+3 more runs joined the campaign and 1 run left it; ...`. The campaign's line in `campaigns_list` reads the same check
+for its `why_regenerate`. A version read by its id (`report_read` with `report_doc_id`) reads as it was written.
 
 **A stored report reads as written.** A report is never edited: regenerating writes a new one, and the page shows the
 newest analysis that is not archived. Read later, a stored report degrades rather than refuses: a key that no longer
