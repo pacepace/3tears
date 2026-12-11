@@ -117,6 +117,8 @@ class KeyedCounts:
     :ivar unordered: parts searched that do not say they are in key order, each probed whole by one hash
         (:func:`keyed_rows`' ``by_hash_unordered``); 0 for every other read
     :ivar unordered_rows: the rows of those parts, every one probed
+    :ivar buckets: the minute buckets a read of a copy's record of recent deletes probed
+        (``shared_copy.record_version_entries``); 0 for every other read
     """
 
     parts_mapped: int
@@ -128,6 +130,7 @@ class KeyedCounts:
     probes: int = 0
     unordered: int = 0
     unordered_rows: int = 0
+    buckets: int = 0
 
 
 class MisshapenTableError(PicklesWhole, ValueError):

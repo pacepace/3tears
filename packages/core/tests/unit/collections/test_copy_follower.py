@@ -3887,6 +3887,8 @@ async def test_a_pass_line_splits_its_steps_before_the_stage_and_its_stage_by_so
     assert 0 <= sources["keyed_read"]["seconds"] <= said["seconds"]["stage"] + 0.001
     assert sources["merged_from_files"] == {"rows": 0, "seconds": 0.0}
     assert sources["delta_as_is"] == {"files": 0, "rows": 0, "seconds": 0.0}
+    # a table the copy keeps no record of reads none: the record's entry says so, never left out
+    assert sources["record"] == {"buckets": 0, "probes": 0, "seconds": 0.0}
 
 
 async def test_keys_parked_behind_a_write_are_reported_parked_and_put_back_and_the_pass_says_so_at_info(

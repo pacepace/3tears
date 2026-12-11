@@ -1661,11 +1661,17 @@ def record_version_entries(
     *,
     spelled: Mapping[str, str] = EMPTY,
     files: Mapping[str, VersionFile] | None = None,
+    since: int | None = None,
 ) -> KeyedRows:
     """the entries of a record of recent deletes (``SharedCopyBackend.record_table``) in ``version`` that reach any of
     ``keys`` (a table's keys): each key's own delete, a clear of each of its leading parts and a reset, in every minute
-    bucket the record holds, found by the copy's keyed read (:func:`keyed_version_rows`) of the exact record keys
-    ``copy_key_work.record_probes`` builds. Blocking and CPU: in a query worker (``copy_queries``), the version leased.
+    bucket the record holds from ``since`` on, found by the copy's keyed read (:func:`keyed_version_rows`) of the exact
+    record keys ``copy_key_work.record_probes`` builds. Blocking and CPU: in a query worker (``copy_queries``), the
+    version leased.
+
+    **Only the buckets that can bar the pass** (2026-12-11): an older bucket's entries are all below every stamp the
+    pass's commits wrote, so they turn none of its rows away (``copy_key_work.record_since`` says why); probing every
+    bucket made a pass's cost grow with the record's age, about 20 buckets at the window's full size.
 
     **The buckets are the version's own** (2026-12-05): the record's parts, one a minute bucket, named in the version's
     manifest (``version_files``, read anyway for the read), never the volume listed. A record holding no part answers
@@ -1673,7 +1679,7 @@ def record_version_entries(
 
     **Cost.** ``keys * (width + 1)`` probes a bucket at most (fewer when keys share a leading part), each a binary
     search in its bucket's part: a bucket's part is mapped, never read whole, and no part of the table itself is
-    touched. :attr:`KeyedCounts.probes` counts the probes.
+    touched. :attr:`KeyedCounts.probes` counts the probes, :attr:`KeyedCounts.buckets` the buckets probed.
 
     :param root: the store's directory
     :ptype root: Path | str
@@ -1688,6 +1694,8 @@ def record_version_entries(
     :ptype spelled: Mapping[str, str]
     :param files: the version's files when the caller has read them; None reads them
     :ptype files: Mapping[str, VersionFile] | None
+    :param since: the oldest bucket probed (``copy_key_work.record_since``); None for every bucket
+    :ptype since: int | None
     :return: the entries found (the record's rows), the probes not found, what the read cost
     :rtype: KeyedRows
     :raises LookupError: when the record holds parts and records no rule for them
@@ -1701,11 +1709,13 @@ def record_version_entries(
     _, schema = _keyed_table(root, version, rule, files)
     # a bucket's part is named by its minute's digits (part_name of an int64's text), read back as the value
     buckets = np.array(sorted(int(scope) for scope in map(part_scope, parts) if scope is not None), dtype=np.int64)
+    if since is not None:
+        buckets = buckets[buckets >= since]
     instants = frozenset(column for column, kind in spelled.items() if kind == _INSTANT_CAST)
     canonical = {column: kind for column, kind in spelled.items() if kind != _INSTANT_CAST}
     probes = record_probes(schema, rule.key[2:], keys, buckets, instants, canonical)
     read = keyed_version_rows(root, version, rule, probes, files=files)
-    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows))
+    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows, buckets=len(buckets)))
 
 
 def record_version_above(

@@ -358,6 +358,7 @@ class _Lookup:
     :ivar record: ``table`` is a record of recent deletes and the keys are its table's (``key``):
         ``shared_copy.record_version_entries`` finds the entries reaching them, ``casts`` naming the key columns held
         in one spelling
+    :ivar since: with ``record``, the oldest minute bucket probed (``copy_key_work.record_since``); None for every one
     :ivar above: ``table`` is a record of recent deletes and the keys are rows of its own:
         ``shared_copy.record_version_above`` answers those above what it holds for their bucket, depth and key
     """
@@ -371,6 +372,7 @@ class _Lookup:
     locator: str | None = None
     record: bool = False
     above: bool = False
+    since: int | None = None
 
 
 def _connected(context: JobContext, threads: int, prepare: Callable[[Any], object] | None) -> Any:
@@ -557,7 +559,7 @@ def _lookup_in_worker(context: JobContext, lookup: _Lookup, version: str) -> tup
         judged = record_version_above(lookup.root, version, lookup.table, keys)
         return _write_answer(context, _batches(judged.rows)), judged.counts, _Probed((), 0)
     if lookup.record:
-        found = record_version_entries(lookup.root, version, lookup.table, keys, spelled=casts)
+        found = record_version_entries(lookup.root, version, lookup.table, keys, spelled=casts, since=lookup.since)
         return _write_answer(context, _batches(found.rows)), found.counts, _Probed((), 0)
     if context.version is None:
         raise ValueError("a copy lookup of a table reads its version mapped (its parts' run lists)")
@@ -1455,12 +1457,13 @@ class CopyQueries:
         *,
         spelled: Mapping[str, str] = EMPTY,
         reader: bool = True,
+        since: int | None = None,
     ) -> QueryAnswer:
         """the entries of a record of recent deletes (``shared_copy.SharedCopyBackend.record_table``) reaching any of
         ``keys`` (its table's keys, ``key``'s columns), in the version current now, in a query worker: each key's
-        depths probed in every minute bucket the record holds, each a keyed search of its bucket's part
-        (``shared_copy.record_version_entries``). :attr:`QueryAnswer.counts` says what the read cost, its probes
-        among it.
+        depths probed in every minute bucket the record holds from ``since`` on, each a keyed search of its bucket's
+        part (``shared_copy.record_version_entries``). :attr:`QueryAnswer.counts` says what the read cost, its probes
+        and buckets among it.
 
         :param record: the record table
         :ptype record: str
@@ -1473,6 +1476,8 @@ class CopyQueries:
         :ptype spelled: Mapping[str, str]
         :param reader: as :meth:`run`
         :ptype reader: bool
+        :param since: the oldest bucket probed (``copy_key_work.record_since``); None for every bucket
+        :ptype since: int | None
         :return: the entries found, the record's rows; the caller closes it
         :rtype: QueryAnswer
         :raises KeyError: for a key column ``keys`` lacks
@@ -1482,7 +1487,12 @@ class CopyQueries:
             raise KeyError(f"a record read's keys lack its table's key columns: {missing}")
         named = keys.select(list(key))
         lookup = _Lookup(
-            root=str(self._store.root), table=record, key=tuple(key), casts=tuple(spelled.items()), record=True
+            root=str(self._store.root),
+            table=record,
+            key=tuple(key),
+            casts=tuple(spelled.items()),
+            record=True,
+            since=since,
         )
         query = _Query(sql=None, declared=None, binds=(), prepare=None, lookup=lookup)
         return await self._answer(query, {_KEYS: named}, None, None, reader, True)
