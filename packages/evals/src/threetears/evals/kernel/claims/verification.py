@@ -123,7 +123,9 @@ ninety-eight times in a hundred would keep its ground step about a third of the 
 grounded share counts an unresolved claim in its denominator and never its numerator (a lower bound), and the
 unresolved share counts them apart. A grader that cannot cite many claims is read as broken, never as ungrounded
 claims: when a cell's unresolved asserted specific claims exceed the larger of 10% of its asserted specific claims or
-2, the ground step is lost (``unresolved_over_ceiling``). The ceiling is decided here, where every claim's tags are
+2, the ground step is lost (``unresolved_over_ceiling``), and every unresolved claim still stores its failure and the
+grader's last reply, grounded None: they are how a broken grader is seen and its fix confirmed. The ceiling is
+decided here, where every claim's tags are
 known, over the grounded share's own population: a hedged or attributed claim left unresolved is stored so, and
 counts toward neither.
 
@@ -675,7 +677,8 @@ class ClaimFinding:
         citation stands, or a conflict's, whatever it cited. A restatement's is its original's.
     :ivar ground_citations: Documents the candidate was given that support it, each checked; empty when not asked.
     :ivar grounded: Whether one supports it; None when the criterion names no ``grounded_in``, or the ground step was
-        lost. False where it is unresolved.
+        lost. False where it is unresolved and the step stands; None where the step was lost to its unresolved
+        ceiling, which keeps its unresolved failure and reply.
     :ivar unresolved_failure: Where its ground answer still failed after its repairs, or was never repaired: the
         check it failed, as a repair names it. None otherwise.
     :ivar unresolved_reply: Beside it, the grader's last answer for it, as given. None otherwise.
@@ -702,7 +705,8 @@ class Verification:
     :ivar ground_loss: Why the ground step was lost (``cut_short``, ``unreadable``, ``unresolved_over_ceiling``,
         ``cost_cap``, ``hold_exceeded``, ``provider_error``, ``protocol_defect`` or, never asked, ``documents_undeclared``), its
         own loss and never the criterion's: the truth findings stand, and every finding's ``grounded`` reads None.
-        None when the step was not lost, or not asked.
+        Under ``unresolved_over_ceiling`` each unresolved finding keeps its failure and reply. None when the step was
+        not lost, or not asked.
     :ivar ground_failure: What failed in the ground step, named, beside :attr:`ground_loss`; None with it.
     :ivar outranks: Each truth passage's ref whose document overrides another shown document, and the refs of that
         document's passages: the precedence :func:`truth_verdict` applies. Empty when no shown document overrides one.
@@ -1642,7 +1646,12 @@ class ClaimVerifier:
             evidence=_index(shown),
             documents_truncated=tuple(document.id for document in given if document.id in {*truth_cut, *ground_cut}),
             calls=tuple(calls),
-            findings=_findings(cell, checked, grounded=self.grounded_in is not None and lost is None),
+            findings=_findings(
+                cell,
+                checked,
+                grounded=self.grounded_in is not None and lost is None,
+                unresolved_kept=lost is not None and lost.loss == "unresolved_over_ceiling",
+            ),
             ground_loss=None if lost is None else lost.loss,
             ground_failure=None if lost is None else str(lost),
             outranks=shown["truth"].outranks(),
@@ -2436,9 +2445,18 @@ def _document_digests(shown: Mapping[_Step, _Shown]) -> tuple[DocumentDigest, ..
 
 
 def _findings(
-    cell: tuple[ExtractedClaim, ...], checked: Mapping[tuple[_Step, int], _Checked], *, grounded: bool
+    cell: tuple[ExtractedClaim, ...],
+    checked: Mapping[tuple[_Step, int], _Checked],
+    *,
+    grounded: bool,
+    unresolved_kept: bool = False,
 ) -> tuple[ClaimFinding | None, ...]:
-    """One finding per claim: a world original's own, a restatement its original's, a session claim None."""
+    """One finding per claim: a world original's own, a restatement its original's, a session claim None.
+
+    :param grounded: Whether the ground step stands, so each claim reads grounded or not; else every claim reads None.
+    :param unresolved_kept: The step was lost to its unresolved ceiling: each unresolved claim still records its
+        failure and the grader's last reply, grounded None, so the stored texts show what the grader did.
+    """
     findings: list[ClaimFinding | None] = []
     for position, claim in enumerate(cell):
         # prose-canary: allow — `scope` is the closed Literal world/session the extractor checked, not free text
@@ -2447,11 +2465,11 @@ def _findings(
             continue
         original = _original(position, cell)
         truth = checked[("truth", original)]
-        ground = checked.get(("ground", original)) if grounded else None
+        ground = checked.get(("ground", original)) if grounded or unresolved_kept else None
         # An unresolved claim reads not grounded and keeps none of its citations: what it is graded on is that its
         # answer failed, which its failure and reply record, never the part of it that passed.
         unresolved = ground if ground is not None and ground.fault is not None else None
-        ground_citations = () if ground is None or unresolved is not None else ground.citations
+        ground_citations = () if not grounded or ground is None or unresolved is not None else ground.citations
         findings.append(
             ClaimFinding(
                 truth_citations=truth.citations,

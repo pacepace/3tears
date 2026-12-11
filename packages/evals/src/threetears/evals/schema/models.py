@@ -6721,8 +6721,10 @@ class GradedClaim(CoreShapeModel):
         default=False,
         exclude_if=lambda value: not value,
         description="Its ground answer still failed its checks after its repair rounds, or the cell's repair budget "
-        "left it un-asked: it reads not grounded, with no ground citation, and its ground step stands. False (left "
-        "out) otherwise, and on every grade stored before the field, when such a claim lost the cell its ground step.",
+        "left it un-asked: it reads not grounded, with no ground citation, and its ground step stands. Kept too, with "
+        "grounded None, on a grade whose ground step was lost to `unresolved_over_ceiling`, so a broken grader's "
+        "failures and replies stay on the record. False (left out) otherwise, and on every grade stored before the "
+        "field, when such a claim lost the cell its ground step.",
     )
     unresolved_failure: str | None = Field(
         default=None,
@@ -6836,7 +6838,7 @@ class GradedClaim(CoreShapeModel):
                 f"claim {self.claim!r}: an unresolved claim stores its failure and the grader's last reply, and only "
                 "an unresolved claim does"
             )
-        if self.unresolved and (self.grounded is not False or self.ground_citations):
+        if self.unresolved and (self.grounded or self.ground_citations):
             raise ValueError(
                 f"claim {self.claim!r} is unresolved, which reads not grounded and keeps no ground citation"
             )
@@ -7040,7 +7042,9 @@ class ClaimGrade(CoreShapeModel):
         :raises ValueError: Two refs alike; a citation of no ref; a deciding call it did not make; a restatement of no
             earlier claim of its scope, or one whose web state is not its original's; a web check of no claim, of one
             twice, of a restatement, or for a claim not checked; a claim's verdict that is not the one its web check
-            gives; a claim grounded or unresolved where the ground step was lost; or a grade that made no call and holds anything
+            gives; a claim grounded where the ground step was lost, or unresolved where it was lost to anything but its
+            unresolved ceiling, or an unresolved claim's grounded not False where the step stands and not None where
+            it was lost; or a grade that made no call and holds anything
             but its identity (a silent cell's grade lists no claim, numbers no evidence and loses no step).
         """
         if not self.calls and (
@@ -7060,10 +7064,19 @@ class ClaimGrade(CoreShapeModel):
             raise ValueError(
                 f"a claim grade grounds a claim, and its ground step was lost ({self.ground_loss!r}), which grounds none"
             )
-        if self.ground_loss is not None and any(claim.unresolved for claim in self.claims):
+        # A step lost to its unresolved ceiling keeps each unresolved claim's failure and reply, grounded None: the
+        # stored texts are how a broken grader is seen and its fix confirmed. Any other loss read no ground answer.
+        if any(claim.unresolved for claim in self.claims) and self.ground_loss not in (None, "unresolved_over_ceiling"):
             raise ValueError(
                 f"a claim grade leaves a claim unresolved, and its ground step was lost ({self.ground_loss!r}), which "
                 "reads no claim's ground answer"
+            )
+        if any(
+            claim.unresolved and (claim.grounded is None) != (self.ground_loss is not None) for claim in self.claims
+        ):
+            raise ValueError(
+                "an unresolved claim reads not grounded where its ground step stands, and grounded None where the "
+                "step was lost to its unresolved ceiling"
             )
         refs = [entry.ref for entry in self.evidence]
         if twice := sorted({ref for ref in refs if refs.count(ref) > 1}):

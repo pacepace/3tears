@@ -261,6 +261,7 @@ def _grade(claims: tuple[ExtractedClaim, ...], verification: Verification) -> Cl
         evidence=verification.evidence,
         documents_truncated=verification.documents_truncated,
         claims=graded_claims(claims, verification, calls_before=0),
+        ground_loss=verification.ground_loss,
     )
 
 
@@ -1325,7 +1326,12 @@ async def test_unresolved_claims_past_the_larger_of_a_tenth_or_two_lose_the_grou
         assert f"left {unresolved} of the cell's {claims} asserted specific claims unresolved" in (
             verification.ground_failure
         )
-        assert all(claim.grounded is None and not claim.unresolved for claim in graded)
+        # The ceiling makes a broken grader visible: each unresolved claim keeps its failure and the grader's reply.
+        assert all(claim.grounded is None for claim in graded)
+        assert sum(claim.unresolved for claim in graded) == unresolved
+        for claim in graded[:unresolved]:
+            assert claim.unresolved_failure is not None and "it cites S7.1" in claim.unresolved_failure
+            assert claim.unresolved_reply is not None and "S7.1" in claim.unresolved_reply
 
 
 # --- the code checks, each a repair item ----------------------------------------------------------------------------
