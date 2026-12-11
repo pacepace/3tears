@@ -85,6 +85,20 @@ Whoever holds a source checks each span through its decoder. That is not 3tears'
 - Refused at construction, never repaired: a malformed map is the host's defect, and silently dropping it would lose
   the provenance the host meant to give.
 
+**Decisions made mid-build (mine, flagged for the boundary review):**
+- Chunk 01: the decoder vocabulary is open, not closed. Under `versioning.py` a new value in a closed vocabulary is a
+  major, so adding a decoder later is an additive minor only if the vocabulary is open. An unknown decoder is still
+  refused at this build's minor. A new piece KIND, by contrast, is a major.
+- Chunk 01: rule labels are `[a-z][a-z0-9_.-]*@[1-9][0-9]*`. The grammar is stated in the field description.
+- After the Chunk 01 review: the map yields to everything else at the byte caps, so it never costs a grade.
+  Documents are measured against `CLAIM_DOCUMENT_BYTES`, and the trace against `CLAIM_TRACE_BYTES`, without their maps
+  for every decision: the evidence check, the runner's evidence-alone check, `within_the_trace` trimming, and the
+  re-grade's room check. Where the maps would not also fit, every map in the cell is dropped before storing, and the
+  drop is recorded (a disclosed flag on the evidence, read by the report as a caveat), never silently. The alternative,
+  qualifying the prose to "a map can cost web checks near a cap", lets a provenance field change readings.
+- After the Chunk 01 review: a re-cut whose documents differ from the stored ones only in `source` is not a change of
+  documents. The stored map stays as it was, since ClaimCut stores no documents.
+
 **Level:** Medium: a stored-shape addition with validation, no grading change.
 
 ## Build Chunks
@@ -95,7 +109,7 @@ Whoever holds a source checks each span through its decoder. That is not 3tears'
   - The map's models in the evals schema, beside `EvidenceDocument`, exported where `EvidenceDocument` is.
   - `EvidenceDocument.source`.
   - Validators for every check above.
-  - Core minor 15.29 in `schema/versioning.py`, with the MIGRATIONS 15.29 note and the CHANGELOG Unreleased entry
+  - Core minor 15.29 in `packages/evals/src/threetears/evals/schema/versioning.py`, with the MIGRATIONS 15.29 note and the CHANGELOG Unreleased entry
     (Hosts: how to send a map, the checks, and that it decides nothing).
   - Surface tiers (provisional) and `packages/evals/api/surface.json` regenerated.
 - **Tests:**
@@ -120,6 +134,14 @@ Whoever holds a source checks each span through its decoder. That is not 3tears'
     - the held-out and writer-case exports, if they carry evidence.
   - A test that a cell graded with and without a map yields identical grades, fingerprints, verifier identity and
     pooling coordinates.
+  - The map yields at the caps (see the mid-build decisions): measurement without maps for every cap decision; maps
+    dropped as a whole, and the drop disclosed, when they don't fit; tests that a near-cap cell grades identically with
+    and without a map, at the document cap, at the trace cap with web checks, and at the re-grade room check. The
+    CHANGELOG, MIGRATIONS 15.29, versioning ledger and field description say exactly that.
+  - `kernel/claims/cuts.py`: compare re-cut documents without `source`, with a test.
+  - Forward-compatibility notes beside the model and `TEXT_MAP_PIECES`: a new piece kind is a major, and raising the
+    cap makes older builds refuse newer traces. Check whether `counted_evidence` re-validates without the newer-minor
+    context, and fix it if it refuses a newer decoder on a stored map.
   - The docs page on host evidence (where `EvidenceDocument` is documented) gains the map, with the record's example.
 - **Acceptance:**
   - Every carrying path round-trips the map byte-for-byte.
