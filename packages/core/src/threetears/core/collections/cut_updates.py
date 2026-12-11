@@ -778,6 +778,9 @@ async def _read_and_write(
                     reached=reached,
                     own_read=start is not None,
                 )
+                if chosen.wrote is not None:
+                    # under the claim, before its landed note (:attr:`VersionChoice.wrote`)
+                    await chosen.wrote(record)
         elif answer.wrote is not Wrote.RESET:
             nothing_moved = answer.wrote is Wrote.NOTHING_MOVED
             answer = CutWrite(
@@ -832,6 +835,17 @@ class VersionChoice:
     source rows are read, when nothing stops the version (no table that cannot advance, no reset written whole). Its
     tables are the spec's tables that are not among the pass's sources: the copy is never read for them. A caller's
     error raises out of the pass, nothing written. None for none (the default)"""
+    wrote: Callable[[FileSetVersion], Awaitable[None]] | None = None
+    """told the version's record (:class:`FileSetVersion`) as the writer answered it, once it is written and before
+    the pass returns: on a set's pass under the cut's claim, so before the claim announces the cut's landed note
+    (``CutClaims(landed=)``). Its error raises out of the pass, the version already written. None for none (the
+    default).
+
+    WHY (reports, 2026-12-11, plan 3 chunk 16): a replica follows its own set's landed notes, and a note for a version
+    its index does not name yet makes it read the cut's ``live.json`` by name. On a set's pass the caller heard what a
+    cut wrote only once :func:`update_set` returned, after every cut's note was announced: each of its own writes was
+    read back once, one ``live.json`` a written cut. Told here, its index names the version before the note, and none
+    is read back."""
 
 
 #: a set's pass's choice for each cut it writes (``update_set(choices=)``): asked with the cut and its live record as
