@@ -1302,6 +1302,9 @@ class _Scopes:
         self.held: frozenset[str] | None = None
         #: the scopes a commit withheld (pending at a settled stamp: ScopeEpochs' "A commit may withhold scopes")
         self.withheld: frozenset[str] = frozenset()
+        #: of the scopes held, those only withheld: a dead write's or a commit's, no write touching them since
+        #: (``EpochSnapshot.withheld``, ``Unsettled.withheld``)
+        self.only_withheld: frozenset[str] = frozenset()
         self.on_read: Any = None
         self.reads = 0
 
@@ -1310,8 +1313,16 @@ class _Scopes:
         if self.on_read is not None and self.on_read[0] == self.reads:
             self.on_read[1]()
         if self.held is None:
-            return SimpleNamespace(version=self.version, epochs=dict(self.epochs), pending=self.withheld)
-        return Unsettled("a long write", epochs=dict(self.epochs), pending=self.held, version=self.version)
+            return SimpleNamespace(
+                version=self.version, epochs=dict(self.epochs), pending=self.withheld, withheld=self.only_withheld
+            )
+        return Unsettled(
+            "a long write",
+            epochs=dict(self.epochs),
+            pending=self.held,
+            version=self.version,
+            withheld=self.only_withheld,
+        )
 
     def commit(self, *scopes: str) -> None:
         self.version += 1
@@ -1420,6 +1431,43 @@ async def test_a_scope_a_commit_withheld_stays_settled_until_a_later_commit_move
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
     assert follower.stamp.epochs == lock.epochs
+
+
+async def test_the_label_names_the_scopes_held_only_because_a_dead_write_withheld_them() -> None:
+    """``PartialStamp.withheld`` (``writer_drops``' "A scope a dead write withheld"). Flips if the copy's label does not
+    say which held scopes are only withheld (a dead write's, no write touching them since), so the writer can never
+    load them again; or says it of a scope a write in progress holds, or of one the copy holds at an older epoch than
+    its last commit (the copy behind that commit, its rows not applied)."""
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    # a write died part way through IL, withheld; no write in progress
+    l3.put([("IL", 0, 50)])
+    log.commit([("IL", 0)])
+    lock.withheld = lock.only_withheld = frozenset({"state:IL"})
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == stamp.withheld == frozenset({"state:IL"})
+    # a write in progress touches VA: VA is held, IL is still only withheld
+    lock.held = frozenset({"state:VA", "state:IL"})
+    l3.put([("VA", 1, 77)])
+    log.commit([("VA", 1)])
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:VA", "state:IL"})
+    assert stamp.withheld == frozenset({"state:IL"}), "a scope a write in progress holds was called only withheld"
+    # another commit moved VA while the copy held it back, then the write died and withheld VA: the copy holds VA at
+    # an older epoch than its last commit, so VA is held for that too
+    lock.commit("state:VA")
+    lock.held = None
+    lock.withheld = lock.only_withheld = frozenset({"state:VA", "state:IL"})
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:VA", "state:IL"})
+    assert stamp.withheld == frozenset({"state:IL"}), "a scope the copy is behind a commit of was called only withheld"
 
 
 async def test_a_new_replica_is_ready_during_a_long_write_for_every_scope_it_can() -> None:

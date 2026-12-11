@@ -311,6 +311,8 @@ class Unsettled:
         a lane's record ``*lane:<name>`` its lane's last commit epoch (0 before its first)
     :ivar writes: each write in progress, by lane (None the default lane's): its version
     :ivar laned: whether the writer's table records lanes
+    :ivar withheld: of ``pending``, the parts only withheld: every row holding the part withholds it (a write that died
+        part way, or a commit, withheld it) and no write has touched it since (``ScopeEpochs``' ``EpochSnapshot.withheld``)
     """
 
     reason: str
@@ -322,6 +324,7 @@ class Unsettled:
     lane_epochs: Mapping[str, int] = field(default_factory=frozen)
     writes: Mapping[str | None, int] = field(default_factory=frozen)
     laned: bool = False
+    withheld: frozenset[str] = frozenset()
 
 
 def _held_part(key: str) -> tuple[str, bool]:

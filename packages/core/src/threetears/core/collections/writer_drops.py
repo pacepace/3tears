@@ -64,6 +64,25 @@ while the writer keeps loading others is judged against a fixed head, never one 
 could starve it). A scope not ready is skipped that round: the caller loads the others and tries it again the next
 round. Nothing blocks, nothing waits, no time rule, and the lease is kept.
 
+**A scope a dead write withheld** (the owner's ruling, 2026-12-11, option A). A write begun withheld that died part
+way leaves every scope it touched withheld (``ScopeEpochs``' "A write begun withheld") until a later write touches it
+and commits; so does a commit's withhold. Such a scope is held by the copy's label, and a held scope is not ready: but
+only a load of it would release it, so it was never loaded again (reports' dev pods, 2026-12-11: the forecast states a
+failed start-up load touched were left out of every later load). Why held is refused: L3 may hold what the dead write
+wrote and the copy has not applied, and a removal of it (a run's markers) left out of the copy's held units would count
+a unit L3 no longer holds, so a load could name an older unit of its group as let go and the group hold neither. A unit
+it added that the copy lacks only names fewer drops (the decision is monotone). So :meth:`WriterDrops.ready` answers a
+scope that is **only withheld** (the label's ``withheld``: no write in progress has touched it, and not the copy's lag
+behind a commit) when the caller says its load **replaces** what the dead write left there (``replacing``) and hands
+those prefixes to :meth:`WriterDrops.name` as ``replaces``: the units under them are taken out of the held units, as
+for any replacing load, so the dead write's removals count for nothing. **The caller's duty**: its replaced prefixes
+cover every unit the dead write may have removed in the scope (reports: the unfinished update's runs, each replaced
+whole by its run markers ``{state, run_id}``). Answered for that call alone, never kept as ready: a later load not
+replacing is refused again until the copy applies the releasing commit. Nor while this writer's own note holds a
+commit touching the scope (the copy behind this writer's own commit, as before). The load's commit touches the scope
+and releases it. Nothing is read for it: the label already carries the scopes, so a load with no scope withheld does
+exactly what it did.
+
 **Tied to the writer's own holdings by its caller** (the owner's ruling, 2026-12-03). The object holds and checks no
 lease. The caller keeps one :class:`WriterDrops` across its own takes of the table's write lease, and makes a new one
 only at process start or when its lease record says another writer held the lease since its own last holding. Why:
@@ -289,12 +308,17 @@ class WriterCopy:
         settled stamp's ``pending``
     :ivar derived: whether the version holds the held units it derives: False while the copy's whole settle is due
         (``SharedCopyBackend.whole_settle_due``, read before the version was pinned)
+    :ivar withheld: of ``held``, the scopes only withheld: a write that died part way (or a commit) withheld them and no
+        write has touched them since (``EpochSnapshot.withheld``, carried by the label: ``PartialStamp.withheld``). A
+        scope held by a write in progress, or by the copy's lag behind a commit, is never among them (the module's
+        "A scope a dead write withheld")
     """
 
     copy: CopyAt
     applied: str | None
     held: frozenset[str] = frozenset()
     derived: bool = True
+    withheld: frozenset[str] = frozenset()
 
     @classmethod
     def of(
@@ -318,7 +342,8 @@ class WriterCopy:
         held = getattr(stamp, "held", None)
         if not isinstance(held, frozenset):
             held = frozenset(getattr(stamp, "pending", frozenset()))
-        return cls(copy=copy, applied=marks.get(table), held=held, derived=not settle_due)
+        withheld = frozenset(getattr(stamp, "withheld", frozenset())) & held
+        return cls(copy=copy, applied=marks.get(table), held=held, derived=not settle_due, withheld=withheld)
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,6 +595,9 @@ class WriterDrops:
         #: the log's head as it stood when this object first had a scope waiting (the takeover head), kept: read once
         #: an object's life (again once after a restored log); None until then
         self._takeover: str | None = None
+        #: the scopes the last :meth:`ready` answered only because the load replaces what a dead write left there (the
+        #: module's "A scope a dead write withheld"): for the load named next alone, replaced whole by each call
+        self._replacing: frozenset[str] = frozenset()
 
     @property
     def table(self) -> str:
@@ -648,9 +676,14 @@ class WriterDrops:
         """the note's size gauge, after the note changed (a sum over its few entries: no rows read)."""
         _NOTED_ROWS.labels(table=self._table).set(sum(noted.rows() for noted in self._note.values()))
 
-    async def ready(self, copy: WriterCopy, scopes: Iterable[str]) -> frozenset[str]:
+    async def ready(self, copy: WriterCopy, scopes: Iterable[str], *, replacing: Iterable[str] = ()) -> frozenset[str]:
         """the scopes of ``scopes`` the copy is ready for: those whose drops :meth:`name` can name. A scope not ready
         is skipped this round (load nothing of it) and asked again the next.
+
+        A scope the copy holds only because a dead write withheld it (``copy.withheld``) is answered for this call
+        alone when ``replacing`` names it: the load replaces what that write left there and hands :meth:`name` those
+        prefixes (the module's "A scope a dead write withheld"); not when this writer's note holds a commit touching
+        it, nor short of the takeover head, nor with the copy's held units not derived.
 
         Judged against the **takeover head**: the log's head read once, at the first call with a scope waiting, and
         kept. Why fixed (the owner's question, 2026-12-03: how is a waiting scope kept from stalling): what a new writer
@@ -668,6 +701,9 @@ class WriterDrops:
         :ptype copy: WriterCopy
         :param scopes: the scopes the caller would load (:meth:`scope_of`)
         :ptype scopes: Iterable[str]
+        :param replacing: the scopes whose load replaces every unit a dead write may have removed there, those prefixes
+            handed to :meth:`name` as ``replaces`` (the caller's duty)
+        :ptype replacing: Iterable[str]
         :return: the ready ones
         :rtype: frozenset[str]
         :raises GenerationUnavailableError: when the log's head cannot be read
@@ -675,18 +711,29 @@ class WriterDrops:
         self._prune(copy)
         asked = frozenset(scopes)
         waiting = sorted(asked - self._ready)
+        # a scope only withheld, its load replacing what the dead write left, and no commit of this writer's own
+        # touching it still noted (the copy behind it): what the label carries, nothing read
+        replaceable = (copy.withheld & frozenset(replacing)) - frozenset(
+            scope for noted in self._note.values() for scope in noted.scopes
+        )
+        admitted: set[str] = set()
         if waiting:
             if self._takeover is None:
                 # the one read of the head (NATS): every commit this writer did not make is at or before it
                 self._takeover = await self._head.current(self._table)
             behind = _behind(copy.applied, self._takeover)
             for scope in waiting:
-                ready = behind == 0 and copy.derived and scope not in copy.held
-                _SKIPPED.labels(table=self._table, scope=scope).set(0 if ready else 1)
+                caught_up = behind == 0 and copy.derived
+                ready = caught_up and scope not in copy.held
+                replaced = caught_up and scope in replaceable
+                _SKIPPED.labels(table=self._table, scope=scope).set(0 if ready or replaced else 1)
                 _BEHIND.labels(table=self._table, scope=scope).set(behind)
                 if ready:
                     self._ready = self._ready | {scope}
-        return asked & self._ready
+                elif replaced:
+                    admitted.add(scope)
+        self._replacing = frozenset(admitted)
+        return (asked & self._ready) | self._replacing
 
     async def name(self, rows: Any, copy: WriterCopy, *, replaces: Sequence[Mapping[str, Any]] = ()) -> NamedDrops:
         """the units the rule lets go once ``rows`` are written: read from the copy by key prefix, beside the note and
@@ -713,7 +760,8 @@ class WriterDrops:
         :rtype: NamedDrops
         :raises ValueError: for a load of no row; for a replaced prefix that is not a leading slice of the unit (one
             wider than the unit replaces part of a unit, whose other rows may still hold it)
-        :raises ScopeNotReadyError: when the rows hold a scope :meth:`ready` has not answered
+        :raises ScopeNotReadyError: when the rows hold a scope :meth:`ready` has not answered, or one it answered only
+            as replacing that ``replaces`` names no prefix of
         :raises LookupError: when the copy's version holds no held-units table of the table
         :raises ValueError: also for a decision stating a result bound (:attr:`WriterDecision.most_bytes`) past what a
             result may grow to in the pool's store (a quarter of it), before the job runs
@@ -722,7 +770,7 @@ class WriterDrops:
         _require_arrow()
         if not rows.num_rows:
             raise ValueError(f"{self._table}: a load writing no row of the table names no drops")
-        replaced, _, _ = self._unit_prefixes(replaces)
+        replaced, touched, every_scope = self._unit_prefixes(replaces)
         self._prune(copy)
         handed: dict[str, Any] = {_ROWS: rows}
         if replaced is not None:
@@ -776,7 +824,9 @@ class WriterDrops:
             # awaited, off the loop: a result closed on the loop thread frees and sweeps there (cut_updates'
             # ``_read_and_write``: such closes were 228 of 283 loop stalls measured on a replayed night)
             await segment.aclose()
-        refused = sorted(set(answer.scopes) - self._ready)
+        # a scope answered only as replacing (ready's ``replacing``) is named only with prefixes of it replaced
+        replacing = frozenset(scope for scope in self._replacing if every_scope or scope in frozenset(touched))
+        refused = sorted(set(answer.scopes) - self._ready - replacing)
         if refused:
             raise ScopeNotReadyError(self._table, refused)
         return NamedDrops(
