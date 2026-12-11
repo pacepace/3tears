@@ -2866,6 +2866,47 @@ async def test_a_lost_log_is_recovered_from_the_leftover_files_keys_read_from_l3
     await folds.close()
 
 
+async def test_a_lost_log_with_a_reset_left_on_the_volume_is_recovered_by_key_under_the_reset_s_clear(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a writer restarting with its epoch log lost (decision 28) fails to recover a table whose leftover files
+    hold a reset of it (3tears ``reset_table``: the clear, the one empty prefix, then the reset's rows), as a fresh
+    process that was never told the reset meets it (cobalt dev 2026-12-11, twelve reports tables after a data reset,
+    each owed ``log_lost``: ``ValueError: a key batch names at least one key column``, the empty prefix read as a
+    prefix of L3, every try); or if it reads L3 whole or under the clear, reads a key only a file before the reset
+    named, or leaves the full other than L3: the reset's rows and the commit after it, every earlier row gone."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    await writer.commit(_votes("TX", range(5), 1))
+    await writer.commit(_votes("GA", range(3), 2))
+    reset_rows, later_rows = _votes("NC", range(4), 8), _votes("OH", range(2), 9)
+    # committed as the writer died, never told to the fold: an update of TX, the reset, then a commit after it
+    writer.save(_votes("TX", range(2), 3))
+    writer.save(reset_rows, reset=True)
+    writer.save(later_rows)
+    await writer.folds.close()
+
+    _no_whole_read(monkeypatch)
+    before, failed = _recoveries("log_lost"), _failed_recoveries()
+    reader = _KeyedL3([*reset_rows, *later_rows])
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    token = f"inc:{len(writer.files)}"
+    recovered = await folds.start(reader, _Generations({"votes": token}), changes=_Log(), version=6)
+
+    assert _failed_recoveries() == failed, "the recovery read the reset's clear as a prefix of L3"
+    assert recovered == ("votes",)
+    assert _recoveries("log_lost") == before + 1
+    assert _held(tmp_path, "votes") == _sorted([*reset_rows, *later_rows]), "the reset's rows and the commit after it"
+    _no_whole_table_read(reader)
+    bound = {key for statement in reader.statements if '"votes"' in statement[0] for key in _bound_keys(statement)}
+    assert bound == {(row["state"], str(row["geo_id"])) for row in [*reset_rows, *later_rows]}, (
+        "the keys written at or after the reset, by key; none only a file before it named (the clear holds them)"
+    )
+    await folds.close()
+
+
 async def test_a_lost_log_s_recovery_reads_only_the_files_its_kept_full_does_not_cover_never_the_kept_history(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:

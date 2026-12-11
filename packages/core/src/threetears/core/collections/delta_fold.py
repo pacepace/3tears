@@ -4896,7 +4896,8 @@ class DeltaFolds:
             reader.page_size,
             tuple(noted_from),
         )
-        held = [dict(prefix) for prefix in prefixes]
+        # a reset's clear, the empty prefix, is cleared in the recovery delta and never read (recovery_reach_job's WHY)
+        held = [dict(prefix) for prefix in prefixes if prefix]
         pages_file = f"{work}.pages.arrow"
         pages = await asyncio.to_thread(_RowsFile, self.root / pages_file, pa.schema(list(types.items())))
         try:
@@ -6553,10 +6554,11 @@ def recovery_reach_job(
     :param noted_from: beside ``noted_files``, the lost file each one's keys are of, placed among ``files`` by its
         name; empty: every noted key written after every leftover file
     :ptype noted_from: tuple[str, ...]
-    :return: the prefixes the files clear that are read (each its ``(column, text)`` pairs, in order first named), and
-        how many keys are read by key
+    :return: the prefixes the recovery delta clears (each its ``(column, text)`` pairs): a reset's clear first, the
+        empty prefix, never read; then those read, in order first named; and how many keys are read by key
     :rtype: tuple
-    :raises ValueError: when a file is not of the delta files' format
+    :raises ValueError: when a file is not of the delta files' format, or holds a reset's clear under the older,
+        unversioned name
     """
     base = Path(root)
     table = Folding.of(plain)
@@ -6581,6 +6583,11 @@ def recovery_reach_job(
         place = order[file]
         for at, prefix in enumerate(named):
             into = drops if at in copy_only else cleared
+            if not prefix and into is cleared and delta_file_version(file) is None:
+                # a reset's clear in a file of the older, unversioned name: nothing says which files came after it,
+                # and a covered file after it would be cleared with no read to put its rows back (the whole-clear WHY
+                # below). Refused loudly, as before, never a full emptied
+                raise ValueError(f"{file}: a reset's clear in a delta file of the older, unversioned name")
             said = json.dumps(prefix, sort_keys=True)
             into[said] = (dict(prefix), max(place, into[said][1]) if said in into else place)
         held.append(
@@ -6633,16 +6640,32 @@ def recovery_reach_job(
     # a cleared prefix a drop at or after its file holds whole is not read: every row under it is dropped from the
     # copy, and L3 still holds them (a key under it a later file wrote is read by key below)
     ranked_drops = list(drops.values())
+    # a reset's clear (the one empty prefix, 3tears reset_table) is never read: under it lies the whole table, and no
+    # keyed read names no key column. WHY it needs no read (cobalt dev 2026-12-11: twelve tables reset by a data reset,
+    # met by a fresh process the reset was never told to, failed every try reading it as a prefix of L3): L3 hides
+    # every row older than the reset's marker, so what it holds now was written by the reset's own transaction or a
+    # write after it, and each of those saved its file first (decision 11) with a version at or past the reset's, which
+    # is at or past the full's claim, so a leftover here (writes of a table are ordered by their version, taken under
+    # the lease: _files_order). So the clear is said in the recovery delta first, the keys written at or after the
+    # newest reset are read by key, and a key or prefix only a file before it named is held by the clear: neither read
+    # nor marked. A reset told to this live writer waits for its round instead (_reset_ahead) and is not read here
+    whole = cleared.pop(json.dumps({}), None)
+    reset_at = -1 if whole is None else whole[1]
     reads = [
         (prefix, place)
         for prefix, place in cleared.values()
-        if not any(
+        if place >= reset_at
+        and not any(
             dropped >= place and all(prefix.get(column) == value for column, value in drop.items())
             for drop, dropped in ranked_drops
         )
     ]
     key_texts = {column: _text_column(reach.column(column), instant=column in instants) for column in table.key}
-    reach = reach.append_column(_UNDER, _under_prefixes(key_texts, reach.num_rows, [p for p, _ in reads], instants))
+    under = _under_prefixes(key_texts, reach.num_rows, [p for p, _ in reads], instants)
+    if whole is not None:
+        before_reset = pa.array(reach.column(_RANK).to_numpy(zero_copy_only=False) < reset_at, pa.bool_())
+        under = pc.or_(under, before_reset)
+    reach = reach.append_column(_UNDER, under)
     # dropped: under a drop at or after both the newest place the key was written and the newest read prefix over it
     dropped_at = _under_ranks(key_texts, reach.num_rows, ranked_drops, instants)
     read_at = _under_ranks(key_texts, reach.num_rows, reads, instants)
@@ -6673,7 +6696,9 @@ def recovery_reach_job(
     with pa.OSFile(str(keys_path), "wb") as sink, pa_ipc.new_file(sink, by_key.schema) as writer:
         for batch in by_key.combine_chunks().to_batches(max_chunksize=max(page, 1)):
             writer.write_batch(batch)
-    return tuple(tuple(prefix.items()) for prefix, _ in reads), int(by_key.num_rows)
+    # the reset's clear first among the prefixes the recovery delta clears (never read: _recovery_delta skips it)
+    said = ((),) if whole is not None else ()
+    return (*said, *(tuple(prefix.items()) for prefix, _ in reads)), int(by_key.num_rows)
 
 
 def _reach_columns(path: Path, read: Sequence[str], delta_scope: str | None, types: Mapping[str, Any]) -> Any:
