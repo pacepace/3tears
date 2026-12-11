@@ -1480,6 +1480,15 @@ async def _timed_night(
     return records
 
 
+def _stored_records_name_their_chains(root: Path, spec: FileSetSpec, records: list[FileSetVersion]) -> None:
+    """each version's stored record names the chain live at it (file reads: run on a thread, never on the loop)."""
+    for record in records:
+        stored = json.loads(
+            (file_set_dir(root, spec.set_name, spec.cut) / "versions" / f"{record.version}.json").read_bytes()
+        )
+        assert stored["live"] == dict(record.live)
+
+
 def _time_block(root: Path, spec: FileSetSpec, block: Any) -> list[dict[str, Any]]:
     """a time block as a browser fetches it: its stored gzip, at the address its index entry names."""
     start, end = block["path"].rsplit("/", 1)[1].split("-")
@@ -1549,11 +1558,9 @@ async def test_a_time_found_by_its_block_and_record_is_what_record_at_finds(
     names the chain live at it."""
     spec = _spec(set_name, full_share=1e9)
     records = await _timed_night(writer, spec, _TIMED_VERSIONS)
-    for record in records:
-        stored = json.loads(
-            (file_set_dir(root, set_name, spec.cut) / "versions" / f"{record.version}.json").read_bytes()
-        )
-        assert stored["live"] == dict(record.live)
+    # on a thread: the 301 records read and parsed in one turn held the loop 0.06 s of its CPU on the reference runner
+    # (monad-1) and 0.41 s on a loaded one (markpace-mbp, 2026-12-10), past the loop-stall limit
+    await asyncio.to_thread(_stored_records_name_their_chains, root, spec, records)
     live = await writer.live(set_name, spec.cut, with_times=True)
     assert live is not None
     times = live_files(live, f"/files/{set_name}")["times"]
