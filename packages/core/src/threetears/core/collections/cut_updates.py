@@ -778,11 +778,17 @@ async def _read_and_write(
             )
     finally:
         # the reading jobs' results closed once the writer has its answer (``SegmentRows``: kept open until then); a
-        # set's one read is the set's to close, once every cut has read from it
-        if rows is not None:
-            rows.close()
-        if owned and moved.segment is not None:
-            moved.segment.close()
+        # set's one read is the set's to close, once every cut has read from it.
+        # WHY awaited (cobalt dev, two reports pods, 30 minutes of a replayed night): closed synchronously here, the
+        # tables' frees ran on the loop thread, their turns sleeps on the loop itself: with update_set's close, 228 of
+        # the 283 loop stalls, 23.7 of 27.4 stalled seconds (longest 0.27 s). ``aclose`` frees on a thread, handing the
+        # loop its turns. The moved keys' result is let go even when the rows' let-go fails
+        try:
+            if rows is not None:
+                await rows.aclose()
+        finally:
+            if owned and moved.segment is not None:
+                await moved.segment.aclose()
     return answer
 
 
@@ -2423,8 +2429,10 @@ async def update_set(
             [(CutKey(set_name, cut), at.wanted) for cut in named], concurrency=concurrency, advance=advance
         )
     finally:
+        # awaited, freed off the loop: the set's one read closed on the loop thread was part of the stalls measured at
+        # :func:`_read_and_write`'s close
         if moved.segment is not None:
-            moved.segment.close()
+            await moved.segment.aclose()
     updates = tuple(CutUpdate(outcome, done.get(outcome.cut), failed.get(outcome.cut)) for outcome in outcomes)
     reached: CutPosition | None = None
     advanced = False

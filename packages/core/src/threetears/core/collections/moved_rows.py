@@ -57,6 +57,7 @@ deletes are in the job's result as shared Arrow, so the file-set writer takes th
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -367,13 +368,33 @@ class MovedRows:
         return sum(rows.prefixes_cleared for rows in self.tables.values())
 
     def close(self) -> None:
-        """close every result the rows are mapped from. Blocking (a close sweeps the store's directory): on a thread.
+        """close every result the rows are mapped from. Blocking (a close sweeps the store's directory): on a thread;
+        from the event loop, :meth:`aclose`.
 
         :return: nothing
         :rtype: None
         """
         for segment in self.segments:
             segment.close()
+
+    async def aclose(self) -> None:
+        """:meth:`close` from the event loop: each result let go off the loop (``MappedSegment.aclose``), handed the
+        loop's turns while its tables are freed.
+
+        WHY (cobalt dev, two reports pods, 30 minutes of a replayed night): a cut's pass closing its results on the
+        loop thread was 228 of the 283 loop stalls, 23.7 of 27.4 stalled seconds (longest 0.27 s): the frees' turns
+        were sleeps on the loop itself.
+
+        Every result's let-go is started even when one before it fails or the caller is cancelled (the stack runs each
+        callback whatever the one before it raised), as the synchronous close of a ``finally`` would reach them all.
+
+        :return: nothing
+        :rtype: None
+        """
+        async with contextlib.AsyncExitStack() as closing:
+            # the stack runs its callbacks last pushed first: pushed in reverse, the results close in order
+            for segment in reversed(self.segments):
+                closing.push_async_callback(segment.aclose)
 
 
 @dataclass(frozen=True, slots=True)
