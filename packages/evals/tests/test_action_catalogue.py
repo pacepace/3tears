@@ -164,6 +164,7 @@ def test_every_engine_action_is_noun_verb_and_classed() -> None:
         "campaign_archive": "write",
         "analysis_archive": "write",
         "result_regrade": "write",
+        "result_regrade_claims": "spend",
         "run_remeasure": "write",
         "runs_attest": "write",
         "result_rate": "write",
@@ -204,6 +205,7 @@ def test_every_engine_action_is_noun_verb_and_classed() -> None:
         "writer_pairwise",
         "blind_read_review",
         "claim_read_repeat",
+        "result_regrade_claims",
     }
     assert {action.name for action in engine_actions_in_catalogue() if action.permission == "spend"} == {
         action.name for action in engine_actions_in_catalogue() if action.long_running

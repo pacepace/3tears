@@ -34,7 +34,9 @@ from threetears.evals.kernel.result_condition import ResultOutcome, classify_res
 from threetears.evals.kernel.scoring import summarize_completeness
 from threetears.evals.kernel.storage import LeaseStore, NonTerminalRunScan
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
+from threetears.evals.kernel.capped_completion import call_ceiling
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
+from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.grading import GradedCriterion, finish_web_step, grade_or_loss
 from threetears.evals.kernel.claims.web import SearchBill, query_price, search_bill, send_search
 from threetears.evals.kernel.usage_capture import ExternalRateTable
@@ -257,6 +259,7 @@ async def rejudge_result(
     web_search: WebSearch | None = None,
     external_rates: ExternalRateTable | None = None,
     claims_definition: ClaimsDefinition = "recorded",
+    claim_holds: Mapping[str, float] | None = None,
 ) -> EvalResult:
     """Re-score a finished result's failed judge dimensions and lost claim criteria from the evidence its judge read.
 
@@ -319,6 +322,10 @@ async def rejudge_result(
         port's ``price_ceiling``. ``None`` declares none.
     :param claims_definition: Which definition the claim criteria are graded again under
         (:data:`~threetears.evals.run.rejudge.ClaimsDefinition`): ``"recorded"`` (the default) or ``"current"``.
+    :param claim_holds: Under ``"current"``, criterion -> the price ceiling it was admitted at, as the judge phase
+        holds a criterion: a call or search that would take its spend past it is refused and the criterion lost as
+        ``hold_exceeded``, a call that cannot be priced included. Given, every criterion to grade again must have one
+        (refused as changed since it was priced, before any call, otherwise). ``None`` holds nothing.
     :return: The result as stored after the re-judge. Dims that failed again stay missing
         and are named in its recomposed ``judge_error``; criteria lost again stay lost, with their new loss.
     :raises NotFoundError: No result, run, template, judge config or test case with the recorded id.
@@ -399,6 +406,12 @@ async def rejudge_result(
                 )
             if claim_inputs is not None:
                 refuse_unsearched_claims(claim_inputs.template, claim_inputs.regrade, web=web_search)
+                if claim_holds is not None and (unheld := [n for n in claim_inputs.regrade if n not in claim_holds]):
+                    raise ConflictError(
+                        f"result '{result_id}' holds claim criteria {', '.join(map(repr, unheld))} to grade again "
+                        "that were not priced when the re-grade was admitted: it changed since",
+                        remedy="report it again and admit the re-grade on its price",
+                    )
         elif claims_due:
             claim_inputs = await run_blocking(
                 host.blocking_executor,
@@ -422,7 +435,12 @@ async def rejudge_result(
             updated = apply_rejudge(result, inputs.template, outcomes, judge_model=inputs.judge_model)
         trace = None
         if claim_inputs is not None:
-            billing = _BilledClaimsClient(judge_service.default_client(), web=web_search, rates=external_rates)
+            billing = _BilledClaimsClient(
+                judge_service.default_client(),
+                web=web_search,
+                rates=external_rates,
+                holds=claim_holds if current else None,
+            )
             sinks: dict[str, ClaimCallSink] = {}
             try:
                 regraded = await _regrade_claims(
@@ -541,27 +559,77 @@ async def rejudge_result(
 
 
 class _BilledClaimsClient:
-    """The judge's client as a claims re-judge's calls see it: each completion billed once, as it is read.
+    """The judge's client as a claims re-judge's calls see it: each completion billed once, as it is read, and, where
+    the re-grade was admitted on its price, each call sent only within its criterion's hold.
 
     A completion whose ``sent_settings`` is the wrong type is billed for its spend alone before the defect is raised to
     the step that asked, so what the re-judge paid is still on its log line.
+
+    **A held criterion spends no more than it was priced at**, as the judge phase holds one (``_ClaimsClient``): a
+    call is sent only while what the criterion has billed and the call's own ceiling fit its hold, a search at its
+    query price, and a call or search that would not, or that cannot be priced once the criterion's spend cannot, is
+    refused and the criterion lost as ``hold_exceeded``. A search its port bills above its price passes the hold by
+    that one search's excess, as in the judge phase.
     """
 
-    def __init__(self, inner: Any, *, web: WebSearch | None = None, rates: ExternalRateTable | None = None) -> None:
-        """Bind the judge's client, and the web search a criterion with a web budget searches on.
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        web: WebSearch | None = None,
+        rates: ExternalRateTable | None = None,
+        holds: Mapping[str, float] | None = None,
+    ) -> None:
+        """Bind the judge's client, the web search a criterion with a web budget searches on, and the holds.
 
         :param inner: The client, which names its model.
         :param web: The web search, or ``None``.
         :param rates: The run's rate table, which prices a search its port reports no cost for, or ``None``.
+        :param holds: criterion -> the ceiling it was admitted at; ``None`` holds nothing.
         """
         self._inner = inner
         self._web = web
         self._query_price = query_price(web, rates) if web is not None else (None, None)
+        self._holds = holds
+        self._criterion = ""
+        self._hold: float | None = None
+        self._held_billed: float | None = 0.0
         self.model_name: str = getattr(inner, "model_name", "")
         #: Every call's usage, in order.
         self.billed: list[CallUsage] = []
         #: Every search sent, in order.
         self.searched: list[SearchBill] = []
+
+    def holding(self, criterion: str) -> None:
+        """Hold the calls and searches that follow to ``criterion``'s ceiling, its spend so far none.
+
+        :param criterion: The criterion graded next.
+        """
+        self._criterion = criterion
+        self._hold = None if self._holds is None else self._holds.get(criterion)
+        self._held_billed = 0.0
+
+    def _admit(self, ceiling: float | None, *, what: str) -> None:
+        """Refuse a call or search of at most ``ceiling`` its criterion's hold has no room for.
+
+        :raises ClaimGradingFailed: It would spend past the hold, or cannot be counted against it (``hold_exceeded``).
+        """
+        hold = self._hold
+        if hold is None:
+            return
+        spent = self._held_billed
+        if spent is not None and ceiling is not None and spent + ceiling <= hold:
+            return
+        raise ClaimGradingFailed(
+            f"claim criterion {self._criterion!r} was admitted at {hold} and has billed "
+            f"{'an unpriced amount' if spent is None else spent}; {what} would cost up to "
+            f"{'an unpriced amount' if ceiling is None else ceiling}, more than its hold has left",
+            loss="hold_exceeded",
+        )
+
+    def _count(self, cost_usd: float | None) -> None:
+        if self._held_billed is not None:
+            self._held_billed = None if cost_usd is None else self._held_billed + cost_usd
 
     async def search(self, query: str) -> WebSearchResult:
         """Send one search to the web port once and bill it, answered or not
@@ -573,12 +641,14 @@ class _BilledClaimsClient:
         web = self._web
         if web is None:
             raise RuntimeError("a claims re-judge was asked to search with no web port bound")
-        return await send_search(
-            web,
-            query,
-            criterion="a re-judged criterion",
-            bill=lambda reported: self.searched.append(search_bill(web, reported, self._query_price)),
-        )
+        self._admit(self._query_price[0], what="its next search")
+
+        def bill(reported: float | None) -> None:
+            searched = search_bill(web, reported, self._query_price)
+            self.searched.append(searched)
+            self._count(searched.cost_usd)
+
+        return await send_search(web, query, criterion="a re-judged criterion", bill=bill)
 
     async def generate(
         self, *, system: str, user: str, response_format: dict[str, Any] | None = None
@@ -586,16 +656,25 @@ class _BilledClaimsClient:
         """Send one call and bill what it returns.
 
         :raises CompletionProtocolDefect: The completion's ``sent_settings`` is the wrong type; its spend is billed.
+        :raises ClaimGradingFailed: The criterion's hold has no room for it (``hold_exceeded``).
         """
+        if self._hold is not None:
+            self._admit(
+                call_ceiling(self._inner, system=system, user=user, response_format=response_format),
+                what="its next call",
+            )
         completion: CompletionResult = await self._inner.generate(
             system=system, user=user, response_format=response_format
         )
         try:
             usage = CallUsage.of(completion)
         except CompletionProtocolDefect:
-            self.billed.append(CallUsage.billed(completion))
+            billed = CallUsage.billed(completion)
+            self.billed.append(billed)
+            self._count(billed.cost_usd)
             raise
         self.billed.append(usage)
+        self._count(usage.cost_usd)
         return completion
 
     async def aclose(self) -> None:
@@ -631,6 +710,7 @@ async def _regrade_claims(
     regraded: dict[str, GradedCriterion | str] = {}
     for name in (name for name in criteria if name in {*inputs.regrade, *inputs.web_steps}):
         outcome: GradedCriterion | str
+        client.holding(name)
         if name in inputs.web_steps:
             # A completed grade: its truth and ground steps stand, and only the web step it lost is finished.
             outcome = await finish_web_step(

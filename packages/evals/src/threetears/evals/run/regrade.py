@@ -47,7 +47,14 @@ under its own repair budget, a search at the caller's rate or port ceiling), and
 fingerprints and prices needs the host's judge client, never a call. With ``apply`` the new grade, tally and
 fingerprint are stored, the old ones kept on a ``ClaimRegrade`` on the result
 (:func:`~threetears.evals.run.rejudge.apply_claim_regrade`), never read as current and never pooled, and the actual
-cost is reported. A second apply finds every criterion under today's fingerprint, and changes nothing.
+cost is reported. A second apply finds every criterion under today's fingerprint, and changes nothing. The grade it
+replaced stays on the trace (``EvalTrace.claim_grades_replaced``), written in the trace's write, which lands before the
+result's: a result write that loses keeps the old grade, and a retry never records the lost write's grade as replaced.
+
+**A cap admits it on its price** (``max_cost_usd``): the criteria's ceilings together must fit, every one priced,
+before anything is written or spent; applied, each criterion is held to its own ceiling as the judge phase holds one
+(``hold_exceeded`` past it). The ``result_regrade_claims`` action, a host's door to production, applies only so, as a
+job; ``result_regrade`` reports the ceiling first and never applies a claims re-grade.
 
 **Judged dims are asked again, never re-scored from a guess.** A judge's reply is not stored, so a judged dim can be
 graded again only by asking its judge. The dims re-asked are those the result's judging failed to answer
@@ -76,6 +83,7 @@ from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.claims.grading import criterion_ceiling
 from threetears.evals.kernel.claims.web import query_price
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.kernel.remedies import FIND_RESULT, FIND_RUN
 from threetears.evals.run.judge_service import JudgeService, judge_clients_for_run
@@ -226,6 +234,7 @@ async def regrade(
     web_search: WebSearch | None = None,
     external_rates: ExternalRateTable | None = None,
     claims_definition: ClaimsDefinition = "recorded",
+    max_cost_usd: float | None = None,
 ) -> Regrade:
     """Grade one stored result again from what its cell stored, and report every verdict that moved.
 
@@ -242,6 +251,15 @@ async def regrade(
     nothing. Applied, each is graded again whole under today's definition and the grade it replaced is kept on a
     ``ClaimRegrade`` (the module docstring).
 
+    **A cap admits the re-grade on its price** (``max_cost_usd``, under ``"current"``), as the judge phase admits a
+    criterion against a run's cap: the criteria's price ceilings together must fit it, every one priced, before
+    anything is written or spent, reported or applied; applied, each criterion is held to its own ceiling, so a call
+    that would take it past is refused and the criterion lost as ``hold_exceeded``, and the re-grade spends at most the
+    cap wherever a call's price ceiling bounds what it is billed (a call or search billed above its price passes its
+    hold by that excess alone, as in the judge phase). A
+    failed judged dim is refused beside a cap, since re-asking it spends outside the ceiling. The ``result_regrade_claims``
+    action applies through this, its cap required.
+
     :param host: The host: the result's store, the world registry a ``state.*`` check resolves through
         (``profile.world``), and, to apply a judged re-ask, the judge clients.
     :param result_id: The stored result (one trial) to re-grade.
@@ -257,6 +275,8 @@ async def regrade(
     :param claims_definition: Which definition the claim criteria are graded again under
         (:data:`~threetears.evals.run.rejudge.ClaimsDefinition`): ``"recorded"`` (the default, unchanged) or
         ``"current"``, today's.
+    :param max_cost_usd: Under ``"current"``, the most the re-grade may spend, in dollars, which admits and holds it
+        (above); ``None`` admits it unpriced and holds nothing, as before.
     :return: What moved, what was left as stored and why, and whether it was written.
     :raises NotFoundError: No such result, or its run, in the scope.
     :raises ValidationFailedError: Its run is still pending or running; or a failed judged dim's apparatus cannot be
@@ -265,6 +285,8 @@ async def regrade(
         when applying, a lost claim criterion with a web budget and no ``web_search``, before anything is written.
         Under ``"current"``, also reporting, a criterion to grade again whose stored inputs today's definition cannot
         grade from (:func:`~threetears.evals.run.rejudge.current_claim_inputs` names it), before anything is written.
+        With ``max_cost_usd``, also reporting: the criteria's ceilings together pass it, one cannot be priced, one
+        with a web budget has no ``web_search``, or a judged dim failed, before anything is written or spent.
     :raises ValueError: Applying a judged re-ask on a host that supplies no completion clients, before anything is
         written; under ``"current"``, any claims re-grade, reported or applied, on such a host.
     :raises ConflictError: Something else wrote the result since it was read: nothing of the checks was stored. Raised
@@ -298,6 +320,18 @@ async def regrade(
         ceilings = [line.ceiling_usd for line in report.claims_redefined]
         if ceilings and None not in ceilings:
             report.claim_ceiling_usd = math.fsum(ceiling for ceiling in ceilings if ceiling is not None)
+    holds: dict[str, float] | None = None
+    if current and max_cost_usd is not None:
+        if failed:
+            raise ValidationFailedError(
+                f"result '{result.id}' has judged dims whose judging failed ({', '.join(failed)}); asking them again "
+                "spends outside the claim criteria's price, which a cap admits alone",
+                remedy="re-ask its judged dims first, then grade its claim criteria again under the cap",
+            )
+        if claims:
+            template = await run_blocking(host.blocking_executor, judged_template, host.storage, run, scope_id)
+            refuse_unsearched_claims(template, claims, web=web_search)
+            holds = _admitted(report, max_cost_usd)
     report.claim_criteria = claims
     report.claims_pending = list(read.claims_pending)
     if apply and (failed or claims):
@@ -324,6 +358,7 @@ async def regrade(
             web_search=web_search,
             external_rates=external_rates,
             claims_definition=claims_definition,
+            claim_holds=holds,
         )
         # The record this pass appended, never one an earlier pass left.
         records = rejudged.claim_regrades if current else rejudged.claim_rescores
@@ -360,6 +395,29 @@ async def regrade(
             apply,
         )
     return report
+
+
+def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
+    """Each criterion's hold, once the re-grade's price ceilings together fit ``max_cost_usd``.
+
+    :raises ValidationFailedError: A criterion cannot be priced, or the ceilings together pass the cap.
+    """
+    if unpriced := [line.criterion for line in report.claims_redefined if line.ceiling_usd is None]:
+        raise ValidationFailedError(
+            f"result '{report.result_id}''s claim criteria {', '.join(map(repr, unpriced))} cannot be priced: the "
+            "judge's client or the web search names no price ceiling for a call, and a cap cannot hold what it cannot "
+            "count",
+            remedy="have the host's judge client price its calls (price_ceiling), then admit the re-grade again",
+        )
+    holds = {line.criterion: line.ceiling_usd for line in report.claims_redefined if line.ceiling_usd is not None}
+    ceiling = math.fsum(holds.values())
+    if ceiling > max_cost_usd:
+        raise ValidationFailedError(
+            f"grading result '{report.result_id}''s claim criteria again under today's definition can cost up to "
+            f"${round_half_even(ceiling, 6)}, more than its cap of ${max_cost_usd}",
+            remedy=f"admit it with a cap at or above ${round_half_even(ceiling, 6)}, or leave it as graded",
+        )
+    return holds
 
 
 async def _claims_off_today(

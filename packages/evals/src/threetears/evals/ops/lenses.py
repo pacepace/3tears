@@ -92,7 +92,7 @@ from threetears.evals.schema.models import EvalRun, EvalTemplate, RubricScale
 from threetears.evals.schema.store_port import GroupMeasure
 
 
-from threetears.evals.kernel.scoring import CompositeBasis, claim_cuts
+from threetears.evals.kernel.scoring import CompositeBasis, claim_cuts, claim_definitions
 
 from threetears.evals.ops.host import OpsHost
 
@@ -948,9 +948,9 @@ def _counted(
 ) -> Iterator[ResultView]:
     """``readings``, each handed on as it is read, counted per run into ``counts``: which runs the planning read found
     results of, and how many, known once the walk ends; and kept in ``holding``, per run, the first that holds a host
-    measure and each counted under a claim cut none kept before it holds (or holding a claim tally whose cut was never
-    recorded, where none kept before it does), all
-    :func:`~threetears.evals.analysis.bundle.observations.measure_definition_levels` asks of them.
+    measure, each counted under a claim cut none kept before it holds (or holding a claim tally whose cut was never
+    recorded, where none kept before it does), and each holding a claim criterion under a definition none kept before
+    it holds, all :func:`~threetears.evals.analysis.bundle.observations.measure_definition_levels` asks of them.
 
     :param readings: The read's readings, walked once.
     :param counts: Where each run's count is added.
@@ -958,17 +958,22 @@ def _counted(
     :return: The readings, in their order.
     """
     cut: dict[str, set[str | None]] = {}
+    graded: dict[str, set[tuple[str, str | None]]] = {}
     measured: set[str] = set()
     for reading in readings:
         run_id = reading.eval_run_id
         counts[run_id] = counts.get(run_id, 0) + 1
         held = cut.setdefault(run_id, set())
-        # The cut its cells were counted under, as claim_cuts reads it: one per result.
+        defined = graded.setdefault(run_id, set())
+        # The cut its cells were counted under, as claim_cuts reads it: one per result; and each claim criterion's
+        # definition, as claim_definitions reads it.
         cuts = claim_cuts([reading])
+        claims = {(name, f) for name, held_f in claim_definitions([reading]).items() for f in held_f}
         measures = run_id not in measured and holds_host_measure(reading.host_measures)
-        if measures or not cuts <= held:
+        if measures or not cuts <= held or not claims <= defined:
             holding.setdefault(run_id, []).append(reading)
             held |= cuts
+            defined |= claims
             if measures:
                 measured.add(run_id)
         yield reading

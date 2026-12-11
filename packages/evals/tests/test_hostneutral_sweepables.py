@@ -345,6 +345,21 @@ CORE_PINNED: tuple[tuple[tuple[int, int], frozenset[str]], ...] = (
             "simulator_sent_settings",
         },
     ),
+    # 66/17 (owner, 2026-12-11): the pooling rule moved again and no declaration did. The definitions a run's claim
+    # criteria were graded under (`EvalResult.claim_fingerprints`) join the definitions a cell holds one of; a run
+    # graded under two, or holding a lost criterion that recorded none, matches nothing. No declared sweepable, so the
+    # set holds, and the bundle's shape holds. A cell-model-only bump.
+    (
+        (66, 17),
+        (_CORE_V24 - {"max_cost_usd"})
+        | {
+            "judge_request_settings",
+            "simulator_request_settings",
+            "judge_temperature",
+            "judge_sent_settings",
+            "simulator_sent_settings",
+        },
+    ),
 )
 
 

@@ -403,6 +403,8 @@ _RESULT_NOT: Final[Mapping[str, str]] = {
     "has_trace": "whether a trace is still kept beside it, which retention decides and the trial did not record",
     "account_refused": "whether the account paying for the call refused it, whose words the trial records as its "
     "infra_error, which is evidence",
+    "claim_fingerprints": "the definition each claim criterion was graded under: a tally names its own, which is "
+    "evidence, and the cells read it as the run's claim definitions (definitions_level)",
 }
 
 #: A level: held by its content hash alone, which digests its value. How a page shows it is presentation.

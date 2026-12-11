@@ -609,9 +609,17 @@ CORE_SCHEMA_VERSION: int = 15
 #:   A result graded again under a later claim definition than it was graded under records it:
 #:   ``EvalResult.claim_regrades`` (default empty, left out while empty), each a ``ClaimRegrade`` (``criteria``,
 #:   ``fingerprints``, ``lost``, ``judge_model``, ``usage``, ``cost_usd``, ``rejudged_at``) whose ``prior`` keeps, per
-#:   criterion, a ``ClaimRegradePrior``: the fingerprint, tally or loss, and grade it replaced. Read for its spend and
-#:   never as a reading: no reader pools a prior tally. An older build reads such a result's new tally, fingerprint and
-#:   grade as it reads any, and keeps the record under its newer-minor tolerance, leaving its spend out of a budget.
+#:   criterion, a ``ClaimRegradePrior``: the fingerprint, and tally or loss, it replaced; the grade it replaced is kept
+#:   on the trace, ``EvalTrace.claim_grades_replaced`` (default empty, left out while empty, outside
+#:   ``CLAIM_TRACE_BYTES``: criterion -> the grades replaced, oldest first). Read for its spend and never as a reading:
+#:   no reader pools a prior tally or a replaced grade. In no identity, key, label key or digest. A build at core minor
+#:   27 or below reads such a result's new tally, fingerprint and grade as it reads any, and keeps the record and the
+#:   replaced grades under its newer-minor tolerance, leaving the re-grade's spend out of a budget. The builds of this
+#:   line at this same minor 28 from before these two fields (the claims-unresolved chunk builds pushed before the
+#:   re-grade) do NOT: the tolerance reaches only a newer minor, so they refuse a result carrying ``claim_regrades`` and a
+#:   trace carrying ``claim_grades_replaced`` (``extra_forbidden``, naming each). A host that rolls back to such a pin
+#:   after applying a re-grade cannot read the re-graded cells; the line is deployed and rolled back as one, and rolled
+#:   back past only to minor 27 or below.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 CORE_SCHEMA_MINOR: int = 28
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""

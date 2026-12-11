@@ -7497,6 +7497,16 @@ class EvalTrace(CoreDocumentModel):
     #: none when it graded it, or what spent the re-judge when it lost it again. Empty (left out) for a cell that lost
     #: no criterion and no step, or whose losses made no call.
     claim_losses: dict[DimName, ClaimLossRecord] = Field(default_factory=dict, exclude_if=lambda losses: not losses)
+    #: Each claim criterion graded again under a later definition (``EvalResult.claim_regrades``), by the criterion's
+    #: name: every grade a re-grade replaced in :attr:`claim_grades`, oldest first, each naming the definition it was
+    #: graded under (``criterion_fingerprint``), which the re-grade's record names as its prior's ``fingerprint``.
+    #: Written in the same write as the grade that replaced it, so the old grade outlives a result write that loses
+    #: after it. Never read as current: no reading, tally or label reads it. Outside :data:`CLAIM_TRACE_BYTES` (it
+    #: adds at most one grade per re-grade), and in no identity, fingerprint or digest. Empty (left out) for a cell
+    #: never graded again under a later definition, or whose criteria held no grade when they were.
+    claim_grades_replaced: dict[DimName, list[ClaimGrade]] = Field(
+        default_factory=dict, exclude_if=lambda replaced: not replaced
+    )
 
     @model_validator(mode="after")
     def _evidence_and_its_declaration_travel_together(self) -> Self:
@@ -7723,9 +7733,12 @@ class ClaimRescore(EvalDocumentModel, CoreShapeModel):
 class ClaimRegradePrior(EvalDocumentModel, CoreShapeModel):
     """What a result held for one claim criterion before it was graded again under today's definition, verbatim.
 
-    Kept so the grade a re-grade replaced stays readable beside the one that replaced it. **Never read as current and
+    Kept so the tally a re-grade replaced stays readable beside the one that replaced it. **Never read as current and
     never pooled**: every reading is computed from ``EvalResult.claim_tallies``, and the measure walk reads no
-    re-grade record (``RECORD_CARRIERS``).
+    re-grade record (``RECORD_CARRIERS``). The grade it replaced stays on the cell's trace
+    (``EvalTrace.claim_grades_replaced``, under :attr:`fingerprint`), written in the same write as the grade that
+    replaced it, so no read of a result carries a trace-sized grade and a result write lost after the trace's loses no
+    grade.
     """
 
     fingerprint: str | None = Field(
@@ -7738,11 +7751,6 @@ class ClaimRegradePrior(EvalDocumentModel, CoreShapeModel):
     )
     loss: StoredClaimLoss | None = Field(
         default=None, description="Its loss (EvalResult.claim_failures); None where the cell had a tally."
-    )
-    grade: ClaimGrade | None = Field(
-        default=None,
-        description="The grade the cell's trace held for it (EvalTrace.claim_grades), which the new grade replaced "
-        "there; None where the trace held none (a criterion lost before it was graded).",
     )
 
     @model_validator(mode="after")
@@ -7762,8 +7770,9 @@ class ClaimRegrade(EvalDocumentModel, CoreShapeModel):
     A stored cell graded under an earlier definition of a criterion (its recorded fingerprint is not today's) is graded
     again from what the cell stored, under today's, whether its grade completed, lost a step, or was lost whole
     (``regrade(..., claims_definition="current")``). Its new grade, tally and fingerprint replace the old ones where
-    every reader reads them; this entry keeps what it replaced (``prior``), so the old grade stays visible and is never
-    read as current. A :class:`ClaimRescore` records a re-judge under the definition the cell recorded; this records a
+    every reader reads them; this entry keeps the fingerprint and the tally or loss it replaced (``prior``), and the
+    trace keeps the grade (``EvalTrace.claim_grades_replaced``), so the old grade stays visible and is never read as
+    current. A :class:`ClaimRescore` records a re-judge under the definition the cell recorded; this records a
     move to another definition, which is why the two are apart.
 
     **Its spend is recorded here and nowhere else**, as a :class:`ClaimRescore`'s is: ``EvalResult.cost_usd`` and
@@ -8658,7 +8667,8 @@ class EvalResult(CoreDocumentModel):
         default_factory=list,
         exclude_if=lambda regrades: not regrades,
         description="Every re-grade of the cell's claim criteria under a later definition than it was graded under, in "
-        "order (ClaimRegrade), each keeping the tally, loss and grade it replaced: never read as current, never "
+        "order (ClaimRegrade), each keeping the fingerprint, tally and loss it replaced (the grade stays on the trace, "
+        "EvalTrace.claim_grades_replaced): never read as current, never "
         "pooled. Empty (left out) when none.",
     )
 

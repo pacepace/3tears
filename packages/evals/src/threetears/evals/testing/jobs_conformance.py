@@ -114,6 +114,16 @@ class _GuardedClient:
 
         return turn_session
 
+    def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
+        """What the host's client prices the call at, or ``None`` where it prices none.
+
+        Declared, not forwarded through ``__getattr__``: a runtime protocol check reads a class's attributes
+        statically, so a forwarded one would read as no price at all, and an action admitted on its price would be
+        refused here when the host's client prices its calls.
+        """
+        price = getattr(self._inner, "price_ceiling", None)
+        return None if price is None else price(system=system, user=user, response_format=response_format)
+
     async def generate(self, **request: Any) -> Any:
         """Count the request; refuse it outside a job; inside one, send it once no call is running."""
         await self._guard.counted(f"a {self._role} request to {getattr(self._inner, 'model_name', '?')}")
