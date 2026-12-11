@@ -32,8 +32,9 @@ excerpt is still one unbroken stretch: every other character must stand in the s
 between, and its ends are read on the segment's word edges with its spaces in place.
 
 **Its identity is the fold itself.** :attr:`VerbatimFold.identity` names the revision and a digest of the categories
-it folds, the Quotation_Mark property's members, the word-edge rule and the Unicode database version the categories,
-NFKC and case folding read (``unicodedata.unidata_version``). Every step that checks a quote with this fold names that identity, so an edited
+it folds, the Quotation_Mark property's members, the word-edge rule with a digest of the Unicode data ``regex`` draws
+word boundaries from (:func:`regex_unicode_data`: ``regex`` names no Unicode version, so its data stands for one), and
+the Unicode database version the categories, NFKC and case folding read (``unicodedata.unidata_version``). Every step that checks a quote with this fold names that identity, so an edited
 class or a Python whose Unicode data differs is a changed definition that never pools with the old one, with no label
 to remember to raise.
 
@@ -67,16 +68,59 @@ _WORD_EDGE_RULE: Final = (
 )
 
 
+#: The Word_Break values UAX #29 draws word boundaries from, beside Extended_Pictographic.
+_WORD_BREAK_VALUES: Final = (
+    "ALetter",
+    "Numeric",
+    "MidNum",
+    "MidLetter",
+    "MidNumLet",
+    "Katakana",
+    "Hebrew_Letter",
+    "ExtendNumLet",
+    "Extend",
+    "Format",
+    "ZWJ",
+    "Regional_Indicator",
+    "Double_Quote",
+    "Single_Quote",
+    "WSegSpace",
+    "CR",
+    "LF",
+    "Newline",
+)
+
+
+@cache
+def _every_character() -> str:
+    return "".join(chr(code) for code in range(sys.maxunicode + 1) if not 0xD800 <= code <= 0xDFFF)
+
+
 @cache
 def unicode_property(name: str) -> tuple[str, ...]:
     """Every character of a Unicode property as the ``regex`` package reads it, in code point order: what an
     identity digests, so the property's data is part of the definition it names.
 
-    :param name: The property's name (``Quotation_Mark``, ``Sentence_Terminal``).
+    :param name: The property's name (``Quotation_Mark``, ``Sentence_Terminal``, ``Word_Break=Numeric``).
     :return: Its characters.
     """
-    every = "".join(chr(code) for code in range(sys.maxunicode + 1) if not 0xD800 <= code <= 0xDFFF)
-    return tuple(regex.findall(rf"\p{{{name}}}", every))
+    return tuple(regex.findall(rf"\p{{{name}}}", _every_character()))
+
+
+def regex_unicode_data() -> str:
+    """A digest of the Unicode data ``regex`` draws word boundaries from: each character's Word_Break value and
+    Extended_Pictographic, as it reads them. ``regex`` names no Unicode version, so its data stands for one: a
+    ``regex`` whose Unicode data moves the boundaries moves every identity that reads the fold, and one that does not
+    moves none.
+
+    :return: A sha256 hex digest.
+    """
+    return canonical_digest(
+        {
+            **{value: unicode_property(f"Word_Break={value}") for value in _WORD_BREAK_VALUES},
+            "Extended_Pictographic": unicode_property("Extended_Pictographic"),
+        }
+    )
 
 
 @dataclass(frozen=True)
@@ -106,7 +150,7 @@ class VerbatimFold:
                 "revision": self.revision,
                 "quote_categories": sorted(self.quote_categories),
                 "quotation_marks": unicode_property(self.quotation_property),
-                "word_edges": _WORD_EDGE_RULE,
+                "word_edges": [_WORD_EDGE_RULE, regex_unicode_data()],
                 "dash_categories": sorted(self.dash_categories),
                 "removed_categories": sorted(self.removed_categories),
                 "unicode": unicodedata.unidata_version,

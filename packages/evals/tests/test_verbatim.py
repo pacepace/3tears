@@ -17,6 +17,7 @@ from dataclasses import replace
 
 import pytest
 
+from threetears.evals.kernel.claims import verbatim
 from threetears.evals.kernel.claims.verbatim import VERBATIM_FOLD, excerpt_span, verbatim_span
 
 
@@ -189,7 +190,7 @@ def test_an_ellipsis_the_text_holds_is_found_like_any_other_character(
 
 #: The fold's identity on this build's classes and Unicode database, produced by ``VerbatimFold.identity`` itself. It
 #: moves with an edited class or a Python whose Unicode data differs: that is a new definition, written here on purpose.
-_PINNED_FOLD = "verbatim-fold-v4:1fda98fafd76"
+_PINNED_FOLD = "verbatim-fold-v4:8f03e507ffcc"
 
 
 def test_the_folds_identity_is_pinned_and_moves_with_each_class_and_the_revision() -> None:
@@ -203,6 +204,17 @@ def test_the_folds_identity_is_pinned_and_moves_with_each_class_and_the_revision
     }
     assert VERBATIM_FOLD.identity not in moved
     assert len(moved) == 5
+
+
+def test_the_folds_identity_moves_with_the_unicode_data_regex_draws_word_edges_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``regex`` names no Unicode version: the data it draws word boundaries from stands for one, so an upgrade that
+    moves a boundary moves the fold's identity, and every identity that reads it."""
+    before = VERBATIM_FOLD.identity
+    monkeypatch.setattr(verbatim, "regex_unicode_data", lambda: "0" * 64)
+
+    assert VERBATIM_FOLD.identity != before
 
 
 def test_a_changed_class_changes_what_matches() -> None:

@@ -196,7 +196,9 @@ sentence cited for "Ann Lee moved to York" with the first as its subject id and 
 code check, though "He" is John Smith; code cannot see which subject a reference means. Binding stays the model's, as
 the rules tell it, and the stored ids, subject id and linking words show what it joined. A stretch the splitter cannot
 break (text with no sentence terminal and no line break) is one id however long, so a subject and a value far apart in
-it stand in one id.
+it stand in one id. "can" stands in "can't" and "won" in "won't", since the fold makes an apostrophe a word edge: it
+takes a grader naming those words wrongly to mislead. An extractor's excerpt is matched with its spaces dropped, so
+"now here" stands in "nowhere".
 
 **Truth and groundedness fail apart.** A truth failure raises
 :class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, costing the cell this criterion, a truth repair

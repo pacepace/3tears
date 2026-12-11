@@ -2642,7 +2642,7 @@ async def test_the_price_ceiling_bounds_the_reask() -> None:
 #: attempts and fold. Produced by
 #: ``ClaimVerifier.identity`` itself; it moves with any change to them, and with the fold's tables or Unicode
 #: version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/verify|claimverify:43b9b055abb4"
+_PINNED_IDENTITY = "scripted/verify|claimverify:739bf3022bba"
 
 
 @pytest.mark.parametrize(
