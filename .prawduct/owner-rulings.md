@@ -413,3 +413,8 @@ were shown for the claim, how they relate (adjacent, same passage, earlier), and
 stand in the cited text under Unicode-level normalization (NFKC, casefold, Unicode whitespace, quote and dash
 categories). Every linguistic judgement (that words state the claim's value, that a reference means its subject) is
 the grader's, stated in its reply and stored. No pronoun list, number-word table or other language rule lives in code.
+
+**2026-12-11 (claims citations: word edges).** Asked whether `3tears-evals` takes `regex` as a direct dependency so
+the words a grader names (value, subject, linking, an extractor's excerpt) must start and end on Unicode word
+boundaries (UAX #29), tailored so an apostrophe between letters is an edge ("Ann Lee" in "Ann Lee's", "d'Ann Lee")
+and a separator inside a number is not ("3" not in "13", "5 million" not in "$1.5 million"), the owner said: "Yes".
