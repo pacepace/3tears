@@ -101,6 +101,18 @@ lands below the set's position and that cut's next pass, served from the set's r
   named cut's claim a pass reads the key once more; absent, or below the pass's start, the cut reads its own range from
   its listing. A pass never creates the key, nor merges its value over one found below its start (the key was lost and
   made again from the listings).
+- *A position that outlived its files* (2026-12-11: a data reset empties the delta-files volume, the cleared set's
+  files and the changed-key lists with them, and the lists begin again from place 1; the set's key, in NATS, is not
+  touched, so it named places of a list gone and every later pass of the set failed on it). Rule 1 makes a position
+  only once every cut has a file, and nothing but the volume's emptying takes a cut's file away, so a position held
+  while no cut of the set has a file outlived what it describes. The caller says so (:func:`settle_set`
+  ``files_gone``: it found no cut of the set with a file when its move began, and no settle since made one): the key
+  is then settled as rule 1 settles an absent one, its failed names unread (a cut failed since has its record), and
+  the position made replaces it at the key's revision, counted (``file_set_position_replaced_total``) and logged.
+  Kept instead when the key's position is past the one made on some table (another process replaced it first and
+  its passes moved it on). A set whose cuts kept their files never says it, so a listing naming a list begun again
+  under it still fails its pass loudly (``DeltaListMismatchError``). Reads: only on a settle the caller marks so, one
+  failed record and one ``live.json`` a cut, as for an absent key; none on any other move.
 - *A table the set gained* (2026-12-10: a report gained a source table and its set never had a position again). A
   cut whose listing records no position for a table of the pass (``at.wanted``) neither makes the position nor is
   read from: rule 1 counts it apart from a cut with no file (:attr:`SetSettled.unpositioned`,
@@ -1157,6 +1169,14 @@ _UNPOSITIONED = counter(
     "table of the set (a table the set gained after the cut was written); the caller writes such cuts whole",
 )
 
+#: set positions that outlived the files they describe, replaced from the cuts' first files (:func:`settle_set` with
+#: ``files_gone``: "A position that outlived its files" in the module docstring)
+_REPLACED = counter(
+    "file_set_position_replaced_total",
+    description="file-set positions found in their NATS key after every cut of the set had lost its files (a volume "
+    "reset), replaced by the position the cuts' first files reach once each has one",
+)
+
 #: fulls refused under their claim as older than the set's position or the cut's own listing (:func:`check_full`)
 _REFUSED_FULLS = counter(
     "file_set_full_below_set_total",
@@ -1693,9 +1713,15 @@ async def _settle(
     *,
     place: bool,
     failed_prefix: str,
+    files_gone: bool = False,
 ) -> _Settle:
     """rule 1: the set's position created only once every given cut has a file. ``held`` is the key as already read
-    (:func:`_read_position`); when it holds the position, nothing else is read. Otherwise one ``live.json`` a cut; with
+    (:func:`_read_position`); when it holds the position, nothing else is read, unless ``files_gone`` (the caller found
+    no cut of the set with a file: the position outlived the files and lists it describes, "A position that outlived
+    its files" in the module docstring). Then it is settled as if absent, the value's failed names unread (a cut failed
+    since has its record), and the position made replaces it at its revision, unless the key's is past the one made on
+    some table (another process's, made since from the same first files and moved on: kept). Otherwise one
+    ``live.json`` a cut; with
     a cut that has no file nothing is created (counted, logged); else, per table, the lowest listing, capped at the
     settling replica's own copy position (``at.wanted``, clause i), placed when ``place``, and written create-only (at
     the key's revision when it holds a value naming too few tables). A lost create returns the position found.
@@ -1706,9 +1732,12 @@ async def _settle(
     A cut with a failed record (``failed_cuts``, one KV read a cut, by key) is left out, its listing not read: it
     neither blocks the position (a failed first full) nor pulls it back to its old listing (a failed cut the set moved
     past), so a lost position is never re-derived to a range from before the failure."""
-    position, revision, named = held
-    if position is not None:
+    position, revision, held_names = held
+    if position is not None and not files_gone:
         return _Settle(position, revision, False, (), None, None, 0, 0)
+    # WHY the names unread when the files are gone: they name cuts the set moved past under the lists the reset removed;
+    # a cut whose first full failed since has its record (written before its name), read below as any cut's
+    named = frozenset() if files_gone else held_names
     tables = tuple(at.wanted)
     listed: list[CutPosition] = []
     unfiled: list[str] = []
@@ -1751,10 +1780,21 @@ async def _settle(
     # marked: every given cut is named in the value read or had its record read after it, and the write is at the
     # revision read (create-only when absent), so a name written meanwhile makes it lose rather than go unmarked
     value = _encoded(made, frozenset(left_out), named=True)
-    if revision is None:
+    # a position past the one made on some table, found with ``files_gone``, is another process's made since from the
+    # same first files and moved on by its passes: a true "at least" past this one, kept (a position is never lowered)
+    written: int | None
+    if position is not None and _below(made, position):
+        written = None
+    elif revision is None:
         written = await positions.create(key=key, value=value)
     else:
         written = await positions.update(key=key, value=value, revision=revision)
+    if written is not None and position is not None:
+        _REPLACED.inc()
+        log.warning(
+            "file set: the set's position outlived its files; replaced by the position its cuts' first files reach",
+            extra={"extra_data": {"set": set_name, "key": key, "was": dict(position), "now": dict(made)}},
+        )
     if written is None:
         # another process wrote the key first: its position is as true, and its revision the one to advance from
         found, revision, _names = await _read_position(positions, key, tables)
@@ -1770,6 +1810,7 @@ async def settle_set(
     *,
     position_prefix: str,
     failed_prefix: str,
+    files_gone: bool = False,
 ) -> SetSettled:
     """rule 1 of the set position (the owner, 2026-12-08): create the set's position only once every cut of the set has
     a file. The caller runs it once a set at the end of every move that wrote a full; :func:`update_set` does the same
@@ -1803,7 +1844,12 @@ async def settle_set(
         is left out. The caller's lease-stored form of ``FAILED_CUT_PREFIX``, required for the same reason as
         ``position_prefix``
     :ptype failed_prefix: str
-    :return: the position as the key holds it, whether this call created it, and which cuts have no file
+    :param files_gone: the caller found no cut of the set with a file when it began the work whose fulls this settle
+        follows (and has found none settled since): a position the key holds then outlived the files and lists it
+        describes, and is settled as if absent and replaced ("A position that outlived its files" in the module
+        docstring). False on every other settle: the key's position is returned, nothing else read
+    :ptype files_gone: bool
+    :return: the position as the key holds it, whether this call created (or replaced) it, and which cuts have no file
     :rtype: SetSettled
     :raises ValueError: when the cuts are not of one set
     :raises GenerationUnavailableError: when the epoch log cannot be read to place a position
@@ -1822,6 +1868,7 @@ async def settle_set(
         held,
         place=True,
         failed_prefix=failed_prefix,
+        files_gone=files_gone,
     )
     return SetSettled(
         set_name,

@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's position that outlived its files is replaced once the cuts' first files land
+
+**Fixed**. A data reset empties the delta-files volume: a loading set's files and the changed-key lists go, and the
+lists begin again from place 1. The set's position (`file-set-position.<set>`, NATS) was not touched and named a place
+of the list gone, so after the first fulls every pass of the set raised `DeltaListMismatchError` and its cuts stopped
+advancing. `settle_set(files_gone=True)` (the caller found no cut of the set with a file when its move began) now
+settles the key as rule 1 settles an absent one and replaces its position, at the key's revision, with the one the
+cuts' first files reach; a key past that one (another replica's, moved on) is kept. Counted
+`file_set_position_replaced_total`, logged once. A set whose files were kept never says it, so its pass still fails
+loudly. No read on any other settle.
+
 ### core: a cleared failed-cut record leaves nothing in the leases bucket, and a night's landed notes have a proven size
 
 **Fixed**. A file set's failed-cut record (`failed_cuts`, `file_set_failed.<set>.<cut>`) sits in the shared, bounded
