@@ -154,6 +154,23 @@ shown one per line under an id. Its ceiling's windows part grows about 2.5 times
 width was bounded by what a check can show), on every web criterion, so under a tight run cap more criteria are set
 aside as `cost_cap`. Raise the cap, or narrow `WebBudget.page_chars`, to keep the same number running.
 
+**Changed, the page shows the bracket:** the grounded share leads, the lower bound, and where some cell left a claim
+unresolved its upper bound follows it in the same cell as detail, `64% (55 to 72); 73% of placed claims`, with one
+line in the methods' Disclosures saying what the two are; a campaign with no claim unresolved shows the one figure.
+`<c>_unresolved_share` is named for what it now counts, `Share of specific claims the grader's reply could not place`
+(its descriptor's reader name; a host matching the old `Unresolved share of specific claims` updates the string): since
+citations are checked for provenance only, a claim is unresolved only when the grader's reply stays malformed. A claim
+reading's row in the contrasts table names the cells each side lost to claim grading after its cases (`12 paired; 2 of
+the arm's cells lost to claim grading`), so a share over fewer cells is not read as one over all of them, and the
+line under the scoreboard tells a ground step's losses (`unresolved_over_ceiling` among them) apart from the
+criterion's: they cost the grounded and unresolved shares and no truth reading. A claims judge with a grounded share
+that no claim read has asked about groundedness is said to read as a screen on it: the share is the grader's own
+judgement of support, which code does not check.
+
+**Hosts, the bracket's figure:** `JudgedArm.resolved_mean` (bundle, left out while None) carries the bracket's upper
+end on a grounded share's arm where it differs from `mean`, and the report input's `Judged.resolved` (by arm, left out
+while empty) hands it to the analyst beside `Judged.lost`. Neither is written where no claim was left unresolved.
+
 ### evals: the analyst's headline is the reader's most important takeaway
 
 **Changed:** the shipped analyst skill frames a report's headline as the single most important takeaway for the

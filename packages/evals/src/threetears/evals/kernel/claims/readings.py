@@ -7,12 +7,14 @@ composite:
 
 - **R1** ``<c>_false_per_unit``: asserted world claims contradicted by evidence, per unit. Lower is better.
 - **R1b** ``<c>_false_unit_share``: the share of units holding at least one. Lower is better.
-- **R2** ``<c>_grounded_share``: of asserted specific world claims, the share a document the candidate itself was given
-  supports, for a criterion declaring ``grounded_in``. A claim the ground step left unresolved is in its denominator
+- **R2** ``<c>_grounded_share``: of asserted specific world claims, the share the grader judges a document the
+  candidate itself was given to support, for a criterion declaring ``grounded_in``. Code checks a citation's provenance,
+  never its support, so the share reads the grader's judgement, which a claim read checks against people. A claim the ground step left unresolved is in its denominator
   and never its numerator, so it is a lower bound; ``<c>_grounded_share_resolved``, a diagnostic beside it, leaves
   those claims out, the upper bound. Higher is better.
-- **R2b** ``<c>_unresolved_share``: of the same claims, the share the ground step left unresolved, so the grader's
-  noise is read apart from grounding. Lower is better.
+- **R2b** ``<c>_unresolved_share``: of the same claims, the share the ground step left unresolved, the claims the
+  grader's reply could not place (a reply still malformed after its repairs), so the grader's noise is read apart from
+  grounding. Lower is better.
 
 Every other reading is a diagnostic: it explains a movement and has no better end. A host may add readings of its own,
 computed from each cell's grade and claim evidence by its claim reader and stored on the tally
@@ -37,6 +39,7 @@ from typing import Final
 from threetears.evals.kernel.claims.derived import derived_descriptors
 from threetears.evals.kernel.metrics import CLAIMS_FAMILY, MetricDescriptor, describe_rubric_dim, list_metrics
 from threetears.evals.kernel.host.measures import MeasureRegistry
+from threetears.evals.kernel.numbers import spell_share
 from threetears.evals.schema import (
     ClaimEvidence,
     ClaimGrade,
@@ -106,14 +109,17 @@ _ASKED_CELLS = (
     "research never reads 0 here"
 )
 _GROUNDED_BY = (
-    "a claim is grounded when a document the candidate itself was given, of a provenance the criterion's grounded_in "
-    "names, supports it by a quote; case evidence counts only where grounded_in names case, and a claim only the web "
-    "or case evidence the candidate was not given confirms is ungrounded"
+    "a claim is grounded when the grader judges that sentences it cites, of a document the candidate itself was given "
+    "and of a provenance the criterion's grounded_in names, support it; code checks that the cited ids were shown and "
+    "of that provenance, never that they support the claim, which is the grader's judgement and a claim read's to "
+    "check; case evidence counts only where grounded_in names case, and a claim only the web or case evidence the "
+    "candidate was not given confirms is ungrounded"
 )
 _UNRESOLVED = (
-    "a claim is unresolved when its ground answer still failed its checks after its repairs, or the cell's repair "
-    f"budget left it un-asked; it is not grounded. A cell with more unresolved claims than the larger of "
-    f"{float(CLAIM_UNRESOLVED_SHARE):.0%} of its asserted specific claims or {CLAIM_UNRESOLVED_FLOOR} loses its "
+    "a claim is unresolved when the grader's reply could not place it: its ground answer was still malformed after "
+    "its repairs (an id unknown or not shown for it, the claim missing or doubled), or the cell's repair budget left "
+    f"it un-asked; it is not grounded. A cell with more unresolved claims than the larger of "
+    f"{spell_share(float(CLAIM_UNRESOLVED_SHARE))} of its asserted specific claims or {CLAIM_UNRESOLVED_FLOOR} loses its "
     "ground step (unresolved_over_ceiling), and reads none of these"
 )
 _SPECIFIC = f"A specific claim states a name, number, date or rule a source could settle; {_ASSERTED}"
@@ -149,13 +155,13 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             evidence=f"{_GROUNDED_BY}; {_UNRESOLVED}. {_SPECIFIC}",
         ),
         "unresolved_share": _ClaimReadingSpec(
-            "Unresolved share of specific claims",
+            "Share of specific claims the grader's reply could not place",
             lower_is_better=True,
             share=True,
             formula="asserted specific world claims the ground step left unresolved / asserted specific world claims",
             population=_ASKED_CELLS,
-            evidence=f"{_UNRESOLVED}. It reads the grader's citations, not the candidate's sources, so the grounded "
-            f"share's movement is read apart from it. {_SPECIFIC}",
+            evidence=f"{_UNRESOLVED}. It reads the grader's replies, never the candidate's sources or whether a claim "
+            f"is supported, so the grounded share's movement is read apart from it. {_SPECIFIC}",
         ),
         "grounded_share_resolved": _ClaimReadingSpec(
             "Grounded share of resolved specific claims",

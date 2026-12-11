@@ -1194,7 +1194,7 @@ its own, and none enters a case's pass:
 | False claims per answer (`answer.claims_false_per_unit`) | Claims the case's evidence contradicts, per answer | Lower |
 | Share of answers with a false claim (`answer.claims_false_unit_share`) | Answers holding at least one | Lower |
 | Grounded share of specific claims (`answer.claims_grounded_share`), with `grounded_in` | Specific claims the candidate's own documents support, an unresolved claim counted as not grounded | Higher |
-| Unresolved share of specific claims (`answer.claims_unresolved_share`), with `grounded_in` | Specific claims whose citation the grader could not repair | Lower |
+| Share of specific claims the grader's reply could not place (`answer.claims_unresolved_share`), with `grounded_in` | Specific claims whose ground answer stayed malformed after its repairs (an id unknown or not shown, the claim missing or doubled) | Lower |
 
 **How the grader cites.** Each document the grader reads is shown split into its sentences or table rows, each under
 an id (`S3.1`, `S3.2`; its title as `S3.0`). A citation names the ids of every sentence of one document it relies on,
@@ -1215,11 +1215,18 @@ and `end` are code-point offsets into it. A record kept elsewhere that names a t
 spans in it joins a citation by code, given that same text: to join on a segment, hand the other side the trimmed
 text. A text extracted or decoded otherwise digests differently, and does not join.
 
-A claim is unresolved when the grader's citation for it still fails its checks after its repairs, or the repair budget
-runs out before it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking
-nothing, `_grounded_share_resolved` leaves unresolved claims out, the upper bound. An answer with more unresolved
-claims than the larger of 10% of its specific claims or 2 reads none of the three: its groundedness is lost
+A claim is unresolved when the grader's reply could not place it: its ground answer is still malformed after its
+repairs (an id unknown or not shown for the claim, the claim missing or doubled), or the repair budget runs out before
+it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking nothing,
+`_grounded_share_resolved` leaves unresolved claims out, the upper bound. An answer with more unresolved claims than
+the larger of 10% of its specific claims or 2 reads none of the three: its groundedness is lost
 (`unresolved_over_ceiling`), since that many failed citations say more about the grader than the answer.
+
+On the report page the grounded share leads, and where some answer left a claim unresolved its upper bound follows it
+as detail (`88% (79 to 96); 92% of placed claims`); a campaign with none shows the one figure. A row naming cells lost
+to claim grading says so beside the reading, in its cases (`12 paired; 6 of the arm's cells lost to claim grading`),
+since the share reads only the cells that kept it. The grounded share is the grader's judgement of support: until a
+claim read checks that judgement against people, the page says it reads as a screen.
 
 Beside them, and ranking nothing, each answer's asserted claims are counted true (`_true`), false (`_false`) and
 undetermined (`_undetermined`: no shared evidence settled them), which add up to its asserted claims, and the false
