@@ -114,6 +114,7 @@ from pydantic import BaseModel
 from threetears.core.frozen_state import frozen, hashed_map, with_entry, without_entry
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogState
 from threetears.nats.errors import (
+    ChangeLogKeyMovedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
     KvError,
@@ -1336,6 +1337,10 @@ class FakeChangeLog:
         self._kept: frozenset[int] = frozenset()
         #: every key a purge removed records of, in order, with the sequence it removed through
         self.removed: list[tuple[str, int]] = []
+        #: the keyed reads of a key's last record (:meth:`last`), and the appends refused for naming a key's last
+        #: record wrongly: what a test counts of a writer's chain (plan 2 T7b)
+        self.last_reads = 0
+        self.key_moved = 0
         self._entries: list[ChangeLogEntry] = []
         self._next_seq = 1
         self._max_bytes: int | None = None
@@ -1564,8 +1569,21 @@ class FakeChangeLog:
         """
         return self._max_age
 
-    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False, keep: bool = False) -> int:
+    async def append(
+        self,
+        key: str,
+        value: bytes,
+        *,
+        msg_id: str,
+        supersedes: bool = False,
+        keep: bool = False,
+        expected_last: int | None = None,
+    ) -> int:
         """append one record, deduplicated by ``msg_id``, and say its sequence.
+
+        With ``expected_last`` the record lands only where the key's last record held is that sequence (``0``: none),
+        as the server checks ``Nats-Expected-Last-Subject-Sequence``; otherwise refused with
+        :class:`~threetears.nats.errors.ChangeLogKeyMovedError` and nothing stored (counted in :attr:`key_moved`).
 
         With ``keep`` the record is never dropped by :meth:`age_out`; refused, as the server refuses a ``Nats-TTL``
         header, while the log takes no kept records (:meth:`raise_bound` with ``keep_records``).
@@ -1586,10 +1604,13 @@ class FakeChangeLog:
         :ptype supersedes: bool
         :param keep: whether the record never expires by age
         :ptype keep: bool
+        :param expected_last: the key's last record the append names, or ``None``
+        :ptype expected_last: int | None
         :return: the sequence
         :rtype: int
         :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups
         :raises KvError: when ``keep`` and the log takes no kept records
+        :raises ChangeLogKeyMovedError: when ``expected_last`` is not the key's last record
         """
         self._reachable()
         if not self._present:
@@ -1607,6 +1628,15 @@ class FakeChangeLog:
             )
         if keep and not self._keeps:
             raise KvError(f"change log {self._bucket} refused an append: per-message TTL is disabled")
+        if expected_last is not None:
+            held = next((entry.seq for entry in reversed(self._entries) if entry.key == key), 0)
+            if held != expected_last:
+                self.key_moved += 1
+                raise ChangeLogKeyMovedError(
+                    f"change log {self._bucket} refused an append: wrong last sequence: {held}",
+                    bucket=self._bucket,
+                    key=key,
+                )
         size = len(key) + len(value) + _STORED_MESSAGE_OVERHEAD
         if self._max_bytes is not None and self._bytes + size > self._max_bytes:
             raise KvFullError(
@@ -1614,7 +1644,7 @@ class FakeChangeLog:
             )
         seq = self._next_seq
         self._next_seq += 1
-        self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value))
+        self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value, kept=keep))
         if keep:
             self._kept = self._kept | {seq}
         self._bytes += size
@@ -1640,6 +1670,7 @@ class FakeChangeLog:
         """
         self._granted(key)
         self._present_or_raise()
+        self.last_reads += 1
         return next((entry for entry in reversed(self._entries) if _subject_matches(key, entry.key)), None)
 
     async def at(self, seq: int) -> ChangeLogEntry | None:

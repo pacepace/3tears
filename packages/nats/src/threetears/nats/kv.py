@@ -81,6 +81,7 @@ from threetears.nats._stream_listing import stream_subjects
 from threetears.nats._kv_markers import KV_OPERATION_HEADER, is_kv_removal
 from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.errors import (
+    ChangeLogKeyMovedError,
     ChangeLogUpdateRefusedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
@@ -4635,7 +4636,16 @@ class NatsChangeLog:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was {what}", bucket=self._bucket)
         return state
 
-    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False, keep: bool = False) -> int:
+    async def append(
+        self,
+        key: str,
+        value: bytes,
+        *,
+        msg_id: str,
+        supersedes: bool = False,
+        keep: bool = False,
+        expected_last: int | None = None,
+    ) -> int:
         """append one record under ``key``, and say the sequence the stream gave it.
 
         With ``keep`` the publish carries ``Nats-TTL: never`` (:data:`~threetears.nats.change_log.KEPT_RECORD_TTL`): the
@@ -4661,11 +4671,17 @@ class NatsChangeLog:
         :param keep: whether the record never expires by age (the log's owner turns this on: :meth:`raise_bound`
             with ``keep_records``)
         :ptype keep: bool
+        :param expected_last: the sequence of the key's last record the log must hold for the append to land (``0``:
+            none), sent as ``Nats-Expected-Last-Subject-Sequence``; the server compares it against the key's subject
+            alone and stores nothing when it differs. ``None`` sends no expectation (as before)
+        :ptype expected_last: int | None
         :return: the record's sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the broker holds no such stream; nothing is created
         :raises KvFullError: when the log is at its bound
         :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups; nothing is recorded
+        :raises ChangeLogKeyMovedError: when ``expected_last`` is not the key's last record (error 10071); nothing is
+            recorded
         :raises KvError: when the append failed otherwise, or its outcome is unknown
         """
         js = self._client.jetstream_context()
@@ -4674,6 +4690,8 @@ class NatsChangeLog:
             headers[Header.ROLLUP] = "sub"
         if keep:
             headers[_MSG_TTL_HEADER] = KEPT_RECORD_TTL
+        if expected_last is not None:
+            headers[Header.EXPECTED_LAST_SUBJECT_SEQUENCE] = str(expected_last)
         try:
             ack = await publish_bounded(
                 js,
@@ -4693,6 +4711,12 @@ class NatsChangeLog:
                 )
                 rollup_refused.server_error_code = api_err_code(exc)
                 raise rollup_refused from exc
+            if expected_last is not None and api_err_code(exc) in _JS_ERR_WRONG_LAST_SEQUENCE:
+                raise ChangeLogKeyMovedError(
+                    f"change log {self._stream} refused an append naming {key}'s last record {expected_last}: {exc}",
+                    bucket=self._bucket,
+                    key=key,
+                ) from exc
             refusal = _refusal_for_its_room_or_size(exc)
             if refusal is not None:
                 raise refusal(f"change log {self._stream} refused an append: {exc}", bucket=self._bucket) from exc
@@ -4801,10 +4825,12 @@ class NatsChangeLog:
         """
         subject = str(raw.subject)
         prefix = f"$KV.{self._bucket}."
+        headers = getattr(raw, "headers", None) or {}
         return ChangeLogEntry(
             seq=int(raw.seq),
             key=subject[len(prefix) :] if subject.startswith(prefix) else subject,
             value=raw.data or b"",
+            kept=headers.get(_MSG_TTL_HEADER) == KEPT_RECORD_TTL,
         )
 
     async def last(self, key: str) -> ChangeLogEntry | None:

@@ -8,7 +8,8 @@ packages (bumped in lock-step).
 
 ### core, nats, epoch: the change log can keep a listed table's records until the hub removes them (plan 2 T7b, expand)
 
-**Added**, every part off until a site turns it on (the owner's rulings):
+**Added** (the owner's rulings). Keeping records is off until a site turns it on; the chain (the last two items) is on
+for every append once a writer runs this release:
 
 - *The pod names its listed tables.* `NatsProxyL3Backend.tell_listed_tables(provider)` puts
   `COMMIT_LISTED_FIELD` (`listed_tables`, a list of table names) on each `l3.tx.commit` and `l3.load_files`; the writer
@@ -34,15 +35,36 @@ packages (bumped in lock-step).
   `EpochGenerationSource.remove_listed(key, incarnation, through)` for each key the verified pod reads the table under:
   one purge of that key's subject, never past N (`NatsChangeLog.remove_through`; the log denies deleting one message).
 
-**Not built, the owner's to settle:** a list fallen past the log's age still writes its gap entry, kept records or
-not. The log cannot say whether an unkept record of a listed table, appended after a kept one under the same key,
-aged out; a walk judged by what the log holds skipped such a record silently, and the table's generation read went
-back to the older kept record. Until settled, the writer must never append an unkept record to a key after a kept one.
+- *Every record names its key's previous one* (option B, the owner's ruling). `EpochGenerationSource` appends each
+  record, on every path (a write's advance, the hub's own, a restore, a single statement's), with `"prev"` (the
+  sequence of the key's last record, `0` for none) as the body's last field, and sends the same as
+  `Nats-Expected-Last-Subject-Sequence` (`ChangeLogLike.append(..., expected_last=)`), so the log refuses it
+  (`ChangeLogKeyMovedError`) unless that is still the key's last record. The writer remembers the last record it
+  appended to each key, so an append reads nothing; on a miss, or a refused append, it reads the key's last record
+  once, by key, and tries again (`collection_epoch_change_key_moved_total`). Night size: 1,000 appends over 40 tables
+  read 40 records. Appends to one key now take turns: one process's run one at a time (a lock a key); another
+  process's is refused and tried again, each refusal another writer's record landing, so N processes writing one key
+  at once settle in at most N rounds (32 on one key, live); three refusals in a row with the key's last record unmoved
+  fail the append, loudly. `ChangeLogEntry.kept` says a record is kept.
+- *Readers judge by the chain.* `changes_after` misses nothing exactly when each key's records link back to the mark,
+  whatever the log's age: a list fallen past the log's age lists the kept records it still holds, and any walk is
+  told a record that left the log once a later record of its key names it. Where nothing names the next record (a
+  record without the field, from a writer built before it; the span after a key's last record) the log's age judges,
+  as before, so a link is trusted only between two records that both carry the field. A table's generation never
+  goes back to a kept record held below the log's age: such a key is read as one whose records aged out. Old readers
+  ignore the field. `stored_prev` reads it off the body's last bytes; `epoch_body_naming_prev` adds it.
+
+**Still judged by age:** a key's last record below the log's age says nothing of a later one that aged out with no
+record after it, so a list behind the log's age on a table quiet since waits (its readers are told it is behind)
+until the table's next record names what came before it.
 
 **Consumers:** the hub reads `COMMIT_LISTED_FIELD` on `l3.tx.commit` and `l3.load_files` and passes
 `keep=table in listed` to `advance_for_write`; answers `hub_listed_records_remove`; sets `keeps_records` per site.
-The reports pod calls `tell_listed_tables(folds.listed_tables)` and `folds.remove_listed_by(...)`. Roll the readers
-(every pod and the hub) before any site turns kept records on.
+Its broker's appends carry the chain once it runs this release (no code of its own), and its grant must allow a
+direct get of a key's last record (already granted for reads). The reports pod calls
+`tell_listed_tables(folds.listed_tables)` and `folds.remove_listed_by(...)`, and reads its tables with its
+`PodTenants` (a wildcard reader past the log's age is judged by age, as before). Roll every reader and writer of the
+log before any site turns kept records on.
 
 ### core: a set's failed cuts from one read of its position
 

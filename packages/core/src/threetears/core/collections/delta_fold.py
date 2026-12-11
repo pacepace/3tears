@@ -3549,9 +3549,10 @@ class DeltaFolds:
         # the newest record this round's entries carry the list past (listed, or inside a gap entry's span)
         passed: str | None = None
         if split_generation_token(through) is not None and newest > int(through.rpartition(":")[2]):
-            # judged by how far the log aged out (ChangeLogState.held_from), never by a kept record holding its front:
-            # nothing in the log says whether an unkept record of the table beside a kept one aged out (plan 2 T7b,
-            # stopped: the owner's to settle), so a walk past the log's age stays the gap entry below, never a skip
+            # judged by each key's chain (plan 2 T7b, option B): a list past the log's age lists the kept records it
+            # still holds where each names the one before it back to the list's last, and writes the gap entry below
+            # where a link does not meet (a record left the log) or none can say (a record a writer built before the
+            # chain appended, or the span after a key's last record), never a skip
             walk = await changes.changes_after(name, through, now)
             fileless = self._fileless_past_full(name, walk) if name not in self._fileless else None
             if fileless is not None:

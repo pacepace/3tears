@@ -6,9 +6,14 @@ The contract this pins (the owner's rulings):
   the log's age;
 - once the list holds it (or a gap entry passed it) and the log has aged past it, the fold asks the hub to remove it,
   once; the hub removes exactly that table's records, never past how far the log aged out;
-- a list fallen past the log's age still writes its gap entry, kept records or not: the log cannot say whether an
-  unkept record of the table beside the kept ones aged out, so listing what it still holds could skip one silently
-  (the walk that would list them is the owner's to settle);
+- every record names its key's previous one, checked by the log at the append (option B): a list fallen past the
+  log's age lists the kept records it still holds where each links back to its last, and writes its gap entry where a
+  link does not meet (an unkept record between two kept ones aged out), where a record names none (a writer built
+  before the chain, judged by age as before), or where nothing after a key's last record can say; the table's
+  generation never goes back to a kept record held below the log's age;
+- the writer reads a key's last record once, then names the one it appended last; another writer's append, or a
+  record it named leaving the log, costs one refused append and one keyed read;
+- a pod catching up, with change files kept or deleted once covered, gets every change or a loud gap;
 - an unlisted table's record, a pod that names no listed table, a writer built before ``keep`` and a log that keeps no
   records all behave as before: the record ages out, and a list that missed it writes its gap entry, the loud answer;
 - the keeper publishes how far the log aged out, and every reader judges age by it, not by a kept record holding the
@@ -19,6 +24,7 @@ The contract this pins (the owner's rulings):
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -31,10 +37,17 @@ pa = pytest.importorskip("pyarrow")
 from packages.core.tests.arrow_door_support import RecordingHub  # noqa: E402
 from threetears.core.backends.broker_generation import COMMIT_LISTED_FIELD, naming_listed_tables  # noqa: E402
 from threetears.core.collections.caller_transaction import CallerTransaction  # noqa: E402
-from threetears.core.collections.delta_files import TableDelta, versioned_write_id, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import DeltaRetention, TableDelta, versioned_write_id, write_delta_file  # noqa: E402
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_list import DeltaListPosition, delta_file_ranges_at  # noqa: E402
-from threetears.core.collections.epoch_change import ChangedRow, advance_recording  # noqa: E402
+from threetears.core.collections.epoch_change import (  # noqa: E402
+    RECORD_DROPPED,
+    ChangedRow,
+    advance_recording,
+    epoch_change_body,
+    read_epoch_change_body,
+    stored_prev,
+)
 from threetears.core.collections.generation import advance_for_write  # noqa: E402
 from threetears.core.collections.schema_backed import (  # noqa: E402
     BIGINT_TYPE,
@@ -45,8 +58,10 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
 )
 from threetears.core.collections.volume_fulls import FullTable, publish_full_manifest  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
+from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
 from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
+from threetears.core.tenancy import PodTenants  # noqa: E402
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
 from threetears.epoch.generation import generation_kv_key  # noqa: E402
 from threetears.nats.change_log import ChangeLogState  # noqa: E402
@@ -112,15 +127,18 @@ class _Hub:
         self.removed.append(await self.source.remove_listed(generation_kv_key(table), incarnation, through))
 
 
-async def _kept_log(keeps: bool = True) -> tuple[FakeNatsClient, EpochGenerationSource, EpochGenerationReader]:
+async def _kept_log(
+    keeps: bool = True, *, keyed: bool = False
+) -> tuple[FakeNatsClient, EpochGenerationSource, EpochGenerationReader]:
     """the log declared, and (``keeps``) its owner turning kept records on: one write after, so the writer's view of
-    the log says it keeps them."""
+    the log says it keeps them. ``keyed``: the reader is a pod's, reading each table by its keys (here the platform
+    key), so a walk is judged by each key's chain; otherwise it reads every key through the wildcard."""
     bus = FakeNatsClient()
     source = EpochGenerationSource(bus, keeps_records=keeps)
     await source.advance(_ELSEWHERE)
     await source.raise_bound(rollups=False)
     await source.advance(_ELSEWHERE)
-    return bus, source, EpochGenerationReader(bus)
+    return bus, source, EpochGenerationReader(bus, tenants=PodTenants() if keyed else None)
 
 
 def _log(bus: FakeNatsClient) -> FakeChangeLog:
@@ -147,10 +165,15 @@ async def _started(
     at: str,
     version: int,
     hub: _Hub | None = None,
+    retention: DeltaRetention = "keep",
 ) -> DeltaFolds:
     publish_full_manifest(root, term=version - 4, tables={name: FullTable(version=at) for name in tables})
     folds = DeltaFolds(
-        root, [FoldedTable.of(_schema(name), scope=_SCOPE) for name in tables], retention="keep", workers=workers
+        root,
+        [FoldedTable.of(_schema(name), scope=_SCOPE) for name in tables],
+        retention=retention,
+        workers=workers,
+        copies=NO_COPIES if retention == "delete" else None,
     )
     folds.remove_listed_by(hub)
     await folds.start(_NoL3(), source, changes=reader, version=version)
@@ -187,13 +210,12 @@ async def _span(
 
 
 async def _away_past_the_log_s_age(
-    tmp_path: Path, workers: ProcessWorkers, *, keep: bool
+    tmp_path: Path, workers: ProcessWorkers, *, keep: bool, keyed: bool = False
 ) -> tuple[FakeNatsClient, EpochGenerationSource, EpochGenerationReader, str, str]:
     """a writer lists one commit, goes away; a second commit and a night of other records follow, and the log ages out
-    every record it does not keep; the keeper publishes how far. Both commits kept, or neither: a key never holds an
-    unkept record after a kept one (the writer's per-key promise; the report names what breaks without it). Answers
-    the bus, source, reader, the listed commit and the unheard one."""
-    bus, source, reader = await _kept_log()
+    every record it does not keep; the keeper publishes how far. Both commits kept, or neither. Answers the bus,
+    source, reader, the listed commit and the unheard one."""
+    bus, source, reader = await _kept_log(keyed=keyed)
     start = f"{(await _state(bus)).incarnation}:{(await _state(bus)).last_seq}"
     folds = await _started(tmp_path, source, reader, workers, (_LISTED,), at=start, version=5)
     listed = await _commit(folds, source, tmp_path, _LISTED, "w0001", keep=keep)
@@ -245,14 +267,14 @@ async def test_a_listed_table_s_record_outlives_the_log_s_age_until_listed_then_
     await folds.close()
 
 
-async def test_a_list_fallen_past_the_log_s_age_writes_its_gap_and_the_kept_records_it_passed_are_removed(
+async def test_a_list_fallen_past_the_log_s_age_lists_every_kept_record_when_each_links_back_to_its_last(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
-    """Flips if a list whose writer was away past the log's age lists past the span silently, though the log still
-    holds the table's kept records there (nothing in the log says whether an unkept record of the table beside them
-    aged out: the walk judged by what the log holds skipped one, test_an_unlisted_table_s_record_ages_out...), or if
-    the kept records the gap entry passed stay in the log for ever."""
-    bus, source, reader, listed, unheard = await _away_past_the_log_s_age(tmp_path, workers, keep=True)
+    """Flips if a list whose writer was away past the log's age writes a gap entry, or skips a record, where every
+    record of its table the log still holds (kept) names the one before it back to the list's last: the chain says
+    nothing left the log, whatever its age (plan 2 T7b, option B). And if the records it then lists are not asked
+    removed."""
+    bus, source, reader, listed, unheard = await _away_past_the_log_s_age(tmp_path, workers, keep=True, keyed=True)
     assert _log(bus).holds(_seq(unheard)), "the kept record outlived the log's age"
     head = await _state(bus)
     assert head.aged_out_through == head.last_seq, "every record the log does not keep has aged out"
@@ -260,12 +282,175 @@ async def test_a_list_fallen_past_the_log_s_age_writes_its_gap_and_the_kept_reco
     again = await _started(
         tmp_path, source, reader, workers, (_LISTED,), at=f"{head.incarnation}:{head.last_seq}", version=9, hub=hub
     )
+    after = await _commit(again, source, tmp_path, _LISTED, "w0003", keep=True)
     await _list_round(again, _LISTED)
-    span = await _span(reader, tmp_path, workers, listed, unheard)
-    assert (span.outcome, span.reason) == ("incomplete", "list_gap"), span
-    assert hub.asks == [(_LISTED, head.incarnation, _seq(unheard))]
+    span = await _span(reader, tmp_path, workers, listed, after)
+    assert span.outcome == "complete" and [r.token for r in span.records] == [unheard, after], span
+    assert head.aged_out_through is not None
+    assert hub.asks == [
+        (_LISTED, head.incarnation, _seq(listed)),
+        (_LISTED, head.incarnation, head.aged_out_through),
+    ], "the list's last at its start, then through how far the log aged out once it listed past it"
     assert not _log(bus).holds(_seq(listed)) and not _log(bus).holds(_seq(unheard))
+    assert _log(bus).holds(_seq(after)), "a record the log has not aged past stays"
     await again.close()
+
+
+async def test_an_unkept_record_after_a_kept_one_that_aged_out_is_a_gap_never_a_generation_gone_back(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if, once an unkept record appended after a kept one of the same key (the hub's own advance of a listed
+    table) has aged out, the table's generation goes back to the kept one, or any walk passes over the lost record:
+    while nothing names it the generation is read as for a table whose records aged out and a list behind is told it
+    is behind; once the next record names it, the list writes its gap entry. The case that broke the walk judged by
+    what the log holds (plan 2 T7b)."""
+    bus, source, reader = await _kept_log(keyed=True)
+    start = await _state(bus)
+    folds = await _started(
+        tmp_path, source, reader, workers, (_LISTED,), at=f"{start.incarnation}:{start.last_seq}", version=5
+    )
+    listed = await _commit(folds, source, tmp_path, _LISTED, "w0001", keep=True)
+    await folds.close()
+    kept = await _commit(None, source, tmp_path, _LISTED, "w0002", keep=True)
+    lost = await source.advance(_LISTED)
+    for _ in range(3):
+        await source.advance(_ELSEWHERE)
+    _log(bus).age_out((await _state(bus)).last_seq)
+    head_mark = await source.publish_aged_out_through()
+    assert _log(bus).holds(_seq(kept)) and not _log(bus).holds(_seq(lost))
+    now = await source.current(_LISTED)
+    assert _seq(now) != _seq(kept) and _seq(now) < _seq(lost), "never back to the kept record: read as aged out"
+    assert (await reader.quiet_after(_LISTED, listed)).aged_out, "a mark behind it is told it aged out"
+    hub = _Hub(source)
+    head = await _state(bus)
+    again = await _started(
+        tmp_path, source, reader, workers, (_LISTED,), at=f"{head.incarnation}:{head.last_seq}", version=9, hub=hub
+    )
+    await _list_round(again, _LISTED)
+    behind = await _span(reader, tmp_path, workers, listed, lost)
+    assert behind.outcome == "incomplete", behind
+    after = await _commit(again, source, tmp_path, _LISTED, "w0003", keep=True)
+    walk = await reader.changes_after(_LISTED, listed, after)
+    assert (walk.complete, walk.reason) == (False, "aged_out"), "the next record names the lost one"
+    span = await _span(reader, tmp_path, workers, listed, after)
+    assert (span.outcome, span.reason) == ("incomplete", "list_gap"), span
+    assert head_mark == head.aged_out_through
+    await again.close()
+
+
+async def test_a_record_a_writer_built_before_the_chain_appended_is_judged_by_age_and_never_vouched_past(
+    tmp_path: Path,
+) -> None:
+    """Flips if a record naming no previous one (a writer built before the chain, mid-upgrade) is trusted as a link:
+    a walk past the log's age over it must be told it aged out, as before, even where the records either side link;
+    within the log's age nothing changes. Or if a reader reads a record naming its previous one any other way than
+    one naming none (an older reader ignores the field)."""
+    bus, source, reader = await _kept_log(keyed=True)
+    mark = await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", "0"])], keep=True)
+    kept = await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", "1"])], keep=True)
+    old_body = epoch_change_body(_LISTED, [ChangedRow(ids=["TX", "2"])])
+    old = await _log(bus).append(generation_kv_key(_LISTED), old_body, msg_id="an older writer", keep=True)
+    newer = await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", "3"])], keep=True)
+    (stored,) = await _log(bus).records_after(generation_kv_key(_LISTED), _seq(newer) - 1, _seq(newer))
+    assert stored_prev(stored.value) == old, "the writer named the older writer's record, the key's last"
+    within = await reader.changes_after(_LISTED, mark, newer)
+    assert within.complete and [c.token for c in within.changes] == [kept, f"{mark.rpartition(':')[0]}:{old}", newer]
+    for _ in range(3):
+        await source.advance(_ELSEWHERE)
+    _log(bus).age_out((await _state(bus)).last_seq)
+    await source.publish_aged_out_through()
+    tail = await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", "4"])], keep=True)
+    past = await reader.changes_after(_LISTED, mark, tail)
+    assert (past.complete, past.reason) == (False, "aged_out"), "the link into the older writer's record is untrusted"
+    linked = await reader.changes_after(_LISTED, newer, tail)
+    assert linked.complete, "two records that both name their previous one link, whatever the age"
+    token = f"{mark.rpartition(':')[0]}:{old}"
+    assert read_epoch_change_body(stored.value, _LISTED, token) == read_epoch_change_body(
+        stored.value.rpartition(b',"prev":')[0] + b"}", _LISTED, token
+    ), "the field changes nothing a reader reads"
+
+
+async def _catching_up(tmp_path: Path, workers: ProcessWorkers, retention: DeltaRetention) -> tuple[Any, Any, Any]:
+    """a pod catching up across a list whose first record the hub removed from the log once listed, then a span where
+    an unkept record (the hub's own advance) aged out between two kept ones while the writer was away. Answers the
+    spans a catching-up reader is given: start to the first record, the first to the last, and the same read again."""
+    bus, source, reader = await _kept_log(keyed=True)
+    start = await _state(bus)
+    begin = f"{start.incarnation}:{start.last_seq}"
+    hub = _Hub(source)
+    folds = await _started(
+        tmp_path, source, reader, workers, (_LISTED,), at=begin, version=5, hub=hub, retention=retention
+    )
+    first = await _commit(folds, source, tmp_path, _LISTED, "w0001", keep=True)
+    for _ in range(3):
+        await source.advance(_ELSEWHERE)
+    _log(bus).age_out((await _state(bus)).last_seq)
+    await source.publish_aged_out_through()
+    await _list_round(folds, _LISTED)
+    assert not _log(bus).holds(_seq(first)), "listed, aged past, and removed"
+    await folds.close()
+    await _commit(None, source, tmp_path, _LISTED, "w0002", keep=True)
+    await source.advance(_LISTED)
+    await _commit(None, source, tmp_path, _LISTED, "w0003", keep=True)
+    for _ in range(3):
+        await source.advance(_ELSEWHERE)
+    _log(bus).age_out((await _state(bus)).last_seq)
+    await source.publish_aged_out_through()
+    head = await _state(bus)
+    again = await _started(
+        tmp_path,
+        source,
+        reader,
+        workers,
+        (_LISTED,),
+        at=f"{head.incarnation}:{head.last_seq}",
+        version=9,
+        hub=hub,
+        retention=retention,
+    )
+    last = await _commit(again, source, tmp_path, _LISTED, "w0004", keep=True)
+    await _list_round(again, _LISTED)
+    spans = (
+        await _span(reader, tmp_path, workers, begin, first, position=0),
+        await _span(reader, tmp_path, workers, first, last),
+        await _span(reader, tmp_path, workers, first, last),
+    )
+    await again.close()
+    return spans
+
+
+def _every_change_or_a_loud_gap(span: Any, wanted: Sequence[str] | None) -> None:
+    """a span ends with every change asked for, or says it does not: never complete and short."""
+    if span.outcome == "complete":
+        assert wanted is not None and [r.token for r in span.records] == list(wanted), span
+    else:
+        assert span.outcome == "incomplete" and span.reason, span
+
+
+async def test_a_pod_catching_up_with_change_files_kept_gets_every_change_or_a_loud_gap(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if, with every change file kept (``retention="keep"``), a pod catching up is given a span short of a
+    change without being told: across a record the hub removed once listed it is given that record, from the list;
+    across an unkept record that aged out between two kept ones it is told the gap."""
+    whole, across, again = await _catching_up(tmp_path, workers, "keep")
+    assert whole.outcome == "complete" and len(whole.records) == 1, "the removed record is the list's to give"
+    _every_change_or_a_loud_gap(whole, [whole.records[0].token])
+    assert (across.outcome, across.reason) == ("incomplete", "list_gap"), across
+    assert (again.outcome, again.reason) == (across.outcome, across.reason), "the same answer every time it is asked"
+
+
+async def test_a_pod_catching_up_with_covered_change_files_deleted_gets_every_change_or_a_loud_gap(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if, with a change file deleted once the fulls cover it (the default, ``retention="delete"``), a pod
+    catching up is given a span short of a change without being told, across a record the hub removed once listed
+    or an unkept record that aged out between two kept ones."""
+    whole, across, again = await _catching_up(tmp_path, workers, "delete")
+    assert whole.outcome == "complete" and len(whole.records) == 1, "the removed record is the list's to give"
+    _every_change_or_a_loud_gap(whole, [whole.records[0].token])
+    assert (across.outcome, across.reason) == ("incomplete", "list_gap"), across
+    assert (again.outcome, again.reason) == (across.outcome, across.reason), "the same answer every time it is asked"
 
 
 async def test_the_hub_removes_nothing_younger_than_the_log_s_age_whatever_it_is_asked(tmp_path: Path) -> None:
@@ -311,17 +496,20 @@ async def test_an_unlisted_table_s_record_ages_out_as_before_and_a_list_that_mis
     await again.close()
 
 
-async def test_a_kept_record_is_stored_byte_for_byte_as_an_unkept_one_and_a_log_that_keeps_none_takes_it_plainly(
+async def test_a_kept_record_is_stored_as_an_unkept_one_and_a_log_that_keeps_none_takes_it_plainly(
     tmp_path: Path,
 ) -> None:
-    """Flips if keeping a record changes what is stored (an older reader reads every record as before), or if a
-    write naming its table listed fails, or is kept, on a log whose owner did not turn kept records on."""
+    """Flips if keeping a record changes what is stored but the previous record it names (an older reader reads every
+    record as before), or if a write naming its table listed fails, or is kept, on a log whose owner did not turn kept
+    records on."""
     bus, source, _reader = await _kept_log()
     kept = await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", "1"])], keep=True)
     plain = await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", "1"])])
     (kept_entry,) = await _log(bus).records_after(generation_kv_key(_LISTED), _seq(kept) - 1, _seq(kept))
     (plain_entry,) = await _log(bus).records_after(generation_kv_key(_LISTED), _seq(plain) - 1, _seq(plain))
-    assert kept_entry.value == plain_entry.value and kept_entry.key == plain_entry.key
+    assert stored_prev(plain_entry.value) == _seq(kept), "each names its key's previous record"
+    assert kept_entry.value.rpartition(b',"prev":')[0] == plain_entry.value.rpartition(b',"prev":')[0]
+    assert kept_entry.key == plain_entry.key and kept_entry.kept and not plain_entry.kept
     _log(bus).age_out(_seq(plain))
     assert _log(bus).holds(_seq(kept)) and not _log(bus).holds(_seq(plain))
     off, off_source, _ = await _kept_log(keeps=False)
@@ -406,10 +594,11 @@ async def test_the_aged_out_number_not_the_log_s_front_decides_what_a_reader_tak
     _log(bus).age_out(_seq(gone))
     state = await _state(bus)
     assert state.first_seq == _seq(kept), "the kept record holds the log's front"
-    # no number published yet: the front alone decides, as before (the walk finds the newest and calls it whole)
+    # no number published yet (it is as fresh as the keeper's last mark): the age says the walk is whole, but the
+    # record after the lost one names it, so the walk is told what it missed all the same (plan 2 T7b, option B)
     assert state.aged_out_through is None and state.held_from == state.first_seq
     before = await reader.changes_after(_ELSEWHERE, mark, head)
-    assert before.complete, "as before: the front is the only judge"
+    assert (before.complete, before.reason) == (False, RECORD_DROPPED), "the chain tells it before the number does"
     assert await source.publish_aged_out_through() == _seq(gone)
     state = await _state(bus)
     assert state.held_from == _seq(gone) + 1
@@ -469,3 +658,53 @@ async def test_a_five_row_change_of_one_listed_table_costs_change_sized_work_at_
     await source.publish_aged_out_through()
     assert sum(reads) <= 1, reads
     await folds.close()
+
+
+async def test_an_append_reads_nothing_once_its_writer_holds_the_key_s_last_record_at_night_size() -> None:
+    """Flips if naming each record's previous one costs a read per append: at night size (40 tables, a log of 100,000
+    records, 1,000 appends) the writer reads each key's last record once, then appends naming the one it appended
+    last; a second writer's append to a key costs the first one refused append and one keyed read there; and a record
+    the writer named that left the log costs the same, the next record still naming it."""
+    tables = tuple(f"t{n:02d}" for n in range(_NIGHT_TABLES))
+    bus, source, _reader = await _kept_log(keeps=False)
+    log = _log(bus)
+    log.advance_head(_NIGHT_RECORDS)
+    rows = [ChangedRow(ids=["TX", str(n)]) for n in range(5)]
+    reads = log.last_reads
+    for _ in range(25):
+        for table in tables:
+            await source.advance_with_change(table, rows)
+    assert (log.last_reads - reads, log.key_moved) == (_NIGHT_TABLES, 0), "one keyed read a key, then none"
+    other = EpochGenerationSource(bus)
+    theirs = await other.advance_with_change(tables[0], rows)
+    reads = log.last_reads
+    mine = await source.advance_with_change(tables[0], rows)
+    assert (log.key_moved, log.last_reads - reads) == (1, 1), "refused once, read once, by key"
+    (stored,) = await log.records_after(generation_kv_key(tables[0]), _seq(mine) - 1, _seq(mine))
+    assert stored_prev(stored.value) == _seq(theirs), "it names the other writer's record, the key's last"
+    named = await source.advance_with_change(tables[1], rows)
+    log.age_out((await _state(bus)).last_seq)
+    reads = log.last_reads
+    after = await source.advance_with_change(tables[1], rows)
+    (stored,) = await log.records_after(generation_kv_key(tables[1]), _seq(after) - 1, _seq(after))
+    assert (log.key_moved, log.last_reads - reads) == (2, 1)
+    told = stored_prev(stored.value)
+    assert told is not None and told >= _seq(named), "a reader is told"
+
+
+async def test_concurrent_appends_to_one_key_all_land_and_one_process_s_never_refuse_each_other() -> None:
+    """Flips if naming the key's last record makes concurrent writers of one table fail: 32 commits of one process
+    run one at a time per key (no append refused), and 32 processes each get their epoch, linked in order."""
+    bus, source, reader = await _kept_log(keeps=False, keyed=True)
+    log = _log(bus)
+    mark = await source.advance(_LISTED)
+    mine = await asyncio.gather(
+        *(source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", str(n)])]) for n in range(32))
+    )
+    assert log.key_moved == 0 and len({_seq(token) for token in mine}) == 32
+    theirs = await asyncio.gather(
+        *(EpochGenerationSource(bus).advance_with_change(_LISTED, [ChangedRow(ids=["TX", str(n)])]) for n in range(32))
+    )
+    assert len({_seq(token) for token in theirs}) == 32
+    walk = await reader.changes_after(_LISTED, mark, max((*mine, *theirs), key=_seq))
+    assert walk.complete and len(walk.changes) == 64, "every link meets"

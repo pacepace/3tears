@@ -380,6 +380,8 @@ class TestAPodReadsItsOwnSchemaTableUnderItsOwnKeyOnly:
         await source.start_log()
         token = await source.advance_with_change(_OWN_TABLE, [_row("n1", schema_tenant("agent_a"))])
         log = bus.change_log(EPOCH_CHANGES_BUCKET)
+        # the writer read the key's last record once, to name it (plan 2 T7b): the reads counted below are the reader's
+        log.read_keys.clear()
         log.granted_reads = ()
         reader = EpochGenerationReader(bus, tenants=_POD_A)
         own_key = epoch_change_key(_OWN_TABLE, schema_tenant("agent_a"))

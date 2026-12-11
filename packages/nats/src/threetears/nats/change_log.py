@@ -200,11 +200,14 @@ class ChangeLogEntry:
     :ivar seq: its stream sequence
     :ivar key: the key it was appended under
     :ivar value: its bytes
+    :ivar kept: whether it never expires by age (appended with ``Nats-TTL: never``): a record held below how far the
+        log aged out only because it is kept, so it says nothing of the key's records after it that were not
     """
 
     seq: int
     key: str
     value: bytes
+    kept: bool = False
 
 
 @runtime_checkable
@@ -234,7 +237,14 @@ class ChangeLogLike(Protocol):
     async def label_aged_out_through(self, through: int) -> ChangeLogState: ...
 
     async def append(
-        self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False, keep: bool = False
+        self,
+        key: str,
+        value: bytes,
+        *,
+        msg_id: str,
+        supersedes: bool = False,
+        keep: bool = False,
+        expected_last: int | None = None,
     ) -> int: ...
 
     async def raise_bound(

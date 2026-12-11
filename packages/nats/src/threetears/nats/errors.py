@@ -12,6 +12,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 __all__ = [
+    "ChangeLogKeyMovedError",
     "ChangeLogUpdateRefusedError",
     "KvBucketNotFoundError",
     "KvConfigMismatch",
@@ -426,6 +427,34 @@ class KvRollupRefusedError(KvError):
         """
         super().__init__(message)
         self.bucket = bucket
+
+
+class ChangeLogKeyMovedError(KvError):
+    """raised when a change log refuses an append that named its key's last record
+    (``Nats-Expected-Last-Subject-Sequence``) and the key's last record is another: another writer appended to the key
+    first, or the record named left the log (aged out, or removed once listed). Nothing is stored; the writer reads
+    the key's last record again, by key, and appends naming it (plan 2 T7b, option B: each record names its key's
+    previous one, so a reader notices a record that went missing, whoever wrote it).
+
+    :ivar bucket: the fully-qualified bucket name
+    :ivar key: the key the append was refused under
+    """
+
+    def __init__(self, message: str, *, bucket: str, key: str) -> None:
+        """build the error, carrying the bucket's name and the key on the instance.
+
+        :param message: human-readable explanation, naming the server's own description
+        :ptype message: str
+        :param bucket: the fully-qualified bucket name
+        :ptype bucket: str
+        :param key: the key the append was refused under
+        :ptype key: str
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.bucket = bucket
+        self.key = key
 
 
 class ChangeLogUpdateRefusedError(KvError):

@@ -630,7 +630,9 @@ class TestAVouchedGeneration:
         async def write_first(key: str) -> Any:
             # the table's newest is read by key after the state: the write lands between the two
             if not landed:
-                landed.append(await source.advance_with_change(_TABLE, [ChangedRow(ids=["m3"])]))
+                # held before the write, whose own read of the key's last record (plan 2 T7b) passes straight through
+                landed.append("")
+                landed[0] = await source.advance_with_change(_TABLE, [ChangedRow(ids=["m3"])])
             return await last(key)
 
         monkeypatch.setattr(changes, "last", write_first)
