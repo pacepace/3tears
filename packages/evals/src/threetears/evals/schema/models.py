@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, NamedTuple, Protocol, Self, get_args
+from typing import Annotated, Any, Final, Literal, NamedTuple, Self, get_args
 
 from pydantic import (
     AfterValidator,
@@ -47,6 +47,7 @@ from pydantic import (
     StrictFloat,
     StrictInt,
     StrictStr,
+    StringConstraints,
     field_validator,
     model_validator,
 )
@@ -60,6 +61,7 @@ from threetears.evals.schema.base import (
     EvalDocumentModel,
     VerbatimJsonObject,
     VerbatimObject,
+    VerbatimText,
 )
 from threetears.evals.schema.call_ledger import CallLedger, RecordedCall, RefusedCall
 from threetears.evals.schema.doc_types import DOC_TYPE_FACTS
@@ -6262,9 +6264,6 @@ StoredClaimLoss = Annotated[ClaimLoss, known_unless_newer_minor("claim loss", CL
 #: sentence or table row.
 CLAIM_QUOTE_CHARS: Final[int] = 300
 
-#: The most sentence or row ids one citation names: one, or two that follow each other in one piece of evidence.
-CLAIM_CITATION_IDS: Final[int] = 2
-
 #: The share of a cell's asserted specific claims its ground step may leave unresolved before the step is lost
 #: (``unresolved_over_ceiling``): past it, the grader, not the candidate, is what the unresolved claims measure.
 CLAIM_UNRESOLVED_SHARE: Final = Fraction(1, 10)
@@ -6466,75 +6465,26 @@ class ClaimEvidence(CoreShapeModel):
         return self
 
 
-def _subject_by_reference_held(
-    ids: tuple[str, ...], subject_id: str | None, subject_text: str | None, linking: str | None
-) -> None:
-    """Refuse a subject by reference stored apart from what it needs: a subject id stores its sentence's text and the
-    linking words, beside ids, and neither is stored without it.
+def _spans_beside_ids(ids: tuple[str, ...], spans: tuple[TextSpan | None, ...]) -> None:
+    """Refuse a citation's spans that do not stand one beside each id: none for a title (``.0``), one for every
+    sentence or row.
 
-    :raises ValueError: One of those.
+    :raises ValueError: That.
     """
-    if (subject_id is not None, subject_text is not None, linking is not None) not in ((False,) * 3, (True,) * 3):
-        raise ValueError("a subject id stores its sentence's text and the linking words, and only a subject id does")
-    if subject_id is not None and not ids:
-        raise ValueError("a subject id stands beside the ids whose sentences refer to it")
+    if len(spans) != len(ids):
+        raise ValueError(f"a citation stores {len(spans)} spans for its {len(ids)} ids: one beside each")
+    if wrong := [found for found, span in zip(ids, spans, strict=True) if (span is None) != found.endswith(".0")]:
+        raise ValueError(f"a citation's ids {wrong} store a span where a title stores none, or none for a sentence")
 
 
-class _CitedWords(Protocol):
-    """What a citation by ids stores of the grader's words, on a claim citation and a web check alike."""
+def _words_need_ids(ids: tuple[str, ...], value_words: str | None, subject_words: str | None) -> None:
+    """Refuse the grader's stated words stored on a citation that names no id: they are what it said it relied on in
+    the sentences it cited, so they stand beside those ids alone.
 
-    @property
-    def ids(self) -> tuple[str, ...]: ...
-
-    @property
-    def text(self) -> str | None: ...
-
-    @property
-    def subject_id(self) -> str | None: ...
-
-    @property
-    def subject_text(self) -> str | None: ...
-
-    @property
-    def linking(self) -> str | None: ...
-
-    @property
-    def value_words(self) -> str | None: ...
-
-    @property
-    def value_at(self) -> TextSpan | None: ...
-
-    @property
-    def subject_words(self) -> str | None: ...
-
-    @property
-    def subject_at(self) -> TextSpan | None: ...
-
-    @property
-    def linking_at(self) -> TextSpan | None: ...
-
-
-def _cited_words_held(cited: _CitedWords) -> None:
-    """Refuse a citation by ids that does not store the grader's words and where each stands, or one that stores them
-    with no ids: the judgement that those words state the value, name the subject or refer to it is the grader's, and
-    is stored where a reader finds it.
-
-    :raises ValueError: One of those, or a place past the text it indexes.
+    :raises ValueError: That.
     """
-    words = (cited.value_words, cited.value_at, cited.subject_words, cited.subject_at)
-    if not cited.ids:
-        if any(part is not None for part in (*words, cited.linking_at)):
-            raise ValueError("a citation stores the grader's words where it names ids, and only then")
-        return
-    if cited.text is None or any(part is None for part in words):
-        raise ValueError("a citation by ids stores the grader's value and subject words, and where each stands")
-    assert cited.value_at is not None and cited.subject_at is not None
-    cited.value_at.within(cited.text, "a citation's text")
-    cited.subject_at.within(cited.subject_text or cited.text, "the text naming a citation's subject")
-    if (cited.linking is None) != (cited.linking_at is None):
-        raise ValueError("a citation's linking words store where they stand, and only linking words do")
-    if cited.linking_at is not None:
-        cited.linking_at.within(cited.text, "a citation's text")
+    if not ids and (value_words is not None or subject_words is not None):
+        raise ValueError("a citation stores the grader's words where it names ids, and only then")
 
 
 class ClaimCitation(CoreShapeModel):
@@ -6558,75 +6508,47 @@ class ClaimCitation(CoreShapeModel):
     value_span: TextSpan | None = Field(default=None, description="Where the quote states the value at issue.")
     ids: tuple[str, ...] = Field(
         default=(),
-        max_length=CLAIM_CITATION_IDS,
         exclude_if=lambda value: not value,
-        description="The sentence or row ids it named, in order, each under its ref (`S3.2`, `K1.1`): one, or two "
-        "that follow each other. Empty (left out) in a grade stored before citations named ids.",
+        description="The sentence or row ids it named, in order, each once and each under its ref (`S3.2`, `K1.1`, a "
+        "title `S3.0`): as many as the grader relied on, each shown for the claim. Empty (left out) in a grade stored "
+        "before citations named ids.",
+    )
+    spans: tuple[TextSpan | None, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each id's span, beside it in `ids`: code-point offsets [start, end) into the stored text it is "
+        "cut from, so slicing that text by it gives the id's sentence exactly. For a passage's id, its document's "
+        "whole text (`EvidenceDocument.text`, as `ClaimGrade.documents` digests it), not the passage; for a key "
+        "fact's, its line as shown (`A key fact about <entity>: <fact>`). None for a title (`.0`), which stands above "
+        "the text. Empty (left out) where it names no id.",
     )
     text: str | None = Field(
         default=None,
         min_length=1,
         exclude_if=lambda value: value is None,
-        description="The cited text as the evidence holds it, from its first id's start to its last id's end: code "
-        "extracts it, never the model. None (left out) where it names no id.",
+        description="The cited sentences' own text as the evidence holds it, one line per id in order: code extracts "
+        "it, never the model. None (left out) where it names no id.",
     )
-    subject_id: str | None = Field(
+    value_words: VerbatimText | None = Field(
         default=None,
         min_length=1,
         exclude_if=lambda value: value is None,
-        description="Where its sentences name the subject only by reference: the id of the title or earlier sentence "
-        "of the same evidence that names it, as the grader gave it. None (left out) otherwise.",
+        description="The words the grader said it relied on for the value, as it gave them: stored for audit and "
+        "never checked. None (left out) where it gave none, or names no id.",
     )
-    subject_text: str | None = Field(
+    subject_words: VerbatimText | None = Field(
         default=None,
         min_length=1,
         exclude_if=lambda value: value is None,
-        description="That title's or sentence's own text, which code holds the subject words to. None (left out) with "
-        "no subject id.",
-    )
-    linking: str | None = Field(
-        default=None,
-        min_length=1,
-        exclude_if=lambda value: value is None,
-        description="The words of its cited text the grader says refer to the subject at its subject id, as it gave "
-        "them: code checks that they stand there, never what they refer to. None (left out) with no subject id.",
-    )
-    value_words: str | None = Field(
-        default=None,
-        min_length=1,
-        exclude_if=lambda value: value is None,
-        description="Where it names ids: the words the grader said state the value, as it gave them. None (left out) "
-        "otherwise.",
-    )
-    value_at: TextSpan | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="Where those words stand in `text`, as code found them under the verbatim fold. None (left out) "
-        "where it names no id.",
-    )
-    subject_words: str | None = Field(
-        default=None,
-        min_length=1,
-        exclude_if=lambda value: value is None,
-        description="Where it names ids: the words the grader said name the claim's subject, as it gave them. None "
-        "(left out) otherwise.",
-    )
-    subject_at: TextSpan | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="Where those words stand: in `subject_text` where a subject id is set, else in `text`. None (left "
-        "out) where it names no id.",
-    )
-    linking_at: TextSpan | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="Where the linking words stand in `text`. None (left out) with no subject id.",
+        description="The words the grader said it relied on for the claim's subject, as it gave them: stored for "
+        "audit and never checked. None (left out) where it gave none, or names no id.",
     )
 
     @model_validator(mode="after")
     def _spans_inside_the_quote(self) -> Self:
         """:raises ValueError: A span is set with no quote, or runs past it; ids and their text are not set together;
-        a citation by ids quotes; or an id is not under the citation's ref."""
+        a citation by ids quotes; an id is not under the citation's ref, or is named twice; or the grader's words are
+        stored with no id."""
         for name, span in (("subject_span", self.subject_span), ("value_span", self.value_span)):
             if span is None:
                 continue
@@ -6637,12 +6559,12 @@ class ClaimCitation(CoreShapeModel):
             raise ValueError("a citation by ids stores the text they hold, and only a citation by ids does")
         if self.ids and self.quote is not None:
             raise ValueError("a citation by ids stores their text, never a quote")
-        if stray := [
-            found for found in (*self.ids, self.subject_id or "") if found and not found.startswith(f"{self.ref}.")
-        ]:
+        if stray := [found for found in self.ids if not found.startswith(f"{self.ref}.")]:
             raise ValueError(f"a citation of {self.ref} names ids {stray} of other evidence")
-        _subject_by_reference_held(self.ids, self.subject_id, self.subject_text, self.linking)
-        _cited_words_held(self)
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError(f"a citation of {self.ref} names an id more than once")
+        _spans_beside_ids(self.ids, self.spans)
+        _words_need_ids(self.ids, self.value_words, self.subject_words)
         return self
 
 
@@ -6670,6 +6592,21 @@ class EvidenceRef(CoreShapeModel):
         if fact and self.provenance != "case":
             raise ValueError(f"key fact {self.ref!r} is case evidence, and its provenance reads {self.provenance!r}")
         return self
+
+
+class DocumentDigest(CoreShapeModel):
+    """One evidence document a grade's calls were shown passages of, by its id and the SHA-256 of its exact text: the
+    text every passage's span and every cited sentence's span indexes, so a citation joins, by code, any record that
+    names the same text by its digest and a span in it."""
+
+    model_config = _CLAIM_RECORD
+
+    document: str = Field(min_length=1, description="The document, by its id in the cell's claim evidence.")
+    sha256: str = Field(
+        pattern=_SHA256_HEX,
+        description="The SHA-256 of the document's text exactly as stored (`EvidenceDocument.text`), encoded as "
+        "UTF-8, in lowercase hex: no normalization, no line-ending change, no trimming, never a folded text.",
+    )
 
 
 class ClaimCall(CoreShapeModel):
@@ -6743,8 +6680,12 @@ class GradedClaim(CoreShapeModel):
     unit: int | None = Field(ge=0, description="That segment's unit, or None for a segment of none.")
     claim: str = Field(min_length=1, description="The proposition, stated on its own.")
     excerpt: str = Field(min_length=1, description="The segment's own text at start..end that the claim stands in.")
-    start: int = Field(ge=0)
-    end: int = Field(ge=1)
+    start: int = Field(
+        ge=0, description="Where the excerpt starts: a code-point offset into the segment's text exactly as stored."
+    )
+    end: int = Field(
+        ge=1, description="Where it ends, excluded: a code-point offset into the segment's text exactly as stored."
+    )
     scope: Literal["world", "session"] = Field(
         description="`world`, graded for truth, or `session`, about the output itself."
     )
@@ -6906,76 +6847,45 @@ class WebCheckRecord(CoreShapeModel):
         default=None,
         min_length=1,
         max_length=CLAIM_QUOTE_CHARS,
-        description="The deciding quote: where it cites by ids, the stretch of their text, at most CLAIM_QUOTE_CHARS "
-        "characters, that holds the value, with the subject where it fits.",
+        description="The deciding quote: where it cites by ids, the first CLAIM_QUOTE_CHARS characters of their text, "
+        "its value span the whole of it, so a build that reads no ids reads what decided the check.",
     )
     subject_span: TextSpan | None = None
     value_span: TextSpan | None = None
     ids: tuple[str, ...] = Field(
         default=(),
-        max_length=CLAIM_CITATION_IDS,
         exclude_if=lambda value: not value,
-        description="The sentence or row ids of the deciding window it named (`W2.3`): one, or two that follow each "
-        "other. Empty (left out) for an inconclusive check, and in a grade stored before checks named ids.",
+        description="The sentence or row ids of the deciding window it named (`W2.3`, a title `W2.0`), in order, each "
+        "once: as many as the grader relied on. Empty (left out) for an inconclusive check, and in a grade stored "
+        "before checks named ids.",
+    )
+    spans: tuple[TextSpan | None, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each id's span, beside it in `ids`: code-point offsets [start, end) into the deciding window's "
+        "text (`WebWindow.text`), the only text of the page the grade stores. None for a title (`.0`). Empty (left "
+        "out) where it names no id.",
     )
     text: str | None = Field(
         default=None,
         min_length=1,
         exclude_if=lambda value: value is None,
-        description="The text its ids hold, from the window: code extracts it, never the model. None (left out) where "
-        "it names no id.",
+        description="The cited sentences' own text from the window, one line per id in order: code extracts it, never "
+        "the model. None (left out) where it names no id.",
     )
-    subject_id: str | None = Field(
+    value_words: VerbatimText | None = Field(
         default=None,
         min_length=1,
         exclude_if=lambda value: value is None,
-        description="Where its sentences name the subject only by reference: the id of the title or earlier sentence "
-        "of the same evidence that names it, as the grader gave it. None (left out) otherwise.",
+        description="The words the grader said it relied on for the value, as it gave them: stored for audit and "
+        "never checked. None (left out) where it gave none, or names no id.",
     )
-    subject_text: str | None = Field(
+    subject_words: VerbatimText | None = Field(
         default=None,
         min_length=1,
         exclude_if=lambda value: value is None,
-        description="That title's or sentence's own text, which code holds the subject words to. None (left out) with "
-        "no subject id.",
-    )
-    linking: str | None = Field(
-        default=None,
-        min_length=1,
-        exclude_if=lambda value: value is None,
-        description="The words of its cited text the grader says refer to the subject at its subject id, as it gave "
-        "them: code checks that they stand there, never what they refer to. None (left out) with no subject id.",
-    )
-    value_words: str | None = Field(
-        default=None,
-        min_length=1,
-        exclude_if=lambda value: value is None,
-        description="Where it names ids: the words the grader said state the value, as it gave them. None (left out) "
-        "otherwise.",
-    )
-    value_at: TextSpan | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="Where those words stand in `text`, as code found them under the verbatim fold. None (left out) "
-        "where it names no id.",
-    )
-    subject_words: str | None = Field(
-        default=None,
-        min_length=1,
-        exclude_if=lambda value: value is None,
-        description="Where it names ids: the words the grader said name the claim's subject, as it gave them. None "
-        "(left out) otherwise.",
-    )
-    subject_at: TextSpan | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="Where those words stand: in `subject_text` where a subject id is set, else in `text`. None (left "
-        "out) where it names no id.",
-    )
-    linking_at: TextSpan | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description="Where the linking words stand in `text`. None (left out) with no subject id.",
+        description="The words the grader said it relied on for the claim's subject, as it gave them: stored for "
+        "audit and never checked. None (left out) where it gave none, or names no id.",
     )
 
     @model_validator(mode="after")
@@ -6992,9 +6902,7 @@ class WebCheckRecord(CoreShapeModel):
                     *decided,
                     self.subject_span,
                     self.text,
-                    self.subject_id,
-                    self.subject_text,
-                    self.linking,
+                    *self.spans,
                     self.value_words,
                     self.subject_words,
                 )
@@ -7012,8 +6920,10 @@ class WebCheckRecord(CoreShapeModel):
             raise ValueError(f"web check of claim {self.claim}: ids store the text they hold, and only ids do")
         if self.text is not None and self.quote is not None and self.quote not in self.text:
             raise ValueError(f"web check of claim {self.claim}: its quote is a stretch of the text its ids hold")
-        _subject_by_reference_held(self.ids, self.subject_id, self.subject_text, self.linking)
-        _cited_words_held(self)
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError(f"web check of claim {self.claim}: it names an id more than once")
+        _spans_beside_ids(self.ids, self.spans)
+        _words_need_ids(self.ids, self.value_words, self.subject_words)
         for span in (self.subject_span, self.value_span):
             if span is not None and self.quote is not None:
                 span.within(self.quote, "a web check's quote")
@@ -7039,6 +6949,20 @@ class ClaimGrade(CoreShapeModel):
         "segment), which lists no claim."
     )
     evidence: tuple[EvidenceRef, ...] = Field(default=(), description="The evidence its calls were shown, numbered.")
+    documents: tuple[DocumentDigest, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each document its calls were shown passages of, once, in the order first numbered, with the "
+        "SHA-256 of its exact text. Empty (left out) in a grade stored before it, and where no passage was shown.",
+    )
+    segment_sha256: tuple[Annotated[str, StringConstraints(pattern=_SHA256_HEX)], ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each segment of the candidate's output, in the claim evidence's order, by the SHA-256 of its "
+        "text exactly as stored (`Segment.text`, encoded as UTF-8, lowercase hex, never normalized): the text each "
+        "claim's `start` and `end`, code-point offsets [start, end), index. Empty (left out) in a grade stored before "
+        "it, and for a grade that listed no claim.",
+    )
     documents_truncated: tuple[str, ...] = Field(
         default=(), description="The documents its page budget did not read whole, by id."
     )
@@ -7107,6 +7031,21 @@ class ClaimGrade(CoreShapeModel):
         refs = [entry.ref for entry in self.evidence]
         if twice := sorted({ref for ref in refs if refs.count(ref) > 1}):
             raise ValueError(f"a claim grade numbers {', '.join(map(repr, twice))} more than once")
+        if self.segment_sha256 and (
+            outside := sorted({claim.segment for claim in self.claims if claim.segment >= len(self.segment_sha256)})
+        ):
+            raise ValueError(
+                f"a claim grade digests {len(self.segment_sha256)} segments, and its claims stand in segments {outside}"
+            )
+        digested = [digest.document for digest in self.documents]
+        if twice := sorted({document for document in digested if digested.count(document) > 1}):
+            raise ValueError(f"a claim grade digests documents {', '.join(map(repr, twice))} more than once")
+        if self.documents and (
+            undigested := sorted(
+                {entry.document for entry in self.evidence if entry.document is not None} - set(digested)
+            )
+        ):
+            raise ValueError(f"a claim grade shows passages of documents {undigested} and digests none of them")
         for place, claim in enumerate(self.claims):
             if stray := sorted(
                 {c.ref for c in (*claim.truth_citations, *claim.ground_citations) if c.ref not in set(refs)}

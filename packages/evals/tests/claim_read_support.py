@@ -7,6 +7,7 @@ The text is invented: a reading room's almanac and its shelf of pamphlets. Read 
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from typing import Literal
 
@@ -18,6 +19,7 @@ from threetears.evals.schema.models import (
     ClaimCitation,
     ClaimEvidence,
     ClaimGrade,
+    DocumentDigest,
     EvidenceDocument,
     EvidenceRef,
     GradedClaim,
@@ -36,18 +38,16 @@ _CATALOGUE = "The catalogue lists each pamphlet of the shelf by its number and i
 
 
 def _by_ids(ref: str, stance: Literal["supports", "contradicts"], at: str, text: str) -> ClaimCitation:
-    """A citation of one sentence by its id, as a verify call's grader answers, its subject and value the sentence's
-    whole text."""
-    whole = TextSpan(start=0, end=len(text))
+    """A citation of one sentence by its id, the document's first, as a verify call's grader answers: the words it
+    says it relied on are its own, stored and never checked."""
     return ClaimCitation(
         ref=ref,
         stance=stance,
         ids=(at,),
+        spans=(TextSpan(start=0, end=len(text)),),
         text=text,
-        value_words=text,
-        value_at=whole,
-        subject_words=text,
-        subject_at=whole,
+        value_words=text.split()[-1].rstrip("."),
+        subject_words=" ".join(text.split()[:2]),
     )
 
 
@@ -129,13 +129,12 @@ def graded_cell(
                         outcome="true",
                         deciding_url=window.url,
                         quote=text,
-                        value_span=TextSpan(start=len(text) - 5, end=len(text) - 1),
+                        value_span=TextSpan(start=0, end=len(text)),
                         ids=("W1.1",),
+                        spans=(TextSpan(start=0, end=len(text)),),
                         text=text,
                         value_words=text[len(text) - 5 : len(text) - 1],
-                        value_at=TextSpan(start=len(text) - 5, end=len(text) - 1),
-                        subject_words=text,
-                        subject_at=TextSpan(start=0, end=len(text)),
+                        subject_words=" ".join(text.split()[:2]),
                     )
                 )
         claims.append(GradedClaim.model_validate(fields))
@@ -144,6 +143,10 @@ def graded_cell(
         claim_evidence_digest=claim_evidence_digest(evidence),
         calls=(ClaimCall(role="truth", served_model="judge-a", judge_temperature=0.0),),
         evidence=refs,
+        documents=tuple(
+            DocumentDigest(document=document.id, sha256=hashlib.sha256(document.text.encode("utf-8")).hexdigest())
+            for document in (catalogue, shelf)
+        ),
         claims=tuple(claims),
         web=tuple(records),
         web_replayed=replayed and bool(records),

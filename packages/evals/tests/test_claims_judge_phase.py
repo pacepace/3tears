@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -330,6 +331,12 @@ async def test_a_cell_of_a_kind_graded_by_code_is_graded_by_its_templates_claim_
     assert grade.criterion_fingerprint == tally.criterion_fingerprint
     assert [call.role for call in grade.calls] == ["extract", "truth", "ground"]
     assert trace.claim_evidence == _EVIDENCE
+    assert grade.segment_sha256 == tuple(
+        hashlib.sha256(segment.text.encode("utf-8")).hexdigest() for segment in _SEGMENTS
+    ), "each segment once, by the SHA-256 of its text as stored"
+    assert [(digest.document, digest.sha256) for digest in grade.documents] == [
+        (_NOTES.id, hashlib.sha256(_NOTES.text.encode("utf-8")).hexdigest())
+    ]
     (row,) = [row for row in result.usage if row.role == "judge"]
     assert row.call_count == 3, "every claims call is one of the cell's judge calls, billed in its judge rows"
 
@@ -447,7 +454,9 @@ async def test_the_extractions_repairs_count_against_the_criterions_repair_budge
 _MISCITED = {"ids": ["K9.1"], "stance": "supports", "subject": "The Lantern Almanac", "value": "1921"}
 
 #: What the truth step names to the model when an answer cites ``K9``.
-_MISCITED_FAULT = "it cites K9.1, which is no sentence or row shown here; cite the id of one that is shown"
+_MISCITED_FAULT = (
+    "it cites K9.1, which is no sentence, row or title shown for this claim; cite only ids of the evidence shown for it"
+)
 
 
 async def test_a_cell_its_truth_repairs_lose_keeps_every_call_it_made_with_the_failure_each_repair_named() -> None:
@@ -486,7 +495,7 @@ async def test_a_cell_lost_after_its_last_round_keeps_the_failure_of_the_last_an
     assert record.calls[-1].reason == _MISCITED_FAULT, "the repair was asked to fix the first fault"
     assert record.failure == (
         "the claim verifier could not repair 1 claim(s) in 1 round(s): truth claim 0: it cites K8.1, which is no "
-        "sentence or row shown here; cite the id of one that is shown"
+        "sentence, row or title shown for this claim; cite only ids of the evidence shown for it"
     ), "the failure kept is the repaired answer's own, which no call named"
 
 
@@ -560,7 +569,8 @@ async def test_a_ground_claim_its_repairs_leave_failing_is_stored_unresolved_and
     assert (claim.grounded, claim.unresolved, claim.unresolved_reply) == (False, True, repaired)
     assert (
         claim.unresolved_failure
-        == "it cites S9.1, which is no sentence or row shown here; cite the id of one that is shown"
+        == "it cites S9.1, which is no sentence, row or title shown for this claim; cite only ids of the evidence "
+        "shown for it"
     )
     assert sum(entry.unresolved_specific for entry in tally.by_judge) == sum(
         entry.asserted_specific for entry in tally.by_judge

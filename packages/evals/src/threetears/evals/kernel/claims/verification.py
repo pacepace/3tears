@@ -19,41 +19,41 @@ across the documents, in their order, each document's best remaining tile per ro
 whole is recorded as truncated. Each step's selection is bounded on its own, so the documents a candidate fetched never
 take the case's share: truth reads the same case passages whatever an arm fetched, given the same claims.
 
-**Code checks only language-neutral structure.** The principle every citation check follows (owner, 2026-12-11): code
-checks that cited ids exist and were shown for the claim; how the ids relate (adjacent, same passage, earlier); and that
-the exact words the grader names stand in the cited text, starting and ending on its word edges, under Unicode-level
-normalization. Every linguistic judgement (that words state the claim's value, that a reference means its subject) is
-the grader's, stated in its reply and stored. No pronoun list, number-word table or other language rule lives in code,
-so a French or Japanese document passes the same checks as an English one.
+**Code checks provenance; support is the grader's judgement.** The principle every citation follows (owner,
+2026-12-11): code checks where a citation comes from, never what its words say. A citation names sentence or row ids,
+and code checks that each id exists, that it was shown for that claim, and so that it belongs to evidence of a
+provenance the step allows: the truth step and its re-ask are shown key facts and case documents alone, the ground
+step only documents of the provenances ``grounded_in`` names that the candidate was given, and the web step only the
+windows it read, so an id of any other evidence is no id shown for the claim. Whether the cited sentences support or
+contradict the claim is the grader's judgement, and no check of words has a sound basis for it: words present may be
+the wrong referent (another "Stewart", "January 2" read in "2/1/2026"), and words absent may be a reference ("he",
+"the actor", "that same year", "ten years later"). So no word, value, subject or language is checked, and a French or
+Japanese document passes the same checks as an English one. The grader's judgement is measured by calibration against
+known answers (nicknames, initials, homonyms, references, relative values, date and number formats and locales, other
+languages), never by code.
 
 **A citation names sentence or row ids, and code reads their text.** Each passage's text, and each key fact's line as
 shown (``A key fact about <entity>: <fact>``), is split into its sentences or table rows, and each is shown on a line of
 its own under an id: ``S3.1``, ``S3.2``, ``K1.1``; a passage's document title is shown above them as ``S3.0``. A
-citation names one id, or two that follow each other in one passage or key fact, so a subject named in one sentence and
-its value stated in the next are cited together; never more
-(:data:`~threetears.evals.schema.models.CLAIM_CITATION_IDS`), and never a title. Code extracts the cited text from the
-evidence, from the first id's start to the last id's end, so a citation cannot quote what the evidence does not hold,
-and a model's copying of it cannot fail one. Beside the ids the model names the words of that text that state the value
-at issue, and the words that name the claim's subject. Each must stand in the cited text under the verbatim fold
-(:mod:`~threetears.evals.kernel.claims.verbatim`: NFKC, case folding, Unicode whitespace, every quotation mark to one
-and every dash to one), exactly as written there: a value written as a number where the text writes words, or
-translated, is no value the text holds, and is asked again naming that. A value whose characters the cited sentences do
-not hold fails, however the model words its support. Each must start and end on a word's edge (Unicode's default word
-boundaries, UAX #29): a value of ``79`` does not stand in ``1979``, nor ``5 million`` in ``$1.5 million``, nor linking
-words ``he`` in ``she``, while ``Ann Lee`` stands in ``Ann Lee's`` and ``d'Ann Lee``, and a Han word inside a longer run
-of ideographs is found, since Unicode breaks between them. An id must be one shown for that claim: a passage or key fact
-another claim's re-ask lists is no evidence shown for it. The same ids cited again with the same stance are one
-citation, and an id named twice is named once: they state nothing new. What is stored is the ids and the evidence's own
-text, never the model's strings.
+citation names the ids of every sentence it relies on, of one passage or key fact, as many as it needs and in any
+order: a value's sentence and the earlier sentence or title a reference in it points back to ("Ann Lee joined the band
+in 1979." and "He left that same year.") are cited together. Several pieces of evidence are several citations. Code
+extracts the cited text from the evidence, each cited sentence's own text on a line of its own in id order, so a
+citation cannot quote what the evidence does not hold, and a model's copying of it cannot fail one. Beside the ids the
+grader states the words it relied on, for the value and for the subject, which are stored as it gave them, for audit,
+and never checked. The same ids cited again with the same stance are one citation, and an id named twice is named once:
+they state nothing new. What is stored is the ids, the evidence's own text and the grader's stated words.
 
-**A subject named only by reference is cited by the sentence that names it.** Where the sentence stating the value
-names the subject only by reference ("He joined in 1979", "Elle a rejoint le groupe en 1979"), the citation adds a
-subject id: the title, or an earlier sentence of the same passage or key fact, shown for the claim. The subject words
-must stand in that sentence, and the model gives the linking words of the value's sentence it relies on ("He",
-"Elle"), which must stand in the cited text. Code checks that those words are present and nothing more: never that
-they are a pronoun, nor that they refer to the subject. A subject id later than the cited sentences, of other evidence
-or not shown fails, as do linking words the cited text does not hold. The subject id, its sentence's text and the
-linking words are stored beside the ids.
+**Provenance coordinates.** So a record kept elsewhere (a statement held as exact character spans into a document
+named by the digest of its text) joins a citation by code, the grade stores each document it showed passages of once,
+with the SHA-256 of its text exactly as stored (``EvidenceDocument.text``, encoded as UTF-8, lowercase hex: never
+normalized, folded, trimmed or re-ended), and each cited id with its span: code-point offsets ``[start, end)`` into
+that same text, so slicing it by the span gives the id's sentence exactly. A passage is shown as a stretch of its
+document, and its ids' spans are into the document's whole text, never the passage. A key fact's spans are into its
+line as shown, and a web window's into the window's text, the only text of the page the grade stores; a title's id
+has no span, since it stands above the text. The join meets only where both sides hold the same string: a page
+extracted otherwise, or a JSON record shown as its decoded field instead of its raw text, digests differently, and
+that miss is by design.
 
 **Where a sentence ends.** A sentence or row ends at a character of Unicode's Sentence_Terminal property
 (:data:`SENTENCE_TERMINAL`: ``.``, ``!``, ``?``, ``。``, ``؟``, ``।`` and the rest), with any closing brackets, final
@@ -67,18 +67,13 @@ capitalised token of at most three letters followed by a capitalised word or a d
 digit or a line break each still does ("He left! Then ...", "He left? No."), and so does a "?" before a bracket ("Did
 Ann Lee stay? (Her brother moved to York.)"). These shapes are English ones, read by Unicode case in any cased
 script. They only join: a shape read wrongly joins two sentences under one id ("printed in May. The bound volume
-followed in 1932", "in the U.S. The ..."), which widens what one id holds, and never fails a citation, while one they
-miss splits a sentence into two ids, which a citation cites together. A year or any other number before the full stop
+followed in 1932", "in the U.S. The ..."), which widens what one id holds, while one they miss splits a sentence into
+two ids, which a citation cites together. Neither fails a citation. A year or any other number before the full stop
 is always a sentence end, so "The pamphlet appeared in 1931. The bound volume followed in 1932." is two ids. Clauses
-joined by a semicolon are one sentence, so a subject and a value either side of one ("members may renew a loan once;
-doing so costs two dollars") stand in one id; binding across the semicolon is not proved by code.
+joined by a semicolon are one sentence.
 
-**A key fact is cited as a passage is.** Its line's heading (``A key fact about <entity>:``) stands in its first
-sentence's text, so the entity it names can stand as the subject of a fact that does not name it, cited by that id or
-as its later sentences' subject id; a reply citing a key fact with no subject, with no value, or with a value the
-fact does not state (the claim's own, where the fact gives another) is asked again. What the check cannot catch is a
-value the fact does state, cited as support for a claim that states another: binding the stance to the value stays
-the model's, as for a passage.
+**A key fact is cited as a passage is**, by the ids of its line's sentences; its heading (``A key fact about
+<entity>:``) stands in its first sentence, so the entity it names is in the text of a citation that names that id.
 
 **Precedence among case documents.** A case document may override others (``EvidenceDocument.overrides``: house
 rules over a rulebook, an erratum over its text, a policy update over the old policy), following the chain. The truth
@@ -97,14 +92,10 @@ and in the relation the claim gives them, and the pieces cited as support, one o
 states between them: a value stated in another relation (another role, attribute, time or place) supports nothing,
 evidence that states some of the values and is silent on the rest is not cited as support alone, and evidence that
 gives a different value for one of them contradicts it. A value joint by meaning (a song two people wrote together) is
-one value. Code cannot read whether evidence covers a value or in which relation it states it, so the rule binds the
-model and no check holds it. What code does check of each support is what it checks of any citation: its ids name
-one sentence, or two that follow each other, of evidence the call was shown for that claim, and its subject and value
-stand in their text. So a reply citing a partial support, or pooling facts about other properties that between them name every
-value, passes every code check and reads ``supported``; pooled beside a contradiction, they make a conflict, never a
-support. A partial
-support beside a contradiction of another of its values is a conflict, and goes to the re-ask. The cost, taken for the
-false rate: a true compound the evidence states only part of reads ``unverifiable``, never ``supported``.
+one value. The rule binds the grader, and no check holds it: code checks of a support what it checks of any citation,
+its provenance. Pooled beside a contradiction, supports make a conflict, never a support, and go to the re-ask. The
+cost, taken for the false rate: a true compound the evidence states only part of reads ``unverifiable``, never
+``supported``.
 
 **Batches.** One call per unit, holding every world claim of that unit, and one more for the claims outside any unit.
 A restatement is not asked again: it rides in its original's batch, shown beside it, and takes the original's
@@ -114,12 +105,12 @@ never verified here; their finding is None.
 **Repair, not refusal.** A reply that will not parse, leaves out a claim asked, or answers one twice, is asked again
 in full, naming why, up to three times, then fails (``unreadable``): a reply missing a claim may be numbered off by
 one, and its answers would be read against their neighbours' claims. An answer to a claim not asked, beside an answer
-to every claim asked, is left out, and the reply is used. A claim whose answer fails a check (an id of no sentence
-shown for it, more than two ids or two that do not follow each other, a missing subject or value or one that does not
-stand in the cited text, a piece of evidence cited twice, a suspect claim that cites evidence) is asked again alone,
-with its failure named, within the repair budget: its rounds, and the most items one cell may ask again, which each step
-holds on its own. Only failing claims are asked again. A reply cut short fails at once (``cut_short``). In the truth
-step, a claim still failing, or a round past the budget, fails (``repair_budget_spent``).
+to every claim asked, is left out, and the reply is used. A claim whose answer fails a check (a citation naming no
+id, an id of no sentence shown for it, ids of more than one piece of evidence in one citation, a piece of evidence
+cited twice, a suspect claim that cites evidence) is asked again alone, with its failure named, within the repair
+budget: its rounds, and the most items one cell may ask again, which each step holds on its own. Only failing claims
+are asked again. A reply cut short fails at once (``cut_short``). In the truth step, a claim still failing, or a round
+past the budget, fails (``repair_budget_spent``).
 
 In the ground step a claim still failing fails nothing: a claim whose ground answer still fails after its rounds, or
 that the cell's repair items leave un-asked (a round asks what the budget holds, in claim order), is **unresolved**.
@@ -172,33 +163,22 @@ step's whole evidence. Its failing items are repaired within what the truth step
 at most ``max_items_per_cell`` items again, and a cell at most four times that.
 
 **Its limits.** The match reads names, not reference. A claim naming the entity inside a phrase about someone else
-("Ann Lee's brother moved to York") is listed with Ann Lee's facts. A fact filed under Ann Lee's own entry that is
-about someone else ("Her brother moved to York.") is shown, and cited as support for "Ann Lee moved to York", with its
-heading's "Ann Lee" as the subject, it passes every code check: only the model's reading stands between it and a false
-``supported``. A short name or alias inside a longer one ("Lee" for Ann Lee, an entity named "Ann") matches every claim
-naming the longer. A claim that names its subject only by a pronoun or a description the key lists as no alias, or in
-a script written without spaces between words, is asked nothing again as a doubted claim. Nor does code hold the
-relation: evidence about another attribute of the same subject ("Ann Lee was born in Leeds", against "Ann Lee lives in
-York"), cited as a contradiction that passes every check, reads ``contradicted``, and cited as the only support of a
-conflict asked again, reads ``supported``. A conflict is shown again the very evidence it misread, so a model that
-binds it the same way twice keeps that reading; and whatever a conflict's re-ask cites alone stands, so one that drops
-the contradiction an overriding document gave reads the support it kept. The re-ask's prompt says that such evidence
-bears on nothing, and that binding stays the model's, as in the truth batch.
+("Ann Lee's brother moved to York") is listed with Ann Lee's facts. A short name or alias inside a longer one ("Lee"
+for Ann Lee, an entity named "Ann") matches every claim naming the longer. A claim that names its subject only by a
+pronoun or a description the key lists as no alias, or in a script written without spaces between words, is asked
+nothing again as a doubted claim. A conflict is shown again the very evidence it misread, so a model that binds it the
+same way twice keeps that reading; and whatever a conflict's re-ask cites alone stands, so one that drops the
+contradiction an overriding document gave reads the support it kept. The re-ask's prompt says that evidence about
+another attribute or someone else bears on nothing, and binding stays the grader's, as in the truth batch.
 
-**What two adjacent ids and a subject id admit.** Code reads that a subject and a value stand in the cited text,
-never that the value is the subject's, and two ids widen that text from one sentence to two. So "Ann Lee joined in 1979. John Smith left in
-1980." cited by both ids for "Ann Lee left in 1980" passes every code check: the subject stands in the first sentence
-and the value in the second. So does a key fact whose second sentence is about someone else ("A key fact about Ann
-Lee: Ann Lee was born in Leeds. Her brother moved to York." cited by ``K1.1`` and ``K1.2`` for "Ann Lee moved to
-York"), and a sentence naming two subjects and two values ("the pamphlet in 1931 and the bound volume in 1932") within
-one id. A subject id widens it further: in "Ann Lee joined. John Smith left in 1980. He moved to York.", the third
-sentence cited for "Ann Lee moved to York" with the first as its subject id and "He" as its linking words passes every
-code check, though "He" is John Smith; code cannot see which subject a reference means. Binding stays the model's, as
-the rules tell it, and the stored ids, subject id and linking words show what it joined. A stretch the splitter cannot
-break (text with no sentence terminal and no line break) is one id however long, so a subject and a value far apart in
-it stand in one id. "can" stands in "can't" and "won" in "won't", since the fold makes an apostrophe a word edge: it
-takes a grader naming those words wrongly to mislead. An extractor's excerpt is matched with its spaces dropped, so
-"now here" stands in "nowhere".
+**What code does not check.** Whether a citation supports or contradicts its claim: that the cited sentences state the
+claim's value, for its subject, in its relation. A fact filed under Ann Lee's own entry that is about someone else
+("Her brother moved to York."), cited as support for "Ann Lee moved to York", reads ``supported``; evidence about
+another attribute of the same subject ("Ann Lee was born in Leeds", against "Ann Lee lives in York"), cited as a
+contradiction, reads ``contradicted``; and a sentence about John Smith cited with one about Ann Lee passes as any
+citation of shown ids does. Only the grader's reading stands between those and a false verdict, as the rules tell it,
+and the stored ids, text and stated words show what it relied on. A stretch the splitter cannot break (text with no
+sentence terminal and no line break) is one id however long.
 
 **Truth and groundedness fail apart.** A truth failure raises
 :class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, costing the cell this criterion, a truth repair
@@ -216,13 +196,15 @@ so its ground step is lost as ``documents_undeclared`` and truth is checked as f
 recorded as a :class:`~threetears.evals.schema.models.ClaimCall`. :attr:`ClaimVerifier.identity` names the model and a
 digest of everything that shapes a verdict: the prompts with the host's guidance, the reply schemas, the page budget
 and the selection rule, the batch rule, the repair budget, the re-ask rule, the unresolved rule and its ceiling,
-``grounded_in``, the citation rule with the sentence-break rule, the attempts and the verbatim fold's identity.
+``grounded_in``, the citation rule with the sentence-break rule, the attempts and the verbatim fold's identity (the
+fold the passages' anchors and the re-ask's names are read under).
 
 Engine-internal: the judge phase builds and calls it, and nothing here is exported.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
@@ -230,7 +212,7 @@ import unicodedata
 import regex
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cached_property
 from types import MappingProxyType
@@ -244,21 +226,21 @@ from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call, echo_chars, filler
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
-from threetears.evals.kernel.claims.verbatim import QUOTATION_MARK, VERBATIM_FOLD, unicode_property, verbatim_span
+from threetears.evals.kernel.claims.verbatim import QUOTATION_MARK, VERBATIM_FOLD, unicode_property
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
-from threetears.evals.schema.base import EvalBaseModel
+from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.schema.claims import Segment
 from threetears.evals.schema.completion import CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import (
-    CLAIM_CITATION_IDS,
     CLAIM_UNRESOLVED_FLOOR,
     CLAIM_UNRESOLVED_SHARE,
     ClaimCall,
     ClaimStep,
     ClaimCitation,
+    DocumentDigest,
     EvidenceDocument,
     EvidenceProvenance,
     EvidenceRef,
@@ -332,25 +314,23 @@ _REASK_RULE: Final = (
 
 #: What a claim is, for a check: the same fact about the same subject. Shared by every verify prompt.
 _CITING_RULES: Final = (
-    # one line: the only placeholder is CLAIM_QUOTE_CHARS, an int; every rule's line is written here in full
+    # one line: no placeholder; every rule's line is written here in full
     "- Bind the value to its subject. Evidence that states a value for a neighbouring subject (another item, edition, "
     "date, person or place in the same passage) bears on nothing here, even when its value matches the claim's.\n"
     "- An omission contradicts nothing: evidence that does not state the claim's fact, or states other facts about "
     "its subject, is not cited.\n"
     "- Cite by id. Each sentence or table row of the evidence is shown on its own line under an id ([S3.1], [S3.2], "
-    "[K1.1], ...), and a passage's document title under its .0 id ([S3.0]). Give ids: the id of the one sentence or "
-    "row that states it; or, where one sentence names the claim's subject and the next states the value, the ids of "
-    f"those two, which follow each other in the same piece of evidence. Never more than {CLAIM_CITATION_IDS}, never "
-    "a title. Give subject: the words of those sentences that name the claim's subject; and value: the words of them "
-    "that state the value at issue.\n"
-    "- Where the sentence stating the value names the subject only by reference (he, she, it, the band, the "
-    "drummer), give subject_id: the id of the title or of an earlier sentence of the same passage or key fact that "
-    "names it, and subject: the words of that sentence that name it; and give linking: the words of the value's "
-    "sentence that refer to it. Otherwise give subject_id and linking as null.\n"
-    "- Copy every word you give (subject, value, linking) exactly as the sentence you cite writes it, in the "
-    "evidence's own language and spelling, and never in the claim's own wording: never shortened or lengthened, "
-    "translated, reworded, or written as a number where the text writes words.\n"
-    "- Cite each piece of evidence at most once for a claim."
+    "[K1.1], ...), and a passage's document title under its .0 id ([S3.0]). Give ids: the id of every sentence, row "
+    "or title of that piece of evidence you rely on, as many as you need, including the one a reference points back "
+    'to (the sentence that names who "he", "she" or "the band" is, or the year "that same year" or "ten years '
+    'later" counts from). Cite only ids shown for that claim.\n'
+    "- Give value: the words of those sentences you relied on for the value at issue; and subject: the words you "
+    "relied on for the claim's subject, or null. They are kept as a record of your reading, as you write them.\n"
+    "- You decide whether the evidence supports or contradicts the claim, however it writes the subject or the value "
+    "(another language, another date or number format, a nickname, a reference, a value stated relative to another): "
+    "no code checks your reading, so cite only what you judge states the claim's fact.\n"
+    "- Cite each piece of evidence at most once for a claim, naming every id of it you rely on in that one citation; "
+    "cite several pieces as several citations."
 )
 
 #: A claim that states several values is supported only where its support states every one: the truth and re-ask
@@ -463,14 +443,14 @@ _SENTENCE_LINE: Final = "[{id}] {text}"
 #: The citation rule, by revision and in words: part of the identity, raised with any change to how evidence is
 #: numbered or a citation by ids is checked.
 _CITATION_RULE: Final = (
-    "ids-v1: each passage's text and each key fact's line is split into sentences or rows by the sentence-break rule, "
+    "ids-v2: each passage's text and each key fact's line is split into sentences or rows by the sentence-break rule, "
     "each numbered <ref>.<n> from 1 in order, a blank piece unnumbered, and a passage's document title shown as "
-    "<ref>.0; a citation names one id, or two adjacent ids, of one passage or key fact shown for that claim, never a "
-    "title; its text is the shown text from the first id's start to the last id's end; its value words stand in that "
-    "text under the verbatim fold; its subject words stand there too, or, where it names a subject id (the title or "
-    "an earlier sentence of the same passage or key fact, shown for the claim), in that sentence, with its linking "
-    "words standing in its text; code checks the presence of words and never their meaning; the same ids cited again "
-    "with the same stance are one citation; a piece of evidence is cited at most once per claim"
+    "<ref>.0; a citation names one or more ids of one passage, key fact or window, each shown for that claim, in any "
+    "number and order; its text is each cited sentence's own text, one line per id in id order; each id's span is "
+    "its code-point offsets into the stored text it is cut from (a passage's document's whole text, a key fact's "
+    "line, a window's text), none for a title; the grader's stated value and subject words are stored as given and "
+    "never checked; code checks provenance only, never words; the same ids cited again with the same stance are one "
+    "citation; a piece of evidence is cited at most once per claim"
 )
 
 _NO_EVIDENCE: Final = "None."
@@ -554,37 +534,15 @@ _INSIDE_AFTER_BANG: Final = "("
 #: shown, so part of the identity.
 _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "twice": "it cites {refs} more than once; cite each piece of evidence once",
+        "twice": "it cites {refs} more than once; cite each piece of evidence once, naming every id of it you rely on",
         "suspect": "it is marked suspect and cites evidence; suspect means no evidence given bears on the claim",
-        "no_ids": "a citation names no id; cite the id of the sentence or row that states it",
-        "too_many_ids": (
-            "a citation names {count} ids ({ids}); cite one sentence or row, or two that follow each other in one "
-            "piece of evidence"
+        "no_ids": "a citation names no id; cite the ids of the sentences or rows you rely on",
+        "unknown_id": (
+            "it cites {id}, which is no sentence, row or title shown for this claim; cite only ids of the evidence "
+            "shown for it"
         ),
-        "unknown_id": "it cites {id}, which is no sentence or row shown here; cite the id of one that is shown",
-        "not_adjacent": (
-            "its ids {ids} are not two sentences or rows that follow each other in one piece of evidence; cite the one "
-            "that states it, or two that follow each other"
-        ),
-        "no_words": "its citation of {ids} names no {what}; give the words of those sentences that state the {what}",
-        "words_outside": (
-            "its {what} {words} does not stand in {ids} as shown, which reads {text}; give the words exactly as {ids} "
-            "writes them, in its own language, never in the claim's wording"
-        ),
-        "title_value": (
-            "it cites {id}, a document's title, for its value; a title names a subject only: cite the sentence that "
-            "states the value"
-        ),
-        "subject_unknown": (
-            "its subject_id {id} is no sentence or title shown here; cite the id of the sentence that names the subject"
-        ),
-        "subject_not_before": (
-            "its subject_id {id} is not the title or an earlier sentence of the evidence its ids cite ({ids}); give "
-            "the id of a sentence before them in the same passage or key fact, or null"
-        ),
-        "no_linking": (
-            "its citation of {ids} names a subject_id and no linking words; give the words of {ids} that refer to the "
-            "subject, exactly as written, or give subject_id as null"
+        "pieces": (
+            "a citation names ids of more than one piece of evidence ({refs}); cite each piece in a citation of its own"
         ),
         "correction": "{failure}; and the last correction could not be used: {why}",
         "shape": "it is not the shape the response format states ({problems})",
@@ -605,20 +563,12 @@ _TRUTH_CITATION: Final[dict[str, Any]] = {
         "stance": {"type": "string", "enum": ["supports", "contradicts"]},
         "subject": _NULLABLE_STRING,
         "value": _NULLABLE_STRING,
-        "subject_id": _NULLABLE_STRING,
-        "linking": _NULLABLE_STRING,
     },
 }
 
 _GROUND_CITATION: Final[dict[str, Any]] = {
     "type": "object",
-    "properties": {
-        "ids": _IDS,
-        "subject": _NULLABLE_STRING,
-        "value": _NULLABLE_STRING,
-        "subject_id": _NULLABLE_STRING,
-        "linking": _NULLABLE_STRING,
-    },
+    "properties": {"ids": _IDS, "subject": _NULLABLE_STRING, "value": _NULLABLE_STRING},
 }
 
 type _Step = Literal["truth", "ground"]
@@ -638,20 +588,16 @@ class _Cited(EvalBaseModel):
 
     ids: list[str]
     stance: Literal["supports", "contradicts"]
-    subject: str | None
-    value: str | None
-    subject_id: str | None = None
-    linking: str | None = None
+    subject: VerbatimText | None = None
+    value: VerbatimText | None = None
 
 
 class _GroundCited(EvalBaseModel):
     """One citation as a ground reply gives it: support, so it carries no stance."""
 
     ids: list[str]
-    subject: str | None
-    value: str | None
-    subject_id: str | None = None
-    linking: str | None = None
+    subject: VerbatimText | None = None
+    value: VerbatimText | None = None
 
     def as_cited(self) -> _Cited:
         return _Cited(stance="supports", **self.model_dump())
@@ -743,6 +689,8 @@ class Verification:
     :ivar ground_failure: What failed in the ground step, named, beside :attr:`ground_loss`; None with it.
     :ivar outranks: Each truth passage's ref whose document overrides another shown document, and the refs of that
         document's passages: the precedence :func:`truth_verdict` applies. Empty when no shown document overrides one.
+    :ivar documents: Each document a call was shown passages of, once, in the order first numbered, with the SHA-256
+        of its exact text (:func:`_document_digests`).
     """
 
     evidence: tuple[EvidenceRef, ...]
@@ -752,6 +700,7 @@ class Verification:
     ground_loss: KnownClaimLoss | None = None
     ground_failure: str | None = None
     outranks: Mapping[str, frozenset[str]] = MappingProxyType({})
+    documents: tuple[DocumentDigest, ...] = ()
 
 
 def _undeclared(undeclared: bool) -> tuple[KnownClaimLoss | None, str | None]:
@@ -1029,6 +978,12 @@ class _Shown:
         refs = [ref for ref, _, _ in self.facts] + [ref for ref, _ in self.passages]
         titles = {ref: passage.document.title for ref, passage in self.passages}
         return number_sentences({ref: self.text_of(ref) for ref in refs}, titles)
+
+    def offset_of(self, ref: str) -> int:
+        """Where the text ``ref`` shows starts in the stored text it is cut from: a passage's start in its document's
+        whole text, 0 for a key fact's line."""
+        passage = self.passage(ref)
+        return 0 if passage is None else passage.start
 
     def text_of(self, ref: str) -> str:
         """The text ``ref`` shows, which its sentences' offsets index: a key fact's line, or a passage's text."""
@@ -1354,7 +1309,7 @@ class ClaimVerifier:
                 "unresolved": [_UNRESOLVED_RULE, str(CLAIM_UNRESOLVED_SHARE), CLAIM_UNRESOLVED_FLOOR],
                 "repairs": self.repairs.model_dump(mode="json"),
                 "grounded_in": None if self.grounded_in is None else sorted(set(self.grounded_in)),
-                "citation": [_CITATION_RULE, CLAIM_CITATION_IDS],
+                "citation": _CITATION_RULE,
                 "attempts": _ATTEMPTS,
                 "fold": VERBATIM_FOLD.identity,
             }
@@ -1631,6 +1586,7 @@ class ClaimVerifier:
                         calls=tuple(calls),
                         findings=_findings(cell, checked, grounded=False),
                         outranks=shown["truth"].outranks(),
+                        documents=_document_digests({"truth": shown["truth"]}),
                     )
                 )
             try:
@@ -1666,6 +1622,7 @@ class ClaimVerifier:
                 ground_loss="documents_undeclared",
                 ground_failure=_UNDECLARED,
                 outranks=shown["truth"].outranks(),
+                documents=_document_digests(shown),
             )
         return Verification(
             evidence=_index(shown),
@@ -1675,6 +1632,7 @@ class ClaimVerifier:
             ground_loss=None if lost is None else lost.loss,
             ground_failure=None if lost is None else str(lost),
             outranks=shown["truth"].outranks(),
+            documents=_document_digests(shown),
         )
 
     async def _run_step(
@@ -1908,7 +1866,7 @@ class ClaimVerifier:
         for repeats in alike.values():
             tried = [_cited_by_ids(cited, shown) for cited in repeats]
             checked.append(next((one for one in tried if one[1] is None), tried[0]))
-        # A citation's ref is its ids' evidence: two ids of one passage cite it once.
+        # A citation's ref is its ids' evidence: ids of one passage cite it once.
         refs = [citation.ref for citation, _ in checked if citation is not None]
         if twice := sorted({ref for ref in refs if refs.count(ref) > 1}):
             faults.append(_FAULTS["twice"].format(refs=", ".join(twice)))
@@ -2165,188 +2123,88 @@ def _fact_line(entity: str, fact: ReferenceFact) -> str:
 
 
 def _cited_by_ids(cited: _Cited, shown: _Shown) -> tuple[ClaimCitation | None, str | None]:
-    """A verify reply's citation checked (:func:`check_ids`) against the evidence shown for its claim.
+    """A verify reply's citation checked (:func:`check_ids`) against the evidence shown for its claim: its provenance,
+    and nothing its words say.
 
-    A key fact's citation is held to the rule a passage's is: its support reads supported before anything else, so it
-    must name, in the fact's own text, the words that state the value it is cited for.
-
-    :return: The stored citation, its texts the evidence's own, or the failure named.
+    :return: The stored citation, its text the evidence's own and its words the grader's, or the failure named.
     """
-    checked, fault = check_ids(
-        cited.ids,
-        subject=cited.subject,
-        value=cited.value,
-        subject_id=cited.subject_id,
-        linking=cited.linking,
-        sentences=shown.sentences,
-        text_of=shown.text_of,
-    )
+    checked, fault = check_ids(cited.ids, sentences=shown.sentences, offset_of=shown.offset_of)
     if checked is None:
         return None, fault
-    return ClaimCitation(ref=checked.ref, stance=cited.stance, **cited_words(checked)), None
+    return ClaimCitation(
+        ref=checked.ref, stance=cited.stance, **cited_words(checked, value=cited.value, subject=cited.subject)
+    ), None
 
 
-def cited_words(checked: CheckedIds) -> dict[str, Any]:
-    """What a citation by ids stores, on a claim citation and a web check alike: the ids and their text, the grader's
-    words and where each stands, and a subject by reference."""
+def cited_words(checked: CheckedIds, *, value: str | None, subject: str | None) -> dict[str, Any]:
+    """What a citation by ids stores, on a claim citation and a web check alike: the ids, each one's span, their text,
+    and the words the grader said it relied on, as it gave them (none where it gave none), never checked."""
     return {
         "ids": checked.ids,
+        "spans": checked.spans,
         "text": checked.text,
-        "value_words": checked.value_words,
-        "value_at": checked.value,
-        "subject_words": checked.subject_words,
-        "subject_at": checked.subject,
-        "subject_id": checked.subject_id,
-        "subject_text": checked.subject_text,
-        "linking": checked.linking,
-        "linking_at": checked.linking_at,
+        "value_words": value or None,
+        "subject_words": subject or None,
     }
 
 
 @dataclass(frozen=True)
 class CheckedIds:
-    """A citation by ids that passed its checks: the evidence's own text, and where its words stand.
+    """A citation by ids that passed its checks: which evidence it cites, and the evidence's own text.
 
     :ivar ref: The piece of evidence its ids number.
     :ivar ids: Its ids, in order, each once.
-    :ivar text: The text they hold, from the first id's start to the last id's end, the evidence's own.
-    :ivar value_words: The words the reply said state the value, as it gave them.
-    :ivar value: Where they stand in :attr:`text`.
-    :ivar subject_words: The words the reply said name the subject, as it gave them.
-    :ivar subject: Where they stand: in :attr:`subject_text` where a subject id names the subject, else in
-        :attr:`text`.
-    :ivar subject_id: The title or earlier sentence that names the subject, where the reply gave one.
-    :ivar subject_text: That sentence's own text; None with it.
-    :ivar linking: The words of :attr:`text` the reply says refer to the subject, as it gave them; None with it.
-    :ivar linking_at: Where they stand in :attr:`text`; None with it.
+    :ivar spans: Each id's span, beside it: code-point offsets into the stored text it was cut from (a passage's
+        document's whole text, a key fact's line, a window's text); None for a title, which stands above that text.
+    :ivar text: Each cited sentence's own text, one line per id, in order.
     """
 
     ref: str
     ids: tuple[str, ...]
+    spans: tuple[TextSpan | None, ...]
     text: str
-    value_words: str
-    value: TextSpan
-    subject_words: str = ""
-    subject: TextSpan | None = None
-    subject_id: str | None = None
-    subject_text: str | None = None
-    linking: str | None = None
-    linking_at: TextSpan | None = None
 
 
 def check_ids(
     ids: Sequence[str],
     *,
-    subject: str | None,
-    value: str | None,
-    subject_id: str | None = None,
-    linking: str | None = None,
     sentences: Mapping[str, Sentence],
-    text_of: Callable[[str], str],
+    offset_of: Callable[[str], int],
 ) -> tuple[CheckedIds | None, str | None]:
     """Check one citation by ids, the rule every claim's citation follows (a passage's, a key fact's, a web
-    window's). Code checks structure and the presence of words, never what they mean: the ids name one sentence, or
-    two that follow each other, of one piece of evidence among ``sentences``, never its title; the value words stand
-    in the text they hold; and the subject words stand there too, or, where ``subject_id`` names the title or an
-    earlier sentence of the same piece, stand in that sentence, with ``linking`` standing in the cited text. An id
+    window's). Code checks provenance and never words: the citation names at least one id, each id is one of
+    ``sentences`` (the evidence shown for this claim, which holds only evidence of a provenance its step allows), and
+    its ids are of one piece of evidence. It names as many as it needs, adjacent or not, a title among them. An id
     named twice is named once.
 
     :param ids: The ids the model named.
-    :param subject: The words it says name the claim's subject.
-    :param value: The words it says state the value.
-    :param subject_id: The id of the title or earlier sentence it says names the subject; None where the cited
-        sentences name it.
-    :param linking: The words of the cited sentences it says refer to the subject named at ``subject_id``.
     :param sentences: Every sentence and title shown for this claim, by id (:func:`number_sentences`).
-    :param text_of: The text a ref shows, which its sentences' offsets index.
+    :param offset_of: Where the text a ref shows starts in the stored text it was cut from (a passage's start in its
+        document's text; 0 for a key fact's line or a window).
     :return: The checked citation, or the failure named, as a repair tells it.
     """
     named_ids = list(dict.fromkeys(found.strip() for found in ids))
-    named = ", ".join(named_ids)
     if not named_ids:
         return None, _FAULTS["no_ids"]
-    if len(named_ids) > CLAIM_CITATION_IDS:
-        return None, _FAULTS["too_many_ids"].format(count=len(named_ids), ids=named)
     if unknown := next((found for found in named_ids if found not in sentences), None):
         return None, _FAULTS["unknown_id"].format(id=unknown)
-    if title := next((found for found in named_ids if sentences[found].index == 0), None):
-        return None, _FAULTS["title_value"].format(id=title)
     located = sorted((sentences[found] for found in named_ids), key=lambda found: (found.ref, found.index))
-    first, last = located[0], located[-1]
-    if first.ref != last.ref or last.index - first.index != len(located) - 1:
-        return None, _FAULTS["not_adjacent"].format(ids=named)
-    text = text_of(first.ref)[first.start : last.end]
-    where = _words_in("value", value, text, named)
-    if isinstance(where, str):
-        return None, where
-    cited = CheckedIds(
-        ref=first.ref,
-        ids=tuple(f"{found.ref}.{found.index}" for found in located),
-        text=text,
-        value_words=str(value),
-        value=where,
-    )
-    if subject_id is None or not subject_id.strip():
-        found = _words_in("subject", subject, text, named)
-        if isinstance(found, str):
-            return None, found
-        return replace(cited, subject_words=str(subject), subject=found), None
-    return _subject_by_reference(cited, subject, subject_id.strip(), linking, sentences, first.index)
-
-
-def _subject_by_reference(
-    cited: CheckedIds,
-    subject: str | None,
-    subject_id: str,
-    linking: str | None,
-    sentences: Mapping[str, Sentence],
-    first: int,
-) -> tuple[CheckedIds | None, str | None]:
-    """A citation whose subject a subject id names, checked: the id is shown, and is the title or an earlier sentence
-    of the cited piece; the subject words stand in it; the linking words stand in the cited text. Where the words
-    refer, and to what, is the grader's to say and never code's: the one place another source of a subject would be
-    read."""
-    named = ", ".join(cited.ids)
-    held = sentences.get(subject_id)
-    if held is None:
-        return None, _FAULTS["subject_unknown"].format(id=subject_id)
-    if held.ref != cited.ref or held.index >= first:
-        return None, _FAULTS["subject_not_before"].format(id=subject_id, ids=named)
-    found = _words_in("subject", subject, held.text, subject_id)
-    if isinstance(found, str):
-        return None, found
-    if linking is None or not linking.strip():
-        return None, _FAULTS["no_linking"].format(ids=named)
-    link = _words_in("linking words", linking, cited.text, named)
-    if isinstance(link, str):
-        return None, link
+    if len(refs := list(dict.fromkeys(found.ref for found in located))) > 1:
+        return None, _FAULTS["pieces"].format(refs=", ".join(refs))
+    ref = located[0].ref
+    offset = offset_of(ref)
     return (
-        replace(
-            cited,
-            subject_words=str(subject),
-            subject=found,
-            subject_id=subject_id,
-            subject_text=held.text,
-            linking=linking,
-            linking_at=link,
+        CheckedIds(
+            ref=ref,
+            ids=tuple(f"{found.ref}.{found.index}" for found in located),
+            spans=tuple(
+                None if found.index == 0 else TextSpan(start=offset + found.start, end=offset + found.end)
+                for found in located
+            ),
+            text="\n".join(found.text for found in located),
         ),
         None,
     )
-
-
-def _words_in(what: str, words: str | None, text: str, ids: str) -> TextSpan | str:
-    """Where ``words`` stand in ``text`` under the verbatim fold, or the failure named: none given, or not there."""
-    if words is None or not words.strip():
-        return _FAULTS["no_words"].format(ids=ids, what=what)
-    found = verbatim_span(words, text)
-    if found is None:
-        return _FAULTS["words_outside"].format(
-            what=what,
-            words=json.dumps(words, ensure_ascii=False),
-            ids=ids,
-            text=json.dumps(text, ensure_ascii=False),
-        )
-    return TextSpan(start=found[0], end=found[1])
 
 
 def number_sentences(texts: Mapping[str, str], titles: Mapping[str, str] | None = None) -> Mapping[str, Sentence]:
@@ -2373,12 +2231,11 @@ def _title_line(title: str) -> str:
 
 def ids_check_definition() -> dict[str, Any]:
     """Everything :func:`check_ids` holds a citation to, for an identity that reads it: the citation rule, the
-    failures it names, the sentence-break rule, the line an id is shown on and the verbatim fold's identity."""
+    failures it names, the sentence-break rule and the line an id is shown on."""
     return {
-        "citation": [_CITATION_RULE, CLAIM_CITATION_IDS, _SENTENCE_LINE],
+        "citation": [_CITATION_RULE, _SENTENCE_LINE],
         "faults": dict(_FAULTS),
         "sentence_break": _sentence_break_definition(),
-        "fold": VERBATIM_FOLD.identity,
     }
 
 
@@ -2509,6 +2366,29 @@ def _index(shown: Mapping[_Step, _Shown]) -> tuple[EvidenceRef, ...]:
                 ),
             )
     return tuple(sorted(refs.values(), key=lambda entry: (entry.ref[0] != "K", int(entry.ref[1:]))))
+
+
+def text_sha256(text: str) -> str:
+    """The SHA-256 of ``text`` exactly as given, encoded as UTF-8, in lowercase hex: never normalized, folded,
+    trimmed or re-ended first, so it names the very string a span into it indexes. A document's, and a segment's.
+
+    :param text: The text, as stored.
+    :return: The digest.
+    """
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _document_digests(shown: Mapping[_Step, _Shown]) -> tuple[DocumentDigest, ...]:
+    """Each document a step was shown passages of, once, in the order first numbered: its id and the SHA-256 of its
+    text exactly as stored, encoded as UTF-8, in lowercase hex. The text is never normalized, folded or trimmed first,
+    since it is the text every passage's and every cited sentence's span indexes."""
+    digests: dict[str, DocumentDigest] = {}
+    for step in _STEPS:
+        for _, passage in shown[step].passages if step in shown else ():
+            document = passage.document
+            if document.id not in digests:
+                digests[document.id] = DocumentDigest(document=document.id, sha256=text_sha256(document.text))
+    return tuple(digests.values())
 
 
 def _findings(

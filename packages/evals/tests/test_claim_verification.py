@@ -6,11 +6,11 @@ documents (``S1..``) and never a document the candidate fetched; the ground step
 sees only those documents. Code derives every verdict: case support alone reads supported, case contradiction alone
 contradicted, both (asked again, and still both) unverifiable with the conflict, and only a claim no case evidence
 bears on that the model doubts is nominated for the web. Each
-piece of evidence is shown split into its sentences or rows, each under an id, and a citation names one id or two that
-follow each other, with its subject and value standing in the text code extracts for them (a full stop after an
-abbreviation ends no sentence; a semicolon joins clauses of one): that narrows a neighbouring value to one sentence or
-two, keeps a key fact from supporting a value it does not state, and what the cited text leaves to the model
-calibration measures. A case document may override others: a
+piece of evidence is shown split into its sentences or rows, each under an id (a full stop after an abbreviation ends
+no sentence; a semicolon joins clauses of one), and a citation names any shown ids of one piece: code checks their
+provenance and never their words, which the grader states for the record, and whether they support the claim is the
+grader's judgement, which calibration measures. Each cited id stores its span in the document's text, and each
+document shown its SHA-256. A case document may override others: a
 citation an overriding document's opposite stance meets is overruled, the call is shown which document overrides
 which, and a key fact sits outside precedence. Restatements ride with their original and take its answer; session claims
 are never verified. A failing answer is asked again alone within its step's repair budget; an unreadable batch is
@@ -24,6 +24,7 @@ amends it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ from threetears.evals.kernel.claims.verification import (
     WebGraded,
     WebOutcome,
     graded_claims,
+    number_sentences,
     truth_verdict,
 )
 from threetears.evals.schema import CompletionClient, Segment
@@ -325,11 +327,10 @@ async def test_a_neighbouring_value_on_the_same_page_is_bound_to_its_own_subject
     assert "neighbouring subject" in client.calls[0]["system"]
 
 
-async def test_the_pamphlets_year_cited_for_the_bound_volume_is_asked_again_and_the_repair_stands() -> None:
-    pamphlet = _cite("S1.2", subject="The bound volume of Harrow Tales", value="1931")
+async def test_an_id_not_shown_is_asked_again_and_the_repair_stands() -> None:
     client = _FakeScriptedClient(
         [
-            _batch(_answer(0, pamphlet)),
+            _batch(_answer(0, _cite("S1.9", subject="The bound volume of Harrow Tales", value="1931"))),
             _batch(_answer(1), _answer(2)),
             _repair(_CONTRADICTED_BY_THE_BOUND_VOLUME),
         ]
@@ -341,79 +342,107 @@ async def test_the_pamphlets_year_cited_for_the_bound_volume_is_asked_again_and_
     assert grade.claims[0].verdict == "contradicted"
     assert grade.claims[0].decided_by == 2, "the repair's answer is the one that stands"
     repair = client.calls[2]
-    assert 'its subject "The bound volume of Harrow Tales" does not stand in S1.2 as shown' in repair["user"]
+    assert "it cites S1.9, which is no sentence, row or title shown for this claim" in repair["user"]
     assert "Claim 0, in unit 0" in repair["user"]
     assert "Claim 1" not in repair["user"], "only the failing claim is asked again"
     assert [call.role for call in grade.calls] == ["truth", "truth", "repair"]
 
 
-async def test_two_adjacent_ids_let_a_neighbours_value_pass_every_code_check_and_binding_stays_the_models() -> None:
-    """The limit two ids admit: the pamphlet's year (``S1.2``) cited with the bound volume's sentence after it
-    (``S1.3``) holds the subject and a value, so it passes every code check, though the value is the pamphlet's.
-    Binding stays the model's, and the stored ids show which sentences it joined."""
-    both = _cite(["S1.2", "S1.3"], subject="The bound volume of Harrow Tales", value="1931")
-    client = _FakeScriptedClient([_batch(_answer(0, both)), _batch(_answer(1), _answer(2))])
+async def test_the_pamphlets_year_cited_for_the_bound_volume_reads_as_the_grader_cites_it() -> None:
+    """Whether a sentence supports a claim is the grader's judgement, and code never checks it: the pamphlet's year
+    (``S1.2``), cited alone or with the bound volume's sentence, as support for "The bound volume ... appeared in 1931"
+    passes with no repair, and the stored ids show what it relied on. Calibration measures such a misreading."""
+    for ids in ("S1.2", ["S1.2", "S1.3"]):
+        cited = _cite(ids, subject="The bound volume of Harrow Tales", value="1931")
+        client = _FakeScriptedClient([_batch(_answer(0, cited)), _batch(_answer(1), _answer(2))])
 
-    grade = _grade(_CLAIMS, await _verify(client))
+        grade = _grade(_CLAIMS, await _verify(client))
 
-    assert len(client.calls) == 2, "no repair call"
-    assert grade.claims[0].verdict == "supported", "a misbinding across two adjacent ids passes every code check"
-    assert grade.claims[0].truth_citations[0].ids == ("S1.2", "S1.3")
+        assert len(client.calls) == 2, "no repair call"
+        assert grade.claims[0].verdict == "supported"
+        assert grade.claims[0].truth_citations[0].ids == ((ids,) if isinstance(ids, str) else tuple(ids))
 
 
-async def test_a_citation_stores_the_graders_words_and_where_each_stands_in_its_text() -> None:
-    """Which words of a two-sentence text the grader said carry the subject and the value is its judgement, and is
-    stored with the citation, each placed in the text code extracted."""
+async def test_the_graders_words_are_stored_as_given_and_never_checked() -> None:
+    """The words the grader says it relied on are its record of its reading, stored verbatim: words no cited sentence
+    holds, or none at all, fail nothing."""
+    stated = _cite(["S1.3", "S1.1"], "contradicts", subject="  that edition ", value="the year after the pamphlet")
+    bare = _cite("S1.3", "contradicts")
+    for cited, words in ((stated, ("  that edition ", "the year after the pamphlet")), (bare, (None, None))):
+        client = _FakeScriptedClient([_batch(_answer(0, cited)), _batch(_answer(1), _answer(2))])
+
+        (citation,) = _grade(_CLAIMS, await _verify(client)).claims[0].truth_citations
+
+        assert len(client.calls) == 2, "no repair call"
+        assert (citation.subject_words, citation.value_words) == words
+    assert "no code checks your reading" in client.calls[0]["system"]
+
+
+async def test_a_citation_stores_each_ids_span_into_its_documents_text_and_their_sentences_as_its_text() -> None:
+    """Each cited id's span is code-point offsets into the document's stored text, so slicing that text by it gives
+    the sentence exactly; the citation's text is each cited sentence on a line of its own, in id order."""
     client = _FakeScriptedClient(
         [
-            _batch(_answer(0, _cite(["S1.2", "S1.3"], subject="bound volume", value="1931"))),
+            _batch(_answer(0, _cite(["S1.3", "S1.1"], "contradicts", value="1932"))),
             _batch(_answer(1), _answer(2)),
         ]
     )
 
     (citation,) = _grade(_CLAIMS, await _verify(client)).claims[0].truth_citations
 
-    assert (citation.subject_words, citation.value_words) == ("bound volume", "1931")
-    assert citation.text is not None and citation.subject_at is not None and citation.value_at is not None
-    assert citation.text[citation.subject_at.start : citation.subject_at.end] == "bound volume"
-    assert citation.text[citation.value_at.start : citation.value_at.end] == "1931"
-    assert citation.value_at.end < citation.subject_at.start, "the value stands in the first sentence, before it"
+    assert citation.ids == ("S1.1", "S1.3")
+    sentences = [_PRESS.text[span.start : span.end] for span in citation.spans if span is not None]
+    assert sentences == [
+        "Lantern Works printed small runs for local writers.",
+        "The bound volume of Harrow Tales followed in 1932.",
+    ]
+    assert citation.text == "\n".join(sentences)
 
 
-async def test_the_one_joined_and_one_left_example_passes_on_two_ids_and_fails_on_the_first() -> None:
-    """ "Ann Lee joined in 1979. John Smith left in 1980." cited for "Ann Lee left in 1980": both ids pass, since the
-    subject stands in one and the value in the other; the first alone does not hold the value."""
-    page = EvidenceDocument(
-        id="roll", provenance="case", title="Roll", text="Ann Lee joined in 1979. John Smith left in 1980."
+_ROLL_TEXT = "Ann Lee joined the band in 1979. He left that same year."
+
+
+async def test_a_reference_and_the_sentence_it_points_back_to_cited_together_pass() -> None:
+    """ "Ann Lee joined the band in 1979." and "He left that same year." cited together for "Ann Lee left in 1979":
+    neither sentence holds both the subject and the value, and code reads neither, so the citation stands."""
+    page = EvidenceDocument(id="roll", provenance="case", title="Roll", text=_ROLL_TEXT)
+    claim = _claim((Segment(text="Ann Lee left in 1979.", unit=0),), 0, "Ann Lee left in 1979.", "Ann Lee left in 1979")
+    client = _FakeScriptedClient(
+        [_batch(_answer(0, _cite(["S1.1", "S1.2"], subject="Ann Lee", value="that same year")))]
     )
-    claim = _claim((Segment(text="Ann Lee left in 1980.", unit=0),), 0, "Ann Lee left in 1980.", "Ann Lee left in 1980")
-    joined = _FakeScriptedClient([_batch(_answer(0, _cite(["S1.1", "S1.2"], subject="Ann Lee", value="1980")))])
-    alone = _FakeScriptedClient([_batch(_answer(0, _cite("S1.1", subject="Ann Lee", value="1980"))), _repair()])
 
-    passed = _grade((claim,), await _verify(joined, (claim,), key=None, documents=(page,)))
-    refused = _grade((claim,), await _verify(alone, (claim,), key=None, documents=(page,)))
+    grade = _grade((claim,), await _verify(client, (claim,), key=None, documents=(page,)))
 
-    assert passed.claims[0].verdict == "supported"
-    assert 'its value "1980" does not stand in S1.1 as shown' in alone.calls[1]["user"]
-    assert refused.claims[0].verdict == "unverifiable"
+    assert len(client.calls) == 1, "no repair call"
+    assert grade.claims[0].verdict == "supported"
+    (citation,) = grade.claims[0].truth_citations
+    assert (citation.ids, citation.text) == (
+        ("S1.1", "S1.2"),
+        "Ann Lee joined the band in 1979.\nHe left that same year.",
+    )
+    assert "including the one a reference points back to" in client.calls[0]["system"]
 
 
-async def test_a_line_break_between_subject_and_value_is_asked_again() -> None:
+async def test_a_line_break_parts_two_ids() -> None:
     text = "The pamphlet edition of Harrow Tales appeared in 1931\nthe bound volume of Harrow Tales followed in 1932."
     rows = EvidenceDocument(id="rows", provenance="case", title="Rows", text=text)
     client = _FakeScriptedClient(
         [
-            _batch(_answer(0, _cite("S1.1", subject="the bound volume of Harrow Tales", value="1931"))),
+            _batch(_answer(0, _cite("S1.2", "contradicts", subject="the bound volume of Harrow Tales", value="1932"))),
             _batch(_answer(1), _answer(2)),
-            _repair(_cite("S1.2", "contradicts", subject="the bound volume of Harrow Tales", value="1932")),
         ]
     )
 
     grade = _grade(_CLAIMS, await _verify(client, documents=(rows,)))
 
     assert "[S1.1] The pamphlet edition of Harrow Tales appeared in 1931\n[S1.2] the bound" in client.calls[0]["user"]
-    assert 'its subject "the bound volume of Harrow Tales" does not stand in S1.1' in client.calls[2]["user"]
     assert grade.claims[0].verdict == "contradicted"
+
+
+def _split(kind: str, text: str) -> list[str]:
+    """The sentences ``text`` is shown as, one per id, as a passage or as a key fact's line about Harrow Tales."""
+    shown = text if kind == "passage" else f"A key fact about Harrow Tales: {text}"
+    return [sentence.text for sentence in number_sentences({"R": shown}).values()]
 
 
 _RENEWAL = (Segment(text="Renewing a loan costs two dollars.", unit=0),)
@@ -421,32 +450,15 @@ _RENEWAL_COST = _claim(_RENEWAL, 0, "Renewing a loan costs two dollars.", "Renew
 
 
 @pytest.mark.parametrize(
-    ("text", "repaired"),
+    ("text", "ids"),
     [
-        ("Members may renew a loan once; doing so costs two dollars.", False),
-        ("Members may renew a loan once. Doing so costs two dollars.", True),
+        ("Members may renew a loan once; doing so costs two dollars.", 1),
+        ("Members may renew a loan once. Doing so costs two dollars.", 2),
     ],
     ids=["semicolon-one-sentence", "full-stop-two-sentences"],
 )
-async def test_a_semicolon_joins_clauses_of_one_sentence_and_a_full_stop_still_parts_two(
-    text: str, repaired: bool
-) -> None:
-    """The subject in one clause and its value in the next, joined by a semicolon, bind in one sentence and need no
-    repair; the same two clauses as two sentences are still asked again."""
-    rules = EvidenceDocument(id="lending", provenance="case", title="Lending rules", text=text)
-    cited = _cite("S1.1", subject="renew a loan", value="two dollars")
-    client = _FakeScriptedClient([_batch(_answer(0, cited)), _repair()])
-
-    grade = _grade((_RENEWAL_COST,), await _verify(client, (_RENEWAL_COST,), key=None, documents=(rules,)))
-
-    if repaired:
-        assert len(client.calls) == 2
-        assert 'its value "two dollars" does not stand in S1.1' in client.calls[1]["user"]
-        assert grade.claims[0].verdict == "unverifiable"
-    else:
-        assert len(client.calls) == 1, "no repair call"
-        (citation,) = grade.claims[0].truth_citations
-        assert (citation.text, grade.claims[0].verdict) == (text, "supported")
+def test_a_semicolon_joins_clauses_of_one_sentence_and_a_full_stop_still_parts_two(text: str, ids: int) -> None:
+    assert len(_split("passage", text)) == ids
 
 
 #: Quotes with an abbreviation between the claim's subject and its value, each one sentence: the text, its subject and
@@ -518,61 +530,41 @@ async def test_a_key_fact_quoted_without_its_heading_takes_the_abbreviation_rule
     assert citation.text == f"A key fact about Dr. John Hale: {fact}"
 
 
-@pytest.mark.parametrize(
-    ("kind", "shown"),
-    [
-        ("key fact", "Ann Lee was born in Leeds. Her brother moved to York."),
-        ("passage", "Ann Lee: Ann Lee was born in Leeds. Her brother moved to York."),
-    ],
-    ids=["key-fact-heading", "passage"],
-)
-async def test_a_subject_in_a_key_facts_heading_binds_within_its_first_id_and_two_ids_admit_the_neighbour(
-    kind: str, shown: str
-) -> None:
-    """A key fact's heading names its entity in its first sentence's id, and the fact's later sentences may be about
-    someone else: the heading's subject cited by that id with a value from the next sentence is asked again, as in a
-    passage. The limit two ids admit, pinned: cited by both ids, "Ann Lee moved to York" reads supported from her
-    brother's move, as it would in a passage; binding stays the model's."""
-    ref = "S1" if kind == "passage" else "K1"
+async def test_a_key_facts_heading_stands_in_its_first_id_and_its_later_sentences_are_ids_of_their_own() -> None:
+    """A key fact's heading names its entity in its first sentence's id, and the fact's later sentences, which may be
+    about someone else, are ids of their own. Whichever the grader cites stands: "Ann Lee moved to York" read from her
+    brother's move passes every code check, as it would from a passage, since binding is the grader's."""
     claim = _claim(
         (Segment(text="Ann Lee moved to York.", unit=0),), 0, "Ann Lee moved to York.", "Ann Lee moved to York"
     )
-    if kind == "passage":
-        evidence: dict[str, Any] = {
-            "key": None,
-            "documents": (EvidenceDocument(id="doc", provenance="case", title="Doc", text=shown),),
-        }
-    else:
-        fact = ReferenceFact(claim=shown, source_url="https://example.org/lee")
-        evidence = {"key": ReferenceKey(core=(ReferenceEntity(name="Ann Lee", facts=(fact,)),)), "documents": ()}
-    client = _FakeScriptedClient([_batch(_answer(0, _cite(f"{ref}.1", subject="Ann Lee", value="York"))), _repair()])
-    both = _FakeScriptedClient([_batch(_answer(0, _cite([f"{ref}.1", f"{ref}.2"], subject="Ann Lee", value="York")))])
+    fact = ReferenceFact(claim="Ann Lee was born in Leeds. Her brother moved to York.", source_url="https://e.org/lee")
+    key = ReferenceKey(core=(ReferenceEntity(name="Ann Lee", facts=(fact,)),))
+    client = _FakeScriptedClient([_batch(_answer(0, _cite(["K1.1", "K1.2"], subject="Ann Lee", value="York")))])
 
-    grade = _grade((claim,), await _verify(client, (claim,), **evidence))
-    joined = _grade((claim,), await _verify(both, (claim,), **evidence))
+    grade = _grade((claim,), await _verify(client, (claim,), key=key, documents=()))
 
-    assert len(client.calls) == 2
-    assert f'its value "York" does not stand in {ref}.1 as shown' in client.calls[1]["user"]
-    assert grade.claims[0].verdict == "unverifiable"
-    assert joined.claims[0].verdict == "supported", "two adjacent ids pass the neighbour's value: the model binds"
+    assert (
+        "[K1.1] A key fact about Ann Lee: Ann Lee was born in Leeds.\n[K1.2] Her brother moved to York."
+        in (client.calls[0]["user"])
+    )
+    assert len(client.calls) == 1, "no repair call"
+    assert grade.claims[0].verdict == "supported"
 
 
 @pytest.mark.parametrize("kind", ["passage", "key fact"])
 @pytest.mark.parametrize(
-    ("text", "subject", "value", "repaired"),
+    ("text", "ids"),
     [
-        ("The pamphlet appeared in 1931. The bound volume followed in 1932.", "bound volume", "1931", True),
-        ("The bound volume appeared in 1931. The pamphlet followed in 1932.", "bound volume", "1932", True),
-        ("The bound volume was printed in Leeds. The pamphlet followed in 1932.", "bound volume", "1932", True),
-        ("The bound volume was printed in Ohio. The pamphlet followed in 1932.", "bound volume", "1932", True),
-        ("The bound volume was sold to him. The pamphlet followed in 1932.", "bound volume", "1932", True),
-        ("The bound volume of Acme Inc. was reissued in 1932.", "bound volume", "1932", True),
-        ("The bound volume was printed in the U.S. The pamphlet followed in 1932.", "bound volume", "1932", False),
-        ("The bound volume was printed in May. The pamphlet followed in 1932.", "bound volume", "1932", False),
+        ("The pamphlet appeared in 1931. The bound volume followed in 1932.", 2),
+        ("The bound volume was printed in Leeds. The pamphlet followed in 1932.", 2),
+        ("The bound volume was printed in Ohio. The pamphlet followed in 1932.", 2),
+        ("The bound volume was sold to him. The pamphlet followed in 1932.", 2),
+        ("The bound volume of Acme Inc. was reissued in 1932.", 2),
+        ("The bound volume was printed in the U.S. The pamphlet followed in 1932.", 1),
+        ("The bound volume was printed in May. The pamphlet followed in 1932.", 1),
     ],
     ids=[
-        "value-before-subject-parted",
-        "subject-before-value-parted",
+        "a-year-ends-a-sentence",
         "long-word-ends-a-sentence",
         "four-letter-capitalised-word-ends-a-sentence",
         "short-lower-case-word-ends-a-sentence",
@@ -581,28 +573,14 @@ async def test_a_subject_in_a_key_facts_heading_binds_within_its_first_id_and_tw
         "short-capitalised-word-ending-a-sentence-reads-as-one",
     ],
 )
-async def test_a_number_or_a_long_or_lower_case_word_still_ends_a_sentence_and_an_abbreviation_shape_never_does(
-    text: str, subject: str, value: str, repaired: bool, kind: str
+def test_a_number_or_a_long_or_lower_case_word_still_ends_a_sentence_and_an_abbreviation_shape_never_does(
+    text: str, ids: int, kind: str
 ) -> None:
-    """A full stop after a year, a word of four letters or more, or a lower-case word parts two sentences, so a
-    neighbouring value is still asked again, the subject before or after it; so does one after a short capitalised
-    token before a lower-case word, which no abbreviation shape covers. The accepted trade-off: a real sentence that ends on an
-    abbreviation shape before a capitalised word reads as one sentence with the next, so one id holds both, and the
-    neighbour's value passes every code check, its binding left to the model as within any sentence."""
-    ref = "S1" if kind == "passage" else "K1"
-    client = _FakeScriptedClient([_batch(_answer(0, _cite(f"{ref}.1", subject=subject, value=value))), _repair()])
-
-    grade = _grade(
-        (_ABBREVIATED_CLAIM,), await _verify(client, (_ABBREVIATED_CLAIM,), **_as_passage_or_key_fact(kind, text))
-    )
-
-    if repaired:
-        assert len(client.calls) == 2
-        assert f"does not stand in {ref}.1 as shown" in client.calls[1]["user"]
-        assert grade.claims[0].verdict == "unverifiable"
-    else:
-        assert len(client.calls) == 1, "no repair call"
-        assert grade.claims[0].verdict == "supported", "a misbinding across an abbreviation shape passes every check"
+    """A full stop after a year, a word of four letters or more, or a lower-case word parts two sentences; so does one
+    after a short capitalised token before a lower-case word, which no abbreviation shape covers. The accepted
+    trade-off: a real sentence that ends on an abbreviation shape before a capitalised word reads as one sentence with
+    the next, so one id holds both."""
+    assert len(_split(kind, text)) == ids
 
 
 #: Text whose "!" stands inside a sentence before a bracket or a lower-case word, whose "?" does before a lower-case
@@ -673,18 +651,18 @@ async def test_an_exclamation_or_question_mark_before_a_bracket_or_a_lower_case_
 
 @pytest.mark.parametrize("kind", ["passage", "key fact"])
 @pytest.mark.parametrize(
-    ("text", "subject", "value"),
+    "text",
     [
-        ("The pamphlet sold out! Then the bound volume followed in 1932.", "pamphlet", "1932"),
-        ("Did the pamphlet sell? No. The bound volume followed in 1932.", "pamphlet", "1932"),
-        ("The pamphlet sold out! 1932 saw the bound volume.", "pamphlet", "1932"),
-        ("The pamphlet sold out!\n(The bound volume followed in 1932.)", "pamphlet", "1932"),
-        ("Did Ann Lee stay? (Her brother moved to York.)", "Ann Lee", "York"),
-        ("Who Are You? (1978) was the last album with Keith Moon.", "Who Are You", "Keith Moon"),
-        ('Ann Lee said, "I stay in Leeds." Her brother moved to York.', "Ann Lee", "York"),
-        ("(Ann Lee stayed in Leeds.) Her brother moved to York.", "Ann Lee", "York"),
-        ("Ann Lee asked, 'Will I stay?' Her brother moved to York.", "Ann Lee", "York"),
-        ('The pamphlet appeared in "1931." The bound volume followed in 1932.', "bound volume", "1931"),
+        "The pamphlet sold out! Then the bound volume followed in 1932.",
+        "Did the pamphlet sell? No. The bound volume followed in 1932.",
+        "The pamphlet sold out! 1932 saw the bound volume.",
+        "The pamphlet sold out!\n(The bound volume followed in 1932.)",
+        "Did Ann Lee stay? (Her brother moved to York.)",
+        "Who Are You? (1978) was the last album with Keith Moon.",
+        'Ann Lee said, "I stay in Leeds." Her brother moved to York.',
+        "(Ann Lee stayed in Leeds.) Her brother moved to York.",
+        "Ann Lee asked, 'Will I stay?' Her brother moved to York.",
+        'The pamphlet appeared in "1931." The bound volume followed in 1932.',
     ],
     ids=[
         "bang-before-capital",
@@ -699,29 +677,18 @@ async def test_an_exclamation_or_question_mark_before_a_bracket_or_a_lower_case_
         "year-inside-quotes",
     ],
 )
-async def test_an_exclamation_or_question_mark_before_a_capital_a_digit_or_a_line_break_still_ends_a_sentence(
-    text: str, subject: str, value: str, kind: str
+def test_an_exclamation_or_question_mark_before_a_capital_a_digit_or_a_line_break_still_ends_a_sentence(
+    text: str, kind: str
 ) -> None:
     """Only a bracket or a lower-case word after a "!", or a lower-case word after a "?", keeps the sentence going:
     before a capitalised word, a digit or a line break either still parts two sentences, and a "?" before a bracket
-    does too. A sentence end followed by closing quotes or brackets is a sentence end. So a neighbouring value is
-    asked again when its first id alone is cited."""
-    ref = "S1" if kind == "passage" else "K1"
-    client = _FakeScriptedClient([_batch(_answer(0, _cite(f"{ref}.1", subject=subject, value=value))), _repair()])
-
-    grade = _grade(
-        (_ABBREVIATED_CLAIM,), await _verify(client, (_ABBREVIATED_CLAIM,), **_as_passage_or_key_fact(kind, text))
-    )
-
-    assert len(client.calls) == 2
-    assert f"does not stand in {ref}.1 as shown" in client.calls[1]["user"]
-    assert grade.claims[0].verdict == "unverifiable"
+    does too. A sentence end followed by closing quotes or brackets is a sentence end."""
+    assert len(_split(kind, text)) == 2
 
 
 async def test_a_misbinding_across_a_semicolon_passes_every_code_check_and_is_left_to_the_model() -> None:
-    """A semicolon joins clauses of one sentence, so the pamphlet's year cited for the bound volume across one is no
-    code failure: the binding is the model's reading, as within any one sentence, and calibration measures it. The
-    accepted trade-off: fewer forced repairs on rule-style sentences, for a weaker code check."""
+    """The pamphlet's year cited for the bound volume within one sentence is no code failure: the binding is the
+    grader's reading, and calibration measures it."""
     text = "The pamphlet edition of Harrow Tales appeared in 1931; the bound volume of Harrow Tales followed in 1932."
     joined = EvidenceDocument(id="joined", provenance="case", title="Joined", text=text)
     client = _FakeScriptedClient(
@@ -738,8 +705,7 @@ async def test_a_misbinding_across_a_semicolon_passes_every_code_check_and_is_le
 
 
 async def test_one_sentence_naming_two_subjects_is_left_to_the_model_to_bind() -> None:
-    """Code narrows a neighbouring value to one sentence; inside one, which value belongs to which subject is the
-    model's reading, and calibration measures it."""
+    """Which value belongs to which subject is the grader's reading, and calibration measures it."""
     shared = EvidenceDocument(
         id="shared",
         provenance="case",
@@ -1151,18 +1117,41 @@ async def test_no_documents_given_reads_ungrounded_with_no_ground_call() -> None
     assert verification.findings[0] is not None and verification.findings[0].grounded is False
 
 
-async def test_a_ground_citation_of_a_case_passage_is_no_evidence_shown_there() -> None:
+async def test_a_ground_citation_of_a_case_passage_is_of_a_disallowed_provenance_and_leaves_the_claim_unresolved() -> (
+    None
+):
+    """The ground step is shown only documents of a provenance ``grounded_in`` names that the candidate was given: a
+    case passage the truth step numbered ``S1`` is no evidence shown there, however well it states the claim, and a
+    reply that keeps citing it leaves the claim unresolved."""
     support = _ground_cite("S1.1", subject="a natural 20 on a skill check", value="always succeeds")
     client = _FakeScriptedClient(
-        [_batch(_answer(0)), _ground((0, [support])), _Reply(content=json.dumps({"citations": []}))]
+        [_batch(_answer(0)), _ground((0, [support])), _ground_repair(support), _ground_repair(support)]
     )
 
     verification = await _verify(
         client, (_NATURAL_20,), key=None, documents=(_HOUSE_RULES, _FETCHED_RULEBOOK), grounded_in=("run",)
     )
 
-    assert "it cites S1.1, which is no sentence or row shown here" in client.calls[2]["user"]
-    assert verification.findings[0] is not None and verification.findings[0].grounded is False
+    assert [(entry.ref, entry.provenance) for entry in verification.evidence] == [("S1", "case"), ("S2", "run")]
+    assert "[S1.1]" not in client.calls[1]["user"], "the ground call is never shown the case passage"
+    assert "it cites S1.1, which is no sentence, row or title shown for this claim" in client.calls[2]["user"]
+    (finding,) = verification.findings
+    assert finding is not None and (finding.grounded, finding.ground_citations) == (False, ())
+    assert finding.unresolved_failure is not None and "it cites S1.1" in finding.unresolved_failure
+    assert verification.ground_loss is None
+
+
+async def test_a_ground_citation_of_a_grounded_in_document_the_candidate_was_given_stands() -> None:
+    support = _ground_cite("S2.1", subject="a natural 20", value="succeeds")
+    client = _FakeScriptedClient([_batch(_answer(0)), _ground((0, [support]))])
+
+    verification = await _verify(
+        client, (_NATURAL_20,), key=None, documents=(_HOUSE_RULES, _FETCHED_RULEBOOK), grounded_in=("run",)
+    )
+
+    (finding,) = verification.findings
+    assert finding is not None and finding.grounded is True
+    assert [citation.ref for citation in finding.ground_citations] == ["S2"]
 
 
 _MESSY_PAGE = EvidenceDocument(
@@ -1243,11 +1232,10 @@ async def test_a_ground_claim_the_cells_repair_budget_leaves_unasked_is_unresolv
     assert [(claim.grounded, claim.unresolved) for claim in graded] == [(False, False), (False, True), (False, False)]
     assert (
         graded[1].unresolved_failure
-        == "it cites S7.1, which is no sentence or row shown here; cite the id of one that is shown"
+        == "it cites S7.1, which is no sentence, row or title shown for this claim; cite only ids of the evidence "
+        "shown for it"
     )
-    assert graded[1].unresolved_reply == json.dumps(
-        {"citations": [{**_BAD_GROUND, "subject_id": None, "linking": None}]}
-    )
+    assert graded[1].unresolved_reply == json.dumps({"citations": [_BAD_GROUND]})
     assert [claim.verdict for claim in graded] == [
         claim.verdict for claim in _grade(_CLAIMS, await _truth_only()).claims
     ]
@@ -1355,39 +1343,18 @@ _LONG = EvidenceDocument(
 @pytest.mark.parametrize(
     ("first", "failure"),
     [
-        (_cite("S9.1", subject="a", value="b"), "it cites S9.1, which is no sentence or row shown here"),
+        (
+            _cite("S9.1", subject="a", value="b"),
+            "it cites S9.1, which is no sentence, row or title shown for this claim",
+        ),
         (_cite([]), "a citation names no id"),
         (
-            _cite(["S1.1", "S1.2", "S1.3"], "contradicts", subject="The bound volume", value="1932"),
-            "a citation names 3 ids (S1.1, S1.2, S1.3); cite one sentence or row, or two that follow each other",
-        ),
-        (
-            _cite(["S1.1", "S1.3"], "contradicts", subject="The bound volume", value="1932"),
-            "its ids S1.1, S1.3 are not two sentences or rows that follow each other in one piece of evidence",
-        ),
-        (
             _cite(["K1.1", "S1.1"], "contradicts", subject="Harrow Tales", value="1932"),
-            "its ids K1.1, S1.1 are not two sentences or rows that follow each other in one piece of evidence",
-        ),
-        (_cite("S1.3", "contradicts", value="1932"), "its citation of S1.3 names no subject"),
-        (_cite("S1.3", "contradicts", subject="Harrow Tales"), "its citation of S1.3 names no value"),
-        (
-            _cite("S1.3", "contradicts", subject="Harrow Tales", value="1931"),
-            'its value "1931" does not stand in S1.3 as shown',
+            "a citation names ids of more than one piece of evidence (K1, S1); cite each piece in a citation of its own",
         ),
         (_cite("K1.1", "contradicts"), "it is marked suspect and cites evidence"),
     ],
-    ids=[
-        "an-id-not-shown",
-        "no-id",
-        "three-ids",
-        "two-ids-not-adjacent",
-        "two-ids-of-two-pieces",
-        "no-subject",
-        "no-value",
-        "a-value-the-cited-sentence-does-not-state",
-        "suspect-and-cited",
-    ],
+    ids=["an-id-not-shown", "no-id", "ids-of-two-pieces", "suspect-and-cited"],
 )
 async def test_an_answer_failing_a_check_is_asked_again_alone_with_its_failure_named(
     first: dict[str, Any], failure: str
@@ -1405,6 +1372,27 @@ async def test_an_answer_failing_a_check_is_asked_again_alone_with_its_failure_n
 
     assert failure in client.calls[2]["user"]
     assert json.dumps(first["ids"]) in client.calls[2]["user"], "the repair is shown its own last answer"
+    assert _grade(_CLAIMS, verification).claims[0].verdict == "contradicted"
+
+
+@pytest.mark.parametrize(
+    "cited",
+    [
+        _cite("S1.3", "contradicts"),
+        _cite("S1.3", "contradicts", subject="Harrow Tales", value="1931"),
+        _cite(["S1.1", "S1.3"], "contradicts", subject="the bound volume", value="1932"),
+        _cite(["S1.0", "S1.1", "S1.2", "S1.3"], "contradicts", subject="Harrow Tales", value="1932"),
+    ],
+    ids=["no-words", "a-value-the-sentence-does-not-hold", "two-ids-apart", "every-id-and-the-title"],
+)
+async def test_no_citation_of_shown_ids_fails_for_its_words_or_how_many_ids_it_names(cited: dict[str, Any]) -> None:
+    """A citation naming any shown ids of one piece of evidence, in any number and order, the title among them,
+    with words or none, stands with no repair: what they say is the grader's judgement."""
+    client = _FakeScriptedClient([_batch(_answer(0, cited)), _batch(_answer(1), _answer(2))])
+
+    verification = await _verify(client)
+
+    assert len(client.calls) == 2, "no repair call"
     assert _grade(_CLAIMS, verification).claims[0].verdict == "contradicted"
 
 
@@ -1492,29 +1480,28 @@ async def test_a_copying_difference_never_fails_a_citation_and_its_text_is_the_d
     assert citation.text == curly.text
 
 
-async def test_a_value_written_otherwise_than_the_sentence_writes_it_fails_and_the_repair_says_so() -> None:
-    """Code maps no word to another: "1979" does not stand in "nineteen seventy-nine", and the repair names the words
-    and shows the sentence, asking for them as it writes them."""
-    page = EvidenceDocument(
-        id="roll", provenance="case", title="Roll", text="Ann Lee joined the press in nineteen seventy-nine."
-    )
-    claim = _claim(
-        (Segment(text="Ann Lee joined in 1979.", unit=0),), 0, "Ann Lee joined in 1979.", "Ann Lee joined in 1979"
-    )
-    client = _FakeScriptedClient(
-        [
-            _batch(_answer(0, _cite("S1.1", subject="Ann Lee", value="1979"))),
-            _repair(_cite("S1.1", subject="Ann Lee", value="nineteen seventy-nine")),
-        ]
-    )
+@pytest.mark.parametrize(
+    ("said", "written"),
+    [
+        ("Ann Lee joined in 2026-02-01.", "Ann Lee joined the press on February 1, 2026."),
+        ("Ann Lee joined in 1979.", "Ann Lee joined the press in nineteen seventy-nine."),
+        ("Ann Lee joined in 1979.", "A. Lee joined the press in 1979."),
+    ],
+    ids=["iso-date-against-a-written-date", "digits-against-number-words", "initial-against-a-name"],
+)
+async def test_no_claim_fails_for_how_its_value_or_subject_is_written(said: str, written: str) -> None:
+    """Code maps no word to another and checks none: a claim stating "2026-02-01" read from a page writing "February 1,
+    2026", or a subject written another way, stands as the grader cites it, with the words it gave."""
+    page = EvidenceDocument(id="roll", provenance="case", title="Roll", text=written)
+    claim = _claim((Segment(text=said, unit=0),), 0, said, said.rstrip("."))
+    value = said.split()[-1].rstrip(".")
+    client = _FakeScriptedClient([_batch(_answer(0, _cite("S1.1", subject="Ann Lee", value=value)))])
 
     grade = _grade((claim,), await _verify(client, (claim,), key=None, documents=(page,)))
 
-    assert (
-        'its value "1979" does not stand in S1.1 as shown, which reads "Ann Lee joined the press in nineteen '
-        'seventy-nine."; give the words exactly as S1.1 writes them'
-    ) in client.calls[1]["user"]
+    assert len(client.calls) == 1, "no repair call"
     assert grade.claims[0].verdict == "supported"
+    assert grade.claims[0].truth_citations[0].value_words == value
 
 
 async def test_a_sentence_across_a_join_of_two_tiles_is_one_id() -> None:
@@ -1583,27 +1570,16 @@ _CONTRADICTED_BY_THE_KEY = _cite("K1.1", "contradicts", subject=_TOWN.entity, va
         (_cite([]), "a citation names no id"),
         (
             _cite("K1.2", subject=_TOWN.entity, value="Saltmarsh"),
-            "it cites K1.2, which is no sentence or row shown here",
-        ),
-        (_cite("K1.1", subject=_TOWN.entity), "its citation of K1.1 names no value"),
-        (
-            _cite("K1.1", subject=_TOWN.entity, value="Saltmarsh"),
-            'its value "Saltmarsh" does not stand in K1.1 as shown',
+            "it cites K1.2, which is no sentence, row or title shown for this claim",
         ),
     ],
-    ids=[
-        "names-no-id",
-        "cites-a-sentence-the-fact-does-not-have",
-        "names-the-subject-only",
-        "names-a-value-the-fact-does-not-state",
-    ],
+    ids=["names-no-id", "cites-a-sentence-the-fact-does-not-have"],
 )
-async def test_a_wrong_home_town_cited_as_the_keys_support_is_asked_again_and_reads_contradicted(
+async def test_a_malformed_key_citation_is_asked_again_and_reads_as_the_repair_cites(
     first: dict[str, Any], failure: str
 ) -> None:
-    """Support from a key fact names, in the fact's own sentence, the words that state the value: a citation that names
-    no id, an id the fact does not have, only the subject, or the claim's own value where the fact states another is
-    asked again."""
+    """A key fact is cited by the ids of its line as a passage is: a citation naming no id, or an id the fact does
+    not have, is asked again."""
     client = _FakeScriptedClient([_batch(_answer(0, first)), _repair(_CONTRADICTED_BY_THE_KEY)])
 
     verification = await _verify(client, (_TOWN.claim,), key=_TOWN.key, documents=())
@@ -1614,11 +1590,11 @@ async def test_a_wrong_home_town_cited_as_the_keys_support_is_asked_again_and_re
     assert "A key fact (K) is cited the same way" in client.calls[0]["system"]
 
 
-async def test_a_key_fact_cited_as_support_for_a_value_it_does_not_state_never_reads_supported() -> None:
-    insists = _cite("K1.1", subject=_TOWN.entity, value="Saltmarsh")
-    client = _FakeScriptedClient([_batch(_answer(0, insists)), _repair(insists), _repair(insists)])
+async def test_a_truth_citation_still_malformed_after_its_rounds_costs_the_criterion() -> None:
+    malformed = _cite("K1.2", subject=_TOWN.entity, value="Saltmarsh")
+    client = _FakeScriptedClient([_batch(_answer(0, malformed)), _repair(malformed), _repair(malformed)])
 
-    with pytest.raises(ClaimGradingFailed, match='its value "Saltmarsh" does not stand in K1.1') as failed:
+    with pytest.raises(ClaimGradingFailed, match="it cites K1.2, which is no sentence") as failed:
         await _verify(client, (_TOWN.claim,), key=_TOWN.key, documents=())
 
     assert failed.value.loss == "repair_budget_spent"
@@ -1959,10 +1935,10 @@ async def test_an_id_of_a_part_of_the_document_the_call_was_not_shown_is_asked_a
 
     assert _spans(verification) == [("S1", "ledger", _WIDTH, 2 * _WIDTH)]
     assert unshown in _LEDGER.text
-    assert "it cites S2.1, which is no sentence or row shown here" in client.calls[2]["user"]
+    assert "it cites S2.1, which is no sentence, row or title shown for this claim" in client.calls[2]["user"]
 
 
-# --- code checks language-neutral structure only --------------------------------------------------------------------
+# --- code checks provenance only, in any language -------------------------------------------------------------------
 
 
 def _one_claim(text: str) -> ExtractedClaim:
@@ -1986,127 +1962,122 @@ _FRENCH = (
 )
 
 
-@pytest.mark.parametrize(
-    ("value", "supported"), [("1931", True), ("1934", False)], ids=["value-in-the-sentence", "value-of-the-next"]
-)
-async def test_a_french_passage_passes_the_same_checks_as_an_english_one(value: str, supported: bool) -> None:
-    """Guillemets, a no-break space and an elided name fold as any text does: the first sentence cited with the
-    subject as the model types it and its own year passes; the next sentence's year does not stand in it."""
+async def test_a_french_passage_cited_for_an_english_claim_passes() -> None:
+    """A French passage is split and cited as any text is, and no word of it is checked against the English claim:
+    the grader's reading stands, with the words it gave."""
     claim = _one_claim("Ann Lee's first book appeared in 1931.")
 
-    grade, client = await _cited_once(_FRENCH, claim, _cite("S1.1", subject="livre d'Ann Lee", value=value))
+    grade, client = await _cited_once(_FRENCH, claim, _cite("S1.1", subject="livre d'Ann Lee", value="1931"))
 
     assert "[S1.2] Le second suivit en 1934." in client.calls[0]["user"]
-    assert (grade.claims[0].verdict == "supported") is supported
-    if not supported:
-        assert f'its value "{value}" does not stand in S1.1 as shown' in client.calls[1]["user"]
+    assert len(client.calls) == 1, "no repair call"
+    assert grade.claims[0].verdict == "supported"
+    assert grade.claims[0].truth_citations[0].subject_words == "livre d'Ann Lee"
 
 
-@pytest.mark.parametrize(
-    ("value", "supported"), [("1979年", True), ("1980年", False)], ids=["value-in-the-sentence", "value-of-the-next"]
-)
-async def test_a_japanese_passage_is_split_at_its_own_terminal(value: str, supported: bool) -> None:
+async def test_a_french_reference_cited_with_the_sentence_it_points_back_to_passes() -> None:
+    claim = _one_claim("Ann Lee joined the band in 1979.")
+
+    grade, client = await _cited_once(
+        "Ann Lee est batteuse. Elle a rejoint le groupe en 1979.", claim, _cite(["S1.1", "S1.2"], value="1979")
+    )
+
+    assert len(client.calls) == 1 and grade.claims[0].verdict == "supported"
+
+
+async def test_a_japanese_passage_is_split_at_its_own_terminal() -> None:
     """A wide sentence terminal (``。``) ends a sentence with no space after it, so each sentence is its own id."""
     page = "アン・リーは1979年に入社した。ジョン・スミスは1980年に退社した。"
     claim = _one_claim("Ann Lee joined in 1979.")
 
-    grade, client = await _cited_once(page, claim, _cite("S1.1", subject="アン・リー", value=value))
+    grade, client = await _cited_once(page, claim, _cite("S1.1", subject="アン・リー", value="1979年"))
 
     assert "[S1.1] アン・リーは1979年に入社した。\n[S1.2] ジョン・スミスは1980年に退社した。" in client.calls[0]["user"]
-    assert (grade.claims[0].verdict == "supported") is supported
-
-
-def _by_reference(ids: str, subject_id: str, *, subject: str, value: str, linking: str | None) -> dict[str, Any]:
-    return {**_cite(ids, subject=subject, value=value), "subject_id": subject_id, "linking": linking}
-
-
-@pytest.mark.parametrize(
-    ("page", "title", "cited"),
-    [
-        (
-            "Ann Lee is a drummer. She joined the band in 1979.",
-            "A page",
-            _by_reference("S1.2", "S1.1", subject="Ann Lee", value="1979", linking="She"),
-        ),
-        (
-            "Ann Lee est batteuse. Elle a rejoint le groupe en 1979.",
-            "Une page",
-            _by_reference("S1.2", "S1.1", subject="Ann Lee", value="1979", linking="Elle"),
-        ),
-        (
-            "She joined the band in 1979.",
-            "Ann Lee",
-            _by_reference("S1.1", "S1.0", subject="Ann Lee", value="1979", linking="She"),
-        ),
-    ],
-    ids=["english-pronoun", "french-pronoun", "the-title-names-it"],
-)
-async def test_a_subject_named_only_by_reference_is_cited_by_the_sentence_that_names_it(
-    page: str, title: str, cited: dict[str, Any]
-) -> None:
-    """The value's sentence names its subject only by reference: the citation adds the earlier sentence (or the
-    title) that names it, and the linking words it relies on. Code checks only that each word stands where it says,
-    and stores the subject id, its sentence and the linking words."""
-    claim = _one_claim("Ann Lee joined the band in 1979.")
-
-    grade, client = await _cited_once(page, claim, cited, title=title)
-
-    assert len(client.calls) == 1, "no repair call"
-    (citation,) = grade.claims[0].truth_citations
-    assert (citation.subject_id, citation.linking) == (cited["subject_id"], cited["linking"])
-    assert citation.subject_text is not None and citation.text is not None
-    assert citation.subject_at is not None and citation.linking_at is not None and citation.value_at is not None
-    assert citation.subject_text[citation.subject_at.start : citation.subject_at.end] == "Ann Lee"
-    assert citation.text[citation.linking_at.start : citation.linking_at.end] == cited["linking"]
-    assert (citation.subject_words, citation.value_words) == ("Ann Lee", "1979")
     assert grade.claims[0].verdict == "supported"
 
 
-@pytest.mark.parametrize(
-    ("page", "cited", "failure"),
-    [
-        (
-            "She joined the band in 1979. Ann Lee is a drummer.",
-            _by_reference("S1.1", "S1.2", subject="Ann Lee", value="1979", linking="She"),
-            "its subject_id S1.2 is not the title or an earlier sentence of the evidence its ids cite (S1.1)",
-        ),
-        (
-            "Ann Lee is a drummer. She joined the band in 1979.",
-            _by_reference("S1.2", "S1.1", subject="Ann Lee", value="1979", linking="The drummer"),
-            'its linking words "The drummer" does not stand in S1.2 as shown',
-        ),
-        (
-            "Ann Lee is a drummer. She joined the band in 1979.",
-            _by_reference("S1.2", "S1.1", subject="Ann Lee", value="1980", linking="She"),
-            'its value "1980" does not stand in S1.2 as shown',
-        ),
-        (
-            "Ann Lee is a drummer. She joined the band in 1979.",
-            _by_reference("S1.2", "S1.1", subject="Ann Lee", value="1979", linking=None),
-            "its citation of S1.2 names a subject_id and no linking words",
-        ),
-        (
-            "Ann Lee is a drummer. She joined the band in 1979.",
-            _by_reference("S1.2", "S1.9", subject="Ann Lee", value="1979", linking="She"),
-            "its subject_id S1.9 is no sentence or title shown here",
-        ),
-        (
-            "Ann Lee is a drummer. She joined the band in 1979.",
-            _cite("S1.0", subject="Ann Lee", value="1979"),
-            "it cites S1.0, a document's title, for its value",
-        ),
-    ],
-    ids=["subject-id-after-the-value", "linking-words-absent", "value-absent", "no-linking-words", "unknown", "title"],
-)
-async def test_a_subject_by_reference_that_breaks_the_structure_is_asked_again(
-    page: str, cited: dict[str, Any], failure: str
-) -> None:
+async def test_the_title_is_an_id_a_citation_may_name_beside_a_sentence() -> None:
     claim = _one_claim("Ann Lee joined the band in 1979.")
 
-    grade, client = await _cited_once(page, claim, cited, title="Ann Lee")
+    grade, client = await _cited_once(
+        "She joined the band in 1979.", claim, _cite(["S1.0", "S1.1"], value="1979"), title="Ann Lee"
+    )
 
-    assert failure in client.calls[1]["user"]
-    assert grade.claims[0].verdict == "unverifiable"
+    assert len(client.calls) == 1 and grade.claims[0].verdict == "supported"
+    (citation,) = grade.claims[0].truth_citations
+    assert (citation.ids, citation.text) == (("S1.0", "S1.1"), "Ann Lee\nShe joined the band in 1979.")
+    assert citation.spans[0] is None, "a title stands above the text, at no span in it"
+
+
+# --- provenance coordinates -----------------------------------------------------------------------------------------
+
+#: A page whose cited sentence follows a non-ASCII character and one outside the Basic Multilingual Plane, so a span
+#: counted in UTF-8 bytes or UTF-16 units would miss it.
+_ASTRAL = "Café night 🎸 drew a crowd.\r\nAnn Lee joined the band in 1979.  He left that same year."
+
+
+async def test_each_document_shown_is_stored_once_with_the_sha256_of_its_exact_text() -> None:
+    page = EvidenceDocument(id="astral", provenance="case", title="A page", text=_ASTRAL)
+    fetched = EvidenceDocument(id="fetched", provenance="run", title="Fetched", text=_ROLL_TEXT)
+    claim = _one_claim("Ann Lee left in 1979.")
+    client = _FakeScriptedClient(
+        [_batch(_answer(0, _cite(["S1.2", "S1.3"]))), _ground((0, [_ground_cite("S2.1", subject="a", value="b")]))]
+    )
+
+    verification = await _verify(client, (claim,), key=None, documents=(page, fetched), grounded_in=("run",))
+    grade = ClaimGrade(
+        criterion_fingerprint="0" * 64,
+        claim_evidence_digest="1" * 64,
+        calls=verification.calls,
+        evidence=verification.evidence,
+        documents=verification.documents,
+        claims=graded_claims((claim,), verification, calls_before=0),
+    )
+
+    assert [(digest.document, digest.sha256) for digest in grade.documents] == [
+        (page.id, hashlib.sha256(_ASTRAL.encode("utf-8")).hexdigest()),
+        (fetched.id, hashlib.sha256(_ROLL_TEXT.encode("utf-8")).hexdigest()),
+    ]
+
+
+async def test_slicing_the_documents_text_by_each_stored_span_gives_that_ids_sentence_past_an_astral_character() -> (
+    None
+):
+    page = EvidenceDocument(id="astral", provenance="case", title="A page", text=_ASTRAL)
+    claim = _one_claim("Ann Lee left in 1979.")
+    client = _FakeScriptedClient([_batch(_answer(0, _cite(["S1.2", "S1.3"], value="that same year")))])
+
+    grade = _grade((claim,), await _verify(client, (claim,), key=None, documents=(page,)))
+
+    (citation,) = grade.claims[0].truth_citations
+    assert [_ASTRAL[span.start : span.end] for span in citation.spans if span is not None] == [
+        "Ann Lee joined the band in 1979.",
+        "He left that same year.",
+    ]
+    assert citation.text == "Ann Lee joined the band in 1979.\nHe left that same year."
+
+
+async def test_a_windowed_passages_spans_are_into_its_documents_whole_text() -> None:
+    """A passage shown as a stretch of a longer document starts past the document's start; its ids' spans are still
+    into the document's whole text, never the passage."""
+    narrow = PageBudget(per_document_chars=_WIDTH, total_chars=_WIDTH, window_chars=_WIDTH)
+    client = _FakeScriptedClient(
+        [
+            _batch(_answer(0)),
+            _batch(_answer(1, _cite("S1.1", "contradicts", subject="Harrow Tales", value="sold")), _answer(2)),
+        ]
+    )
+
+    verification = await _verify(client, documents=(_LEDGER,), pages=narrow)
+
+    ((_, _, start, _),) = _spans(verification)
+    assert start > 0, "the passage is a window into the document"
+    finding = verification.findings[1]
+    assert finding is not None
+    (citation,) = finding.truth_citations
+    (span,) = citation.spans
+    assert span is not None and span.start >= start
+    assert _LEDGER.text[span.start : span.end] == citation.text
 
 
 @pytest.mark.parametrize(
@@ -2405,7 +2376,7 @@ async def test_a_reask_citing_a_fact_not_listed_for_its_claim_cites_no_evidence_
     )
 
     assert "brother" not in client.calls[1]["user"]
-    assert "it cites K2.1, which is no sentence or row shown here" in client.calls[2]["user"]
+    assert "it cites K2.1, which is no sentence, row or title shown for this claim" in client.calls[2]["user"]
     assert "brother" not in client.calls[2]["user"].split("# The claim")[0], "the repair is shown the claim's facts"
     assert _grade((_MOVED_TO_YORK,), verification).claims[0].verdict == "unverifiable"
 
@@ -2420,7 +2391,7 @@ async def test_a_fact_listed_for_one_claim_in_the_reask_never_decides_another(
 ) -> None:
     """One re-ask holds two claims about different key entities, and its reply cites a fact listed for the first as
     bearing on the second: it is refused for the second as evidence not shown for it, repaired, and never reads
-    supported or contradicted, though the call showed that fact and the quote passes every other check."""
+    supported or contradicted, though the call showed that fact."""
     segments = (Segment(text="Ann Lee lives in York. Ada Moss lives in York.", unit=0),)
     ann = _claim(segments, 0, "Ann Lee lives in York.", "Ann Lee lives in York")
     ada = _claim(segments, 0, "Ada Moss lives in York.", "Ada Moss lives in York")
@@ -2430,7 +2401,7 @@ async def test_a_fact_listed_for_one_claim_in_the_reask_never_decides_another(
     verification = await _verify(client, (ann, ada), key=_key(_ADA, ("Ann Lee", fact)), documents=())
 
     assert f"[K2.1] A key fact about Ann Lee: {fact}" in client.calls[1]["user"], "the call showed the fact"
-    assert "it cites K2.1, which is no sentence or row shown here" in client.calls[2]["user"]
+    assert "it cites K2.1, which is no sentence, row or title shown for this claim" in client.calls[2]["user"]
     claims = _grade((ann, ada), verification).claims
     assert [(claim.verdict, claim.nominated_by) for claim in claims] == [("unverifiable", "judge")] * 2
 
@@ -2439,9 +2410,9 @@ async def test_a_fact_filed_under_the_subject_about_someone_else_passes_every_co
     None
 ):
     """The known limit: the match reads the key entity, never the fact. A fact filed under Ann Lee's own entry that is
-    about someone else ("Her brother moved to York.") is listed for "Ann Lee moved to York", and cited as support with
-    its heading's "Ann Lee" as the subject it passes every code check (one sentence, subject and value inside the
-    quote). Only the model's reading, which the re-ask's prompt asks for, stands between it and a false supported."""
+    about someone else ("Her brother moved to York.") is listed for "Ann Lee moved to York", and cited as support it
+    passes every code check, since code checks provenance alone. Only the grader's reading, which the re-ask's prompt
+    asks for, stands between it and a false supported."""
     client = _FakeScriptedClient([_doubted(), _reasked((0, [_cite("K1.1", subject="Ann Lee", value="York")]))])
 
     verification = await _verify(
@@ -2476,43 +2447,12 @@ async def test_a_restatement_that_names_the_entity_lists_its_original() -> None:
     assert [claim.verdict for claim in _grade((original, again), verification).claims] == ["contradicted"] * 2
 
 
-@pytest.mark.parametrize(
-    ("cited", "failure"),
-    [
-        (
-            _cite("K1.1", "contradicts", subject="Ann Lee", value="York"),
-            'its value "York" does not stand in K1.1 as shown',
-        ),
-        (
-            _cite("K1.1", "contradicts", subject="Ann Lee lives", value="Leeds"),
-            'its subject "Ann Lee lives" does not stand in K1.1 as shown',
-        ),
-        (_cite("K1.1", "contradicts", subject="Ann Lee"), "its citation of K1.1 names no value"),
-    ],
-    ids=["the-claims-own-value", "words-the-fact-does-not-hold", "no-value"],
-)
-async def test_a_reask_contradiction_from_another_attribute_that_fails_a_check_never_reads_contradicted(
-    cited: dict[str, Any], failure: str
-) -> None:
-    """A key fact naming the subject and another attribute ("Ann Lee was born in Leeds" against "Ann Lee lives in
-    York") is listed for the claim; a contradiction cited from it that fails any check (the claim's own value, words
-    the fact does not hold, no value) is repaired like a truth batch's failing item, and reads contradicted only when
-    its quote passes every check."""
-    client = _FakeScriptedClient([_doubted(), _reasked((0, [cited])), _repair(suspect=True)])
-
-    verification = await _verify(client, (_LIVES_IN_YORK,), key=_key(("Ann Lee", _BORN_IN_LEEDS)), documents=())
-
-    assert failure in client.calls[2]["user"]
-    claim = _grade((_LIVES_IN_YORK,), verification).claims[0]
-    assert (claim.verdict, claim.nominated_by) == ("unverifiable", "judge")
-
-
 async def test_a_well_formed_contradiction_from_another_attribute_passes_every_code_check_and_is_left_to_the_model() -> (
     None
 ):
-    """The known limit: code holds the quote, the subject and the value to the fact and to one sentence, never the
-    relation. A birthplace quoted as contradicting where Ann Lee lives passes every check, so the binding is the
-    model's, as in the truth batch; the re-ask's prompt says that another attribute bears on nothing."""
+    """The known limit: code checks provenance, never the relation. A birthplace cited as contradicting where Ann Lee
+    lives passes every check, so the binding is the grader's, as in the truth batch; the re-ask's prompt says that
+    another attribute bears on nothing."""
     cited = _cite("K1.1", "contradicts", subject="Ann Lee", value="Leeds")
     client = _FakeScriptedClient([_doubted(), _reasked((0, [cited]))])
 
@@ -2592,7 +2532,7 @@ async def test_a_failing_reask_item_is_repaired_within_what_the_truth_steps_repa
     """A re-ask item that fails a check is repaired as a truth batch's is, from the same ``max_items_per_cell``: a
     batch repair that spent the one item leaves none, and the failing item is the criterion's loss."""
     client = _FakeScriptedClient(
-        [_batch(_answer(0, _cite("K9.1"))), _repair(suspect=True), _reasked((0, [_cite("K1.1", "contradicts")]))]
+        [_batch(_answer(0, _cite("K9.1"))), _repair(suspect=True), _reasked((0, [_cite("K9.2", "contradicts")]))]
     )
 
     with pytest.raises(ClaimGradingFailed, match="1 of the step's 1 repairs spent") as failed:
@@ -2638,11 +2578,11 @@ async def test_the_price_ceiling_bounds_the_reask() -> None:
 
 
 #: The identity of :func:`_verifier` over a client of :data:`_MODEL`, with :data:`_WHOLE` and :data:`_REPAIRS`, from
-#: the shipped prompts, schemas, selection, batch, unresolved, citation and sentence-break rules, cited-words rule,
+#: the shipped prompts, schemas, selection, batch, unresolved, citation and sentence-break rules,
 #: attempts and fold. Produced by
 #: ``ClaimVerifier.identity`` itself; it moves with any change to them, and with the fold's tables or Unicode
 #: version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/verify|claimverify:739bf3022bba"
+_PINNED_IDENTITY = "scripted/verify|claimverify:a0af0d7dbd95"
 
 
 @pytest.mark.parametrize(

@@ -61,36 +61,41 @@ fingerprint and changes nothing. The action reports and never applies a claims r
 
 **Changed, citations by id:** the grader no longer copies a quote. Each passage, key fact and web window is shown split
 into its sentences or table rows under ids (`S3.1`, `K1.1`, `W2.3`; a document's title as `S3.0`), and a citation
-names one id, or two that follow each other in one piece of evidence, with the exact words of that text that name the
-claim's subject and state the value. Code extracts the cited text, so a quote that is not on the page, or runs past
-300 characters, can no longer fail a citation; a long sentence is one id. Where the value's sentence names its subject
-only by reference ("She joined in 1979", "Elle a rejoint le groupe en 1979"), the citation adds a subject id, the title
-or an earlier sentence of the same evidence that names it, and the linking words it relies on ("She", "Elle"). Code
-checks only language-neutral structure (owner, 2026-12-11): that the ids were shown for the claim and how they
-relate, and that the words the grader names stand in the cited text under Unicode-level folding (NFKC, case folding,
-Unicode whitespace, every quotation mark and every dash to one). No pronoun list, number-word table or other
-language rule lives in code: a value written otherwise than the sentence writes it ("1979" for "nineteen
-seventy-nine"), or in the claim's own wording, is asked again, the repair naming the words and showing the sentence.
-The words must start and end on Unicode's default word boundaries (UAX #29, through `regex`, now a direct dependency
-of `3tears-evals`): "79" does not stand in "1979", "5 million" not in "$1.5 million", "he" not in "she", while "Ann
-Lee" stands in "Ann Lee's" and "d'Ann Lee", and a Han word inside a longer run of ideographs is found. The extractor's
-excerpts are held to the same edges. Each citation stores the grader's value and subject words and where each stands
-in the cited text.
-Sentences end at Unicode's sentence terminals (`。` and `！` included) and at line breaks. The same citation repeated,
-or an id named twice, is one citation; a reply's answer to a claim not asked, beside an answer to every claim asked,
-is left out and the reply used, while a reply leaving an asked claim out is asked again in full, as before, since its
-numbering may have slipped. The truth step, its re-ask and repairs, the ground step and
-the web step all cite this way. The extractor finds an excerpt in its segment under the same folding with spaces
-dropped, so a space more or less never costs it a repair. The verifier's, the extractor's and the web step's
-identities move again.
+names the ids of every sentence of one piece of evidence it relies on, as many as it needs: a value's sentence and the
+earlier one a reference points back to ("Ann Lee joined the band in 1979." and "He left that same year.") are cited
+together. Code checks provenance only (owner, 2026-12-11): that each id exists, was shown for that claim, and belongs
+to evidence the step may cite (the truth step and its re-ask, the case's key facts and documents; the ground step, the
+`grounded_in` documents the candidate was given; the web step, the windows it read). Code checks no word: whether the
+cited sentences support the claim, however they write its subject or value (another language, another date or number
+format, a nickname, a reference, a value stated relative to another), is the grader's judgement, which calibration with
+known answers measures. The grader states the words it relied on, stored with the citation for audit and never
+checked. A reply naming an id not shown for the claim, naming none, or naming ids of two pieces of evidence in one
+citation is asked again, and a ground claim whose reply stays malformed is unresolved. Code extracts the cited text,
+so a quote that is not on the page can no longer fail a citation. Sentences end at Unicode's sentence terminals (`。`
+and `！` included) and at line breaks. The same citation repeated, or an id named twice, is one citation; a reply's
+answer to a claim not asked, beside an answer to every claim asked, is left out and the reply used, while a reply
+leaving an asked claim out is asked again in full, as before, since its numbering may have slipped. The truth step,
+its re-ask and repairs, the ground step and the web step all cite this way. The extractor finds an excerpt in its
+segment under Unicode-level folding with spaces dropped, on Unicode's word boundaries (through `regex`, now a direct
+dependency of `3tears-evals`), so a space more or less never costs it a repair. The verifier's, the extractor's and the
+web step's identities move again.
 
-**Hosts, citations by id:** `ClaimCitation` and `WebCheckRecord` gain `ids` and `text`, and `subject_id`,
-`subject_text` and `linking` (core minor 15.28, each optional and left out while unset). A citation by ids stores no
-`quote`; a web check's record still stores its `quote` and `value_span`, cut from the cited text to at most 300
-characters, so a reader of quotes still finds the value. A grade stored before keeps its quotes and reads as it did.
-A host that renders a citation reads `text`, and `subject_text` beside it where a subject id is set. Each also
-stores the grader's words and where they stand: `value_words` and `value_at`, `subject_words` and `subject_at`
-(in `subject_text` where a subject id is set), and `linking_at`.
+**Hosts, citations by id:** `ClaimCitation` and `WebCheckRecord` gain `ids`, `spans`, `text`, `value_words` and
+`subject_words` (core minor 15.28, each optional and left out while unset). A citation by ids stores no `quote`; a web
+check's record still stores its `quote`, the cited text's first 300 characters, with a `value_span` over the whole of
+it, so a build that reads no ids still reads what decided the check. A grade stored before keeps its quotes and reads
+as it did. A host that renders a citation reads `text`, and may show `value_words` and `subject_words` as the grader's
+own account of its reading, never as checked.
+
+**Hosts, provenance coordinates:** a grade names the exact texts its offsets index, so a citation joins another
+record by code. `ClaimGrade.documents` stores each document its calls were shown passages of, once, as a
+`DocumentDigest` (its id and the SHA-256 of its text exactly as stored: UTF-8, lowercase hex, never normalized, folded
+or trimmed), and `ClaimGrade.segment_sha256` each output segment's SHA-256 by the same rule (core minor 15.28, each
+left out while empty). Each cited id's span in `spans` is code-point offsets `[start, end)` into that same text: a
+passage's into its document's whole text, never the passage; a key fact's into its line as shown; a web window's
+into the window's text. A claim's `start` and `end` are code-point offsets into its segment's text. A record that
+names a text by its SHA-256 and a statement by spans in it joins where both hold the same string; a page extracted
+otherwise, or a JSON record shown decoded instead of raw, digests differently and does not join.
 
 **Hosts, the web step's price:** a claims criterion that checks on the web is priced for each window's sentences
 shown one per line under an id. Its ceiling's windows part grows about 2.5 times (from about 3.7 before the ids'

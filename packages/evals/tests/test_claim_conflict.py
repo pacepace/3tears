@@ -439,7 +439,7 @@ async def test_a_reask_item_citing_evidence_shown_only_for_another_claim_fails_t
     grade = _grade(claims, await _verify(client, claims, key=key))
 
     repair = client.calls[2]["user"]
-    assert "it cites K3.1, which is no sentence or row shown here" in repair
+    assert "it cites K3.1, which is no sentence, row or title shown for this claim" in repair
     assert hull not in repair.split("# The claim")[0], "the repair is shown the conflict's own evidence"
     assert _BORN in repair.split("# The claim")[0]
     conflict = grade.claims[0]

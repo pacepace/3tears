@@ -132,8 +132,6 @@ def _verdict(outcome: str = "true", **overrides: Any) -> str:
         "ids": None,
         "subject": None,
         "value": None,
-        "subject_id": None,
-        "linking": None,
     }
     if outcome != "inconclusive":
         # The first window's first sentence: "The Lantern Almanac was first printed in 1921 by Harrow Press."
@@ -344,7 +342,7 @@ async def test_a_nominated_claim_the_web_confirms_reads_true_ungrounded_by_a_quo
     assert record.queries == ("Lantern Almanac first printed",) and record.urls == (_PAGE.url,)
     assert [window.text for window in record.windows] == [_PAGE.text], "the windows read are stored on the trace"
     assert record.quote == "The Lantern Almanac was first printed in 1921 by Harrow Press."
-    assert record.value_span is not None and record.quote[record.value_span.start : record.value_span.end] == "1921"
+    assert record.value_span is not None and (record.value_span.start, record.value_span.end) == (0, len(record.quote))
     assert port.queries == ["Lantern Almanac first printed"]
     (counts,) = result.claim_tallies[_CRITERION].by_judge
     assert (counts.true_ungrounded, counts.web_checked, counts.web_decided, counts.asserted_contradicted) == (
@@ -472,8 +470,8 @@ async def test_a_port_with_no_declared_rate_bills_each_query_at_its_own_ceiling_
     assert (row.cost_usd, row.price_source) == (0.005, f"{_PORT}:price_ceiling")
 
 
-async def test_a_decisive_answer_whose_quote_is_in_no_window_is_asked_again_and_the_fixed_answer_stands() -> None:
-    invented = _verdict(value="1921, the press says")
+async def test_a_decisive_answer_citing_an_id_of_no_window_read_is_asked_again_and_the_fixed_answer_stands() -> None:
+    invented = _verdict(ids=["W9.1"])
     judge = _FakeWebJudge(script={"claim_web_verdict": [invented]})
 
     _, trace = await _cell(judge, _FakeWebSearch())
@@ -500,7 +498,7 @@ _MIXED = {
     ],
 }
 
-_UNQUOTED = _verdict("false", value="1931")
+_UNQUOTED = _verdict("false", ids=["W9.1"])
 
 
 @pytest.mark.parametrize(
@@ -547,7 +545,7 @@ async def test_a_failed_web_step_is_its_own_loss_and_every_verdict_case_evidence
 
 def _no_window(ref: str) -> str:
     """What the web step names to the model when an answer cites a window it was not shown."""
-    return f"it cites {ref}, which is no sentence or row shown here; cite the id of one that is shown"
+    return f"it cites {ref}, which is no sentence, row or title shown for this claim; cite only ids of the evidence shown for it"
 
 
 async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_repair_named() -> None:
@@ -1524,7 +1522,7 @@ async def test_a_rejudge_finishes_a_lost_web_step_alone_and_never_searches_a_che
 
 async def test_a_web_step_finished_again_keeps_the_repairs_it_spent_and_loses_only_the_web_again() -> None:
     # The cell's one web repair went on claim 0's first answer; claim 1's search then failed.
-    unquoted = _verdict(value="1921, the press says")
+    unquoted = _verdict(ids=["W9.1"])
     listing = _listing(_listed(0, _FIRST), _listed(1, _SECOND))
     first = _FakeWebJudge(
         script={
@@ -1633,9 +1631,9 @@ _LONG_SENTENCE = (
 )
 
 
-async def test_a_web_record_over_a_long_sentence_quotes_the_stretch_holding_the_value() -> None:
-    """The record stores the whole sentence its id names, and, for a build that reads no ids, the stretch of at most
-    300 characters holding the value: the subject, too far from it to fit, is left out of that quote's spans."""
+async def test_a_web_record_over_a_long_sentence_quotes_its_first_characters_for_a_build_reading_no_ids() -> None:
+    """The record stores the whole sentence its id names, and, for a build that reads no ids, its first 300
+    characters as the quote, the value span the whole of it: code places no word in the text."""
     assert len(_LONG_SENTENCE) > 300
     page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=_LONG_SENTENCE)
     template = _template(_criterion(web=_ONE_WINDOW))
@@ -1644,43 +1642,40 @@ async def test_a_web_record_over_a_long_sentence_quotes_the_stretch_holding_the_
 
     (record,) = trace.claim_grades[_CRITERION].web
     assert (record.ids, record.text) == (("W1.1",), _LONG_SENTENCE)
-    assert record.quote is not None and len(record.quote) <= 300 and _LONG_SENTENCE.endswith(record.quote)
-    assert record.value_span is not None and record.quote[record.value_span.start : record.value_span.end] == "1921"
-    assert record.subject_span is None, "the subject stands more than 300 characters before the value"
-    assert record.value_at is not None and record.text[record.value_at.start : record.value_at.end] == "1921"
+    assert record.quote == _LONG_SENTENCE[:300]
+    assert record.value_span is not None and (record.value_span.start, record.value_span.end) == (0, 300)
+    assert record.subject_span is None
     assert (record.subject_words, record.value_words) == ("The Lantern Almanac", "1921")
 
 
-async def test_a_web_check_naming_its_subject_by_reference_stores_it_on_the_record() -> None:
-    page = WebPage(
-        url=_PAGE.url,
-        title="The Lantern Almanac",
-        text="The Lantern Almanac is a pamphlet. It was first printed in 1921.",
-    )
-    verdict = _verdict(ids=["W1.2"], subject_id="W1.1", linking="It")
+async def test_a_web_check_citing_a_reference_with_the_sentence_it_points_back_to_stores_both() -> None:
+    """ "It was first printed in 1921." cited with the sentence naming what "It" is: both ids stand, each with its
+    span in the window's text, and the grader's words are stored as it gave them, never checked."""
+    text = "Caf\u00e9 \U0001f3b8 notes. The Lantern Almanac is a pamphlet. It was first printed in 1921."
+    page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=text)
+    verdict = _verdict(ids=["W1.3", "W1.2"], subject="the pamphlet", value="that first printing")
 
     _, trace = await _cell(_FakeWebJudge(script={"claim_web_verdict": [verdict]}), _FakeWebSearch(pages=(page,)))
 
     (record,) = trace.claim_grades[_CRITERION].web
-    assert (record.subject_id, record.subject_text, record.linking) == (
-        "W1.1",
+    assert record.ids == ("W1.2", "W1.3")
+    assert record.text == "The Lantern Almanac is a pamphlet.\nIt was first printed in 1921."
+    (window,) = record.windows
+    assert [window.text[span.start : span.end] for span in record.spans if span is not None] == [
         "The Lantern Almanac is a pamphlet.",
-        "It",
-    )
-    assert record.quote == "It was first printed in 1921." and record.subject_span is None
-    assert record.linking_at is not None and record.text is not None
-    assert record.text[record.linking_at.start : record.linking_at.end] == "It"
+        "It was first printed in 1921.",
+    ]
+    assert (record.subject_words, record.value_words) == ("the pamphlet", "that first printing")
 
 
 #: A decisive record by ids, every field a check stores.
 _BY_IDS: dict[str, Any] = {
     **_RECORD.model_dump(),
     "ids": ("W1.1",),
+    "spans": ({"start": 0, "end": 29},),
     "text": "It was first printed in 1931.",
     "value_words": "1931",
-    "value_at": {"start": 24, "end": 28},
     "subject_words": "It",
-    "subject_at": {"start": 0, "end": 2},
 }
 
 
@@ -1689,12 +1684,8 @@ _BY_IDS: dict[str, Any] = {
     [
         pytest.param({"text": None}, "ids store the text they hold", id="ids-without-text"),
         pytest.param({"quote": "printed in 1932"}, "its quote is a stretch of the text", id="quote-outside-the-text"),
-        pytest.param(
-            {"subject_id": "W1.0", "subject_text": "Almanac"},
-            "a subject id stores its sentence's text and the linking words",
-            id="subject-id-without-linking",
-        ),
-        pytest.param({"value_words": None}, "stores the grader's value and subject words", id="no-value-words"),
+        pytest.param({"spans": ()}, "one beside each", id="ids-without-spans"),
+        pytest.param({"ids": ("W1.1", "W1.1"), "spans": ({"start": 0, "end": 29},) * 2}, "more than once", id="twice"),
         pytest.param(
             {"outcome": "inconclusive", "deciding_url": None, "quote": None, "value_span": None},
             "names no deciding page or quote",
@@ -1704,5 +1695,6 @@ _BY_IDS: dict[str, Any] = {
 )
 def test_a_web_record_by_ids_holds_together(fields: dict[str, Any], refusal: str) -> None:
     assert WebCheckRecord.model_validate(_BY_IDS).ids == ("W1.1",)
+    assert WebCheckRecord.model_validate({**_BY_IDS, "value_words": None, "subject_words": None}).value_words is None
     with pytest.raises(ValidationError, match=refusal):
         WebCheckRecord.model_validate({**_BY_IDS, **fields})

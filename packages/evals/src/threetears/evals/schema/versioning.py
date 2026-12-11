@@ -597,13 +597,16 @@ CORE_SCHEMA_VERSION: int = 15
 #:   specific claims were left unresolved than the larger of 10% of them or 2. In no identity, key, label key or
 #:   digest. An older build reads an unresolved claim as not grounded, which it is, and keeps the fields and the loss
 #:   under its newer-minor tolerance. A claim citation, and a web check's record, cite by sentence or row ids:
-#:   ``ClaimCitation.ids`` and ``WebCheckRecord.ids`` (default empty, at most two) with ``text`` (default None), the
-#:   text they hold as the evidence holds it; a subject named only by reference adds ``subject_id``,
-#:   ``subject_text`` and ``linking`` (default None), the sentence naming it and the words the grader says refer to
-#:   it; ``value_words``, ``value_at``, ``subject_words``, ``subject_at`` and ``linking_at`` store the grader's words
-#:   and where each stands. Each is left out while unset. A citation by ids stores no ``quote`` (optional before it); a web check still
-#:   stores its ``quote`` and ``value_span``, cut from the text to at most CLAIM_QUOTE_CHARS, so an older build reads
-#:   where its value stands. A result graded again under a later claim definition than it was graded under records it:
+#:   ``ClaimCitation.ids`` and ``WebCheckRecord.ids`` (default empty, any number of one piece of evidence) with
+#:   ``spans`` (default empty: each id's code-point offsets into the stored text it is cut from, a passage's into its
+#:   document's whole text, None for a title) and ``text`` (default None), the cited sentences as the evidence holds
+#:   them; ``value_words`` and ``subject_words`` (default None) store the words the grader says it relied on, as it
+#:   gave them, never checked. ``ClaimGrade.documents`` (default empty, each a ``DocumentDigest``: a document id and
+#:   the SHA-256 of its exact text) and ``ClaimGrade.segment_sha256`` (default empty, one per output segment) name the
+#:   texts those spans and each claim's ``start`` and ``end`` index. Each is left out while unset. A citation by ids
+#:   stores no ``quote`` (optional before it); a web check still stores its ``quote``, the cited text's first
+#:   CLAIM_QUOTE_CHARS characters, and a ``value_span`` over the whole of it, so an older build reads what decided it.
+#:   A result graded again under a later claim definition than it was graded under records it:
 #:   ``EvalResult.claim_regrades`` (default empty, left out while empty), each a ``ClaimRegrade`` (``criteria``,
 #:   ``fingerprints``, ``lost``, ``judge_model``, ``usage``, ``cost_usd``, ``rejudged_at``) whose ``prior`` keeps, per
 #:   criterion, a ``ClaimRegradePrior``: the fingerprint, tally or loss, and grade it replaced. Read for its spend and

@@ -1,4 +1,4 @@
-"""Finding a quoted stretch in the text it quotes: the verbatim check every claim excerpt and evidence quote passes.
+"""Finding a quoted stretch in the text it quotes: the verbatim check an extractor's excerpt and restatement pass.
 
 A model asked to copy a stretch of text rarely returns its exact characters. It straightens curly quotes or
 guillemets, turns a dash into a hyphen, drops a soft hyphen or a zero-width character, changes case and closes up a run
@@ -24,7 +24,9 @@ million`` not in ``$1.5 million``. An apostrophe between letters is an edge, sin
 quotation mark, which joins no word: ``Ann Lee`` stands in ``Ann Lee's`` and in ``d'Ann Lee``. A script set without
 spaces between words keeps the boundaries Unicode gives it: one between every two Han ideographs, so ``東京`` stands
 in ``東京都``, and around a run of katakana, so ``アン・リー`` stands in ``アン・リーは``. :meth:`VerbatimFold.span`
-is the one place every match is made: a cited value, subject or linking words, and an excerpt.
+is the one place every match is made: an extractor's excerpt, located in the candidate's own output, and the quote a
+restatement names its original by. No citation of evidence is matched here: a citation names sentence ids, and its
+words are the grader's, never checked.
 
 **An excerpt is found with its spaces dropped** (:func:`excerpt_span`): both sides folded, then every space left out,
 so a space more or less (around a dash, between a word and a figure, at a line's end) never fails an excerpt. The
@@ -34,7 +36,7 @@ between, and its ends are read on the segment's word edges with its spaces in pl
 **Its identity is the fold itself.** :attr:`VerbatimFold.identity` names the revision and a digest of the categories
 it folds, the Quotation_Mark property's members, the word-edge rule with a digest of the Unicode data ``regex`` draws
 word boundaries from (:func:`regex_unicode_data`: ``regex`` names no Unicode version, so its data stands for one), and
-the Unicode database version the categories, NFKC and case folding read (``unicodedata.unidata_version``). Every step that checks a quote with this fold names that identity, so an edited
+the Unicode database version the categories, NFKC and case folding read (``unicodedata.unidata_version``). Every step that reads text under this fold names that identity, so an edited
 class or a Python whose Unicode data differs is a changed definition that never pools with the old one, with no label
 to remember to raise.
 

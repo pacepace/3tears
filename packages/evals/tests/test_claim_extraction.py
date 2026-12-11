@@ -193,6 +193,21 @@ async def test_the_claims_come_back_checked_with_each_excerpt_the_segments_own_s
     assert item["properties"]["scope"]["enum"] == ["world", "session"]
 
 
+async def test_an_excerpts_offsets_are_code_points_into_the_segments_unnormalized_text() -> None:
+    """A claim's start and end are code-point offsets into its segment's text exactly as stored: past a non-ASCII
+    character and one outside the Basic Multilingual Plane, slicing the text by them gives the excerpt."""
+    text = "Caf\u00e9 night \U0001f3b8 \u2014 the Varn Bridge was built in 1894."
+    cell = (Segment(text=text, unit=0),)
+    client = _FakeScriptedClient(
+        [_listing(_item(0, "The Varn Bridge was built in 1894.", "the Varn Bridge was built in 1894"))]
+    )
+
+    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+
+    assert text[claim.start : claim.end] == claim.excerpt == "the Varn Bridge was built in 1894"
+    assert claim.start == text.index("the Varn")
+
+
 async def test_a_rumour_comes_back_attributed() -> None:
     cell = (Segment(text="Some say the Varn Bridge was first planned in stone.", unit=0),)
     client = _FakeScriptedClient(

@@ -1197,17 +1197,21 @@ its own, and none enters a case's pass:
 | Unresolved share of specific claims (`answer.claims_unresolved_share`), with `grounded_in` | Specific claims whose citation the grader could not repair | Lower |
 
 **How the grader cites.** Each document the grader reads is shown split into its sentences or table rows, each under
-an id (`S3.1`, `S3.2`; its title as `S3.0`). A citation names one id, or two that follow each other, and the exact
-words of those sentences that name the claim's subject and state its value. Where the value's sentence names the
-subject only by reference ("She joined in 1979"), the citation adds the id of the earlier sentence or title that names
-it, and the words it relies on ("She"). Code checks only structure: that the ids were shown for the claim and how
-they relate, and that the words named stand in the cited text, after Unicode-level folding (case, spacing, quotation
-marks and dashes). Whether the words mean what the claim says is the grader's judgement, stored with the citation,
-never code's, so a French or Japanese document is checked as an English one is. A value written otherwise than the
-sentence writes it ("1979" for "nineteen seventy-nine") is the grader not quoting, and is asked again. The words must
-start and end on Unicode's word boundaries: "79" does not stand in "1979", nor "he" in "she", while "Ann Lee" stands in
-"Ann Lee's". Each citation stores the words the grader named and where they stand, so a reader can see what it relied
-on.
+an id (`S3.1`, `S3.2`; its title as `S3.0`). A citation names the ids of every sentence of one document it relies on,
+as many as it needs: a value's sentence and the earlier one a reference points back to ("Ann Lee joined the band in
+1979." and "He left that same year.") are cited together. Code checks provenance only: that each id exists, was shown
+for that claim, and belongs to a document the step may cite (the truth step, the case's key facts and documents; the
+ground step, the documents of `grounded_in` the candidate was given). Code checks no word: whether the cited sentences
+support the claim, however they write its subject or value (another language, a date format, a nickname, a
+reference), is the grader's judgement, which calibration with known answers measures. The grader also states the words
+it relied on, stored with the citation for audit and never checked.
+
+**Joining a citation to another record.** A grade stores each document it showed once, with the SHA-256 of its text
+exactly as stored (UTF-8, lowercase hex, never normalized), and each cited id with its span: code-point offsets
+`[start, end)` into that same text, the document's whole text even where a passage of it was shown. It stores each
+output segment's SHA-256 the same way, and a claim's `start` and `end` are code-point offsets into its segment's text.
+A record kept elsewhere that names a text by its SHA-256 and a statement by spans in it joins a citation by code; a
+text extracted or decoded otherwise digests differently, and does not join.
 
 A claim is unresolved when the grader's citation for it still fails its checks after its repairs, or the repair budget
 runs out before it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking
