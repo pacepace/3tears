@@ -22,6 +22,7 @@ import asyncio
 import importlib
 import json
 import logging
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -66,6 +67,7 @@ from threetears.core.collections.moved_rows import RowsReason
 from threetears.core.coordination import KVLease
 from threetears.core.collections.cut_update_costs import CutUpdateCosts, StageCosts
 from threetears.core.process_workers import ProcessWorkers
+from threetears.core import shared_arrow
 from threetears.core.shared_arrow import JobContext, Parts, SharedArrowPool, SharedArrowStore
 from threetears.core.testing.change_costs import (
     allocated_bound,
@@ -1797,6 +1799,67 @@ async def test_a_cut_already_past_a_change_skips_it_and_the_set_still_moves(
     assert reaches(Recorded(reached=done.reached), dict.fromkeys(SOURCES, volume.log.head()))
     assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "VA took its change twice"
     assert _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+
+
+def _closes_seen(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, asyncio.AbstractEventLoop | None]]:
+    """every claimed result's close from here on, as (the thread it ran on, the loop it was handed)."""
+    seen: list[tuple[int, asyncio.AbstractEventLoop | None]] = []
+    close = shared_arrow.MappedSegment.close
+
+    def recorded(self: shared_arrow.MappedSegment, *, loop: asyncio.AbstractEventLoop | None = None) -> None:
+        seen.append((threading.get_ident(), loop))
+        close(self, loop=loop)
+
+    monkeypatch.setattr(shared_arrow.MappedSegment, "close", recorded)
+    return seen
+
+
+def _assert_off_the_loop(seen: list[tuple[int, asyncio.AbstractEventLoop | None]]) -> None:
+    loop, loop_thread = asyncio.get_running_loop(), threading.get_ident()
+    assert seen, "the pass let no claimed result go"
+    assert all(thread != loop_thread for thread, _ in seen), "a claimed result's let-go ran on the event loop's thread"
+    assert all(handed is loop for _, handed in seen), "a let-go was not handed the loop it serves"
+
+
+async def test_a_cuts_own_pass_lets_its_results_go_off_the_loop(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    night_parts: dict[str, pa.Table],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a cut's own pass (``_read_and_write``: its moved keys' result and its rows' results) closes a claimed
+    result on the event loop's thread, or without handing it the loop (``MappedSegment.aclose``).
+
+    Why (cobalt dev, 2026-12-11, two reports pods, 30 minutes of a replayed night): 228 of the 283 loop stalls, 23.7
+    of 27.4 stalled seconds, were these closes run on the loop, their frees' turns slept on the loop itself."""
+    await _full(volume.writer(), _spec("VA"), night_parts["VA"], volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    seen = _closes_seen(monkeypatch)
+    done = await _pass(pool, lists, volume, copy, copy.version, _spec("VA"))
+    assert done.write is not None and done.write.wrote is Wrote.WRITTEN
+    _assert_off_the_loop(seen)
+
+
+async def test_a_set_pass_lets_its_results_go_off_the_loop(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if a set's pass (``update_set``: the set's one read, each cut's rows) closes a claimed result on the
+    event loop's thread, or without handing it the loop (the stalls measured above)."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    seen = _closes_seen(monkeypatch)
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert all(update.outcome.outcome is Outcome.ADVANCED for update in done.updates)
+    _assert_off_the_loop(seen)
 
 
 async def test_a_set_pass_names_each_table_whose_keys_it_could_not_give_and_why(

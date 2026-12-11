@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: cut updates let their results go off the event loop
+
+**Fixed** (cobalt dev, two reports pods, 30 minutes of a replayed night: 228 of 283 loop stalls, 23.7 of 27.4 stalled
+seconds, longest 0.27 s, were results closed on the loop thread). `cut_updates`' cut pass and set pass, and
+`WriterDrops.name`, now await `MappedSegment.aclose` instead of calling `close`, so the tables are freed on a thread
+that hands the loop its turns. Added `MovedRows.aclose`, which lets every result go off the loop even when one fails;
+`MovedRows.close` stays for synchronous callers. **Consumers:** nothing to change.
+
 ### core: a pool job's wait for a worker, and a writer's drops naming, timed
 
 **Added** (reports' dev replay 2026-12-11: a forecast update's naming of its drops waited 5-34 s for one of the pod's
