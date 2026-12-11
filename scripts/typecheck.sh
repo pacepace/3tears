@@ -37,6 +37,19 @@ source "$REPO_ROOT/scripts/_tool.sh"
 # This is the SINGLE SOURCE OF TRUTH for the mypy target set: CI calls this
 # script (see .github/workflows/ci.yml) so the two can never drift apart.
 #
+# Where mypy's cache lives: outside the checkout, on the machine's own disk. Every checkout here is on a
+# host bind mount, where mypy's sqlite cache is slow and a worktree's 230 MB cache lands on the host's disk.
+# With no ``--cache-dir`` in the arguments and ``MYPY_CACHE_DIR`` unset, the cache is
+# ``${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of sha1 of its absolute path>``: stable
+# per checkout, distinct between checkouts. An explicit ``--cache-dir`` or ``MYPY_CACHE_DIR`` wins.
+# A checkout whose directory does not exist yet is seeded once with a COPY: a linked worktree from the main
+# worktree's directory, anything else (or when that is missing) from its own legacy ``.mypy_cache``. mypy checks
+# every entry by version, options, size, mtime and content hash, so a copied cache is sound. Never shared live:
+# branches would overwrite each other's entries. The sqlite files are copied with sqlite's backup API, so the
+# copy is consistent while another mypy writes the source, and the copy is renamed into place whole, so a
+# half-copied cache is never used. A failed seed runs cold with a warning. A container rebuild loses the cache,
+# harmlessly. See docs/dev-workflow.md.
+#
 # Every package in this workspace is strict-mypy checked here, and ``[tool.mypy] files``
 # in the root pyproject lists the same set of source trees. Both matter and they are not
 # interchangeable: this script is what CI runs, while ``files`` is what a bare
@@ -49,6 +62,68 @@ source "$REPO_ROOT/scripts/_tool.sh"
 # workspace without a line in each is a package nobody is checking, and the gap is
 # invisible because the gate still passes.
 MYPYPATH_ALL=packages/conversations/src:packages/mcp/src:packages/agent/workspace/src:packages/core/src:packages/nats/src:packages/observe/src:packages/agent/acl/src:packages/agent/audit/src:packages/agent/identity/src:packages/agent/intention/src:packages/agent/knowledge/src:packages/agent/memory/src:packages/agent/skills/src:packages/agent/tools/src:packages/agent/wake/src:packages/channels/src:packages/datasources/src:packages/enforcement/src:packages/epoch/src:packages/evals/src:packages/langgraph/src:packages/interfaces/src:packages/models/src:packages/object-store/src:packages/registry/src:packages/scheduled-jobs/src:packages/scrape/src:packages/search/src:packages/tool-contract/src:packages/tool-schema/src:packages/backup/src:packages/geo/src:packages/iam/src
+
+# mypy_cache_key <checkout dir>: the per-checkout cache directory name.
+mypy_cache_key() {
+    local hash
+    hash=$(printf '%s' "$1" | { sha1sum 2>/dev/null || shasum; } | cut -c1-8)
+    printf '%s-%s' "$(basename "$1")" "$hash"
+}
+
+# Copy mypy cache $1 to $2 consistently: sqlite files by the backup API, the rest plainly, into a sibling
+# temporary directory renamed into place when whole.
+seed_mypy_cache() {
+    local src="$1" dest="$2" tmp
+    mkdir -p "$(dirname "$dest")" || return 1
+    tmp=$(mktemp -d "$dest.seeding.XXXXXX") || return 1
+    if python3 - "$src" "$tmp" <<'PY' && mv "$tmp" "$dest"; then
+import os, shutil, sqlite3, sys
+src, dest = sys.argv[1:3]
+for root, _dirs, files in os.walk(src):
+    out = os.path.join(dest, os.path.relpath(root, src))
+    os.makedirs(out, exist_ok=True)
+    for name in files:
+        s, d = os.path.join(root, name), os.path.join(out, name)
+        if name.endswith(".db"):
+            a, b = sqlite3.connect(s, timeout=60), sqlite3.connect(d)
+            a.backup(b)
+            a.close()
+            b.close()
+        else:
+            shutil.copy2(s, d)
+PY
+        return 0
+    fi
+    rm -rf "$tmp"
+    return 1
+}
+
+# Point mypy at the per-checkout cache (see the header), seeding it when new.
+setup_mypy_cache() {
+    local arg base dir main src=""
+    [ -n "${MYPY_CACHE_DIR:-}" ] && return 0
+    for arg in "$@"; do
+        case "$arg" in --cache-dir | --cache-dir=*) return 0 ;; esac
+    done
+    [ -z "${XDG_CACHE_HOME:-}${HOME:-}" ] && return 0
+    base="${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy"
+    dir="$base/$(mypy_cache_key "$REPO_ROOT")"
+    export MYPY_CACHE_DIR="$dir"
+    [ -e "$dir" ] && return 0
+    main=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p' || true)
+    if [ -n "$main" ] && [ "$main" != "$REPO_ROOT" ] && [ -d "$base/$(mypy_cache_key "$main")" ]; then
+        src="$base/$(mypy_cache_key "$main")"
+    elif [ -d "$REPO_ROOT/.mypy_cache" ]; then
+        src="$REPO_ROOT/.mypy_cache"
+    fi
+    [ -z "$src" ] && return 0
+    if seed_mypy_cache "$src" "$dir"; then
+        echo "typecheck.sh: seeded the mypy cache $dir from $src" >&2
+    else
+        echo "typecheck.sh: warning: could not seed the mypy cache from $src; running cold" >&2
+    fi
+}
+setup_mypy_cache "$@" || echo "typecheck.sh: warning: mypy cache setup failed; running with mypy's default" >&2
 
 PART=all
 case "${1:-}" in
