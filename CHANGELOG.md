@@ -16,8 +16,9 @@ what made the text: a `Converter` (name, version, every output-changing setting)
 whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
 `ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
 received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
-A revalidation carries the reused fetch's facts forward beside its own time. The Tavily adapter records its text as
-provider-supplied. `TransportResponse.body_complete` (default True) lets a transport or renderer that cuts a body say
+A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
+supplied is revalidated at that carrier with its own validators (it was sent to the page). The Tavily adapter records
+its text as provider-supplied. `TransportResponse.body_complete` (default True) lets a transport or renderer that cuts a body say
 so. `body_digests` computes the two fingerprints; the test vectors are in `packages/search/tests/test_fetch_record.py`.
 The existing facets are unchanged.
 

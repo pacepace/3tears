@@ -12,10 +12,12 @@ receives: :attr:`Candidate.fetches` and :attr:`ContentSlot.fetch`.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -588,6 +590,132 @@ async def test_a_page_with_no_readable_text_names_the_converter_that_found_none(
     assert record.reason == "the page has no readable text"
 
 
+async def test_a_frame_holding_no_more_text_than_its_page_leaves_both_records() -> None:
+    frame = f"{_SITE}/viewer/42.html"
+    page = (
+        b"<html><body><article>"
+        + b"".join(
+            f"<p>Capybaras graze along the riverbank in the dry season, note {n}.</p>".encode() for n in range(8)
+        )
+        + b"</article><iframe src='/viewer/42.html'></iframe></body></html>"
+    )
+    short = b"<html><body><article><p>The viewer holds one short note.</p></article></body></html>"
+    transport = RecordedFetchTransport(
+        {_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=page), frame: RecordedPage(body=short)}
+    )
+
+    result = await extract(_candidate(), transport=transport, thin_page_chars=5000)
+
+    assert result.content is None
+    page_record, framed = result.fetches
+    assert page_record.reason == f"only the page's menu was readable; the article is at {frame}"
+    assert (framed.reached_by, framed.reached_from) == ("frame", _PAGE)
+    assert framed.converter is not None and framed.coverage is not None and framed.coverage.characters > 0
+    assert framed.reason == "it held no more text than the page"
+    _assert_body(framed, short)
+
+
+async def test_a_text_body_with_nothing_in_it_names_its_converter_and_why() -> None:
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=b"  \n", content_type="text/plain")})
+
+    result = await extract(_candidate(), transport=transport)
+
+    record = _only(result)
+    assert result.content is None
+    assert record.converter is not None and record.converter.name == "threetears.search.page_read.page_written"
+    assert record.coverage == TextCoverage(characters=3, whole=True)
+    assert record.reason == "the address answered with nothing (text/plain, empty)"
+    _assert_body(record, b"  \n")
+
+
+async def test_a_reader_that_found_no_text_is_named_with_the_pages_it_read() -> None:
+    pdf = b"%PDF-1.7 scanned"
+
+    async def read(body: bytes) -> CarrierText:
+        return CarrierText(text="   ", whole=True, pages_read=4, pages_total=4)
+
+    reader = CarrierReader(
+        kind="PDF",
+        media_types=("application/pdf",),
+        max_bytes=10_000,
+        converter=Converter(name="a-test-pdf-reader", version="2.1"),
+        read=read,
+    )
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=pdf, content_type="application/pdf")})
+
+    result = await extract(_candidate(), transport=transport, readers=(reader,))
+
+    record = _only(result)
+    assert result.content is None
+    assert record.converter == reader.converter
+    assert record.coverage == TextCoverage(characters=3, whole=True, pages_read=4, pages_total=4)
+    assert record.reason == "the PDF has no readable text"
+    _assert_body(record, pdf)
+
+
+async def test_a_file_past_its_reader_s_cap_leaves_its_body_facts_and_no_converter() -> None:
+    pdf = b"%PDF-1.7 " + b"x" * 2000
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=pdf, content_type="application/pdf")})
+
+    result = await extract(_candidate(), transport=transport, readers=(_pdf_reader(max_bytes=1024),))
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_REFUSED
+    record = _only(result)
+    _assert_body(record, pdf)
+    assert (record.converter, record.coverage) == (None, None)
+    assert record.reason is not None and record.reason.endswith("past the 1 KB a PDF may be")
+
+
+class _DyingWorkers:
+    """A host's pool whose worker process dies on the job named ``dies``; others run here."""
+
+    def __init__(self, dies: str) -> None:
+        self.dies = dies
+
+    async def run(self, job: Callable[..., Any], *args: Any) -> Any:
+        if job.__name__ == self.dies:
+            raise BrokenProcessPool("a worker process died running it")
+        return job(*args)
+
+
+@pytest.mark.parametrize("dies", ["page_article", "page_facts", "page_written"])
+async def test_a_read_whose_worker_died_still_leaves_the_body_it_received(dies: str) -> None:
+    body, content_type = (b"plain words", "text/plain") if dies == "page_written" else (_ARTICLE, "text/html")
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=body, content_type=content_type)})
+
+    result = await extract(_candidate(), transport=transport, workers=_DyingWorkers(dies))
+
+    record = _only(result)
+    assert result.content is None
+    _assert_body(record, body)
+    assert (record.converter, record.coverage) == (None, None)
+    assert record.reason == "the page could not be read: the process reading it stopped before it finished"
+
+
+async def test_text_a_frame_supplied_is_revalidated_at_the_frame_not_the_page() -> None:
+    """The frame's validators go to the frame: sent to the page, a 304 would vouch for the wrong carrier."""
+    frame = f"{_SITE}/viewer/42.html"
+    first = RecordedFetchTransport(
+        {
+            _ROBOTS: _ALLOW,
+            _PAGE: RecordedPage(body=_MENU_WITH_FRAME, headers={"etag": '"page"'}),
+            frame: RecordedPage(body=_ARTICLE, headers={"etag": '"frame"'}),
+        }
+    )
+    fetched = await extract(_candidate(), transport=first, thin_page_chars=1000)
+    framed = fetched.fetches[-1]
+    second = RecordedFetchTransport({_ROBOTS: _ALLOW, frame: RecordedPage(status_code=304, body=b"")})
+
+    result = await extract(fetched, transport=second, revalidate=True, thin_page_chars=1000)
+
+    assert [call["url"] for call in second.calls] == [_ROBOTS, frame], "the page is not asked about the frame's copy"
+    assert second.calls[-1]["headers"] == {"If-None-Match": '"frame"'}
+    record = _only(result)
+    assert result.content is not None and result.content.fetch == record
+    assert (record.url, record.reached_by, record.reached_from) == (frame, "frame", _PAGE)
+    assert (record.body_sha256, record.fetched_at) == (framed.body_sha256, framed.fetched_at)
+
+
 async def test_a_read_with_no_response_leaves_no_record_and_keeps_the_content_it_had() -> None:
     first = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=_ARTICLE, headers={"etag": '"v1"'})})
     fetched = await extract(_candidate(), transport=first)
@@ -643,7 +771,7 @@ def test_a_well_formed_record_of_each_acquisition_is_accepted() -> None:
         (_served(fetched_at=None), "holds its fetched_at, status"),
         (_served(revalidated_at=_AT), "is not a revalidation"),
         (_served(converter=Converter(name="trafilatura")), "no version"),
-        (_served(coverage=TextCoverage(characters=1, whole=True)), "needs the converter"),
+        (_served(coverage=TextCoverage(characters=1, whole=True)), "need the converter"),
         (_served(reached_by="frame"), "reached_from"),
         (_served(reached_from=_SITE), "reached_from"),
         (
@@ -668,6 +796,15 @@ def test_a_well_formed_record_of_each_acquisition_is_accepted() -> None:
             },
             "carries its body facts forward",
         ),
+        (
+            _served(
+                body_complete=False,
+                converter=Converter(name="trafilatura", version="2.0"),
+                coverage=TextCoverage(characters=1, whole=True),
+            ),
+            "cut is not whole",
+        ),
+        (_served(decoding=Decoding(charset="utf-8", source="header")), "need the converter"),
         (_served(body_sha256="A" * 64), "pattern"),
         (_served(body_sha1_base32="a" * 32), "pattern"),
         (_served(fetched_at=datetime(2026, 12, 11, 12, 0)), "timezone"),

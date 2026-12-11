@@ -21,7 +21,10 @@ import re
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from importlib.metadata import version
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from threetears.search.contracts.fetch_record import CharsetSource
 from urllib.parse import urljoin, urlsplit
 
 try:
@@ -82,7 +85,7 @@ JSON_INDENT: Final[int] = 2
 SEARCH_VERSION: Final[str] = version("3tears-search")
 
 
-def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, str, str, bool]:
+def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, str, CharsetSource, bool]:
     """A textual carrier, or a page's markup, as it came: decoded, and JSON that parses shown indented.
 
     :param body: the carrier's bytes
@@ -93,7 +96,7 @@ def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, st
     :ptype as_json: bool
     :return: the text, the charset it was decoded with, where that charset came from (a ``CharsetSource``), and
         whether it is JSON that does not parse
-    :rtype: tuple[str, str, str, bool]
+    :rtype: tuple[str, str, CharsetSource, bool]
     """
     decoded, charset, source = _decode(body, content_type)
     if not as_json:
@@ -105,7 +108,7 @@ def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, st
         return decoded, charset, source, True
 
 
-def page_article(body: bytes, content_type: str) -> tuple[str, str, str]:
+def page_article(body: bytes, content_type: str) -> tuple[str, str, CharsetSource]:
     """A page's article, as trafilatura reads it from the decoded markup.
 
     :param body: the page's bytes
@@ -114,7 +117,7 @@ def page_article(body: bytes, content_type: str) -> tuple[str, str, str]:
     :ptype content_type: str
     :return: the article's text (``""`` when the extractor found none), the charset the page was decoded with, and
         where that charset came from (a ``CharsetSource``)
-    :rtype: tuple[str, str, str]
+    :rtype: tuple[str, str, CharsetSource]
     """
     markup, charset, source = _decode(body, content_type)
     return trafilatura.extract(markup, **ARTICLE_OPTIONS) or "", charset, source
@@ -212,7 +215,7 @@ def _day(value: object) -> datetime | None:
         return None
 
 
-def _decode(body: bytes, content_type: str) -> tuple[str, str, str]:
+def _decode(body: bytes, content_type: str) -> tuple[str, str, CharsetSource]:
     """Decode a page by what it says it is, then what it looks like.
 
     The header's ``charset`` first, then a byte-order mark, then a ``<meta>``
@@ -226,7 +229,7 @@ def _decode(body: bytes, content_type: str) -> tuple[str, str, str]:
     :ptype content_type: str
     :return: the text, the charset it was decoded with, and where that charset came from (a ``CharsetSource``:
         ``header``, ``byte-order-mark``, ``meta``, ``utf-8-valid``, ``detected``, ``utf-8-replacement``)
-    :rtype: tuple[str, str, str]
+    :rtype: tuple[str, str, CharsetSource]
     """
     for name, source in _declared_charsets(body, content_type):
         try:
@@ -246,7 +249,7 @@ def _decode(body: bytes, content_type: str) -> tuple[str, str, str]:
     return body.decode("utf-8", errors="replace"), "utf-8", "utf-8-replacement"
 
 
-def _declared_charsets(body: bytes, content_type: str) -> list[tuple[str, str]]:
+def _declared_charsets(body: bytes, content_type: str) -> list[tuple[str, CharsetSource]]:
     """The charsets a page declares, most authoritative first, each with where it was declared.
 
     :param body: the page's bytes
@@ -254,9 +257,9 @@ def _declared_charsets(body: bytes, content_type: str) -> list[tuple[str, str]]:
     :param content_type: the response's ``Content-Type`` header
     :ptype content_type: str
     :return: candidate charset names, each with its ``CharsetSource`` (``header``, ``byte-order-mark``, ``meta``)
-    :rtype: list[tuple[str, str]]
+    :rtype: list[tuple[str, CharsetSource]]
     """
-    names: list[tuple[str, str]] = []
+    names: list[tuple[str, CharsetSource]] = []
     header = _HEADER_CHARSET.search(content_type or "")
     if header:
         names.append((header.group(1), "header"))

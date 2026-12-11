@@ -75,7 +75,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, Final, Literal, Protocol, cast
+from typing import Any, Final, Literal, Protocol
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
@@ -91,7 +91,6 @@ from threetears.observe import contain, get_logger
 from threetears.search.contracts.candidate import Candidate, ContentSlot
 from threetears.search.contracts.errors import LocalCapExceeded, SearchFailure, TimedOut
 from threetears.search.contracts.fetch_record import (
-    CharsetSource,
     Converter,
     Decoding,
     FetchRecord,
@@ -261,8 +260,8 @@ _METHOD_TRAFILATURA: Final[str] = "trafilatura"
 _METHOD_HEAVY: Final[str] = "trafilatura+rendered"
 
 #: The converter :func:`~threetears.search.page_read.page_written` is recorded as: what reads a textual carrier, or a
-#: page's markup, as written.
-_PAGE_WRITTEN: Final[str] = "threetears.search.page_read.page_written"
+#: page's markup, as written. Read off the function, so a move renames the record with it.
+_PAGE_WRITTEN: Final[str] = f"{page_written.__module__}.{page_written.__qualname__}"
 
 #: The note on a page's source fetched as served, and on one a heavy fetcher rendered first.
 _SOURCE_FETCHED_NOTE: Final[str] = (
@@ -502,14 +501,14 @@ class _Arrival:
         )
 
     def coverage(
-        self, text: str, *, whole: bool, pages_read: int | None = None, pages_total: int | None = None
+        self, text: str, *, read_all: bool, pages_read: int | None = None, pages_total: int | None = None
     ) -> TextCoverage:
-        """How much of this carrier ``text`` covers: never whole when the body itself was cut.
+        """How much of this carrier ``text`` covers: whole only when the converter read all of a body that was whole.
 
         :param text: the text made
         :ptype text: str
-        :param whole: whether the converter read all of what it was given
-        :ptype whole: bool
+        :param read_all: whether the converter read all of what it was given
+        :ptype read_all: bool
         :param pages_read: pages read, for a paged carrier
         :ptype pages_read: int | None
         :param pages_total: the carrier's pages, for a paged carrier
@@ -519,7 +518,7 @@ class _Arrival:
         """
         return TextCoverage(
             characters=len(text),
-            whole=whole and self.response.body_complete,
+            whole=read_all and self.response.body_complete,
             pages_read=pages_read,
             pages_total=pages_total,
         )
@@ -607,7 +606,11 @@ async def extract(
     if candidate.content is not None and not conditional:
         return candidate
 
-    url = _carrier_url(candidate)
+    # A held text's validators belong to the carrier it came from: text a thin page's frame (or its
+    # citation_pdf_url) supplied is revalidated at that carrier, never with its ETag sent to the page.
+    held = candidate.content.fetch if conditional and candidate.content is not None else None
+    followed = held is not None and held.reached_by != "address"
+    url = held.url if held is not None and followed else _carrier_url(candidate)
     if url is None:
         return _marked(candidate, EXTRACTION_STATUS_FAILED, "it has no address to fetch")
 
@@ -633,8 +636,10 @@ async def extract(
         readers=readers,
         timeout_seconds=timeout_seconds,
         headers=conditional or None,
-        reused=candidate.content.fetch if conditional and candidate.content is not None else None,
+        reused=held,
         source=source,
+        reached_by=held.reached_by if held is not None and followed else "address",
+        reached_from=held.reached_from if held is not None and followed else None,
     )
 
     if isinstance(read, _Unread) and read.status == EXTRACTION_STATUS_UNCHANGED and candidate.content is not None:
@@ -647,8 +652,9 @@ async def extract(
             }
         )
 
-    # text read as written, and a page's source, are never followed: only an extracted article is thin
-    if thin_page_chars is not None and heavy_fetcher is None:
+    # text read as written, and a page's source, are never followed: only an extracted article is thin;
+    # nor is a carrier that was itself followed, now read again at its own address
+    if thin_page_chars is not None and heavy_fetcher is None and not followed:
         read = await _follow_a_thin_page(
             read,
             page_url=url,
@@ -946,7 +952,7 @@ async def _read_carrier(
             converter=Converter(
                 name=_PAGE_WRITTEN, version=SEARCH_VERSION, settings={"json_indent": JSON_INDENT} if as_json else {}
             ),
-            decoding=Decoding(charset=charset, source=cast(CharsetSource, charset_source)),
+            decoding=Decoding(charset=charset, source=charset_source),
             declared=declared,
             source=source and is_page,
             rendered=heavy_fetcher is not None,
@@ -956,7 +962,7 @@ async def _read_carrier(
     except BrokenProcessPool as exc:
         return _reader_died(exc, arrival)
     converter = Converter(name=_METHOD_TRAFILATURA, version=TRAFILATURA_VERSION, settings=dict(ARTICLE_OPTIONS))
-    decoding = Decoding(charset=charset, source=cast(CharsetSource, charset_source))
+    decoding = Decoding(charset=charset, source=charset_source)
     title: str | None = None
     published_at: datetime | None = None
     notes: tuple[str, ...] = ()
@@ -975,7 +981,7 @@ async def _read_carrier(
         else:
             published_at = None if day is None else datetime.fromisoformat(day)
     method = _METHOD_HEAVY if heavy_fetcher is not None else _METHOD_TRAFILATURA
-    coverage = arrival.coverage(text, whole=True)
+    coverage = arrival.coverage(text, read_all=True)
     if not text:
         reason = "the page has no readable text"
         return _Unread(
@@ -1027,6 +1033,8 @@ def _revalidation(arrival: _Arrival, *, reused: FetchRecord | None) -> FetchReco
     return FetchRecord.model_validate(
         {
             "url": arrival.url,
+            "reached_by": arrival.reached_by,
+            "reached_from": arrival.reached_from,
             "acquisition": "revalidated",
             "fetched_at": None,
             "revalidated_at": arrival.at,
@@ -1097,7 +1105,7 @@ def _as_written(
         notes = ("It says it is JSON but does not parse as JSON; it is shown as sent.",)
     if source:
         notes = (*notes, _SOURCE_RENDERED_NOTE if rendered else _SOURCE_FETCHED_NOTE)
-    coverage = arrival.coverage(text, whole=True)
+    coverage = arrival.coverage(text, read_all=True)
     if not text.strip():
         reason = f"the address answered with nothing ({declared or 'no content type'}, empty)"
         return _Unread(
@@ -1149,7 +1157,9 @@ async def _read_with(reader: CarrierReader, arrival: _Arrival) -> _Read | _Unrea
         return _Unread(
             status, exc.reason, exc.next_step, response=response, records=(arrival.record(reason=exc.reason),)
         )
-    coverage = arrival.coverage(read.text, whole=read.whole, pages_read=read.pages_read, pages_total=read.pages_total)
+    coverage = arrival.coverage(
+        read.text, read_all=read.whole, pages_read=read.pages_read, pages_total=read.pages_total
+    )
     if not read.text.strip():
         reason = f"the {reader.kind} has no readable text"
         return _Unread(

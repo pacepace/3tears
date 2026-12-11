@@ -14,7 +14,7 @@ governed_by:
       - "lockstep family versions; API growth ships in a MINOR → conforms: no version bump in this work (work PRs never bump; 0.97.0 is unreleased, latest tag v0.96.7)"
       - "leading underscores are a stability contract (no public API only for a test) → conforms: every new public name has a production caller (extract, the Tavily adapter, agent-tools' PDF reader)"
       - "a failure reaches the caller or is recorded (docs/exceptions.md) → conforms: no new broad handler; an inconsistent record raises at construction"
-      - "test fakes declare parity → conforms: no new fake"
+      - "test fakes declare parity → conforms: the one new test double, test_fetch_record's _Renderer, declares parity-with HeavyFetcher"
       - "inner-loop verification on testament (owner 2026-11-22) → conforms: ./scripts/test.sh search / agent/tools"
 partition: "single session, no delegates: one package's contract and its one in-family reader"
 ---
@@ -61,6 +61,16 @@ request's own headers.
 - **`CarrierReader` takes a required `converter`**, and `CarrierText` a required `whole` plus optional page counts:
   only the reader knows whether it read all of its carrier, and a default of "whole" would let a reader that stops at
   page 50 claim otherwise. This changes the seam hosts implement; the CHANGELOG says so.
+- **A held text is revalidated at the carrier it came from.** Text a thin page's frame or `citation_pdf_url`
+  supplied carries that carrier's validators, so the conditional request goes to that URL (robots asked for it),
+  and the 304's record keeps the link to the page. Sent to the page, a 304 would have pinned the frame's fingerprints
+  to the page's URL. A changed carrier read again there is not followed further.
+- **Two states the record refuses beyond the acquisition's own**: text coverage marked whole from a body marked cut,
+  and a decoding with no converter.
+- **trafilatura's first read is paid before any test runs** (root `conftest.py`, `pytest_collection_finish`), in a
+  process that imported it: 0.269 s of CPU on the first page, 0.002 s after a small warm-up page (devcontainer,
+  2026-12-11). On this host's bind-mounted venv it held a test's loop 1.07 s, past the stall guard's limit, for
+  whichever test read a page first.
 - **Field names are body-prefixed** (`body_sha256`, `body_sha1_base32`, `body_length`, `body_complete`): the coming
   evals line adds a SHA-256 over extracted TEXT, and a host must never join the two (coordinator, 2026-12-11).
 

@@ -215,8 +215,10 @@ class FetchRecord(ContractModel):
         has_body = self.body_sha256 is not None
         if (self.reached_by == "address") != (self.reached_from is None):
             raise ValueError("reached_from names the page a frame or citation_pdf_url was followed from, and only then")
-        if self.coverage is not None and self.converter is None:
-            raise ValueError("text coverage needs the converter that made the text")
+        if (self.coverage is not None or self.decoding is not None) and self.converter is None:
+            raise ValueError("text coverage and decoding need the converter that made the text")
+        if self.coverage is not None and self.coverage.whole and self.body_complete is False:
+            raise ValueError("text made from a body that was cut is not whole")
         if self.converter is not None and self.converter.version is None and self.acquisition != "provider-supplied":
             raise ValueError("only a search provider's text may name a converter with no version")
         if self.acquisition in _FETCHED:

@@ -216,6 +216,8 @@ def pdf_reader(
     :rtype: CarrierReader
     """
 
+    ocr = OcrConfig(enabled=False)
+
     async def read(body: bytes) -> CarrierText:
         """The PDF's text, and how many of its pages it covers.
 
@@ -232,7 +234,7 @@ def pdf_reader(
             )
         try:
             parsed = await asyncio.wait_for(
-                parse_document(body, "application/pdf", ocr_config=OcrConfig(enabled=False), max_pages=max_pages),
+                parse_document(body, "application/pdf", ocr_config=ocr, max_pages=max_pages),
                 timeout=parse_timeout_seconds,
             )
         except TimeoutError as exc:
@@ -279,14 +281,15 @@ def pdf_reader(
         converter=Converter(
             name=_PDF_CONVERTER,
             version=version("3tears-agent-tools"),
-            settings={"max_pages": max_pages, "ocr": False, "pymupdf": _pymupdf_version()},
+            settings={"max_pages": max_pages, "ocr": ocr.enabled, "pymupdf": _pymupdf_version()},
         ),
         read=read,
     )
 
 
-#: what reads a fetched PDF to text, as the record of each PDF's text names it.
-_PDF_CONVERTER: Final[str] = "threetears.agent.tools.document.parse_document"
+#: what reads a fetched PDF to text, as the record of each PDF's text names it: read off the function, so a move
+#: renames the record with it.
+_PDF_CONVERTER: Final[str] = f"{parse_document.__module__}.{parse_document.__qualname__}"
 
 
 def _pymupdf_version() -> str | None:
