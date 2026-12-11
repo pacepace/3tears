@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a lost log's recovery of a table with a reset left on the volume completes, by key
+
+**Fixed** (cobalt dev 2026-12-11: after a data reset, twelve reports tables owed a `log_lost` recovery failed every
+try on every fresh pod, `ValueError: a key batch names at least one key column`). A reset's delta file (the clear,
+the empty prefix `{}`, then its rows) left on the volume and never told to the running writer was read as a prefix of
+L3 with no key column. The recovery now says the clear in its recovery delta and never reads under it: the keys
+written at or after the newest reset are read by key, and a key or prefix only a file before it named is held by the
+clear. A reset's clear in a file of the older, unversioned name is refused with its own error. **Consumers:** nothing.
+
 ### core: a set's failed cuts from one read of its position
 
 **Added** (cobalt dev: a reports move proving 886 unchanged cuts read one failed record a cut, most of a 41 s move).
