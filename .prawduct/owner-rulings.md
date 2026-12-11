@@ -444,3 +444,7 @@ ids, and record each evidence document's SHA-256 of its exact text and each sent
 statement (exact spans in `doc_<sha256>`) joins a 3tears citation by code; and (2) to calibrate the claim grader after
 `.14` with a human claim read on the ten prod cells beside a synthetic known-answer set, each priced before spend, the
 Bad arm reading below C being a screen, not a calibration, the owner said: "Yes to both".
+
+**2026-12-11 (claims: output coordinates).** Asked whether `.14` also stores each candidate output segment's SHA-256
+(UTF-8 of the exact text, code-point spans as the claims' start and end already are), so a future Hearsay utterance
+join on the candidate's own claims is a lookup by code, the owner said: "Yes".
