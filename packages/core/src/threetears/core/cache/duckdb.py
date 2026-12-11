@@ -27,7 +27,7 @@ from datetime import time as time_of_day
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, get_args
+from typing import Annotated, Any, Final, Literal, Protocol, get_args
 
 from sqlalchemy import Boolean, Date, DateTime, Float, Integer, LargeBinary, String, Text, Time
 from sqlalchemy.dialects.postgresql import JSONB, TIMESTAMP, TSVECTOR, UUID
@@ -62,6 +62,8 @@ __all__ = [
     "fetch_arrow",
     "fetch_arrow_sized",
     "query_arrow",
+    "read_arrow",
+    "ArrowRead",
 ]
 
 try:
@@ -386,6 +388,43 @@ def query_arrow(connection: Any, sql: str, params: Sequence[Any] = ()) -> Any:
     :rtype: pyarrow.Table
     """
     return run_bound(connection, sql, params, _typed_arrow)
+
+
+class ArrowRead(Protocol):
+    """a read that answers a statement as one Arrow table: :class:`DuckDBBackend`, and any read over one (a memo, a
+    read answering each statement once) that answers as it does."""
+
+    def execute_arrow(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        """the statement's rows as one Arrow table (:meth:`DuckDBBackend.execute_arrow`).
+
+        :param sql: the query
+        :ptype sql: str
+        :param params: its parameters
+        :ptype params: tuple[Any, ...]
+        :return: the rows
+        :rtype: pyarrow.Table
+        """
+        ...
+
+
+def read_arrow(read: ArrowRead, sql: str, params: tuple[Any, ...] = ()) -> Any:
+    """a statement's answer as Arrow from any read that answers so (:class:`ArrowRead`): its own ``execute_arrow``,
+    DuckDB writing the rows without the interpreter lock, no row ever a Python object.
+
+    No fallback to ``execute_query``: a read with no Arrow of its own is refused (``AttributeError``), never answered
+    with its rows made Python dicts and back into Arrow. Typed ``Any`` as :func:`query_arrow` is: ``pyarrow`` is
+    optional in this module.
+
+    :param read: the read
+    :ptype read: ArrowRead
+    :param sql: the query
+    :ptype sql: str
+    :param params: its parameters
+    :ptype params: tuple[Any, ...]
+    :return: the rows, as the read's ``execute_arrow`` answers them
+    :rtype: pyarrow.Table
+    """
+    return read.execute_arrow(sql, params)
 
 
 def _typed_arrow(result: Any) -> Any:

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import time
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import Column, MetaData, Numeric, String, Table
@@ -23,7 +23,7 @@ pa = pytest.importorskip("pyarrow")
 duckdb = pytest.importorskip("duckdb")
 
 from threetears.core.cache.base import stored_decimal  # noqa: E402
-from threetears.core.cache.duckdb import DuckDBBackend, arrow_rows, query_arrow  # noqa: E402
+from threetears.core.cache.duckdb import DuckDBBackend, arrow_rows, query_arrow, read_arrow  # noqa: E402
 
 
 @pytest.fixture()
@@ -168,3 +168,30 @@ def test_a_read_snapshots_cursor_answers_arrow_alike(backend: Any) -> None:
     with backend.read_snapshot() as cursor:
         answer = query_arrow(cursor, sql)
     assert answer.equals(backend.execute_arrow(sql))
+
+
+class _RowsAlone:
+    """a read answering rows alone (``execute_query``), no Arrow of its own: what a consumer's test doubles were."""
+
+    def __init__(self, backend: Any) -> None:
+        self._backend = backend
+
+    def execute_query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        return list(self._backend.execute_query(sql, params))
+
+
+def test_read_arrow_answers_the_reads_own_arrow(backend: Any) -> None:
+    """Flips if ``read_arrow`` answers anything but the read's own ``execute_arrow`` (its parameters bound, each
+    column's DuckDB type named): rows made Python dicts and back lose the types (a UUID a string, a HUGEINT's sum)."""
+    sql = "SELECT * FROM every_type WHERE i = ?"
+    answer = read_arrow(backend, sql, (1,))
+    assert answer.equals(backend.execute_arrow(sql, (1,)))
+    assert answer.num_rows == 1
+    assert answer.schema.field("u").metadata == backend.execute_arrow(sql, (1,)).schema.field("u").metadata
+
+
+def test_read_arrow_refuses_a_read_with_no_arrow_of_its_own(backend: Any) -> None:
+    """Flips if ``read_arrow`` falls back to a read's dict rows (``execute_query`` made Arrow by ``from_pylist``):
+    a read that answers no Arrow is refused, never answered another way."""
+    with pytest.raises(AttributeError, match="execute_arrow"):
+        read_arrow(cast(Any, _RowsAlone(backend)), "SELECT * FROM every_type")
