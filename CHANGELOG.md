@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a let-go writer's fold round that meets a part the next holder deleted is fenced, not failed
+
+**Fixed** (dev replay, two pods sharing one volume: four `a delta fold round failed` ERRORs in 40 minutes, each a
+`FileNotFoundError` opening a full's part under `.fulls/parts/`, each followed about a second later by the same pod's
+`a later writer's full is current` WARNING). A let-go writer's fold round read the full current at its own term; the
+next holder then published fulls of the next term and its clean-up deleted the parts they replaced (52 to 379 files a
+round); the round's open of one failed, was counted `failed` and retried after its wait, only for the retry to meet the
+term check. The term is checked at a round's start and at its publish, never between, and the pinned fulls hold only
+what copies read. Now a round whose read finds a file gone while a later writer's full is current (a higher term, or
+a later holding at its term) answers `stale`, as the publish's fence does: the existing fenced WARNING naming the later
+full, counted under `delta_fold_rounds_total{outcome="stale"}`, no retry wait, nothing handed to a recovery, its files
+kept. The current manifest is read only after the failure, by name; the normal path reads nothing more. A gone file
+under the writer's own full stays the failed round it was. **Consumers:** nothing to change.
+
 ### core: a pass reads the record of recent deletes only in the buckets that can bar its rows
 
 **Fixed** (dev replay, two pods: the same 34,001-row forecast pass's merge rose 0.30 -> 1.42 s over twelve minutes as

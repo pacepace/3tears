@@ -7940,62 +7940,78 @@ def fold_round(
     folded: list[tuple[str, str | None, str, int]] = []
     folded_shares: set[_Share] = set()
     named_parts: list[str] = []
-    for (table, scope), state_shares in by_state.items():
-        entry = tables_now[table]
-        part = next((p for p in entry.parts if p.scope == scope), None)
-        # decision 10 against the part's fold bytes: an old-form part's whole file (a stat), a pieces-2 part's side
-        # bytes from its manifest, the same number its whole file would have, nothing on the volume read (order 8d)
-        held_bytes = held_of[(table, scope)]
-        due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
-        asked = forced_of.get(table, frozenset())
-        was_asked = scope in asked or _EVERY_STATE in asked
-        if not was_asked and (only_asked or not due):
-            continue
-        new_part, how = (_fold_state if fold_step is None else fold_step)(
-            base, config[table], scope, part, state_shares
-        )
-        if how == "reused":
-            named_parts.append(new_part.whole_file)
-        tables_now[table] = FullTable(
-            version=_newest(table, [entry.version, new_part.version]),
-            parts=tuple(p for p in entry.parts if p.scope != scope) + (new_part,),
-        )
-        folded.append((table, scope, how, new_part.rows))
-        folded_shares.update(state_shares)
-    # each part a copy asked to be cut by run that is not cut by run after this round's folds: its rows rewritten cut
-    # by run beside it, published with the round's manifest. Why here: the round is the one publisher, in the worker
-    # process, under the writer's term. A state folded this round is judged by the part the fold left: one written is
-    # cut already, but one reused (the delta file named as the part, _fold_state) has no pieces and is cut here. Every
-    # ask is answered back (:data:`_ASK_ANSWERS`): cut, unranged, or skipped with why, so none is dropped unsaid
     unranged: list[tuple[str, str | None, str, int]] = []
-    for table, scopes in ranging:
-        skip = (
-            _SKIPPED_NOT_FOLDED
-            if table not in config
-            else _SKIPPED_NO_TABLE
-            if table not in tables_now
-            else _SKIPPED_REBUILD_OWED
-            if table in owed
-            else None
-        )
-        for scope in scopes:
-            if skip is not None:
-                unranged.append((table, scope, skip, 0))
-                continue
+    # a file the round reads gone while it folds is a later writer's clean-up when a later writer's full is now
+    # current: the fenced round, answered "stale" as the term check above and the publish below answer it, never a
+    # failure (_fenced_by). WHY (dev replay, two pods, 2026-12-11): four ERRORs in 40 minutes, each a let-go writer's
+    # round of term N that read the current full (its own) before the next holder's first publish of term N+1, then
+    # opened a part that holder's fold had replaced and deleted ("deleted" 52 to 379 a round): FileNotFoundError,
+    # counted failed, retried 1 s later only to meet the term check. The term is checked at the round's start and its
+    # publish, never between, and no read in between is fenced (pinned fulls hold what copies read, not a let-go
+    # writer's round). Judged only after the read failed: nothing more is read on the normal path
+    try:
+        for (table, scope), state_shares in by_state.items():
             entry = tables_now[table]
             part = next((p for p in entry.parts if p.scope == scope), None)
-            if part is None:
-                unranged.append((table, scope, _SKIPPED_NO_PART, 0))
+            # decision 10 against the part's fold bytes: an old-form part's whole file (a stat), a pieces-2 part's side
+            # bytes from its manifest, the same number its whole file would have, nothing on the volume read (order 8d)
+            held_bytes = held_of[(table, scope)]
+            due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
+            asked = forced_of.get(table, frozenset())
+            was_asked = scope in asked or _EVERY_STATE in asked
+            if not was_asked and (only_asked or not due):
                 continue
-            if part.cut_by_run:
-                unranged.append((table, scope, _CUT_ALREADY, part.rows))
-                continue
-            cut = _ranged_part(base, config[table], part)
-            if cut is None:
-                unranged.append((table, scope, _UNRANGED, part.rows))
-                continue
-            tables_now[table] = replace(entry, parts=tuple(p if p.scope != scope else cut for p in entry.parts))
-            folded.append((table, scope, _RANGED, cut.rows))
+            new_part, how = (_fold_state if fold_step is None else fold_step)(
+                base, config[table], scope, part, state_shares
+            )
+            if how == "reused":
+                named_parts.append(new_part.whole_file)
+            tables_now[table] = FullTable(
+                version=_newest(table, [entry.version, new_part.version]),
+                parts=tuple(p for p in entry.parts if p.scope != scope) + (new_part,),
+            )
+            folded.append((table, scope, how, new_part.rows))
+            folded_shares.update(state_shares)
+        # each part a copy asked to be cut by run that is not cut by run after this round's folds: its rows rewritten
+        # cut by run beside it, published with the round's manifest. Why here: the round is the one publisher, in the
+        # worker process, under the writer's term. A state folded this round is judged by the part the fold left: one
+        # written is cut already, but one reused (the delta file named as the part, _fold_state) has no pieces and is
+        # cut here. Every ask is answered back (:data:`_ASK_ANSWERS`): cut, unranged, or skipped with why, so none is
+        # dropped unsaid
+        for table, scopes in ranging:
+            skip = (
+                _SKIPPED_NOT_FOLDED
+                if table not in config
+                else _SKIPPED_NO_TABLE
+                if table not in tables_now
+                else _SKIPPED_REBUILD_OWED
+                if table in owed
+                else None
+            )
+            for scope in scopes:
+                if skip is not None:
+                    unranged.append((table, scope, skip, 0))
+                    continue
+                entry = tables_now[table]
+                part = next((p for p in entry.parts if p.scope == scope), None)
+                if part is None:
+                    unranged.append((table, scope, _SKIPPED_NO_PART, 0))
+                    continue
+                if part.cut_by_run:
+                    unranged.append((table, scope, _CUT_ALREADY, part.rows))
+                    continue
+                cut = _ranged_part(base, config[table], part)
+                if cut is None:
+                    unranged.append((table, scope, _UNRANGED, part.rows))
+                    continue
+                tables_now[table] = replace(entry, parts=tuple(p if p.scope != scope else cut for p in entry.parts))
+                folded.append((table, scope, _RANGED, cut.rows))
+    except FileNotFoundError:
+        later = _fenced_by(base, term, holding)
+        if later is None:
+            raise  # no later writer's full: a file gone under the writer's own full is the failure it always was
+        # the writer logs it as every stale round, the later full named (DeltaFolds._took)
+        return answer("stale", later.name)
     unfolded = [share for share in shares if share not in folded_shares]
     reach = {
         table: _outside_reach(base, config[table], files, current.tables[table])
@@ -8052,6 +8068,29 @@ def fold_round(
     # the folded tables' new fulls: the parts it wrote and kept, sized once each here in the worker
     full_bytes.update(_full_bytes(base, published, {table for table, _, _, _ in folded}))
     return answer("folded", published.name, folded=[*folded, *unranged], deleted=len(deleted), swept=swept)
+
+
+def _fenced_by(base: Path, term: int, holding: int | None) -> FullManifest | None:
+    """the later writer's full now current, when a fold round of ``(term, holding)`` is fenced by it: of a higher term,
+    or of a later holding at this term (decision 61); None when the current full is this writer's own or older. Read
+    only after one of the round's reads failed (:func:`fold_round`): the one read of the manifests the round's start
+    takes, by name, never a listing of parts.
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param term: the round's term
+    :ptype term: int
+    :param holding: the round's holding of the write lease; None fences by term alone
+    :ptype holding: int | None
+    :return: the later full, or None
+    :rtype: FullManifest | None
+    """
+    current = current_full_manifest(base)
+    later = current is not None and (
+        current.term > term
+        or (holding is not None and current.holding is not None and current.term == term and current.holding > holding)
+    )
+    return current if later else None
 
 
 def _outside_reach(base: Path, table: Folding, files: Sequence[str], entry: FullTable) -> frozenset[str] | None:
