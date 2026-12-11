@@ -10,17 +10,24 @@ packages (bumped in lock-step).
 
 **Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
 arrived, its status, the URL that answered, how the bytes were got (`served`, `rendered`, `provider-supplied`,
-`revalidated`), the body's `body_sha256` (hex) and `body_sha1_base32` (RFC 4648 base32, the digest web archives index
-captures by), `body_length` and `body_complete`, both taken after content decoding and before charset decoding; and
-what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
+`revalidated`), the decoded body's `body_sha256` (hex), `body_length` and `body_complete` (taken after content decoding,
+before charset decoding: the body's identity), the bytes as received with content coding kept, as `received_sha1_base32`
+(RFC 4648 base32: the key a web archive indexes a capture by, WARC 1.1 §5.9), `received_length` and `content_encoding`
+(the header's codings, in order, `identity` dropped), and what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
 whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
 `ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
 received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
 A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
 supplied is revalidated at that carrier with its own validators (it was sent to the page); when that carrier answers
 neither 304 nor with text, the page is read afresh and followed again. The Tavily adapter records
-its text as provider-supplied. `TransportResponse.body_complete` (default True) lets a transport or renderer that cuts a body say
-so. `body_digests` computes the two fingerprints; the test vectors are in `packages/search/tests/test_fetch_record.py`.
+its text as provider-supplied. `TransportResponse` gains `body_complete` (default True; False when a read stopped before
+either stream ended) and the optional received facts (`received_sha1_base32`, `received_length`, `content_encoding`)
+with `content_undecodable`: a transport that cannot see the wire leaves them None, and the record then carries no
+archive key. `StandaloneTransport` states them: it reads the body raw (`aiter_raw`) and decodes gzip and deflate itself,
+asks for only those codings, and answers a body it cannot decode (an unknown coding, corrupt gzip) as what was
+received, with why, from `fetch` (`request` raises `TransportFailed`); its cap counts both the received and the decoded
+bytes. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
+`packages/search/tests/test_fetch_record.py`.
 The existing facets are unchanged.
 
 **Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword

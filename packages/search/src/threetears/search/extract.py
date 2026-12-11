@@ -96,7 +96,7 @@ from threetears.search.contracts.fetch_record import (
     FetchRecord,
     ReachedBy,
     TextCoverage,
-    body_digests,
+    sha256_hex,
 )
 from threetears.search.contracts.fidelity import FIDELITY_CONTENT
 from threetears.search.contracts.spend import Spend
@@ -500,8 +500,12 @@ class _Arrival:
         :return: the record
         :rtype: FetchRecord
         """
-        body = self.response.body
-        sha256, sha1 = body_digests(body)
+        response = self.response
+        # the body facts are of a decoded body: none when the transport could not decode one
+        decoded = response.content_undecodable is None
+        body = response.body
+        # the received facts are the transport's, never re-derived here, and only for bytes that crossed the wire
+        wire = self.acquisition == "served"
         return FetchRecord(
             url=self.url,
             reached_by=self.reached_by,
@@ -511,10 +515,12 @@ class _Arrival:
             status_code=self.response.status_code,
             final_url=self.response.final_url or self.url,
             media_type=_declared_type(self.response),
-            body_sha256=sha256,
-            body_sha1_base32=sha1,
-            body_length=len(body),
-            body_complete=self.response.body_complete,
+            body_sha256=sha256_hex(body) if decoded else None,
+            body_length=len(body) if decoded else None,
+            body_complete=response.body_complete if decoded else None,
+            received_sha1_base32=response.received_sha1_base32 if wire else None,
+            received_length=response.received_length if wire else None,
+            content_encoding=response.content_encoding if wire else None,
             converter=converter,
             decoding=decoding,
             coverage=coverage,
@@ -966,6 +972,8 @@ async def _read_carrier(
         return _Unread(
             EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=(arrival.record(reason=reason),)
         )
+    if response.content_undecodable is not None:
+        return _undecodable(arrival)
 
     declared = _declared_type(response)
     reader = next((each for each in readers if each.reads(declared)), None)
@@ -1069,9 +1077,11 @@ def _revalidation(arrival: _Arrival, *, reused: FetchRecord | None) -> FetchReco
             else reused.acquisition,
             "media_type": reused.media_type,
             "body_sha256": reused.body_sha256,
-            "body_sha1_base32": reused.body_sha1_base32,
             "body_length": reused.body_length,
             "body_complete": reused.body_complete,
+            "received_sha1_base32": reused.received_sha1_base32,
+            "received_length": reused.received_length,
+            "content_encoding": reused.content_encoding,
             "converter": reused.converter,
             "decoding": reused.decoding,
             "coverage": reused.coverage,
@@ -1088,6 +1098,26 @@ def _revalidation(arrival: _Arrival, *, reused: FetchRecord | None) -> FetchReco
             "final_url": arrival.response.final_url or arrival.url,
             **carried,
         }
+    )
+
+
+def _undecodable(arrival: _Arrival) -> _Unread:
+    """The record for bytes the transport could not content-decode: what was received, and why, with no body.
+
+    :param arrival: the carrier as it arrived
+    :ptype arrival: _Arrival
+    :return: the failure, with the received facts when the transport stated them
+    :rtype: _Unread
+    """
+    response = arrival.response
+    reason = f"the page's bytes could not be decoded: {response.content_undecodable}"
+    next_step = "try again later, or find the same facts elsewhere"
+    if response.received_sha1_base32 is None:
+        # a transport that names an undecodable body owes what it received; one that does not leaves no fact to keep
+        reason = f"{reason} (the transport did not say what it received)"
+        return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response)
+    return _Unread(
+        EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=(arrival.record(reason=reason),)
     )
 
 

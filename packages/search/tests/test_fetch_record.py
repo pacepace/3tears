@@ -12,6 +12,8 @@ receives: :attr:`Candidate.fetches` and :attr:`ContentSlot.fetch`.
 
 from __future__ import annotations
 
+import gzip
+import zlib
 from collections.abc import Callable, Mapping
 from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime, timedelta
@@ -41,8 +43,10 @@ from threetears.search.contracts import (
     Spend,
     TextCoverage,
     TimedOut,
+    TransportFailed,
     TransportResponse,
-    body_digests,
+    sha1_base32,
+    sha256_hex,
 )
 from threetears.search.contracts.transport import HeavyFetcher
 from threetears.search.extract import (
@@ -81,8 +85,10 @@ _HELLO = (
     "853ff93762a06ddbf722c4ebe9ddd66d8f63ddaea97f521c3ecc20da7c976020",
     "ZVINDF4ERFYILKGQ4PSBH6DBFMEXYA7R",
 )
-#: ``hello, world\n`` gzip-encoded, the wire bytes #1469 gives.
+#: ``hello, world\n`` gzip-encoded, the wire bytes #1469 gives, and the SHA-1 of those 33 received bytes: the archive
+#: key for a capture received compressed (WARC 1.1 §5.9), never the SHA-1 of the decoded body.
 _HELLO_GZIP_WIRE = bytes.fromhex("1f8b08000000000002ffcb48cdc9c9d75128cf2fca49e10200537424f40d000000")
+_HELLO_GZIP_RECEIVED_SHA1 = "4PO6JKZOG3BZWZGFLKSE2WROYITZK6HF"
 #: the body of https://web.archive.org/web/20250101004557id_/https://example.com/ and its digests; the SHA-1 is the
 #: archive's own CDX digest for that capture.
 _EXAMPLE_COM = (
@@ -128,12 +134,15 @@ def _only(result: Candidate) -> FetchRecord:
 
 def _assert_body(record: FetchRecord, body: bytes) -> None:
     """The record's body facts are those of exactly ``body``, whole."""
-    sha256, sha1 = body_digests(body)
-    assert (record.body_sha256, record.body_sha1_base32, record.body_length, record.body_complete) == (
-        sha256,
-        sha1,
-        len(body),
-        True,
+    assert (record.body_sha256, record.body_length, record.body_complete) == (sha256_hex(body), len(body), True)
+
+
+def _assert_received(record: FetchRecord, received: bytes, codings: tuple[str, ...] = ()) -> None:
+    """The record's received facts are those of exactly ``received``, coded ``codings``."""
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (
+        sha1_base32(received),
+        len(received),
+        codings,
     )
 
 
@@ -192,28 +201,166 @@ def _rendered(markup: bytes, *, status: int = 200, complete: bool = True) -> Tra
 
 
 @pytest.mark.parametrize("vector", [_EMPTY, _HELLO, _EXAMPLE_COM], ids=["empty", "hello", "example.com"])
-def test_the_body_digests_match_the_vectors(vector: tuple[bytes, int, str, str]) -> None:
+def test_the_digests_match_the_identity_coded_vectors(vector: tuple[bytes, int, str, str]) -> None:
+    """With no content coding the received bytes are the body, so both digests are over the same bytes."""
     body, length, sha256, sha1 = vector
     assert len(body) == length
-    assert body_digests(body) == (sha256, sha1)
+    assert (sha256_hex(body), sha1_base32(body)) == (sha256, sha1)
 
 
-async def test_a_gzip_body_is_fingerprinted_after_content_decoding_not_on_the_wire() -> None:
-    """The vector's wire bytes, served with ``Content-Encoding: gzip`` over a socket, through the real transport."""
-    _, length, sha256, sha1 = _HELLO
-    reply = Reply(
-        body=_HELLO_GZIP_WIRE,
-        headers={"Content-Type": "text/plain; charset=utf-8", "Content-Encoding": "gzip"},
-    )
+def test_the_gzip_vector_keys_the_archive_by_the_compressed_bytes() -> None:
+    _, length, sha256, decoded_sha1 = _HELLO
+    assert len(_HELLO_GZIP_WIRE) == 33
+    assert sha1_base32(_HELLO_GZIP_WIRE) == _HELLO_GZIP_RECEIVED_SHA1 != decoded_sha1
+    assert sha256_hex(gzip.decompress(_HELLO_GZIP_WIRE)) == sha256 and length == 13
+
+
+def _socket_transport() -> StandaloneTransport:
+    return StandaloneTransport(allow_private_addresses=True)
+
+
+async def _served_over_a_socket(reply: Reply, path: str = "/hello") -> Candidate:
+    """One read of ``reply`` through the real transport, over a real socket."""
     async with LocalHttpServer((reply,)) as server:
-        transport = StandaloneTransport(allow_private_addresses=True)
-        result = await extract(_candidate(f"{server.base_url}/hello"), transport=transport, respect_robots=False)
+        return await extract(
+            _candidate(f"{server.base_url}{path}"), transport=_socket_transport(), respect_robots=False
+        )
+
+
+async def test_a_gzip_body_is_identified_decoded_and_keyed_as_received() -> None:
+    """The vector's wire bytes, served ``Content-Encoding: gzip`` over a socket, through the standalone transport."""
+    _, length, sha256, _ = _HELLO
+    reply = Reply(
+        body=_HELLO_GZIP_WIRE, headers={"Content-Type": "text/plain; charset=utf-8", "Content-Encoding": "gzip"}
+    )
+
+    result = await _served_over_a_socket(reply)
 
     record = _only(result)
-    assert (record.body_sha256, record.body_sha1_base32, record.body_length) == (sha256, sha1, length)
-    assert record.body_sha256 != body_digests(_HELLO_GZIP_WIRE)[0], "the wire bytes are not the body"
+    assert (record.body_sha256, record.body_length) == (sha256, length), "the identity is the decoded body"
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (
+        _HELLO_GZIP_RECEIVED_SHA1,
+        33,
+        ("gzip",),
+    ), "the archive key is the bytes as received"
     assert result.content is not None and result.content.text == "hello, world\n"
     assert result.content.size_bytes == record.body_length, "size_bytes counts the same decoded bytes"
+
+
+async def test_an_identity_response_over_a_socket_is_received_as_its_body() -> None:
+    """No content coding: the transport states the received facts, and the received SHA-1 is the body's own."""
+    body, length, sha256, sha1 = _HELLO
+
+    result = await _served_over_a_socket(Reply(body=body, headers={"Content-Type": "text/plain; charset=utf-8"}))
+
+    record = _only(result)
+    assert (record.body_sha256, record.body_length) == (sha256, length)
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (sha1, length, ())
+
+
+async def test_an_explicit_identity_coding_is_dropped_and_a_listed_one_kept() -> None:
+    plain = await _served_over_a_socket(
+        Reply(body=_HELLO[0], headers={"Content-Type": "text/plain", "Content-Encoding": "identity"})
+    )
+    zipped = await _served_over_a_socket(
+        Reply(body=_HELLO_GZIP_WIRE, headers={"Content-Type": "text/plain", "Content-Encoding": " Identity , GZIP "})
+    )
+
+    assert _only(plain).content_encoding == ()
+    assert _only(plain).received_sha1_base32 == _HELLO[3]
+    assert _only(zipped).content_encoding == ("gzip",)
+    assert _only(zipped).received_sha1_base32 == _HELLO_GZIP_RECEIVED_SHA1
+    assert zipped.content is not None and zipped.content.text == "hello, world\n"
+
+
+def _raw_deflate(data: bytes) -> bytes:
+    squeeze = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    return squeeze.compress(data) + squeeze.flush()
+
+
+@pytest.mark.parametrize(
+    ("coding", "wire"),
+    [
+        ("deflate", zlib.compress(_HELLO[0])),
+        ("deflate", _raw_deflate(_HELLO[0])),
+        ("deflate, gzip", gzip.compress(zlib.compress(_HELLO[0]))),
+    ],
+    ids=["deflate-zlib", "deflate-raw", "deflate-then-gzip"],
+)
+async def test_every_coding_the_transport_asks_for_decodes_and_is_keyed_as_received(coding: str, wire: bytes) -> None:
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain; charset=utf-8", "Content-Encoding": coding})
+    )
+
+    record = _only(result)
+    _assert_body(record, _HELLO[0])
+    _assert_received(record, wire, tuple(part.strip() for part in coding.split(",")))
+    assert result.content is not None and result.content.text == "hello, world\n"
+
+
+async def test_codings_are_kept_in_the_header_s_order_and_one_not_decoded_is_recorded_not_raised() -> None:
+    """``gzip, br``: br is not decoded here, so what arrived is recorded with why, in the header's order."""
+    wire = gzip.compress(b"not really brotli inside")
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain", "Content-Encoding": "gzip, br"})
+    )
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert result.content is None
+    record = _only(result)
+    _assert_received(record, wire, ("gzip", "br"))
+    assert (record.body_sha256, record.body_length, record.body_complete) == (None, None, None)
+    assert (record.converter, record.coverage) == (None, None)
+    assert record.reason is not None and "br, which this transport does not decode" in record.reason
+    assert record.reason == result.facets[EXTRACTION_REASON_FACET]
+
+
+@pytest.mark.parametrize("coding", ["compress", "zstd"])
+async def test_a_coding_the_transport_does_not_decode_is_recorded_as_received_with_why(coding: str) -> None:
+    wire = b"\x1f\x9d\x90compressed-ish"
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain", "Content-Encoding": coding})
+    )
+
+    record = _only(result)
+    _assert_received(record, wire, (coding,))
+    assert record.body_sha256 is None
+    assert record.reason is not None and f"{coding}, which this transport does not decode" in record.reason
+
+
+async def test_corrupt_gzip_is_recorded_as_received_with_why_and_no_body_is_invented() -> None:
+    wire = b"\x1f\x8b\x08\x00garbage that is no deflate stream at all"
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"})
+    )
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert result.content is None
+    record = _only(result)
+    _assert_received(record, wire, ("gzip",))
+    assert (record.body_sha256, record.body_length, record.converter) == (None, None, None)
+    assert record.reason is not None and record.reason.startswith("the page's bytes could not be decoded: the gzip")
+
+
+async def test_a_search_call_whose_body_does_not_decode_raises_rather_than_answers() -> None:
+    reply = Reply(body=b"\x1f\x8bnot gzip", headers={"Content-Type": "application/json", "Content-Encoding": "gzip"})
+    async with LocalHttpServer((reply,)) as server:
+        with pytest.raises(TransportFailed, match="could not be decoded"):
+            await _socket_transport().request("GET", f"{server.base_url}/search")
+
+
+async def test_a_transport_that_cannot_see_the_wire_leaves_the_record_without_an_archive_key() -> None:
+    """The seam's None: a recording of a gzip page holds no wire bytes, so the record states no received facts."""
+    transport = RecordedFetchTransport(
+        {_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=_ARTICLE, headers={"content-encoding": "gzip"})}
+    )
+
+    result = await extract(_candidate(), transport=transport)
+
+    record = _only(result)
+    _assert_body(record, _ARTICLE)
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (None, None, None)
+    assert result.content is not None and result.content.fetch == record
 
 
 async def test_the_archived_example_com_body_fetched_matches_the_archive_s_own_digest() -> None:
@@ -224,7 +371,8 @@ async def test_the_archived_example_com_body_fetched_matches_the_archive_s_own_d
     result = await extract(_candidate(url), transport=transport, respect_robots=False)
 
     record = _only(result)
-    assert (record.body_sha256, record.body_sha1_base32, record.body_length) == (sha256, sha1, length)
+    assert (record.body_sha256, record.body_length) == (sha256, length)
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (sha1, length, ())
 
 
 # --- one record per carrier, on every path ------------------------------------
@@ -432,6 +580,7 @@ async def test_a_rendered_fetch_is_recorded_as_rendered_not_as_the_server_s_byte
     record = _only(result)
     assert record.acquisition == "rendered"
     _assert_body(record, _ARTICLE)
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (None, None, None)
     assert result.content is not None and result.content.origin == "later-fetch"
     assert record.coverage is not None and record.coverage.whole
 
@@ -465,12 +614,8 @@ async def test_provider_supplied_text_names_the_provider_and_has_no_body_facts()
     assert record.acquisition == "provider-supplied"
     assert record.converter == Converter(name=TAVILY_PROVIDER, settings={"include_raw_content": "markdown"})
     assert record.fetched_at == searched.provenance.retrieved_at
-    assert (record.body_sha256, record.body_sha1_base32, record.body_length, record.status_code) == (
-        None,
-        None,
-        None,
-        None,
-    )
+    assert (record.body_sha256, record.body_length, record.status_code) == (None, None, None)
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (None, None, None)
     assert record.media_type == "text/markdown"
 
 
@@ -491,10 +636,12 @@ async def test_a_revalidation_carries_the_reused_fetch_forward_and_adds_its_own_
     assert record.fetched_at == original.fetched_at
     assert record.revalidated_at is not None and original.fetched_at is not None
     assert record.revalidated_at >= original.fetched_at
-    assert (record.body_sha256, record.body_sha1_base32, record.body_length) == (
-        original.body_sha256,
-        original.body_sha1_base32,
-        original.body_length,
+    assert (record.body_sha256, record.body_length) == (original.body_sha256, original.body_length)
+    assert original.received_sha1_base32 is not None, "the reused fetch crossed the wire"
+    assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (
+        original.received_sha1_base32,
+        original.received_length,
+        original.content_encoding,
     )
     assert (record.converter, record.decoding, record.coverage) == (
         original.converter,
@@ -854,12 +1001,8 @@ async def test_a_read_with_no_response_leaves_no_record_and_keeps_the_content_it
 # --- the record refuses states that cannot have happened -----------------------
 
 _AT = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
-_BODY = {
-    "body_sha256": _HELLO[2],
-    "body_sha1_base32": _HELLO[3],
-    "body_length": 13,
-    "body_complete": True,
-}
+_BODY = {"body_sha256": _HELLO[2], "body_length": 13, "body_complete": True}
+_RECEIVED = {"received_sha1_base32": _HELLO[3], "received_length": 13, "content_encoding": ()}
 
 
 def _served(**changes: object) -> dict[str, object]:
@@ -876,6 +1019,11 @@ def _served(**changes: object) -> dict[str, object]:
 
 def test_a_well_formed_record_of_each_acquisition_is_accepted() -> None:
     FetchRecord.model_validate(_served())
+    FetchRecord.model_validate(_served(**_RECEIVED))
+    FetchRecord.model_validate(_served(**{**_RECEIVED, "content_encoding": ("gzip", "br"), "received_length": 9}))
+    FetchRecord.model_validate(
+        _served(body_sha256=None, body_length=None, body_complete=None, **_RECEIVED, reason="it would not decode")
+    )
     FetchRecord.model_validate(_served(acquisition="rendered"))
     FetchRecord(url=_PAGE, acquisition="provider-supplied", fetched_at=_AT, converter=Converter(name="tavily"))
     FetchRecord.model_validate(
@@ -929,7 +1077,50 @@ def test_a_well_formed_record_of_each_acquisition_is_accepted() -> None:
         ),
         (_served(decoding=Decoding(charset="utf-8", source="header")), "need the converter"),
         (_served(body_sha256="A" * 64), "pattern"),
-        (_served(body_sha1_base32="a" * 32), "pattern"),
+        (_served(**{**_RECEIVED, "received_sha1_base32": "a" * 32}), "pattern"),
+        (_served(received_sha1_base32=_HELLO[3]), "received bytes' fingerprint, length and codings"),
+        (_served(**{**_RECEIVED, "received_length": 12}), "lengths agree"),
+        (_served(**{**_RECEIVED, "content_encoding": ("GZIP",)}), "lower-cased and trimmed"),
+        (_served(**{**_RECEIVED, "content_encoding": ("identity",)}), "identity dropped"),
+        (_served(acquisition="rendered", **_RECEIVED), "never crossed the wire"),
+        (
+            _served(body_sha256=None, body_length=None, body_complete=None, **_RECEIVED),
+            "received facts and why",
+        ),
+        (_served(body_sha256=None, body_length=None, body_complete=None), "received facts and why"),
+        (
+            _served(
+                body_sha256=None,
+                body_length=None,
+                body_complete=None,
+                **_RECEIVED,
+                reason="undecodable",
+                converter=Converter(name="trafilatura", version="2.0"),
+            ),
+            "no converter",
+        ),
+        (
+            {
+                "url": _PAGE,
+                "acquisition": "revalidated",
+                "fetched_at": None,
+                "revalidated_at": _AT,
+                "status_code": 304,
+                "final_url": _PAGE,
+                **_RECEIVED,
+            },
+            "only from a record of the reused fetch",
+        ),
+        (
+            _served(
+                acquisition="revalidated",
+                status_code=304,
+                revalidated_at=_AT,
+                reused_acquisition="rendered",
+                **_RECEIVED,
+            ),
+            "only a reused served fetch",
+        ),
         (_served(fetched_at=datetime(2026, 12, 11, 12, 0)), "timezone"),
     ],
 )

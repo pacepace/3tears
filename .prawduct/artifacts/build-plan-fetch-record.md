@@ -71,8 +71,18 @@ request's own headers.
   process that imported it: 0.269 s of CPU on the first page, 0.002 s after a small warm-up page (devcontainer,
   2026-12-11). On this host's bind-mounted venv it held a test's loop 1.07 s, past the stall guard's limit, for
   whichever test read a page first.
-- **Field names are body-prefixed** (`body_sha256`, `body_sha1_base32`, `body_length`, `body_complete`): the coming
-  evals line adds a SHA-256 over extracted TEXT, and a host must never join the two (coordinator, 2026-12-11).
+- **Field names say which bytes they are over** (`body_sha256`, `body_length`, `body_complete` over the decoded body;
+  `received_sha1_base32`, `received_length`, `content_encoding` over the bytes as received): the coming evals line adds
+  a SHA-256 over extracted TEXT, and a host must never join the two (coordinator, 2026-12-11).
+- **The archive key is the SHA-1 of the bytes as received, not as decoded** (coordinator, 2026-12-11, from a test of
+  28 CDX captures: the 14 received gzip-encoded are indexed by the SHA-1 of the compressed bytes; WARC 1.1 §5.9). The
+  field was renamed from `body_sha1_base32` rather than redefined, since the module promised both digests covered the
+  same bytes; the PR was unmerged and unconsumed. The received facts are optional at the seam: a transport that cannot
+  see the wire states None, and the record carries no archive key rather than a false one; rendered pages and provider
+  text have none. `StandaloneTransport` reads `aiter_raw()` (public httpx API) and decodes gzip and deflate with zlib,
+  asking for only those: `br` and `zstd` would need a dependency the package does not declare, so one sent unasked is
+  recorded as received, with why. Its cap counts both the received and the decoded bytes. A body that will not decode
+  is recorded as its received facts and a reason, with no body facts: the one served record without them.
 
 **Level:** Medium: a contract addition in one package, a seam change one in-family host implements.
 

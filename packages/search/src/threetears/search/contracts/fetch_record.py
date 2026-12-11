@@ -5,12 +5,26 @@ is to be known later about the bytes -- that a later fetch saw different ones, o
 is known only at the fetch, and is recorded there, never reconstructed. One record per carrier whose response arrived:
 a page, and separately a frame or a ``citation_pdf_url`` it pointed at, linked to it.
 
-**The fingerprints are defined by test vectors, not by this code** (``packages/search/tests/test_fetch_record.py``).
-Both are taken over the body exactly as the transport returns it: after transfer decoding and content decoding
-(``gzip``, ``br``), before charset decoding or any parsing. ``body_sha256`` is its SHA-256 in lower-case hex.
-``body_sha1_base32`` is its SHA-1 in RFC 4648 base32, upper case, 32 characters: the form public web archives index
-each capture by, so a reader can find the identical capture. Both are named for the body: a digest over extracted
-text is a different fact, and the two must never be compared.
+**The fingerprints are defined by test vectors, not by this code** (``packages/search/tests/test_fetch_record.py``),
+and they are over two different sets of bytes, each named for its own:
+
+- ``body_sha256`` (lower-case hex) and ``body_length`` are over the **body**: after transfer decoding (chunked) and
+  content decoding (``gzip``, ``deflate``, ``zstd``), before charset decoding or any parsing. They identify the body
+  whatever compression either side used.
+- ``received_sha1_base32`` (SHA-1, RFC 4648 base32, upper case, 32 characters) and ``received_length`` are over the
+  bytes **as received**: transfer decoding removed, content coding kept, so a ``gzip`` body is hashed compressed.
+  That is the payload a web archive records (WARC 1.1 §5.9, the entity-body) and indexes each capture by (the CDX
+  ``digest``), so it is the key a reader looks the capture up with. ``content_encoding`` says which codings it
+  carries; with none, the received bytes are the body, and the two digests are over the same bytes.
+
+A digest over extracted text is a third fact, and none of these may be compared with it.
+
+**The received facts are optional at the seam.** Only a transport that sees the wire can state them; one that cannot
+(a host's client that always decodes) states none, and the record then carries no archive key rather than a false
+one. A rendered page and a provider's text have none either: neither arrived as wire bytes.
+
+**A body the transport could not decode** (an unknown coding, bytes that do not match the header) is recorded as what
+was received, with the reason, and no body facts: no decoded body is invented.
 
 **Every step from bytes to text is named and versioned** (:class:`Converter`), so text can be traced to what made it,
 and a converter found faulty can be found by name. How the bytes became characters is its own fact
@@ -38,7 +52,8 @@ __all__ = [
     "FetchRecord",
     "ReachedBy",
     "TextCoverage",
-    "body_digests",
+    "sha1_base32",
+    "sha256_hex",
 ]
 
 #: How a carrier's bytes were got: the server's own response; rendered by a heavy fetcher (a browser ran the page's
@@ -63,17 +78,27 @@ _DECLARED: frozenset[str] = frozenset({"header", "byte-order-mark", "meta"})
 _FETCHED: frozenset[str] = frozenset({"served", "rendered"})
 
 
-def body_digests(body: bytes) -> tuple[str, str]:
-    """A body's SHA-256 (lower-case hex) and SHA-1 (RFC 4648 base32, upper case, 32 characters).
+def sha256_hex(data: bytes) -> str:
+    """SHA-256 in lower-case hex: the form of :attr:`FetchRecord.body_sha256`, over the decoded body.
 
-    :param body: the body as the transport returned it: content decoding done, charset decoding not
-    :ptype body: bytes
-    :return: ``(body_sha256, body_sha1_base32)``
-    :rtype: tuple[str, str]
+    :param data: the bytes
+    :ptype data: bytes
+    :return: 64 hex characters
+    :rtype: str
+    """
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha1_base32(data: bytes) -> str:
+    """SHA-1 in RFC 4648 base32, upper case: the form of :attr:`FetchRecord.received_sha1_base32`, over received bytes.
+
+    :param data: the bytes
+    :ptype data: bytes
+    :return: 32 base32 characters
+    :rtype: str
     """
     # SHA-1 here is the identifier archives index captures by, not a security digest
-    sha1 = hashlib.sha1(body, usedforsecurity=False).digest()
-    return hashlib.sha256(body).hexdigest(), base64.b32encode(sha1).decode("ascii")
+    return base64.b32encode(hashlib.sha1(data, usedforsecurity=False).digest()).decode("ascii")
 
 
 class Converter(ContractModel):
@@ -152,16 +177,24 @@ class FetchRecord(ContractModel):
     Built when the response arrives and the converter returns, never afterwards. Which facts a record holds follows
     from :attr:`acquisition`:
 
-    - ``served`` and ``rendered``: the response's status, the URL that answered, and the body's fingerprints, length
-      and completeness, always. The converter, the decoding and the coverage when a converter made text.
-    - ``provider-supplied``: no status and no body facts (there were no bytes); the converter names the provider.
-    - ``revalidated``: the server's 304 (its status, the URL that answered, :attr:`revalidated_at`), with the body
-      facts, :attr:`fetched_at`, converter, decoding and coverage of the fetch whose text is reused carried forward,
-      and how those bytes were got in :attr:`reused_acquisition`. When the caller held no record of that fetch, the
-      carried-forward facts are absent, never invented.
+    - ``served``: the response's status and the URL that answered; the body facts (:attr:`body_sha256`,
+      :attr:`body_length`, :attr:`body_complete`); and the received facts (:attr:`received_sha1_base32`,
+      :attr:`received_length`, :attr:`content_encoding`) when the transport could see the wire. A body the transport
+      could not decode holds the received facts and a :attr:`reason`, and no body facts, converter or coverage.
+    - ``rendered``: as ``served``, with no received facts: a rendered DOM never crossed the wire.
+    - ``provider-supplied``: no status, body or received facts (there were no bytes); the converter names the provider.
+    - ``revalidated``: the server's 304 (its status, the URL that answered, :attr:`revalidated_at`), with the body and
+      received facts, :attr:`fetched_at`, converter, decoding and coverage of the fetch whose text is reused carried
+      forward, and how those bytes were got in :attr:`reused_acquisition`. When the caller held no record of that
+      fetch, the carried-forward facts are absent, never invented.
 
-    A carrier whose bytes arrived but made no text (a refused PDF, a page with no readable text, an error page) has a
-    record too: its body facts, and :attr:`reason` saying why there is no text.
+    Each group of facts is recorded together, or none of it is. A carrier whose bytes arrived but made no text (a
+    refused PDF, a page with no readable text, an error page) has a record too: its facts, and :attr:`reason` saying
+    why there is no text.
+
+    **Completeness.** A transport's cap counts the decoded bytes, the ones held (it is what bounds a decompression
+    bomb), and the received ones too. :attr:`body_complete` is False when the read stopped before either stream ended;
+    the digests are then still over what arrived, and match nothing.
     """
 
     #: the address fetched.
@@ -185,14 +218,20 @@ class FetchRecord(ContractModel):
     final_url: str | None = None
     #: the media type the response declared, without parameters.
     media_type: str | None = None
-    #: SHA-256 of the body, lower-case hex (module docstring).
+    #: SHA-256 of the decoded body, lower-case hex (module docstring).
     body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    #: SHA-1 of the body, RFC 4648 base32, upper case, 32 characters (module docstring).
-    body_sha1_base32: str | None = Field(default=None, pattern=r"^[A-Z2-7]{32}$")
-    #: bytes in the body: the same bytes the fingerprints are over.
+    #: bytes in the decoded body: the same bytes :attr:`body_sha256` is over.
     body_length: int | None = Field(default=None, ge=0)
     #: whether the body is the whole response; a fingerprint of part of a body matches nothing.
     body_complete: bool | None = None
+    #: SHA-1 of the bytes as received (content coding kept), RFC 4648 base32, upper case, 32 characters: the key a web
+    #: archive indexes the capture by (module docstring). None when the transport could not see the wire.
+    received_sha1_base32: str | None = Field(default=None, pattern=r"^[A-Z2-7]{32}$")
+    #: bytes as received: the same bytes :attr:`received_sha1_base32` is over.
+    received_length: int | None = Field(default=None, ge=0)
+    #: the content codings the response's ``Content-Encoding`` lists, in its order, each lower-cased and trimmed,
+    #: ``identity`` dropped; ``()`` when it had none, so the received bytes are the body.
+    content_encoding: tuple[str, ...] | None = None
     #: what turned the bytes into text; None when nothing did.
     converter: Converter | None = None
     #: the charset the text was decoded with; None when the converter does not decode by charset (a PDF reader).
@@ -210,10 +249,20 @@ class FetchRecord(ContractModel):
         :rtype: Self
         :raises ValueError: when a fact is present that the acquisition cannot have, or missing that it must have
         """
-        body = (self.body_sha256, self.body_sha1_base32, self.body_length, self.body_complete)
+        body = (self.body_sha256, self.body_length, self.body_complete)
         if any(fact is None for fact in body) and any(fact is not None for fact in body):
-            raise ValueError("a body's fingerprints, length and completeness are recorded together, or none is")
+            raise ValueError("a body's fingerprint, length and completeness are recorded together, or none is")
+        received = (self.received_sha1_base32, self.received_length, self.content_encoding)
+        if any(fact is None for fact in received) and any(fact is not None for fact in received):
+            raise ValueError("the received bytes' fingerprint, length and codings are recorded together, or none is")
         has_body = self.body_sha256 is not None
+        has_received = self.received_sha1_base32 is not None
+        if has_body and has_received and self.content_encoding == () and self.received_length != self.body_length:
+            raise ValueError("with no content coding the received bytes are the body, so their lengths agree")
+        if self.content_encoding is not None and any(
+            not coding or coding != coding.strip().lower() or coding == "identity" for coding in self.content_encoding
+        ):
+            raise ValueError("content codings are lower-cased and trimmed, with identity dropped")
         if (self.reached_by == "address") != (self.reached_from is None):
             raise ValueError("reached_from names the page a frame or citation_pdf_url was followed from, and only then")
         if (self.coverage is not None or self.decoding is not None) and self.converter is None:
@@ -226,24 +275,39 @@ class FetchRecord(ContractModel):
                 "only a search provider's text, or a revalidation of it, may name a converter with no version"
             )
         if self.acquisition in _FETCHED:
-            self._require_fetched(has_body=has_body)
+            self._require_fetched(has_body=has_body, has_received=has_received)
         elif self.acquisition == "provider-supplied":
-            self._require_provider_supplied(has_body=has_body)
+            self._require_provider_supplied(has_body=has_body or has_received)
         else:
-            self._require_revalidated(has_body=has_body)
+            self._require_revalidated(has_body=has_body, has_received=has_received)
         return self
 
-    def _require_fetched(self, *, has_body: bool) -> None:
+    def _require_fetched(self, *, has_body: bool, has_received: bool) -> None:
         """A served or rendered record holds its response and its body, and nothing of a revalidation.
+
+        The one served record without body facts is a body the transport could not decode: what was received, and why.
 
         :param has_body: whether the body facts are present
         :ptype has_body: bool
+        :param has_received: whether the received facts are present
+        :ptype has_received: bool
         :raises ValueError: when it does not
         """
-        if self.fetched_at is None or self.status_code is None or self.final_url is None or not has_body:
-            raise ValueError(f"a {self.acquisition} record holds its fetched_at, status, final URL and body facts")
+        if self.fetched_at is None or self.status_code is None or self.final_url is None:
+            raise ValueError(f"a {self.acquisition} record holds its fetched_at, status and final URL")
         if self.revalidated_at is not None or self.reused_acquisition is not None:
             raise ValueError(f"a {self.acquisition} record is not a revalidation")
+        if self.acquisition == "rendered" and has_received:
+            raise ValueError("a rendered page never crossed the wire, so it has no received facts")
+        if has_body:
+            return
+        undecodable = self.acquisition == "served" and has_received and self.reason is not None
+        if not undecodable:
+            raise ValueError(
+                f"a {self.acquisition} record holds its body facts, or (served, undecodable) its received facts and why"
+            )
+        if self.converter is not None or self.coverage is not None:
+            raise ValueError("a body that could not be decoded made no text: no converter, no coverage")
 
     def _require_provider_supplied(self, *, has_body: bool) -> None:
         """A provider's text has no bytes and no response of its own, and names the provider.
@@ -253,17 +317,19 @@ class FetchRecord(ContractModel):
         :raises ValueError: when it does not hold that shape
         """
         if has_body or self.status_code is not None or self.decoding is not None:
-            raise ValueError("a provider's text has no body, status or decoding of its own")
+            raise ValueError("a provider's text has no body, received bytes, status or decoding of its own")
         if self.fetched_at is None or self.converter is None:
             raise ValueError("a provider's text records when it arrived and the provider that supplied it")
         if self.revalidated_at is not None or self.reused_acquisition is not None or self.reached_by != "address":
             raise ValueError("a provider's text is neither a revalidation nor a followed carrier")
 
-    def _require_revalidated(self, *, has_body: bool) -> None:
+    def _require_revalidated(self, *, has_body: bool, has_received: bool) -> None:
         """A revalidation holds the 304's own facts; what it carries forward comes whole, or not at all.
 
         :param has_body: whether the carried-forward body facts are present
         :ptype has_body: bool
+        :param has_received: whether the carried-forward received facts are present
+        :ptype has_received: bool
         :raises ValueError: when it does not
         """
         if self.revalidated_at is None or self.status_code is None or self.final_url is None:
@@ -271,7 +337,9 @@ class FetchRecord(ContractModel):
         carried = self.reused_acquisition is not None
         if carried != (self.fetched_at is not None):
             raise ValueError("a revalidation carries forward the reused fetch's time and acquisition together")
-        if has_body and not carried:
+        if (has_body or has_received) and not carried:
             raise ValueError("a revalidation carries body facts forward only from a record of the reused fetch")
+        if has_received and self.reused_acquisition != "served":
+            raise ValueError("only a reused served fetch crossed the wire, so only it carries received facts forward")
         if self.reused_acquisition in _FETCHED and not has_body:
             raise ValueError(f"a reused {self.reused_acquisition} fetch carries its body facts forward")

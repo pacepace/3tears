@@ -27,7 +27,8 @@ from threetears.search.contracts import (
     Spend,
     TextCoverage,
     TimedOut,
-    body_digests,
+    sha1_base32,
+    sha256_hex,
 )
 from threetears.search.extract import CarrierUnreadable
 from threetears.search.testing import RecordedFetchTransport, RecordedPage, ScriptedTransport, TransportScript
@@ -381,7 +382,12 @@ class TestPdfs:
         candidate = SearchResultsMetadata.from_metadata(result.metadata[SEARCH_RESULTS_METADATA_KEY]).candidates[0]
         (record,) = candidate.fetches
         assert candidate.content is not None and candidate.content.fetch == record
-        assert (record.body_sha256, record.body_sha1_base32, record.body_length) == (*body_digests(body), len(body))
+        assert (record.body_sha256, record.body_length) == (sha256_hex(body), len(body))
+        assert (record.received_sha1_base32, record.received_length, record.content_encoding) == (
+            sha1_base32(body),
+            len(body),
+            (),
+        ), "a recorded PDF with no content coding was received as its body"
         assert record.converter == Converter(
             name="threetears.agent.tools.document.parse_document",
             version=version("3tears-agent-tools"),

@@ -405,17 +405,23 @@ belongs with the second producer that needs it rather than the first.
 **Every response Extract receives leaves a typed record** (#1469,
 `contracts/fetch_record.py`): when it arrived, its status and the URL that
 answered, how the bytes were got (`served`, `rendered`,
-`provider-supplied`, `revalidated`), the body's SHA-256 and its SHA-1 in
-base32 (the digest web archives index captures by), its length and whether
-it is whole, and what turned it into text (converter name, version and
+`provider-supplied`, `revalidated`), the decoded body's SHA-256, length and
+whether it is whole (its identity), the bytes as received, content coding
+kept, with their SHA-1 in base32, length and `Content-Encoding` codings
+(the key a web archive indexes the capture by, WARC 1.1 §5.9; stated only
+by a transport that sees the wire, and the standalone transport does, by
+reading the body raw and decoding gzip and deflate itself), and what
+turned it into text (converter name, version and
 settings; the charset and where it came from; how much of the carrier the
 text covers). `ContentSlot.fetch` is the record of the slot's own text;
 `Candidate.fetches` holds every carrier the latest read received, a
 followed frame or `citation_pdf_url` linked to the page that pointed at it,
 and a carrier whose bytes made no text, with why. Facts are recorded where
 they are known, at the fetch and at the conversion, and never rebuilt
-later; the facets above stay as they were. A `CarrierReader` names its
-converter and says how much of its carrier it read.
+later; the facets above stay as they were. A body the transport could not
+decode is recorded as what was received, with why, and no decoded body. A
+`CarrierReader` names its converter and says how much of its carrier it
+read.
 
 ### 3.6 `select.py` *(Phase 3)*
 

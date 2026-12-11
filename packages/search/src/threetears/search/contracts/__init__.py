@@ -107,7 +107,8 @@ from threetears.search.contracts.fetch_record import (
     FetchRecord,
     ReachedBy,
     TextCoverage,
-    body_digests,
+    sha1_base32,
+    sha256_hex,
 )
 from threetears.search.contracts.ranker import Ranker
 from threetears.search.contracts.shortlist import Shortlist
@@ -213,11 +214,12 @@ __all__ = [
     "TimedOut",
     "TransportFailed",
     "TransportResponse",
-    "body_digests",
     "canonical_digest",
     "canonicalize",
     "get_capabilities",
     "list_capabilities",
     "media_type_accepted",
     "register_capabilities",
+    "sha1_base32",
+    "sha256_hex",
 ]
