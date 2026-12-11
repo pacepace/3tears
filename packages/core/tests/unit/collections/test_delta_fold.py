@@ -2091,6 +2091,8 @@ async def test_a_reset_record_naming_no_file_heard_by_a_running_writer_fails_its
     l3, generations, log = _l3(), _Generations({"votes": "inc:7", "runs": "inc:0"}), _Log()
     folds = _folds(tmp_path, workers)
     await folds.start(l3, generations, changes=log, version=5)
+    # the start is answered before its quiet pass begins the tables' lists: the writer runs once that pass ended
+    await folds.wait()
     runs = _Writer(tmp_path, _runs_schema(_NewestRun), folds)
     votes = _Writer(tmp_path, _votes_schema(), folds)
     read_before, before = Counter(l3.statements), _held(tmp_path, "votes")
@@ -2220,6 +2222,8 @@ async def test_a_restarted_writer_relearns_its_unfolded_deltas_from_the_epoch_lo
         tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await writer.folds.start(l3, _Generations({"votes": "inc:5"}), changes=log, version=6) == ()
+    # the start is answered once it re-learned; the round that drops the share GA's part already holds runs after it
+    await writer.folds.wait()
     assert l3.statements == Counter(), "re-learned from the epoch log, never from L3"
     assert writer.folds.unfolded == set(unfolded), "exactly the unfolded deltas"
     assert _part(tmp_path, "votes", "state:TX") == part, "not due yet across the restart"
@@ -3836,6 +3840,8 @@ async def test_a_newer_term_s_start_never_waits_on_this_process_s_round_of_an_ol
     assert rebuilt == ()
     assert took < 10, f"the start waited {took:.1f} s on the older term's round"
     assert REGISTRY.get_sample_value("delta_fold_rounds_cut_total", {"why": "new_term"}) is not None
+    # the start is answered before the new term's round of the cut file, which runs right after it
+    await folds.wait()
     part = _part(tmp_path, "votes", "state:TX")
     assert part is not None and part.rows == 3, "the cut round's file is folded at the new term"
     current = current_full_manifest(tmp_path)
@@ -4830,11 +4836,14 @@ async def test_a_full_left_stamped_before_the_logs_oldest_record_is_recovered_at
         },
     )
     l3, folds = _l3(), _folds(tmp_path, workers)
-    assert sorted(await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12)) == ["runs", "votes"]
+    # the start is answered once it re-learned; the quiet pass its rounds run right after recovers both stamped fulls
+    assert await folds.start(l3, source, changes=EpochGenerationReader(bus), version=12) == ()
+    await folds.wait()
     assert l3.statements == Counter(), "no leftover file names a key: nothing read from L3"
     head = await _head(bus)
     manifest = current_full_manifest(tmp_path)
     assert manifest is not None
+    assert manifest.tables["runs"].version == head, "runs recovered too, at the log's newest"
     entry = manifest.tables["votes"]
     assert {entry.version, *(held.version for held in entry.parts)} == {head}
     assert [held.file for held in entry.parts] == [part.file], "the part kept as it was"

@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer's start is answered as soon as its own part is done
+
+**Fixed** (dev replay, two pods: a start took 28.3 s, against 1.0 to 2.3 s usually, because the pod's own let-go round
+of 142 states, 26.8 s, was posted 0.9 s after it began, and the next holding's load then waited 19.5 s on it; another
+took 40.2 s behind its own due round of 250 states). `DeltaFolds.start` was answered only once the rounds ended, so any
+work posted while it ran (a let-go `fold_open`, a commit's round, a copy's ask) kept its caller waiting. It is now
+answered once its holding is claimed, its log re-learned and every full the volume lacks rebuilt or recovered. The due
+round, asked rounds and the quiet pass run right after it, behind every commit, as before. A failed walk of the log
+still fails the start; a commit told after it returns is folded once, in the next round. A whole-table reset naming no
+file that the quiet pass meets after the start returns is raised by the next `wait()` or `fold_open()`, as for any
+running writer. **Consumers:** nothing to change; a caller that needs the re-learned files folded awaits `wait()`.
 ### core: a copy's stage reads its held rows by key
 
 **Fixed** (dev replay, one reports pod: the same forecast update's stage took 1.30 then 1.76 s at 34k rows and 1.98

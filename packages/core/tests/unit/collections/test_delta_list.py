@@ -1375,6 +1375,7 @@ async def test_a_reader_between_a_table_s_first_full_and_its_first_list_round_wa
     log.held = False
     later = log.commit(_T, None)
     await folds.start(_RowsL3() if path != "restore" else _NoL3(), log, changes=log, version=5)
+    await folds.wait()  # the list round runs right after the start is answered
     adopted = await delta_list_position(log, tmp_path, _T, held, workers=workers)
     assert adopted.reason is None and adopted.position is not None
     on = await _at(log, tmp_path, workers, adopted.position, later)
@@ -1411,6 +1412,7 @@ async def test_a_crash_between_beginning_a_list_and_publishing_the_full_is_repai
     log.held = False
     later = log.commit(_T, None)
     await folds.start(l3, log, changes=log, version=6)
+    await folds.wait()  # the list round runs right after the start is answered
     adopted = await delta_list_position(log, tmp_path, _T, held_token, workers=workers)
     assert adopted.position is not None
     on = await _at(log, tmp_path, workers, adopted.position, later)
