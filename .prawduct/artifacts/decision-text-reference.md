@@ -1,7 +1,7 @@
 ---
 artifact: decision
 scope: cross-stack text reference (3tears evals, Discodon, Hearsay)
-status: proposed
+status: decided (owner, 2026-12-11: "Yes to all")
 date: 2026-12-11
 inputs: Discodon develop 5fe37322b (code read, no data); Hearsay main 61e6ec65 (v0.28.25, contract 1.43)
 ---

@@ -456,3 +456,10 @@ JSON records with Hearsay, and also whether Hearsay returns a reference that is 
 text; (2) the human claim read records each verdict against the claim, the document's hash and the span ("yes yes
 yes"), so the same human judgements can later score Hearsay's matches as well as the grader. Not built now: a matcher
 hook in the engine.
+
+**2026-12-11 (text references across the stack).** On the decision record `.prawduct/artifacts/decision-text-reference.md`
+(Discodon's and Hearsay's critiques folded in), the owner said "Yes to all": (1) documents are named by the SHA-256 of
+their exact UTF-8 text, positions are code points, a shown text is a verifiable text map onto its source (spans read
+through a named decoder, plus joiners from a versioned rule), and transforms belong to whoever applies them; (2) for a
+JSON source the raw body is canonical and a render maps onto it; (3) Discodon's host work comes first, 3tears accepts
+the map after `.14`, and the eval join waits on #3727.
