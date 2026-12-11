@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, nats: the file sets' lasting state moves out of the leases bucket into `pod-state` (expand step)
+
+**Changed**. A cut's landed note, a set's position and a failed cut's record never lapse, and they sat in the
+platform's shared `leases` bucket (1 MiB, `discard: new`): on cobalt dev one report set kept about 480 KB there, two
+filled it, and every new lease create was refused (the owner's ruling, 2026-12-11: nothing may crowd out a lease).
+`KVLease.state_bucket()` answers the bucket that state lives in, decided once at its first call and said in one log
+line: for a lease on the shared `leases` bucket opened through its client, `{ns}-pod-state` (`POD_STATE_BUCKET`, which
+the hub declares and bounds), read through to `leases` (`coordination.pod_state.PodStateBucket`: writes land in
+`pod-state` only; a key found there is one get; a key found only in `leases` is carried into `pod-state` once; a failed
+record cleared goes from both). Where the hub does not declare or grant `pod-state` yet, the lease's own bucket, as
+before, for that lease's life. `LandedCuts` keeps its notes there, and `LandedFollow` watches the notes in both buckets
+while pods move over (`pod_state.state_buckets`), so it hears an old pod's note and a new pod's.
+`subject_permissions`: a tool pod is granted `{ns}-pod-state` on its own keys, as it is `{ns}-leases`; the hub holds
+the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). `landed_cuts.NIGHT_SET_GROUP_BYTES` is now what a
+night group holds in `pod-state`: 251,904 (its longer subject, 3 bytes a key more than in `leases`). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
+`await lease.bucket()`; the first call decides (`LandedFollow.run` makes it as the follow starts). Old pods keep working: nothing they read is removed. The
+contract step (no fallback read, `pod-state` required at start, the old keys purged from `leases`) comes once every
+pod runs this.
+
 ### core: a file set's position that outlived its files is replaced once the cuts' first files land
 
 **Fixed**. A data reset empties the delta-files volume: a loading set's files and the changed-key lists go, and the

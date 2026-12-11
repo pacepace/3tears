@@ -159,9 +159,10 @@ _STATES: Final = (
     "PA RI SC SD TN TX UT VA VT WA WI WV WY"
 ).split()
 _WITH_NATIONAL: Final = 4
-#: a pod's owner scope, as the hub composes it (``tool_pod-<32 hex>``), and the shared bucket's name (``<ns>-leases``)
+#: a pod's owner scope, as the hub composes it (``tool_pod-<32 hex>``), and the shared bucket's name the notes and
+#: positions are kept in (``<ns>-pod-state``, apart from the leases since 2026-12-11)
 _POD_SCOPE: Final = "tool_pod-" + "0123456789abcdef" * 2
-_LEASES_BUCKET: Final = "aibots-leases"
+_STATE_BUCKET: Final = "aibots-pod-state"
 #: each set's source tables, as its position names them
 _TABLES: Final = tuple(f"{name}_table" for name in ("results", "races", "candidates", "units", "calls", "estimates"))
 #: the compare-and-set header every note and position write carries (create expects revision 0, a raise the note's
@@ -175,13 +176,13 @@ def _group_sets() -> tuple[str, ...]:
     return tuple(f"{_CATEGORY}/{_REPORT_SET}/{report}" for report in reports)
 
 
-async def test_a_night_size_group_of_sets_notes_and_positions_hold_the_bytes_the_leases_bucket_is_sized_by() -> None:
-    """Flips if a landed note or a set's position grows, or the group's count of keys moves: the shared leases bucket
-    (memory, a hard cap, discard new: full, every new lease is refused) is sized as groups x ``NIGHT_SET_GROUP_BYTES``
-    plus the leases and beats, and a note is never removed (it lives as long as the bucket). Every key and value is the
+async def test_a_night_size_group_of_sets_notes_and_positions_hold_the_bytes_the_pod_state_bucket_is_sized_by() -> None:
+    """Flips if a landed note or a set's position grows, or the group's count of keys moves: the shared pod-state bucket
+    (memory, a hard cap, discard new: full, every new note or position is refused) is sized as groups x
+    ``NIGHT_SET_GROUP_BYTES``, and a note is never removed (it lives as long as the bucket). Every key and value is the
     code's own: ``LandedCuts.announce`` writes each note at an epoch as the reports product's versions are, and each set's
     position is the one ``cut_updates.name_failed_cuts`` stores, at a copy incarnation and position of night size."""
-    bucket = await FakeNatsClient().kv_bucket(name=_LEASES_BUCKET)
+    bucket = await FakeNatsClient().kv_bucket(name=_STATE_BUCKET)
     lease = KVLease(None, bucket=cast(KvBucketLike, bucket), pod_id="pod-a", key_scope=_POD_SCOPE)
     notes = LandedCuts(lease)
     version = restore_floor(1_797_033_600_000)  # an epoch on the night: 17 digits
@@ -210,6 +211,6 @@ async def test_a_night_size_group_of_sets_notes_and_positions_hold_the_bytes_the
     print(f"a night group: {messages} keys, {held} bytes, {held / messages:.0f} a key")
     assert (len(sets), messages) == (21, 1_075 + 21), "the group's shape is not the night's"
     assert held <= NIGHT_SET_GROUP_BYTES < held + 1024, (
-        f"a night group holds {held} bytes in the leases bucket; NIGHT_SET_GROUP_BYTES says {NIGHT_SET_GROUP_BYTES}: "
+        f"a night group holds {held} bytes in the pod-state bucket; NIGHT_SET_GROUP_BYTES says {NIGHT_SET_GROUP_BYTES}: "
         "a note or a position changed size, so the bucket's cap and this constant are set again from the new figure"
     )

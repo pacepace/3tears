@@ -7,18 +7,22 @@ nothing told it when a holder failed or died, so it learned only at its own next
 (the owner's decision of 2026-12-08: announce on the change-broadcast system, watch the claim, all of it in 3tears on its
 existing key-watch, lease and claim parts, nothing in the consumer).
 
-**The note** (:class:`LandedCuts`): one in-memory NATS key per cut, beside its claim under the same lease's grant
-(:meth:`~threetears.core.coordination.KVLease.stored_key`; ``<prefix>.<set segments>.<cut>``), holding the version the cut's listing
+**The note** (:class:`LandedCuts`): one in-memory NATS key per cut, under the claim's lease's owner scope
+(:meth:`~threetears.core.coordination.KVLease.stored_key`; ``<prefix>.<set segments>.<cut>``) in the bucket the lease
+keeps its lasting state in (:meth:`~threetears.core.coordination.KVLease.state_bucket`: the platform's ``pod-state``,
+apart from the leases since 2026-12-11 so the notes cannot crowd a lease out), holding the version the cut's listing
 names. It only rises: :meth:`LandedCuts.announce` raises it by compare-and-set, never lowers it, and a lost race to a
 higher value is success. ``CutClaims(..., landed=)`` announces under the lease, after the listing is read again and
 confirms the advance (``Outcome.ADVANCED``) and before the lease is released, so a replica that hears the claim end has
 already been pushed the note; and repairs it on ``Outcome.CURRENT`` (the holder that listed the version died before it
 announced, or NATS lost the note), from the listing it read under the lease. A note is a key and an int: no TTL (it
-lives as long as the bucket; a lost one is put back by the next claim of the cut that finds it current).
+lives as long as the bucket; a lost one is put back by the next claim of the cut that finds it current). While old and
+new pods run side by side a note is read from ``pod-state`` first, then from ``leases`` (``pod_state.PodStateBucket``).
 
 **The follow** (:class:`LandedFollow`): one object a replica runs over the sets it holds, named by the leading
-segments their names share (one set's name is the one-set case), over two prefix watches in the leases bucket
-(``NatsKvBucket.watch_prefix``: the sets' landed notes, and the sets' claims), however many sets: a cut's keys carry its
+segments their names share (one set's name is the one-set case), over prefix watches (``NatsKvBucket.watch_prefix``:
+the sets' claims in the leases bucket, and the sets' landed notes in the state bucket, both the pod-state and the
+leases bucket while pods move over: :mod:`~threetears.core.coordination.pod_state`), however many sets: a cut's keys carry its
 set's segments, so the set is read back from each key and every callback is given the full ``CutKey``. WHY one over
 many: a consumer with one set a report (30 or more a replica) ran two watches a set. It calls the consumer back:
 
@@ -79,6 +83,7 @@ from threetears.core.collections.cut_claims import (
     reaches,
 )
 from threetears.core.coordination.lease import LeaseHolding
+from threetears.core.coordination.pod_state import state_buckets
 from threetears.core.frozen_state import hashed_map, with_entry, without_entry
 from threetears.nats.errors import KvConfigMismatch
 from threetears.nats.kv_watch import KvKeyUpdate, KvPrefixWatching
@@ -99,27 +104,30 @@ __all__ = [
 
 log = get_logger(__name__)
 
-#: the landed notes' keys' leading token, so a note is never a lease's key in the shared leases bucket it sits in
+#: the landed notes' keys' leading token, so a note is never another key of the bucket it sits in (``pod-state``, or the
+#: shared leases bucket where a pod has no ``pod-state``)
 _LANDED_PREFIX: Final = "file-set-landed"
 
-#: what one night-size group of sets' landed notes and set positions hold in the shared leases bucket, as the NATS
-#: server's memory store counts a message (subject + headers + value + 16 bytes), so the bucket's cap is set from a
-#: number the code proves: groups held at once x this + the leases and beats. A group is the sets one consumer run
+#: what one night-size group of sets' landed notes and set positions hold in the ``pod-state`` bucket (apart from the
+#: leases since 2026-12-11: ``threetears.core.coordination.pod_state``), as the NATS server's memory store counts a
+#: message (subject + headers + value + 16 bytes), so the bucket's cap is set from a number the code proves: groups
+#: held at once x this, with the failed records' few keys. A group is the sets one consumer run
 #: writes together: on cobalt dev, the reports product's report set, 21 sets (15 reports, 6 with their internal twin)
 #: of 1,075 cuts. The arithmetic, at that shape:
 #:
-#: - a note, 1,075 of them, 235,155 bytes (about 219 each): the subject ``$KV.aibots-leases.`` + the stored key
+#: - a note, 1,075 of them, 238,380 bytes (about 222 each): the subject ``$KV.aibots-pod-state.`` + the stored key
 #:   ``tool_pod-<32 hex>.file-set-landed.<category>.<set>.<report>[.internal].<state>`` (about 126), the version as
 #:   decimal text (an epoch, 17), the compare-and-set header its write carries (``Nats-Expected-Last-Subject-Sequence``
 #:   at a 10-digit revision, 61) and the store's 16;
-#: - a set's position, 21 of them, 13,078 bytes (about 623 each): six tables' ``<incarnation>:<count>@<place>`` and
+#: - a set's position, 21 of them, 13,141 bytes (about 626 each): six tables' ``<incarnation>:<count>@<place>`` and
 #:   the ``#named`` mark, with the same header and overhead;
-#: - 248,233 bytes in all, rounded up to the next KiB here.
+#: - 251,521 bytes in all, rounded up to the next KiB here (in the leases bucket's shorter subject, 3 bytes a key
+#:   less: 248,233).
 #:
 #: Neither is ever removed (a note lives as long as the bucket). ``test_landed_cuts``' size test builds the group from
 #: the code's own keys and encoders and asserts the sum sits in the KiB under this, so a note made one byte bigger
 #: (1,075 bytes a group) fails it, and so does a smaller one until this is lowered to match
-NIGHT_SET_GROUP_BYTES: Final = 248_832
+NIGHT_SET_GROUP_BYTES: Final = 251_904
 
 #: how many times an announcement writes again after a compare-and-set lost to another writer: each loss is another
 #: writer's note, read again, and one at or past this version ends it; a second try nearly always lands
@@ -166,11 +174,12 @@ class _LandedNoteContendedError(RuntimeError):
 
 
 class LandedCuts:
-    """the cuts' landed notes, beside their claims: in the bucket of the lease the claims are held under, under the same
-    owner scope, so the pod's grant on the bucket admits them and a replica watching the set watches one bucket.
+    """the cuts' landed notes, beside their claims: under the owner scope of the lease the claims are held under, in the
+    bucket that lease keeps its lasting state in (:meth:`~threetears.core.coordination.KVLease.state_bucket`), so the
+    pod's grant admits them.
 
-    :param lease: the lease the cuts' claims are held under (``CutClaims``'s); its bucket and owner scope are the
-        notes' (:meth:`~threetears.core.coordination.KVLease.stored_key`)
+    :param lease: the lease the cuts' claims are held under (``CutClaims``'s); its owner scope and its state bucket
+        are the notes' (:meth:`~threetears.core.coordination.KVLease.stored_key`)
     :ptype lease: KVLease
     :param prefix: the notes' keys' leading token (``_LANDED_PREFIX``)
     :ptype prefix: str
@@ -182,7 +191,7 @@ class LandedCuts:
 
     @property
     def lease(self) -> KVLease:
-        """the lease whose bucket and owner scope the notes live under.
+        """the lease whose owner scope and state bucket the notes live under.
 
         :return: the lease
         :rtype: KVLease
@@ -223,7 +232,7 @@ class LandedCuts:
         """
         if version < 0:
             raise ValueError(f"a landed version is never negative, got {version}")
-        bucket = await self._lease.bucket()
+        bucket = await self._lease.state_bucket()
         key = self.stored_key(cut)
         value = str(version).encode("ascii")
         for _ in range(_ANNOUNCE_TRIES):
@@ -252,7 +261,7 @@ class LandedCuts:
         :return: the version, or None when the cut has no note (or its value is no version)
         :rtype: int | None
         """
-        bucket = await self._lease.bucket()
+        bucket = await self._lease.state_bucket()
         entry = await bucket.get_entry(key=self.stored_key(cut))
         return None if entry is None else _version_of(entry[0])
 
@@ -352,7 +361,10 @@ class LandedFollow:
         self._busy: frozenset[CutKey] = frozenset()
         self._recheck: frozenset[CutKey] = frozenset()
         self._tasks: frozenset[asyncio.Task[None]] = frozenset()
+        # the watches that have replayed every key's latest since the follow started, by label (``_CLAIMS`` and one
+        # per bucket the notes are watched in), and every label the follow runs
         self._caught_up: frozenset[str] = frozenset()
+        self._watches: frozenset[str] = frozenset({_CLAIMS, _notes_label(0)})
         self._running = False
         # hooked at construction, not in run(), so a skip pushed before run() is recorded (settled at the catch-up)
         self._unhook = claims.on_outcome(self._claimed)
@@ -393,11 +405,12 @@ class LandedFollow:
         :return: True once caught up
         :rtype: bool
         """
-        return self._caught_up == {self._claim_prefix, self._note_prefix}
+        return self._caught_up == self._watches
 
     async def run(self) -> None:
-        """follow the sets until cancelled: both watches, each resumed on the client's reconnect when it stops with the
-        connection lost (the module says how). An ended ``run()`` is a fault: the consumer fails loudly.
+        """follow the sets until cancelled: every watch (the claims, and the notes in each bucket the state is kept
+        in), each resumed on the client's reconnect when it stops with the connection lost (the module says how). An
+        ended ``run()`` is a fault: the consumer fails loudly.
 
         :return: nothing; it ends only when cancelled, or raises
         :rtype: None
@@ -407,14 +420,21 @@ class LandedFollow:
         :raises Exception: what a watch raised while the connection lived (a refused grant, a closed client): no
             reconnect mends it
         """
-        claims = await self._watching(self._claims.lease)
-        notes = await self._watching(self._notes.lease)
+        claims = await self._watching(self._claims.lease, await self._claims.lease.bucket())
+        # the notes in every bucket they are kept in: the pod-state bucket, and the leases bucket an old pod still
+        # writes them to while pods move over (``pod_state.state_buckets``); one bucket otherwise
+        notes = [
+            await self._watching(self._notes.lease, bucket)
+            for bucket in state_buckets(await self._notes.lease.state_bucket())
+        ]
         await self._markers_on(claims, self._claims.lease)
+        self._watches = frozenset({_CLAIMS, *(_notes_label(at) for at in range(len(notes)))})
         self._running = True
         try:
             async with asyncio.TaskGroup() as group:
-                group.create_task(self._follow(notes, self._note_prefix, self._on_note))
-                group.create_task(self._follow(claims, self._claim_prefix, self._on_claim))
+                for at, bucket in enumerate(notes):
+                    group.create_task(self._follow(bucket, self._note_prefix, self._on_note, _notes_label(at)))
+                group.create_task(self._follow(claims, self._claim_prefix, self._on_claim, _CLAIMS))
         except ExceptionGroup as ended:
             # one watch's fault ends both; raised as itself, so the caller sees the watch's error, not a group
             raise ended.exceptions[0] from None
@@ -427,8 +447,7 @@ class LandedFollow:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
-    async def _watching(lease: KVLease) -> KvPrefixWatching:
-        bucket = await lease.bucket()
+    async def _watching(lease: KVLease, bucket: object) -> KvPrefixWatching:
         if not isinstance(bucket, KvPrefixWatching):
             raise TypeError(
                 f"the leases bucket {lease.bucket_name!r} cannot watch a prefix ({type(bucket).__name__} has no "
@@ -453,7 +472,11 @@ class LandedFollow:
             )
 
     async def _follow(
-        self, bucket: KvPrefixWatching, prefix: str, heard: Callable[[CutKey, KvKeyUpdate], Awaitable[None]]
+        self,
+        bucket: KvPrefixWatching,
+        prefix: str,
+        heard: Callable[[CutKey, KvKeyUpdate], Awaitable[None]],
+        label: str,
     ) -> None:
         """one watch for as long as the follow runs. A watch that fails (or ends) while the connection is lost is
         started again when the client reconnects; any other failure is raised, ending :meth:`run`. After a start, a cut
@@ -471,10 +494,10 @@ class LandedFollow:
                     async for update in watch:
                         if update is None:
                             if replayed is not None:
-                                await self._gone_unseen(prefix, replayed, heard)
+                                await self._gone_unseen(label, replayed, heard)
                                 replayed = None
-                            self._caught_up = self._caught_up | {prefix}
-                            if prefix == self._claim_prefix:
+                            self._caught_up = self._caught_up | {label}
+                            if label == _CLAIMS:
                                 self._skips_unseen()
                             continue
                         cut = _cut_of(update.key, prefix, self._segments)
@@ -488,24 +511,24 @@ class LandedFollow:
             # prawduct:allow prawduct/broad-except -- a watch that fails with the connection lost resumes on the
             # reconnect; any other failure is raised, ending run()
             except Exception as exc:  # noqa: BLE001
-                self._caught_up = self._caught_up - {prefix}
+                self._caught_up = self._caught_up - {label}
                 if reconnect is None or not _resumable(bucket, reconnect):
                     raise
                 contain(exc, log=log, what=_RESUMING, extra={"sets": self._sets, "prefix": prefix})
                 await asyncio.wait({reconnect})
                 continue
             # the watch ended on its own, which a prefix watch never does while its connection lives
-            self._caught_up = self._caught_up - {prefix}
+            self._caught_up = self._caught_up - {label}
             if reconnect is None or not _resumable(bucket, reconnect):
                 raise RuntimeError(f"landed follow: the watch of {prefix!r} ended while its connection lives")
             log.warning(_RESUMING, extra={"extra_data": {"sets": self._sets, "prefix": prefix}})
             await asyncio.wait({reconnect})
 
     async def _gone_unseen(
-        self, prefix: str, replayed: set[CutKey], heard: Callable[[CutKey, KvKeyUpdate], Awaitable[None]]
+        self, label: str, replayed: set[CutKey], heard: Callable[[CutKey, KvKeyUpdate], Awaitable[None]]
     ) -> None:
         """a restarted watch caught up: each claim seen held before and not replayed went while it was down."""
-        if prefix != self._claim_prefix:
+        if label != _CLAIMS:
             return
         for cut in sorted(set(self._seen) - replayed, key=_order):
             if self._seen[cut] is not None:
@@ -676,6 +699,16 @@ class LandedFollow:
         bucket = await self._claims.lease.bucket()
         key = self._claims.lease.stored_key(cut_lease_key(cut, self._claims.key_prefix))
         return await bucket.get_entry(key=key) is None
+
+
+#: the claims watch's label (``LandedFollow._caught_up``)
+_CLAIMS: Final = "claims"
+
+
+def _notes_label(at: int) -> str:
+    """the label of the notes watch in the ``at``-th bucket the notes are kept in (0: the pod-state bucket, or the one
+    bucket; 1: the leases bucket while pods move over)."""
+    return f"notes-{at}"
 
 
 #: what the follow logs when a watch stopped with the connection lost

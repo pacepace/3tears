@@ -75,6 +75,7 @@ def _sizing_failures(name: str) -> float:
     ("stream", "kind"),
     [
         ("KV_aibots-leases", "leases"),
+        ("KV_aibots-pod-state", "pod-state"),
         ("KV_aibots-collections", "collections"),
         ("aibots-audit", "audit"),
         ("aibots-tools-results", "tools-results"),
@@ -97,6 +98,7 @@ def test_a_streams_kind_is_its_name_without_prefix_namespace_or_pod_scope(stream
 _3TEARS_KINDS = (
     "collections",
     "leases",
+    "pod-state",
     "epochs",
     "epoch-changes",
     "data-versions",
