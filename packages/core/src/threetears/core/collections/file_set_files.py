@@ -166,6 +166,20 @@ reads and a writer from before carries on unchanged in the chain it copies; such
 and are read once by the next writer that knows it (so the same definition across a code rollout rebuilds nothing,
 while an older definition's delta in the chain makes the next new writer ask for the cut whole).
 
+**A file's key is part of its definition** (the owner's ruling, 2026-12-11 06:06Z: a change to a file's key, reordered
+or a key column gained, is a definition change, rebuilt whole like a column change; before it the cut was refused
+loudly and stayed stale until a person acted). The digest an entry records holds the table's key columns, in key
+order, with its columns (:func:`_definition_digest`), so a cut whose declared key changed is unfit as one whose
+columns changed is, and takes the same road: refused before anything is saved, rebuilt whole by the caller, its old
+files served until the new full lands. **Its form is versioned**: a keyed digest starts :data:`_KEYED_FORM`; a digest
+without it is the columns-only form recorded before (16 hex characters) and is compared in that form
+(:func:`_fits`), against the declared columns alone. Why: every entry listed before this carries the columns-only
+form, and comparing it in the keyed one would rebuild every cut of every set at the first version after the roll for
+no change of definition. Such an entry says nothing of its key, so a key changed in the same roll as this code is not
+seen on a file written before it (its columns still are); every file written after records its key. An entry with no
+definition recorded at all is read from its streams, which hold no key either, and is recorded in the columns-only
+form likewise.
+
 **A full at a version already listed is a full of it, or refused.** A full asked at a version whose record is listed
 is answered with that record (found) only when the record is a full job's (it wrote that version's full alone) under the same definition (a
 retried write, or another replica's full of the version, whose positions the answer says and a claim judges);
@@ -268,9 +282,15 @@ _START_KEY: Final = "start"
 #: the key they carry the source positions the file (or version) reaches under, the same shape; absent likewise
 _REACHED_KEY: Final = "reached"
 #: the key a file's entry carries the definition it was written under: table -> a digest of the table's declared
-#: columns, names and types in order (:func:`_columns_digest`), for every table the file holds (a full: every table
-#: the set declared; a delta or bundle: the tables it changes). The module's "A file's definition, recorded"
+#: columns, names and types in order, and its key columns in key order (:func:`_definition_digest`; an entry from
+#: before the key was recorded holds the columns-only form, :func:`_columns_digest`), for every table the file holds
+#: (a full: every table the set declared; a delta or bundle: the tables it changes). The module's "A file's
+#: definition, recorded" and "A file's key is part of its definition"
 _DEFINED_KEY: Final = "defined"
+#: what a digest holding the key starts with (:func:`_definition_digest`): its form, so a record from before the key
+#: was recorded (no prefix, the columns-only form) is compared in its own form (:func:`_fits`). A later change of what
+#: the digest holds takes the next form's prefix and compares this one's as this one
+_KEYED_FORM: Final = "k1:"
 #: hex characters of a table's columns digest kept: 64 bits. Why: it tells one definition from the next of the same
 #: table, never from an adversary's, so a collision needs two declarations of one table 2**32 deploys apart; at about
 #: 30 bytes a table an entry it keeps ``live.json`` (every reader's fetch) small: a 10-table full adds about 300 bytes
@@ -569,11 +589,39 @@ def _columns_digest(schema: Any) -> str:
     return hashlib.sha256(json.dumps(columns, separators=(",", ":")).encode()).hexdigest()[:_DIGEST_HEX]
 
 
-class _Rule:
-    """one table's declaration, in the worker: its schemas, how it merges, and its columns' digest
-    (:func:`_columns_digest`)."""
+def _definition_digest(schema: Any, key: Sequence[str]) -> str:
+    """a table's definition as a file's entry records it now (:data:`_DEFINED_KEY`): :data:`_KEYED_FORM`, then a digest
+    of its columns as :func:`_columns_digest` takes them and of its key columns in key order. A reordered key, or one
+    that gained a column, is another definition (the module's "A file's key is part of its definition"). Blocking, a
+    few microseconds a table.
 
-    __slots__ = ("delta_schema", "digest", "full_schema", "key", "kind", "name", "order")
+    :param schema: the table's declared columns
+    :ptype schema: pyarrow.Schema
+    :param key: the table's key columns, in key order
+    :ptype key: Sequence[str]
+    :return: the digest, :data:`_KEYED_FORM` and :data:`_DIGEST_HEX` hex characters
+    :rtype: str
+    """
+    columns = [[field.name, str(field.type)] for field in schema if field.name != DELETED_COLUMN]
+    held = json.dumps({"columns": columns, "key": list(key)}, separators=(",", ":"), sort_keys=True)
+    return _KEYED_FORM + hashlib.sha256(held.encode()).hexdigest()[:_DIGEST_HEX]
+
+
+def _fits(recorded: str, rule: Any) -> bool:
+    """whether a digest an entry records is the declared one, compared in the form it was recorded in: a keyed digest
+    (:data:`_KEYED_FORM`) against the declared columns and key, a columns-only one (recorded before the key was, or read
+    from a file's streams) against the declared columns alone (the module's "A file's key is part of its
+    definition"). Memory only."""
+    wanted = rule.digest if recorded.startswith(_KEYED_FORM) else rule.columns_digest
+    return bool(recorded == wanted)
+
+
+class _Rule:
+    """one table's declaration, in the worker: its schemas, how it merges, its definition's digest as an entry records
+    it now (:func:`_definition_digest`) and its columns' alone, which a record from before the key was recorded is
+    compared with (:func:`_fits`)."""
+
+    __slots__ = ("columns_digest", "delta_schema", "digest", "full_schema", "key", "kind", "name", "order")
 
     def __init__(self, plan: TablePlan) -> None:
         name, key, kind, order, schema_bytes = plan
@@ -589,7 +637,8 @@ class _Rule:
         self.delta_schema = pa.schema(
             [*fields, pa.field(DELETED_COLUMN, pa.bool_(), nullable=False)], metadata={_TABLE_METADATA: name}
         )
-        self.digest = _columns_digest(declared)
+        self.digest = _definition_digest(declared, self.key)
+        self.columns_digest = _columns_digest(declared)
 
 
 def _rules(plans: Sequence[TablePlan]) -> dict[str, _Rule]:
@@ -1457,7 +1506,7 @@ def _same_full(
         # entry but its full is a version's, never this full job's, whatever full it carries
         why = "the version listed was written by a version's changes, not a full"
     elif _DEFINED_KEY in fulls[0] and any(
-        fulls[0][_DEFINED_KEY].get(name) != rule.digest for name, rule in rules.items()
+        not _fits(fulls[0][_DEFINED_KEY].get(name, ""), rule) for name, rule in rules.items()
     ):
         why = "the listed full was written under another definition"
     if why is not None:
@@ -1554,7 +1603,7 @@ def _merged_full(
 
 def _defined(entry: dict[str, Any], rules: Mapping[str, Any], tables: Iterable[str]) -> dict[str, Any]:
     """``entry`` (a file just saved) with the definition it was written under: each of ``tables``' declared columns'
-    digest (:data:`_DEFINED_KEY`), in the same JSON the entry is listed in."""
+    and key's digest (:data:`_DEFINED_KEY`, :func:`_definition_digest`), in the same JSON the entry is listed in."""
     entry[_DEFINED_KEY] = {name: rules[name].digest for name in sorted(tables)}
     return entry
 
@@ -1562,7 +1611,8 @@ def _defined(entry: dict[str, Any], rules: Mapping[str, Any], tables: Iterable[s
 def _streams_defined(path: Path) -> dict[str, str]:
     """the definition a file was written under, read from its own streams' schemas: each table's rows stream's columns
     digest (:func:`_columns_digest`; a cleared prefix's stream says nothing of the columns). For an entry listed before
-    the definition was recorded alone (:func:`_fitted`). Blocking: the file memory-mapped and its streams walked, no
+    the definition was recorded alone (:func:`_fitted`). A stream says nothing of its table's key, so the answer is the
+    columns-only form, compared as such (:func:`_fits`). Blocking: the file memory-mapped and its streams walked, no
     column decoded (uncompressed IPC reads zero-copy)."""
     return {name: _columns_digest(rows.schema) for name, clears, rows in _streams_in(path) if clears is None}
 
@@ -1571,8 +1621,9 @@ def _fitted(
     directory: Path, files: Sequence[Mapping[str, Any]], rules: Mapping[str, Any]
 ) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
     """the live chain as the next version lists it, each file's definition recorded, and every way it does not fit
-    the declared one (empty when it fits): a table the file holds that the set declares with other columns; for the
-    full, a table the set declares that it does not hold. A table the file holds and the set no longer declares does
+    the declared one (empty when it fits): a table the file holds that the set declares with other columns or another
+    key (each record compared in its own form, :func:`_fits`); for the full, a table the set declares that it does not
+    hold. A table the file holds and the set no longer declares does
     not unfit it (a caller's narrower spec writes deltas of the tables it declares, as ever).
 
     **Costs nothing for a chain written under this code** (the owner's ruling: by the cut's own listing, no whole-table
@@ -1595,9 +1646,9 @@ def _fitted(
             defined = _streams_defined(directory / entry["name"])
             entry[_DEFINED_KEY] = defined
         unfit += [
-            f"{entry['name']}: {name} was written with other columns"
+            f"{entry['name']}: {name} was written with other columns or another key"
             for name, digest in sorted(defined.items())
-            if name in rules and digest != rules[name].digest
+            if name in rules and not _fits(digest, rules[name])
         ]
         if entry["kind"] == "full":
             unfit += [f"{entry['name']}: holds no {name}" for name in sorted(rules) if name not in defined]
@@ -2035,8 +2086,8 @@ class VersionOvertakenError(PicklesWhole, ValueError):
 
 class FileSetRedefinedError(PicklesWhole, RuntimeError):
     """a version's write refused because the cut's live files were written under another definition than the one
-    offered: a table the set declares now with other columns, or one its full does not hold (the module's "A file's
-    definition, recorded"). Nothing is written, no delta included, so nothing is left unlisted; the live files stay
+    offered: a table the set declares now with other columns or another key, or one its full does not hold (the
+    module's "A file's definition, recorded" and "A file's key is part of its definition"). Nothing is written, no delta included, so nothing is left unlisted; the live files stay
     served as they are (stale, never missing) until the caller writes the cut whole, at a version above the live one
     (``cut_updates.Wrote.REDEFINED`` says so to a caller of the cut updates).
 

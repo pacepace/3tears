@@ -3656,3 +3656,53 @@ async def test_a_settle_that_makes_no_position_says_which_reason_holds_and_names
     assert lines["VA"].getMessage().endswith("no cut's listing was read"), lines["VA"].getMessage()
     for line in lines.values():
         assert sorted(getattr(line, "extra_data", {}).get("unplaced_tables", ())) == sorted(SOURCES), line
+
+
+# -- a file's key changed under existing files (the owner's ruling, 2026-12-11 06:06Z: a definition change) ------------
+
+
+def _rekeyed(cut: str) -> FileSetSpec:
+    """the cut as an older definition declared it: its results table keyed in the other order (the definition then
+    reordered the key)."""
+    spec = _spec(cut)
+    results = spec.tables[RESULTS_TABLE]
+    return replace(spec, tables={**spec.tables, RESULTS_TABLE: replace(results, key=tuple(reversed(results.key)))})
+
+
+async def test_a_cut_whose_files_were_keyed_otherwise_is_answered_whole_with_nothing_written(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a named cut whose full was written under another key (the same columns) is refused, failed, or written
+    a delta keyed the new way onto that full, or lets the set's position pass it before its whole rewrite lands: VA
+    (keyed the old way) is answered ``Wrote.REDEFINED`` with nothing under its deltas and no failed record, as a cut
+    whose columns changed is; S07 (keyed as the definition is now) writes its change; one cut's key, one cut rebuilt.
+    Once VA's full is written whole under the new key, the next pass moves the set."""
+    writer = volume.writer()
+    await _full(writer, _rekeyed("VA"), night_parts["VA"], volume.start)
+    await _full(writer, _spec("S07"), night_parts["S07"], volume.start)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    by_cut = _by_cut(done)
+    va, s07 = by_cut["VA"].write, by_cut["S07"].write
+    assert va is not None and s07 is not None
+    assert va.wrote is Wrote.REDEFINED, va.wrote
+    assert _files(volume, "VA", "d") == [] and _files(volume, "VA", "md") == [], "a delta was saved for VA"
+    assert by_cut["VA"].failed is None, "a key change was recorded as a failed build"
+    assert s07.wrote is Wrote.WRITTEN and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert not done.advanced and await _stored(positions) == dict(volume.start), "the set passed VA before its full"
+    live = await volume.writer().live(_SET, "VA")
+    assert live is not None and [entry["name"] for entry in live["files"]] == ["full/0-0.arrow"], "VA's files went"
+    assert va.reached is not None
+    spec = _spec("VA")
+    await volume.writer().write_full(
+        spec, 1, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=va.reached
+    )
+    after = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert {update.outcome.outcome for update in after.updates} <= {Outcome.CURRENT}
+    assert after.reached is not None and reaches(Recorded(reached=after.reached), _pin(volume))

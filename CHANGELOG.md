@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's key is part of its definition: a cut whose key changed is rebuilt whole
+
+**Changed** (the owner's ruling, 2026-12-11: a change to a file's key, reordered or a key column gained, is a
+definition change, rebuilt whole like a column change; before it nothing in a file's entry said its key, and a version
+keyed the new way was written onto a full keyed the old way). Each entry's `defined` digest now holds the table's key
+columns in key order with its columns, in a versioned form (`k1:` then 16 hex characters). `write_version` refuses a
+cut whose live files were written under another key (`FileSetRedefinedError`, nothing saved) and `cut_updates`
+answers it `Wrote.REDEFINED`, as for a changed column. A digest recorded before this (16 hex characters, no prefix:
+the columns-only form) is compared in its own form, against the declared columns alone, so a roll with an unchanged
+definition rebuilds nothing; such an entry says nothing of its key, so a key changed in the same roll is seen on a
+cut's files written after it, not on those written before.
+
+**Consumers:** nothing to change; a cut answered `Wrote.REDEFINED` is written whole as before. A consumer that copies
+the digest to compare a listing itself (the reports pod's `file_definitions`) compares a `k1:` digest against the
+columns and key and an unprefixed one against the columns alone.
+
 ### core: `read_arrow`, a statement's answer as Arrow from any read that answers so
 
 **Added**. `cache.duckdb.read_arrow(read, sql, params=())` answers `read.execute_arrow(sql, params)`, typed by the
