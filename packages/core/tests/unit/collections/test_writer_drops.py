@@ -9,6 +9,8 @@ is a run's rows of a race (``state, run_id, office_key``); its order value its l
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -47,7 +49,14 @@ from threetears.core.collections.writer_drops import (
     WriterDecision,
     WriterDrops,
 )
-from threetears.core.shared_arrow import Parts, ResultFileTooBigError, SharedArrowPool, SharedArrowStore, read_version
+from threetears.core.shared_arrow import (
+    JobContext,
+    Parts,
+    ResultFileTooBigError,
+    SharedArrowPool,
+    SharedArrowStore,
+    read_version,
+)
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
 
@@ -1251,3 +1260,53 @@ async def test_a_loads_removal_at_its_first_request_applies_before_its_rows_at_i
     assert _units(named) == [("GA", 3, "r")]
     assert named.counts.noted_units == 1 and named.counts.removed_units == 1
     assert writer.noted == ("inc:4", "inc:5")
+
+
+# -- the naming's wait for a worker, timed -----------------------------------------------------------------------------
+
+
+def _held_until_unlocked(context: JobContext, path: str) -> None:
+    """a pool job holding its worker until the test lets go of its exclusive lock on ``path`` (a blocking ``flock``:
+    no clock, no poll)."""
+    with open(path, "rb") as file:
+        fcntl.flock(file, fcntl.LOCK_SH)
+
+
+async def test_naming_drops_says_how_long_it_waited_for_a_worker_and_how_long_its_job_took(
+    world: _World, tmp_path: Path
+) -> None:
+    """Flips if :class:`DropCounts` does not time the naming: its wait for a worker of the pool (the pool's one worker
+    held by another job, let go only after the naming asked) at least the span the test held it after the ask, and its
+    job's own seconds in the worker, above 0. Ordering, not a bound: the wait covers the hold however loaded the host.
+    WHY (reports' dev replay, 2026-12-11): the forecast's naming waited 5-34 s an update for a shared worker, counted
+    only, and no number said so."""
+    await world.apply(_rows(_RUN_1))
+    writer = _writer(world, _Head("inc:3"))
+    lock = tmp_path / "held.lock"
+    lock.write_bytes(b"")
+    with open(lock, "rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        holder = asyncio.ensure_future(world.pool.run(_held_until_unlocked, str(lock), read=False))
+        try:
+            # one turn of the loop: the holder asks its turn and is given the pool's one worker
+            await asyncio.sleep(0)
+            with world.at("inc:3") as copy:
+                assert await writer.ready(copy, {"state:GA"}) == {"state:GA"}
+                asked = time.monotonic()
+                naming = asyncio.ensure_future(writer.name(_rows(_RUN_2, geo=1), copy))
+                # one turn: the naming asks its turn (nothing in name awaits before the pool's run) and waits for it
+                await asyncio.sleep(0)
+                assert world.pool.waiting["background"] == 1, "the naming waits behind the held worker"
+                released = time.monotonic()
+                fcntl.flock(held, fcntl.LOCK_UN)
+                named = await naming
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            await holder
+    assert _units(named) == [("GA", 1, "r")]
+    assert named.counts.waited_seconds >= released - asked > 0
+    assert named.counts.job_seconds > 0
+    # a naming with the worker free is timed too
+    with world.at("inc:3") as copy:
+        free = await writer.name(_rows(_RUN_3, geo=5), copy)
+    assert free.counts.job_seconds > 0
