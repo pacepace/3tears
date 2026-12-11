@@ -17,8 +17,10 @@ definition it was written under (`defined`: per table a 16-hex digest of its dec
 were written under another definition before saving anything (`FileSetRedefinedError`); `cut_updates` answers such a
 cut `Wrote.REDEFINED` (held like `Wrote.RESET`), as it does a cut whose listing records no position for a table of
 the pass. `settle_set` and `update_set` name the cuts whose listing lacks a table of the set
-(`SetSettled.unpositioned`, `SetUpdate.unpositioned`, `file_set_position_unpositioned_total`) with their own log
-line, no longer "a cut of the set has no file yet". `write_full` at a version already listed by a version's changes (a
+(`SetSettled.unpositioned`, `SetUpdate.unpositioned`, `file_set_position_unpositioned_total`) and a settle that
+makes no position says the reason that holds ("a cut of the set has no file yet", "no cut's listing was read", or "no
+listing records a position for every source table") with `unplaced_tables` in its extra data, where it always said a
+cut had no file; `file_set_position_unsettled_total` counts every such settle. `write_full` at a version already listed by a version's changes (a
 delta's version, its full rebuilt by merge or not) or by a full of another definition raises `VersionListedOtherwiseError` (a
 `VersionOvertakenError`) naming both positions, where it answered the old record as found; a full of the version at
 other positions is still answered found (`already_existed`, its positions the listed ones), as claims judge it. An entry listed before the field is read once from its own

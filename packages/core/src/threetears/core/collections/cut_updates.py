@@ -1104,11 +1104,14 @@ _REDERIVED = counter(
     "re-derived from the cuts' own listings, one live.json read a cut, no data read",
 )
 
-#: settles (:func:`settle_set`, or a pass finding the key absent) that created no position because a cut has no file
+#: settles (:func:`settle_set`, or a pass finding the key absent) that created no position, whatever the reason (the
+#: log line says which: a cut has no file yet, no cut's listing was read, or no listing records a position for every
+#: source table)
 _UNSETTLED = counter(
     "file_set_position_unsettled_total",
-    description="file-set settles that created no set position because a cut of the set has no file yet (rule 1: the "
-    "position is created only once every cut has a file)",
+    description="file-set settles that created no set position: a cut of the set has no file yet (rule 1: the "
+    "position is created only once every cut has a file), no cut's listing was read, or no listing records a "
+    "position for every source table (counted again in file_set_position_unpositioned_total)",
 )
 
 #: settles that created no position because a cut's listing records no position for a table of the set (a table
@@ -1390,26 +1393,31 @@ async def _placed(at: UpdatePass, position: CutPosition) -> tuple[CutPosition, i
     return frozen(placed), count
 
 
-def _unsettled(set_name: str, key: str, unfiled: list[str], unpositioned: list[str], read: int) -> None:
-    """a settle that created no position, counted and said with its true reason: a cut has no file yet (counted
-    ``file_set_position_unsettled_total``), a cut's listing records no position for a table of the set
-    (``file_set_position_unpositioned_total``; written whole by the caller), or no cut of the set has a listing to
-    settle from (every cut left out by a failed record)."""
-    detail = {"set": set_name, "key": key, "unfiled": unfiled, "unpositioned": unpositioned, "listings_read": read}
-    why = "no cut of the set has a listing to settle from"
-    if unfiled or not unpositioned:
-        # counted as it always was: a cut with no file, or no listing to settle from
-        _UNSETTLED.inc()
-    if unfiled:
-        why = "a cut of the set has no file yet"
+def _unsettled(
+    set_name: str, key: str, unfiled: list[str], unpositioned: list[str], read: int, unplaced: list[str]
+) -> None:
+    """a settle that created no position, counted (``file_set_position_unsettled_total``) and said with its true
+    reason, first that holds: a cut of the set has no file yet; no cut's listing was read (every cut left out by a
+    failed record, or none given); no listing records a position for every source table (a table the set gained after
+    its cuts were written; those cuts, ``unpositioned``, are written whole by the caller, and counted again in
+    ``file_set_position_unpositioned_total``). ``unplaced`` names the tables no listing read records."""
+    detail = {
+        "set": set_name,
+        "key": key,
+        "unfiled": unfiled,
+        "unpositioned": unpositioned,
+        "listings_read": read,
+        "unplaced_tables": unplaced,
+    }
+    _UNSETTLED.inc()
     if unpositioned:
         _UNPOSITIONED.inc()
-        why = (
-            "a cut's listing records no position for a table of the set (the set gained it after the cut was "
-            "written); the cut is written whole"
-            if not unfiled
-            else f"{why}, and a cut's listing records no position for a table of the set"
-        )
+    if unfiled:
+        why = "a cut of the set has no file yet"
+    elif not read:
+        why = "no cut's listing was read"
+    else:
+        why = "no listing records a position for every source table"
     log.warning(f"file set: no set position created; {why}", extra={"extra_data": detail})
 
 
@@ -1448,6 +1456,7 @@ async def _settle(
     # cut lacked): such a cut cannot say where it stands for that table, so the lowest over the others would claim
     # "every cut at least this far" for it while it holds none of the table's rows
     unpositioned: list[str] = []
+    partial: list[CutPosition] = []
     read = 0
     for cut in cuts:
         # a cut the set's value names as moved past while failed is left out as a recorded one is, its record unread
@@ -1461,10 +1470,13 @@ async def _settle(
             listed.append(standing.reached)
         else:
             unpositioned.append(cut)
+            partial.append(standing.reached)
     lowest = _lowest(listed, tables, at.wanted)
     filed = frozen(lowest) if listed and len(lowest) == len(tables) else None
     if unfiled or unpositioned or filed is None:
-        _unsettled(set_name, key, unfiled, unpositioned, read)
+        named_any = _lowest([*listed, *partial], tables, at.wanted)
+        unplaced = [table for table in tables if table not in named_any]
+        _unsettled(set_name, key, unfiled, unpositioned, read, unplaced)
         return _Settle(None, revision, False, tuple(unfiled), filed, None, read, 0, tuple(unpositioned))
     made = frozen(_lowest([filed, at.wanted], tables, at.wanted))
     placed = 0

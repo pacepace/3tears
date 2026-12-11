@@ -3359,9 +3359,10 @@ async def test_a_table_the_set_gained_after_its_cuts_were_written_gets_a_positio
     assert settled.position is None and not settled.created
     assert settled.unfiled == (), "a cut with a file was said to have none"
     assert getattr(settled, "unpositioned", None) == cuts, "the cuts to write whole were not named"
-    said = [record.getMessage() for record in caplog.records if "no set position created" in record.getMessage()]
-    assert said and all("has no file yet" not in line for line in said), said
-    assert any("records no position for a table" in line for line in said), said
+    said = [record for record in caplog.records if "no set position created" in record.getMessage()]
+    assert said and all("has no file yet" not in line.getMessage() for line in said), [x.getMessage() for x in said]
+    assert all(line.getMessage().endswith("no listing records a position for every source table") for line in said)
+    assert all(getattr(line, "extra_data", {}).get("unplaced_tables") == [gained] for line in said), "the table named"
     done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
     assert done.start is None and done.unpositioned == cuts and done.updates == ()
     assert await _stored(positions) is None
@@ -3371,3 +3372,39 @@ async def test_a_table_the_set_gained_after_its_cuts_were_written_gets_a_positio
     settled = await _settle(pool, lists, volume, copy, positions, cuts)
     assert settled.created and settled.unpositioned == ()
     assert settled.position is not None and set(settled.position) == set(SOURCES)
+
+
+async def test_a_settle_that_makes_no_position_says_which_reason_holds_and_names_the_tables_no_listing_places(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a settle that makes no position says "a cut of the set has no file yet" when no cut's listing was read
+    at all (every cut left out by its failed record), or names no tables: a cut with no file says that; a set whose
+    only cut is left out says no listing was read; each line names the tables no listing places (here, all of them).
+    The third reason, a table no listing records, is the gained-table test's."""
+    record_failed = _failed("record_failed")
+    await record_failed(
+        cast(KvBucketLike, positions),
+        CutKey(_SET, "VA"),
+        version=1,
+        code=_CODE,
+        pinned=_pin(volume),
+        error="E",
+        prefix=FAILED_CUT_PREFIX,
+    )
+    lines = {}
+    for cut in ("S07", "VA"):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=_cut_updates.__name__):
+            settled = await _settle(pool, lists, volume, copy, positions, (cut,))
+        assert settled.position is None and not settled.created
+        (line,) = [record for record in caplog.records if "no set position created" in record.getMessage()]
+        lines[cut] = line
+    assert lines["S07"].getMessage().endswith("a cut of the set has no file yet"), lines["S07"].getMessage()
+    assert lines["VA"].getMessage().endswith("no cut's listing was read"), lines["VA"].getMessage()
+    for line in lines.values():
+        assert sorted(getattr(line, "extra_data", {}).get("unplaced_tables", ())) == sorted(SOURCES), line
