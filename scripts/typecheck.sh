@@ -41,14 +41,20 @@ source "$REPO_ROOT/scripts/_tool.sh"
 # host bind mount, where mypy's sqlite cache is slow and a worktree's 230 MB cache lands on the host's disk.
 # With no ``--cache-dir`` in the arguments and ``MYPY_CACHE_DIR`` unset, the cache is
 # ``${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of sha1 of its absolute path>``: stable
-# per checkout, distinct between checkouts. An explicit ``--cache-dir`` or ``MYPY_CACHE_DIR`` wins.
+# per checkout, distinct between checkouts. An explicit ``--cache-dir`` or ``MYPY_CACHE_DIR`` wins. When the
+# base directory cannot be created, MYPY_CACHE_DIR stays unset (mypy's own default) with a warning.
 # A checkout whose directory does not exist yet is seeded once with a COPY: a linked worktree from the main
 # worktree's directory, anything else (or when that is missing) from its own legacy ``.mypy_cache``. mypy checks
 # every entry by version, options, size, mtime and content hash, so a copied cache is sound. Never shared live:
-# branches would overwrite each other's entries. The sqlite files are copied with sqlite's backup API, so the
-# copy is consistent while another mypy writes the source, and the copy is renamed into place whole, so a
-# half-copied cache is never used. A failed seed runs cold with a warning. A container rebuild loses the cache,
-# harmlessly. See docs/dev-workflow.md.
+# branches would overwrite each other's entries. Each sqlite file is copied with sqlite's backup API, which
+# snapshots its committed content in one consistent state, and its -wal/-shm/-journal files are skipped (a
+# plain copy of those, from another moment than the snapshot, could be replayed into a malformed db). The copy
+# is made in a temporary sibling and renamed into place whole, refusing an existing target, so a half-copied
+# cache is never used and two racing first runs cannot nest one copy in the other. An interrupted seed's
+# temporary directory is removed by a trap, and stale ones (over an hour) are swept. Each per-checkout
+# directory carries a ``.checkout-path`` marker naming its checkout; seeding prunes the directories whose
+# marked checkout no longer exists, and never one without a marker. A failed seed runs cold with a warning.
+# A container rebuild loses the cache, harmlessly. See docs/dev-workflow.md.
 #
 # Every package in this workspace is strict-mypy checked here, and ``[tool.mypy] files``
 # in the root pyproject lists the same set of source trees. Both matter and they are not
@@ -70,19 +76,40 @@ mypy_cache_key() {
     printf '%s-%s' "$(basename "$1")" "$hash"
 }
 
-# Copy mypy cache $1 to $2 consistently: sqlite files by the backup API, the rest plainly, into a sibling
-# temporary directory renamed into place when whole.
+# Remove per-checkout cache directories under $1 whose marker names a checkout that no longer exists, and
+# stale half-made seeds. A directory without a marker is never touched.
+prune_mypy_caches() {
+    local base="$1" dir path
+    find "$base" -maxdepth 1 -name '*.seeding.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
+    for dir in "$base"/*/; do
+        dir="${dir%/}"
+        [ -f "$dir/.checkout-path" ] || continue
+        IFS= read -r path <"$dir/.checkout-path" || true
+        if [ -n "$path" ] && [ ! -e "$path" ]; then
+            rm -rf "$dir"
+        fi
+    done
+}
+
+# Copy mypy cache $1 to $2 for checkout $3: each sqlite file by the backup API (its -wal/-shm/-journal skipped),
+# the rest plainly, into a sibling temporary directory that is renamed into place when whole. Returns 0 when it
+# seeded, 3 when $2 appeared meanwhile (a racing first run; the existing one is used), 1 on failure.
 seed_mypy_cache() {
-    local src="$1" dest="$2" tmp
+    local src="$1" dest="$2" checkout="$3" rc=0
     mkdir -p "$(dirname "$dest")" || return 1
-    tmp=$(mktemp -d "$dest.seeding.XXXXXX") || return 1
-    if python3 - "$src" "$tmp" <<'PY' && mv "$tmp" "$dest"; then
+    SEED_TMP=$(mktemp -d "$dest.seeding.XXXXXX") || return 1
+    trap 'rm -rf "$SEED_TMP"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    python3 - "$src" "$SEED_TMP" "$dest" "$checkout" <<'PY' || rc=$?
 import os, shutil, sqlite3, sys
-src, dest = sys.argv[1:3]
+src, tmp, dest, checkout = sys.argv[1:5]
 for root, _dirs, files in os.walk(src):
-    out = os.path.join(dest, os.path.relpath(root, src))
+    out = os.path.join(tmp, os.path.relpath(root, src))
     os.makedirs(out, exist_ok=True)
     for name in files:
+        if name.endswith(("-wal", "-shm", "-journal")):
+            continue
         s, d = os.path.join(root, name), os.path.join(out, name)
         if name.endswith(".db"):
             a, b = sqlite3.connect(s, timeout=60), sqlite3.connect(d)
@@ -91,37 +118,54 @@ for root, _dirs, files in os.walk(src):
             b.close()
         else:
             shutil.copy2(s, d)
+with open(os.path.join(tmp, ".checkout-path"), "w") as marker:
+    marker.write(checkout + "\n")
+try:
+    os.rename(tmp, dest)
+except OSError:
+    if os.path.exists(dest):
+        sys.exit(3)
+    raise
 PY
-        return 0
-    fi
-    rm -rf "$tmp"
-    return 1
+    rm -rf "$SEED_TMP"
+    trap - EXIT INT TERM
+    return "$rc"
 }
 
 # Point mypy at the per-checkout cache (see the header), seeding it when new.
 setup_mypy_cache() {
-    local arg base dir main src=""
+    local arg base dir main src="" rc=0
     [ -n "${MYPY_CACHE_DIR:-}" ] && return 0
     for arg in "$@"; do
         case "$arg" in --cache-dir | --cache-dir=*) return 0 ;; esac
     done
     [ -z "${XDG_CACHE_HOME:-}${HOME:-}" ] && return 0
     base="${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy"
+    if ! mkdir -p "$base" 2>/dev/null; then
+        echo "typecheck.sh: warning: cannot create $base; mypy keeps its default cache location" >&2
+        return 0
+    fi
     dir="$base/$(mypy_cache_key "$REPO_ROOT")"
     export MYPY_CACHE_DIR="$dir"
     [ -e "$dir" ] && return 0
+    prune_mypy_caches "$base"
     main=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p' || true)
     if [ -n "$main" ] && [ "$main" != "$REPO_ROOT" ] && [ -d "$base/$(mypy_cache_key "$main")" ]; then
         src="$base/$(mypy_cache_key "$main")"
     elif [ -d "$REPO_ROOT/.mypy_cache" ]; then
         src="$REPO_ROOT/.mypy_cache"
     fi
-    [ -z "$src" ] && return 0
-    if seed_mypy_cache "$src" "$dir"; then
-        echo "typecheck.sh: seeded the mypy cache $dir from $src" >&2
-    else
-        echo "typecheck.sh: warning: could not seed the mypy cache from $src; running cold" >&2
+    if [ -z "$src" ]; then
+        # Nothing to seed from: still mark the directory so a later prune knows whose it is.
+        { mkdir -p "$dir" && printf '%s\n' "$REPO_ROOT" >"$dir/.checkout-path"; } 2>/dev/null || true
+        return 0
     fi
+    seed_mypy_cache "$src" "$dir" "$REPO_ROOT" || rc=$?
+    case "$rc" in
+        0) echo "typecheck.sh: seeded the mypy cache $dir from $src" >&2 ;;
+        3) ;;
+        *) echo "typecheck.sh: warning: could not seed the mypy cache from $src; running cold" >&2 ;;
+    esac
 }
 setup_mypy_cache "$@" || echo "typecheck.sh: warning: mypy cache setup failed; running with mypy's default" >&2
 
