@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: awaitable forms of the shared Arrow store's calls, and of a whole file's read
+
+**Added**. A serving process now awaits the store's blocking calls instead of handing them to a thread itself:
+
+| Awaitable | Its blocking twin |
+| --- | --- |
+| `SharedArrowStore.areserve(max_bytes)` | `reserve` |
+| `SharedArrowStore.aclaim(slot)` | `claim` |
+| `SharedArrowStore.adiscard(slot)` | `discard` |
+| `SharedArrowStore.ahand(tables, *, max_bytes=None)` | `hand` |
+| `SharedArrowStore.arelease(handed)` | `release` |
+| `SharedArrowStore.alease(version=None)` | `lease` |
+| `shared_arrow.atables_bytes(root, version, tables)` | none public: the sum a caller made over `version_files` (each table's whole file or parts, its columns-only file left out) |
+| `threetears.core.utils.aread_bytes(path)` | `Path.read_bytes` |
+
+Each takes its twin's arguments, answers its twin's answer and raises its twin's error, running the twin on a thread
+while the loop runs, as `SharedLease.arelease` and `MappedSegment.aclose` already did (now the same helper). A caller
+cancelled mid-call leaves the call to finish there and lets go of what it made: the slot discarded, the result closed,
+the hand-off or the lease released; a call that fails once nobody awaits it is logged and counted.
+
+**What to do** (reports): replace each `await asyncio.to_thread(store.reserve, n)` (and `claim`, `discard`, `hand`,
+`release`, `lease`) with `await store.areserve(n)` (and so on); size a result slot from `atables_bytes`; read a stored
+file with `aread_bytes`.
+
 ### core: a cleared failed-cut record leaves nothing in the leases bucket, and a night's landed notes have a proven size
 
 **Fixed**. A file set's failed-cut record (`failed_cuts`, `file_set_failed.<set>.<cut>`) sits in the shared, bounded
