@@ -219,14 +219,15 @@ class TestLookupByPart:
         assert _sample("threetears_cache_misses_total", store.name) == misses, "the version was mapped again"
         assert _sample("threetears_cache_hits_total", store.name) == hits + 1
 
-    async def test_parts_without_run_lists_are_read_as_their_states_alone(
+    async def test_parts_without_run_lists_are_read_by_their_names_runs_alone(
         self, store: SharedArrowStore, queries: CopyQueries
     ) -> None:
-        """Flips if a part with no run list (written before the lists) widens the read past its state's parts."""
+        """Flips if a part with no run list (the copy writes none yet) widens the read past its state's parts whose
+        name's run range holds a key's run (``keyed_parts._held_by_part``)."""
         await _publish(store, {"results": Parts(_RESULTS, _per_run_parts(listed=False))})
         keys = _results_keys([("S11", _runs_of(4)[0], 1), ("S11", _runs_of(9)[0], 2)])
         answer = await queries.lookup("results", keys, _RESULTS_KEY, scope="state", run="run_id", locator=None)
-        assert answer.probed_parts == tuple(_per_run_name("S11", part) for part in range(_PARTS_A_STATE))
+        assert answer.probed_parts == (_per_run_name("S11", 4), _per_run_name("S11", 9))
         assert (await _answer(answer)).equals(_whole_read(store, "results", keys, _RESULTS_KEY))
 
     async def test_a_table_a_part_a_state_reads_the_keys_states_parts(
