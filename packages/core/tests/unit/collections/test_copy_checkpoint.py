@@ -951,9 +951,9 @@ async def test_a_derived_table_kept_across_scopes_is_taken_and_its_bound_is_held
     )
     with pytest.raises(ValueError, match=r"followed tables \['votes'\] declare across_scopes"):
         checkpoints.follow([_VOTES])
-    with pytest.raises(ValueError, match="declares no scope and a positive row bound"):
+    with pytest.raises(ValueError, match="declares a positive row bound, and a scope only by a key column"):
         FollowedTable(
-            name=_NEEDLES, key=_VOTES_KEY, columns=_tables()[0].columns, scope=("state", "s:"), across_scopes=5
+            name=_NEEDLES, key=_VOTES_KEY, columns=_tables()[0].columns, scope=("votes", "s:"), across_scopes=5
         )
 
 
@@ -1010,6 +1010,77 @@ async def test_a_table_kept_across_scopes_past_its_bound_is_refused_by_name() ->
     assert await _derived_checkpoints(copy, store, pointers, "a", _kept_needles(5)).write(copy.read) is not None
     staged = await _derived_checkpoints(_Copy(), store, pointers, "b", _kept_needles(4)).stage()
     assert staged.missing == {_NEEDLES: COLD_START}
+
+
+def _per_state_needles(bound: int) -> FollowedTable:
+    """``needles`` kept across scopes a part per state (the owner's ruling of 2026-12-11 19:45Z): its state scope, at
+    most ``bound`` rows."""
+    return FollowedTable(
+        name=_NEEDLES, key=_VOTES_KEY, columns=_tables()[0].columns, scope=("state", "state:"), across_scopes=bound
+    )
+
+
+async def test_a_change_of_a_table_kept_across_scopes_a_part_per_state_rewrites_its_states_part_alone() -> None:
+    """Flips if a checkpoint of a table kept across scopes in a part per state rewrites a state no derived key named,
+    reads the table whole, or loses a row a start loads; or if its entry is recorded under the one-part shape's
+    digest (an older code version would load it and fail every patch)."""
+    store, pointers = _Store(), _Pointers()
+    copy = _Copy()
+    copy.put(_VOTES, _votes(_state("VA", 5) + _state("IL", 5)), "v1", 1)
+    copy.put(_NEEDLES, _votes(_state("VA", 5) + _state("IL", 5)), "n", 1)
+    checkpoints = _derived_checkpoints(copy, store, pointers, "a", _per_state_needles(40))
+    first = await checkpoints.write(copy.read)
+    assert first is not None
+    assert sorted(part[1] for part in first.tables[_NEEDLES].parts) == ["state:IL", "state:VA"]
+    assert first.tables[_NEEDLES].digest != copy.backend.schema_digest(_NEEDLES)
+    derived = _state("VA", 5) + [("IL", i, 9 if i == 3 else 1) for i in range(5)]
+    _derive(copy, derived)
+    # the copy's publish named one IL key of it; the followed change touched no state of its own
+    checkpoints.applied(0, {_NEEDLES: frozenset()}, {_NEEDLES: _needle_keys(("IL", 3))})
+    copy.statements.clear()
+    second = await checkpoints.write(copy.read)
+    assert second is not None
+    assert not _whole_reads(copy, _NEEDLES)
+    assert [p for p in second.tables[_NEEDLES].parts if p[1] == "state:VA"] == [
+        p for p in first.tables[_NEEDLES].parts if p[1] == "state:VA"
+    ]
+    il = [p for p in second.tables[_NEEDLES].parts if p[1] == "state:IL"]
+    assert len(il) == 1 and il[0][2] == 5 and il != [p for p in first.tables[_NEEDLES].parts if p[1] == "state:IL"]
+    assert [params for sql, params in copy.statements if '"needles"' in sql] == [[["IL"]]]
+    loaded = _Copy()
+    staged = await _derived_checkpoints(loaded, store, pointers, "b", _per_state_needles(40)).stage()
+    assert staged.missing == {}
+    loaded.load(staged)
+    assert loaded.held(_NEEDLES) == copy.held(_NEEDLES) == sorted(derived)
+
+
+async def test_a_one_part_entry_of_a_table_now_kept_a_part_per_state_loads_and_old_code_never_loads_the_new() -> None:
+    """Flips if the rolling upgrade to a part per state breaks either way: a start on the new code must load the one
+    part an older code version wrote (no derive again), its first write must write it a part per state (once, from the
+    copy, counted as ``reshaped``), and a start on the older code must refuse the new entry by its digest, never load
+    a shape whose every patch it would refuse."""
+    store, pointers = _Store(), _Pointers()
+    copy = _Copy()
+    copy.put(_VOTES, _votes(_state("VA", 5) + _state("IL", 5)), "v1", 1)
+    copy.put(_NEEDLES, _votes(_state("VA", 5) + _state("IL", 5)), "n", 1)
+    old = await _derived_checkpoints(copy, store, pointers, "old", _kept_needles(40)).write(copy.read)
+    assert old is not None and [part[1] for part in old.tables[_NEEDLES].parts] == [None]
+    # a pod on the new code starts from it
+    new_copy = _Copy()
+    new = _derived_checkpoints(new_copy, store, pointers, "new", _per_state_needles(40))
+    staged = await new.stage()
+    assert staged.missing == {}
+    new_copy.load(staged)
+    assert new_copy.held(_NEEDLES) == copy.held(_NEEDLES)
+    before = _whole_writes(_NEEDLES, "reshaped")
+    new.applied(1, {_VOTES: frozenset({"state:VA"})})
+    written = await new.write(new_copy.read)
+    assert written is not None
+    assert sorted(part[1] for part in written.tables[_NEEDLES].parts) == ["state:IL", "state:VA"]
+    assert _whole_writes(_NEEDLES, "reshaped") == before + 1
+    # a pod on the older code starting now is not handed the new shape: its digest differs, the table is left out
+    late = await _derived_checkpoints(_Copy(), store, pointers, "late", _kept_needles(40)).stage()
+    assert late.missing == {_NEEDLES: copy_checkpoint.SCHEMA_CHANGE}
 
 
 class _CountingStore(_Store):

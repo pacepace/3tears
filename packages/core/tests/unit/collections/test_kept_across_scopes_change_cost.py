@@ -15,18 +15,12 @@ own for that table (``tests/pod/test_change_cost_every_stage.py``: ``_FACTOR`` x
 table the new version names that the one before did not; rows read are the rows of every part file of the one before
 that the new version no longer names (a part is read to be rewritten).
 
-**Today** the table is one part (``copy_checkpoint.py``, ``CopyCheckpoints.follow``: "Why the whole part on each stage,
-and not a part per key"), so the change reads and writes all 312: 52x the change. Red by design until the owner picks
-how, from these options (each told in full in the hand-back that wrote this test):
-
-- A. a table kept across scopes is stored a part per scope (cut by its scope column) and stays readable across
-  scopes: its settle view shows every scope's part, a keyed read of a key prefix across its parts ("a cut's parts by
-  state"); a change rewrites its scope's part alone. Expand then contract (an older 3tears refuses the new rule).
-- B. the change is written as a small ordered file over the one base part (T19c's shape), every reader merging the
-  two newest-wins by key, a merge folding them later.
-- C. reports alone, today's 3tears: the table declared a part per state like every other derived table, the rare
-  removal reading every state's part of it (``AppliedTables.table``) and filtering: change-sized writes, a whole read
-  of the table on the rare path.
+**The ruling** (owner, 2026-12-11 19:45Z, option A of three put to him): a table kept across scopes is stored a part
+per scope (cut by its scope column, ``PartRule.across``) and its settle still sees every scope's part, so a change
+rewrites its scope's part alone. In the first shape (one part, ``copy_checkpoint.py``, ``CopyCheckpoints.follow``) the
+change read and wrote all 312 rows: 52x the change. The other options were a change file over the one base part,
+every reader merging the two (B), and reports declaring the table per state on today's 3tears, the rare removal
+reading every state's part whole (C).
 """
 
 from __future__ import annotations
@@ -41,9 +35,10 @@ pa = pytest.importorskip("pyarrow")
 
 from threetears.core.cache.duckdb import STAGE_PREFIX, StagedChange  # noqa: E402
 from threetears.core.collections.copy_follower import FollowedTable  # noqa: E402
-from threetears.core.collections.copy_parts import PartRule  # noqa: E402
+from threetears.core.collections.copy_parts import WHOLE_PART, PartRule  # noqa: E402
+from threetears.core.collections.keyed_parts import keyed_prefix_rows  # noqa: E402
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column  # noqa: E402
-from threetears.core.collections.shared_copy import held_parts  # noqa: E402
+from threetears.core.collections.shared_copy import AppliedTables, held_parts  # noqa: E402
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
 from packages.core.tests.unit.collections import copy_hooks  # noqa: E402
 
@@ -70,15 +65,8 @@ _CHANGED: Final = _STATES[10]
 _BOUND: Final = 4 * _ROWS_A_STATE + 64
 #: the most rows reports declares the table kept across scopes at (``settle.MODEL_STATE_FINISH_ROWS``)
 _ACROSS: Final = 1_000
-
-#: the options the owner picks from (the module's docstring)
-_OPTIONS: Final = (
-    "a table kept across scopes rewrites its one part whole on every change (copy_checkpoint.py CopyCheckpoints.follow:"
-    " 'Why the whole part on each stage'); owner ruling 2026-12-09 15:13Z: 3tears rewrites only the changed rows, the"
-    " how talked through first. Options: A a part per scope, readable across scopes by a keyed read of a key prefix"
-    " over its parts; B a small ordered change file over the one base part, readers merging newest-wins; C reports"
-    " declares the table a part per state on today's 3tears, the rare removal reading every state's part whole"
-)
+#: the table kept across scopes in a part per state, as the ruling stores it
+_PER_STATE: Final = PartRule(copy_hooks.MIRRORED, _KEY, scope_column="state", across_scopes=_ACROSS)
 
 
 def _rows(*rows: tuple[str, int, int]) -> Any:
@@ -113,16 +101,27 @@ async def _applied(shared: SharedCopy, rows: Any, mark: int) -> None:
     await shared.copy.apply_staged([StagedChange(table=_TABLE, key=_KEY, rows=stage)], mark=mark)
 
 
-@pytest.mark.xfail(strict=True, reason=_OPTIONS)
+async def _night() -> SharedCopy:
+    """a copy deriving the table kept across scopes in a part per state, the night's 52 states x 6 rows applied."""
+    shared = await SharedCopy(
+        [_FOLLOWED],
+        derived={copy_hooks.MIRRORED: (copy_hooks.MIRRORED_SCHEMA, _PER_STATE)},
+        hooks=copy_hooks.MirroredVotes(),
+        preload=(copy_hooks.__name__,),
+    ).started()
+    await _applied(shared, _rows(*[(state, geo, 1) for state in _STATES for geo in range(_ROWS_A_STATE)]), mark=1)
+    return shared
+
+
 async def test_one_states_change_reads_and_writes_its_own_rows_of_a_table_kept_across_scopes() -> None:
-    """Flips (and its strict mark comes off) once a change of one scope's rows of a table kept across scopes reads and
-    writes that scope's rows of it, not the table's, at the real night's size."""
+    """Flips if a change of one scope's rows of a table kept across scopes in a part per scope reads or writes more
+    than that scope's rows of it at the real night's size, or loses or moves any other scope's rows."""
     shared = await SharedCopy(
         [_FOLLOWED],
         derived={
             copy_hooks.MIRRORED: (
                 copy_hooks.MIRRORED_SCHEMA,
-                PartRule(copy_hooks.MIRRORED, _KEY, across_scopes=_ACROSS),
+                _PER_STATE,
             )
         },
         hooks=copy_hooks.MirroredVotes(),
@@ -148,5 +147,53 @@ async def test_one_states_change_reads_and_writes_its_own_rows_of_a_table_kept_a
         )
         assert written <= _BOUND, said
         assert read <= _BOUND, said
+    finally:
+        await shared.close()
+
+
+def _applied_of(parts: dict[str, Any], rule: PartRule) -> AppliedTables:
+    """what a change's settle is handed, holding ``parts`` of the mirrored table under ``rule``."""
+    return AppliedTables(
+        root="",
+        version=None,
+        rows={},
+        deleted={},
+        parts={copy_hooks.MIRRORED: parts},
+        touched=frozenset({"S01"}),
+        rules={copy_hooks.MIRRORED: rule},
+        schemas={copy_hooks.MIRRORED: copy_hooks.MIRRORED_SCHEMA},
+    )
+
+
+def test_a_changes_settle_sees_every_states_part_of_a_table_kept_across_scopes_in_either_shape() -> None:
+    """Flips if a change's settle sees only the change's states of a table kept across scopes stored a part per state
+    (its other states' rows are what it is kept across scopes for: reports reads a model's rows of every state by key),
+    or cannot read a version still holding the first shape's one part (a copy written before the roll)."""
+    one, two = _rows(("S01", 1, 1)), _rows(("S02", 2, 2))
+    per_state = _applied_of({"S01": one, "S02": two}, _PER_STATE)
+    assert sorted(per_state.table(copy_hooks.MIRRORED, per_state.touched).to_pylist(), key=str) == sorted(
+        [*one.to_pylist(), *two.to_pylist()], key=str
+    )
+    first_shape = _applied_of({WHOLE_PART: pa.concat_tables([one, two])}, _PER_STATE)
+    assert first_shape.table(copy_hooks.MIRRORED, first_shape.touched).num_rows == 2
+    # a split table derived by its scope is seen by the change's scopes alone, as before
+    scoped = _applied_of({"S01": one, "S02": two}, PartRule(copy_hooks.MIRRORED, _KEY, scope_column="state"))
+    assert scoped.table(copy_hooks.MIRRORED, scoped.touched).to_pylist() == one.to_pylist()
+
+
+async def test_a_keyed_read_of_a_table_kept_across_scopes_maps_the_parts_its_keys_name_alone() -> None:
+    """Flips if a keyed read of one state's rows of a table kept across scopes in a part per state maps any other
+    state's part, or reads more than that state's rows: at the night's size, one part of 52 mapped and 6 rows taken."""
+    shared = await _night()
+    try:
+        current = shared.store.current
+        assert current is not None
+        files = held_parts(shared.store.root, current.name, copy_hooks.MIRRORED)
+        assert len(files) == len(_STATES)
+        found = keyed_prefix_rows(
+            files, _PER_STATE, pa.table({"state": pa.array([_CHANGED], pa.string())}), copy_hooks.MIRRORED_SCHEMA
+        )
+        assert found.searched == (_CHANGED,)
+        assert (found.counts.parts_mapped, found.counts.taken) == (1, _ROWS_A_STATE)
     finally:
         await shared.close()

@@ -2217,12 +2217,14 @@ class FollowedTable:
     #: no model's newest run waits for the back fill (``copy_parts.newest_runs``). None: the table loads whole at the
     #: start
     runs: tuple[str, ...] | None = None
-    #: a table the copy derives (never followed) kept across scopes, at most this many rows: it declares no scope, its
-    #: rows are replaced by key (the keys a change's derived pages name, ``shared_copy.Applied.derived_keys``), never
-    #: whole and never per scope, and its checkpoint part is patched by those keys alone
-    #: (``copy_checkpoint.CopyCheckpoints.follow``). The bound is enforced: the apply refuses a change leaving it over
-    #: (``copy_parts.PartRule.across_scopes``), the checkpoint refuses one over its part's rows. None: the table is
-    #: followed, or derived by its scope
+    #: a table the copy derives (never followed) kept across scopes, at most this many rows: its rows are replaced by
+    #: key (the keys a change's derived pages name, ``shared_copy.Applied.derived_keys``), never whole, and a change's
+    #: settle sees every scope of it, not only the change's. Declared with no scope it is one part, its checkpoint part
+    #: patched by those keys (the first shape); declared with a scope (a key column) it is a part per scope value in
+    #: the copy and in the checkpoint, so a change rewrites its own scopes' parts alone (``copy_parts.PartRule.across``,
+    #: ``copy_checkpoint.CopyCheckpoints.follow``; owner's ruling 2026-12-11 19:45Z). The bound is enforced: the apply
+    #: refuses a part over it (``copy_parts.PartRule.across_scopes``), the checkpoint a table over it. None: the table
+    #: is followed, or derived by its scope
     across_scopes: int | None = None
     #: the table's keep rule declared as data (``TableSchema.delta_keep_units``): the copy keeps, beside it, each
     #: group's held units (:attr:`held_units`, a derived table of 3tears' own, kept per change by key). None for none
@@ -2237,10 +2239,12 @@ class FollowedTable:
                 frozenset(column.name for column in self.columns),
                 None if self.scope is None else self.scope[0],
             )
-        if self.across_scopes is not None and (self.scope is not None or self.across_scopes < 1):
+        if self.across_scopes is not None and (
+            self.across_scopes < 1 or (self.scope is not None and self.scope[0] not in self.key)
+        ):
             raise ValueError(
-                f"{self.name}: a table kept across scopes declares no scope and a positive row bound; got scope "
-                f"{self.scope!r} and bound {self.across_scopes!r}"
+                f"{self.name}: a table kept across scopes declares a positive row bound, and a scope only by a key "
+                f"column; got scope {self.scope!r} and bound {self.across_scopes!r}"
             )
         if self.runs is not None:
             if len(self.runs) < 2:
