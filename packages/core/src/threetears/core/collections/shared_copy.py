@@ -188,6 +188,9 @@ from threetears.core.collections.copy_parts import (
     TIER_LIMIT,
     TIER_MERGE_AT,
     TIER_TARGET,
+    LOCATED_PREFIX,
+    PACKED_PREFIX,
+    RULE_METADATA,
     WHOLE_PART,
     Locator,
     PartDeclaration,
@@ -198,6 +201,7 @@ from threetears.core.collections.copy_parts import (
     part_name,
     part_scope,
     parts_of_keys,
+    recorded_rule_of,
     shape_mismatch,
     run_list_of,
     tier_of,
@@ -408,12 +412,13 @@ _TABLE_SUFFIX: Final = ".arrow"
 #: ``copy_parts.part_name``) holding that scope's locator values. WHY a part a scope: held as one part, every change
 #: rewrote the whole table's locator (550 rows of reports' extract for a 442-row state's change, 2026-11-28), against
 #: Pace's rule that a change rewrites its own scopes' rows alone. A version written with the locator as one part
-#: (:data:`WHOLE_PART`) is cut a part a scope by the next change to its table
-_LOCATED_PREFIX: Final = "__located__"
+#: (:data:`WHOLE_PART`) is cut a part a scope by the next change to its table. Named in ``copy_parts``, so a keyed read
+#: of a mapped version below this module finds it too
+_LOCATED_PREFIX: Final = LOCATED_PREFIX
 
 #: a split table's packs index is published beside it as this prefix and its name, one part (:data:`WHOLE_PART`): each
 #: packed scope value's part name and its pack (``copy_parts.pack_name``)
-_PACKED_PREFIX: Final = "__packed__"
+_PACKED_PREFIX: Final = PACKED_PREFIX
 
 #: the prefixes of the tables a version holds beside the copy's own (a locator, a packs index): no query sees them
 INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
@@ -1513,8 +1518,9 @@ def held_parts(root: Path | str, version: str, table: str) -> Mapping[str, Path]
 #: table keeps its old shape until the next change to it re-cuts it, so a read by the backend's rule of the moment
 #: refused a version cut by the one before (``keyed_parts.MisshapenTableError``). Recorded in the file the version
 #: already writes for the table, in the same publish as its parts, the rule and the parts cannot disagree, and a version
-#: needs no file more
-_RULE_METADATA: Final = b"threetears.copy.rule"
+#: needs no file more. Named in ``copy_parts`` (:func:`~threetears.core.collections.copy_parts.recorded_rule_of` reads
+#: it), so a keyed read of a mapped version below this module reads it too
+_RULE_METADATA: Final = RULE_METADATA
 
 
 class _UnrecordedRuleError(PicklesWhole, LookupError):
@@ -1585,13 +1591,12 @@ def recorded_rule(files: Mapping[str, VersionFile], table: str, *, asked: Sequen
     if columns is None:
         raise LookupError(f"the copy's version holds no table {table!r} in parts")
     with pa.memory_map(str(columns.path), "r") as source:
-        said = (ipc.open_file(source).schema.metadata or {}).get(_RULE_METADATA)
-    if said is None:
+        rule = recorded_rule_of(ipc.open_file(source).schema)
+    if rule is None:
         if asked is None or _parts_of(files, table):
             raise _UnrecordedRuleError(table)
         return PartRule(table, tuple(asked))
-    fields = json.loads(said)
-    return PartRule(**{**fields, "key": tuple(fields["key"])})
+    return rule
 
 
 def keyed_version_rows(

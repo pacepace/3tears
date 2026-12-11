@@ -1947,11 +1947,14 @@ class TableParts:
     :ivar names: every part's name, sorted, so a caller finds a scope's parts by bisecting
     :ivar rows: part name -> the part's mapped rows
     :ivar runs: part name -> its decoded run list ``(run, rows, at)``; a part that carries none is absent
+    :ivar columns: the table's columns file's schema (part ``""``, no rows), its metadata as written (a copy records
+        the rule its parts were cut by there, ``copy_parts.recorded_rule_of``); None when the mapping holds none
     """
 
     names: tuple[str, ...]
     rows: Mapping[str, Any]
     runs: Mapping[str, Any]
+    columns: Any = None
 
 
 class MappedTables:
@@ -2051,6 +2054,7 @@ class MappedTables:
         # function-local while built; each table's turns read-only in its TableParts below
         named: dict[str, dict[str, Any]] = {}
         named_runs: dict[str, dict[str, Any]] = {}
+        named_columns: dict[str, Any] = {}
         try:
             # sorted, so a table's schema file (``{table}@.arrow``) comes before its parts, and parts in name order
             for name, file, identity in _mapped_files(path):
@@ -2071,6 +2075,10 @@ class MappedTables:
                         table_parts = named.setdefault(table, {})
                         table_runs = named_runs.setdefault(table, {})
                         part = split[1]
+                        if not part:
+                            # the columns file's schema, its metadata whole: what a keyed read of the mapping reads
+                            # the table's recorded rule from, no file opened again
+                            named_columns[table] = piece.schema
                         if part:
                             # decoded once a file: taken from the mapping this one reuses when it decoded it already
                             run_list = held_runs[identity] if identity in held_runs else runs(piece.schema.metadata)
@@ -2091,7 +2099,12 @@ class MappedTables:
         # file-name order is not part-name order ("a.arrow" sorts after "a-x.arrow"): the names are sorted again
         self.parts = MappingProxyType(
             {
-                table: TableParts(tuple(sorted(rows)), MappingProxyType(rows), MappingProxyType(named_runs[table]))
+                table: TableParts(
+                    tuple(sorted(rows)),
+                    MappingProxyType(rows),
+                    MappingProxyType(named_runs[table]),
+                    named_columns.get(table),
+                )
                 for table, rows in named.items()
             }
         )

@@ -2729,6 +2729,12 @@ class _StageSources:
     :ivar keyed_keys: the keys read from L3 by key (:meth:`CopyFollower._rows_from_l3`)
     :ivar keyed_rows: the rows those reads gave
     :ivar keyed_seconds: the seconds those reads took
+    :ivar held_parts: the copy's parts the merge worker searched for the pass's held rows, by key
+        (``copy_key_work.merged_job``'s ``held_at``)
+    :ivar held_rows_probed: the rows that read probed (``copy_key_work.merged_job``'s last figures): a change's keys' binary searches,
+        never the rows the copy keeps. Why (dev replay 8, 2026-12-11): the stage grew with the copy's kept rows as the
+        night went on, the read hashing the whole table, and the line could not say so
+    :ivar held_unordered_parts: of those parts, the ones probed whole by hash for not saying they are in key order
     """
 
     as_is_files: int = 0
@@ -2739,6 +2745,9 @@ class _StageSources:
     keyed_keys: int = 0
     keyed_rows: int = 0
     keyed_seconds: float = 0.0
+    held_parts: int = 0
+    held_rows_probed: int = 0
+    held_unordered_parts: int = 0
 
     def said(self) -> dict[str, dict[str, int | float]]:
         """the sources as the pass's line says them.
@@ -2757,6 +2766,11 @@ class _StageSources:
                 "keys": self.keyed_keys,
                 "rows": self.keyed_rows,
                 "seconds": round(self.keyed_seconds, 3),
+            },
+            "held_read": {
+                "parts": self.held_parts,
+                "rows_probed": self.held_rows_probed,
+                "unordered_parts": self.held_unordered_parts,
             },
         }
 
@@ -12162,7 +12176,18 @@ class CopyFollower:
         tables: Mapping[str, Any] = frozen()
         try:
             try:
-                wait, _rows, _at, _from_l3, fell_back, _applied, _dropped, _kept, _unjudged = await self._workers.run(
+                (
+                    wait,
+                    _rows,
+                    _at,
+                    _from_l3,
+                    fell_back,
+                    _applied,
+                    _dropped,
+                    _kept,
+                    _unjudged,
+                    held_read,
+                ) = await self._workers.run(
                     merged_job,
                     table.name,
                     tuple(table.key),
@@ -12199,6 +12224,14 @@ class CopyFollower:
                 # goes (shielded, so a second cancel cannot keep it). A worker still reading holds the version's read
                 # lock itself; one not yet reading finds it gone and fails, which nobody awaits
                 await asyncio.shield(asyncio.to_thread(lease.release))
+            # what the worker's read of the held rows cost, for the pass's line (_StageSources.held_read)
+            parts, probed, unordered = held_read
+            self._sources = replace(
+                self._sources,
+                held_parts=self._sources.held_parts + parts,
+                held_rows_probed=self._sources.held_rows_probed + probed,
+                held_unordered_parts=self._sources.held_unordered_parts + unordered,
+            )
             if wait is None:
                 tables = await asyncio.to_thread(backend.merged_rows, slot)
         except BaseException:
