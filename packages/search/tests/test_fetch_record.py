@@ -755,6 +755,90 @@ async def test_text_a_frame_supplied_is_revalidated_at_the_frame_not_the_page() 
     assert (record.body_sha256, record.fetched_at) == (framed.body_sha256, framed.fetched_at)
 
 
+async def test_a_frame_gone_at_revalidation_sends_the_read_back_to_the_page_and_its_new_frame() -> None:
+    """The frame 404s: the page is read afresh, with no validators, and the frame it now points at is followed."""
+    old_frame, new_frame = f"{_SITE}/viewer/42.html", f"{_SITE}/viewer/43.html"
+    first = RecordedFetchTransport(
+        {
+            _ROBOTS: _ALLOW,
+            _PAGE: RecordedPage(body=_MENU_WITH_FRAME),
+            old_frame: RecordedPage(body=_ARTICLE, headers={"etag": '"frame"'}),
+        }
+    )
+    fetched = await extract(_candidate(), transport=first, thin_page_chars=1000)
+    moved = _MENU_WITH_FRAME.replace(b"/viewer/42.html", b"/viewer/43.html")
+    second = RecordedFetchTransport(
+        {
+            _ROBOTS: _ALLOW,
+            old_frame: RecordedPage(status_code=404, body=b"gone", content_type="text/plain"),
+            _PAGE: RecordedPage(body=moved),
+            new_frame: RecordedPage(body=_ARTICLE),
+        }
+    )
+
+    result = await extract(fetched, transport=second, revalidate=True, thin_page_chars=1000)
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
+    by_url = {call["url"]: call["headers"] for call in second.calls}
+    assert by_url[old_frame] == {"If-None-Match": '"frame"'}
+    assert by_url[_PAGE] == {}, "the page is read afresh, not asked about the frame's copy"
+    gone, page, framed = result.fetches
+    assert (gone.url, gone.status_code, gone.reason) == (old_frame, 404, "the page was not found (404)")
+    assert (page.url, page.reached_by) == (_PAGE, "address")
+    assert (framed.url, framed.reached_by, framed.reached_from) == (new_frame, "frame", _PAGE)
+    assert result.content is not None and result.content.fetch == framed
+    assert result.content.origin == "later-fetch"
+
+
+class _ContradictoryReader:
+    """A host reader whose answer contradicts itself: whole, though it read 2 of 5 pages."""
+
+    async def __call__(self, body: bytes) -> CarrierText:
+        return CarrierText(text=body.decode(), whole=True, pages_read=2, pages_total=5)
+
+
+def test_carrier_text_that_contradicts_itself_is_refused_where_it_is_made() -> None:
+    with pytest.raises(ValueError, match="2 of 5 pages read is not whole"):
+        CarrierText(text="t", whole=True, pages_read=2, pages_total=5)
+    with pytest.raises(ValueError, match="together"):
+        CarrierText(text="t", whole=False, pages_read=2)
+    with pytest.raises(ValueError, match="exceeds"):
+        CarrierText(text="t", whole=False, pages_read=6, pages_total=5)
+    CarrierText(text="t", whole=False, pages_read=2, pages_total=5)
+
+
+async def test_a_reader_whose_answer_contradicts_itself_fails_its_own_candidate_only() -> None:
+    pdf = b"%PDF-1.7 a report"
+    reader = CarrierReader(
+        kind="PDF",
+        media_types=("application/pdf",),
+        max_bytes=10_000,
+        converter=Converter(name="a-contradictory-reader", version="0.1"),
+        read=_ContradictoryReader(),
+    )
+    report, article = f"{_SITE}/report.pdf", f"{_SITE}/article"
+    transport = RecordedFetchTransport(
+        {
+            _ROBOTS: _ALLOW,
+            report: RecordedPage(body=pdf, content_type="application/pdf"),
+            article: RecordedPage(body=_ARTICLE),
+        }
+    )
+
+    failed = await extract(_candidate(report), transport=transport, readers=(reader,))
+    read = await extract(_candidate(article), transport=transport, readers=(reader,))
+
+    assert failed.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert failed.content is None
+    record = _only(failed)
+    _assert_body(record, pdf)
+    assert record.converter is None
+    assert record.reason == failed.facets[EXTRACTION_REASON_FACET]
+    assert record.reason is not None and "a-contradictory-reader" in record.reason
+    assert "2 of 5 pages read is not whole" in record.reason
+    assert read.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
+
+
 async def test_a_read_with_no_response_leaves_no_record_and_keeps_the_content_it_had() -> None:
     first = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=_ARTICLE, headers={"etag": '"v1"'})})
     fetched = await extract(_candidate(), transport=first)

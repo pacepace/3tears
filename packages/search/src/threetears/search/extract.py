@@ -79,7 +79,7 @@ from typing import Any, Final, Literal, Protocol
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from threetears.interfaces.media import (
     EXTRACTION_STATUS_COMPLETE,
@@ -362,6 +362,27 @@ class CarrierText:
     pages_read: int | None = None
     pages_total: int | None = None
 
+    def __post_init__(self) -> None:
+        """Refuse an answer whose coverage contradicts itself, where the reader makes it.
+
+        Checked by :class:`~threetears.search.contracts.TextCoverage`'s own rules, so the reader's answer and the
+        record it becomes are held to one rule, not two copies of it.
+
+        :raises ValueError: when the page counts and ``whole`` disagree (whole, with fewer pages read than the carrier
+            has; one count without the other; more pages read than it has)
+        """
+        try:
+            TextCoverage(
+                characters=len(self.text), whole=self.whole, pages_read=self.pages_read, pages_total=self.pages_total
+            )
+        except ValidationError as exc:
+            detail = "; ".join(str(error.get("ctx", {}).get("error", error["msg"])) for error in exc.errors())
+            raise _ContradictoryCoverage(detail) from exc
+
+
+class _ContradictoryCoverage(ValueError):
+    """A :class:`CarrierText` whose coverage contradicts itself: the reader's defect, failing its own carrier only."""
+
 
 class CarrierUnreadable(Exception):
     """A :class:`CarrierReader` could not read its carrier, and says why and what next.
@@ -642,6 +663,28 @@ async def extract(
         reached_from=held.reached_from if held is not None and followed else None,
     )
 
+    # The followed carrier answered neither 304 nor with text (moved, dropped, a stub): the page may now point at
+    # another frame, or hold the article itself, so it is read afresh, as a first read is, with no validators.
+    attempted: tuple[FetchRecord, ...] = ()
+    if followed and isinstance(read, _Unread) and read.status != EXTRACTION_STATUS_UNCHANGED:
+        attempted, followed = read.records, False
+        url = _carrier_url(candidate)
+        if url is None:
+            return _marked(candidate, read.status, read.reason, read.next_step, fetches=attempted)
+        refusal = await rules.permission(url, robots_notes)
+        if refusal is not None:
+            return _marked(candidate, refusal.status, refusal.reason, refusal.next_step, fetches=attempted)
+        read = await _read_carrier(
+            url,
+            transport=transport,
+            heavy_fetcher=heavy_fetcher,
+            workers=workers,
+            max_bytes=max_bytes,
+            readers=readers,
+            timeout_seconds=timeout_seconds,
+            source=source,
+        )
+
     if isinstance(read, _Unread) and read.status == EXTRACTION_STATUS_UNCHANGED and candidate.content is not None:
         revalidation = read.records[-1]
         return candidate.model_copy(
@@ -653,7 +696,8 @@ async def extract(
         )
 
     # text read as written, and a page's source, are never followed: only an extracted article is thin;
-    # nor is a carrier that was itself followed, now read again at its own address
+    # nor is a followed carrier read again at its own address (one that no longer answers sent the read
+    # back to the page, above)
     if thin_page_chars is not None and heavy_fetcher is None and not followed:
         read = await _follow_a_thin_page(
             read,
@@ -674,7 +718,9 @@ async def extract(
         kept: dict[str, JsonValue] = {}
         if isinstance(read, _UnreadWithText) and read.thin_text:
             kept[EXTRACTION_THIN_TEXT_FACET] = read.thin_text
-        return _marked(candidate, read.status, read.reason, read.next_step, kept=kept, fetches=read.records)
+        return _marked(
+            candidate, read.status, read.reason, read.next_step, kept=kept, fetches=(*attempted, *read.records)
+        )
 
     final_url = read.response.final_url or url
     facets: dict[str, JsonValue] = {
@@ -700,7 +746,7 @@ async def extract(
         ),
         "fidelity_achieved": FIDELITY_CONTENT,
         "facets": facets,
-        "fetches": (*read.earlier, read.record),
+        "fetches": (*attempted, *read.earlier, read.record),
     }
     if read.title and not candidate.title:
         update["title"] = read.title
@@ -1156,6 +1202,20 @@ async def _read_with(reader: CarrierReader, arrival: _Arrival) -> _Read | _Unrea
         status = EXTRACTION_STATUS_REFUSED if exc.refused else EXTRACTION_STATUS_FAILED
         return _Unread(
             status, exc.reason, exc.next_step, response=response, records=(arrival.record(reason=exc.reason),)
+        )
+    except _ContradictoryCoverage as exc:
+        # the reader's own defect: its carrier fails, said in the record and the log, and every other carrier reads
+        reason = (
+            f"the {reader.kind} reader ({reader.converter.name} {reader.converter.version}) answered with coverage "
+            f"that contradicts itself: {exc}"
+        )
+        _logger.warning("a carrier reader's answer was refused: %s", reason)
+        return _Unread(
+            EXTRACTION_STATUS_FAILED,
+            reason,
+            "the reader needs fixing; find the same facts elsewhere",
+            response=response,
+            records=(arrival.record(reason=reason),),
         )
     coverage = arrival.coverage(
         read.text, read_all=read.whole, pages_read=read.pages_read, pages_total=read.pages_total

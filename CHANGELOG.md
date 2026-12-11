@@ -17,13 +17,16 @@ whether the carrier declared it or it was detected) and a `TextCoverage` (charac
 `ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
 received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
 A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
-supplied is revalidated at that carrier with its own validators (it was sent to the page). The Tavily adapter records
+supplied is revalidated at that carrier with its own validators (it was sent to the page); when that carrier answers
+neither 304 nor with text, the page is read afresh and followed again. The Tavily adapter records
 its text as provider-supplied. `TransportResponse.body_complete` (default True) lets a transport or renderer that cuts a body say
 so. `body_digests` computes the two fingerprints; the test vectors are in `packages/search/tests/test_fetch_record.py`.
 The existing facets are unchanged.
 
 **Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword
 `whole` (plus `pages_read`/`pages_total` for a paged carrier): only the reader knows whether it read all of its carrier.
+A `CarrierText` whose counts contradict `whole` raises `ValueError` where it is made; through Extract, that carrier is
+recorded failed, naming the reader, and no other carrier is affected.
 `threetears.search.page_read`'s `page_article` and `page_written` also answer where the charset came from.
 
 **Consumers:** a host that builds a `CarrierReader` passes `converter=Converter(name=..., version=...)`, and its reader
