@@ -448,3 +448,11 @@ Bad arm reading below C being a screen, not a calibration, the owner said: "Yes 
 **2026-12-11 (claims: output coordinates).** Asked whether `.14` also stores each candidate output segment's SHA-256
 (UTF-8 of the exact text, code-point spans as the claims' start and end already are), so a future Hearsay utterance
 join on the candidate's own claims is a lookup by code, the owner said: "Yes".
+
+**2026-12-11 (claims: Hearsay north star alignment).** After walking through a north star in which every fetched page
+is a Hearsay document and the candidate's output a Hearsay utterance, the owner approved: (1) asking Discodon to check
+that the text it hands 3tears as evidence is byte-for-byte what it tells Hearsay, and to settle one canonical text for
+JSON records with Hearsay, and also whether Hearsay returns a reference that is more convenient to pass than the full
+text; (2) the human claim read records each verdict against the claim, the document's hash and the span ("yes yes
+yes"), so the same human judgements can later score Hearsay's matches as well as the grader. Not built now: a matcher
+hook in the engine.
