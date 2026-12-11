@@ -24,6 +24,24 @@ keys were recorded fits on the key, so the deploy rewrites no cut for the format
 digest; `VersionListedOtherwiseError` is exported. `AdvanceNotListedError` holds its positions as plain dicts, so it
 pickles whole when its positions came from a claim's read-only snapshot.
 
+### core: a set's failed cuts from one read of its position
+
+**Added** (cobalt dev: a reports move proving 886 unchanged cuts read one failed record a cut, most of a 41 s move).
+`cut_updates.failed_names` gives a set's failed cuts' names from one KV read of its position's key, and says whether
+they are whole (`FailedNames.known`, `NamesKnown.WHOLE`: every cut of the set with a failed record is named; a name
+may outlive its record). The set's value carries a mark (`#named`) only code that keeps that true writes:
+`record_cut_failed` names a cut in its set's value before writing its record (a value of names alone when the key is
+absent), the set's pass does the same for its own failures, the settle names each cut it leaves out for a record and
+marks the value, and a pass drops a name only when its cut has no record still standing. A value older code wrote is
+not marked; `name_failed_cuts` marks it once (one record read a cut of the set, then a compare-and-set at the
+revision first read).
+
+**Consumers:** record a full that failed after the set's pass with `record_cut_failed` (not `failed_cuts.record_failed`,
+which names nothing); prove the cuts a change did not name from `failed_names` (one read a set), reading a record only
+for a named cut, and when it is not whole call `name_failed_cuts` once or prove nothing. The set's value may now carry
+`#named` beside `#failed`: a reader of the value's tables leaves out every `#`-led field. While replicas on code older
+than this still write, do not trust the mark: such a replica can write a record with no name.
+
 ### core: a file set's cut written under another definition is rebuilt whole; a full at a listed version is that full or refused
 
 **Fixed** (cobalt dev, 2026-12-10: a report's table gained columns and every version kept appending deltas of the
