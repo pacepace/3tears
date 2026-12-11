@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a change-log record past the 256 KiB bound is refused typed and counted
+
+**Changed**. A change record left past the record bound after the writer's splitting (one row or one key prefix
+alone too large for `changed_row_runs` / `changed_prefix_runs`, or a built record past the bound in
+`epoch_change_body` / `epoch_change_record`) is refused with the new `ChangeRecordTooLargeError` (in
+`threetears.core.exceptions`, carrying `table`, `size` and `limit`, pickling whole), and counted in
+`threetears_change_log_records_refused_total` by `table`. Nothing of the commit is appended, nothing is cut short, and
+nothing becomes a whole-table change instead. Before, the same refusals raised a plain `GenerationUnavailableError`
+and counted nothing; the new error subclasses it with the same message, so every caller catching that still catches
+it. A record whose rows carry their values (an L2-first commit) is stored whole as before and is not held to the bound.
+**Consumers**: none need a change.
+
 ### datasources: a statement's columns from its result's description, never the catalogue
 
 **Added**. `RedshiftDriver.statement_columns(sql, *params, timeout_seconds=None)` runs the statement and answers its
