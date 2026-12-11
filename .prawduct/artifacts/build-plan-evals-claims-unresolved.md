@@ -136,6 +136,9 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
 - Provenance coordinates (owner, 2026-12-11): each evidence document stored with the SHA-256 of its exact text, and
   each sentence id with its character span [start, end) in that text, so a Hearsay statement joins a citation by code.
 - Docs, docstring limits, CHANGELOG and MIGRATIONS say what code verifies (provenance) and what it does not (support).
+- Decision made mid-build (the builder's, not a ruling; flagged for the boundary review): one citation's ids come from
+  one piece of evidence, since `ClaimCitation` carries one ref; a citation naming ids of two pieces is sent back for
+  repair, and a ground claim whose reply stays so is unresolved.
 - Acceptance: "He joined that same year" cited with the earlier "1979" sentence passes; an id not shown, or from a
   document of a disallowed provenance, fails; no claim fails because of how a value or subject is written.
 
