@@ -4922,6 +4922,37 @@ class NatsChangeLog:
                 return int(raw.seq), reads
             at = int(raw.seq) + 1
 
+    async def newest_gone(self, start: int, head: int) -> tuple[int | None, int]:
+        """the newest sequence from ``start`` to ``head`` the log no longer holds (aged out, or removed once listed),
+        read back from ``head``, and how many records were read to find it: what a writer names as its key's previous
+        record where :meth:`oldest_unkept` found no unkept record from ``start`` on (the owner's ruling 2026-12-11
+        19:58Z: the writer finds where the log let go itself; no marker record, no clock).
+
+        Reads by sequence (:meth:`at`, one message get a sequence), so only the log's owner calls it, as
+        :meth:`oldest_unkept`. Key of the read: the log's sequence, from ``head`` down. Bound: called where every record
+        held from ``start`` on is kept, so it reads the kept records appended since the last record that left the log,
+        plus one: a burst's commits, never the log's length.
+
+        :param start: the first sequence that may answer
+        :ptype start: int
+        :param head: the log's head, where the read starts
+        :ptype head: int
+        :return: the sequence (``None`` when the log holds every one from ``start`` to ``head``), and the records read
+        :rtype: tuple[int | None, int]
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvReadRefusedError: when this connection's grant does not name the message get
+        :raises KvError: when the log cannot be read
+        """
+        gone: int | None = None
+        reads = 0
+        at = head
+        while gone is None and at >= max(start, 1):
+            reads += 1
+            if await self.at(at) is None:
+                gone = at
+            at -= 1
+        return gone, reads
+
     async def remove_through(self, key: str, seq: int) -> None:
         """remove every record under ``key`` up to and including ``seq``: one purge of the key's subject below
         ``seq + 1``. The log denies deleting one message (``deny_delete``, which a stream update cannot cancel:

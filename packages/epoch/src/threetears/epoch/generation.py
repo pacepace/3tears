@@ -439,41 +439,6 @@ def _chain_break(
     return "aged_out" if any(at + 1 < held_from for at in tails) else None
 
 
-async def _newest_gone(log: ChangeLogLike, start: int, head: int) -> int | None:
-    """the newest sequence from ``start`` to ``head`` the log no longer holds (aged out, or removed once listed), read
-    back from the head, for an append whose log holds no unkept record from ``start`` on: what its record names as the
-    point anything of its key that left the log lies at or below (the owner's ruling 2026-12-11 19:58Z).
-
-    WHY: with no unkept record held, "the oldest unkept record less one" has nothing to stand on, and the head it named
-    before is past records this writer appended a moment ago (another table's, kept): a burst of 40 tables after the
-    log aged out every unkept record (or after the hub removed a table's listed records) named each previous table's
-    record, and every list behind them wrote a gap, so every reader reloaded whole (plan 2 T7b, the catch-up test). No
-    marker record and no clock: what left the log is read from the log, ageing and removal alike.
-
-    Key of the read: the log's sequence (a message get by sequence, :meth:`ChangeLogLike.at`, the hub's own read as
-    ``oldest_unkept`` is). Bound: every record held from the answer to the head is kept (``oldest_unkept`` found no
-    unkept one), so the reads are the kept records appended since the last record that left the log, plus one: a
-    burst's commits, never the log's length.
-
-    :param log: the change log
-    :ptype log: ChangeLogLike
-    :param start: the first sequence that may answer
-    :ptype start: int
-    :param head: the log's head
-    :ptype head: int
-    :return: the sequence, or None when the log holds every one from ``start`` to ``head``
-    :rtype: int | None
-    :raises KvError: when the log cannot be read (``KvReadRefusedError`` without the grant to read by sequence)
-    """
-    gone: int | None = None
-    at = head
-    while gone is None and at >= max(start, 1):
-        if await log.at(at) is None:
-            gone = at
-        at -= 1
-    return gone
-
-
 async def _records_between(log: ChangeLogLike, after: int, upto: int, key: str) -> list[ChangeLogEntry]:
     """one key's records after ``after`` up to ``upto``: one named consumer's read.
 
@@ -2084,12 +2049,12 @@ class EpochGenerationSource(_ChangeLogReading):
         record names that point (the log's oldest unkept record less one): a reader whose mark is at or past it loses
         nothing, and one behind it is told a gap, never walked past one. Where the log holds no unkept record from
         there on (every one aged out, or the hub removed the rest), the point is the newest sequence the log no longer
-        holds (:func:`_newest_gone`), never the log's head (the owner's ruling 2026-12-11 19:58Z).
+        holds (``ChangeLogLike.newest_gone``), never the log's head (the owner's ruling 2026-12-11 19:58Z).
 
         Reads, by key: the key's last record (one direct get on its subject). Then only where the log does not hold
         the key's last record as an unkept one: the log's state (one ``STREAM.INFO``), and on a log that keeps records
         its oldest unkept record (reads by sequence, one per kept record passed, plus one); where it holds none, the
-        read back from the head (:func:`_newest_gone`: one read by sequence per kept record appended since the last
+        read back from the head (``newest_gone``: one read by sequence per kept record appended since the last
         record that left, plus one).
 
         :param change_log: the log
@@ -2113,7 +2078,15 @@ class EpochGenerationSource(_ChangeLogReading):
         try:
             oldest, _ = await change_log.oldest_unkept(start) if state.keeps_records else (state.first_seq, 0)
             if oldest is None:
-                gone = await _newest_gone(change_log, start, state.last_seq)
+                # WHY (the owner's ruling 2026-12-11 19:58Z): with no unkept record held, "the oldest unkept record
+                # less one" has nothing to stand on, and the head named before is past records appended a moment ago
+                # (another table's, kept): a burst of 40 tables after the log aged out every unkept record, or after the
+                # hub removed a table's listed records, named each previous table's record, and every list behind them
+                # wrote a gap, so every reader reloaded whole (plan 2 T7b, the catch-up test). No marker record and no
+                # clock: what left the log is read from the log. Key of the read: the log's sequence, from its head
+                # down. Bound: every record held between the answer and the head is kept, so the reads are the kept
+                # records appended since the last record that left, plus one: a burst's commits, never the log's length
+                gone, _ = await change_log.newest_gone(start, state.last_seq)
         except KvReadRefusedError as exc:
             # a writer granted no read by sequence names the log's head, past anything that left it: a reader behind
             # it is told a gap, never walked past one. Counted and logged, so a writer left without the grant shows

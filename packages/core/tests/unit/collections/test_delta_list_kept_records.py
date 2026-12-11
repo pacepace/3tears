@@ -839,14 +839,15 @@ async def test_a_burst_after_every_unkept_record_aged_out_names_where_the_log_le
     await source.publish_aged_out_through()
     assert (await _log(bus).oldest_unkept(1))[0] is None, "the log holds no record it does not keep"
     reads = 0
-    at = _log(bus).at
+    newest_gone = _log(bus).newest_gone
 
-    async def counted(seq: int) -> Any:
+    async def counted(start: int, head: int) -> tuple[int | None, int]:
         nonlocal reads
-        reads += 1
-        return await at(seq)
+        answer = await newest_gone(start, head)
+        reads += answer[1]
+        return answer
 
-    monkeypatch.setattr(_log(bus), "at", counted)
+    monkeypatch.setattr(_log(bus), "newest_gone", counted)
     other = EpochGenerationSource(bus, keeps_records=True)
     burst: list[tuple[str, str, int]] = []
     for table in tables:
@@ -858,6 +859,27 @@ async def test_a_burst_after_every_unkept_record_aged_out_names_where_the_log_le
         walk = await reader.changes_after(table, reach, token)
         assert walk.complete and [change.token for change in walk.changes] == [token], (table, walk.reason)
         assert read <= n, (table, read)
+
+
+async def test_the_fake_log_reads_back_from_its_head_to_the_newest_sequence_it_no_longer_holds() -> None:
+    """Flips if the test log's ``newest_gone`` answers other than the newest sequence it no longer holds between its
+    two bounds (aged out or removed), reads more than the held records above it plus one, or answers one where it
+    holds every sequence."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, keeps_records=True)
+    await source.advance(_ELSEWHERE)
+    await source.raise_bound(rollups=False)
+    log = _log(bus)
+    first = await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", "1"])], keep=True)
+    aged = await source.advance(_ELSEWHERE)
+    log.age_out(_seq(aged))
+    kept = [await source.advance_with_change(_LISTED, [ChangedRow(ids=["TX", str(n)])], keep=True) for n in range(3)]
+    head = _seq(kept[-1])
+    assert await log.newest_gone(1, head) == (_seq(aged), 4), "three held, then the one that aged out"
+    assert await log.newest_gone(_seq(kept[0]), head) == (None, 3), "every one held: none"
+    await log.remove_through(generation_kv_key(_LISTED), _seq(kept[1]))
+    assert await log.newest_gone(1, head) == (_seq(kept[1]), 2), "a removal leaves its sequences gone too"
+    assert log.holds(_seq(first)) is False
 
 
 async def test_an_append_reads_nothing_once_its_writer_holds_the_key_s_last_record_at_night_size() -> None:

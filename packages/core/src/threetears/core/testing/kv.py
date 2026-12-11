@@ -1719,6 +1719,31 @@ class FakeChangeLog:
                 return entry.seq, reads
         return None, reads + 1
 
+    async def newest_gone(self, start: int, head: int) -> tuple[int | None, int]:
+        """the newest sequence from ``start`` to ``head`` the log no longer holds, read back from ``head`` one sequence
+        at a time, and the records read to find it (each held one passed, and the answer).
+
+        :param start: the first sequence that may answer
+        :ptype start: int
+        :param head: the log's head, where the read starts
+        :ptype head: int
+        :return: its sequence, or ``None`` when every one from ``start`` to ``head`` is held; and the records read
+        :rtype: tuple[int | None, int]
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a pod's grant never names the message get
+        """
+        self._by_sequence_granted()
+        self._present_or_raise()
+        held = {entry.seq for entry in self._entries}
+        gone: int | None = None
+        reads = 0
+        at = head
+        while gone is None and at >= max(start, 1):
+            reads += 1
+            if at not in held:
+                gone = at
+            at -= 1
+        return gone, reads
+
     async def remove_through(self, key: str, seq: int) -> None:
         """remove every record under ``key`` up to and including ``seq``, as a purge of the key's subject does.
 
