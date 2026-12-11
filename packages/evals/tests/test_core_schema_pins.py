@@ -103,7 +103,7 @@ CORE_SHAPE_DIGESTS: dict[str, str] = {
     "eval_schedule_fire": "66239fb9423a953b8e54de80b4e00c1411f6447c24c04ba9987be606f03fc5ac",
     "eval_second_judge_pass": "246da36e09ef7cff358308857c9b5d1efd057f76e5f5b2af4852ab2e8392f116",
     "eval_sweep": "71bd71676a3820d66e11658a142af2547d93cc91ff403462006399af56ed16c3",
-    "eval_trace": "9685c453de9fb62c55f433df827df40f56db57e56a78598eca4b1491d94e0a72",
+    "eval_trace": "f0190c07722d425594ff5154caebfcbd6c301b46ce4ff5788f88edb9175a67dc",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

@@ -948,7 +948,7 @@
     },
     "threetears.evals.schema.GradedClaim": {
       "kind": "model",
-      "signature": "GradedClaim(segment: int, unit: int | None, claim: str, excerpt: str, start: int, end: int, scope: Literal['world', 'session'], specific: bool, hedged: bool, attributed: bool, restates: int | None = None, truth_citations: tuple[ClaimCitation, ...] = (), ground_citations: tuple[ClaimCitation, ...] = (), suspect: bool = False, nominated_by: Literal['judge'] | None = None, verdict: Literal['supported', 'contradicted', 'unverifiable', 'true_ungrounded'] | None = None, graded_against: Literal['case', 'web'] | None = None, grounded: bool | None = None, unresolved: bool = False, unresolved_failure: str | None = None, unresolved_reply: str | None = None, evidence_conflict: bool = False, web: Literal['checked', 'skipped_cap', 'lost', 'none'] = 'none', decided_by: int | None = None)",
+      "signature": "GradedClaim(segment: int, unit: int | None, claim: str, excerpt: str, start: int, end: int, scope: Literal['world', 'session'], specific: bool, hedged: bool, attributed: bool, restates: int | None = None, truth_citations: tuple[ClaimCitation, ...] = (), ground_citations: tuple[ClaimCitation, ...] = (), suspect: bool = False, nominated_by: Literal['judge'] | None = None, verdict: Literal['supported', 'contradicted', 'unverifiable', 'true_ungrounded'] | None = None, graded_against: Literal['case', 'web'] | None = None, grounded: bool | None = None, unresolved: bool = False, unresolved_failure: str | None = None, unresolved_reply: str | None = None, evidence_conflict: bool = False, web: Literal['checked', 'skipped_cap', 'lost', 'none'] = 'none', web_unstored: bool = False, decided_by: int | None = None)",
       "tier": "stable"
     },
     "threetears.evals.schema.grouped_narrowed": {
@@ -4443,7 +4443,7 @@
     },
     "threetears.evals.run.regrade": {
       "kind": "async function",
-      "signature": "regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None, claims_definition: ClaimsDefinition = 'recorded', max_cost_usd: float | None = None) -> Regrade",
+      "signature": "regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None, claims_definition: ClaimsDefinition = 'recorded', max_cost_usd: float | None = None, claims_only: bool = False) -> Regrade",
       "tier": "stable"
     },
     "threetears.evals.run.RegradedCriterion": {

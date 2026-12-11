@@ -651,8 +651,9 @@ class Judged(_Part):
     web_skipped: dict[str, int] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
-        description="On a claim reading: the cells whose web check skipped a claim past its budget, by arm; each "
-        "skipped claim reads unverifiable, never false.",
+        description="On a claim reading: the cells whose web check left a claim unchecked, by arm: past its budget, "
+        "or, graded again from what the cell stored, with no stored web check of it; each skipped claim reads "
+        "unverifiable, never false.",
     )
     web_lost: dict[str, int] = Field(
         default_factory=dict,

@@ -32,7 +32,9 @@ replay keys each by its prompt: a document changed since the recording is anothe
 **Grading under today's definition is asked for, never fallen back to** (:data:`ClaimsDefinition`, ``"current"``):
 every criterion recorded under another fingerprint than today's is graded again whole from what its cell stored
 (:func:`current_claim_inputs`), completed or lost, and the grade, tally and fingerprint it replaced are kept on a
-``ClaimRegrade`` (:func:`apply_claim_regrade`), never read as current.
+``ClaimRegrade`` (:func:`apply_claim_regrade`), never read as current. **It searches nothing:** a live search would
+grade an old cell against pages read today, so a criterion with a web budget reads the web checks the cell stored
+(``stored_web``), and a claim today's grade nominates with no stored check of it reads unchecked (``web_unstored``).
 """
 
 from __future__ import annotations
@@ -43,10 +45,12 @@ from typing import TYPE_CHECKING, Final, Literal, NamedTuple, Protocol
 from threetears.evals.kernel.claims.derived import ClaimDerivation
 from threetears.evals.kernel.claims.grading import (
     GradedCriterion,
+    claim_evidence_digest,
     criterion_fingerprints,
     grade_tally,
     refuse_web_without_search,
 )
+from threetears.evals.kernel.claims.web import StoredCheck, stored_checks
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, StorageError, ValidationFailedError
 from threetears.evals.kernel.run_pages import iter_stored_results
 from threetears.evals.schema.logs import get_logger
@@ -255,6 +259,10 @@ class ReproducibleClaimInputs(NamedTuple):
     #: Today's fingerprint of each criterion of ``regrade``, when they are graded again under today's definition
     #: (:func:`current_claim_inputs`); None when they are graded under the one the cell recorded.
     today: Mapping[str, str] | None = None
+    #: Under today's definition, each criterion of ``regrade`` with a web budget -> the web checks its cell's trace
+    #: stores, which its web step reads instead of searching (empty where none was stored); None under the recorded
+    #: definition, whose web step searches live.
+    stored_web: Mapping[str, tuple[StoredCheck, ...]] | None = None
 
     @property
     def claim_evidence(self) -> ClaimEvidence:
@@ -457,8 +465,16 @@ def current_claim_inputs(
     under the re-cut), its case's reference key, and the run's recorded judge, asked as the run asked it
     (``request_settings="today"``); its template must not have been edited since the run launched. A criterion that
     reads groundedness (``grounded_in``) needs the documents the candidate was given: a cell whose evidence declares
-    none is refused naming it. Whether a criterion with a web budget has a web search to search on is the caller's to
-    hold, when it applies (:func:`refuse_unsearched_claims`). A criterion lost to the trace's cap
+    none is refused naming it.
+
+    **A criterion with a web budget searches nothing**: its web step reads the web checks the cell's trace stores for
+    it (``stored_web``): its grade's and every grade it replaced (``EvalTrace.claim_grades_replaced``), newest first.
+    Each stored check keeps what a reading call is shown (every window's text, title, address and whether it was the
+    snippet only), so it is read again in full under today's prompts; what is not stored is the pages beyond their
+    windows, so no new window is cut and nothing is searched. A claim today's grade nominates with no stored check made
+    of a claim said at its place reads unchecked (``web_unstored``). A stored check is read only against the claim
+    evidence its grade graded: a grade holding checks of other claim evidence than the trace stores places its claims
+    in a text the cell no longer holds, so the criterion is refused naming it. A criterion lost to the trace's cap
     (``evidence_over_cap``) is graded again too, unlike a re-judge under the recorded definition: today's grade cites by
     id and may fit where the old one did not; one that outgrows the trace again is lost again, its calls paid.
 
@@ -471,8 +487,9 @@ def current_claim_inputs(
     :return: The records and the criteria to grade again, each with today's fingerprint (``today``); None when every
         criterion the result holds is already under today's definition.
     :raises ValidationFailedError: The run is still running or recorded no judge, its template was edited since it
-        launched, or a criterion to grade again has no stored claim evidence, or reads groundedness and the cell
-        stored no documents.
+        launched, or a criterion to grade again has no stored claim evidence, reads groundedness and the cell stored
+        no documents, or has a web budget and a stored grade holding web checks of other claim evidence than the trace
+        stores.
     :raises NotFoundError: The template or the case does not load.
     """
     if run.status in NON_TERMINAL_RUN_STATUSES:
@@ -504,6 +521,21 @@ def current_claim_inputs(
             "so today's definition cannot grade them from what was stored",
             remedy="run the cell again with a kind that declares the documents its candidate was given",
         )
+    digest = claim_evidence_digest(evidence)
+    stored_web: dict[str, tuple[StoredCheck, ...]] = {}
+    for name in (name for name in moved if criteria[name].web is not None):
+        graded = trace.claim_grades.get(name)
+        grades = [*([] if graded is None else [graded]), *reversed(trace.claim_grades_replaced.get(name, []))]
+        if elsewhere := [grade for grade in grades if grade.web and grade.claim_evidence_digest != digest]:
+            raise ValidationFailedError(
+                f"result '{result.id}''s claim criterion {name!r} is graded again from the web checks its cell "
+                f"stored, and {len(elsewhere)} of its stored grades holding them graded other claim evidence "
+                f"({', '.join(sorted({grade.claim_evidence_digest[:12] for grade in elsewhere}))}) than its trace "
+                f"stores ({digest[:12]}): the claims those checks were made of were said in a text the cell no longer "
+                "holds, so what was stored cannot be read again for a claim today's definition lists",
+                remedy="run the cell again, which searches live",
+            )
+        stored_web[name] = stored_checks(grades)
     test_case = storage.load_test_case(result.test_case_id, scope_id)
     if test_case is None:
         raise NotFoundError("test_case", result.test_case_id, remedy=FIND_TEST_CASE)
@@ -515,6 +547,7 @@ def current_claim_inputs(
         regrade=moved,
         cut=result.claim_cut,
         today={name: today[name] for name in moved},
+        stored_web=stored_web,
     )
 
 

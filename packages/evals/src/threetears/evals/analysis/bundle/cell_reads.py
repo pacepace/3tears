@@ -372,7 +372,8 @@ def _judges_of(result: ResultView, dimension: str, criterion: str | None) -> lis
 
 
 def _web_skipped_cells(members: Sequence[ResultView], criterion: str) -> int:
-    """How many of a cell's results hold a claim the criterion's web check skipped past its budget.
+    """How many of a cell's results hold a claim the criterion's web check left unchecked: past its budget, or, graded
+    again from what the cell stored, with no stored web check of it (``web_unstored``).
 
     A web step that failed is a cause apart (:func:`_web_lost_cells`, its own caveat).
     """

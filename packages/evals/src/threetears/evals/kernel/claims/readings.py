@@ -310,7 +310,9 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             "cost cap, or cut by the cell's deadline",
             population=_TALLIED,
             evidence="world claims of every tag the judge doubted and no case evidence covered, that the web did not "
-            "check; each reads unverifiable, never false",
+            "check; each reads unverifiable, never false. A grade made again under today's definition from what its "
+            "cell stored searches nothing, and counts here each claim it nominated that no stored web check was of "
+            "(its web_unstored)",
         ),
         "session_claims": _ClaimReadingSpec(
             "Claims about the session itself",

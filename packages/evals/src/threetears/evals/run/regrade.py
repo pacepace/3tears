@@ -39,12 +39,18 @@ completed, lost its ground step or was lost whole; one already under today's is 
 cell stored: its claim evidence and documents as its trace keeps them (counted under the cut its result records), its
 case, and the run's recorded judge; anything today's definition needs that was not stored (no claim evidence, no
 documents for a criterion that reads groundedness) refuses the criterion by name before anything is written or spent
-(:func:`~threetears.evals.run.rejudge.current_claim_inputs`), and a criterion with a web budget searches on the
-caller's ``web_search``, as above. **Report first:** without ``apply`` it names each criterion it would grade, its
-recorded and today's fingerprints, and its price ceiling, the most grading it can cost, priced as the judge phase
-prices a criterion before admitting it (:func:`~threetears.evals.kernel.claims.grading.criterion_ceiling`, each step
-under its own repair budget, a search at the caller's rate or port ceiling), and spends nothing: reading today's
-fingerprints and prices needs the host's judge client, never a call. With ``apply`` the new grade, tally and
+(:func:`~threetears.evals.run.rejudge.current_claim_inputs`). **It searches nothing:** a live search would grade an
+old cell against pages read today, so a criterion with a web budget re-reads, under today's prompts, the web checks the
+cell stored: each claim today's grade nominates is read over the windows of the stored check made of a claim said at
+its place, and one with no such check reads ``skipped_cap`` with ``web_unstored``, counted under ``web_skipped``
+(:meth:`~threetears.evals.kernel.claims.web.WebChecker.recheck`); ``web_search`` is refused under ``"current"``. A
+stored check keeps every window's text, title, address and snippet flag, so it is read again in full; a criterion whose
+stored checks were made over other claim evidence than its trace stores is refused by name. **Report first:** without
+``apply`` it names each criterion it would grade, its recorded and today's fingerprints, and its price ceiling, the
+most grading it can cost, priced as the judge phase prices a criterion before admitting it
+(:func:`~threetears.evals.kernel.claims.grading.criterion_ceiling`, each step under its own repair budget, the web step
+on the stored windows with no search), and spends nothing: reading today's fingerprints and prices needs the host's
+judge client, never a call. With ``apply`` the new grade, tally and
 fingerprint are stored, the old ones kept on a ``ClaimRegrade`` on the result
 (:func:`~threetears.evals.run.rejudge.apply_claim_regrade`), never read as current and never pooled, and the actual
 cost is reported. A second apply finds every criterion under today's fingerprint, and changes nothing. The grade it
@@ -54,7 +60,8 @@ result's: a result write that loses keeps the old grade, and a retry never recor
 **A cap admits it on its price** (``max_cost_usd``): the criteria's ceilings together must fit, every one priced,
 before anything is written or spent; applied, each criterion is held to its own ceiling as the judge phase holds one
 (``hold_exceeded`` past it). The ``result_regrade_claims`` action, a host's door to production, applies only so, as a
-job; ``result_regrade`` reports the ceiling first and never applies a claims re-grade.
+job, its claim criteria alone (``claims_only``: its check and judged dims are left as stored, a failed judged dim
+included); ``result_regrade`` reports the ceiling first and never applies a claims re-grade.
 
 **Judged dims are asked again, never re-scored from a guess.** A judge's reply is not stored, so a judged dim can be
 graded again only by asking its judge. The dims re-asked are those the result's judging failed to answer
@@ -81,7 +88,6 @@ from pydantic import Field
 
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.claims.grading import criterion_ceiling
-from threetears.evals.kernel.claims.web import query_price
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
 from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.kernel.offload import run_blocking
@@ -156,8 +162,9 @@ class RegradedCriterion(EvalBaseModel):
     )
     today_fingerprint: str = Field(description="Today's definition, which it is graded again under.")
     ceiling_usd: float | None = Field(
-        description="The most grading it again can cost, searches included, priced as the judge phase prices a "
-        "criterion before admitting it; None when the judge's client or the web search cannot price a call."
+        description="The most grading it again can cost, priced as the judge phase prices a criterion before admitting "
+        "it, its web step on the windows its cell stored, with no search; None when the judge's client cannot price a "
+        "call."
     )
 
 
@@ -216,7 +223,7 @@ class Regrade(EvalBaseModel):
     claim_cost_usd: float | None = Field(
         default=None,
         description="What grading the claim criteria again cost, searches included (the ClaimRescore's, or under "
-        "`current` the ClaimRegrade's); None when nothing was graded or it is unpriced.",
+        "`current`, which searches nothing, the ClaimRegrade's); None when nothing was graded or it is unpriced.",
     )
     judge_cost_usd: float | None = Field(
         default=None, description="What asking the judge again cost; None when nothing was asked or it is unpriced."
@@ -235,6 +242,7 @@ async def regrade(
     external_rates: ExternalRateTable | None = None,
     claims_definition: ClaimsDefinition = "recorded",
     max_cost_usd: float | None = None,
+    claims_only: bool = False,
 ) -> Regrade:
     """Grade one stored result again from what its cell stored, and report every verdict that moved.
 
@@ -248,17 +256,17 @@ async def regrade(
     Under ``claims_definition="current"`` the claim criteria named are instead every one the result holds under
     another definition than today's, completed or lost, each with its recorded and today's fingerprints and its price
     ceiling (``claims_redefined``, ``claim_ceiling_usd``); reading them needs the host's judge client, and calls
-    nothing. Applied, each is graded again whole under today's definition and the grade it replaced is kept on a
-    ``ClaimRegrade`` (the module docstring).
+    nothing. Applied, each is graded again whole under today's definition from what its cell stored, its web step
+    included, which searches nothing, and the grade it replaced is kept on a ``ClaimRegrade`` (the module docstring).
 
     **A cap admits the re-grade on its price** (``max_cost_usd``, under ``"current"``), as the judge phase admits a
     criterion against a run's cap: the criteria's price ceilings together must fit it, every one priced, before
     anything is written or spent, reported or applied; applied, each criterion is held to its own ceiling, so a call
     that would take it past is refused and the criterion lost as ``hold_exceeded``, and the re-grade spends at most the
-    cap wherever a call's price ceiling bounds what it is billed (a call or search billed above its price passes its
-    hold by that excess alone, as in the judge phase). A
-    failed judged dim is refused beside a cap, since re-asking it spends outside the ceiling. The ``result_regrade_claims``
-    action applies through this, its cap required.
+    cap wherever a call's price ceiling bounds what it is billed (a call billed above its price passes its hold by that
+    excess alone, as in the judge phase). A failed judged dim is refused beside a cap, since re-asking it spends outside
+    the ceiling, unless ``claims_only`` leaves it as stored. The ``result_regrade_claims`` action applies through this,
+    its cap required, ``claims_only``.
 
     :param host: The host: the result's store, the world registry a ``state.*`` check resolves through
         (``profile.world``), and, to apply a judged re-ask, the judge clients.
@@ -267,16 +275,20 @@ async def regrade(
     :param checks: Re-grade its check dims from its trace.
     :param judges: Name its failed judged dims, and ask them again when applying.
     :param apply: Store the new verdicts and ask the judge; ``False`` (the default) reports and spends nothing.
-    :param web_search: The web search a lost claim criterion with a web budget is graded again on, or a lost web step
-        is finished on, live: the run's own port, or a recording of it for a replay (``rejudge_result``). ``None``
-        refuses such a criterion by name when applying, before anything is written.
+    :param web_search: Under ``"recorded"``, the web search a lost claim criterion with a web budget is graded again
+        on, or a lost web step is finished on, live: the run's own port, or a recording of it for a replay
+        (``rejudge_result``). ``None`` refuses such a criterion by name when applying, before anything is written.
+        Under ``"current"``, which searches nothing, it is refused.
     :param external_rates: The run's rate table, which prices a search its port reports no cost for, as the run did;
-        ``None`` declares none.
+        ``None`` declares none. Unread under ``"current"``.
     :param claims_definition: Which definition the claim criteria are graded again under
         (:data:`~threetears.evals.run.rejudge.ClaimsDefinition`): ``"recorded"`` (the default, unchanged) or
         ``"current"``, today's.
     :param max_cost_usd: Under ``"current"``, the most the re-grade may spend, in dollars, which admits and holds it
         (above); ``None`` admits it unpriced and holds nothing, as before.
+    :param claims_only: Grade its claim criteria alone: its check dims and judged dims are left as stored, untouched,
+        and a failed judged dim is neither named nor refused (it has a re-judge of its own). ``checks`` and ``judges``
+        are then unread. False (the default) is everything above.
     :return: What moved, what was left as stored and why, and whether it was written.
     :raises NotFoundError: No such result, or its run, in the scope.
     :raises ValidationFailedError: Its run is still pending or running; or a failed judged dim's apparatus cannot be
@@ -285,17 +297,27 @@ async def regrade(
         when applying, a lost claim criterion with a web budget and no ``web_search``, before anything is written.
         Under ``"current"``, also reporting, a criterion to grade again whose stored inputs today's definition cannot
         grade from (:func:`~threetears.evals.run.rejudge.current_claim_inputs` names it), before anything is written.
-        With ``max_cost_usd``, also reporting: the criteria's ceilings together pass it, one cannot be priced, one
-        with a web budget has no ``web_search``, or a judged dim failed, before anything is written or spent.
+        With ``max_cost_usd``, also reporting: the criteria's ceilings together pass it, one cannot be priced, or a
+        judged dim failed (unless ``claims_only``), before anything is written or spent. ``web_search`` given under
+        ``"current"``, before anything is read.
     :raises ValueError: Applying a judged re-ask on a host that supplies no completion clients, before anything is
         written; under ``"current"``, any claims re-grade, reported or applied, on such a host.
     :raises ConflictError: Something else wrote the result since it was read: nothing of the checks was stored. Raised
         by the judged re-ask too, after the checks were stored.
     """
     current = claims_definition == "current"
+    if current and web_search is not None:
+        raise ValidationFailedError(
+            f"result '{result_id}' is graded again under today's claim definition, which searches nothing: its web "
+            "step reads the web checks its cell stored, so a grade of an old cell is never made against pages read "
+            "today, and a web search would be used for nothing",
+            remedy="grade it again with no web_search",
+        )
+    if claims_only:
+        checks, judges = False, True
     read = await run_blocking(
         host.blocking_executor,
-        partial(_read, judges=judges, claims_recorded=not current),
+        partial(_read, judges=judges, claims_recorded=not current, judged_dims=not claims_only),
         host.storage,
         result_id,
         scope_id,
@@ -305,6 +327,8 @@ async def regrade(
     outcomes: list[GoalStateOutcome] | None = None
     if checks:
         outcomes = _regrade_checks(report, result, read, world=host.profile.world, provenance=run.apparatus_provenance)
+    elif claims_only:
+        report.checks_not_regraded = "only its claim criteria were asked for (claims_only=True)"
     else:
         report.checks_not_regraded = "checks were not asked for (checks=False)"
     report.judge_dims = failed
@@ -313,9 +337,7 @@ async def regrade(
     if judges and current:
         # Read before anything is written, so a criterion today's definition cannot grade from what was stored is
         # refused by name with nothing stored, whether reported or applied.
-        report.claims_redefined = await _claims_off_today(
-            host, result, run, scope_id, web_search=web_search, external_rates=external_rates
-        )
+        report.claims_redefined = await _claims_off_today(host, result, run, scope_id)
         claims = [line.criterion for line in report.claims_redefined]
         ceilings = [line.ceiling_usd for line in report.claims_redefined]
         if ceilings and None not in ceilings:
@@ -329,15 +351,14 @@ async def regrade(
                 remedy="re-ask its judged dims first, then grade its claim criteria again under the cap",
             )
         if claims:
-            template = await run_blocking(host.blocking_executor, judged_template, host.storage, run, scope_id)
-            refuse_unsearched_claims(template, claims, web=web_search)
             holds = _admitted(report, max_cost_usd)
     report.claim_criteria = claims
     report.claims_pending = list(read.claims_pending)
     if apply and (failed or claims):
         # Refused here, before the checks are written, rather than after.
         host.completion_clients("a re-grade's judged dims and claim criteria")
-    if apply and claims:
+    if apply and claims and not current:
+        # Under today's definition nothing is searched, so only the recorded one asks for a web search.
         template = await run_blocking(host.blocking_executor, judged_template, host.storage, run, scope_id)
         refuse_unsearched_claims(template, claims, web=web_search)
     if apply and outcomes is not None:
@@ -359,6 +380,7 @@ async def regrade(
             external_rates=external_rates,
             claims_definition=claims_definition,
             claim_holds=holds,
+            claims_only=claims_only,
         )
         # The record this pass appended, never one an earlier pass left.
         records = rejudged.claim_regrades if current else rejudged.claim_rescores
@@ -420,21 +442,13 @@ def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
     return holds
 
 
-async def _claims_off_today(
-    host: EvalHost,
-    result: EvalResult,
-    run: EvalRun,
-    scope_id: str,
-    *,
-    web_search: WebSearch | None,
-    external_rates: ExternalRateTable | None,
-) -> list[RegradedCriterion]:
+async def _claims_off_today(host: EvalHost, result: EvalResult, run: EvalRun, scope_id: str) -> list[RegradedCriterion]:
     """Each claim criterion of ``result`` graded under another definition than today's, with both fingerprints and the
     most grading it again can cost; no call is made.
 
     Today's fingerprints and the prices are read through the run's recorded judge, on the host's judge client, as the
     judge phase reads them before admitting a criterion: the client's prices brought up to date, and each criterion
-    priced per step under its own repair budget, a search at the caller's rate or its port's ceiling
+    priced per step under its own repair budget, its web step on the windows its cell stored, with no search
     (:func:`~threetears.evals.kernel.claims.grading.criterion_ceiling`). A criterion that cannot be priced reads None.
 
     :raises ValidationFailedError: A criterion to grade again cannot be graded from what the cell stored
@@ -457,8 +471,8 @@ async def _claims_off_today(
         today = inputs.today
         assert today is not None  # current_claim_inputs names today's fingerprint of each criterion it grades again
         await refresh_prices(client)
-        query_usd = query_price(web_search, external_rates)[0] if web_search is not None else None
         criteria = {criterion.name: criterion for criterion in inputs.template.claim_criteria}
+        stored_web = inputs.stored_web or {}
         for name in inputs.regrade:
             ceiling: float | None
             try:
@@ -467,7 +481,7 @@ async def _claims_off_today(
                     inputs.claim_evidence,
                     key=inputs.test_case.reference,
                     client=client,
-                    query_usd=query_usd,
+                    stored_web=stored_web.get(name) if criteria[name].web is not None else None,
                 )
             except Exception as e:  # prawduct:ok-broad-except — the judge's client prices; an unpriced one reads None
                 # NOSILENT: the report says the criterion is unpriced, as the judge phase admits it unpriced.
@@ -500,11 +514,20 @@ class _Read:
     claims_pending: tuple[str, ...]
 
 
-def _read(storage: EvalStorage, result_id: str, scope_id: str, *, judges: bool, claims_recorded: bool) -> _Read:
+def _read(
+    storage: EvalStorage,
+    result_id: str,
+    scope_id: str,
+    *,
+    judges: bool,
+    claims_recorded: bool,
+    judged_dims: bool = True,
+) -> _Read:
     """The result, its etag, its run, what its cell stored, and its failed judged dims held to reproducibility.
 
     ``claims_recorded``: whether the claim criteria due are the ones the recorded definition grades again (a lost one,
     or a lost web step); under today's definition they are read once today's fingerprints are (:func:`regrade`).
+    ``judged_dims``: whether its judged dims are read at all; False when its claim criteria alone are asked for.
 
     :raises NotFoundError: No such result or run.
     :raises ValidationFailedError: The run is still being written, or a failed judged dim cannot be reproduced.
@@ -524,8 +547,13 @@ def _read(storage: EvalStorage, result_id: str, scope_id: str, *, judges: bool, 
     case = storage.load_test_case(result.test_case_id, scope_id)
     failed, why_not = (
         _failed_judge_dims(storage, result, run, scope_id)
-        if judges
-        else ([], "judged dims were not asked for (judges=False)")
+        if judges and judged_dims
+        else (
+            [],
+            "judged dims were not asked for (judges=False)"
+            if not judges
+            else "only its claim criteria were asked for (claims_only=True): its judged dims are left as stored",
+        )
     )
     return _Read(
         result=result,

@@ -602,8 +602,9 @@ CORE_SCHEMA_VERSION: int = 15
 #:   document's whole text, None for a title) and ``text`` (default None), the cited sentences as the evidence holds
 #:   them; ``value_words`` and ``subject_words`` (default None) store the words the grader says it relied on, as it
 #:   gave them, never checked. ``ClaimGrade.documents`` (default empty, each a ``DocumentDigest``: a document id and
-#:   the SHA-256 of its exact text) and ``ClaimGrade.segment_sha256`` (default empty, one per output segment) name the
-#:   texts those spans and each claim's ``start`` and ``end`` index. Each is left out while unset. A citation by ids
+#:   the SHA-256 of its exact text) and ``ClaimGrade.segment_sha256`` (default empty, one per output segment, of its
+#:   text as held: ``Segment.text``, trimmed of leading and trailing whitespace when built) name the texts those spans
+#:   and each claim's ``start`` and ``end`` index. Each is left out while unset. A citation by ids
 #:   stores no ``quote`` (optional before it); a web check still stores its ``quote``, the cited text's first
 #:   CLAIM_QUOTE_CHARS characters, and a ``value_span`` over the whole of it, so an older build reads what decided it.
 #:   A result graded again under a later claim definition than it was graded under records it:
@@ -612,9 +613,12 @@ CORE_SCHEMA_VERSION: int = 15
 #:   criterion, a ``ClaimRegradePrior``: the fingerprint, and tally or loss, it replaced; the grade it replaced is kept
 #:   on the trace, ``EvalTrace.claim_grades_replaced`` (default empty, left out while empty, outside
 #:   ``CLAIM_TRACE_BYTES``: criterion -> the grades replaced, oldest first). Read for its spend and never as a reading:
-#:   no reader pools a prior tally or a replaced grade. In no identity, key, label key or digest. A build at core minor
-#:   27 or below reads such a result's new tally, fingerprint and grade as it reads any, and keeps the record and the
-#:   replaced grades under its newer-minor tolerance, leaving the re-grade's spend out of a budget. The builds of this
+#:   no reader pools a prior tally or a replaced grade. In no identity, key, label key or digest. Such a re-grade
+#:   searches nothing: a claim it nominates that no stored web check is of reads ``web`` ``skipped_cap`` with
+#:   ``GradedClaim.web_unstored`` (default False, left out while False) naming why. A build at core minor
+#:   27 or below reads such a result's new tally, fingerprint and grade as it reads any, and keeps the record, the
+#:   replaced grades and ``web_unstored`` under its newer-minor tolerance, leaving the re-grade's spend out of a budget
+#:   and reading such a claim as ``skipped_cap``, which it is. The builds of this
 #:   line at this same minor 28 from before these two fields (the claims-unresolved chunk builds pushed before the
 #:   re-grade) do NOT: the tolerance reaches only a newer minor, so they refuse a result carrying ``claim_regrades`` and a
 #:   trace carrying ``claim_grades_replaced`` (``extra_forbidden``, naming each). A host that rolls back to such a pin

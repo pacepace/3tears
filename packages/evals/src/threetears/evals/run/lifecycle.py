@@ -59,7 +59,6 @@ from threetears.evals.run.rejudge import (
     failed_judge_dims,
     recorded_judge_pins,
     refuse_claims_over_the_trace,
-    refuse_unsearched_claims,
     reproducible_claim_inputs,
     reproducible_judge_inputs,
 )
@@ -260,6 +259,7 @@ async def rejudge_result(
     external_rates: ExternalRateTable | None = None,
     claims_definition: ClaimsDefinition = "recorded",
     claim_holds: Mapping[str, float] | None = None,
+    claims_only: bool = False,
 ) -> EvalResult:
     """Re-score a finished result's failed judge dimensions and lost claim criteria from the evidence its judge read.
 
@@ -307,7 +307,10 @@ async def rejudge_result(
     and one already under today's is left as it is, lost or not: the lost, web-step and fingerprint rules above do not
     apply. The new grade, tally and fingerprint replace the old, and a
     :class:`~threetears.evals.schema.models.ClaimRegrade` keeps what they replaced
-    (:func:`~threetears.evals.run.rejudge.apply_claim_regrade`). A failed judge dimension is re-asked as ever.
+    (:func:`~threetears.evals.run.rejudge.apply_claim_regrade`). **It searches nothing:** a criterion with a web budget
+    reads the web checks its cell stored (:meth:`~threetears.evals.kernel.claims.web.WebChecker.recheck`), so a grade
+    of an old cell is never made against pages read today, and ``web_search`` is refused. A failed judge dimension is
+    re-asked as ever, unless ``claims_only``.
 
     :param host: The host: the result's store, the judge clients it builds — through the same
         run-pinned resolution the launch scored through — and how a judge call that raised
@@ -316,7 +319,8 @@ async def rejudge_result(
     :param scope_id: The partition the result's run lives in.
     :param web_search: The web search a lost criterion with a web budget is graded again on, its web step included,
         and a lost web step is finished on, live: the run's own port, or a recording of it for a replay. ``None``
-        refuses either by name before any call. A completed check is never searched again.
+        refuses either by name before any call. A completed check is never searched again. Under ``"current"`` it is
+        refused: that re-grade searches nothing.
     :param external_rates: The run's rate table, which prices a search its port reports no cost for, as the run did:
         a search is billed at what it reports, else at the rate declared for ``(identity, "query")``, else at the
         port's ``price_ceiling``. ``None`` declares none.
@@ -326,12 +330,14 @@ async def rejudge_result(
         holds a criterion: a call or search that would take its spend past it is refused and the criterion lost as
         ``hold_exceeded``, a call that cannot be priced included. Given, every criterion to grade again must have one
         (refused as changed since it was priced, before any call, otherwise). ``None`` holds nothing.
+    :param claims_only: Grade its claim criteria alone: its judged dims are left as stored, untouched, a failed one
+        included (they have a re-judge of their own). False (the default) re-asks a failed one beside them.
     :return: The result as stored after the re-judge. Dims that failed again stay missing
         and are named in its recomposed ``judge_error``; criteria lost again stay lost, with their new loss.
     :raises NotFoundError: No result, run, template, judge config or test case with the recorded id.
     :raises ValidationFailedError: The result has neither a failed judge dimension nor a lost claim criterion or web
         step (under ``"current"``: nor a criterion under another definition than today's), or only ones lost to the
-        trace's cap, or an apparatus input cannot be reproduced
+        trace's cap; ``web_search`` was given under ``"current"``; or an apparatus input cannot be reproduced
         (:func:`~threetears.evals.run.rejudge.reproducible_judge_inputs`,
         :func:`~threetears.evals.run.rejudge.reproducible_claim_inputs` and
         :func:`~threetears.evals.run.rejudge.current_claim_inputs` name which input and why).
@@ -346,23 +352,34 @@ async def rejudge_result(
         could not be updated, or a claims re-judge's trace did not land (then nothing was stored).
     """
     storage = host.storage
+    current = claims_definition == "current"
+    if current and web_search is not None:
+        raise ValidationFailedError(
+            f"result '{result_id}' is graded again under today's claim definition, which searches nothing: its web "
+            "step reads the web checks its cell stored, so a grade of an old cell is never made against pages read "
+            "today, and a web search would be used for nothing",
+            remedy="grade it again with no web_search",
+        )
     # Every read and write below is a store call, so each runs on the host's blocking executor, off the loop.
     settled, were_pending = await run_blocking(
         host.blocking_executor, _settle_before_rejudge, storage, result_id, scope_id, claim_derivations(host.profile)
     )
-    current = claims_definition == "current"
     # Settled, and nothing else failed: a criterion settled lost here had no stored trace, which nothing can grade.
     if (
         not current
         and settled is not None
-        and settled.judge_error is None
+        and (claims_only or settled.judge_error is None)
         and set(settled.claim_failures) <= were_pending
         and not claims_due_rejudge(settled)[1]
     ):
         return settled
     clients = host.completion_clients("a re-judge")
     read = await run_blocking(
-        host.blocking_executor, partial(_rejudge_inputs, claims_current=current), storage, result_id, scope_id
+        host.blocking_executor,
+        partial(_rejudge_inputs, claims_current=current, claims_only=claims_only),
+        storage,
+        result_id,
+        scope_id,
     )
     result, etag, run, inputs, failed = read.result, read.etag, read.run, read.inputs, read.failed
     judge_model = (
@@ -399,13 +416,13 @@ async def rejudge_result(
                 if settled is not None:
                     # Settling a pending criterion was all there was to do.
                     return settled
+                dims = "no judged dim asked for" if claims_only else "no judged dim whose judging failed"
                 raise ValidationFailedError(
-                    f"result '{result_id}' has no judged dim whose judging failed, and every claim criterion it holds "
-                    "is already graded under today's definition: nothing to grade again",
+                    f"result '{result_id}' has {dims}, and every claim criterion it holds is already graded under "
+                    "today's definition: nothing to grade again",
                     remedy="read its claim readings as they are",
                 )
             if claim_inputs is not None:
-                refuse_unsearched_claims(claim_inputs.template, claim_inputs.regrade, web=web_search)
                 if claim_holds is not None and (unheld := [n for n in claim_inputs.regrade if n not in claim_holds]):
                     raise ConflictError(
                         f"result '{result_id}' holds claim criteria {', '.join(map(repr, unheld))} to grade again "
@@ -437,7 +454,7 @@ async def rejudge_result(
         if claim_inputs is not None:
             billing = _BilledClaimsClient(
                 judge_service.default_client(),
-                web=web_search,
+                web=None if current else web_search,
                 rates=external_rates,
                 holds=claim_holds if current else None,
             )
@@ -706,6 +723,7 @@ async def _regrade_claims(
     """
     evidence = inputs.claim_evidence
     criteria = {criterion.name: criterion for criterion in inputs.template.claim_criteria}
+    stored_web = inputs.stored_web
     graded = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in inputs.regrade}
     regraded: dict[str, GradedCriterion | str] = {}
     for name in (name for name in criteria if name in {*inputs.regrade, *inputs.web_steps}):
@@ -733,8 +751,10 @@ async def _regrade_claims(
                 what=f"Re-judge of result {result_id}: claim criterion {name}",
                 derivation=derivations.get(name),
                 cut=inputs.cut,
-                search=client.search if criteria[name].web is not None else None,
+                search=client.search if criteria[name].web is not None and stored_web is None else None,
                 sink=sinks.setdefault(name, ClaimCallSink()),
+                # Under today's definition the web step reads what the cell stored, and searches nothing.
+                stored_web=None if stored_web is None or criteria[name].web is None else stored_web.get(name, ()),
             )
         regraded[name] = outcome
         if not isinstance(outcome, str):
@@ -842,12 +862,16 @@ class _RejudgeRead(NamedTuple):
     failed: list[str]
 
 
-def _rejudge_inputs(storage: EvalStorage, result_id: str, scope_id: str, *, claims_current: bool) -> _RejudgeRead:
+def _rejudge_inputs(
+    storage: EvalStorage, result_id: str, scope_id: str, *, claims_current: bool, claims_only: bool = False
+) -> _RejudgeRead:
     """Everything a re-judge reads before it pays for a call, or the refusal — the store reads of
     :func:`rejudge_result`, its claim criteria's apart (:func:`~threetears.evals.run.rejudge.reproducible_claim_inputs`).
 
     :param claims_current: Whether the claim criteria are graded again under today's definition: whether any is due is
         then known only once today's fingerprints are read, so a result with no failed dim is not refused here.
+    :param claims_only: Whether the claim criteria alone are asked for: a failed judged dim is then left as stored, and
+        no judge input is read for it.
     :return: The result, the etag its rewrite must present, its run, the run's reproduced judge inputs when a dim
         failed, and the dims to re-ask.
     :raises NotFoundError: No result, run, template, judge config or test case with the recorded id.
@@ -859,7 +883,7 @@ def _rejudge_inputs(storage: EvalStorage, result_id: str, scope_id: str, *, clai
     if result is None:
         raise NotFoundError("result", result_id, remedy=FIND_RESULT)
     claims_due = claims_current or any(claims_due_rejudge(result))
-    if result.judge_error is None and not claims_due:
+    if (claims_only or result.judge_error is None) and not claims_due:
         refuse_claims_over_the_trace(result)
         raise ValidationFailedError(
             f"result '{result_id}' has no judge_error and lost no claim criterion or web step — nothing failed to "
@@ -867,7 +891,7 @@ def _rejudge_inputs(storage: EvalStorage, result_id: str, scope_id: str, *, clai
             remedy="re-judge only a result whose judging failed; to measure its judge again, use a judge repeat",
         )
     run = get_run(storage, result.eval_run_id, scope_id)
-    if result.judge_error is None:
+    if claims_only or result.judge_error is None:
         return _RejudgeRead(result, etag, run, None, [])
     failed = failed_judge_dims(result, list(run.effective_judges or {}))
     inputs = reproducible_judge_inputs(

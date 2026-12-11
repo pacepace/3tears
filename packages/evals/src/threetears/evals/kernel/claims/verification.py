@@ -577,8 +577,21 @@ type _Step = Literal["truth", "ground"]
 _STEPS: Final[tuple[_Step, ...]] = ("truth", "ground")
 
 #: A web check's outcome as the verdict table reads it: what the page said; that the cell's budget, the cost cap or the
-#: deadline left it unchecked (``skipped_cap``); or that the web step failed before deciding it (``lost``).
-type WebOutcome = Literal["true", "false", "inconclusive", "skipped_cap", "lost"]
+#: deadline left it unchecked (``skipped_cap``); that a grade made again from what its cell stored had no stored check
+#: of it to read (``skipped_unstored``, stored as ``skipped_cap`` with ``GradedClaim.web_unstored``); or that the web
+#: step failed before deciding it (``lost``).
+type WebOutcome = Literal["true", "false", "inconclusive", "skipped_cap", "skipped_unstored", "lost"]
+
+#: The outcomes that leave a claim unchecked, each as a claim's ``web`` stores it.
+_UNCHECKED: Final[Mapping[str, str]] = MappingProxyType(
+    {"skipped_cap": "skipped_cap", "skipped_unstored": "skipped_cap", "lost": "lost"}
+)
+
+
+def _web_state(outcome: WebOutcome) -> dict[str, Any]:
+    """A claim's stored web state for a web outcome: ``web``, and ``web_unstored`` where no stored check was read."""
+    return {"web": _UNCHECKED.get(outcome, "checked"), "web_unstored": outcome == "skipped_unstored"}
+
 
 type Verdict = Literal["supported", "contradicted", "unverifiable", "true_ungrounded"]
 
@@ -801,8 +814,9 @@ class WebGraded:
     """What the web check left for one nominated claim, as its grade reads it.
 
     :ivar outcome: What the page said (``true``, ``false``, ``inconclusive``); ``skipped_cap``, the cell's web budget,
-        the run's cost cap or the cell's deadline left it unchecked; or ``lost``, the web step failed before deciding
-        it. The last two read ``unverifiable``.
+        the run's cost cap or the cell's deadline left it unchecked; ``skipped_unstored``, a grade made again from what
+        its cell stored had no stored check of it to read; or ``lost``, the web step failed before deciding it. The
+        last three read ``unverifiable``.
     :ivar call: The call whose answer fixed its verdict, by its place in the grade's calls; None where no verdict
         call was asked (skipped, or no window read), and the truth call stands.
     """
@@ -878,11 +892,7 @@ def graded_claims(
                     "unresolved_failure": finding.unresolved_failure,
                     "unresolved_reply": finding.unresolved_reply,
                     "evidence_conflict": verdict.evidence_conflict,
-                    "web": "none"
-                    if checked is None
-                    else checked.outcome
-                    if checked.outcome in {"skipped_cap", "lost"}
-                    else "checked",
+                    **({"web": "none"} if checked is None else _web_state(checked.outcome)),
                     "decided_by": decided,
                 }
             )
@@ -925,7 +935,7 @@ def redecided_claims(claims: Sequence[GradedClaim], web: Mapping[int, WebGraded]
                     "verdict": verdict.verdict,
                     "graded_against": verdict.graded_against,
                     "evidence_conflict": verdict.evidence_conflict,
-                    "web": checked.outcome if checked.outcome in {"skipped_cap", "lost"} else "checked",
+                    **_web_state(checked.outcome),
                     # A claim no verdict call decided keeps the call it was decided by before: its truth call.
                     "decided_by": claim.decided_by if checked.call is None else checked.call,
                 }
@@ -2369,8 +2379,10 @@ def _index(shown: Mapping[_Step, _Shown]) -> tuple[EvidenceRef, ...]:
 
 
 def text_sha256(text: str) -> str:
-    """The SHA-256 of ``text`` exactly as given, encoded as UTF-8, in lowercase hex: never normalized, folded,
-    trimmed or re-ended first, so it names the very string a span into it indexes. A document's, and a segment's.
+    """The SHA-256 of ``text`` exactly as given, encoded as UTF-8, in lowercase hex: this function never normalizes,
+    folds, trims or re-ends it, so it names the very string a span into it indexes. A document's, and a segment's; a
+    segment's text is trimmed of leading and trailing whitespace when the ``Segment`` is built, so its digest is of
+    that trimmed text.
 
     :param text: The text, as stored.
     :return: The digest.

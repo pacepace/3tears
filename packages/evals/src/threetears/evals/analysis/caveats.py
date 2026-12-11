@@ -178,7 +178,7 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "claims_unread": "B",  # the host's claim reader could not read some cells: its derived readings rest on fewer
         "claims_silent": "B",  # the candidate said nothing in some cells: the readings rest on the cells it spoke in,
         # and an arm silent on a different share of cells is withheld as a lopsided loss is
-        "claims_web_skipped": "B",  # some cells' web checks skipped claims past their budget: read unverifiable
+        "claims_web_skipped": "B",  # some cells' web checks left claims unchecked (a budget, or nothing stored)
         "claims_web_lost": "B",  # some cells' web steps failed, a cause apart from the budget: read unverifiable
         "claims_web_replayed": "B",  # some cells' web checks read a recording, never a live search
         "request_settings": "B",  # default: the code page's "request settings not confirmed"

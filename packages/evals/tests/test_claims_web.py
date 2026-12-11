@@ -5,7 +5,10 @@ it is sent, and a scripted search, so nothing is spent and each page is chosen. 
 itself nominated (no case evidence bears on it, and the judge doubts it); case evidence is never searched past; the
 candidate's own documents are never shown; a web verdict quotes a window it was shown; what was not checked reads
 ``skipped_cap`` and ``unverifiable``, never false; a port's failure loses the criterion once, never retried; and its
-searches are billed as the cell's judge spend in rows of their own. The text is invented: a reading room's almanac.
+searches are billed as the cell's judge spend in rows of their own. A stored cell graded again under today's claim
+definition searches nothing: its web step reads the windows the cell stored, through the spend action too, a claim it
+nominates with no stored check reads unchecked and is counted as skipped, and stored checks of other claim evidence
+refuse the criterion by name before any spend. The text is invented: a reading room's almanac.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from threetears.evals.kernel.claims.grading import (
     criterion_steps,
 )
 from threetears.evals.kernel.claims.readings import claim_readings
+from threetears.evals.kernel.claims.web import stored_checks
 from threetears.evals.kernel.host import ReplayMiss
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.provider import withhold_failure_detail
@@ -50,8 +54,8 @@ from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.actions import Caller, eval_catalogue, standard_tools
-from threetears.evals.ops import OpsHost
-from threetears.evals.run import regrade
+from threetears.evals.ops import JobsStarted, OpsHost, await_job
+from threetears.evals.run import Regrade, regrade
 from threetears.evals.run.runner import StoredCell, StoredCells, judge_witnessed_output
 from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_cell, stamp_witnessed_judge
 from threetears.evals.schema.completion import BoundCompletionClient, CompletionClient, CompletionProtocolDefect
@@ -1213,6 +1217,157 @@ async def test_the_regrade_action_applies_over_a_pending_criterion_without_refus
     assert again.asked == []
     stored = off_loop(host.storage.load_eval_result, result.id, "u")
     assert stored is not None and stored.claim_failures == {}
+
+
+#: The fingerprint an earlier build graded the cells below under: invented, and never today's.
+_EARLIER = "e" * 64
+
+
+def _graded_earlier(host: Any, result: Any) -> tuple[Any, Any]:
+    """Store ``result`` and its trace as an earlier build left them: every criterion under an earlier definition."""
+    trace = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert trace is not None
+    tallies = {
+        name: tally.model_copy(update={"criterion_fingerprint": _EARLIER})
+        for name, tally in result.claim_tallies.items()
+    }
+    earlier = result.model_copy(
+        update={"claim_tallies": tallies, "claim_fingerprints": dict.fromkeys(result.claim_fingerprints, _EARLIER)}
+    )
+    grades = {
+        name: grade.model_copy(update={"criterion_fingerprint": _EARLIER}) for name, grade in trace.claim_grades.items()
+    }
+    off_loop(host.storage.save_eval_result, earlier, trace.model_copy(update={"claim_grades": grades}))
+    stored = off_loop(host.storage.load_eval_result, result.id, "u")
+    stored_trace = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored is not None and stored_trace is not None
+    return stored, stored_trace
+
+
+async def _checked_earlier(again: _FakeWebJudge) -> tuple[Any, Any, Any, _FakeWebSearch, str]:
+    """A cell whose one claim the web checked true, stored under an earlier definition, its port then made to fail
+    any search; and today's fingerprint."""
+    port = _FakeWebSearch()
+    host, result = await _stored_web_cell(_FakeWebJudge(), again, port)
+    today = result.claim_fingerprints[_CRITERION]
+    earlier, earlier_trace = _graded_earlier(host, result)
+    (record,) = earlier_trace.claim_grades[_CRITERION].web
+    assert record.outcome == "true" and port.queries == ["Lantern Almanac first printed"]
+    port.failure = AssertionError("a re-grade under today's definition searched")
+    return host, earlier, earlier_trace, port, today
+
+
+async def test_the_claims_regrade_action_grades_a_web_criterion_again_over_the_stored_windows_searching_nothing() -> (
+    None
+):
+    """Under today's definition the web step reads the windows the cell stored, so the spend action, which no web
+    search reaches, grades a criterion with a web budget; nothing is searched, and the price is the stored windows'."""
+    again = _FakeWebJudge(usd_per_call=0.01)
+    host, earlier, earlier_trace, port, today = await _checked_earlier(again)
+    ops = OpsHost.reading(host)
+    (tool, *_) = eval_catalogue().mount_all(standard_tools())
+
+    started = await tool.call(
+        {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+        host=ops,
+        caller=Caller(scope_id="u", identity="agent:regrade"),
+    )
+    assert not started.is_error and started.structured is not None, started.text
+    (status,) = await await_job(ops, JobsStarted.model_validate(started.structured), "u")
+
+    assert status.state == "completed" and status.result is not None
+    report = Regrade.model_validate(status.result)
+    assert (report.applied, report.claim_criteria) == (True, [_CRITERION])
+    assert again.asked == ["claim_listing", "claim_truth", "claim_web_verdict"], "no search was written"
+    assert port.queries == ["Lantern Almanac first printed"], "the first grade's search alone"
+    stored_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert stored_trace is not None
+    grade = stored_trace.claim_grades[_CRITERION]
+    (old,) = earlier_trace.claim_grades[_CRITERION].web
+    (record,) = grade.web
+    assert grade.criterion_fingerprint == today
+    assert (record.queries, record.urls, record.windows) == (old.queries, old.urls, old.windows)
+    (claim,) = grade.claims
+    assert (claim.verdict, claim.web, claim.web_unstored) == ("true_ungrounded", "checked", False)
+    criterion = _criterion()
+    ceiling = criterion_ceiling(
+        criterion,
+        _EVIDENCE,
+        key=None,
+        client=cast(CompletionClient, again),
+        stored_web=stored_checks([earlier_trace.claim_grades[_CRITERION]]),
+    )
+    assert report.claim_ceiling_usd == ceiling, "priced on the stored windows, with no search"
+    assert report.claim_cost_usd == pytest.approx(0.006), "three calls, and no search billed"
+    assert report.claim_cost_usd is not None and ceiling is not None and report.claim_cost_usd <= ceiling
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored is not None and stored.claim_fingerprints == {_CRITERION: today}
+    assert not [row for row in stored.claim_regrades[0].usage if row.provider == _PORT], "no search in its spend"
+
+
+async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_unchecked_and_is_counted_as_skipped() -> None:
+    both = json.dumps(
+        {
+            "claims": [
+                {"claim": 0, "citations": [], "suspect": True},
+                {"claim": 1, "citations": [], "suspect": True},
+            ]
+        }
+    )
+    again = _FakeWebJudge(
+        script={"claim_listing": [_listing(_listed(0, _FIRST), _listed(1, _SECOND))], "claim_truth": [both]}
+    )
+    host, earlier, _, port, _ = await _checked_earlier(again)
+
+    report = await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    assert report.claim_criteria == [_CRITERION]
+    assert again.asked.count("claim_web_verdict") == 1 and "claim_web_queries" not in again.asked
+    assert port.queries == ["Lantern Almanac first printed"], "nothing searched for the new claim"
+    stored_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored_trace is not None and stored is not None
+    first, second = stored_trace.claim_grades[_CRITERION].claims
+    assert (first.web, first.web_unstored, first.verdict) == ("checked", False, "true_ungrounded")
+    assert (second.web, second.web_unstored, second.verdict) == ("skipped_cap", True, "unverifiable")
+    assert second.model_dump(mode="json")["web_unstored"] is True, "the reason is stored on the claim"
+    (counts,) = stored.claim_tallies[_CRITERION].by_judge
+    assert (counts.web_checked, counts.web_skipped, counts.unverifiable) == (1, 1, 1)
+    assert claim_readings(_CRITERION, stored.claim_tallies[_CRITERION])[f"{_CRITERION}_web_skipped"] == 1
+
+
+@pytest.mark.parametrize("apply", [False, True])
+async def test_stored_web_checks_of_other_claim_evidence_refuse_the_criterion_by_name_before_any_spend(
+    apply: bool,
+) -> None:
+    again = _FakeWebJudge(usd_per_call=0.01)
+    host, earlier, earlier_trace, _, _ = await _checked_earlier(again)
+    grade = earlier_trace.claim_grades[_CRITERION]
+    elsewhere = earlier_trace.model_copy(
+        update={"claim_grades": {_CRITERION: grade.model_copy(update={"claim_evidence_digest": "f" * 64})}}
+    )
+    off_loop(host.storage.save_eval_result, earlier, elsewhere)
+    before = off_loop(host.storage.load_eval_result_with_etag, earlier.id, "u")
+
+    with pytest.raises(ValidationFailedError, match=repr(_CRITERION)) as refused:
+        await regrade(host, earlier.id, "u", checks=False, apply=apply, claims_definition="current")
+
+    assert "other claim evidence" in refused.value.message
+    assert again.asked == [], "refused before any call"
+    assert off_loop(host.storage.load_eval_result_with_etag, earlier.id, "u") == before
+    assert off_loop(host.storage.load_eval_trace, earlier.id, "u") == elsewhere
+
+
+async def test_a_web_search_handed_to_a_regrade_under_todays_definition_is_refused_before_anything_is_read() -> None:
+    again = _FakeWebJudge()
+    host, earlier, _, port, _ = await _checked_earlier(again)
+
+    with pytest.raises(ValidationFailedError, match="searches nothing"):
+        await regrade(host, earlier.id, "u", apply=True, claims_definition="current", web_search=port)
+    with pytest.raises(ValidationFailedError, match="searches nothing"):
+        await rejudge_result(host, earlier.id, "u", claims_definition="current", web_search=port)
+
+    assert again.asked == [] and off_loop(host.storage.load_eval_result, earlier.id, "u") == earlier
 
 
 async def test_a_take_up_grades_the_cells_it_runs_on_the_runs_own_web_search() -> None:

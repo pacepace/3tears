@@ -19,10 +19,12 @@ applied, the new grade, tally and fingerprint replace the old, which a ``ClaimRe
 second apply changes nothing; a cell that stored no documents is refused by name before anything is spent; and a
 default re-grade leaves such a cell as it was. Through the app it applies as a spend: ``result_regrade_claims`` admits it
 on its price under a required cap, refuses it with nothing spent over the cap, and runs it as a job that holds each
-criterion to its ceiling and returns what it cost. The grade it replaced stays on the trace, written with the new one,
+criterion to its ceiling and returns what it cost, touching the claim criteria alone: a failed judged dim stays as
+stored. The grade it replaced stays on the trace, written with the new one,
 so a result write lost after the trace's loses no grade and a retry never records the new grade as the one replaced;
-and a run graded under an earlier definition pools with today's runs once graded again. The text is invented: a
-reading room's almanac and its shelf notes.
+and a run graded under an earlier definition pools with today's runs once graded again. A segment's text is held
+trimmed of its outer whitespace, and its digest is of that trimmed text. The text is invented: a reading room's almanac
+and its shelf notes.
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ from typing import Any, cast
 
 import pytest
 
-from packages.evals.tests.factories import make_eval_run, memory_storage
+from packages.evals.tests.factories import declared, make_eval_run, memory_storage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals.actions import Caller, eval_catalogue, standard_tools
@@ -71,6 +73,7 @@ from threetears.evals.run import RegradedCriterion, regrade
 from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedError, EvalRunCostCap
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService
+from threetears.evals.run.launch import build_judge_service
 from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.run.runner import (
     RunnerOptions,
@@ -226,7 +229,8 @@ class _FakeClaimsJudge:
     """Answers each call by the reply schema it is sent: a rubric dimension a 4, each claims step from its script.
 
     ``script`` maps a reply schema's name to what each call of it answers in turn (the last answers every later
-    call), an exception it raises, or ``hang`` for a call that never answers. Records every call's schema name, and
+    call), an exception it raises, or ``hang`` for a call that never answers; a rubric dimension's (``judge_reply``)
+    too, where scripted. Records every call's schema name, and
     the inputs bound around it.
     """
 
@@ -245,7 +249,7 @@ class _FakeClaimsJudge:
         name = (response_format or {}).get("json_schema", {}).get("name", "")
         self.asked.append(name)
         self.bound.append((name, current_call_inputs()))
-        if name == "judge_reply":
+        if name == "judge_reply" and name not in self.script:
             return _Reply(content=json.dumps({"reasoning": "reads well", "criteria_scores": {"doc.clarity": 4}}))
         answers = self.script.get(name) or [_ANSWERS[name]]
         answer = answers[min(self.asked.count(name), len(answers)) - 1]
@@ -1208,10 +1212,12 @@ async def _stored_cell(
     *,
     trace_stored: bool = True,
     storage: EvalStorage | None = None,
+    kind: _FakeClaimsKind | None = None,
     **run_fields: Any,
 ) -> tuple[EvalHost, Any, Any]:
-    """One claims-only cell graded by ``first`` and stored under a finished run, on a host whose judge is ``again``;
-    its trace stored too unless ``trace_stored`` is False, as a cell whose trace write never landed."""
+    """One cell graded by ``first`` and stored under a finished run, on a host whose judge is ``again``; its trace
+    stored too unless ``trace_stored`` is False, as a cell whose trace write never landed. Claims-only unless ``kind``
+    hands its judge evidence too."""
     host = toyhost_host(
         clients=lambda role, model, *, temperature=None: cast(BoundCompletionClient, again), storage=storage
     )
@@ -1225,8 +1231,7 @@ async def _stored_cell(
         test_case_ids=[case.id],
         status="completed",
         judge_model=_JUDGE,
-        effective_judges={},
-        **{"judge_asked_settings": JUDGE_REQUEST_SETTINGS, **run_fields},
+        **{"judge_asked_settings": JUDGE_REQUEST_SETTINGS, "effective_judges": {}, **run_fields},
     )
     off_loop(host.storage.save_eval_run, run)
     outcome = await run_one_result(
@@ -1239,7 +1244,9 @@ async def _stored_cell(
         eval_run_id=run.id,
         scope_id="u",
         judge_service=_service(first),
-        options=RunnerOptions(candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, _FakeClaimsKind(_output()))}),
+        options=RunnerOptions(
+            candidate_kinds={_KIND: lambda _cell: cast(CandidateKind, kind or _FakeClaimsKind(_output()))}
+        ),
         variant=DerivedVariantIdentity(
             variant_key=compute_variant_key(_MODEL_ONLY), identity_version=IDENTITY_VERSION, levers=_MODEL_ONLY
         ),
@@ -2044,3 +2051,63 @@ async def test_a_run_graded_under_an_earlier_claim_definition_pools_with_todays_
     regraded = off_loop(host.storage.load_eval_result, earlier.id, "u")
     assert regraded is not None
     assert cell(run, [regraded]) == cell(sibling, [graded_today])
+
+
+async def test_the_claims_regrade_action_grades_the_claims_and_leaves_a_failed_judged_dim_as_stored() -> None:
+    """A claims re-grade has nothing to do with judged dims: a result whose judged dim failed has its claim criteria
+    graded again through the spend action, and the failed dim is left exactly as stored, for its own re-judge."""
+    template = _template(rubric=(declared(_RUBRIC[0]),))
+    again = _FakeClaimsJudge(usd_per_call=0.01)
+    judging = toyhost_host(clients=lambda role, model, *, temperature=None: cast(BoundCompletionClient, again))
+    judges = off_loop(build_judge_service, judging, template, _JUDGE, judged_artifact=JudgedArtifact.DOCUMENT)
+    host, result, trace = await _stored_cell(
+        _FakeClaimsJudge(script={"claim_ground": ["not json"], "judge_reply": ["not json"]}),
+        template,
+        again,
+        kind=_FakeClaimsKind(_output(judged=True), judged_artifact=JudgedArtifact.DOCUMENT),
+        effective_judges=judges.effective_judges,
+    )
+    today = result.claim_fingerprints[_CRITERION]
+    earlier, _ = _graded_earlier(host, result, trace)
+    assert earlier.judge_error is not None and earlier.rubric_scores == []
+    named = await regrade(host, earlier.id, "u", checks=False, claims_definition="current")
+    assert named.judge_dims == ["doc.clarity"], "a judged dim whose judging failed, which a re-judge would ask"
+    ops = OpsHost.reading(host)
+    (tool, *_) = eval_catalogue().mount_all(standard_tools())
+
+    started = await tool.call(
+        {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+        host=ops,
+        caller=Caller(scope_id="u", identity="agent:regrade"),
+    )
+    assert not started.is_error and started.structured is not None, started.text
+    (status,) = await await_job(ops, JobsStarted.model_validate(started.structured), "u")
+
+    assert status.state == "completed" and status.result is not None
+    report = Regrade.model_validate(status.result)
+    assert (report.claim_criteria, report.judge_dims) == ([_CRITERION], [])
+    assert report.judges_not_regraded is not None and "claims_only" in report.judges_not_regraded
+    assert "judge_reply" not in again.asked, "the judged dim was not asked again"
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored is not None and stored.claim_fingerprints == {_CRITERION: today}
+    untouched = ("judge_error", "rubric_scores", "judge_cannot_tell", "judge_rescores", "judge_config_ids")
+    assert {field: getattr(stored, field) for field in untouched} == {
+        field: getattr(earlier, field) for field in untouched
+    }, "the failed judged dim stays failed, exactly as stored"
+
+
+async def test_a_segment_given_outer_whitespace_is_held_trimmed_and_its_digest_is_of_the_trimmed_text() -> None:
+    assert Segment(text="  text  ").text == "text"
+    padded = ClaimEvidence(
+        segmentation="sentences-v1",
+        segments=(Segment(text="  Welcome back to the reading room.\n"), Segment(text=f"  {_SENTENCE}  ", unit=0)),
+        documents=(_NOTES,),
+    )
+
+    _, trace = await _cell(_FakeClaimsJudge(), _template(), _FakeClaimsKind(_output(evidence=padded)))
+
+    grade = trace.claim_grades[_CRITERION]
+    assert grade.segment_sha256 == tuple(
+        hashlib.sha256(text.encode("utf-8")).hexdigest() for text in ("Welcome back to the reading room.", _SENTENCE)
+    ), "each segment's digest is of its text as held, trimmed of its outer whitespace"
+    assert hashlib.sha256(f"  {_SENTENCE}  ".encode()).hexdigest() not in grade.segment_sha256
