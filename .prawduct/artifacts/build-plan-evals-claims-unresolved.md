@@ -4,7 +4,7 @@ version: 1
 scope: evals-claims-unresolved
 branch: evals/claims-unresolved
 base: evals/main
-partition: "Chunks 01, 02 and 03 sequential, one Opus builder in an isolated worktree reset to this branch's tip; the main session integrates on evals/claims-unresolved, runs the chunk Critic, the full suite once, the statistics certification, and cuts the .14 integration tag for Discodon."
+partition: "Chunks 01 to 04 sequential, one Opus builder in an isolated worktree reset to this branch's tip; the main session integrates on evals/claims-unresolved, runs the chunk Critic, the full suite once, the statistics certification, and cuts the .14 integration tag for Discodon."
 last_validated: 2026-12-11
 ---
 
@@ -44,6 +44,17 @@ read below C on the grounded share).
   normalized in code (casefold, whitespace, quote and dash characters, numbers against number words). A citation may
   span adjacent ids, so a subject named in one sentence and its value in the next can be cited together. No model
   judges claim presence (ruling 2026-09-22).
+
+## Late requirements
+
+- **LR-1** (2026-12-11 · why: new-consumer · surfaced: 24adca511) — A stored cell graded under an earlier claim
+  definition can be graded again under today's, keeping the old grade: Discodon's owner-approved AFTER re-grade of prod
+  runs 01a26527 and 01a26548 (10 cells, every one with a lost ground step) needs it, and Chunk 01 moved the verifier's
+  identity. Impact walk: `run/regrade.py` change; `run/rejudge.py` (`claims_due_rejudge`, the fingerprint refusal)
+  change; `run/lifecycle.py` (`rejudge_result`) change; `actions/engine.py` (`result_regrade` params) change; pooling
+  readers of `claim_fingerprints` (`analysis/bundle`, `analysis/lenses`) checked in the chunk; `run_remeasure` checked,
+  unaffected (no model call). Found by grep on `claim_fingerprints`, `claims_due_rejudge`, `result_regrade`; a
+  paraphrased restatement elsewhere may be missed.
 
 **Out of scope:** a classifier or second model judging support. The truth step's repair rule (a truth failure still
 costs the criterion). Discodon's template. The before/after unresolved rate on prod cells is Discodon's re-grade
@@ -103,14 +114,32 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
   seventy-nine"; a subject sentence plus the next sentence's value passes, 3 sentences or non-adjacent ids fail; a value
   absent from the cited sentences still fails (the Bad-arm case); module docstring states the new citation rule.
 
-### Chunk 03: the page shows the bracket
+### Chunk 03: a stored cell is graded again under today's claim definition
+
+- `result_regrade` grades a claim criterion again under TODAY's definition when the cell's recorded fingerprint
+  (`EvalResult.claim_fingerprints`) differs from today's, whether the criterion completed, lost its ground step, or was
+  lost whole. Opt-in by the caller (a new parameter), so a default re-grade's meaning is unchanged.
+- Inputs are only what the cell stored: its claim evidence and documents (as `recut_claim_evidence` keeps them) and
+  its case; anything today's definition needs that the cell did not store refuses the criterion by name before anything
+  is written or spent. The judge is the run's recorded judge; a web budget searches on the caller's web search, as
+  today.
+- Report first (no `apply`): names each criterion it would grade, its recorded and today's fingerprints, and the price
+  ceiling. With `apply`: the new grade, tally and fingerprint are stored, the old grade and tally are kept on a rescore
+  record (never pooled, never read as current), and the cost is reported.
+- The re-graded result pools only with results graded under the same fingerprint, never with the old ones.
+- Writes stay conditional on what was read (`ConflictError`); an applied re-grade is idempotent.
+- Acceptance: a completed cell with a lost ground step, graded under an older fingerprint, re-grades under today's and
+  reads a grounded share; the old grade survives on the rescore record; a cell missing its stored documents refuses by
+  name; report-only spends nothing and names the ceiling; a second apply changes nothing.
+
+### Chunk 04: the page shows the bracket
 
 - The report page shows `grounded_share_resolved` as detail beside the grounded share (the bracket), and
   `unresolved_share` where the claim readings rank. Tufte bar: one figure leads, the bracket is disclosure.
 - Acceptance: a page golden or test over a campaign with unresolved claims shows the headline, the bracket and the
   unresolved share; a campaign with none shows no bracket noise.
 
-### Chunk 04 (main session): integrate and ship
+### Chunk 05 (main session): integrate and ship
 
 - Chunk Critic; full suite once on the pool; `test_stats_certificate.py`; then re-certify on the `.14` tree
   (`integrate/discodon-search-extract` + evals/main), tag `discodon-search-extract.14`, send Discodon the SHA.
