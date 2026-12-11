@@ -333,3 +333,49 @@ model's judgment; the governing section states that purpose and what judgment mu
 ranking or a phrasebook. It amends the 12-10 (later) ruling (3) from a rule code applies to the frame the model works
 in. Lands in a new governing section (`information-architecture.md` §3.4) and the analyst skill. Not granted: merging
 any PR.
+
+**2026-12-10 (night, later).** On the governing section's three follow-ups, the owner said "yes to all recs". (1) Where
+an analyst report exists, its headline is also the code-written page's headline, with code's sentence below it as the
+plain facts; `report/verdict.py` adds no further ranking rules and changes only to keep its sentences true. (2) The
+editor's first rubric item, "First screen", becomes "Most important takeaway" (does the page lead with what matters most
+to this reader, and is it true?); the 11-of-14 pass bar stays for now, revisited after the before-and-after pages. (3)
+Live spend approved: about 8 campaigns, each written under the old and the new analyst skill, on the promo-credit
+Anthropic keys, hard cap $40. Lands in `information-architecture.md` §3.4 and `build-plan-evals-report-takeaway.md`
+on `evals/report-takeaway`. Not granted: merging any PR, spend past $40.
+
+**2026-12-10 (night, last).** Two asks, both "yes". (1) Drop the second half of the (night, later) ruling (1): code's
+sentence is not put on the analyst's page. The analyst's page already replaces the code page wherever a readable report
+exists (`analysis/service.py` `campaign_report`), so a campaign shows one headline; the half that would have set code's
+line under the analyst's headline is withdrawn, and `information-architecture.md` §3.4 is amended to match. (2) Fix,
+on `evals/report-takeaway`, an analyst page served over evidence that has since moved: the page itself says so in one
+line at its top (e.g. "Written before 3 more runs finished; regenerate to include them"), reusing the check the
+listing already makes; Discodon is told. Not granted: merging any PR.
+
+**2026-12-10 (night, last).** On the before-and-after run's writer and size, (a) Opus on 6 campaigns, (b) Opus on 8 at
+$60, (c) Sonnet on 8: "yep a". So Chunk 03 runs Opus 5.5 as writer and editor on 6 held-out campaigns, hard cap $40,
+the writer on the promo-credit Anthropic keys with failover and the judge on OpenRouter (disclosed: the harness needs a
+judge of another family; under $1 expected). Not granted: spend past $40.
+
+**2026-12-10 (evening, after the live run).** The live run ($13.69) stopped most reports early on Opus's worst-case
+turn ceiling against a $2.50 budget; the drafted headlines of all six cases were shown side by side. Asked (1) to promote
+the most-important-takeaway candidate to the shipped skill now, on those headlines, rather than rerun at a $60 cap:
+"yes new defaults"; (2) to tell Discodon to check its analyst budget on Opus (and of the page's new moved-evidence
+line): "yes please do". Chunk 04 of `build-plan-evals-report-takeaway.md`. Not granted: merging any PR, further spend.
+
+**2026-12-10 (late evening).** Rung 5's documented writer-eval replay stopped matching once the promoted editor renamed
+rubric item 1, because the scoring and pairwise judges read the shipped rubric. Asked (A) add a writer-eval option to
+pin the judges to an older rubric, or (B) re-record that example's judge calls (about 28 Gemini Flash calls on
+OpenRouter, under $1) and update the docs to the new output: "yeah B is better". So the judges' rubric stays the
+shipped skill's, as designed; the example's judge recordings are re-recorded and the ladder doc shows what they now
+print. Not granted: spend past $1 on this, merging any PR.
+
+**2026-12-10 (night, close).** Two asks, "yes to both". (1) Force the verify pass on `evals/report-takeaway` over the 3
+inherited v0.96.7 failures (`test_api_surface` x2, `test_changelog_names_consumer_changes`), which fail identically on
+`evals/main` and `develop`, as on #1465. (2) Give the page-layout flake (`test_presentation_host_fit`, headless Chromium
+crashing or hanging on loaded Mac runners) a timeout on the render step and capture the browser's own logs on failure,
+on `fix/pool-load-flakes`. Not granted: merging any PR.
+
+**2026-12-11.** Asked (1) to merge `evals/report-takeaway` into `evals/main` as a true merge, then cut the `.13`
+integration tag (`.12` plus `evals/main`), re-certify the statistics claims and send Discodon the SHA; and (2) to delete
+the merged local branch `worktree-agent-a7ccd82e3ccc129bd` and reap the two delegate worktrees whose commits
+`evals/report-takeaway` already carries, the owner said: "Yes to both".

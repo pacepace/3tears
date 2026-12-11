@@ -724,7 +724,7 @@ async def test_a_review_unreadable_twice_ends_review_failed_and_stores_nothing()
     result = await written(model)
 
     assert result.ending == "review_failed" and result.stored is None
-    assert "item 1 is named 'First screen'" in result.outcome.reason
+    assert "item 1 is named 'Most important takeaway'" in result.outcome.reason
 
 
 async def test_the_editor_request_carries_nothing_of_the_analysts_session() -> None:

@@ -71,3 +71,12 @@ date = 2026-11-14
 basis = "unmeasured"
 monthly_envelope_usd = 50
 reason = "the owner's one-row ruling (#1124): charts.md states that a one-row change chart is refused and points a single gap to a compare chart of the pair, the rule the code now applies, not measured"
+
+[[shipped]]
+skill = "4b56e5fa17dc3c96169936d11322e36b9152f81b4cb2dca56a9611e819033e35"
+analyst = "1a4150ac6d75f7ff7dd1000a109478fa58814a9f2866c77bd6d7bf80379d451d"
+editor = "175774acecb1013777c2fd8a0507f0c065e38108524bccbfa9281abcb45d6443"
+date = 2026-12-10
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's promotion ruling (2026-12-10, 'yes new defaults'): the headline is the reader's most important takeaway by judgment, T1 to T5 hard and the rest considerations, the editor's item 1 'Most important takeaway'; promoted on the owner's read of the drafted headlines of a live run against the previous skill (campaign 01a26119-99ad-71f7-b493-0e2ab5c1e76f, Opus 5.5 writer and editor, 6 held-out cases, $13.69), whose gate read undecided with most reports stopped early on their budget, so not measured; one principles.md sentence restores the run's predecessor wording that a cost comparison names the provider each model was served by and never ranks models on cost alone; after the run and before shipping, the digests moved again for the review's fixes: the retired words quoted in full where writing.md and editor.md forbid them, one rule for an undecided difference written in them (a should_fix, a must_fix only where the sentence states a difference or sameness the evidence does not hold), and two exemplar headlines that now state no more than their evidence (Kairo's decided regression, r2's gate cleared on its point estimate alone)"

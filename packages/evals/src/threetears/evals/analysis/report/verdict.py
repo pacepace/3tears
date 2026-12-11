@@ -1,5 +1,12 @@
 """The report's first screen in words: the arms line and the verdict line, both written by code, never by the writer.
 
+**What code's line is for** (``information-architecture.md`` §3.4, owner 2026-12-10). Code has no judgment of
+importance, so its line ranks nothing: it states plainly what the evidence shows and makes no claim about what matters
+most. The rules below change only to keep a code sentence true, never to rank one reading above another, and they are
+no model for the analyst, whose headline is the most important takeaway chosen by judgment. Code's line leads only the
+code-only page: a campaign whose analysis has a report document this version reads is served the analyst's page whole
+(:func:`~threetears.evals.analysis.service.campaign_report`), its headline first, and this line is not on it.
+
 **The verdict is the first rule that fires**, in this order, and it leads with the result, never a method caveat.
 Before any of them, a reading with a run that did not finish and no failed setup opens on what stopped the run, with
 no verdict (:func:`unfinished_line`, the ``unfinished`` rule): whether there is a verdict to open with is one decision,
@@ -37,15 +44,15 @@ contrast tested says the same decision and figures (:func:`led_sentences`, over 
 margin's reading) says the row's own, in the same form (``scorecard.row_sentence`` and ``scorecard.row_figures``).
 After the decision, each arm
 is the subject of its figures and the interval says what it allows (:func:`interval_words`), never its level, which
-the table's header states. Each measure and guardrail is named as the page names it, and a cost is never the lead
-(:func:`_is_cost`).
+the table's header states. Each measure and guardrail is named as the page names it, and a cost is never code's lead
+(:func:`_is_cost`); where a model writes the headline, a cost leads when it is the takeaway.
 
-**A reading every arm ties on is never the lead, and is not named there** (owner, 2026-12-09 and 2026-12-10): the
-lead is the campaign's most important conclusion, and a tie is true but obvious, worth no more than saying no arm met
-the bar. Where each arm passed the same count of the same graded trials (:func:`arms_tie_on_pass_rate`), or reads a
-grader's measure, check or judged dimension the same over the same cases (:func:`arms_tie_on`), no contrast on it can
-separate them, so the line leads on the next reading listed; where none separates them, it says the evidence cannot
-tell the arms apart, plainly, never listing what was compared. A tied reading stays in the tables, as data. A tie a
+**A reading every arm ties on is never the lead, and is not named there** (owner, 2026-12-09 and 2026-12-10): no
+contrast on it can tell the arms apart, so a line leading on it would state the obvious in the place of what the
+evidence does show. Where each arm passed the same count of the same graded trials (:func:`arms_tie_on_pass_rate`), or
+reads a grader's measure, check or judged dimension the same over the same cases (:func:`arms_tie_on`), no contrast on
+it can separate them, so the line leads on the next reading listed; where none separates them, it says the evidence
+cannot tell the arms apart, plainly, never listing what was compared. A tied reading stays in the tables, as data. A tie a
 margin settles is none: it answers the question. The advice above the line is never moved by a tie: it reads the
 reading fixed in advance (:func:`advised_verdicts`), and where that one ties it says its action alone
 (``Advice: keep v1.``).

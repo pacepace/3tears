@@ -223,6 +223,7 @@ _NUMBERS_MODULES = frozenset(
         "costs",
         "criteria",
         "depth",
+        "evidence_moved",
         "depth_reading",
         "errors",
         "first_screen",

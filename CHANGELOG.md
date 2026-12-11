@@ -6,6 +6,39 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: the analyst's headline is the reader's most important takeaway
+
+**Changed:** the shipped analyst skill frames a report's headline as the single most important takeaway for the
+reader's decision, chosen and worded by the model's judgment: a call, a trade, a gain with its price, "no difference"
+when that is the news, or what is unresolved, with cost free to lead (owner, 2026-12-10). Five truth lines bind every
+takeaway (`writing.md`, What must hold): every figure through a figure key, nothing stronger than its evidence, words
+that agree with their figures, a caveat that could reverse the takeaway travelling with it, and arms named as the
+reader knows them. Every other writing rule is now a consideration with its reason. The editor's first rubric item,
+`First screen`, is renamed `Most important takeaway` (does the page lead with what matters most to this reader, and is
+that takeaway true?), and a takeaway stated stronger than its evidence, or missing a caveat that could reverse it, is
+a must_fix. The 11-of-14 pass bar is unchanged. Promoted on the owner's read of a live run against the previous skill,
+not measured (`PROMOTIONS.toml`).
+
+**Hosts:** an editor's answer names item 1 `Most important takeaway`; one naming `First screen` is refused against the
+shipped `editor.md`. A report writer template created from now on scores `report_writer.most_important_takeaway` in
+place of `report_writer.first_screen`; a template already stored keeps the rubric it was created with.
+
+### evals: an analyst's page over evidence that has since moved says so
+
+**Fixed:** the analyst's page a campaign is served (`campaign_report`, `report_read`) no longer reads as the
+campaign's current takeaway once its evidence has moved since the report was written. Where the campaign holds other
+runs than the report read, or a run it read unfinished has since finished, been archived or left the campaign, the
+page opens with one line under its masthead, after what stopped a run and before a draft's line, in HTML
+(`<p class="callout warn" data-part="moved">`), Markdown and text alike, every count from the data: `Written before 1
+of its runs finished; regenerate the report to read the campaign as it stands.` One check decides it
+(`threetears.evals.analysis.evidence_moved`), and the campaign listing's `why_regenerate` reads the same one, its
+words unchanged. A report over the campaign's current evidence, the code-only page, and a version read by its id
+(`report_doc_id`) are as they were.
+
+**Hosts:** the served page of a campaign whose evidence moved since its report gains that first line (a rendered-page
+change; a host pinning page strings or the HTML's first callouts sees it). `ReportDocument.needs_regeneration` and the
+JSON form are unchanged.
+
 ### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
 
 **Fixed:** a reading every arm ties on is never a campaign's lead nor an aspect's verdict line's, and is not named
