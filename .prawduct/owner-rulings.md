@@ -479,3 +479,8 @@ from live-searched cells (`web_stored`, fingerprint marked `+stored-web`); (2) a
 today's definition keeps today's fingerprint and is taken by the next re-grade, its ground or web step included, except
 `evidence_over_cap`, a pending trace, `documents_undeclared` and `unresolved_over_ceiling`; (3) replaced grades count
 against `CLAIM_TRACE_BYTES`, refused before any spend when they would not fit, never trimmed.
+
+**2026-12-11 (typecheck: #1283 closed; Discodon pins .14).** On the measurement posted on #1472 (a cold whole-project
+typecheck 3.3 to 4.7 min on a quiet box against 15 min under contention; warm 1 to 5 s on the probe), the owner said
+"yes agreed, close with evidence": #1283 is closed, not worth reviving for speed; the cheap fixes on #1472 stand. And
+"yes" to Discodon moving its pin to `discodon-search-extract.14` (c08b8cfe1).
