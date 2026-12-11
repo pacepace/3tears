@@ -483,8 +483,11 @@ def pool(
 ) -> tuple[dict[str, dict[str, int]], str]:
     """Run every shard on the pool as one request and read each one's counts back. Returns them by shard id, and the
     request's id."""
+    # A shard that errors or fails is retried once, alone, on another runner: every shard is a seeded, deterministic
+    # count, so a retry reproduces it exactly and a real break fails again, while a runner too loaded to answer within
+    # its stall bound no longer costs the whole certification.
     command = [
-        *testament, "run", "--no-fallback", "--no-cache", "--suite", "simulation", "--json=summary",
+        *testament, "run", "--no-fallback", "--no-cache", "--retry-failed", "--suite", "simulation", "--json=summary",
         "--", SHARD_FILE, "-q",
     ]  # fmt: skip
     with watchdog.phase("pool request"):
@@ -519,6 +522,10 @@ def pool(
             )
         request = str(envelope.get("request_id", "")) or request
         out.say(f"pool: request {request} passed")
+        for item in report.get("items", []):
+            if isinstance(item.get("flaky"), dict):
+                # Passed on its retry: named, so a shard that keeps needing one is seen, never read as a clean pass.
+                out.say(f"pool: {item.get('id')} passed on its retry")
     with watchdog.phase("metrics read-back"):
         counts = counts_of(key, watchdog, out, testament=testament)
     return counts, request
