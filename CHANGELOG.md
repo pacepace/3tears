@@ -19,7 +19,7 @@ record cleared goes from both). Where the hub does not declare or grant `pod-sta
 before, for that lease's life. `LandedCuts` keeps its notes there, and `LandedFollow` watches the notes in both buckets
 while pods move over (`pod_state.state_buckets`), so it hears an old pod's note and a new pod's.
 `subject_permissions`: a tool pod is granted `{ns}-pod-state` on its own keys, as it is `{ns}-leases`; the hub holds
-the whole bucket. **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
+the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
 `await lease.bucket()`, and call it once as the pod starts. Old pods keep working: nothing they read is removed. The
 contract step (no fallback read, `pod-state` required at start, the old keys purged from `leases`) comes once every
 pod runs this.
