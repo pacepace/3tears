@@ -71,6 +71,7 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import UTC, datetime, timedelta, timezone
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any, Final
 
 from langchain_core.tools import StructuredTool
@@ -89,6 +90,7 @@ from threetears.search.contracts import (
     Candidate,
     CandidateSet,
     ContentSlot,
+    Converter,
     FailureRecord,
     Locator,
     Provenance,
@@ -215,6 +217,14 @@ def pdf_reader(
     """
 
     async def read(body: bytes) -> CarrierText:
+        """The PDF's text, and how many of its pages it covers.
+
+        :param body: the fetched PDF
+        :ptype body: bytes
+        :return: its text, title, date, notes and coverage
+        :rtype: CarrierText
+        :raises CarrierUnreadable: when it is not a PDF, will not parse, or takes too long
+        """
         if b"%PDF-" not in body[:_PDF_SIGNATURE_WINDOW]:
             raise CarrierUnreadable(
                 "the file says it is a PDF but is not one",
@@ -250,14 +260,46 @@ def pdf_reader(
             # read would otherwise look like one the PDF does not have
             notes.append("Parts of the PDF could not be read: " + "; ".join(parsed.page_faults) + ".")
         title = (parsed.metadata.get("title") or parsed.title or "").strip() or None
+        paged = total > 0
         return CarrierText(
             text=parsed.text,
             title=title,
             published_at=_pdf_date(parsed.metadata.get("creationDate")),
             notes=tuple(notes),
+            # a part the parser could not read is text the PDF has and this does not
+            whole=pages_read >= total and not parsed.page_faults,
+            pages_read=pages_read if paged else None,
+            pages_total=total if paged else None,
         )
 
-    return CarrierReader(kind="PDF", media_types=PDF_MEDIA_TYPES, max_bytes=max_bytes, read=read)
+    return CarrierReader(
+        kind="PDF",
+        media_types=PDF_MEDIA_TYPES,
+        max_bytes=max_bytes,
+        converter=Converter(
+            name=_PDF_CONVERTER,
+            version=version("3tears-agent-tools"),
+            settings={"max_pages": max_pages, "ocr": False, "pymupdf": _pymupdf_version()},
+        ),
+        read=read,
+    )
+
+
+#: what reads a fetched PDF to text, as the record of each PDF's text names it.
+_PDF_CONVERTER: Final[str] = "threetears.agent.tools.document.parse_document"
+
+
+def _pymupdf_version() -> str | None:
+    """The installed PyMuPDF's version, which the PDF's text depends on; None when the ``[pdf]`` extra is missing.
+
+    :return: the version, or None
+    :rtype: str | None
+    """
+    try:
+        return version("pymupdf")
+    except PackageNotFoundError:
+        # NOSILENT: without the [pdf] extra no PDF is parsed (parse_document raises naming it), so no text cites a version
+        return None
 
 
 def create_web_fetch_tool(config: dict[str, Any], description: str) -> StructuredTool:

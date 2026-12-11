@@ -149,6 +149,12 @@ class TransportResponse:
     #: response headers, case-insensitivity already normalised to lower-case
     #: keys by the implementation.
     headers: Mapping[str, str] = field(default_factory=dict)
+    #: whether ``body`` is the whole response body. The fetch contracts refuse
+    #: a body past the cap rather than cut it, so a conformant fetch is always
+    #: whole; an implementation that does cut one (a renderer that stops at
+    #: its limit) says so here, because a fingerprint of part of a body
+    #: matches nothing and text made from it is not the whole carrier.
+    body_complete: bool = True
 
 
 @runtime_checkable

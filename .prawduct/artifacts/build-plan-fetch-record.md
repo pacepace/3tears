@@ -1,0 +1,90 @@
+---
+artifact: build-plan
+version: 1
+scope: fetch-record
+branch: feat/search-fetch-record
+base: develop
+working-branches: []
+last_validated: 2026-12-11
+depends_on:
+  - artifact: api-contract
+governed_by:
+  - artifact: project-preferences
+    dispositions:
+      - "lockstep family versions; API growth ships in a MINOR → conforms: no version bump in this work (work PRs never bump; 0.97.0 is unreleased, latest tag v0.96.7)"
+      - "leading underscores are a stability contract (no public API only for a test) → conforms: every new public name has a production caller (extract, the Tavily adapter, agent-tools' PDF reader)"
+      - "a failure reaches the caller or is recorded (docs/exceptions.md) → conforms: no new broad handler; an inconsistent record raises at construction"
+      - "test fakes declare parity → conforms: no new fake"
+      - "inner-loop verification on testament (owner 2026-11-22) → conforms: ./scripts/test.sh search / agent/tools"
+partition: "single session, no delegates: one package's contract and its one in-family reader"
+---
+
+# Build plan: each fetch records what it received
+
+## Goals
+
+**Response taken:** Proceed, citing it. The requirement is pacepace/3tears#1469, which the owner wrote with a table of
+facts, test vectors and the rules for revalidation, provider text and bytes never read. The owner asked for it built
+as one PR into develop (relayed 2026-12-11).
+
+**Product:** after Extract, a consumer holds, for every carrier whose response arrived, a typed record of what arrived
+(fingerprints of the body, its length and completeness), how it was got, and what turned it into text (converter name,
+version and settings; the charset and how it was chosen; how much of the carrier the text covers). Nothing in it names
+any consumer or its wire format (#1469 principle 1).
+
+**Out of scope (per the issue):** the bytes themselves; a text-to-byte position map; OCR; calling a web archive; the
+request's own headers.
+
+**Decisions made mid-build:**
+- **Where the record lives: both places, each answering a different question.** `ContentSlot.fetch` is the record of
+  the carrier the slot's text came from: it travels with the text, so whoever keeps the text keeps its source, and a
+  revalidation finds the record to carry forward there. `Candidate.fetches` is every carrier the latest Extract call
+  received, in order: the page, then a frame or `citation_pdf_url` it followed. A carrier that arrived but made no
+  text (a refused PDF, a thin page whose frame was not read, a 404's body) has no slot, so its record can only live on
+  the candidate. A record is in `fetches` and also `content.fetch` exactly when its text is the content.
+- **An attempt with no response leaves no record.** A timeout, a refusal before the body (the content-type gate, a
+  declared length past the cap), robots: no status, no URL that answered, no bytes. The facets keep saying why, as
+  today. "A carrier received" (#1469's Done-when) is read as "a response arrived".
+- **One typed acquisition field, with the issue's four values** (`served`, `rendered`, `provider-supplied`,
+  `revalidated`). A revalidation carries forward the reused record's body facts, fetched-at time and converter, and
+  adds `revalidated_at`. It also keeps how the reused bytes were got (`reused_acquisition`), because a fingerprint of a
+  rendered DOM never matches an archive and "revalidated" alone would hide that. With no prior record (a caller who
+  sent only its validators, as agent-tools' `web_fetch` does), the carried-forward facts are absent, not invented.
+- **Body completeness comes from the transport** (`TransportResponse.body_complete`, default True): the fetch
+  contracts refuse an overrun rather than cutting it, so every conformant body today is whole, and a transport or
+  renderer that cuts says so there, where it happens. Text from an incomplete body is never recorded as whole.
+- **Converter names are what can be run again**: 3tears' own steps by qualified name and the version of the package
+  holding them (`threetears.search.page_read.page_written`, `threetears.agent.tools.document.parse_document`), a
+  library by its distribution (`trafilatura`), a provider by its id (`tavily`). Settings are the options passed, read
+  from the same constant the call uses, so they cannot drift. A provider states no version; `version` is None only
+  there, which the record refuses for anything else.
+- **`CarrierReader` takes a required `converter`**, and `CarrierText` a required `whole` plus optional page counts:
+  only the reader knows whether it read all of its carrier, and a default of "whole" would let a reader that stops at
+  page 50 claim otherwise. This changes the seam hosts implement; the CHANGELOG says so.
+- **Field names are body-prefixed** (`body_sha256`, `body_sha1_base32`, `body_length`, `body_complete`): the coming
+  evals line adds a SHA-256 over extracted TEXT, and a host must never join the two (coordinator, 2026-12-11).
+
+**Level:** Medium: a contract addition in one package, a seam change one in-family host implements.
+
+## Build Chunks
+
+### Chunk 01: The fetch record, filled on every path through Extract
+
+- **Description:** a `FetchRecord` contract (search/contracts/fetch_record.py) with `Converter`, `Decoding`,
+  `TextCoverage`; `ContentSlot.fetch`, `Candidate.fetches`, `TransportResponse.body_complete`; Extract builds a record
+  for every response it receives; page_read reports how it chose the charset; the Tavily adapter records its text;
+  `CarrierReader`/`CarrierText` carry converter and coverage; agent-tools' PDF reader declares them.
+- **Depends on:** none
+- **Deliverables:** the contract types, exported; Extract, page_read, Tavily and web_fetch filling them; CHANGELOG
+  Unreleased entry naming the seam change; search-spec note.
+- **Tests:** the four test vectors (the gzip one served gzip-encoded through `StandaloneTransport` and a local
+  server, the example.com body committed as a fixture); one test per path: web page, text as written, a
+  `CarrierReader`, a followed frame and a followed `citation_pdf_url`, a rendered fetch, provider-supplied text, a
+  revalidation with and without a prior record, a carrier received but not read (non-2xx, over the page cap, reader
+  refusal, no readable text); the record's invariants refuse bad states.
+- **Acceptance criteria:** every path through Extract that receives a response leaves a record with the facts #1469
+  lists; the vectors pass; existing facets unchanged; `CarrierReader` cannot be built without a converter.
+- **Type:** cumulative-final
+- **Done when:**
+  1. Acceptance criteria met and tests pass
+  2. Committed, then `/prawduct:critic` run and blocking findings resolved

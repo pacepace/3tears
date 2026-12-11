@@ -6,6 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### search, agent-tools: each fetch records what it received, and what made it text (#1469)
+
+**Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
+arrived, its status, the URL that answered, how the bytes were got (`served`, `rendered`, `provider-supplied`,
+`revalidated`), the body's `body_sha256` (hex) and `body_sha1_base32` (RFC 4648 base32, the digest web archives index
+captures by), `body_length` and `body_complete`, both taken after content decoding and before charset decoding; and
+what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
+whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
+`ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
+received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
+A revalidation carries the reused fetch's facts forward beside its own time. The Tavily adapter records its text as
+provider-supplied. `TransportResponse.body_complete` (default True) lets a transport or renderer that cuts a body say
+so. `body_digests` computes the two fingerprints; the test vectors are in `packages/search/tests/test_fetch_record.py`.
+The existing facets are unchanged.
+
+**Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword
+`whole` (plus `pages_read`/`pages_total` for a paged carrier): only the reader knows whether it read all of its carrier.
+`threetears.search.page_read`'s `page_article` and `page_written` also answer where the charset came from.
+
+**Consumers:** a host that builds a `CarrierReader` passes `converter=Converter(name=..., version=...)`, and its reader
+returns `CarrierText(..., whole=...)`; agent-tools' PDF reader already does. A host that calls `page_article` or
+`page_written` directly unpacks one more value. A host reading a page's source reads `candidate.content.fetch`, and
+every carrier received in `candidate.fetches`. A reader on 0.96 rejects a candidate carrying the new fields, as with
+any additive contract field (the skew stance in `search/contracts/_base.py`).
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
