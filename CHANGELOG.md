@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pass's cleared prefixes of a table are read from the copy in one job
+
+**Fixed** (dev replay, two pods: `before_stage.cleared_prefixes` took 1.16 to 1.5 s on every forecast pass with about
+16k to 18k keys reached, and 0.75 to 1.2 s with 37,788, so the seconds followed the states, not the keys). The copy
+follower read the copy under a pass's cleared `{state, run_id}` prefixes one query worker job per state, awaited one
+after another: about 50 a pass. All prefixes of one shape (the same key columns) now go to one lookup, at most 1,000
+a job, the bound one prefix read always had. The lookup searches each prefix's own part by that prefix, so the rows
+read, and the keys reached, are the same as before. The `copy follower pass applied` line's `before_stage` gains
+`cleared_prefix_reads` (the worker jobs made) and `cleared_prefix_parts` (the parts they searched).
+**Consumers:** nothing to change.
 ### core: a writer's start is answered as soon as its own part is done
 
 **Fixed** (dev replay, two pods: a start took 28.3 s, against 1.0 to 2.3 s usually, because the pod's own let-go round
