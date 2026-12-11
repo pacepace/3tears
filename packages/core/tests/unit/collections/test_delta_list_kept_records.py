@@ -819,6 +819,47 @@ async def test_a_five_row_change_of_one_listed_table_costs_change_sized_work_at_
     await folds.close()
 
 
+async def test_a_burst_after_every_unkept_record_aged_out_names_where_the_log_let_go_and_reads_only_the_burst(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flips if, once the log has aged out every record it does not keep with nothing removed, a writer that does not
+    remember its tables' last records (another hub process) makes a list that reached inside the log's age see a
+    record left the log: each append must name the newest sequence the log no longer holds, never the log's head (a
+    burst's earlier record of another table), so a walk from that reach is whole, no gap and no reload (the owner's
+    ruling 2026-12-11 19:58Z). And if finding it reads more than the burst: at night size (40 tables, a log of
+    100,000 records) the n-th append reads at most n records by sequence, never the log's length."""
+    tables = tuple(f"t{n:02d}" for n in range(_NIGHT_TABLES))
+    bus, source, reader = await _kept_log(keyed=True)
+    rows = [ChangedRow(ids=["TX", "1"])]
+    for table in tables:
+        await source.advance_with_change(table, rows, keep=True)
+    _log(bus).advance_head(_NIGHT_RECORDS)
+    reach = await source.advance(_ELSEWHERE)  # where a list round inside the log's age reached
+    _log(bus).age_out(_seq(reach))
+    await source.publish_aged_out_through()
+    assert (await _log(bus).oldest_unkept(1))[0] is None, "the log holds no record it does not keep"
+    reads = 0
+    at = _log(bus).at
+
+    async def counted(seq: int) -> Any:
+        nonlocal reads
+        reads += 1
+        return await at(seq)
+
+    monkeypatch.setattr(_log(bus), "at", counted)
+    other = EpochGenerationSource(bus, keeps_records=True)
+    burst: list[tuple[str, str, int]] = []
+    for table in tables:
+        reads = 0
+        burst.append((table, await other.advance_with_change(table, rows, keep=True), reads))
+    for n, (table, token, read) in enumerate(burst, 1):
+        (stored,) = await _log(bus).records_after(generation_kv_key(table), _seq(token) - 1, _seq(token))
+        assert stored_prev(stored.value) == _seq(reach), (table, stored_prev(stored.value))
+        walk = await reader.changes_after(table, reach, token)
+        assert walk.complete and [change.token for change in walk.changes] == [token], (table, walk.reason)
+        assert read <= n, (table, read)
+
+
 async def test_an_append_reads_nothing_once_its_writer_holds_the_key_s_last_record_at_night_size() -> None:
     """Flips if naming each record's previous one costs a read per append: at night size (40 tables, a log of 100,000
     records, 1,000 appends) the writer reads each key's last record once, then appends naming the one it appended

@@ -50,6 +50,11 @@ for every append once a writer runs this release:
   process's is refused and tried again, each refusal another writer's record landing, so N processes writing one key
   at once settle in at most N rounds (32 on one key, live); three refusals in a row with the key's last record unmoved
   fail the append, loudly. `ChangeLogEntry.kept` says a record is kept.
+  Where the log holds no record it does not keep after the key's last (every one aged out, or the hub removed the
+  rest), the record names the newest sequence the log no longer holds, read back from the head by sequence (one read
+  per kept record appended since the last record that left, plus one: a burst, never the log's length), never the
+  head: a burst after the log aged out made every list behind it write a gap (the owner's ruling, 19:58Z). Nothing
+  is appended for it and no clock runs.
 - *Readers judge by the chain.* `changes_after` misses nothing exactly when each key's records link back to the mark,
   whatever the log's age: a list fallen past the log's age lists the kept records it still holds, and any walk is
   told a record that left the log once a later record of its key names it. Where nothing names the next record (a
