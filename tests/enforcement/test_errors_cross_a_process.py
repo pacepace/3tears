@@ -136,6 +136,19 @@ def _full_below_set(kind: Any) -> BaseException:
     return built
 
 
+def _version_listed_otherwise(kind: Any) -> BaseException:
+    built: BaseException = kind(
+        "a set",
+        "a cut",
+        4,
+        5,
+        {"t": "inc:7"},
+        {"t": "inc:9"},
+        "the version listed was written by a version's changes, not a full",
+    )
+    return built
+
+
 def _epoch_held(kind: Any) -> BaseException:
     built: BaseException = kind("a message", table="t", entry=None)
     return built
@@ -159,6 +172,7 @@ _BUILDS: Final[dict[str, _Build]] = {
     "threetears.core.collections.cut_claims.AdvanceNotListedError": _advance_not_listed,
     "threetears.core.collections.cut_claims.CutFailure": _cut_failure,
     "threetears.core.collections.cut_updates.FullBelowSetError": _full_below_set,
+    "threetears.core.collections.file_set_files.VersionListedOtherwiseError": _version_listed_otherwise,
     "threetears.core.exceptions.CommittedEpochHeldError": _epoch_held,
     "threetears.core.exceptions.LoadCountMismatchError": _count_mismatch,
     **{

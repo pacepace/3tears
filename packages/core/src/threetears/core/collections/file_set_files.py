@@ -166,6 +166,11 @@ reads and a writer from before carries on unchanged in the chain it copies; such
 and are read once by the next writer that knows it (so the same definition across a code rollout rebuilds nothing,
 while an older definition's delta in the chain makes the next new writer ask for the cut whole).
 
+**A full at a version already listed is a full of it, or refused.** A full asked at a version whose record is listed
+is answered with that record (found) only when the record is a full job's (it wrote that version's full alone) under the same definition (a
+retried write, or another replica's full of the version, whose positions the answer says and a claim judges);
+otherwise (a version's changes, its full rebuilt by merge or not, or a full of another definition) it is refused, :class:`VersionListedOtherwiseError`
+(a :class:`VersionOvertakenError`), naming both positions, nothing written and nothing deleted.
 """
 
 from __future__ import annotations
@@ -179,7 +184,7 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1154,32 +1159,39 @@ def _saved_record_gzip(path: Path, data: bytes | None) -> None:
     _write_once(packed, _gzipped(path.read_bytes() if data is None else data))
 
 
-def _finish(directory: Path, record: dict[str, Any]) -> str:
+def _finish(directory: Path, record: dict[str, Any], fits: Callable[[Mapping[str, Any]], None] | None = None) -> str:
     """write the version's record once, then its gzip once beside it (:func:`_saved_record_gzip`), and move
     ``live.json`` to it; a record another writer wrote first is the answer, said to be found
-    (:data:`ALREADY_EXISTED_KEY`). Blocking."""
+    (:data:`ALREADY_EXISTED_KEY`), once ``fits`` (when given) has not refused it. Blocking."""
     path = directory / _VERSIONS / f"{record['version']}.json"
     data = json.dumps(record, sort_keys=True).encode()
     existed = not _write_once(path, data)
     if existed:
         found = _read_json(path)
         assert found is not None  # noqa: S101 -- the name was taken, and records are never removed
+        if fits is not None:
+            fits(found)
         record = found
     _saved_record_gzip(path, None if existed else data)
     times = _publish_live(directory, record)
     return _answer(directory, record, existed=existed, times=times)
 
 
-def _already(directory: Path, version: int) -> str | None:
+def _already(directory: Path, version: int, fits: Callable[[Mapping[str, Any]], None] | None = None) -> str | None:
     """the version's record when a writer finished it already (its gzip stored and live moved to it too, should that
-    writer have died before either), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. Blocking."""
+    writer have died before either), said to be found (:data:`ALREADY_EXISTED_KEY`), else None. ``fits``, when given,
+    is asked of the record found first and raises when it is not this call's write (a full's, :func:`_same_full`),
+    before anything is stored or moved. Blocking."""
     path = directory / _VERSIONS / f"{version}.json"
     found = _read_json(path)
-    if found is None:
-        return None
-    _saved_record_gzip(path, None)
-    times = _publish_live(directory, found)
-    return _answer(directory, found, existed=True, times=times)
+    answer: str | None = None
+    if found is not None:
+        if fits is not None:
+            fits(found)
+        _saved_record_gzip(path, None)
+        times = _publish_live(directory, found)
+        answer = _answer(directory, found, existed=True, times=times)
+    return answer
 
 
 def _saved(directory: Path, kind: str, start: int, end: int, tables: Mapping[str, Any]) -> dict[str, Any]:
@@ -1375,17 +1387,23 @@ def write_file_set_full_job(
         the job (the module's "A write answers the index it left")
     :rtype: str
     :raises VersionOvertakenError: (a ``ValueError``) when a newer version is live already
+    :raises VersionListedOtherwiseError: (a :class:`VersionOvertakenError`) when the version is listed by a record
+        written by a version's changes, or a full under another definition; nothing written
     """
     _require_arrow()
     directory = file_set_dir(Path(root), set_name, cut)
-    done = _already(directory, version)
+    rules = _rules(plans)
+
+    def fits(found: Mapping[str, Any]) -> None:
+        _same_full(directory, set_name, cut, version, found, reached, rules)
+
+    done = _already(directory, version, fits)
     if done is not None:
         return done
     live = _read_json(directory / _LIVE)
     previous = None if live is None else int(live["live"]["version"])
     if previous is not None and version <= previous:
         raise VersionOvertakenError(set_name, cut, version, previous)
-    rules = _rules(plans)
     with _given(handoff, lent) as given:
         named = dict(tables)
         rows = {}
@@ -1398,7 +1416,62 @@ def write_file_set_full_job(
     # a reset's full carries the first view before it as any version does: stale until the caller writes this
     # version's own, never missing (the module's "A first view carried")
     carried = _carried_first(directory, live)
-    return _finish(directory, _record(version, previous, data_time, [full], [full], None, reached, carried))
+    return _finish(directory, _record(version, previous, data_time, [full], [full], None, reached, carried), fits)
+
+
+def _same_full(
+    directory: Path,
+    set_name: str,
+    cut: str,
+    version: int,
+    found: Mapping[str, Any],
+    reached: PositionPairs | None,
+    rules: Mapping[str, Any],
+) -> None:
+    """refuse a full whose version is listed by a record that is not a full of it: one written by a version's changes
+    (a delta's version, its full rebuilt by merge or not), or listed its full under another definition (recorded on its entry; an entry from
+    before the definition was recorded is taken as fitting, so a full retried across the upgrade is still answered
+    found, and no file is read for it). Any full of the version under the same definition passes and is answered
+    with its record, found: the same full retried, and another replica's full of the same version at other positions.
+    Blocking: one read of ``live.json`` by name, on the refusing path alone.
+
+    WHY (the owner's ruling, 2026-12-10): a reset's whole rewrite asked at the number its cut already listed was
+    answered with the old record as "already there", wrote nothing, and its caller took the rewrite for landed while
+    the cut kept serving the pre-reset files.
+
+    WHY a full at other positions is still answered found (the owner's ruling of 2026-12-09, held by
+    ``test_cut_claims``' ``test_a_second_replica_finding_its_version_listed_...``): two replicas building one cut's
+    full at one version is the cut taken over when the listing is at or past the second's copy, and a failed advance
+    (``cut_claims.AdvanceNotListedError``, naming both positions) when it stands behind; the claim decides from the
+    record it is answered (``FileSetVersion.already_existed`` and its positions), so a refusal here would take that
+    away from it. A caller that is not under a claim compares the answer's positions with its own.
+
+    :raises VersionListedOtherwiseError: (a :class:`VersionOvertakenError`) when it is not this full, saying both
+        positions
+    """
+    fulls = [entry for entry in found["written"] if entry["kind"] == "full" and int(entry["to"]) == version]
+    listed = _pairs_of(found, _REACHED_KEY)
+    why: str | None = None
+    if not fulls or len(fulls) != len(found["written"]):
+        # a version's changes always write their delta first, a full rebuilt by merge after it: a record with any
+        # entry but its full is a version's, never this full job's, whatever full it carries
+        why = "the version listed was written by a version's changes, not a full"
+    elif _DEFINED_KEY in fulls[0] and any(
+        fulls[0][_DEFINED_KEY].get(name) != rule.digest for name, rule in rules.items()
+    ):
+        why = "the listed full was written under another definition"
+    if why is not None:
+        held = _read_json(directory / _LIVE)
+        live = version if held is None else max(version, int(held["live"]["version"]))
+        raise VersionListedOtherwiseError(
+            set_name,
+            cut,
+            version,
+            live,
+            None if listed is None else dict(listed),
+            None if reached is None else dict(reached),
+            why,
+        )
 
 
 def _combine_files(
@@ -1986,6 +2059,43 @@ class FileSetRedefinedError(PicklesWhole, RuntimeError):
         self.cut = cut
         self.version = version
         self.unfit = unfit
+
+
+class VersionListedOtherwiseError(VersionOvertakenError):
+    """a full's write refused: its version is listed already, by a record written by a version's changes (a delta's version)
+    or a full written under another definition. Answered with that record, the caller would take its own full for
+    written while the cut serves the other files (the 2026-12-10 dev log: 128 ``AdvanceNotListedError`` after resets
+    answered so). Nothing is written and nothing is deleted; the listed files stay served. A full of the version under
+    the same definition is still answered with its record, found (:data:`ALREADY_EXISTED_KEY`), its positions the
+    listed ones (the owner's ruling of 2026-12-09: a claim judges another replica's full by them).
+
+    A :class:`VersionOvertakenError`: the live version is at or past the one offered, so a caller catching that (as
+    "another writer listed this version or a later one") still does; one that must tell the two apart catches this.
+
+    :ivar listed: the positions the listed record reaches (None when it records none)
+    :ivar offered: the positions the refused full would have reached (None when given none)
+    :ivar why: what differs, in words
+    """
+
+    def __init__(
+        self,
+        set_name: str,
+        cut: str,
+        version: int,
+        live: int,
+        listed: Mapping[str, str] | None,
+        offered: Mapping[str, str] | None,
+        why: str,
+    ) -> None:
+        super().__init__(set_name, cut, version, live)
+        self.args = (
+            f"file set {set_name}/{cut}: version {version} is listed already ({why}); listed reaching "
+            f"{None if listed is None else dict(listed)}, this full reaching {None if offered is None else dict(offered)}: "
+            "not written, the listed files stand",
+        )
+        self.listed = None if listed is None else dict(listed)
+        self.offered = None if offered is None else dict(offered)
+        self.why = why
 
 
 class FileSetImportDigestError(ValueError):

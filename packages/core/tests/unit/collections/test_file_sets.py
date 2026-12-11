@@ -2200,3 +2200,37 @@ def test_an_entry_listed_before_the_definition_was_recorded_is_read_once_and_car
     with pytest.raises(file_set_files.FileSetRedefinedError):
         _no_change_version(root, narrower, 1)
     assert not (_files(root, narrower) / "d").exists()
+
+
+# -- a full at a version already listed is that full, or refused (the owner's ruling, 2026-12-10) ----------------------
+
+
+async def test_a_full_at_a_version_a_delta_listed_is_refused_and_the_listing_stands(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """Flips if a full asked at a version its cut already listed by a delta (a reset's whole rewrite at the number the
+    cut stood at, other positions) is answered with the delta's record as "already there" and writes nothing: its
+    caller then takes its rewrite for landed while the cut serves the pre-reset files (the 2026-12-10 dev log, 128
+    ``AdvanceNotListedError``). Refused, a ``VersionOvertakenError`` naming both positions; the listing unchanged and
+    nothing deleted. A full of the version retried is still found, with the listed positions (the owner's 2026-12-09
+    takeover rule, which ``test_cut_claims`` holds)."""
+    spec = _spec("listed-otherwise")
+    night = _Night(31)
+    tables = night.tables()
+    first = await writer.write_full(spec, 4, tables, data_time=_at(4), reached={"results": "inc:10"})
+    rows, deletes = night.step()
+    delta = await writer.write_version(
+        spec, 5, rows, deletes, data_time=_at(5), start={"results": "inc:10"}, reached={"results": "inc:11"}
+    )
+    before = (_files(root, spec) / "live.json").read_bytes()
+    with pytest.raises(VersionOvertakenError) as refused:
+        await writer.write_full(spec, 5, night.tables(), data_time=_at(5), reached={"results": "inc:20"})
+    assert type(refused.value).__name__ == "VersionListedOtherwiseError", "answered the delta's record as this full's"
+    assert "inc:11" in str(refused.value) and "inc:20" in str(refused.value), refused.value
+    assert (_files(root, spec) / "live.json").read_bytes() == before, "the listing moved"
+    assert not (_files(root, spec) / "full" / "5-5.arrow").exists(), "a full was saved under the listed version"
+    assert all((_files(root, spec) / entry["name"]).exists() for entry in delta.live["files"]), "a listed file went"
+    # a full of a version a full listed: found, its positions the listed ones (a claim judges them)
+    again = await writer.write_full(spec, 4, tables, data_time=_at(4), reached={"results": "inc:30"})
+    assert again.already_existed is True and again == first
+    assert again.positions.reached == {"results": "inc:10"}

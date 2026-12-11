@@ -6,23 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### core: a file set's cut written under another definition is rebuilt whole, never patched
+### core: a file set's cut written under another definition is rebuilt whole; a full at a listed version is that full or refused
 
 **Fixed** (cobalt dev, 2026-12-10: a report's table gained columns and every version kept appending deltas of the
 new columns onto the old full; each full rebuilt by merge read the whole old full and failed its cast, 252 cuts in one
-pass, each leaving its saved delta unlisted; and a report that gained a source table never had a set position again).
-Each file-set entry now records the
+pass, each leaving its saved delta unlisted; a report that gained a source table never had a set position again; and
+128 `AdvanceNotListedError` after resets answered with the old record). Each file-set entry now records the
 definition it was written under (`defined`: per table a 16-hex digest of its declared columns' names and types).
 `write_version` compares it with the spec, from the `live.json` it reads already, and refuses a cut whose live files
 were written under another definition before saving anything (`FileSetRedefinedError`); `cut_updates` answers such a
 cut `Wrote.REDEFINED` (held like `Wrote.RESET`), as it does a cut whose listing records no position for a table of
 the pass. `settle_set` and `update_set` name the cuts whose listing lacks a table of the set
 (`SetSettled.unpositioned`, `SetUpdate.unpositioned`, `file_set_position_unpositioned_total`) with their own log
-line, no longer "a cut of the set has no file yet". An entry listed before the field is read once from its own
+line, no longer "a cut of the set has no file yet". `write_full` at a version already listed by a version's changes (a
+delta's version, its full rebuilt by merge or not) or by a full of another definition raises `VersionListedOtherwiseError` (a
+`VersionOvertakenError`) naming both positions, where it answered the old record as found; a full of the version at
+other positions is still answered found (`already_existed`, its positions the listed ones), as claims judge it. An entry listed before the field is read once from its own
 streams and carried on, so a code rollout with an unchanged definition rebuilds nothing.
 
 **Consumers:** write a cut answered `Wrote.REDEFINED` whole, as `Wrote.BEHIND` is (its old files stay served; not
-`cleared`), at a version above its live one; write each cut in `SetUpdate.unpositioned` whole, then settle.
+`cleared`), at a version above its live one; write each cut in `SetUpdate.unpositioned` whole, then settle; a reset's
+whole rewrite takes a version above the live one (at a delta's listed version it is now refused,
+`VersionListedOtherwiseError`; at a full's it is answered found with the listed positions, never this write's).
 
 ### core: a whole rewrite's pool jobs wait behind ordinary background jobs
 
