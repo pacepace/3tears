@@ -106,6 +106,7 @@ from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
     METRIC_DESCRIPTORS,
 )
+from threetears.evals.kernel.claims.readings import claim_reading_question
 from threetears.evals.kernel.result_condition import CandidateFailureCause, ExclusionCause
 from threetears.evals.schema.reading_states import Coordinate
 
@@ -989,11 +990,20 @@ def caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> li
     ]
 
 
+#: The count, beside a claim reading's arm's own, of the cells only its criterion's ground step lost: the cells its
+#: groundedness readings lost beyond the ones its truth readings lost, said apart since they cost no truth reading.
+_GROUND_LOST: Final = "n_ground_lost"
+
 #: The page's line for each way a claim criterion's cells are not what they appear, by the count on a claim reading's
 #: arm that raises it: ``{criterion}`` the criterion, ``{who}`` each arm with its cells (``3 cells of v2``). The
 #: caveat list's claim kinds (:mod:`~threetears.evals.analysis.caveats`), said on the page under the scoreboard.
 _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
     ("n_claim_lost", "Claim grading lost {who} on {criterion}, so its readings there rest on the cells it graded."),
+    (
+        _GROUND_LOST,
+        "The ground step of {criterion} lost {who}, so its grounded share and its share of claims the grader's reply "
+        "could not place rest on the cells it kept there; its truth readings keep them.",
+    ),
     (
         "n_claim_pending",
         "The claims on {criterion} are not yet known for {who}: each waits on its stored grade, which is no loss.",
@@ -1014,6 +1024,11 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
         "claims there may be undercounted.",
     ),
     (
+        "n_web_unstored",
+        "A re-grade of {criterion} found no stored web check for some claims in {who}, and searched nothing: each "
+        "reads unverifiable, never false, so its false claims there may be undercounted; only a new run checks them.",
+    ),
+    (
         "n_web_lost",
         "The web check of {criterion} failed in {who}: its undecided claims read unverifiable, never false, so its "
         "false claims there may be undercounted.",
@@ -1028,11 +1043,13 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
 
 def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[str]:
     """What qualifies a claim criterion's readings, said under the scoreboard: a line for each criterion whose cells
-    were lost, are pending, went unread by its claim reader, said nothing, or had claims the web left unchecked, naming
+    were lost, lost its ground step alone, are pending, went unread by its claim reader, said nothing, or had claims
+    the web left unchecked (past its budget, or, in a re-grade from what was stored, with no stored check), naming
     each arm.
 
     Each count is an arm's most over the criterion's readings, so a cell is named once however many readings it
-    touches.
+    touches; a cell whose ground step alone was lost is named apart from one the criterion lost, since it costs the
+    groundedness readings and no truth reading.
 
     :param bundle: The campaign's evidence.
     :param arm: Names an arm by its variant key.
@@ -1040,13 +1057,24 @@ def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str])
         nothing holds.
     """
     counted: dict[tuple[str, str], dict[str, int]] = {}
+    # A ground step's loss costs the groundedness readings alone: those cells are counted apart from the criterion's.
+    ground: dict[tuple[str, str], dict[str, int]] = {}
     for measure in bundle.judged_measures:
         if measure.instrument is None:
             continue
+        grounded = (
+            claim_reading_question(measure.name, criterion=measure.instrument) == f"{measure.instrument}.grounded"
+        )
         for field, _ in _CLAIM_LINES:
+            if field == _GROUND_LOST:
+                continue
             for judged in measure.arms:
-                held = counted.setdefault((measure.instrument, field), {})
+                into = ground if grounded and field == "n_claim_lost" else counted
+                held = into.setdefault((measure.instrument, field), {})
                 held[judged.variant_key] = max(held.get(judged.variant_key, 0), getattr(judged, field))
+    for (criterion, _), by_arm in ground.items():
+        whole = counted.get((criterion, "n_claim_lost"), {})
+        counted[criterion, _GROUND_LOST] = {key: n - whole.get(key, 0) for key, n in by_arm.items()}
     order = {board.variant_key: at for at, board in enumerate(bundle.scoreboard)}
     # A criterion whose readings are withheld with nothing missing but pending cells: the backlog is the reason.
     withheld = {measure.instrument for measure in bundle.judged_measures if measure.withheld is not None}

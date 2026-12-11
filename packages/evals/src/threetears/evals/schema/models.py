@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import math
+from fractions import Fraction
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -46,6 +47,7 @@ from pydantic import (
     StrictFloat,
     StrictInt,
     StrictStr,
+    StringConstraints,
     field_validator,
     model_validator,
 )
@@ -59,6 +61,7 @@ from threetears.evals.schema.base import (
     EvalDocumentModel,
     VerbatimJsonObject,
     VerbatimObject,
+    VerbatimText,
 )
 from threetears.evals.schema.call_ledger import CallLedger, RecordedCall, RefusedCall
 from threetears.evals.schema.doc_types import DOC_TYPE_FACTS
@@ -1749,8 +1752,9 @@ def declared_name(name: str, *, what: str) -> str:
 #: as evidence of the wrong kind.
 EvidenceProvenance = Literal["case", "run"]
 
-#: The most bytes the claims payload of one trace may hold, serialized as UTF-8 JSON: its claim evidence and every
-#: criterion's grade, documents and web windows included. Under the row limit a host's store must provide for a trace.
+#: The most bytes the claims payload of one trace may hold, serialized as UTF-8 JSON: its claim evidence, every
+#: criterion's grade and every grade a re-grade replaced and the trace keeps (``EvalTrace.claim_grades_replaced``),
+#: documents and web windows included. Under the row limit a host's store must provide for a trace.
 #: It may rise in a later build and never fall, since a stored trace over a lower cap would no longer read.
 CLAIM_TRACE_BYTES: Final[int] = 3 * 1024 * 1024
 
@@ -6200,11 +6204,16 @@ class JudgeEvidence(CoreShapeModel):
 #: the output or session itself), its ``verdict`` (``supported``, ``contradicted``, ``unverifiable``,
 #: ``true_ungrounded``), what decided it (``graded_against``: ``case`` or ``web``), who nominated it for the web check
 #: (``nominated_by``: only ``judge``, never the arm's pages), whether the web checked it (``web``: ``checked``,
-#: ``skipped_cap``, ``none``), what a web check found (``true``, ``false``, ``inconclusive``), a citation's ``stance``
-#: (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``, ``web``).
+#: ``skipped_cap``, ``lost``, ``none``), what a web check found (``true``, ``false``, ``inconclusive``), a citation's
+#: ``stance`` (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``,
+#: ``web``).
 
 #: Why a cell lost a claim criterion's readings, which the cell keeps for every other reading: ``cut_short`` (a reply
-#: the provider cut off), ``unreadable`` (a reply that would not parse after its retries), ``repair_budget_spent``,
+#: the provider cut off), ``unreadable`` (a reply that would not parse after its retries), ``repair_budget_spent``
+#: (an item still failing its checks after its repairs, or past the repair budget; never a ground citation, which leaves
+#: its claim unresolved instead), ``unresolved_over_ceiling`` (more of a cell's asserted specific claims were left
+#: unresolved by the ground step than the larger of 10% of them or 2 claims: only the ground step is lost, as
+#: :attr:`ClaimTally.ground_loss`, so a grader whose citations mostly fail reads as lost and never as ungrounded claims),
 #: ``provider_error`` (the judge's provider failed a call, or a completion broke the protocol),
 #: ``protocol_defect`` (a ground call's completion broke the protocol: the host's client is at fault, and only the
 #: ground step is lost, as :attr:`ClaimTally.ground_loss`, since a defect in any other step fails the run),
@@ -6230,6 +6239,7 @@ KnownClaimLoss = Literal[
     "cut_short",
     "unreadable",
     "repair_budget_spent",
+    "unresolved_over_ceiling",
     "provider_error",
     "protocol_defect",
     "documents_undeclared",
@@ -6252,8 +6262,17 @@ CLAIM_LOSSES: Final[tuple[str, ...]] = get_args(KnownClaimLoss)
 #: The type of a stored claim loss: one of :data:`CLAIM_LOSSES`, or, on a newer minor's stored read, one it added.
 StoredClaimLoss = Annotated[ClaimLoss, known_unless_newer_minor("claim loss", CLAIM_LOSSES)]
 
-#: The most characters a citation's or a web check's quote holds: one sentence or table row.
+#: The most characters a web check's quote holds, and a citation's in a grade stored before citations named ids: one
+#: sentence or table row.
 CLAIM_QUOTE_CHARS: Final[int] = 300
+
+#: The share of a cell's asserted specific claims its ground step may leave unresolved before the step is lost
+#: (``unresolved_over_ceiling``): past it, the grader, not the candidate, is what the unresolved claims measure.
+CLAIM_UNRESOLVED_SHARE: Final = Fraction(1, 10)
+
+#: The fewest unresolved asserted specific claims that may lose a cell's ground step, whatever their share: a cell of a
+#: few claims is not lost to one or two citations the grader could not repair.
+CLAIM_UNRESOLVED_FLOOR: Final[int] = 2
 
 _CLAIM_RECORD = ConfigDict(extra="forbid", frozen=True)
 
@@ -6448,8 +6467,31 @@ class ClaimEvidence(CoreShapeModel):
         return self
 
 
+def _spans_beside_ids(ids: tuple[str, ...], spans: tuple[TextSpan | None, ...]) -> None:
+    """Refuse a citation's spans that do not stand one beside each id: none for a title (``.0``), one for every
+    sentence or row.
+
+    :raises ValueError: That.
+    """
+    if len(spans) != len(ids):
+        raise ValueError(f"a citation stores {len(spans)} spans for its {len(ids)} ids: one beside each")
+    if wrong := [found for found, span in zip(ids, spans, strict=True) if (span is None) != found.endswith(".0")]:
+        raise ValueError(f"a citation's ids {wrong} store a span where a title stores none, or none for a sentence")
+
+
+def _words_need_ids(ids: tuple[str, ...], value_words: str | None, subject_words: str | None) -> None:
+    """Refuse the grader's stated words stored on a citation that names no id: they are what it said it relied on in
+    the sentences it cited, so they stand beside those ids alone.
+
+    :raises ValueError: That.
+    """
+    if not ids and (value_words is not None or subject_words is not None):
+        raise ValueError("a citation stores the grader's words where it names ids, and only then")
+
+
 class ClaimCitation(CoreShapeModel):
-    """One piece of evidence a verify call cited for a claim: its ref in the grade's index, its stance, its quote."""
+    """One piece of evidence a verify call cited for a claim: its ref in the grade's index, its stance, and the
+    sentence or row ids it named with their text, or, in a grade stored before citations named ids, its quote."""
 
     model_config = _CLAIM_RECORD
 
@@ -6459,22 +6501,72 @@ class ClaimCitation(CoreShapeModel):
         default=None,
         min_length=1,
         max_length=CLAIM_QUOTE_CHARS,
-        description="The sentence or row quoted, verbatim in the cited text: a passage's, or a key fact's line as "
-        "the call was shown it (`A key fact about <entity>: <fact>`). None for a key fact a grade cited whole, as "
-        "builds that did not quote key facts stored it.",
+        description="In a grade stored before citations named ids: the sentence or row quoted, verbatim in the cited "
+        "text, a passage's or a key fact's line as the call was shown it (`A key fact about <entity>: <fact>`). None "
+        "for a citation by ids, and for a key fact a grade cited whole, as builds that did not quote key facts stored "
+        "it.",
     )
     subject_span: TextSpan | None = Field(default=None, description="Where the quote names the claim's subject.")
     value_span: TextSpan | None = Field(default=None, description="Where the quote states the value at issue.")
+    ids: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="The sentence or row ids it named, in order, each once and each under its ref (`S3.2`, `K1.1`, a "
+        "title `S3.0`): as many as the grader relied on, each shown for the claim. Empty (left out) in a grade stored "
+        "before citations named ids.",
+    )
+    spans: tuple[TextSpan | None, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each id's span, beside it in `ids`: code-point offsets [start, end) into the stored text it is "
+        "cut from, so slicing that text by it gives the id's sentence exactly. For a passage's id, its document's "
+        "whole text (`EvidenceDocument.text`, as `ClaimGrade.documents` digests it), not the passage; for a key "
+        "fact's, its line as shown (`A key fact about <entity>: <fact>`). None for a title (`.0`), which stands above "
+        "the text. Empty (left out) where it names no id.",
+    )
+    text: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The cited sentences' own text as the evidence holds it, one line per id in order: code extracts "
+        "it, never the model. None (left out) where it names no id.",
+    )
+    value_words: VerbatimText | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The words the grader said it relied on for the value, as it gave them: stored for audit and "
+        "never checked. None (left out) where it gave none, or names no id.",
+    )
+    subject_words: VerbatimText | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The words the grader said it relied on for the claim's subject, as it gave them: stored for "
+        "audit and never checked. None (left out) where it gave none, or names no id.",
+    )
 
     @model_validator(mode="after")
     def _spans_inside_the_quote(self) -> Self:
-        """:raises ValueError: A span is set with no quote, or runs past it."""
+        """:raises ValueError: A span is set with no quote, or runs past it; ids and their text are not set together;
+        a citation by ids quotes; an id is not under the citation's ref, or is named twice; or the grader's words are
+        stored with no id."""
         for name, span in (("subject_span", self.subject_span), ("value_span", self.value_span)):
             if span is None:
                 continue
             if self.quote is None:
                 raise ValueError(f"a citation's {name} is a span of its quote, and it quotes nothing")
             span.within(self.quote, "a citation's quote")
+        if bool(self.ids) != (self.text is not None):
+            raise ValueError("a citation by ids stores the text they hold, and only a citation by ids does")
+        if self.ids and self.quote is not None:
+            raise ValueError("a citation by ids stores their text, never a quote")
+        if stray := [found for found in self.ids if not found.startswith(f"{self.ref}.")]:
+            raise ValueError(f"a citation of {self.ref} names ids {stray} of other evidence")
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError(f"a citation of {self.ref} names an id more than once")
+        _spans_beside_ids(self.ids, self.spans)
+        _words_need_ids(self.ids, self.value_words, self.subject_words)
         return self
 
 
@@ -6502,6 +6594,21 @@ class EvidenceRef(CoreShapeModel):
         if fact and self.provenance != "case":
             raise ValueError(f"key fact {self.ref!r} is case evidence, and its provenance reads {self.provenance!r}")
         return self
+
+
+class DocumentDigest(CoreShapeModel):
+    """One evidence document a grade's calls were shown passages of, by its id and the SHA-256 of its exact text: the
+    text every passage's span and every cited sentence's span indexes, so a citation joins, by code, any record that
+    names the same text by its digest and a span in it."""
+
+    model_config = _CLAIM_RECORD
+
+    document: str = Field(min_length=1, description="The document, by its id in the cell's claim evidence.")
+    sha256: str = Field(
+        pattern=_SHA256_HEX,
+        description="The SHA-256 of the document's text exactly as stored (`EvidenceDocument.text`), encoded as "
+        "UTF-8, in lowercase hex: no normalization, no line-ending change, no trimming, never a folded text.",
+    )
 
 
 class ClaimCall(CoreShapeModel):
@@ -6575,8 +6682,16 @@ class GradedClaim(CoreShapeModel):
     unit: int | None = Field(ge=0, description="That segment's unit, or None for a segment of none.")
     claim: str = Field(min_length=1, description="The proposition, stated on its own.")
     excerpt: str = Field(min_length=1, description="The segment's own text at start..end that the claim stands in.")
-    start: int = Field(ge=0)
-    end: int = Field(ge=1)
+    start: int = Field(
+        ge=0,
+        description="Where the excerpt starts: a code-point offset into the segment's text as 3tears holds it "
+        "(`Segment.text`, trimmed of leading and trailing whitespace when the segment was built).",
+    )
+    end: int = Field(
+        ge=1,
+        description="Where it ends, excluded: a code-point offset into the segment's text as 3tears holds it "
+        "(`Segment.text`, trimmed of leading and trailing whitespace).",
+    )
     scope: Literal["world", "session"] = Field(
         description="`world`, graded for truth, or `session`, about the output itself."
     )
@@ -6603,6 +6718,29 @@ class GradedClaim(CoreShapeModel):
         default=None,
         description="Whether a document the candidate itself was given supports it; None where no criterion asked.",
     )
+    unresolved: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Its ground answer still failed its checks after its repair rounds, or the cell's repair budget "
+        "left it un-asked: it reads not grounded, with no ground citation, and its ground step stands. Kept too, with "
+        "grounded None, on a grade whose ground step was lost to `unresolved_over_ceiling`, so a broken grader's "
+        "failures and replies stay on the record. False (left out) otherwise, and on every grade stored before the "
+        "field, when such a claim lost the cell its ground step.",
+    )
+    unresolved_failure: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Where it is unresolved: the check its last ground answer failed, as a repair names it to the "
+        "grader. None (left out) otherwise.",
+    )
+    unresolved_reply: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Where it is unresolved: the grader's last answer for it, exactly as given: a repair's whole reply, "
+        "or its item of a batch's reply. Empty where the grader's reply was empty, which is what it gave. None (left "
+        "out) otherwise.",
+    )
     evidence_conflict: bool = Field(
         default=False,
         description="Case evidence both supports and contradicts it, and no document's override settles which stands. "
@@ -6612,8 +6750,18 @@ class GradedClaim(CoreShapeModel):
     web: Literal["checked", "skipped_cap", "lost", "none"] = Field(
         default="none",
         description="`checked` on the web; `skipped_cap`, nominated and not checked (past the cell's web budget, "
-        "refused by the cost cap, or cut by the cell's deadline); `lost`, nominated and left undecided by a web step "
-        "that failed (the grade's `web_loss`); or `none`. A restatement reads its original's.",
+        "refused by the cost cap, cut by the cell's deadline, or, graded again under today's definition, with no "
+        "stored web check to read: `web_unstored`); `lost`, nominated and left undecided by a web step that failed "
+        "(the grade's `web_loss`); or `none`. A restatement reads its original's.",
+    )
+    web_unstored: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Why it reads `skipped_cap`: a grade made again from what its cell stored (a re-grade under "
+        "today's claim definition, or a repeat of a stored grade), which searches nothing and reads only the web "
+        "checks the cell stored, nominated it, and no stored check is of it (none was made of a claim said at its "
+        "place, or, in a repeat, of this claim). It reads unverifiable, never false, and counts under `web_skipped` "
+        "and `web_unstored`. A new run, which searches live, is what checks it. False (left out) otherwise.",
     )
     decided_by: int | None = Field(
         default=None, ge=0, description="The call whose answer fixed the verdict, by its place in the grade's calls."
@@ -6625,7 +6773,9 @@ class GradedClaim(CoreShapeModel):
 
         :raises ValueError: The excerpt's offsets are not its length; a session claim carries a truth or web grade; a
             world claim has no verdict or no deciding call; the verdict and what decided it disagree; a web check
-            nobody nominated; or a ground citation that contradicts.
+            nobody nominated; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
+            a ground citation that contradicts; or an unresolved claim that is grounded, keeps a ground citation, or
+            lacks its failure or its reply, or a failure or a reply on a claim that is not.
         """
         if self.end - self.start != len(self.excerpt) or self.end <= self.start:
             raise ValueError(
@@ -6644,7 +6794,11 @@ class GradedClaim(CoreShapeModel):
                 self.grounded is not None,
                 self.evidence_conflict,
                 self.web != "none",
+                self.web_unstored,
                 self.decided_by is not None,
+                self.unresolved,
+                self.unresolved_failure is not None,
+                self.unresolved_reply is not None,
             )
             if any(graded):
                 raise ValueError(f"session claim {self.claim!r} is graded by no truth, ground or web step")
@@ -6669,12 +6823,26 @@ class GradedClaim(CoreShapeModel):
             raise ValueError(f"claim {self.claim!r} went to the web check, and nobody nominated it")
         if self.graded_against == "web" and self.web != "checked":
             raise ValueError(f"claim {self.claim!r} was decided by the web, and its web check reads {self.web!r}")
+        if self.web_unstored and self.web != "skipped_cap":
+            raise ValueError(
+                f"claim {self.claim!r} has no stored web check to read, and its web check reads {self.web!r}, not "
+                "'skipped_cap'"
+            )
         if self.nominated_by is not None and not self.suspect:
             raise ValueError(f"claim {self.claim!r} was nominated by the judge, which did not suspect it")
         if any(citation.stance != "supports" for citation in self.ground_citations):
             raise ValueError(f"claim {self.claim!r}: a ground citation only supports")
         if self.grounded and not self.ground_citations:
             raise ValueError(f"claim {self.claim!r} reads grounded, and cites no document that supports it")
+        if (self.unresolved_failure is not None, self.unresolved_reply is not None) != (self.unresolved,) * 2:
+            raise ValueError(
+                f"claim {self.claim!r}: an unresolved claim stores its failure and the grader's last reply, and only "
+                "an unresolved claim does"
+            )
+        if self.unresolved and (self.grounded or self.ground_citations):
+            raise ValueError(
+                f"claim {self.claim!r} is unresolved, which reads not grounded and keeps no ground citation"
+            )
         return self
 
 
@@ -6700,9 +6868,59 @@ class WebCheckRecord(CoreShapeModel):
     windows: tuple[WebWindow, ...] = Field(default=(), description="The windows read.")
     outcome: Literal["true", "false", "inconclusive"]
     deciding_url: str | None = Field(default=None, min_length=1, description="The page whose quote decided it.")
-    quote: str | None = Field(default=None, min_length=1, max_length=CLAIM_QUOTE_CHARS)
+    quote: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=CLAIM_QUOTE_CHARS,
+        description="The deciding quote: where it cites by ids, the first CLAIM_QUOTE_CHARS characters of their text, "
+        "its value span the whole of it, so a build that reads no ids reads what decided the check.",
+    )
     subject_span: TextSpan | None = None
     value_span: TextSpan | None = None
+    ids: tuple[str, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="The sentence or row ids of the deciding window it named (`W2.3`, a title `W2.0`), in order, each "
+        "once: as many as the grader relied on. Empty (left out) for an inconclusive check, and in a grade stored "
+        "before checks named ids.",
+    )
+    spans: tuple[TextSpan | None, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each id's span, beside it in `ids`: code-point offsets [start, end) into the deciding window's "
+        "text (`WebWindow.text`), the only text of the page the grade stores. None for a title (`.0`). Empty (left "
+        "out) where it names no id.",
+    )
+    text: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The cited sentences' own text from the window, one line per id in order: code extracts it, never "
+        "the model. None (left out) where it names no id.",
+    )
+    value_words: VerbatimText | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The words the grader said it relied on for the value, as it gave them: stored for audit and "
+        "never checked. None (left out) where it gave none, or names no id.",
+    )
+    subject_words: VerbatimText | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The words the grader said it relied on for the claim's subject, as it gave them: stored for "
+        "audit and never checked. None (left out) where it gave none, or names no id.",
+    )
+    searched_for: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Where this check re-read, in a grade made again from what its cell stored, the stored check of "
+        "another claim said at the same place: that claim's proposition, which its `queries` were written for and "
+        "its `windows` cut by, so they read as searched for it and not for this claim. None (left out) where its "
+        "searches were made for this claim's own proposition.",
+    )
 
     @model_validator(mode="after")
     def _decided_by_a_quote_it_read(self) -> Self:
@@ -6712,7 +6930,17 @@ class WebCheckRecord(CoreShapeModel):
         """
         decided = (self.deciding_url, self.quote, self.value_span)
         if self.outcome == "inconclusive":
-            if any(part is not None for part in (*decided, self.subject_span)):
+            if self.ids or any(
+                part is not None
+                for part in (
+                    *decided,
+                    self.subject_span,
+                    self.text,
+                    *self.spans,
+                    self.value_words,
+                    self.subject_words,
+                )
+            ):
                 raise ValueError(f"an inconclusive web check of claim {self.claim} names no deciding page or quote")
             return self
         if any(part is None for part in decided):
@@ -6722,6 +6950,19 @@ class WebCheckRecord(CoreShapeModel):
             )
         if self.deciding_url not in {window.url for window in self.windows}:
             raise ValueError(f"web check of claim {self.claim}: its deciding url is no window it read")
+        if bool(self.ids) != (self.text is not None):
+            raise ValueError(f"web check of claim {self.claim}: ids store the text they hold, and only ids do")
+        # Both are code's: the text is the cited sentences cut from the window, and the quote its first characters.
+        # So the check is a slice, never a search of one in the other.
+        if self.text is not None and self.quote is not None and self.quote != self.text[:CLAIM_QUOTE_CHARS]:
+            raise ValueError(
+                f"web check of claim {self.claim}: its quote is a stretch of the text its ids hold, their first "
+                f"{CLAIM_QUOTE_CHARS} characters"
+            )
+        if len(set(self.ids)) != len(self.ids):
+            raise ValueError(f"web check of claim {self.claim}: it names an id more than once")
+        _spans_beside_ids(self.ids, self.spans)
+        _words_need_ids(self.ids, self.value_words, self.subject_words)
         for span in (self.subject_span, self.value_span):
             if span is not None and self.quote is not None:
                 span.within(self.quote, "a web check's quote")
@@ -6747,6 +6988,21 @@ class ClaimGrade(CoreShapeModel):
         "segment), which lists no claim."
     )
     evidence: tuple[EvidenceRef, ...] = Field(default=(), description="The evidence its calls were shown, numbered.")
+    documents: tuple[DocumentDigest, ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each document its calls were shown passages of, once, in the order first numbered, with the "
+        "SHA-256 of its exact text. Empty (left out) in a grade stored before it, and where no passage was shown.",
+    )
+    segment_sha256: tuple[Annotated[str, StringConstraints(pattern=_SHA256_HEX)], ...] = Field(
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Each segment of the candidate's output, in the claim evidence's order, by the SHA-256 of its "
+        "text as 3tears holds it (`Segment.text`, which is trimmed of leading and trailing whitespace when the segment "
+        "is built, and nothing else: encoded as UTF-8, lowercase hex): the text each claim's `start` and `end`, "
+        "code-point offsets [start, end), index. A host joining on it hands the other side that same trimmed text. "
+        "Empty (left out) in a grade stored before it, and for a grade that listed no claim.",
+    )
     documents_truncated: tuple[str, ...] = Field(
         default=(), description="The documents its page budget did not read whole, by id."
     )
@@ -6776,6 +7032,14 @@ class ClaimGrade(CoreShapeModel):
         description="Its web checks read results a recording served, never a live search: a check that needs a live "
         "search over this grade is not available (replayed). Left out while False.",
     )
+    web_stored: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Its web step searched nothing: it read again, under the grade's definition, the web checks its "
+        'cell stored when it was graded under an earlier one (a re-grade, `claims_definition="current"`). Its web '
+        "readings rest on the original run's searches and windows, a known input difference from a cell that searched "
+        "live, so it joins the criterion's definitions coordinate and the two never pool. Left out while False.",
+    )
 
     @model_validator(mode="after")
     def _references_resolve(self) -> Self:
@@ -6787,7 +7051,9 @@ class ClaimGrade(CoreShapeModel):
         :raises ValueError: Two refs alike; a citation of no ref; a deciding call it did not make; a restatement of no
             earlier claim of its scope, or one whose web state is not its original's; a web check of no claim, of one
             twice, of a restatement, or for a claim not checked; a claim's verdict that is not the one its web check
-            gives; a claim grounded where the ground step was lost; or a grade that made no call and holds anything
+            gives; a claim grounded where the ground step was lost, or unresolved where it was lost to anything but its
+            unresolved ceiling, or an unresolved claim's grounded not False where the step stands and not None where
+            it was lost; or a grade that made no call and holds anything
             but its identity (a silent cell's grade lists no claim, numbers no evidence and loses no step).
         """
         if not self.calls and (
@@ -6798,6 +7064,7 @@ class ClaimGrade(CoreShapeModel):
             or self.ground_loss is not None
             or self.web_loss is not None
             or self.web_replayed
+            or self.web_stored
         ):
             raise ValueError(
                 "a claim grade that made no call is a silent cell's: it lists no claim, numbers no evidence, checks "
@@ -6807,9 +7074,38 @@ class ClaimGrade(CoreShapeModel):
             raise ValueError(
                 f"a claim grade grounds a claim, and its ground step was lost ({self.ground_loss!r}), which grounds none"
             )
+        # A step lost to its unresolved ceiling keeps each unresolved claim's failure and reply, grounded None: the
+        # stored texts are how a broken grader is seen and its fix confirmed. Any other loss read no ground answer.
+        if any(claim.unresolved for claim in self.claims) and self.ground_loss not in (None, "unresolved_over_ceiling"):
+            raise ValueError(
+                f"a claim grade leaves a claim unresolved, and its ground step was lost ({self.ground_loss!r}), which "
+                "reads no claim's ground answer"
+            )
+        if any(
+            claim.unresolved and (claim.grounded is None) != (self.ground_loss is not None) for claim in self.claims
+        ):
+            raise ValueError(
+                "an unresolved claim reads not grounded where its ground step stands, and grounded None where the "
+                "step was lost to its unresolved ceiling"
+            )
         refs = [entry.ref for entry in self.evidence]
         if twice := sorted({ref for ref in refs if refs.count(ref) > 1}):
             raise ValueError(f"a claim grade numbers {', '.join(map(repr, twice))} more than once")
+        if self.segment_sha256 and (
+            outside := sorted({claim.segment for claim in self.claims if claim.segment >= len(self.segment_sha256)})
+        ):
+            raise ValueError(
+                f"a claim grade digests {len(self.segment_sha256)} segments, and its claims stand in segments {outside}"
+            )
+        digested = [digest.document for digest in self.documents]
+        if twice := sorted({document for document in digested if digested.count(document) > 1}):
+            raise ValueError(f"a claim grade digests documents {', '.join(map(repr, twice))} more than once")
+        if self.documents and (
+            undigested := sorted(
+                {entry.document for entry in self.evidence if entry.document is not None} - set(digested)
+            )
+        ):
+            raise ValueError(f"a claim grade shows passages of documents {undigested} and digests none of them")
         for place, claim in enumerate(self.claims):
             if stray := sorted(
                 {c.ref for c in (*claim.truth_citations, *claim.ground_citations) if c.ref not in set(refs)}
@@ -6880,6 +7176,14 @@ class ClaimJudgeCounts(CoreShapeModel):
     hedged_contradicted: int = Field(ge=0)
     attributed_contradicted: int = Field(ge=0)
     grounded_specific: int = Field(ge=0, description="Asserted specific claims a grounded_in document supports.")
+    unresolved_specific: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Asserted specific claims the ground step left unresolved (GradedClaim.unresolved), none of them "
+        "grounded. 0 (left out) when none was, and on a tally stored before the count, which is true of it: then a "
+        "claim left unresolved lost the cell its ground step.",
+    )
     unverifiable: int = Field(ge=0)
     true_ungrounded: int = Field(ge=0)
     web_decided: int = Field(ge=0, description="Asserted claims whose verdict the web decided.")
@@ -6887,8 +7191,17 @@ class ClaimJudgeCounts(CoreShapeModel):
     web_checked: int = Field(ge=0)
     web_skipped: int = Field(
         ge=0,
-        description="Claims nominated and not checked on the web: past the cell's budget, refused by the cost cap, or "
-        "cut by the cell's deadline.",
+        description="Claims nominated and not checked on the web (`skipped_cap`): past the cell's budget, refused by "
+        "the cost cap, cut by the cell's deadline, or, graded again from what the cell stored, with no stored web "
+        "check to read (`GradedClaim.web_unstored`, counted again apart in `web_unstored`).",
+    )
+    web_unstored: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Of `web_skipped`, the claims a grade made again from what the cell stored nominated with no "
+        "stored web check to read (`GradedClaim.web_unstored`): no budget skipped them, and only a new run, which "
+        "searches live, checks them. 0 (left out) when none was, and on a tally stored before the count.",
     )
 
     @model_validator(mode="after")
@@ -6920,10 +7233,17 @@ class ClaimJudgeCounts(CoreShapeModel):
                 self.hedged_contradicted + self.attributed_contradicted,
             ),
             ("grounded_specific", self.grounded_specific, self.asserted_specific),
+            # An unresolved claim reads not grounded, so the two are apart among the asserted specific claims.
+            (
+                "grounded_specific + unresolved_specific",
+                self.grounded_specific + self.unresolved_specific,
+                self.asserted_specific,
+            ),
             ("contradicted + unverifiable + true_ungrounded", self.claims - supported, self.claims),
             # A conflict reads unverifiable, or supported in a grade stored before conflicts were asked again.
             ("evidence_conflicts", self.evidence_conflicts, supported + self.unverifiable),
             ("web_checked + web_skipped", self.web_checked + self.web_skipped, self.claims),
+            ("web_unstored", self.web_unstored, self.web_skipped),
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
         )
@@ -7003,6 +7323,14 @@ class ClaimTally(CoreShapeModel):
         "grounded share: what lets every reading be computed from the tally, with no template in hand. False (left "
         "out) for a criterion with no groundedness reading.",
     )
+    ground_asked: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether its ground step asked the grader anything: a passage of a document the candidate was "
+        "given was shown, so a ground call was made. False (left out) where none was (the candidate was given no "
+        "document of a grounded_in provenance, or none was read), where the criterion asks no groundedness, and on a "
+        "tally stored before the field: then the cell has no unresolved share, since no grader was read.",
+    )
     ground_loss: StoredClaimLoss | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -7022,6 +7350,13 @@ class ClaimTally(CoreShapeModel):
         exclude_if=lambda value: not value,
         description="Its grade's `web_replayed`: the cell's web checks read results a recording served, never a live "
         "search, so a page says its web verdicts are a recording's. Left out while False.",
+    )
+    web_stored: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Its grade's `web_stored`: its web step read again the checks its cell stored, under a later "
+        "definition, and searched nothing; its readings pool apart from a cell that searched live under the same "
+        "definition (claim_definitions). Left out while False.",
     )
     asserted_true: int | None = Field(
         default=None,
@@ -7066,7 +7401,8 @@ class ClaimTally(CoreShapeModel):
 
         :raises ValueError: More units with a false claim than units, or than asserted contradicted claims (a unit
             holds a false claim only by holding one); derived readings beside a reader's defect; a grounded claim where no documents were declared, where the
-            ground step was lost, or where the criterion asks no groundedness; a lost ground step where it asks none;
+            ground step was lost, or where the criterion asks no groundedness; an unresolved claim anywhere but a ground
+            step that was asked and not lost; a lost ground step where it asks none;
             a ground step lost to undeclared documents where documents were declared; a silent cell counting a unit,
             a claim, a loss or a derived reading; or two entries for one judge.
         """
@@ -7074,6 +7410,7 @@ class ClaimTally(CoreShapeModel):
             self.units
             or self.session_claims
             or self.by_judge
+            or self.ground_asked
             or self.ground_loss is not None
             or self.web_loss is not None
             or self.derived
@@ -7119,6 +7456,17 @@ class ClaimTally(CoreShapeModel):
             raise ValueError(
                 f"a tally counts grounded claims, and the cell lost its ground step ({self.ground_loss!r}), which "
                 "grounds none"
+            )
+        if self.ground_asked and not (self.grounded and self.documents_declared):
+            raise ValueError(
+                "a tally's ground step asked the grader, and the criterion asks no groundedness or the cell declared "
+                "no documents"
+            )
+        if any(entry.unresolved_specific for entry in self.by_judge) and not (
+            self.ground_asked and self.ground_loss is None
+        ):
+            raise ValueError(
+                "a tally counts unresolved claims, which only a ground step that was asked and not lost leaves"
             )
         keys = [
             (
@@ -7226,6 +7574,17 @@ class EvalTrace(CoreDocumentModel):
     #: none when it graded it, or what spent the re-judge when it lost it again. Empty (left out) for a cell that lost
     #: no criterion and no step, or whose losses made no call.
     claim_losses: dict[DimName, ClaimLossRecord] = Field(default_factory=dict, exclude_if=lambda losses: not losses)
+    #: Each claim criterion graded again under a later definition (``EvalResult.claim_regrades``), by the criterion's
+    #: name: every grade a re-grade replaced in :attr:`claim_grades`, oldest first, each naming the definition it was
+    #: graded under (``criterion_fingerprint``), which the re-grade's record names as its prior's ``fingerprint``.
+    #: Written in the same write as the grade that replaced it, so the old grade outlives a result write that loses
+    #: after it. Never read as current: no reading, tally or label reads it. Counted in :data:`CLAIM_TRACE_BYTES`
+    #: beside the live grades, so a re-grade is refused before anything is spent when the grade it would keep, beside a
+    #: new grade of its size, would not fit; and in no identity, fingerprint or digest. Empty (left out) for a cell
+    #: never graded again under a later definition, or whose criteria held no grade when they were.
+    claim_grades_replaced: dict[DimName, list[ClaimGrade]] = Field(
+        default_factory=dict, exclude_if=lambda replaced: not replaced
+    )
 
     @model_validator(mode="after")
     def _evidence_and_its_declaration_travel_together(self) -> Self:
@@ -7244,7 +7603,7 @@ class EvalTrace(CoreDocumentModel):
     @model_validator(mode="after")
     def _claim_grades_read_their_evidence(self) -> Self:
         """Refuse a claim grade with no claim evidence to have graded, a claim that is no slice of its segment, or a
-        claims payload over :data:`CLAIM_TRACE_BYTES`.
+        claims payload (the evidence, the grades and the grades a re-grade replaced) over :data:`CLAIM_TRACE_BYTES`.
 
         :raises ValueError: One of those.
         """
@@ -7262,14 +7621,16 @@ class EvalTrace(CoreDocumentModel):
                     )
                 if segment.text[claim.start : claim.end] != claim.excerpt:
                     raise ValueError(f"{criterion} claim {place}'s excerpt is not its segment's text at its offsets")
-        if self.claim_evidence is not None or self.claim_grades:
+        if self.claim_evidence is not None or self.claim_grades or self.claim_grades_replaced:
             held = _serialized_bytes(
-                self.model_dump(mode="json", include={"claim_evidence", "claim_grades"}, exclude_none=False)
+                self.model_dump(
+                    mode="json", include={"claim_evidence", "claim_grades", "claim_grades_replaced"}, exclude_none=False
+                )
             )
             if held > CLAIM_TRACE_BYTES:
                 raise ValueError(
-                    f"a trace's claim evidence and grades take {held} bytes, and CLAIM_TRACE_BYTES allows "
-                    f"{CLAIM_TRACE_BYTES}"
+                    f"a trace's claim evidence and grades, those a re-grade replaced included, take {held} bytes, and "
+                    f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}"
                 )
         return self
 
@@ -7446,6 +7807,99 @@ class ClaimRescore(EvalDocumentModel, CoreShapeModel):
             )
         if both := sorted(set(self.skipped) & set(self.criteria)):
             raise ValueError(f"claim criteria {', '.join(map(repr, both))} are both graded again and skipped")
+        return self
+
+
+class ClaimRegradePrior(EvalDocumentModel, CoreShapeModel):
+    """What a result held for one claim criterion before it was graded again under today's definition, verbatim.
+
+    Kept so the tally a re-grade replaced stays readable beside the one that replaced it. **Never read as current and
+    never pooled**: every reading is computed from ``EvalResult.claim_tallies``, and the measure walk reads no
+    re-grade record (``RECORD_CARRIERS``). The grade it replaced stays on the cell's trace
+    (``EvalTrace.claim_grades_replaced``, under :attr:`fingerprint`), written in the same write as the grade that
+    replaced it, so no read of a result carries a trace-sized grade and a result write lost after the trace's loses no
+    grade.
+    """
+
+    fingerprint: str | None = Field(
+        pattern=_SHA256_HEX,
+        description="The definition the criterion was graded under (EvalResult.claim_fingerprints, else its tally's); "
+        "None where the cell recorded none.",
+    )
+    tally: ClaimTally | None = Field(
+        default=None, description="Its tally (EvalResult.claim_tallies); None where the cell had lost the criterion."
+    )
+    loss: StoredClaimLoss | None = Field(
+        default=None, description="Its loss (EvalResult.claim_failures); None where the cell had a tally."
+    )
+
+    @model_validator(mode="after")
+    def _tallied_or_lost(self) -> Self:
+        """Refuse a prior that held both a tally and a loss, or neither: a result holds one of the two per criterion.
+
+        :raises ValueError: Both or neither are set.
+        """
+        if (self.tally is None) == (self.loss is None):
+            raise ValueError("a re-graded criterion held a tally or a loss before it was graded again, never both")
+        return self
+
+
+class ClaimRegrade(EvalDocumentModel, CoreShapeModel):
+    """One re-grade of a result's claim criteria under today's definition, recorded on the result it changed.
+
+    A stored cell graded under an earlier definition of a criterion (its recorded fingerprint is not today's) is graded
+    again from what the cell stored, under today's, whether its grade completed, lost a step, or was lost whole
+    (``regrade(..., claims_definition="current")``). Its new grade, tally and fingerprint replace the old ones where
+    every reader reads them; this entry keeps the fingerprint and the tally or loss it replaced (``prior``), and the
+    trace keeps the grade (``EvalTrace.claim_grades_replaced``), so the old grade stays visible and is never read as
+    current. A :class:`ClaimRescore` records a re-judge under the definition the cell recorded; this records a
+    move to another definition, which is why the two are apart.
+
+    **Its spend is recorded here and nowhere else**, as a :class:`ClaimRescore`'s is: ``EvalResult.cost_usd`` and
+    ``usage`` measure the cell as it ran.
+    """
+
+    rejudged_at: str = Field(default_factory=utc_now_iso, description="When the re-grade was stored.")
+    criteria: list[DimName] = Field(
+        min_length=1, description="The criteria graded again under today's definition, in the template's order."
+    )
+    prior: dict[DimName, ClaimRegradePrior] = Field(
+        description="criterion -> what the result and its trace held for it before this re-grade (ClaimRegradePrior)."
+    )
+    fingerprints: dict[DimName, str] = Field(
+        description="criterion -> the definition it was graded again under: today's fingerprint when it was graded."
+    )
+    lost: dict[DimName, StoredClaimLoss] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="criterion -> why it was lost under today's definition (CLAIM_LOSSES), its old tally kept on "
+        "`prior`. Left out while empty.",
+    )
+    judge_model: str = Field(min_length=1, description="The run's judge pin, which every claims call was sent on.")
+    usage: list[RoleUsage] = Field(default_factory=list, description="The re-grade's own judge-role usage rows.")
+    cost_usd: float | None = Field(
+        ge=0.0,
+        description=(
+            "What the re-grade cost, searches included. Not part of ``EvalResult.cost_usd``. None when any of its calls "
+            "went unpriced: unknown, never zero."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _one_account_per_criterion(self) -> Self:
+        """Refuse a re-grade whose criteria do not add up.
+
+        :raises ValueError: ``prior`` or ``fingerprints`` names other criteria than it graded again, a fingerprint is
+            not a sha256 digest, or a criterion is lost that was not graded again.
+        """
+        if set(self.prior) != set(self.criteria) or set(self.fingerprints) != set(self.criteria):
+            raise ValueError("a claim re-grade's prior and fingerprints name exactly the criteria it graded again")
+        if malformed := sorted(
+            name for name, value in self.fingerprints.items() if not re.fullmatch(_SHA256_HEX, value)
+        ):
+            raise ValueError(f"claim criteria {', '.join(map(repr, malformed))} name a fingerprint that is not sha256")
+        if stray := sorted(set(self.lost) - set(self.criteria)):
+            raise ValueError(f"claim criteria {', '.join(map(repr, stray))} are lost, and were not graded again")
         return self
 
 
@@ -8288,6 +8742,14 @@ class EvalResult(CoreDocumentModel):
         default_factory=list,
         exclude_if=lambda rescores: not rescores,
         description="Every re-judge of the cell's claim criteria, in order (ClaimRescore). Empty when none.",
+    )
+    claim_regrades: list[ClaimRegrade] = Field(
+        default_factory=list,
+        exclude_if=lambda regrades: not regrades,
+        description="Every re-grade of the cell's claim criteria under a later definition than it was graded under, in "
+        "order (ClaimRegrade), each keeping the fingerprint, tally and loss it replaced (the grade stays on the trace, "
+        "EvalTrace.claim_grades_replaced): never read as current, never "
+        "pooled. Empty (left out) when none.",
     )
 
     # Error taxonomy. A result's error is one of two kinds,

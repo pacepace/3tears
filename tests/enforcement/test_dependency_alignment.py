@@ -154,14 +154,16 @@ _DEPENDENCY_FLOORS = (
     ),
     DependencyFloor(
         package="packages/evals",
-        allowed=("httpx", "pydantic", "3tears-interfaces"),
+        allowed=("httpx", "pydantic", "regex", "3tears-interfaces"),
         rationale=(
             "owner ruling 2026-10-11: 3tears-evals depends on no 3tears package that brings a closure. A "
             "product outside the family adopts it at the cost of httpx and pydantic alone. Owner ruling "
             "2026-11-11: its one family dependency is 3tears-interfaces, which depends on nothing, for the "
             "SQLite store's keyed statements (the shared builders, never SQL written by hand). Bounded to the "
             "family's minor like every intra-family dependency, so evals installs beside a family of its own "
-            "minor. The fastmcp transport is the one extra"
+            "minor. Owner ruling 2026-12-11: regex, which depends on nothing, for the Unicode word boundaries "
+            "an extractor's excerpt match starts and ends on and the Sentence_Terminal and Quotation_Mark "
+            "properties the claims kernel splits and folds text on. The fastmcp transport is the one extra"
         ),
     ),
 )

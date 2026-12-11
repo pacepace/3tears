@@ -36,12 +36,14 @@ from typing import Any
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.agreement import claim_judge_keys
 from threetears.evals.analysis.bundle.cell_reads import judged_measures, judged_values
+from threetears.evals.analysis.bundle.schema import ClaimCheckReading, ClaimQuestionCheck
 from threetears.evals.analysis.bundle.trials import read_trial
-from threetears.evals.analysis.caveats import caveat_step
+from threetears.evals.analysis.caveats import caveat_step, uncalibrated_judges
 from threetears.evals.analysis.bundle.bars import bar_adjudications
 from threetears.evals.analysis.first_screen import RANKS
 from threetears.evals.analysis.floors import floor_readings
 from threetears.evals.analysis.report.build import build_code_only_report
+from threetears.evals.analysis.report.campaign.provenance import calibration_sentences
 from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.lenses.pivot import PivotError, compute_pivot
 from threetears.evals.analysis.report.keys.resolve import figure_unit
@@ -81,15 +83,25 @@ MEMORY = "memory-model"
 LOOKUP = "lookup-model"
 CASES = 12
 K = 2
+#: What the page calls the unresolved share: the claims the grader's reply could not place.
+_UNPLACED = "Share of specific claims the grader's reply could not place"
 #: The cut every fresh cell's result records, as a graded cell's does.
 _CUT = "answers"
 _SHA = "c" * 64
 
 
 def _counts(
-    claims: int, *, false: int = 0, specific: int = 0, grounded: int = 0, skipped: int = 0, model: str = "judge-a"
+    claims: int,
+    *,
+    false: int = 0,
+    specific: int = 0,
+    grounded: int = 0,
+    skipped: int = 0,
+    unstored: int = 0,
+    model: str = "judge-a",
 ) -> ClaimJudgeCounts:
-    """One judge key's counts over asserted world claims: ``false`` contradicted, ``skipped`` past the web budget."""
+    """One judge key's counts over asserted world claims: ``false`` contradicted, ``skipped`` unchecked on the web, of
+    them ``unstored`` with no stored web check in a re-grade and the rest past the web budget."""
     return ClaimJudgeCounts(
         served_model=model,
         judge_temperature=0.0,
@@ -110,6 +122,7 @@ def _counts(
         evidence_conflicts=0,
         web_checked=0,
         web_skipped=skipped,
+        web_unstored=unstored,
     )
 
 
@@ -119,13 +132,16 @@ def _tally(
     grounded: int | None = 0,
     session: int = 0,
     skipped: int = 0,
+    unstored: int = 0,
     units: int = 1,
     ground_loss: str | None = None,
     web_loss: str | None = None,
     by_judge: tuple[ClaimJudgeCounts, ...] | None = None,
+    read: bool = True,
 ) -> ClaimTally:
     """A cell's tally: four asserted specific world claims over ``units`` units, ``false`` of them contradicted in one
-    unit; ``grounded`` None for a criterion that asks no groundedness."""
+    unit; ``grounded`` None for a criterion that asks no groundedness; ``read`` False for a cell whose ground step had
+    no document to ask about."""
     asks = grounded is not None
     return ClaimTally(
         criterion_fingerprint=_SHA,
@@ -135,9 +151,19 @@ def _tally(
         units_with_false=min(1, false, units),
         session_claims=session,
         by_judge=by_judge
-        or (_counts(4, false=false, specific=4, grounded=0 if ground_loss else grounded or 0, skipped=skipped),),
+        or (
+            _counts(
+                4,
+                false=false,
+                specific=4,
+                grounded=0 if ground_loss else grounded or 0,
+                skipped=skipped,
+                unstored=unstored,
+            ),
+        ),
         ground_loss=ground_loss,
         web_loss=web_loss,
+        ground_asked=asks and read,
     )
 
 
@@ -180,7 +206,10 @@ def _result(run: EvalRun, model: str, case: int, k: int, **fields: Any) -> EvalR
 def _memory_cell(case: int, k: int) -> dict[str, Any]:
     """From memory: a false claim in most answers, and no document to ground any specific claim."""
     return {
-        "claim_tallies": {RULES: _tally(false=1 + (case + k) % 2, grounded=0), SCOUT: _tally(false=1, grounded=None)}
+        "claim_tallies": {
+            RULES: _tally(false=1 + (case + k) % 2, grounded=0, read=False),
+            SCOUT: _tally(false=1, grounded=None),
+        }
     }
 
 
@@ -295,7 +324,12 @@ def test_a_lost_criterion_a_lost_ground_step_and_a_pending_tally_each_leave_only
     runs, results = _campaign()
     run = runs[1]
     base = results[run.id][0]
-    ranked = {f"{RULES}_false_per_unit", f"{RULES}_false_unit_share", f"{RULES}_grounded_share"}
+    ranked = {
+        f"{RULES}_false_per_unit",
+        f"{RULES}_false_unit_share",
+        f"{RULES}_grounded_share",
+        f"{RULES}_unresolved_share",
+    }
 
     sibling = results[run.id][1]
     lost = base.model_copy(
@@ -310,7 +344,10 @@ def test_a_lost_criterion_a_lost_ground_step_and_a_pending_tally_each_leave_only
         update={"claim_tallies": {**base.claim_tallies, RULES: _tally(false=1, ground_loss="unreadable")}}
     )
     held = [record for record in _rows(ground, run) if record.instrument == RULES]
-    assert {r.rubric_dim for r in held if r.outcome == CLAIM_LOST_OUTCOME} == {f"{RULES}_grounded_share"}
+    assert {r.rubric_dim for r in held if r.outcome == CLAIM_LOST_OUTCOME} == {
+        f"{RULES}_grounded_share",
+        f"{RULES}_unresolved_share",
+    }
     assert {r.rubric_dim: r.value for r in held}[f"{RULES}_false_per_unit"] == 1.0, "truth stands on a ground loss"
 
     pending = base.model_copy(update={"claim_tallies": {}, "claim_failures": {RULES: "trace_pending"}})
@@ -371,7 +408,7 @@ def test_a_claim_reading_never_enters_a_trial_s_pass_or_its_composite() -> None:
 # --- the bundle -----------------------------------------------------------------------------------------------------
 
 
-def test_the_three_ranked_readings_are_judged_measures_named_by_the_unit() -> None:
+def test_the_ranked_readings_are_judged_measures_named_by_the_unit() -> None:
     bundle = _ranked()
     measures = {measure.name: measure for measure in bundle.judged_measures}
 
@@ -379,9 +416,10 @@ def test_the_three_ranked_readings_are_judged_measures_named_by_the_unit() -> No
         f"{RULES}_false_per_unit",
         f"{RULES}_false_unit_share",
         f"{RULES}_grounded_share",
+        f"{RULES}_unresolved_share",
         f"{SCOUT}_false_per_unit",
         f"{SCOUT}_false_unit_share",
-    }, "diagnostics stay in the projection; the fiction rung has no grounded share"
+    }, "diagnostics stay in the projection; the fiction rung has no groundedness reading"
     false_rate = measures[f"{RULES}_false_per_unit"]
     assert (false_rate.instrument, false_rate.higher_is_better, false_rate.value_range) == (RULES, False, None)
     assert false_rate.reader_name == f"False claims per answer ({RULES})"
@@ -644,7 +682,8 @@ def test_undeclared_documents_on_one_arm_withhold_the_grounded_share_alone_as_a_
     built = report_input(campaign_bundle(bundle))
     assert built.caveat_list is not None
     lost = next(c for c in built.caveat_list if c.id == f"claims_lost:{RULES}")
-    assert lost.readings == [f"rules/{RULES}_grounded_share"] and len(lost.arms) == 1
+    assert set(lost.readings) == {f"rules/{RULES}_grounded_share", f"rules/{RULES}_unresolved_share"}
+    assert len(lost.arms) == 1
 
 
 def _all_on_one_arm(cases: int) -> bool:
@@ -673,6 +712,27 @@ def _all_on_one_arm(cases: int) -> bool:
     }
     measured = judged_measures(records, by_cell, None, tiers=[])
     return next(m for m in measured if m.name == f"{RULES}_false_per_unit").withheld is not None
+
+
+def test_a_check_met_on_truth_alone_calibrates_the_truth_readings_and_never_the_groundedness_ones() -> None:
+    """Each claim reading stands on the question its claims rest on: a read that met only ``true`` lifts the truth
+    readings to calibrated, and leaves the grounded and unresolved shares, which rest on ``grounded``, uncalibrated."""
+    run = make_eval_run(status="completed", candidate_model=LOOKUP, template_id="tpl-rules")
+    results = [_result(run, LOOKUP, case, 1, **_lookup_cell(case, 1)) for case in range(CASES)]
+    records = project_score_records([run], results, archived_run_ids=None, profile=toyhost_profile()).records
+    check = ClaimCheckReading(
+        criterion=RULES,
+        read_id="read-1",
+        closed_at="2026-12-11T00:00:00+00:00",
+        questions=[ClaimQuestionCheck(question="true", result="met")],
+    )
+
+    by_cell: dict[tuple[str, str], list[ResultView]] = {(fixture_variant_key(LOOKUP), "rig"): list(results)}
+    measured = judged_measures(records, by_cell, None, tiers=[], claim_checks={RULES: check})
+    tiers = {m.name: {arm.evidence_tier for arm in m.arms} for m in measured if m.instrument == RULES}
+
+    assert tiers[f"{RULES}_false_per_unit"] == tiers[f"{RULES}_false_unit_share"] == {"calibrated"}
+    assert "calibrated" not in tiers[f"{RULES}_grounded_share"] | tiers[f"{RULES}_unresolved_share"]
 
 
 def test_few_losses_are_read_by_their_own_conditional_law() -> None:
@@ -798,9 +858,19 @@ def test_the_aspect_page_names_a_claim_reading_as_the_report_does_and_marks_a_wi
     page = report_markdown(build_code_only_report(uneven, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
     assert "Withheld: " in page and "False claims per answer (rules.claims, judged)" in page
     assert "lost cells to claim grading at shares that differ beyond chance" in page
-    strata_rows = [line for line in page.splitlines() if line.startswith("|") and "(rules.claims, judged)" in line]
+    # The memory arm read no document, so it carries no unresolved share, and no arms' losses are compared on that one.
+    strata_rows = [
+        line
+        for line in page.splitlines()
+        if line.startswith("|") and "(rules.claims, judged)" in line and _UNPLACED not in line
+    ]
     assert strata_rows and all("withheld: its arms lost cells unevenly" in line for line in strata_rows), (
         "the strata table marks a withheld reading in place of every figure"
+    )
+    (unresolved,) = [line for line in page.splitlines() if line.startswith("|") and _UNPLACED in line]
+    assert "▸" not in unresolved.split(" | ")[0], "only the lookup arm, which read documents, carries the share"
+    assert unresolved.endswith("| 0% ± 0 (n=12) | 0% ± 0 (n=6) | 0% ± 0 (n=6) |"), (
+        "its figures, read over the lookup arm's cells that kept a reading, never withheld against an arm with none"
     )
 
 
@@ -875,6 +945,43 @@ def test_the_aspect_page_says_each_claims_caveat_under_its_scoreboard_on_the_arm
     assert "scout.claims" not in "\n".join(line for line in page.splitlines() if "cell" in line and "claims" in line)
 
 
+def test_a_claim_a_regrade_had_no_stored_web_check_for_is_its_own_caveat_and_line_never_the_budgets() -> None:
+    """A re-grade from what was stored searches nothing, so a claim it nominates with no stored check is unchecked for
+    want of a stored check, not for the budget: the report counts it apart, says so in its own words, and names a new
+    run as its step (only a run searches live), while a cell the budget skipped keeps the budget's line and resume."""
+
+    def lookup(case: int, k: int) -> dict[str, Any]:
+        held: dict[str, Any] = _lookup_cell(case, k)
+        if case == 2 and k == 1:
+            held["claim_tallies"][RULES] = _tally(grounded=3, skipped=1)
+        if case == 3 and k == 1:
+            held["claim_tallies"][RULES] = _tally(grounded=3, skipped=2, unstored=2)
+        return held
+
+    bundle = _bundle(lookup=lookup)
+    built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
+    caveats = {caveat.id: caveat for caveat in built.caveat_list}
+    budget, unstored = caveats[f"claims_web_skipped:{RULES}"], caveats[f"claims_web_unstored:{RULES}"]
+    assert (unstored.kind, unstored.cls) == ("claims_web_unstored", "B")
+    assert (caveat_step(budget).remedy, caveat_step(budget).action) == ("resume_or_rerun", "job_resume")
+    assert caveat_step(unstored).remedy == "run_live", "a resume reads what was stored; only a run searches live"
+    judged = built.judged[f"{RULES}_false_per_unit"]
+    assert sum(judged.web_skipped.values()) == 1 and sum(judged.web_unstored.values()) == 1, "each cell counted once"
+
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
+    said = {
+        "budget": r"^The web budget of rules\.claims skipped claims in 1 cell of (?P<arm>.+): each reads unverifiable, "
+        r"never false, so its false claims there may be undercounted\.$",
+        "unstored": r"^A re-grade of rules\.claims found no stored web check for some claims in 1 cell of (?P<arm>.+), "
+        r"and searched nothing: each reads unverifiable, never false, so its false claims there may be undercounted; "
+        r"only a new run checks them\.$",
+    }
+    for pattern in said.values():
+        (line,) = [match for match in (re.match(pattern, held) for held in page.splitlines()) if match]
+        assert line["arm"]
+
+
 def test_a_claim_the_web_never_checked_is_never_a_false_claim() -> None:
     """A claim skipped past the web budget, or left undecided by a web step that failed, reads unverifiable: the truth
     readings of a cell with one are those of the same cell with it unflagged."""
@@ -932,3 +1039,144 @@ def test_no_host_name_reaches_a_claim_reading_s_words() -> None:
     measures = _ranked().judged_measures
     words = " ".join(str(measure.reader_name) for measure in measures).lower()
     assert "stop" not in words and "track" not in words
+
+
+# --- the grounded share's bracket, the unresolved share and the cells lost to grounding ------------------------------
+
+
+def _placing(*, grounded: int, unresolved: int, ground_loss: str | None = None) -> ClaimTally:
+    """A cell's tally whose ground step was asked of the arm's own documents: four asserted specific world claims,
+    ``grounded`` of them grounded and ``unresolved`` the grader's reply could not place; ``ground_loss`` for a cell
+    that lost its ground step (no claim grounded, none counted unresolved)."""
+    counts = _counts(4, specific=4, grounded=0 if ground_loss else grounded)
+    return ClaimTally(
+        criterion_fingerprint=_SHA,
+        documents_declared=True,
+        grounded=True,
+        units=1,
+        units_with_false=0,
+        session_claims=0,
+        by_judge=(counts.model_copy(update={"unresolved_specific": 0 if ground_loss else unresolved}),),
+        ground_loss=ground_loss,
+        ground_asked=True,
+    )
+
+
+def _control_placing(case: int, k: int) -> dict[str, Any]:
+    """The control, which also read documents: one specific claim in four grounded, none left unplaced, and one cell
+    whose ground step too many unplaced claims lost (``unresolved_over_ceiling``)."""
+    lost = "unresolved_over_ceiling" if (case, k) == (5, 1) else None
+    return {
+        "claim_tallies": {RULES: _placing(grounded=1, unresolved=0, ground_loss=lost), SCOUT: _tally(grounded=None)}
+    }
+
+
+#: The candidate's cells whose ground step too many unplaced claims lost.
+_ARM_LOST = ((0, 1), (6, 1))
+
+
+def _arm_grounded(case: int) -> int:
+    """How many of the candidate's four specific claims are grounded in a case."""
+    return 2 + case % 2
+
+
+def _arm_placing(case: int, k: int) -> dict[str, Any]:
+    """The candidate: two or three specific claims in four grounded (:func:`_arm_grounded`), in each case's first
+    repeat one more the grader's reply could not place, and two cells whose ground step too many unplaced claims
+    lost."""
+    lost = "unresolved_over_ceiling" if (case, k) in _ARM_LOST else None
+    tally = _placing(grounded=_arm_grounded(case), unresolved=int(k == 1), ground_loss=lost)
+    return {"claim_tallies": {RULES: tally, SCOUT: _tally(grounded=None)}}
+
+
+@cache
+def _placed() -> AnalysisContextBundle:
+    return _bundle(memory=_control_placing, lookup=_arm_placing)
+
+
+def _page(bundle: AnalysisContextBundle) -> str:
+    return report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
+
+
+def _row(page: str, reading: str) -> list[str]:
+    """The contrasts table's row of one reading, cell by cell."""
+    (line,) = [held for held in page.splitlines() if held.startswith(f"| {reading} |")]
+    return [cell.strip() for cell in line.strip().strip("|").split(" | ")]
+
+
+def test_an_arm_s_grounded_share_carries_its_bracket_where_a_claim_was_left_unplaced() -> None:
+    """The bracket's upper end is the resolved share's mean over the cells the grounded share counted, on the arm whose
+    grader left claims unplaced; the control, which left none, carries none."""
+    grounded = next(m for m in _placed().judged_measures if m.name == f"{RULES}_grounded_share")
+    arms = {arm.variant_key: arm for arm in grounded.arms}
+    lookup, memory = arms[fixture_variant_key(LOOKUP)], arms[fixture_variant_key(MEMORY)]
+
+    assert lookup.n_claim_lost == 2 and memory.n_claim_lost == 1, "a cell lost to the ceiling drops out of the share"
+    kept = [(case, k) for case in range(CASES) for k in range(1, K + 1) if (case, k) not in _ARM_LOST]
+    assert lookup.mean == pytest.approx(sum(_arm_grounded(case) / 4 for case, _ in kept) / len(kept))
+    # A first repeat's unplaced claim leaves the share's denominator: its grounded claims over the three placed.
+    upper = sum(_arm_grounded(case) / (3 if k == 1 else 4) for case, k in kept) / len(kept)
+    assert lookup.resolved_mean == pytest.approx(upper)
+    assert memory.resolved_mean is None, "no unplaced claim: no bracket"
+    built = report_input(campaign_bundle(_placed()))
+    judged = built.judged[f"{RULES}_grounded_share"]
+    assert list(judged.resolved.values()) == [pytest.approx(lookup.resolved_mean)], "the analyst is handed the bracket"
+    assert sorted(judged.lost.values()) == [1, 2], "and the cells each arm lost"
+
+
+def test_the_page_leads_with_the_grounded_share_its_bracket_as_detail_its_unplaced_share_and_its_lost_cells() -> None:
+    page = _page(_placed())
+    grounded = _row(page, "Grounded share of specific claims (rules.claims, judged)")
+    control, arm, cases = grounded[1], grounded[2], grounded[-1]
+
+    bracket = re.fullmatch(r"(?P<lead>\d+)% \(\d+ to \d+\); (?P<upper>\d+)% of placed claims", arm)
+    assert bracket is not None, arm
+    assert int(bracket["lead"]) < int(bracket["upper"]), "the lower bound leads, the upper bound follows as detail"
+    assert "of placed claims" not in control, "the control left no claim unplaced"
+    assert cases.endswith("; 2 of the arm's cells and 1 of the control's cells lost to claim grading"), cases
+    unplaced = _row(page, f"{_UNPLACED} (rules.claims, judged)")
+    assert unplaced[1] == "0%" and unplaced[2].startswith("11%"), "its own ranked reading, beside the grounded share"
+    assert "of placed claims" not in " ".join(unplaced)
+    truth = _row(page, "False claims per answer (rules.claims, judged)")
+    assert "lost to claim grading" not in truth[-1], "a lost ground step costs no truth reading"
+    (lost,) = [line for line in page.splitlines() if line.startswith("The ground step of rules.claims lost ")]
+    assert re.fullmatch(
+        r"The ground step of rules\.claims lost 1 cell of .+, 2 cells of .+, so its grounded share and its share of "
+        r"claims the grader's reply could not place rest on the cells it kept there; its truth readings keep them\.",
+        lost,
+    ), lost
+    assert not [line for line in page.splitlines() if line.startswith("Claim grading lost ")]
+    assert page.count("the share of placed claims after it leaves them out, the upper bound") == 1
+
+
+def test_a_campaign_with_no_claim_unplaced_and_none_lost_shows_no_bracket_and_no_lost_line() -> None:
+    page = _page(_ranked())
+
+    assert "Grounded share of specific claims (rules.claims, judged)" in page
+    assert "of placed claims" not in page
+    assert "lost to claim grading" not in page and "The ground step of" not in page
+    assert not any(arm.resolved_mean for m in _ranked().judged_measures for arm in m.arms)
+
+
+def test_the_grounded_share_reads_as_a_screen_until_a_claim_read_checks_the_grader_s_support() -> None:
+    """The grounded share is the grader's judgement of support, which code does not check: the page says so while no
+    claim read has closed, and while the one that closed asked truth alone; a read that asked groundedness speaks for
+    itself."""
+    screen = "Its grounded share is its own judgement that the text it cites supports each claim"
+    unread = calibration_sentences(_placed())
+    assert any(f"uncalibrated on {RULES}" in said and screen in said for said in unread)
+    assert not any(f"on {SCOUT}" in said and screen in said for said in unread), "no grounded share, no screen"
+    assert screen in _page(_placed())
+
+    def read(question: str) -> list[str]:
+        check = ClaimCheckReading(
+            criterion=RULES,
+            read_id="read-1",
+            closed_at="2026-12-11T00:00:00+00:00",
+            questions=[ClaimQuestionCheck(question=question, result="met")],
+        )
+        return calibration_sentences(_placed().model_copy(update={"claim_checks": [check]}))
+
+    assert any(screen in said for said in read("true")), "a read of truth alone leaves support unchecked"
+    assert not any(screen in said for said in read("grounded"))
+    assert f"{RULES}_grounded_share" in uncalibrated_judges(report_input(campaign_bundle(_placed())))

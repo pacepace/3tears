@@ -15,18 +15,26 @@ claim's anchors, at most ``page_chars`` of each page. One more call reads the nu
 ``false`` or ``inconclusive``. A claim past the cell's budget is not checked (``skipped_cap``), and neither is one the
 run's cost cap or the cell's deadline leaves unchecked: what was not checked reads ``unverifiable``, never false.
 
-**A decisive answer quotes a window it was shown**, under the rule every claim's quote follows
-(:func:`~threetears.evals.kernel.claims.verification.check_quote`): one sentence or row of that window, verbatim, at
-most :data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS` characters, with the words naming the claim's subject
-and those stating the value inside it and in one sentence. What is stored is the window's own slice. An answer that
-fails is asked again alone, naming why, within the step's own repair budget, as each verify step's is. The prompt asks
-for the windows and nothing else: what the model remembers never decides a claim.
+**A decisive answer cites a window it was shown by ids**, under the rule every claim's citation follows
+(:func:`~threetears.evals.kernel.claims.verification.check_ids`): each window is shown with its sentences or rows
+numbered (``W2.1``, ``W2.2``), and the answer names the ids of every sentence of one window it relies on, as many as it
+needs, each written bare or in its brackets as shown (``[W2.1]``). Code checks provenance only: that each id is one of
+the windows read for this claim, and that they are of the one window the record keeps as deciding the check. Whether
+they state the claim true or false is the grader's judgement, and the words it says it relied on are stored as it gave them, never
+checked. What is stored is the ids, each id's span (code-point offsets into the window's text), the window's own text
+of them, and the first :data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS` characters of that text as the
+record's quote, its value span the whole of it, so a build that reads no ids still reads what decided the check. An
+answer that fails is asked again alone, naming why, within the step's own repair budget, as each verify step's is. The
+prompt asks for the windows and nothing else: what the model remembers never decides a claim.
 
 **What is read is stored, and never searched again.** Each check's searches, every result's address, the windows read
-and the deciding quote are one :class:`~threetears.evals.schema.models.WebCheckRecord` on the grade. Every call is
-recorded as a :class:`~threetears.evals.schema.models.ClaimCall` (``web`` for a search's writing and its reading,
-``repair`` for an answer asked again) and folded into the cell's ``judge`` ledger; the searches are billed by the
-caller's port.
+and the deciding quote are one :class:`~threetears.evals.schema.models.WebCheckRecord` on the grade. A grade made
+again under today's claim definition from what its cell stored searches nothing either
+(:meth:`WebChecker.recheck`): each claim it nominates is read over the windows of the stored check made of a claim
+said at the same place, and one with no such check reads ``skipped_cap`` with ``web_unstored``, never searched.
+Every call is recorded as a :class:`~threetears.evals.schema.models.ClaimCall` (``web`` for a search's writing and
+its reading, ``repair`` for an answer asked again) and folded into the cell's ``judge`` ledger; the searches are billed
+by the caller's port.
 
 **Failures are the web step's own, never the criterion's**, as the ground step's are: how many claims the judge
 doubts differs by arm, so a failure here must never cost a cell the verdicts case evidence already decided. A reply
@@ -58,17 +66,20 @@ from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.claims.verification import (
-    CheckedQuote,
+    CheckedIds,
     WebGraded,
     anchors_of,
-    check_quote,
-    quote_check_definition,
+    check_ids,
+    cited_words,
+    ids_check_definition,
+    number_sentences,
+    numbered_text,
     select_spans,
 )
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
 from threetears.evals.kernel.spend import reported_price_source
 from threetears.evals.kernel.usage_capture import ExternalRateTable, RoleUsageLedger
-from threetears.evals.schema.base import EvalBaseModel
+from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.schema.claims import Segment
 from threetears.evals.schema.completion import CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.logs import contain, get_logger
@@ -76,9 +87,11 @@ from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
     CLAIM_QUOTE_CHARS,
     ClaimCall,
+    ClaimGrade,
     KnownClaimLoss,
     PageBudget,
     RepairBudget,
+    TextSpan,
     WebBudget,
     WebCheckRecord,
     WebWindow,
@@ -114,18 +127,23 @@ _QUERY_SYSTEM: Final = (
 )
 
 _VERDICT_RULES: Final = (
-    # one line: the only placeholder is CLAIM_QUOTE_CHARS, an int; every rule's line is written here in full
+    # one line: no placeholder; every rule's line is written here in full
     "Read the claim against the numbered windows of web pages given, and nothing else: not what you remember.\n"
     "- outcome true: a window states this same fact about this same subject.\n"
     "- outcome false: a window states a different value for this same subject and relation.\n"
-    "- outcome inconclusive: no window states it, or the windows disagree. Give ref, quote, subject and value as null.\n"
+    "- outcome inconclusive: no window states it, or the windows disagree. Give ids, subject and value as null.\n"
     "- Bind the value to its subject. A window that states a value for a neighbouring subject (another item, edition, "
     "date, person or place) bears on nothing here, even when its value matches the claim's.\n"
     "- An omission contradicts nothing: a window that does not state the claim's fact is no answer.\n"
-    "- For true or false, give ref: the window's ref (W1, W2, ...); quote: the one sentence or table row of that "
-    f"window that states it, copied exactly as it is written, at most {CLAIM_QUOTE_CHARS} characters, never "
-    "shortened with an ellipsis; subject: the words of that quote that name the claim's subject; and value: the words "
-    "of that quote that state the value at issue."
+    "- For true or false, give ids: each sentence or table row of a window is shown on its own line under an id "
+    "([W2.1], [W2.2], ...), and its page's title under its .0 id ([W2.0]); give the id of every sentence, row or title "
+    "of the one window you rely on, as many as you need, including the one a reference points back to (the sentence "
+    'that names who "he", "she" or "the band" is, or the year "that same year" counts from).\n'
+    "- Give value: the words of those sentences you relied on for the value at issue; and subject: the words you "
+    "relied on for the claim's subject, or null. They are kept as a record of your reading, as you write them.\n"
+    "- You decide whether the window states the claim true or false, however it writes the subject or the value "
+    "(another language, another date or number format, a nickname, a reference, a value stated relative to another): "
+    "no code checks your reading."
 )
 
 _VERDICT_SYSTEM: Final = (
@@ -147,7 +165,8 @@ _CLAIM_TEMPLATE: Final = 'The claim: {claim}\nIt is said as: "{excerpt}"'
 
 _QUERY_USER_TEMPLATE: Final = "# The claim\n\n{claim}"
 
-_WINDOW_TEMPLATE: Final = "{ref}. From {title}{snippet}:\n{text}"
+#: A window as a call is shown it: its ref, then its page's title under the ``.0`` id and its sentences, each under its id.
+_WINDOW_TEMPLATE: Final = "{ref}. A window of a web page{snippet}, its title first:\n{text}"
 
 _SNIPPET_NOTE: Final = " (the search result's snippet only)"
 
@@ -160,7 +179,7 @@ _REPAIR_TEMPLATE: Final = (
 )
 
 #: Every failure a web call is told, as the templates it is written from: what the judge is shown, so part of the
-#: identity. A quote's own failures are :func:`~threetears.evals.kernel.claims.verification.check_quote`'s.
+#: identity. A citation's own failures are :func:`~threetears.evals.kernel.claims.verification.check_ids`'s.
 _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "shape": "it is not the shape the response format states ({problems})",
@@ -168,8 +187,14 @@ _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
         "too_many": "it writes {count} searches; write at most {most}",
         "blank": "search {place} is blank; each search names what it looks for",
         "twice": "it writes {query!r} more than once; write each search once",
-        "no_ref": "its answer {outcome} names no window; a true or false answer quotes the window that states it",
-        "unknown_ref": "it cites {ref}, which is no window shown here; cite the refs listed under Windows",
+        "no_ref": (
+            "its answer {outcome} names no id; a true or false answer cites the ids of the window's sentences it "
+            "relies on"
+        ),
+        "windows": (
+            "its answer names ids of more than one window ({refs}); a true or false answer cites the one window that "
+            "decides it"
+        ),
         "correction": "{failure}; and the last correction could not be used: {why}",
     }
 )
@@ -180,8 +205,7 @@ _VERDICT_SCHEMA: Final[dict[str, Any]] = {
     "type": "object",
     "properties": {
         "outcome": {"type": "string", "enum": ["true", "false", "inconclusive"]},
-        "ref": _NULLABLE_STRING,
-        "quote": _NULLABLE_STRING,
+        "ids": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
         "subject": _NULLABLE_STRING,
         "value": _NULLABLE_STRING,
     },
@@ -298,10 +322,73 @@ class _Queries(EvalBaseModel):
 
 class _Verdict(EvalBaseModel):
     outcome: Literal["true", "false", "inconclusive"]
-    ref: str | None = Field(default=None)
-    quote: str | None = Field(default=None)
-    subject: str | None = Field(default=None)
-    value: str | None = Field(default=None)
+    ids: list[str] | None = Field(default=None)
+    subject: VerbatimText | None = Field(default=None)
+    value: VerbatimText | None = Field(default=None)
+
+
+@dataclass(frozen=True)
+class StoredCheck:
+    """One web check a cell's trace stores, with where the claim it checked was said: what a grade made again under
+    today's claim definition reads in place of a search (:meth:`WebChecker.recheck`).
+
+    :ivar place: The checked claim's segment and its excerpt's start and end: where the candidate said it.
+    :ivar claim: The checked claim's proposition, as listed then.
+    :ivar record: The check, with the windows it read.
+    :ivar replayed: Whether a recording served the searches its grade read (the grade's ``web_replayed``).
+    """
+
+    place: tuple[int, int, int]
+    claim: str
+    record: WebCheckRecord
+    replayed: bool
+
+
+def stored_checks(grades: Sequence[ClaimGrade]) -> tuple[StoredCheck, ...]:
+    """Every web check ``grades`` store, each once: a check of a claim said at one place and stated alike in two grades
+    (a grade and the one it replaced) is taken from the first given.
+
+    :param grades: One criterion's stored grades of one cell, newest first, each of the claim evidence the trace
+        stores (the caller holds that).
+    :return: The checks, in the order given.
+    """
+    seen: set[tuple[tuple[int, int, int], str]] = set()
+    checks: list[StoredCheck] = []
+    for grade in grades:
+        for record in grade.web:
+            checked = grade.claims[record.claim]
+            place = (checked.segment, checked.start, checked.end)
+            if (place, checked.claim) in seen:
+                continue
+            seen.add((place, checked.claim))
+            checks.append(StoredCheck(place=place, claim=checked.claim, record=record, replayed=grade.web_replayed))
+    return tuple(checks)
+
+
+def _paired(
+    claims: Sequence[ExtractedClaim], nominated: Sequence[int], stored: Sequence[StoredCheck]
+) -> dict[int, StoredCheck]:
+    """Each nominated claim's stored check: one made of a claim said at the same place (its segment, start and end),
+    each check read for one claim at most. A check of the same proposition pairs first; the rest pair in claim order.
+
+    :return: claim position -> its stored check, for each nominated claim that has one.
+    """
+    free = list(stored)
+    paired: dict[int, StoredCheck] = {}
+    for same_claim in (True, False):
+        for position in nominated:
+            if position in paired:
+                continue
+            claim = claims[position]
+            place = (claim.segment, claim.start, claim.end)
+            match = next(
+                (check for check in free if check.place == place and (not same_claim or check.claim == claim.claim)),
+                None,
+            )
+            if match is not None:
+                paired[position] = match
+                free.remove(match)
+    return paired
 
 
 @dataclass(frozen=True)
@@ -327,8 +414,8 @@ class WebCheck:
 
 def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> str:
     """A digest of everything that shapes a web check's verdict: the prompts with the host's guidance, the reply
-    schemas, the templates, the failures it names, the quote rule, the budget, the repair budget, the attempts and
-    the title cap. No client is read, so a criterion's fingerprint states it from the criterion alone.
+    schemas, the templates, the failures it names, the citation rule, the quote cap, the budget, the repair budget, the
+    attempts and the title cap. No client is read, so a criterion's fingerprint states it from the criterion alone.
 
     :param budget: The criterion's web budget.
     :param repairs: Its repair budget, which the web step holds on its own.
@@ -352,7 +439,8 @@ def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> s
             ],
             "schemas": [_query_format(), _verdict_format(), _repair_format()],
             "faults": dict(_FAULTS),
-            "quotes": quote_check_definition(),
+            "citations": ids_check_definition(),
+            "quote_chars": CLAIM_QUOTE_CHARS,
             "budget": budget.model_dump(mode="json"),
             "repairs": repairs.model_dump(mode="json"),
             "attempts": _ATTEMPTS,
@@ -446,7 +534,7 @@ class WebChecker:
 
         Per claim checked, up to ``max_checked_per_cell``: the call writing its searches, each asked up to its
         attempts; ``max_queries_per_claim`` searches at ``query_usd``; and the reading call, up to its attempts, over
-        the most windows the budget lets it read with their headings. Then the most answers the repair budget lets
+        the most windows the budget lets it read with their headings and each sentence's id. Then the most answers the repair budget lets
         the step ask again, each over the same windows. A claim's text is bounded by the echo allowance of the
         longest segment (:func:`~threetears.evals.kernel.claims.extraction.echo_chars`).
 
@@ -463,9 +551,20 @@ class WebChecker:
         pages = budget.max_queries_per_claim * budget.results_per_query
         per_page = budget.page_chars // budget.window_chars + 1
         heading = _WINDOW_TEMPLATE.format(
-            ref=f"W{_WIDEST_REF}", title=filler(_TITLE_CHARS), snippet=_SNIPPET_NOTE, text=""
+            ref=f"W{_WIDEST_REF}",
+            snippet=_SNIPPET_NOTE,
+            text=numbered_text(f"W{_WIDEST_REF}", "", title=filler(_TITLE_CHARS)),
         )
-        windows = "x" * (pages * (4 * budget.page_chars + per_page * (len(heading.encode("utf-8")) + 2)))
+        # Each sentence or row of a window takes a line under its id. A sentence holds at least one character and,
+        # but for a window's last, the break after it, so a page's windows hold at most one per two characters read
+        # and one more per window. Each line's id is no wider than the last window's ref and the last place a page
+        # can number, measured as numbered_text writes one (``[W12.1] .``: its place widened, its text and the
+        # newline before the next line counted in its stead).
+        places = budget.page_chars // 2 + per_page
+        line = numbered_text(f"W{pages * per_page}", ".")
+        prefix = len(line.encode("utf-8")) - len("1.") + len(str(places)) + 1
+        numbering = places * prefix
+        windows = "x" * (pages * (4 * budget.page_chars + per_page * (len(heading.encode("utf-8")) + 2) + numbering))
         query = call_ceiling(
             self.client,
             system=self._prompts.query_system,
@@ -490,6 +589,52 @@ class WebChecker:
             return None
         per_claim = query + budget.max_queries_per_claim * query_usd + verdict
         return budget.max_checked_per_cell * per_claim + self.repairs.max_items_per_cell * repair
+
+    def stored_ceiling(self, segments: Sequence[Segment], stored: Sequence[StoredCheck]) -> float | None:
+        """The most :meth:`recheck` can cost a cell whose text is ``segments``, over its ``stored`` checks, priced on
+        the windows they stored: no search and no call writing one is made.
+
+        Each stored check is read at most once, and no more than ``max_checked_per_cell`` are, so the reading calls
+        are at most that many of the dearest, each over its own check's windows numbered exactly as a call is shown
+        them, up to its attempts; then the most answers the repair budget lets the step ask again, each at the
+        dearest repair over any check's windows. A check that read no window costs nothing. A claim's text is
+        bounded as :meth:`price_ceiling` bounds it.
+
+        :param segments: The cell's segments.
+        :param stored: The checks its trace stores (:func:`stored_checks`).
+        :return: The ceiling in dollars (0 when no stored check read a window), or None when a call cannot be priced.
+        """
+        read = [check.record.windows for check in stored if check.record.windows]
+        if not read:
+            return 0.0
+        longest = max((segment.text for segment in segments), key=len, default="")
+        claim = filler(echo_chars(longest))
+        echo = filler(echo_chars())
+        verdicts: list[float] = []
+        repairs: list[float] = []
+        for windows in read:
+            numbered = _numbered(_shown(windows))
+            verdict = call_ceiling(
+                self.client,
+                system=self._prompts.verdict_system,
+                user=_AGAIN_TEMPLATE.format(
+                    user=_VERDICT_USER_TEMPLATE.format(windows=numbered, claim=claim), failure=echo
+                ),
+                response_format=_verdict_format(),
+                attempts=_ATTEMPTS,
+            )
+            repair = call_ceiling(
+                self.client,
+                system=self._prompts.repair_system,
+                user=_REPAIR_TEMPLATE.format(windows=numbered, claim=claim, answer=echo, failure=echo),
+                response_format=_repair_format(),
+            )
+            if verdict is None or repair is None:
+                return None
+            verdicts.append(verdict)
+            repairs.append(repair)
+        dearest = sorted(verdicts, reverse=True)[: self.budget.max_checked_per_cell]
+        return math.fsum(dearest) + self.repairs.max_items_per_cell * max(repairs)
 
     async def check(
         self,
@@ -570,6 +715,96 @@ class WebChecker:
             loss=None if lost.failed is None else lost.failed.loss,
             failure=None if lost.failed is None else str(lost.failed),
             replayed=repairs.replayed,
+        )
+
+    async def recheck(
+        self,
+        claims: Sequence[ExtractedClaim],
+        nominated: Sequence[int],
+        stored: Sequence[StoredCheck],
+        *,
+        ledger: RoleUsageLedger,
+        calls_before: int,
+    ) -> WebCheck:
+        """Check each nominated claim over the web evidence its cell stored, and search nothing: the web step of a
+        grade made again under today's claim definition, from what the cell stored alone.
+
+        Each nominated claim is paired with the stored check made of a claim said at its place (:func:`_paired`), and
+        its verdict is asked over that check's windows, as :meth:`check` asks it over windows it read, under the
+        step's own repair budget; the new record keeps the stored check's searches, addresses and windows, and, where
+        the stored check was made of another proposition, names it (``searched_for``). Every verdict so rests on the
+        original run's searches and windows, cut for the wording then: nothing is searched for today's. A stored
+        check that read no window stands, inconclusive, with no call. Claims are read in claim order up to
+        ``max_checked_per_cell``; a paired claim past it reads ``skipped_cap``, as one past the budget does live. A
+        nominated claim with no stored check at its place is never searched: it reads ``skipped_unstored`` (stored as
+        ``skipped_cap`` with ``web_unstored``) and unverifiable, and costs no budget. Every failure is the step's own,
+        as :meth:`check` reads it.
+
+        :param claims: The cell's claims, as listed now.
+        :param nominated: The positions of the claims the judge nominated, each a world claim that restates nothing,
+            in claim order.
+        :param stored: The web checks the cell's trace stores (:func:`stored_checks`).
+        :param ledger: The cell's ``judge`` ledger.
+        :param calls_before: How many of the grade's calls precede this step's.
+        :return: The calls, the records and each nominated claim's outcome, with the step's loss if it failed;
+            ``replayed`` where a check it read was served by a recording.
+        :raises ValueError: ``ledger`` is not the ``judge`` role's, or a nominated position is no world claim that
+            restates nothing.
+        :raises ApparatusError: The rig could not serve a call (a replay's miss).
+        :raises CompletionProtocolDefect: A web call's completion breaks the protocol.
+        """
+        if ledger.role != _ROLE:
+            raise ValueError(
+                f"a web check's calls are billed to the {_ROLE!r} role, and the ledger is {ledger.role!r}'s"
+            )
+        cell = tuple(claims)
+        # prose-canary: allow — `scope` is the closed Literal world/session the extractor checked, not free text
+        stray = [p for p in nominated if p >= len(cell) or cell[p].scope != "world" or cell[p].restates is not None]
+        if stray:
+            raise ValueError(
+                f"claims {stray} are nominated for the web check, and are no world claims that restate nothing"
+            )
+        paired = _paired(cell, nominated, stored)
+        order = [position for position in nominated if position in paired]
+        budgeted = order[: self.budget.max_checked_per_cell]
+        calls: list[ClaimCall] = []
+        repairs = _Budget(left=self.repairs.max_items_per_cell)
+
+        async def one(position: int) -> tuple[WebCheckRecord, int | None]:
+            check = paired[position]
+            record = check.record
+            # The stored check's searches were written for, and its windows cut by, the claim it was made of: where that
+            # is another proposition, the new record names it, so it never reads as searched for this claim.
+            other = None if check.claim == cell[position].claim else check.claim
+            if not record.windows:
+                return WebCheckRecord(
+                    claim=position,
+                    queries=record.queries,
+                    urls=record.urls,
+                    outcome="inconclusive",
+                    searched_for=other,
+                ), None
+            stated = _CLAIM_TEMPLATE.format(claim=cell[position].claim, excerpt=cell[position].excerpt)
+            decided, call = await self._decide(
+                position, stated, record.queries, record.urls, record.windows, calls, ledger, repairs
+            )
+            return decided.model_copy(update={"searched_for": other}), call
+
+        records, decided, lost = await self._each(budgeted, one)
+        outcomes = {
+            position: WebGraded(record.outcome, None if call is None else calls_before + call)
+            for position, (record, call) in decided.items()
+        }
+        outcomes.update(lost.outcomes)
+        outcomes.update({position: WebGraded("skipped_cap") for position in order[len(budgeted) :]})
+        outcomes.update({position: WebGraded("skipped_unstored") for position in nominated if position not in paired})
+        return WebCheck(
+            calls=tuple(calls),
+            records=tuple(records),
+            outcomes=outcomes,
+            loss=None if lost.failed is None else lost.failed.loss,
+            failure=None if lost.failed is None else str(lost.failed),
+            replayed=any(paired[position].replayed for position in decided),
         )
 
     async def reread(
@@ -716,16 +951,8 @@ class WebChecker:
 
         :raises ClaimGradingFailed: A reply was cut short or unreadable, or the answer still failed past the budget.
         """
-        shown = {f"W{at}": window for at, window in enumerate(windows, start=1)}
-        numbered = "\n\n".join(
-            _WINDOW_TEMPLATE.format(
-                ref=ref,
-                title=json.dumps(window.title or window.url, ensure_ascii=False),
-                snippet=_SNIPPET_NOTE if window.snippet_only else "",
-                text=window.text,
-            )
-            for ref, window in shown.items()
-        )
+        shown = _shown(windows)
+        numbered = _numbered(shown)
         answer, call = await self._verdict(numbered, stated, calls, ledger)
         decided, fault = _checked(answer, shown)
         for _round in range(self.repairs.rounds):
@@ -761,18 +988,24 @@ class WebChecker:
                 loss="repair_budget_spent",
             )
         assert decided is not None
-        ref, quote = decided
-        window = shown[ref] if ref is not None else None
+        if decided.cited is None:
+            return WebCheckRecord(
+                claim=position, queries=queries, urls=urls, windows=windows, outcome=answer.outcome
+            ), call
+        cited = decided.cited
+        # The quote a build that reads no ids reads: the cited text's first characters, its value span the whole of
+        # it, since code places no word in it.
+        quote = cited.text[:CLAIM_QUOTE_CHARS]
         record = WebCheckRecord(
             claim=position,
             queries=queries,
             urls=urls,
             windows=windows,
             outcome=answer.outcome,
-            deciding_url=None if window is None else window.url,
-            quote=None if quote is None else quote.quote,
-            subject_span=None if quote is None else quote.subject,
-            value_span=None if quote is None else quote.value,
+            deciding_url=shown[cited.ref].url,
+            quote=quote,
+            value_span=TextSpan(start=0, end=len(quote)),
+            **cited_words(cited, value=answer.value, subject=answer.subject),
         )
         return record, call
 
@@ -896,26 +1129,52 @@ class WebChecker:
         ) from refused
 
 
-def _checked(
-    answer: _Verdict, shown: Mapping[str, WebWindow]
-) -> tuple[tuple[str | None, CheckedQuote | None] | None, str | None]:
-    """An answer checked: an inconclusive one as it stands, a decisive one by its quote of a window it was shown.
+def _shown(windows: Sequence[WebWindow]) -> dict[str, WebWindow]:
+    """One check's windows under the refs a reading call shows them by: ``W1``, ``W2``, ..."""
+    return {f"W{at}": window for at, window in enumerate(windows, start=1)}
 
-    :return: The deciding window's ref and the checked quote (both None for inconclusive), or the failure named.
+
+def _numbered(shown: Mapping[str, WebWindow]) -> str:
+    """One check's windows as a reading call is shown them: each under its ref, its title first, every sentence or
+    row on its own line under its id."""
+    return "\n\n".join(
+        _WINDOW_TEMPLATE.format(
+            ref=ref,
+            snippet=_SNIPPET_NOTE if window.snippet_only else "",
+            text=numbered_text(ref, window.text, title=window.title or window.url),
+        )
+        for ref, window in shown.items()
+    )
+
+
+@dataclass(frozen=True)
+class _Decided:
+    """An answer that passed its checks: its citation, None for an inconclusive one."""
+
+    cited: CheckedIds | None
+
+
+def _checked(answer: _Verdict, shown: Mapping[str, WebWindow]) -> tuple[_Decided | None, str | None]:
+    """An answer checked: an inconclusive one as it stands, a decisive one by its ids of one window it was shown.
+
+    :return: What it decided, or the failure named.
     """
     if answer.outcome == "inconclusive":
-        return (None, None), None
-    ref = (answer.ref or "").strip()
-    if not ref:
+        return _Decided(cited=None), None
+    if not answer.ids:
         return None, _FAULTS["no_ref"].format(outcome=answer.outcome)
-    if ref not in shown:
-        return None, _FAULTS["unknown_ref"].format(ref=ref)
-    quote, fault = check_quote(
-        ref, quote=answer.quote, subject=answer.subject, value=answer.value, shown=shown[ref].text
+    texts = {ref: window.text for ref, window in shown.items()}
+    cited, fault = check_ids(
+        answer.ids,
+        sentences=number_sentences(texts, {ref: window.title or window.url for ref, window in shown.items()}),
+        offset_of=lambda _ref: 0,
     )
-    if quote is None:
+    if cited is None:
         return None, fault
-    return (ref, quote), None
+    if len(cited) > 1:
+        # A check's record keeps the one window that decided it.
+        return None, _FAULTS["windows"].format(refs=", ".join(piece.ref for piece in cited))
+    return _Decided(cited=cited[0]), None
 
 
 def _unreadable(refused: ValueError) -> str:

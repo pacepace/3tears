@@ -52,6 +52,7 @@ from threetears.evals.schema.models import (
     ClaimGrade,
     ClaimJudgeCounts,
     ClaimTally,
+    DocumentDigest,
     EvalResult,
     EvalTemplate,
     EvalTrace,
@@ -658,6 +659,179 @@ def test_a_world_claim_s_verdict_is_what_its_evidence_gives(changes: dict[str, A
         _world_claim(**changes)
 
 
+#: A claim the ground step left unresolved: what it stores beside reading not grounded.
+_UNRESOLVED: dict[str, Any] = {
+    "ground_citations": (),
+    "grounded": False,
+    "unresolved": True,
+    "unresolved_failure": "its quote of S1 is not in passage S1 as shown; a quote is one unbroken stretch of the "
+    "passage it cites, copied as it is written",
+    "unresolved_reply": '{"citations": [{"ref": "S1", "quote": "Grappling stops", "subject": "Grappling", '
+    '"value": "stops"}]}',
+}
+
+
+def test_an_unresolved_claim_s_failure_and_the_grader_s_reply_round_trip_through_its_trace() -> None:
+    unresolved = _world_claim(**_UNRESOLVED)
+    trace = _claims_trace(claim_grades={"rules.claims": _grade(claims=(_session_claim(), unresolved))})
+
+    stored = EvalTrace.from_dict(trace.to_dict()).claim_grades["rules.claims"].claims[1]
+
+    assert stored == unresolved
+    assert (stored.unresolved_failure, stored.unresolved_reply) == (
+        _UNRESOLVED["unresolved_failure"],
+        _UNRESOLVED["unresolved_reply"],
+    )
+    assert not {"unresolved", "unresolved_failure", "unresolved_reply"} & set(_world_claim().model_dump(mode="json")), (
+        "left out while unset, so a grade with none is stored as before"
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "refusal"),
+    [
+        pytest.param(
+            {"grounded": True, "ground_citations": (ClaimCitation(ref="S1", stance="supports"),)},
+            "is unresolved, which reads not grounded",
+            id="grounded",
+        ),
+        pytest.param(
+            {"ground_citations": (ClaimCitation(ref="S1", stance="supports"),)},
+            "keeps no ground citation",
+            id="cited",
+        ),
+        pytest.param({"unresolved_reply": None}, "stores its failure and the grader's last reply", id="no-reply"),
+        pytest.param({"unresolved": False}, "only an unresolved claim does", id="failure-on-a-resolved-claim"),
+    ],
+)
+def test_an_unresolved_claim_is_not_grounded_and_stores_both_its_failure_and_its_reply(
+    changes: dict[str, Any], refusal: str
+) -> None:
+    with pytest.raises(ValidationError, match=refusal):
+        _world_claim(**{**_UNRESOLVED, **changes})
+
+
+def test_only_a_ground_step_that_stands_leaves_a_claim_unresolved() -> None:
+    with pytest.raises(ValidationError, match="graded by no truth, ground or web step"):
+        _session_claim(unresolved=True)
+    with pytest.raises(ValidationError, match="leaves a claim unresolved, and its ground step was lost"):
+        _grade(claims=(_session_claim(), _world_claim(**_UNRESOLVED)), ground_loss="unreadable")
+    counted = _counts(grounded_specific=0, unresolved_specific=1)
+    assert _tally(by_judge=(counted,), ground_asked=True).by_judge[0].unresolved_specific == 1
+    for changes in ({"ground_asked": True, "ground_loss": "unresolved_over_ceiling"}, {"ground_asked": False}):
+        with pytest.raises(ValidationError, match="counts unresolved claims"):
+            _tally(by_judge=(counted,), **changes)
+    for changes in ({"grounded": False}, {"documents_declared": False}):
+        with pytest.raises(ValidationError, match="ground step asked the grader"):
+            _tally(by_judge=(_counts(grounded_specific=0),), ground_asked=True, **changes)
+    with pytest.raises(ValidationError, match="do not nest: grounded_specific \\+ unresolved_specific"):
+        _counts(unresolved_specific=1)
+
+
+def test_a_ground_step_lost_to_its_unresolved_ceiling_keeps_each_claims_failure_and_reply_through_its_trace() -> None:
+    """The ceiling exists to make a broken grader visible, and the stored failure texts and replies are how its fix
+    is confirmed: a grade lost to it keeps them, grounded None, and still grounds nothing."""
+    over = {**_UNRESOLVED, "grounded": None}
+    grade = _grade(claims=(_session_claim(), _world_claim(**over)), ground_loss="unresolved_over_ceiling")
+    trace = _claims_trace(claim_grades={"rules.claims": grade})
+
+    stored = EvalTrace.from_dict(trace.to_dict()).claim_grades["rules.claims"]
+
+    assert stored.ground_loss == "unresolved_over_ceiling"
+    (_, claim) = stored.claims
+    assert (claim.unresolved, claim.grounded) == (True, None)
+    assert (claim.unresolved_failure, claim.unresolved_reply) == (
+        _UNRESOLVED["unresolved_failure"],
+        _UNRESOLVED["unresolved_reply"],
+    )
+    with pytest.raises(ValidationError, match="grounded None where the step was lost to its unresolved ceiling"):
+        _grade(claims=(_session_claim(), _world_claim(**_UNRESOLVED)), ground_loss="unresolved_over_ceiling")
+    with pytest.raises(ValidationError, match="reads not grounded where its ground step stands"):
+        _grade(claims=(_session_claim(), _world_claim(**over)))
+
+
+def test_a_tally_stored_before_the_unresolved_count_reads_none_unresolved() -> None:
+    """Under the rule before the count, a cell with any unresolved claim lost its ground step, so 0 is true of it."""
+    stored = _counts().model_dump(mode="json")
+
+    assert "unresolved_specific" not in stored, "left out while 0, so a tally with none is stored as before"
+    assert ClaimJudgeCounts.model_validate(stored).unresolved_specific == 0
+
+
+#: A citation of two sentences by their ids, one not next to the other, with each id's span in the document's text
+#: and the words the grader says it relied on.
+_BY_IDS: dict[str, Any] = {
+    "ids": ("S1.2", "S1.5"),
+    "spans": (TextSpan(start=40, end=47), TextSpan(start=90, end=101)),
+    "text": "It ran.\nIt ran on.",
+    "value_words": "ran on",
+    "subject_words": "It",
+}
+
+
+def test_a_citation_by_ids_stores_their_spans_their_text_and_the_graders_words_as_given() -> None:
+    by_ids = ClaimCitation(ref="S1", stance="supports", **_BY_IDS)
+    titled = ClaimCitation(
+        ref="S1",
+        stance="supports",
+        ids=("S1.0", "S1.3"),
+        spans=(None, TextSpan(start=0, end=19)),
+        text="Ann Lee\nShe joined in 1979.",
+        value_words="the year after she turned twenty",
+    )
+
+    for citation in (by_ids, titled):
+        assert ClaimCitation.model_validate(json.loads(json.dumps(citation.model_dump(mode="json")))) == citation
+    assert titled.value_words == "the year after she turned twenty", "never checked against the text"
+    assert not {"ids", "spans", "text", "value_words", "subject_words"} & set(
+        ClaimCitation(ref="S1", stance="supports").model_dump(mode="json")
+    ), "left out while unset, so a citation stored before ids is stored as before"
+
+
+@pytest.mark.parametrize(
+    ("fields", "refusal"),
+    [
+        pytest.param({"ids": ("S1.2",), "spans": (TextSpan(start=0, end=1),)}, "stores the text", id="ids-no-text"),
+        pytest.param({"text": "It ran."}, "stores the text they hold", id="text-without-ids"),
+        pytest.param({**_BY_IDS, "quote": "It ran."}, "never a quote", id="ids-and-quote"),
+        pytest.param({**_BY_IDS, "ids": ("S2.2", "S1.5")}, "names ids", id="an-id-of-other-evidence"),
+        pytest.param({**_BY_IDS, "ids": ("S1.2", "S1.2")}, "more than once", id="an-id-twice"),
+        pytest.param({**_BY_IDS, "spans": (TextSpan(start=40, end=47),)}, "one beside each", id="a-span-missing"),
+        pytest.param({**_BY_IDS, "spans": (None, TextSpan(start=90, end=101))}, "none for a sentence", id="no-span"),
+        pytest.param(
+            {**_BY_IDS, "ids": ("S1.0", "S1.5")}, "store a span where a title stores none", id="a-title-with-a-span"
+        ),
+        pytest.param({"value_words": "ran"}, "only then", id="words-without-ids"),
+        pytest.param({"subject_words": "It"}, "only then", id="subject-words-without-ids"),
+    ],
+)
+def test_a_citation_by_ids_holds_together(fields: dict[str, Any], refusal: str) -> None:
+    with pytest.raises(ValidationError, match=refusal):
+        ClaimCitation(ref="S1", stance="supports", **fields)
+
+
+def test_a_citation_by_ids_needs_none_of_the_graders_words() -> None:
+    bare = ClaimCitation(ref="S1", stance="supports", ids=("S1.2",), spans=(TextSpan(start=0, end=7),), text="It ran.")
+
+    assert bare.value_words is None and bare.subject_words is None
+
+
+def test_a_grade_digests_each_document_it_shows_once() -> None:
+    digest = DocumentDigest(document="d", sha256="0" * 64)
+    shown = _grade()
+    passages = {entry.document for entry in shown.evidence if entry.document is not None}
+    digests = tuple(DocumentDigest(document=document, sha256="0" * 64) for document in sorted(passages))
+
+    assert _grade(documents=digests).documents == digests
+    assert "documents" not in shown.model_dump(mode="json"), "left out while empty, as a grade stored before it"
+    with pytest.raises(ValidationError, match="more than once"):
+        _grade(documents=(*digests, digests[0]))
+    with pytest.raises(ValidationError, match="digests none of them"):
+        _grade(documents=(digest,))
+    with pytest.raises(ValidationError, match="pattern"):
+        DocumentDigest(document="d", sha256="A" * 64)
+
+
 def test_a_citation_s_spans_lie_inside_its_quote_and_its_quote_is_one_sentence_long() -> None:
     with pytest.raises(ValidationError, match="quotes nothing"):
         ClaimCitation(ref="S1", stance="supports", value_span=TextSpan(start=0, end=1))
@@ -855,6 +1029,7 @@ def test_a_criterion_is_tallied_or_lost_never_both_and_a_loss_is_named() -> None
         "cut_short",
         "unreadable",
         "repair_budget_spent",
+        "unresolved_over_ceiling",
         "provider_error",
         "protocol_defect",
         "documents_undeclared",

@@ -413,6 +413,15 @@ _CHECK_WORDS: Final[dict[str, tuple[str, str, bool]]] = {
 }
 
 
+#: Said of a claims judge whose groundedness no claim read has checked: the grounded share is the grader's own
+#: judgement that the text it cites supports a claim (code checks a citation's provenance, never its support), so it
+#: screens until people check that judgement (owner, 2026-12-11, provenance only).
+_SUPPORT_SCREEN: Final = (
+    "Its grounded share is its own judgement that the text it cites supports each claim, which code does not check, so "
+    "it reads as a screen until a claim read closes on it."
+)
+
+
 def _claim_calibration_sentences(
     bundle: AnalysisContextBundle, arm: Callable[[str], str] | None = None
 ) -> list[tuple[str, bool]]:
@@ -421,7 +430,9 @@ def _claim_calibration_sentences(
     (``AnalysisContextBundle.claim_checks``) is said in that read's state, question by question: calibrated (met), not
     calibrated (not met), or not yet calibrated (undecided, or too little to decide), and each question whose lean test
     could not read some arm names those arms. One with no closed read is uncalibrated: no person has checked its
-    verdicts. People check a claims judge's verdicts, never its scores, so no count of labels to rate is named.
+    verdicts. People check a claims judge's verdicts, never its scores, so no count of labels to rate is named. A
+    criterion with a grounded share whose groundedness no closed read asked about says that share is the grader's own
+    judgement of support, a screen until a claim read closes on it.
 
     :param bundle: The aspect's evidence.
     :param arm: Names an arm by its variant key, as the surface does; None names it by its variant.
@@ -433,16 +444,18 @@ def _claim_calibration_sentences(
     judges = list(dict.fromkeys(level.judge_model for level in bundle.judge_change.levels)) or ["an unnamed judge"]
     judge = " and ".join(judges)
     checks = {check.criterion: check for check in bundle.claim_checks}
+    claimed = {measure.name for measure in bundle.judged_measures if measure.instrument is not None}
     variants = arm_names(bundle.variant_index)
     name = arm if arm is not None else (lambda key: variants.get(key) or key)
     said: list[tuple[str, bool]] = []
     for criterion in criteria:
         check = checks.get(criterion)
+        screen = f"{criterion}_grounded_share" in claimed
         if check is None or not check.questions:
             said.append(
                 (
                     f"Judge {judge} is uncalibrated on {criterion}: no person has checked its claim verdicts yet, so "
-                    "its readings are directional.",
+                    "its readings are directional." + (f" {_SUPPORT_SCREEN}" if screen else ""),
                     True,
                 )
             )
@@ -457,6 +470,15 @@ def _claim_calibration_sentences(
             on = " and ".join(by_result[result])
             said.append(
                 (f"Judge {judge} {state} on {criterion} {on}: {why} (claim read {check.read_id}).", directional)
+            )
+        if screen and not any(question.question == "grounded" for question in check.questions):
+            # A read that asked truth alone leaves the grader's judgement of support unchecked.
+            said.append(
+                (
+                    f"No claim read on {criterion} has asked whether the cited text supports a claim. "
+                    f"{_SUPPORT_SCREEN}",
+                    True,
+                )
             )
         for question in check.questions:
             if question.lean_untested:

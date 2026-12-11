@@ -31,10 +31,13 @@ from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, StorageError, ValidationFailedError
 from threetears.evals.schema.models import CLAIM_PENDING, NON_TERMINAL_RUN_STATUSES, EvalRun
 from threetears.evals.kernel.result_condition import ResultOutcome, classify_result
+from threetears.evals.kernel.result_reading import rejudge_record_kinds
 from threetears.evals.kernel.scoring import summarize_completeness
 from threetears.evals.kernel.storage import LeaseStore, NonTerminalRunScan
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
+from threetears.evals.kernel.capped_completion import call_ceiling, refresh_prices
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
+from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.grading import GradedCriterion, finish_web_step, grade_or_loss
 from threetears.evals.kernel.claims.web import SearchBill, query_price, search_bill, send_search
 from threetears.evals.kernel.usage_capture import ExternalRateTable
@@ -46,12 +49,16 @@ from threetears.evals.schema.completion import CompletionProtocolDefect, Complet
 from threetears.evals.kernel.job_leases import RUN_JOB, JobLeases, settle_job_record
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.run.rejudge import (
+    ClaimsDefinition,
     ReproducibleClaimInputs,
     settled_pending_claims,
+    apply_claim_regrade,
     apply_claim_rejudge,
     apply_rejudge,
     claims_due_rejudge,
+    current_claim_inputs,
     failed_judge_dims,
+    kept_after_regrade,
     recorded_judge_pins,
     refuse_claims_over_the_trace,
     reproducible_claim_inputs,
@@ -252,6 +259,9 @@ async def rejudge_result(
     *,
     web_search: WebSearch | None = None,
     external_rates: ExternalRateTable | None = None,
+    claims_definition: ClaimsDefinition = "recorded",
+    claim_holds: Mapping[str, float] | None = None,
+    claims_only: bool = False,
 ) -> EvalResult:
     """Re-score a finished result's failed judge dimensions and lost claim criteria from the evidence its judge read.
 
@@ -293,6 +303,18 @@ async def rejudge_result(
     which is worse than leaving it missing. All refusals are raised before any judge
     call is paid for.
 
+    **Under ``claims_definition="current"`` the claim criteria move to today's definition instead.** Every criterion
+    the result holds under another fingerprint than today's is graded again whole, from what its cell stored
+    (:func:`~threetears.evals.run.rejudge.current_claim_inputs`), whether it completed, lost a step or was lost whole,
+    and one already under today's is left as it is, lost or not, unless an earlier such re-grade lost it, whole or a
+    step, which is graded again the same way: the lost, web-step and fingerprint rules above do not
+    apply. The new grade, tally and fingerprint replace the old, and a
+    :class:`~threetears.evals.schema.models.ClaimRegrade` keeps what they replaced
+    (:func:`~threetears.evals.run.rejudge.apply_claim_regrade`). **It searches nothing:** a criterion with a web budget
+    reads the web checks its cell stored (:meth:`~threetears.evals.kernel.claims.web.WebChecker.recheck`), so a grade
+    of an old cell is never made against pages read today, and ``web_search`` is refused. A failed judge dimension is
+    re-asked as ever, unless ``claims_only``.
+
     :param host: The host: the result's store, the judge clients it builds — through the same
         run-pinned resolution the launch scored through — and how a judge call that raised
         becomes the text its outcome keeps.
@@ -300,17 +322,28 @@ async def rejudge_result(
     :param scope_id: The partition the result's run lives in.
     :param web_search: The web search a lost criterion with a web budget is graded again on, its web step included,
         and a lost web step is finished on, live: the run's own port, or a recording of it for a replay. ``None``
-        refuses either by name before any call. A completed check is never searched again.
+        refuses either by name before any call. A completed check is never searched again. Under ``"current"`` it is
+        refused: that re-grade searches nothing.
     :param external_rates: The run's rate table, which prices a search its port reports no cost for, as the run did:
         a search is billed at what it reports, else at the rate declared for ``(identity, "query")``, else at the
         port's ``price_ceiling``. ``None`` declares none.
+    :param claims_definition: Which definition the claim criteria are graded again under
+        (:data:`~threetears.evals.run.rejudge.ClaimsDefinition`): ``"recorded"`` (the default) or ``"current"``.
+    :param claim_holds: Under ``"current"``, criterion -> the price ceiling it was admitted at, as the judge phase
+        holds a criterion: a call or search that would take its spend past it is refused and the criterion lost as
+        ``hold_exceeded``, a call that cannot be priced included. Given, every criterion to grade again must have one
+        (refused as changed since it was priced, before any call, otherwise). ``None`` holds nothing.
+    :param claims_only: Grade its claim criteria alone: its judged dims are left as stored, untouched, a failed one
+        included (they have a re-judge of their own). False (the default) re-asks a failed one beside them.
     :return: The result as stored after the re-judge. Dims that failed again stay missing
         and are named in its recomposed ``judge_error``; criteria lost again stay lost, with their new loss.
     :raises NotFoundError: No result, run, template, judge config or test case with the recorded id.
     :raises ValidationFailedError: The result has neither a failed judge dimension nor a lost claim criterion or web
-        step, or only ones lost to the trace's cap, or an apparatus input cannot be reproduced
-        (:func:`~threetears.evals.run.rejudge.reproducible_judge_inputs` and
-        :func:`~threetears.evals.run.rejudge.reproducible_claim_inputs` name which input and why).
+        step (under ``"current"``: nor a criterion under another definition than today's), or only ones lost to the
+        trace's cap; ``web_search`` was given under ``"current"``; or an apparatus input cannot be reproduced
+        (:func:`~threetears.evals.run.rejudge.reproducible_judge_inputs`,
+        :func:`~threetears.evals.run.rejudge.reproducible_claim_inputs` and
+        :func:`~threetears.evals.run.rejudge.current_claim_inputs` name which input and why).
     :raises ConflictError: A rewrite did not land — something else wrote the result, or its trace, between the read
         and the write. Its message says what was stored: nothing, when the trace's write lost; the new grades on the
         trace and not the result, when the result's lost after the trace's landed. The judge spend is on the log line.
@@ -322,20 +355,35 @@ async def rejudge_result(
         could not be updated, or a claims re-judge's trace did not land (then nothing was stored).
     """
     storage = host.storage
+    current = claims_definition == "current"
+    if current and web_search is not None:
+        raise ValidationFailedError(
+            f"result '{result_id}' is graded again under today's claim definition, which searches nothing: its web "
+            "step reads the web checks its cell stored, so a grade of an old cell is never made against pages read "
+            "today, and a web search would be used for nothing",
+            remedy="grade it again with no web_search",
+        )
     # Every read and write below is a store call, so each runs on the host's blocking executor, off the loop.
     settled, were_pending = await run_blocking(
         host.blocking_executor, _settle_before_rejudge, storage, result_id, scope_id, claim_derivations(host.profile)
     )
     # Settled, and nothing else failed: a criterion settled lost here had no stored trace, which nothing can grade.
     if (
-        settled is not None
-        and settled.judge_error is None
+        not current
+        and settled is not None
+        and (claims_only or settled.judge_error is None)
         and set(settled.claim_failures) <= were_pending
         and not claims_due_rejudge(settled)[1]
     ):
         return settled
     clients = host.completion_clients("a re-judge")
-    read = await run_blocking(host.blocking_executor, _rejudge_inputs, storage, result_id, scope_id)
+    read = await run_blocking(
+        host.blocking_executor,
+        partial(_rejudge_inputs, claims_current=current, claims_only=claims_only),
+        storage,
+        result_id,
+        scope_id,
+    )
     result, etag, run, inputs, failed = read.result, read.etag, read.run, read.inputs, read.failed
     judge_model = (
         inputs.judge_model
@@ -349,7 +397,7 @@ async def rejudge_result(
     )
     updated = result
     trace_etag: str | None = None
-    claims_due = any(claims_due_rejudge(result))
+    claims_due = current or any(claims_due_rejudge(result))
     async with judge_service:
         if claims_due:
             # Read before the inputs read the trace, so a trace another writer moved since is refused at its rewrite.
@@ -357,8 +405,35 @@ async def rejudge_result(
                 host.blocking_executor, storage.load_eval_trace_with_etag, result.id, scope_id
             )
         # Inside the service, so a refusal still releases the client its fingerprints were read through.
-        claim_inputs = (
-            await run_blocking(
+        claim_inputs: ReproducibleClaimInputs | None = None
+        if current:
+            claim_inputs = await run_blocking(
+                host.blocking_executor,
+                partial(current_claim_inputs, client=judge_service.default_client()),
+                storage,
+                result,
+                run,
+                scope_id,
+            )
+            if claim_inputs is None and inputs is None:
+                if settled is not None:
+                    # Settling a pending criterion was all there was to do.
+                    return settled
+                dims = "no judged dim asked for" if claims_only else "no judged dim whose judging failed"
+                raise ValidationFailedError(
+                    f"result '{result_id}' has {dims}, and every claim criterion it holds is already graded under "
+                    "today's definition: nothing to grade again",
+                    remedy="read its claim readings as they are",
+                )
+            if claim_inputs is not None:
+                if claim_holds is not None and (unheld := [n for n in claim_inputs.regrade if n not in claim_holds]):
+                    raise ConflictError(
+                        f"result '{result_id}' holds claim criteria {', '.join(map(repr, unheld))} to grade again "
+                        "that were not priced when the re-grade was admitted: it changed since",
+                        remedy="report it again and admit the re-grade on its price",
+                    )
+        elif claims_due:
+            claim_inputs = await run_blocking(
                 host.blocking_executor,
                 partial(reproducible_claim_inputs, client=judge_service.default_client(), web=web_search),
                 storage,
@@ -366,9 +441,6 @@ async def rejudge_result(
                 run,
                 scope_id,
             )
-            if claims_due
-            else None
-        )
         if inputs is not None:
             context = build_judge_context(
                 template=inputs.template,
@@ -383,7 +455,17 @@ async def rejudge_result(
             updated = apply_rejudge(result, inputs.template, outcomes, judge_model=inputs.judge_model)
         trace = None
         if claim_inputs is not None:
-            billing = _BilledClaimsClient(judge_service.default_client(), web=web_search, rates=external_rates)
+            if current and claim_holds is not None:
+                # Each call is held to its criterion's ceiling, priced on this service's client: brought up to date
+                # here, in the task that makes the calls, as the judge phase does before it prices a criterion. A
+                # client whose catalogue was never read prices nothing, and every criterion would be lost unpriced.
+                await refresh_prices(judge_service.default_client())
+            billing = _BilledClaimsClient(
+                judge_service.default_client(),
+                web=None if current else web_search,
+                rates=external_rates,
+                holds=claim_holds if current else None,
+            )
             sinks: dict[str, ClaimCallSink] = {}
             try:
                 regraded = await _regrade_claims(
@@ -414,9 +496,14 @@ async def rejudge_result(
                 )
                 is not None
             }
-            updated, trace = apply_claim_rejudge(
-                updated, claim_inputs, regraded, usage=fold.usage, cost_usd=fold.cost_usd, losses=losses
-            )
+            if current:
+                updated, trace = apply_claim_regrade(
+                    updated, claim_inputs, regraded, usage=fold.usage, cost_usd=fold.cost_usd, losses=losses
+                )
+            else:
+                updated, trace = apply_claim_rejudge(
+                    updated, claim_inputs, regraded, usage=fold.usage, cost_usd=fold.cost_usd, losses=losses
+                )
     spent = _rejudge_spend(updated, before=result)
     if trace is not None:
         try:
@@ -471,7 +558,18 @@ async def rejudge_result(
             ",".join(rescore.errors) or "-",
             _dollars(rescore.cost_usd),
         )
-    if claim_inputs is not None:
+    if claim_inputs is not None and current:
+        moved = updated.claim_regrades[-1]
+        log.info(
+            "eval.rejudge_result result=%s run=%s regraded under today's definition criteria=%s from=%s lost=%s cost=%s",
+            result_id,
+            run.id,
+            ",".join(moved.criteria),
+            ",".join(f"{name}={(prior.fingerprint or '-')[:12]}" for name, prior in moved.prior.items()),
+            ",".join(f"{name}={loss}" for name, loss in moved.lost.items()) or "-",
+            _dollars(moved.cost_usd),
+        )
+    elif claim_inputs is not None:
         claims = updated.claim_rescores[-1]
         log.info(
             "eval.rejudge_result result=%s run=%s criteria=%s lost_again=%s skipped=%s cost=%s",
@@ -486,27 +584,77 @@ async def rejudge_result(
 
 
 class _BilledClaimsClient:
-    """The judge's client as a claims re-judge's calls see it: each completion billed once, as it is read.
+    """The judge's client as a claims re-judge's calls see it: each completion billed once, as it is read, and, where
+    the re-grade was admitted on its price, each call sent only within its criterion's hold.
 
     A completion whose ``sent_settings`` is the wrong type is billed for its spend alone before the defect is raised to
     the step that asked, so what the re-judge paid is still on its log line.
+
+    **A held criterion spends no more than it was priced at**, as the judge phase holds one (``_ClaimsClient``): a
+    call is sent only while what the criterion has billed and the call's own ceiling fit its hold, a search at its
+    query price, and a call or search that would not, or that cannot be priced once the criterion's spend cannot, is
+    refused and the criterion lost as ``hold_exceeded``. A search its port bills above its price passes the hold by
+    that one search's excess, as in the judge phase.
     """
 
-    def __init__(self, inner: Any, *, web: WebSearch | None = None, rates: ExternalRateTable | None = None) -> None:
-        """Bind the judge's client, and the web search a criterion with a web budget searches on.
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        web: WebSearch | None = None,
+        rates: ExternalRateTable | None = None,
+        holds: Mapping[str, float] | None = None,
+    ) -> None:
+        """Bind the judge's client, the web search a criterion with a web budget searches on, and the holds.
 
         :param inner: The client, which names its model.
         :param web: The web search, or ``None``.
         :param rates: The run's rate table, which prices a search its port reports no cost for, or ``None``.
+        :param holds: criterion -> the ceiling it was admitted at; ``None`` holds nothing.
         """
         self._inner = inner
         self._web = web
         self._query_price = query_price(web, rates) if web is not None else (None, None)
+        self._holds = holds
+        self._criterion = ""
+        self._hold: float | None = None
+        self._held_billed: float | None = 0.0
         self.model_name: str = getattr(inner, "model_name", "")
         #: Every call's usage, in order.
         self.billed: list[CallUsage] = []
         #: Every search sent, in order.
         self.searched: list[SearchBill] = []
+
+    def holding(self, criterion: str) -> None:
+        """Hold the calls and searches that follow to ``criterion``'s ceiling, its spend so far none.
+
+        :param criterion: The criterion graded next.
+        """
+        self._criterion = criterion
+        self._hold = None if self._holds is None else self._holds.get(criterion)
+        self._held_billed = 0.0
+
+    def _admit(self, ceiling: float | None, *, what: str) -> None:
+        """Refuse a call or search of at most ``ceiling`` its criterion's hold has no room for.
+
+        :raises ClaimGradingFailed: It would spend past the hold, or cannot be counted against it (``hold_exceeded``).
+        """
+        hold = self._hold
+        if hold is None:
+            return
+        spent = self._held_billed
+        if spent is not None and ceiling is not None and spent + ceiling <= hold:
+            return
+        raise ClaimGradingFailed(
+            f"claim criterion {self._criterion!r} was admitted at {hold} and has billed "
+            f"{'an unpriced amount' if spent is None else spent}; {what} would cost up to "
+            f"{'an unpriced amount' if ceiling is None else ceiling}, more than its hold has left",
+            loss="hold_exceeded",
+        )
+
+    def _count(self, cost_usd: float | None) -> None:
+        if self._held_billed is not None:
+            self._held_billed = None if cost_usd is None else self._held_billed + cost_usd
 
     async def search(self, query: str) -> WebSearchResult:
         """Send one search to the web port once and bill it, answered or not
@@ -518,12 +666,14 @@ class _BilledClaimsClient:
         web = self._web
         if web is None:
             raise RuntimeError("a claims re-judge was asked to search with no web port bound")
-        return await send_search(
-            web,
-            query,
-            criterion="a re-judged criterion",
-            bill=lambda reported: self.searched.append(search_bill(web, reported, self._query_price)),
-        )
+        self._admit(self._query_price[0], what="its next search")
+
+        def bill(reported: float | None) -> None:
+            searched = search_bill(web, reported, self._query_price)
+            self.searched.append(searched)
+            self._count(searched.cost_usd)
+
+        return await send_search(web, query, criterion="a re-judged criterion", bill=bill)
 
     async def generate(
         self, *, system: str, user: str, response_format: dict[str, Any] | None = None
@@ -531,16 +681,25 @@ class _BilledClaimsClient:
         """Send one call and bill what it returns.
 
         :raises CompletionProtocolDefect: The completion's ``sent_settings`` is the wrong type; its spend is billed.
+        :raises ClaimGradingFailed: The criterion's hold has no room for it (``hold_exceeded``).
         """
+        if self._hold is not None:
+            self._admit(
+                call_ceiling(self._inner, system=system, user=user, response_format=response_format),
+                what="its next call",
+            )
         completion: CompletionResult = await self._inner.generate(
             system=system, user=user, response_format=response_format
         )
         try:
             usage = CallUsage.of(completion)
         except CompletionProtocolDefect:
-            self.billed.append(CallUsage.billed(completion))
+            billed = CallUsage.billed(completion)
+            self.billed.append(billed)
+            self._count(billed.cost_usd)
             raise
         self.billed.append(usage)
+        self._count(usage.cost_usd)
         return completion
 
     async def aclose(self) -> None:
@@ -572,10 +731,15 @@ async def _regrade_claims(
     """
     evidence = inputs.claim_evidence
     criteria = {criterion.name: criterion for criterion in inputs.template.claim_criteria}
+    stored_web = inputs.stored_web
     graded = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in inputs.regrade}
+    # The grades the trace keeps when it is written: every one kept before, and under today's definition each grade a
+    # criterion graded again replaces (apply_claim_regrade). The trace's cap counts them beside the new grades.
+    replaced = kept_after_regrade(inputs)
     regraded: dict[str, GradedCriterion | str] = {}
     for name in (name for name in criteria if name in {*inputs.regrade, *inputs.web_steps}):
         outcome: GradedCriterion | str
+        client.holding(name)
         if name in inputs.web_steps:
             # A completed grade: its truth and ground steps stand, and only the web step it lost is finished.
             outcome = await finish_web_step(
@@ -587,6 +751,7 @@ async def _regrade_claims(
                 search=client.search,
                 derivation=derivations.get(name),
                 cut=inputs.cut,
+                replaced=replaced,
             )
         else:
             outcome = await grade_or_loss(
@@ -598,8 +763,11 @@ async def _regrade_claims(
                 what=f"Re-judge of result {result_id}: claim criterion {name}",
                 derivation=derivations.get(name),
                 cut=inputs.cut,
-                search=client.search if criteria[name].web is not None else None,
+                search=client.search if criteria[name].web is not None and stored_web is None else None,
                 sink=sinks.setdefault(name, ClaimCallSink()),
+                # Under today's definition the web step reads what the cell stored, and searches nothing.
+                stored_web=None if stored_web is None or criteria[name].web is None else stored_web.get(name, ()),
+                replaced=replaced,
             )
         regraded[name] = outcome
         if not isinstance(outcome, str):
@@ -633,8 +801,9 @@ def _rejudge_spend(updated: EvalResult, *, before: EvalResult) -> float | None:
     """What a re-judge's rescores, of its dims and of its claim criteria, cost together; ``None`` when any is
     unpriced."""
     added = [
-        *(rescore.cost_usd for rescore in updated.judge_rescores[len(before.judge_rescores) :]),
-        *(rescore.cost_usd for rescore in updated.claim_rescores[len(before.claim_rescores) :]),
+        record.cost_usd
+        for now, was in zip(rejudge_record_kinds(updated), rejudge_record_kinds(before), strict=True)
+        for record in now[len(was) :]
     ]
     if any(cost is None for cost in added):
         return None
@@ -706,10 +875,16 @@ class _RejudgeRead(NamedTuple):
     failed: list[str]
 
 
-def _rejudge_inputs(storage: EvalStorage, result_id: str, scope_id: str) -> _RejudgeRead:
+def _rejudge_inputs(
+    storage: EvalStorage, result_id: str, scope_id: str, *, claims_current: bool, claims_only: bool = False
+) -> _RejudgeRead:
     """Everything a re-judge reads before it pays for a call, or the refusal — the store reads of
     :func:`rejudge_result`, its claim criteria's apart (:func:`~threetears.evals.run.rejudge.reproducible_claim_inputs`).
 
+    :param claims_current: Whether the claim criteria are graded again under today's definition: whether any is due is
+        then known only once today's fingerprints are read, so a result with no failed dim is not refused here.
+    :param claims_only: Whether the claim criteria alone are asked for: a failed judged dim is then left as stored, and
+        no judge input is read for it.
     :return: The result, the etag its rewrite must present, its run, the run's reproduced judge inputs when a dim
         failed, and the dims to re-ask.
     :raises NotFoundError: No result, run, template, judge config or test case with the recorded id.
@@ -720,8 +895,8 @@ def _rejudge_inputs(storage: EvalStorage, result_id: str, scope_id: str) -> _Rej
     result, etag = storage.load_eval_result_with_etag(result_id, scope_id)
     if result is None:
         raise NotFoundError("result", result_id, remedy=FIND_RESULT)
-    claims_due = any(claims_due_rejudge(result))
-    if result.judge_error is None and not claims_due:
+    claims_due = claims_current or any(claims_due_rejudge(result))
+    if (claims_only or result.judge_error is None) and not claims_due:
         refuse_claims_over_the_trace(result)
         raise ValidationFailedError(
             f"result '{result_id}' has no judge_error and lost no claim criterion or web step — nothing failed to "
@@ -729,7 +904,7 @@ def _rejudge_inputs(storage: EvalStorage, result_id: str, scope_id: str) -> _Rej
             remedy="re-judge only a result whose judging failed; to measure its judge again, use a judge repeat",
         )
     run = get_run(storage, result.eval_run_id, scope_id)
-    if result.judge_error is None:
+    if claims_only or result.judge_error is None:
         return _RejudgeRead(result, etag, run, None, [])
     failed = failed_judge_dims(result, list(run.effective_judges or {}))
     inputs = reproducible_judge_inputs(

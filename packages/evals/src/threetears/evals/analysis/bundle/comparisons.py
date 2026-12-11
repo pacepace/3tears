@@ -84,7 +84,7 @@ from threetears.evals.kernel.metrics import (
     reads_as_rate,
     summary_population,
 )
-from threetears.evals.kernel.result_reading import ResultView
+from threetears.evals.kernel.result_reading import ResultView, rejudge_records
 from threetears.evals.kernel.scoring import capability_scores
 from threetears.evals.schema.models import RubricScale
 from threetears.evals.kernel.surface import (
@@ -2032,7 +2032,9 @@ def aspect_looks(
     - **Each run that left** is counted by what its departure recorded: when its evidence first reached the aspect
       (its first result, or its later joining), under its launch, and its leaving, under the write that removed it.
     - **Each re-measure** of a member run is one occasion, at when it finished (or began, where it has not); **each
-      re-judge** is read per result (``rejudged_at``).
+      re-judge** is read per result (``rejudged_at``), of every kind a result carries
+      (:func:`~threetears.evals.kernel.result_reading.rejudge_records`): of its judged dims, of its claim criteria,
+      and their re-grades under a later definition, each of which changes what the result reads.
 
     **Looks were not recorded** (``recorded`` false) where a member's joining was never recorded: it
     joined before durable 17.3 recorded membership. Its runs' stored occasions are how they were stored, not occasions
@@ -2098,7 +2100,7 @@ def aspect_looks(
             deliveries.setdefault(variant, []).append(delivery)
             arm_runs.setdefault(variant, set()).add(run.id)
             rejudges.setdefault(variant, []).append(
-                [at for rescore in result.judge_rescores if (at := _orderable(rescore.rejudged_at)) is not None]
+                [at for rescore in rejudge_records(result) if (at := _orderable(rescore.rejudged_at)) is not None]
             )
     departed: list[tuple[datetime, Hashable]] = []
     changes: list[tuple[datetime, Hashable]] = []

@@ -96,8 +96,11 @@ from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.metrics import MATCH_MEASURE, MetricDescriptor, holds_host_measure
 from threetears.evals.kernel.scoring import (
     ClaimCuts,
+    ClaimDefinitions,
     capability_scores,
     claim_cuts,
+    claim_definitions,
+    ordered_claim_definitions,
     ordered_cuts,
     compute_composite_summary,
     compute_async_delivery_summary,
@@ -709,6 +712,7 @@ _SPEND_MEASURES: dict[str, GroupMeasure] = {
     "judge_rescores": ("values", "judge_rescores"),
     "cost_roles": ("values", "cost_roles"),
     "claim_rescores": ("values", "claim_rescores"),
+    "claim_regrades": ("values", "claim_regrades"),
     "schema_version": ("values", "schema_version"),
     "schema_minor": ("values", "schema_minor"),
 }
@@ -716,9 +720,12 @@ _SPEND_MEASURES: dict[str, GroupMeasure] = {
 
 #: What a spend read leaves out of each re-judge it reads (``exclude_in_items``): the judge's prose, the reasons each
 #: dimension failed again or could not be scored, and a claims re-judge's usage rows, which the spend lenses never read. Each has a default, so a re-judge
-#: read without it validates as the stored one does; the fields a re-judge requires all ship.
+#: read without it validates as the stored one does; the fields a re-judge requires all ship. A claims re-grade under a
+#: later definition leaves out its usage rows alike; the fingerprints and tallies it replaced (``prior``) are required,
+#: which its validator holds to its ``criteria``, so they are read with it: a tally, never a grade, which stays on the
+#: trace (``EvalTrace.claim_grades_replaced``).
 _SPEND_LEFT_OUT_OF_REJUDGES: Mapping[str, Sequence[str]] = MappingProxyType(
-    {"judge_rescores": ("cannot_tell", "errors"), "claim_rescores": ("usage",)}
+    {"judge_rescores": ("cannot_tell", "errors"), "claim_rescores": ("usage",), "claim_regrades": ("usage",)}
 )
 
 
@@ -740,7 +747,9 @@ class _SpendRows:
                         f"a grouped read of the spend figures answered its columns out of step at result {row_id!r}: "
                         "every column comes in the order its group's rows were read, so a row's figures share a place"
                     )
-                (_, cost), (_, rescores), (_, roles), (_, claim_rescores), (_, version), (_, minor) = figures
+                (_, cost), (_, rescores), (_, roles), (_, claim_rescores), (_, regrades), (_, version), (_, minor) = (
+                    figures
+                )
                 # The row's version is read with its figures, so a row a result's read refuses is refused here alike.
                 yield ResultSpend.of_stored(
                     run_id,
@@ -748,6 +757,7 @@ class _SpendRows:
                     rescores,
                     roles,
                     claim_rescores=claim_rescores,
+                    claim_regrades=regrades,
                     schema_version=version,
                     schema_minor=minor,
                 )
@@ -2030,12 +2040,18 @@ def bisect_runs(
     }
 
 
-def _definitions_shown(run: EvalRun, cuts: ClaimCuts, *, cut: bool) -> Any:
+def _definitions_shown(run: EvalRun, cuts: ClaimCuts, claims: ClaimDefinitions, *, cut: bool) -> Any:
     """A run's definitions as a bisection shows them: its recorded map, beside the cuts its cells were counted under
-    (``None`` for a cell holding a claim tally whose cut was never recorded) where either run's cells were cut."""
+    (``None`` for a cell holding a claim tally whose cut was never recorded) and the definitions its claim criteria
+    were graded under (criterion -> fingerprints, ``None`` for a lost one that recorded none) where either run's cells
+    were cut or held a claim criterion."""
     if not cut:
         return run.measure_definitions
-    return {"measure_definitions": run.measure_definitions, "claim_cuts": ordered_cuts(cuts)}
+    return {
+        "measure_definitions": run.measure_definitions,
+        "claim_cuts": ordered_cuts(cuts),
+        "claim_definitions": ordered_claim_definitions(claims),
+    }
 
 
 def _identity_coordinates(
@@ -2047,15 +2063,17 @@ def _identity_coordinates(
     found: dict[str, tuple[Literal["differs", "same", "unknown"], Any, Any]] = {}
     held = any(holds_host_measure(result.host_measures) for result in (*results_a, *results_b))
     cuts_a, cuts_b = claim_cuts(results_a), claim_cuts(results_b)
-    if held or run_a.measure_definitions or run_b.measure_definitions or cuts_a or cuts_b:
+    claims_a, claims_b = claim_definitions(results_a), claim_definitions(results_b)
+    claimed = bool(cuts_a or cuts_b or claims_a or claims_b)
+    if held or run_a.measure_definitions or run_b.measure_definitions or claimed:
         levels = measure_definition_levels([run_a, run_b], {run_a.id: list(results_a), run_b.id: list(results_b)})
         verdict: Literal["differs", "same", "unknown"] = (
             "same" if "measure_definition" not in apart else "unknown" if None in levels.values() else "differs"
         )
         found[MEASURE_DEFINITIONS_DIMENSION] = (
             verdict,
-            _definitions_shown(run_a, cuts_a, cut=bool(cuts_a or cuts_b)),
-            _definitions_shown(run_b, cuts_b, cut=bool(cuts_a or cuts_b)),
+            _definitions_shown(run_a, cuts_a, claims_a, cut=claimed),
+            _definitions_shown(run_b, cuts_b, claims_b, cut=claimed),
         )
     attested = attested_served_models([run_a, run_b])
 
@@ -2390,9 +2408,10 @@ def _identity_comparability(
         )
     if "measure_definition" in split_coordinates([run_a, run_b], [*results_a, *results_b]):
         return (
-            "No delta is read: the two runs were read under different definitions of a host measure, or under none "
-            "recorded, so they share no test setup. Re-measure one (run_remeasure) or state the definitions each ran "
-            "under (runs_attest)."
+            "No delta is read: the two runs were read under different definitions of a host measure or graded under "
+            "different definitions of a claim criterion, or under none recorded, so they share no test setup. "
+            "Re-measure one (run_remeasure), state the definitions each ran under (runs_attest), or grade an older "
+            "run's claims again under today's definition (result_regrade_claims)."
         )
     return None
 

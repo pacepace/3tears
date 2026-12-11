@@ -13,6 +13,7 @@ from threetears.evals.analysis.bundle.schema import (
     ComparedCell,
     ComparisonFamily,
     FamilyComparison,
+    JudgedArm,
 )
 from threetears.evals.analysis.bundle.comparisons import read_by_bet
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
@@ -21,11 +22,13 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT, delta_unit
 from threetears.evals.analysis.references import resolve_reading
 from threetears.evals.analysis.report.aspect.common import (
+    BRACKET_NOTE,
     _arm_names,
     _at,
     case_namer,
     _cell_namer,
     _ChartLedger,
+    _claim_arms,
     _control_key,
     _interval,
     _interval_on_delta,
@@ -33,6 +36,7 @@ from threetears.evals.analysis.report.aspect.common import (
     _listed,
     _namer,
     _note,
+    _placed_text,
     _unit_on,
 )
 from threetears.evals.analysis.report.aspect.guardrails import guardrail_verdicts
@@ -563,12 +567,29 @@ def _side_cell(
     ruler: MeasureRuler,
     forms: PageForms,
     places: ContrastPlaces | None = None,
+    held: JudgedArm | None = None,
 ) -> TableCell:
     """One arm's figure on a contrast's reading (:func:`_side_text`), carrying the id a finding's figure lands on where
-    it is the cell's own."""
+    it is the cell's own, and on a grounded share the bracket's upper end after it as detail (:func:`_placed_text`)."""
     text, figure = _side_text(surface, comparison, side, ruler, forms, places)
+    if text is not None and not side.n_left_out:
+        # The bracket is over every cell the arm holds, so where the test left some of its cases out the figure is
+        # over fewer, and the two are no bracket.
+        text += _placed_text(held, ruler, forms, places, measure=comparison.name, kind=comparison.reading)
     cell = _at(TableCell(value=text), surface, side, comparison.name, comparison.reading, figure)
     return forms.of_measure(cell, measure=comparison.name, kind=comparison.reading)
+
+
+def _lost_text(control: JudgedArm | None, arm: JudgedArm | None) -> str:
+    """The cells each side of a claim reading's contrast lost to claim grading (its criterion, or on a groundedness
+    reading its ground step alone), said after the cases the test read so a share over fewer cells is never read as
+    one over all of them: ``; 6 of the arm's cells lost to claim grading``. Nothing where neither lost one."""
+    lost = [
+        f"{held.n_claim_lost} of the {side}'s cells"
+        for side, held in (("arm", arm), ("control", control))
+        if held is not None and held.n_claim_lost
+    ]
+    return f"; {' and '.join(lost)} lost to claim grading" if lost else ""
 
 
 def _side_figure(
@@ -911,6 +932,8 @@ def _comparison_blocks(
             return [DisclosureBlock(section="contrasts", source="comparisons", text=comparisons.withheld)]
         return []
     typed = iter(verdicts)
+    claimed = _claim_arms(bundle)
+    bracketed = False
     shown: list[dict[str, TableCell]] = []
     statistics: list[dict[str, TableCell]] = []
     under: list[int] = []
@@ -955,13 +978,24 @@ def _comparison_blocks(
             control_ok = charts.drawable(
                 comparison.control.variant_key, comparison.control.n_cases, (0.0, 0.0), heading
             )
+            # A claim reading's arms, for the grounded share's bracket and the cells each side lost to claim grading.
+            held_control, held_arm = (
+                claimed.get((comparison.name, side.variant_key, side.apparatus_class_id))
+                if comparison.reading == "judged"
+                else None
+                for side in (comparison.control, comparison.contrast)
+            )
+            bracketed |= any(
+                held is not None and held.resolved_mean is not None and not side.n_left_out
+                for held, side in ((held_control, comparison.control), (held_arm, comparison.contrast))
+            )
             shown.append(
                 {
                     "reading": TableCell(value=_with_scale(heading, places)),
                     "contrast": TableCell(value=verdict.arm),
                     "control_label": TableCell(value=verdict.control),
-                    "control": _side_cell(surface, comparison, comparison.control, ruler, forms, places),
-                    "arm": _side_cell(surface, comparison, comparison.contrast, ruler, forms, places),
+                    "control": _side_cell(surface, comparison, comparison.control, ruler, forms, places, held_control),
+                    "arm": _side_cell(surface, comparison, comparison.contrast, ruler, forms, places, held_arm),
                     "change": forms.ruled_change_cell(
                         ruler,
                         comparison.delta,
@@ -976,7 +1010,7 @@ def _comparison_blocks(
                         TableCell(value=interval), measure=comparison.name, kind=comparison.reading
                     ),
                     "verdict": TableCell(value=_verdict_cell(verdict)),
-                    "cases": TableCell(value=_comparison_cases(comparison)),
+                    "cases": TableCell(value=_comparison_cases(comparison) + _lost_text(held_control, held_arm)),
                 }
             )
             statistics.append(
@@ -1099,6 +1133,8 @@ def _comparison_blocks(
     blocks.extend(_note(disclosure_words(family.disclosure)) for family in comparisons.families)
     if shown:
         blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms))
+    if bracketed:
+        blocks.append(_note(BRACKET_NOTE))
     unranged = sorted(
         {
             reading_heading(

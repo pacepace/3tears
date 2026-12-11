@@ -211,7 +211,7 @@ The engine's stored shapes and the ports a host implements: what is written down
   <br>`= 15`
 - **`CORE_RESET_DOC_TYPES`** · constant (frozenset) · Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - **`CORE_SCHEMA_MINOR`** · *host contract* · constant (int) · The core minor this build writes within `CORE_SCHEMA_VERSION`.
-  <br>`= 27`
+  <br>`= 28`
 - **`CORE_SCHEMA_VERSION`** · *host contract* · constant (int) · The core version this build writes. Every bump is a baseline reset, appends one line here and moves `CORE_BASELINE_VERSION` with it.
   <br>`= 15`
 - **`COST_CAP_ORIGINS`** · *host contract* · constant (tuple) · The values of `CostCapOrigin` this build knows, in the order its readers list them.
@@ -514,7 +514,7 @@ The engine's run package: launching and executing a run, judging it, metering it
 - **`record_witnessed_cell`** · async function · Record one cell a host observed — a session it witnessed, not one the engine ran — as a result and its trace.
   <br>`record_witnessed_cell(host: EvalHost, run: EvalRun, test_case: EvalTestCase, output: CandidateOutput, *, k_iteration: int, result_id: str, scored_at: str, judged_artifact: JudgedArtifact, external_rates: ExternalRateTable | None = None, spans: CellTrace | None = None, world_events: Sequence[WorldEvent] | None = None, end_state: Mapping[str, Any] | None = None, judging: WitnessedJudging | None = None, web_search: WebSearch | None = None) -> tuple[EvalResult, EvalTrace]`
 - **`regrade`** · async function · Grade one stored result again from what its cell stored, and report every verdict that moved.
-  <br>`regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None) -> Regrade`
+  <br>`regrade(host: EvalHost, result_id: str, scope_id: str, *, checks: bool = True, judges: bool = True, apply: bool = False, web_search: WebSearch | None = None, external_rates: ExternalRateTable | None = None, claims_definition: ClaimsDefinition = 'recorded', max_cost_usd: float | None = None, claims_only: bool = False) -> Regrade`
 - **`require_candidate_model`** · function · The model `request`'s arm runs on — the one it named, or the kind's role default — or the refusal.
   <br>`require_candidate_model(request: LaunchRequest, default: str | None) -> str`
 - **`require_delete_confirmation`** · *host contract* · function · Refuse a destructive eval delete unless the caller echoed the target's id.
@@ -671,7 +671,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 **Constants**
 
 - **`CELL_MODEL_VERSION`** · *host contract* · constant (int) · The cell model this module implements, stamped onto every analysis generated under it (`GenerationProvenance.cell_model_version`).
-  <br>`= 16`
+  <br>`= 17`
 - **`DECLARED_NAME_CHARS`** · *host contract* · constant (int) · The most characters a declared display name holds: an aspect's short name, a goal check's name, a stratum's name.
   <br>`= 32`
 - **`GOAL_CHECK`** · *host contract* · constant (str) · What a page calls a goal check its template names nothing and whose expression names no subject a reader can read (`_check_subject`): numbered where an aspect reads several such.
@@ -1293,7 +1293,7 @@ Its top-level fields, in declaration order; each one's type is described in the 
 | `arm_mechanisms` | `list[ArmMechanismReading]` | `[]` | Each arm's mean of every covariate read as an observed mechanism (today the candidate's reasoning share, `reasoning_ratio`), sorted by arm then covariate. |
 | `arm_served_models` | `list[ArmServedModel]` | `[]` | Which model the provider's responses named as having answered each arm's candidate calls, sorted by arm. |
 | `arm_production_footings` | `dict[str, PooledProductionFooting]` | `{}` | Arm (variant key) -> what each of its runs set away from the subject's production configuration, read off the host's sweepable declarations: `runs` maps run id -> that run's footing (`moved` with levels, `unchecked`, `held`; null for a run nobody could check). |
-| `cell_model_version` | `int` | `16` | Which definition of a cell produced `cells`. |
+| `cell_model_version` | `int` | `17` | Which definition of a cell produced `cells`. |
 | `host_declarations_digest` | `str` | required | sha256 of the host's declared sweepables (each one's name, role, blank rule and whether it is a dimension of the rig, `Sweepable.rig_dimension`) and world dimension names — the declarations that partition observations into apparatus classes and arms (`host_declarations_digest`). |
 | `cells` | `list[Cell]` | `[]` | Every (variant, apparatus class) that any observation landed in, with how many observations pooled there and over how many cases and repeats per case. |
 | `variant_index` | `list[VariantIndexEntry]` | `[]` | One entry per keyed variant — the variant key and the resolved lever map it was digested from. |
@@ -1624,7 +1624,8 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `run_archive` | `write` | `run_id`, `archived?` | Archive a run (or restore it): out of every cohort, nothing destroyed. |
 | `run_label` | `write` | `run_id`, `run_labels` | Name a run with labels (or clear them): runs_list lists runs by one, no key moves. |
 | `campaign_archive` | `write` | `campaign_id`, `archived?` | Archive a campaign (or restore it): out of listings, nothing destroyed. |
-| `result_regrade` | `write` | `result_id`, `checks?`, `judges?`, `apply?` | Grade one stored result again from its trace: report every verdict that moves, store on apply. |
+| `result_regrade` | `write` | `result_id`, `checks?`, `judges?`, `apply?`, `claims_definition?` | Grade one stored result again from its trace: report every verdict that moves, store on apply. |
+| `result_regrade_claims` | `spend`, job | `result_id`, `max_regrade_cost_usd` | Grade one stored result's claim criteria again under today's definition, under a cap, as a job. |
 | `run_remeasure` | `write` | `run_id`, `store?` | Read one stored run's host measures again under the host's current definitions: report, or store. |
 | `runs_attest` | `write` | `run_ids`, `coordinate`, `measure_definitions?`, `served_model?`, `attestation_note?` | State one coordinate of stored runs that they did not record: their measure definitions or served model. |
 | `result_rate` | `write` | `result_id`, `rubric_dim`, `score`, `rating_reason` | Rate one judged dimension of one result, as an agent — kept beside people's ratings, never pooled. |
@@ -1707,6 +1708,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `claim_criterion` | `string` | A claim criterion, by name, as the runs' template declares it. |
 | `claim_items` | `integer` or `null` | The claims planned in all, spread over the strata; omitted is the default plan. |
 | `claim_read_id` | `string` | The claim read, by the id claim_read_create returned. |
+| `claims_definition` | `'recorded'` \| `'current'` | Which definition its claim criteria are graded again under: `recorded` (the default), the one the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion graded under another definition than today's, completed or lost, with its recorded and today's fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), its web step priced on the web checks the cell stored, since it searches nothing. Reading today's fingerprints and prices makes no model call; grading them again spends, and is applied through result_regrade_claims under a max_regrade_cost_usd cap. |
 | `column_factor` | `string` | The coordinate the columns are; a pooled ranking across the rows is checked for reversal on it. |
 | `condition_filter` | `'ok'` \| `'candidate_fail'` \| `'infra_exclude'` or `null` | List only results in this condition: ok (delivered, scored), candidate_fail (scored as a hard fail) or infra_exclude (a harness fault, in no aggregate). |
 | `confirm` | `string` | Must echo the id of what is destroyed, exactly. |
@@ -1763,6 +1765,7 @@ Every engine action, as every transport mounts it (the FastMCP tools, a host's o
 | `margins` | `object` | An adopted aspect's label to its margin, in points of a 0-100 pass rate, more than 0 and less than 100: a margin declared at adoption, carrying the time it was added. |
 | `max_cost_usd` | `number` or `null` | A per-run cost cap in dollars, at or below the host's ceiling; it can only lower that ceiling, and a value above it is refused. |
 | `max_metered_calls` | `integer` or `null` | A per-run metered-call ceiling, at or below the host's; it can only lower that ceiling. None inherits the host's. |
+| `max_regrade_cost_usd` | `number` | The cap: the most grading the result's claim criteria again may spend, in dollars. Refused, with nothing spent, when their price ceilings together (result_regrade with claims_definition=current reports them as claim_ceiling_usd) pass it or one cannot be priced; each criterion is held to its own ceiling while it is graded. At or below the host's run cost ceiling, as a launch's max_cost_usd is. |
 | `measure_definitions` | `object` or `null` | For measure_definition: measure key -> the definition digest those runs ran under, as the host computes it from the measure descriptors as they were. Omitted: the host's current definitions, for runs made since its last definition change. |
 | `measure_latency` | `boolean` | Declare latency under test: each run executes its cases one at a time, with no other run beside it. False runs several cases at once — far faster — and the latency then recorded is marked read under concurrency and never compared. |
 | `metric` | `string` or `null` | The measure to read; omitted reads the composite score. |

@@ -328,7 +328,7 @@ def documents() -> dict[str, str]:
 #: fingerprinted a shape-3 frame (at shape 2, without ``readings.aggregate`` or ``arm_spellings``), computes the old
 #: pin; shape 4 reads its frame as it is, so only the shape, the empty ``arm_spellings`` and the aggregate moved it.
 PINNED: dict[str, str] = {
-    "CELL_MODEL_VERSION": "16",
+    "CELL_MODEL_VERSION": "17",
     "IDENTITY_VERSION": "25",
     "Queue discipline under a full queue cells": (
         "b5891590ed94b7c2b7425372664a24f7f2c4d80e77a9e001ece5e0a7544a0ed9@6aa21c8030ab220f21fa1422945cfff2cfa"
@@ -410,10 +410,11 @@ PINNED: dict[str, str] = {
 #: The two bundles were re-pinned at cell model 15 (#1187): each bundle carries the model's version
 #: (``cell_model_version``), and stamped 14 this build writes them byte for byte as pinned before; nothing else moved.
 #: They were re-pinned at cell model 16 (#1439) the same way: stamped 15, this build writes them byte for byte as
-#: pinned at 15.
+#: pinned at 15. And at cell model 17 (claim definitions pool apart, owner 2026-12-11): stamped 16, this build writes
+#: them byte for byte as pinned at 16; the fixture holds no claim criterion, so no cell moved.
 PINNED_DOCUMENTS: dict[str, str] = {
-    "Queue discipline under a full queue bundle": "bdffb6296938fe78f141e4c869c2659c1b98b58fc8c9b79659f94e19e1134100",
-    "Queue discipline under an empty queue bundle": "d190a8501d4255c35924fcf59f9db4f40b05f6540089fbe271128d669c0d4361",
+    "Queue discipline under a full queue bundle": "e9aa382acf1463308963e18082e2859de1d05934c5fc2ad67211ca3e6fff91a2",
+    "Queue discipline under an empty queue bundle": "30a4c3f978a4c4ab38eab71fd2716d9de3e59470d8aa58a2eca95183ef6d7b9c",
     "campaign": "6c2b383b36fc2664a2457021aac7d61d330ed17119760d15694105bb2a99c215",
     "template": "ebdd07699d7ce094a952d8f66505439368260a790589e08f69ae10ad3c10c755",
 }

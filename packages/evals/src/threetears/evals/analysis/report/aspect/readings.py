@@ -8,7 +8,17 @@ from threetears.evals.analysis.arms import surface_order
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.quantities import PERCENT, delta_unit
-from threetears.evals.analysis.report.aspect.common import _at, _cell_namer, _interval, _note, _stratum_word, _unit_on
+from threetears.evals.analysis.report.aspect.common import (
+    BRACKET_NOTE,
+    _at,
+    _cell_namer,
+    _claim_arms,
+    _interval,
+    _note,
+    _placed_text,
+    _stratum_word,
+    _unit_on,
+)
 from threetears.evals.analysis.report.figures import (
     NO_SUCCESSFUL_RESULTS,
     SHARE,
@@ -73,6 +83,7 @@ def _readings_blocks(
         return []
     cell_name = _cell_namer(surface, names)
     catalog = bundle.measure_catalog
+    claimed = _claim_arms(bundle)
     rows: list[dict[str, CellValue]] = []
     # Each row's figure is where a finding citing that reading at that cell lands.
     places: list[tuple[CellFacts, str, str, float | None]] = []
@@ -118,14 +129,27 @@ def _readings_blocks(
                     if bundle.judged_withheld(reading.dimension)
                     else None
                     if reading.mean is None
-                    else _figure_text(
-                        reading.mean, reading.sem, ruler, forms, measure=reading.dimension, kind="judged"
+                    else _figure_text(reading.mean, reading.sem, ruler, forms, measure=reading.dimension, kind="judged")
+                    + _placed_text(
+                        claimed.get((reading.dimension, cell.variant_key, cell.apparatus_class_id)),
+                        ruler,
+                        forms,
+                        measure=reading.dimension,
+                        kind="judged",
                     ),
                     "cases": reading.n_independent or None,
                 }
             )
     if not rows:
         return []
+    bracketed = any(
+        held.resolved_mean is not None
+        for cell in surface.cells
+        for reading in cell.judged
+        if (held := claimed.get((reading.dimension, cell.variant_key, cell.apparatus_class_id))) is not None
+        and not bundle.judged_withheld(reading.dimension)
+        and reading.mean is not None
+    )
     columns = [
         *([TableColumn(key="arm", header="Arm")] if len(surface.cells) > 1 else []),
         TableColumn(key="reading", header="Reading", term="reading"),
@@ -153,7 +177,8 @@ def _readings_blocks(
             ],
             order="each measure by name, then each judged dimension",
             total_rows=len(rows),
-        )
+        ),
+        *([_note(BRACKET_NOTE)] if bracketed else []),
     ]
 
 
@@ -412,7 +437,7 @@ def _judged_rows(
     judged: AnalysisContextBundle | None = None,
 ) -> list[dict[str, CellValue]]:
     """One row per judged reading the arm or any of its strata was scored on, each named as the bundle names it, a
-    withheld claim reading marked so in every column."""
+    withheld claim reading marked so in every column, and a grounded share's pooled figure followed by its bracket."""
     pooled = {reading.dimension: reading for reading in cell.judged}
     per_stratum = {
         name: {reading.dimension: reading for reading in stratum.judged} for name, stratum in by_name.items()
@@ -429,10 +454,23 @@ def _judged_rows(
                 return _WITHHELD_UNEVEN_LOSS
             return _judged_text(reading, ruler, forms, empty=_NO_SCORE if label is None else _NO_READING)
 
+        # The pooled figure carries a grounded share's bracket, as the contrasts do; a stratum's, read over fewer
+        # cells, carries none.
+        placed = (
+            ""
+            if judged is None or withheld or dimension not in pooled or pooled[dimension].mean is None
+            else _placed_text(
+                _claim_arms(judged).get((dimension, cell.variant_key, cell.apparatus_class_id)),
+                ruler,
+                forms,
+                measure=dimension,
+                kind="judged",
+            )
+        )
         row: dict[str, CellValue] = {
             "arm": arm,
             "reading": judged_heading(dimension, label),
-            "all": text(pooled[dimension]) if dimension in pooled else None,
+            "all": text(pooled[dimension]) + placed if dimension in pooled else None,
         }
         for name in columns:
             readings = per_stratum.get(name, {})

@@ -193,6 +193,21 @@ async def test_the_claims_come_back_checked_with_each_excerpt_the_segments_own_s
     assert item["properties"]["scope"]["enum"] == ["world", "session"]
 
 
+async def test_an_excerpts_offsets_are_code_points_into_the_segments_unnormalized_text() -> None:
+    """A claim's start and end are code-point offsets into its segment's text exactly as stored: past a non-ASCII
+    character and one outside the Basic Multilingual Plane, slicing the text by them gives the excerpt."""
+    text = "Caf\u00e9 night \U0001f3b8 \u2014 the Varn Bridge was built in 1894."
+    cell = (Segment(text=text, unit=0),)
+    client = _FakeScriptedClient(
+        [_listing(_item(0, "The Varn Bridge was built in 1894.", "the Varn Bridge was built in 1894"))]
+    )
+
+    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+
+    assert text[claim.start : claim.end] == claim.excerpt == "the Varn Bridge was built in 1894"
+    assert claim.start == text.index("the Varn")
+
+
 async def test_a_rumour_comes_back_attributed() -> None:
     cell = (Segment(text="Some say the Varn Bridge was first planned in stone.", unit=0),)
     client = _FakeScriptedClient(
@@ -733,6 +748,71 @@ async def test_an_elided_excerpt_is_asked_again_as_one_not_in_its_segment() -> N
     assert "its excerpt is not in segment 1; an excerpt is one unbroken stretch" in client.calls[1]["user"]
 
 
+@pytest.mark.parametrize(
+    ("segment", "excerpt", "kept"),
+    [
+        pytest.param(
+            "He called it \u201cthe long hall\u201d in 1894.",
+            'He called it "the long hall" in 1894',
+            "He called it \u201cthe long hall\u201d in 1894",
+            id="curly-quotes",
+        ),
+        pytest.param(
+            "The bridge opened in\n  1894 \u2014 late.",
+            "opened in 1894-late",
+            "opened in\n  1894 \u2014 late",
+            id="a-space-more-or-less",
+        ),
+    ],
+)
+async def test_an_excerpt_differing_from_its_segment_in_quotes_or_spacing_is_kept_with_no_repair(
+    segment: str, excerpt: str, kept: str
+) -> None:
+    """An excerpt matches its segment under the verbatim fold with every space dropped: a straight quote for a curly
+    one, or a space more or less around a dash, never costs a repair, and the segment's own slice is kept."""
+    cell = (Segment(text=segment, unit=0),)
+    client = _FakeScriptedClient([_listing(_item(0, "The bridge opened in 1894.", excerpt))])
+
+    (claim,) = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+
+    assert len(client.calls) == 1, "no repair call"
+    assert claim.excerpt == kept
+
+
+@pytest.mark.parametrize(
+    ("excerpt", "restates"),
+    [
+        pytest.param("$1.5 million", "$1.5 million", id="equal-to-the-excerpt"),
+        pytest.param("The grant was $1.5 million", "The grant was $1.5 million", id="equal-to-a-longer-excerpt"),
+        pytest.param("The grant was $1.5 million in 2019", "grant was $1.5 million", id="held-on-word-edges"),
+    ],
+)
+async def test_a_restates_quote_spaced_as_the_models_own_excerpt_names_the_claim_kept_with_other_spacing(
+    excerpt: str, restates: str
+) -> None:
+    """An excerpt is found with every space left out and kept as the segment's own slice ("$1.5million"); a later
+    claim quoting the excerpt as the model wrote it ("$1.5 million") names that claim, compared under the same rule,
+    with no repair."""
+    cell = (
+        Segment(text="The grant was $1.5million in 2019.", unit=0),
+        Segment(text="Again, the grant was $1.5 million.", unit=1),
+    )
+    client = _FakeScriptedClient(
+        [
+            _listing(
+                _item(0, "The grant was $1.5 million.", excerpt),
+                _item(1, "The grant was $1.5 million.", "the grant was $1.5 million", restates=restates),
+            )
+        ]
+    )
+
+    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+
+    assert len(client.calls) == 1, "no repair call"
+    assert "1.5million" in claims[0].excerpt
+    assert claims[1].restates == 0
+
+
 async def test_an_excerpt_through_an_ellipsis_the_text_holds_is_kept() -> None:
     cell = (Segment(text="The bridge opened… in 1894, late.", unit=0),)
     client = _FakeScriptedClient([_listing(_item(0, "The bridge opened in 1894.", "opened... in 1894"))])
@@ -1061,10 +1141,10 @@ async def test_the_hosts_guidance_reaches_both_prompts() -> None:
     assert all(call["system"].endswith(guidance) for call in client.calls)
 
 
-#: The identity of :func:`_extractor` over a client of :data:`_MODEL`, from the shipped prompts, schemas, fold and
-#: budgets. Produced by ``ClaimExtractor.identity`` itself; it moves with any change to them, and with the fold's
-#: tables or Unicode version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/claims|claims:017fd2c3f122"
+#: The identity of :func:`_extractor` over a client of :data:`_MODEL`, from the shipped prompts, schemas, fold, excerpt
+#: rule and budgets. Produced by ``ClaimExtractor.identity`` itself; it moves with any change to them, and with the
+#: fold's classes or Unicode version, which is a new definition: write the new value here deliberately.
+_PINNED_IDENTITY = "scripted/claims|claims:810ac7b2dbe8"
 
 #: The identity the same extractor had while ``restates`` named its original by position in the list. Grades listed
 #: under it never pool with grades whose restatements were named by quote.

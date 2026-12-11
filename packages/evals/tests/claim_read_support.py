@@ -7,6 +7,7 @@ The text is invented: a reading room's almanac and its shelf of pamphlets. Read 
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from typing import Literal
 
@@ -18,6 +19,7 @@ from threetears.evals.schema.models import (
     ClaimCitation,
     ClaimEvidence,
     ClaimGrade,
+    DocumentDigest,
     EvidenceDocument,
     EvidenceRef,
     GradedClaim,
@@ -33,6 +35,20 @@ CRITERION = "almanac.claims"
 FINGERPRINT = "a" * 64
 
 _CATALOGUE = "The catalogue lists each pamphlet of the shelf by its number and its year."
+
+
+def _by_ids(ref: str, stance: Literal["supports", "contradicts"], at: str, text: str) -> ClaimCitation:
+    """A citation of one sentence by its id, the document's first, as a verify call's grader answers: the words it
+    says it relied on are its own, stored and never checked."""
+    return ClaimCitation(
+        ref=ref,
+        stance=stance,
+        ids=(at,),
+        spans=(TextSpan(start=0, end=len(text)),),
+        text=text,
+        value_words=text.split()[-1].rstrip("."),
+        subject_words=" ".join(text.split()[:2]),
+    )
 
 
 def _sentence(cell: str, at: int) -> str:
@@ -91,13 +107,14 @@ def graded_cell(
             "verdict": verdict,
             "decided_by": 0,
             "grounded": ground,
-            "ground_citations": (ClaimCitation(ref="S2", stance="supports", quote=texts[0]),) if ground else (),
+            # The shelf notes' first sentence, cited by its id, as a verify call's grader answers.
+            "ground_citations": ((_by_ids("S2", "supports", "S2.1", texts[0]),) if ground else ()),
         }
         if verdict in ("supported", "contradicted"):
             stance: Literal["supports", "contradicts"] = "supports" if verdict == "supported" else "contradicts"
             fields.update(
                 graded_against="case",
-                truth_citations=(ClaimCitation(ref="S1", stance=stance, quote=_CATALOGUE),),
+                truth_citations=(_by_ids("S1", stance, "S1.1", _CATALOGUE),),
             )
         elif verdict == "true_ungrounded":
             fields.update(graded_against="web", suspect=True, nominated_by="judge", web="checked")
@@ -112,7 +129,12 @@ def graded_cell(
                         outcome="true",
                         deciding_url=window.url,
                         quote=text,
-                        value_span=TextSpan(start=len(text) - 5, end=len(text) - 1),
+                        value_span=TextSpan(start=0, end=len(text)),
+                        ids=("W1.1",),
+                        spans=(TextSpan(start=0, end=len(text)),),
+                        text=text,
+                        value_words=text[len(text) - 5 : len(text) - 1],
+                        subject_words=" ".join(text.split()[:2]),
                     )
                 )
         claims.append(GradedClaim.model_validate(fields))
@@ -121,6 +143,10 @@ def graded_cell(
         claim_evidence_digest=claim_evidence_digest(evidence),
         calls=(ClaimCall(role="truth", served_model="judge-a", judge_temperature=0.0),),
         evidence=refs,
+        documents=tuple(
+            DocumentDigest(document=document.id, sha256=hashlib.sha256(document.text.encode("utf-8")).hexdigest())
+            for document in (catalogue, shelf)
+        ),
         claims=tuple(claims),
         web=tuple(records),
         web_replayed=replayed and bool(records),

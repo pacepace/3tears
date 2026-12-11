@@ -876,7 +876,7 @@ class _Builder:
                 held = checks.setdefault(measure.name, [])
                 held.extend(check for check in measure.checks if check not in held)
         # A claim reading, as the lead aspect's judged measures hold it: its criterion, its reader name, whether it is
-        # withheld, and each arm's cells lost, pending and past the web budget.
+        # withheld, and each arm's cells lost, pending, past the web budget and with no stored web check.
         claimed = {measure.name: measure for measure in self.lead.judged_measures if measure.instrument is not None}
         judged: dict[str, Judged] = {}
         for dimension, by_aspect in figures.items():
@@ -1225,7 +1225,8 @@ def _graded_by(rule: PassRule) -> Literal["judged", "checked"] | None:
 
 def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:
     """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, past the
-    web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one."""
+    web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
+    on a grounded share each arm's bracket, where it has one."""
 
     def by_arm(count: Callable[[JudgedArm], int]) -> dict[str, int]:
         found: dict[str, int] = {}
@@ -1237,10 +1238,14 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
     return {
         "instrument": measure.instrument,
         "lost": by_arm(lambda held: held.n_claim_lost),
+        "resolved": {
+            arm(held.variant_key): held.resolved_mean for held in measure.arms if held.resolved_mean is not None
+        },
         "pending": by_arm(lambda held: held.n_claim_pending),
         "unread": by_arm(lambda held: held.n_claim_unread),
         "silent": by_arm(lambda held: held.n_claim_silent),
         "web_skipped": by_arm(lambda held: held.n_web_skipped),
+        "web_unstored": by_arm(lambda held: held.n_web_unstored),
         "web_lost": by_arm(lambda held: held.n_web_lost),
         "web_replayed": by_arm(lambda held: held.n_web_replayed),
     }
