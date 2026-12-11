@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's stage reads its held rows by key
+
+**Fixed** (dev replay, one reports pod: the same forecast update's stage took 1.30 then 1.76 s at 34k rows and 1.98
+then 3.21 s at 69k, 39 commits apart, identical keys, pages and parts). The copy's merge worker read a pass's held rows
+by one hash of every key column of the whole table, every part joined, so the stage grew with the rows the copy keeps
+(on course for 90-115 s a pass by a night's end). It now reads them as a lookup does, from the mapped version: only the
+parts the pass's keys name (their states', through the locator, a per-run scope's by its run lists), each searched by
+binary search (`keyed_parts.mapped_keyed_rows`). A part written before the key-order mark is probed whole by hash,
+that part alone, and counted. Identical rows; at eight states of 4,000 rows, 75 rows probed for six keys where 32,000
+were. The `copy follower pass applied` line's `stage_sources` gains `held_read`: the parts searched, the rows probed
+and the parts probed whole for want of the mark. **Consumers:** nothing to change.
 ### core: a copy's pass and apply lines say each step's seconds
 
 **Added** (dev replay, one reports pod: a forecast update's copy pass took 7.1-7.9 s whether its change was 34k or 72k

@@ -59,10 +59,12 @@ try:
         last_rows,
         greatest_at_keys,
         key_codes,
-        rows_found,
         rows_named,
         stored_instants,
     )
+
+    # the copy's keyed read over a mapped version (Arrow's kernels too): the merge worker's read of its held rows
+    from threetears.core.collections.keyed_parts import KeyedCounts, mapped_keyed_rows
 except ImportError:  # NOSILENT: the snapshot extra is optional; a copy follower says so when built
     pa = None
 
@@ -1864,6 +1866,7 @@ def merged_job(
     bytes,
     bytes,
     bytes,
+    tuple[int, int, int],
 ]:
     """:func:`_merged_of`: the worker's job. The files are read here, off the volume, as the merge needs them; the keys
     ``excluded`` flags (:func:`as_is_job`'s) are neither merged nor answered.
@@ -1882,7 +1885,7 @@ def merged_job(
     and ``staging``'s rows of the keys are empty. Why (a whole load, 2026-12-06): those rows crossed the serving
     process twice (read, then copied to IPC for this job); on a warm copy a load is mostly updates, so they are as
     many as the merged rows, and the serving process held 3.1-3.9 GiB private, 2-2.7 GiB of it in blocks of 64 MiB or
-    more.
+    more. What that read cost is answered (:data:`_HeldRead`), for the pass's line.
 
     Why (cobalt prod 2026-12-06, a whole load, ``diagnosis-serving-cold-start-memory-2026-12-06``): the answer was every
     merged row of the table as one pickled ``bytes``, read zero-copy over those bytes in the serving process, then cut
@@ -1933,18 +1936,19 @@ def merged_job(
         fallbacks; the changes applied; the keys a copy-only drop removed, bool bytes; the record's rows judged, IPC,
         empty for none; the record's rows of clears leading none of the keys merged, unjudged, IPC, empty for none
         (each empty on a wait; the rows, positions, flags, drops and record rows empty with ``staging``, written to
-        the slot instead)
+        the slot instead); what the read of the copy's rows by ``held_at`` cost (:data:`_HeldRead`, zeros without it)
     :rtype: tuple[tuple[str, str, str, str] | None, bytes, bytes, bytes,
-        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes, bytes, bytes]
+        tuple[tuple[str, int, tuple[str, ...]], ...], int, bytes, bytes, bytes, tuple[int, int, int]]
     """
     _one_cpu()
     taken = from_ipc(keys)
     skipped = _unflags(excluded)
     held_rows = from_ipc(held)
     mine: Any = None
+    held_read = _NO_HELD_READ
     if held_at is not None:
         scoped = staging is not None and staging[2] is not None
-        held_rows, mine = _held_in_version(held_at, table, key, taken, skipped, held_rows.schema, scoped)
+        held_rows, mine, held_read = _held_in_version(held_at, table, key, taken, skipped, held_rows.schema, scoped)
     elif staging is not None and staging[2] is not None:
         mine = from_ipc(staging[3])
     wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = _merged_of(
@@ -1964,7 +1968,7 @@ def merged_job(
     )
     del held_rows
     if wait is not None:
-        return wait, b"", b"", b"", (), 0, b"", b"", b""
+        return wait, b"", b"", b"", (), 0, b"", b"", b"", held_read
     if staging is not None:
         # the stage is cut here and written to the store: the answer holds no row, key or flag of it
         slot, page_size, scope, _mine, held_scopes = staging
@@ -1984,7 +1988,7 @@ def merged_job(
         # the drops and the record's rows go into the slot with the stage, never into the answer (owner's ruling,
         # 2026-12-08)
         _write_staged(merged_slot_of(slot), key, pages, dropped=dropped, kept=kept, unjudged=unjudged)
-        return None, b"", b"", b"", fell_back, applied, b"", b"", b""
+        return None, b"", b"", b"", fell_back, applied, b"", b"", b"", held_read
     return (
         None,
         ipc_bytes(rows),
@@ -1995,7 +1999,19 @@ def merged_job(
         _flags(dropped),
         b"" if kept is None else ipc_bytes(kept),
         b"" if unjudged is None else ipc_bytes(unjudged),
+        held_read,
     )
+
+
+#: what the merge worker's read of the copy's held rows cost (:func:`_held_in_version`), plain ints for the pass's line
+#: (``copy_follower``'s ``stage_sources.held_read``): the parts searched; the rows probed (a binary search's rows
+#: compared, a locator value compared, and every row of a part probed whole by hash); the parts probed whole, by hash,
+#: for not saying they are in key order. Why: the dev replay's stage grew with the rows the copy keeps, and its line
+#: could not say the held read was the cause (2026-12-11)
+_HeldRead = tuple[int, int, int]
+
+#: a merge whose held rows were handed to it, or that read none
+_NO_HELD_READ: Final[_HeldRead] = (0, 0, 0)
 
 
 #: a pass's merged rows the worker writes to the store (:func:`merged_job` with ``staging``) are cut into files of
@@ -2063,14 +2079,26 @@ def holds_no_row(asked: int, emptied: bool) -> bool:
 
 def _held_in_version(
     held_at: _HeldAt, table: str, key: Sequence[str], keys: Any, excluded: Any, schema: Any, scoped: bool
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, _HeldRead]:
     """the copy's rows of a pass's keys, read here by key off the version the serving process leased for the pass, as
-    its reads by key answered them: the rows of the keys not ``excluded``, typed as the rail answers them
+    its reads by key answer them: the rows of the keys not ``excluded``, typed as the rail answers them
     (``CopyFollower._held_arrow``), and for a table whose scope is in its rows the key and scope columns of every key's
     rows (``CopyFollower._copy_rows_of_keys``). Both are one version's, mapped once
-    (:func:`~threetears.core.shared_arrow.read_version`), and found by Arrow's hash kernels as a lookup in a query worker
-    finds them (:func:`~threetears.core.arrow_keys.rows_found`, each key column compared as the lookup compares it): a
-    read by key, never a scan of the copy by SQL, and never a row in the serving process.
+    (:func:`~threetears.core.shared_arrow.read_version`), and read by the copy's keyed read of that mapping
+    (:func:`~threetears.core.collections.keyed_parts.mapped_keyed_rows`): only the parts the keys name (their states',
+    through the locator for a table keyed without its scope, a per-run scope's by its parts' run lists), each searched
+    by binary search, each key column compared as a lookup in a query worker compares it. Never a scan of the copy,
+    and never a row in the serving process.
+
+    **Why by part** (dev replay 8, one pod, 2026-12-11): this read was one hash of every key column of the whole table,
+    every part joined (``arrow_keys.rows_found``), so a pass's stage cost the rows the copy keeps: the same update
+    shape 39 commits apart staged in 1.30 then 1.76 s at 34k rows and 1.98 then 3.21 s at 69k, identical keys, pages and
+    parts, on course for 90-115 s a pass by the night's end. It was written so (2026-12-06) as the query workers' lookup
+    kernel of the day; the lookup has read by part since, and this read now reads as it does. A part that does not say
+    it is in key order (written before the mark, repaired as the apply next writes it) is probed whole by hash, that
+    part alone, and counted (:data:`_HeldRead`'s third figure); the lookup refuses one. The rows come a part at a time,
+    parts in name order: the merge places each at its key (``HeldDeltaRows.hold``) and the stage sorts the scoped rows
+    by key (:func:`_staged_pages_of`), so neither reads their order.
 
     The serving process holds the version's lease until this job is over (or no longer awaited); this worker holds the
     version's read lock while it reads, so it is never retired under the read.
@@ -2090,28 +2118,33 @@ def _held_in_version(
     :ptype schema: pyarrow.Schema
     :param scoped: whether to read the key and scope columns of every key's rows too
     :ptype scoped: bool
-    :return: the held rows, rail-typed; the scoped rows, or None
-    :rtype: tuple[pyarrow.Table, pyarrow.Table | None]
-    :raises LookupError: when the version is gone, or holds no such table
+    :return: the held rows, rail-typed; the scoped rows, or None; what the reads cost
+    :rtype: tuple[pyarrow.Table, pyarrow.Table | None, tuple[int, int, int]]
+    :raises LookupError: when the version is gone, or holds no such table in parts
     """
     root, version, compared, columns, emptied = held_at
     casts = dict(compared)
     asked = keys if excluded is None else keys.filter(pa.array(~excluded))
+    counts: list[KeyedCounts] = []  # function-local: each read's cost, summed for the answer
     with read_version(root, version) as mapped:
-        rows = mapped.tables.get(table)
-        if rows is None:
-            raise LookupError(f"the copy's version {version} holds no table {table!r}")
         # a table the change empties for a reset holds no row before it (holds_no_row): the leased version's old rows
         # are never merged onto
-        held = (
-            schema.empty_table()
-            if holds_no_row(asked.num_rows, emptied)
-            else rail_typed(
-                rows_found(rows, asked, key, casts), dict(zip(schema.names, schema.types, strict=True)), schema
+        held = schema.empty_table()
+        if not holds_no_row(asked.num_rows, emptied):
+            found = mapped_keyed_rows(
+                mapped.parts, table, key, asked, columns=schema.names, casts=casts, by_hash_unordered=True
             )
-        )
-        mine = rows_found(rows, keys, key, casts).select(list(columns)) if scoped else None
-    return held, mine
+            counts.append(found.counts)
+            held = rail_typed(found.rows, dict(zip(schema.names, schema.types, strict=True)), schema)
+        mine = None
+        if scoped:
+            read = mapped_keyed_rows(
+                mapped.parts, table, key, keys, columns=list(columns), casts=casts, by_hash_unordered=True
+            )
+            counts.append(read.counts)
+            mine = read.rows
+    probed = sum(each.compared // len(key) + each.located + each.unordered_rows for each in counts)
+    return held, mine, (sum(each.parts_mapped for each in counts), probed, sum(each.unordered for each in counts))
 
 
 def merged_slot_plain(slot: PiecedSlot) -> _PlainSlot:
@@ -2385,18 +2418,20 @@ def merged_answer(
         bytes,
         bytes,
         bytes,
+        _HeldRead,
     ],
 ) -> tuple[
     tuple[str, str, str, str] | None, Any, Any, Any, tuple[tuple[str, int, tuple[str, ...]], ...], int, Any, Any, Any
 ]:
-    """:func:`merged_job`'s answer read back.
+    """:func:`merged_job`'s answer read back, for a merge handed its held rows (no ``held_at``): what a held read
+    cost is all zeros then, and left out.
 
     :param answer: the answer
     :ptype answer: tuple
     :return: as :func:`_merged_of`
     :rtype: tuple
     """
-    wait, rows, at, from_l3, fell_back, applied, dropped, recorded, unjudged = answer
+    wait, rows, at, from_l3, fell_back, applied, dropped, recorded, unjudged, _held_read = answer
     if wait is not None:
         return wait, None, None, None, (), 0, None, None, None
     return (
