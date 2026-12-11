@@ -478,9 +478,11 @@ def part_rules(
     runs: Mapping[str, str] = EMPTY,
     held: Mapping[str, PartRule] = EMPTY,
     floor: int = TIER_FLOOR_BYTES,
+    floors: Mapping[str, int] = EMPTY,
 ) -> Mapping[str, PartRule]:
     """each table's parts: by its declared scope column, at every size (the module's docstring: why); a per-run table
-    by its run too, in tiers, once it holds ``floor`` bytes; a table with no scope column is one part.
+    by its run too, in tiers, once it holds ``floor`` bytes (its own of ``floors``, where it declares one); a table with
+    no scope column is one part.
 
     :param tables: the copied tables, each with its declared scope (:class:`TableShape`: ``FollowedTable.scope``, a
         :class:`DeclaredTable`'s)
@@ -496,15 +498,21 @@ def part_rules(
     :ptype held: Mapping[str, PartRule]
     :param floor: the bytes a per-run table is tiered at (:data:`TIER_FLOOR_BYTES`)
     :ptype floor: int
+    :param floors: a per-run table's own floor, in place of ``floor`` (:attr:`PartDeclaration.floors`: why); 0 tiers
+        it at every size
+    :ptype floors: Mapping[str, int]
     :return: table -> its rule, read-only
     :rtype: Mapping[str, PartRule]
-    :raises ValueError: for a scoped table keyed without its scope and no locator, or a locator or run column for a
-        table not given or not scoped
+    :raises ValueError: for a scoped table keyed without its scope and no locator, a locator or run column for a table
+        not given or not scoped, or a floor of its own for a table that is not per-run or a floor under 0
     """
     named = frozenset(table.name for table in tables)
     stray = sorted((set(locators) | set(runs)) - named)
     if stray:
         raise ValueError(f"locators or run columns for tables not copied: {stray}")
+    unrun = sorted(set(floors) - set(runs))
+    if unrun or any(own < 0 for own in floors.values()):
+        raise ValueError(f"a floor of its own is a per-run table's, 0 or more: {dict(floors)} (not per-run: {unrun})")
     rules: list[tuple[str, PartRule]] = []
     for table in tables:
         key = tuple(table.key)
@@ -521,7 +529,8 @@ def part_rules(
         tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator, run_column=run)
         if run is not None:
             was = table.name in held and held[table.name].run_column is not None
-            if int(sizes.get(table.name, 0)) < (floor // _STAY_TIERED_DIVISOR if was else floor):
+            own = floors.get(table.name, floor)
+            if int(sizes.get(table.name, 0)) < (own // _STAY_TIERED_DIVISOR if was else own):
                 tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator)
         rules.append((table.name, tiered))
     return frozen(rules)
@@ -539,17 +548,26 @@ class PartDeclaration:
     :ivar locators: each table keyed without its scope column, and the key column naming its scope value
     :ivar runs: each per-run table and its run column
     :ivar floor: the bytes a per-run table is tiered at
+    :ivar floors: a per-run table's own floor, in place of :attr:`floor`; 0 tiers it at every size. **Why**: the floor
+        keeps the many small per-run tables a product copies whole a part a scope (a file a scope and run for each was
+        ~9,600 files a version on reports' night, its replica's start 4-5x slower: Pace, 2026-11-29), while a small
+        table each change appends a run to, its older runs unchanged, rewrote its every touched scope's rows whole a
+        change: reports' derived needle rows, 90-99% of each change's rows carried unchanged and doubling in 39 changes
+        (dev replay 8, 2026-12-11; Pace's ruling of 2026-12-11 that such tables are held per run). A table declaring
+        its own floor is the product's choice of which tables pay a scope's tiers in files
     """
 
     tables: tuple[TableShape, ...]
     locators: Mapping[str, str] = EMPTY
     runs: Mapping[str, str] = EMPTY
     floor: int = TIER_FLOOR_BYTES
+    floors: Mapping[str, int] = EMPTY
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tables", tuple(self.tables))
         object.__setattr__(self, "locators", frozen(self.locators))
         object.__setattr__(self, "runs", frozen(self.runs))
+        object.__setattr__(self, "floors", frozen(self.floors))
 
     def rules(self, sizes: Mapping[str, int] = EMPTY, held: Mapping[str, PartRule] = EMPTY) -> Mapping[str, PartRule]:
         """each declared table's rule at these sizes (:func:`part_rules`); a table with no size holds nothing yet.
@@ -561,7 +579,9 @@ class PartDeclaration:
         :return: table -> its rule, read-only
         :rtype: Mapping[str, PartRule]
         """
-        return part_rules(self.tables, sizes, locators=self.locators, runs=self.runs, held=held, floor=self.floor)
+        return part_rules(
+            self.tables, sizes, locators=self.locators, runs=self.runs, held=held, floor=self.floor, floors=self.floors
+        )
 
 
 def tier_part(

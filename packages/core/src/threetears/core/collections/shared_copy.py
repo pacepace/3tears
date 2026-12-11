@@ -8515,7 +8515,10 @@ class SharedCopyBackend:
         small = sorted(table for table in self._pieced if table in rules and rules[table].run_column is None)
         if not small:
             return rules
-        tiered = declared.rules(dict.fromkeys(small, declared.floor), held=self._rules)
+        # each at its own floor (``PartDeclaration.floors``) where it declares one: sized at it, it is tiered
+        tiered = declared.rules(
+            {table: declared.floors.get(table, declared.floor) for table in small}, held=self._rules
+        )
         return frozen({**rules, **{table: tiered[table] for table in small}}.items())
 
     async def _regrown(self) -> frozenset[str]:

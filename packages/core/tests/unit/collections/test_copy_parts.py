@@ -19,6 +19,7 @@ from threetears.core.collections.copy_parts import (
     WHOLE_PART,
     DeclaredTable,
     Locator,
+    PartDeclaration,
     PartRule,
     part_rules,
     parts_of_keys,
@@ -148,6 +149,22 @@ class TestRuns:
         small = part_rules(table, {"runs": TIER_FLOOR_BYTES - 1}, runs=runs)["runs"]
         assert small == PartRule("runs", _SCOPED_KEY, scope_column="state")
         assert part_rules(table, runs=runs)["runs"] == small
+
+    def test_a_per_run_table_declaring_its_own_floor_is_tiered_at_it(self) -> None:
+        """Flips if a per-run table declaring a floor of its own (``PartDeclaration.floors``) is cut by the copy's
+        floor: a small table a change appends a run to is tiered at every size at 0 (Pace, 2026-12-11), and every
+        other per-run table keeps the copy's floor."""
+        table = [_followed("runs", _SCOPED_KEY), _followed("other", _SCOPED_KEY)]
+        runs = {"runs": "candidate_id", "other": "candidate_id"}
+        declared = PartDeclaration(tuple(table), runs=runs, floors={"runs": 0})
+        rules = declared.rules({"runs": 1, "other": 1})
+        assert rules["runs"] == PartRule("runs", _SCOPED_KEY, scope_column="state", run_column="candidate_id")
+        assert rules["other"] == PartRule("other", _SCOPED_KEY, scope_column="state")
+        assert declared.rules()["runs"].run_column == "candidate_id"
+        with pytest.raises(ValueError, match="per-run table"):
+            part_rules(table, runs={"runs": "candidate_id"}, floors={"other": 0})
+        with pytest.raises(ValueError, match="0 or more"):
+            part_rules(table, runs=runs, floors={"runs": -1})
 
     def test_a_tiered_table_stays_tiered_down_to_half_the_floor(self) -> None:
         table = [_followed("runs", _SCOPED_KEY)]
