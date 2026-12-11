@@ -1971,6 +1971,36 @@ async def test_a_capped_regrade_holds_its_criterion_to_its_ceiling_and_loses_it_
     assert stored.claim_fingerprints == {_CRITERION: today}
 
 
+@dataclass
+class _FakePricedOnceRefreshedJudge(_FakeClaimsJudge):
+    """A judge that prices a call only in a task that brought its prices up to date, as the shipped model's catalogue
+    read belongs to the task that made it."""
+
+    refreshed_in: set[asyncio.Task[Any] | None] = field(default_factory=set)
+
+    async def refresh_prices(self) -> None:
+        self.refreshed_in.add(asyncio.current_task())
+
+    def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
+        if asyncio.current_task() not in self.refreshed_in:
+            return None
+        return super().price_ceiling(system=system, user=user, response_format=response_format)
+
+
+async def test_a_held_regrade_brings_its_judges_prices_up_to_date_before_its_first_call() -> None:
+    """Under a hold each call is priced against its criterion's ceiling; a client nobody refreshed in the task making
+    the calls prices nothing, which would lose every criterion as hold_exceeded with nothing wrong."""
+    again = _FakePricedOnceRefreshedJudge(usd_per_call=0.01)
+    host, earlier, _, today = await _ground_lost_earlier(again)
+
+    stored = await rejudge_result(host, earlier.id, "u", claims_definition="current", claim_holds={_CRITERION: 1.0})
+
+    assert stored.claim_failures == {}
+    assert again.asked == ["claim_listing", "claim_truth", "claim_ground"]
+    assert stored.claim_tallies[_CRITERION].ground_loss is None
+    assert stored.claim_fingerprints == {_CRITERION: today}
+
+
 @pytest.mark.parametrize(
     ("usd_per_call", "cap", "refusal"),
     [

@@ -34,7 +34,7 @@ from threetears.evals.kernel.result_condition import ResultOutcome, classify_res
 from threetears.evals.kernel.scoring import summarize_completeness
 from threetears.evals.kernel.storage import LeaseStore, NonTerminalRunScan
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
-from threetears.evals.kernel.capped_completion import call_ceiling
+from threetears.evals.kernel.capped_completion import call_ceiling, refresh_prices
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.grading import GradedCriterion, finish_web_step, grade_or_loss
@@ -452,6 +452,11 @@ async def rejudge_result(
             updated = apply_rejudge(result, inputs.template, outcomes, judge_model=inputs.judge_model)
         trace = None
         if claim_inputs is not None:
+            if current and claim_holds is not None:
+                # Each call is held to its criterion's ceiling, priced on this service's client: brought up to date
+                # here, in the task that makes the calls, as the judge phase does before it prices a criterion. A
+                # client whose catalogue was never read prices nothing, and every criterion would be lost unpriced.
+                await refresh_prices(judge_service.default_client())
             billing = _BilledClaimsClient(
                 judge_service.default_client(),
                 web=None if current else web_search,
