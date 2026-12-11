@@ -471,3 +471,11 @@ fixes (`MYPY_CACHE_DIR` on container disk per worktree, a new worktree's cache s
 ext4) and the correction that mypy 2.4's cache is sqlite; #1283 is "later, if wanted", only paired with a persistent
 incremental cache on the runners; (2) after `.14` ships, this line measures the same probe in the main checkout, in a
 worktree and on files copied to container disk, and the measurement decides #1283.
+
+**2026-12-11 (claims: .14 boundary).** After the cumulative review and its fixes (verify-resolutions clean, suite 68799
+passed), the owner said "yes" to merging `evals/claims-unresolved` into `evals/main` and cutting `.14`, and "yes to all
+three" on the fix round's design calls: (1) a re-graded cell's web readings, resting on stored searches, pool apart
+from live-searched cells (`web_stored`, fingerprint marked `+stored-web`); (2) a criterion lost during a re-grade under
+today's definition keeps today's fingerprint and is taken by the next re-grade, its ground or web step included, except
+`evidence_over_cap`, a pending trace, `documents_undeclared` and `unresolved_over_ceiling`; (3) replaced grades count
+against `CLAIM_TRACE_BYTES`, refused before any spend when they would not fit, never trimmed.
