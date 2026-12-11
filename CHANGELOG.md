@@ -53,9 +53,15 @@ relate, and that the words the grader names stand in the cited text under Unicod
 Unicode whitespace, every quotation mark and every dash to one). No pronoun list, number-word table or other
 language rule lives in code: a value written otherwise than the sentence writes it ("1979" for "nineteen
 seventy-nine"), or in the claim's own wording, is asked again, the repair naming the words and showing the sentence.
+The words must start and end on Unicode's default word boundaries (UAX #29, through `regex`, now a direct dependency
+of `3tears-evals`): "79" does not stand in "1979", "5 million" not in "$1.5 million", "he" not in "she", while "Ann
+Lee" stands in "Ann Lee's" and "d'Ann Lee", and a Han word inside a longer run of ideographs is found. The extractor's
+excerpts are held to the same edges. Each citation stores the grader's value and subject words and where each stands
+in the cited text.
 Sentences end at Unicode's sentence terminals (`。` and `！` included) and at line breaks. The same citation repeated,
-or an id named twice, is one citation; a reply's answer to a claim not asked is left out, and an asked claim it leaves
-unanswered is asked again alone, never the whole reply. The truth step, its re-ask and repairs, the ground step and
+or an id named twice, is one citation; a reply's answer to a claim not asked, beside an answer to every claim asked,
+is left out and the reply used, while a reply leaving an asked claim out is asked again in full, as before, since its
+numbering may have slipped. The truth step, its re-ask and repairs, the ground step and
 the web step all cite this way. The extractor finds an excerpt in its segment under the same folding with spaces
 dropped, so a space more or less never costs it a repair. The verifier's, the extractor's and the web step's
 identities move again.
@@ -64,7 +70,14 @@ identities move again.
 `subject_text` and `linking` (core minor 15.28, each optional and left out while unset). A citation by ids stores no
 `quote`; a web check's record still stores its `quote` and `value_span`, cut from the cited text to at most 300
 characters, so a reader of quotes still finds the value. A grade stored before keeps its quotes and reads as it did.
-A host that renders a citation reads `text`, and `subject_text` beside it where a subject id is set.
+A host that renders a citation reads `text`, and `subject_text` beside it where a subject id is set. Each also
+stores the grader's words and where they stand: `value_words` and `value_at`, `subject_words` and `subject_at`
+(in `subject_text` where a subject id is set), and `linking_at`.
+
+**Hosts, the web step's price:** a claims criterion that checks on the web is priced for each window's sentences
+shown one per line under an id. Its ceiling's windows part grows about 2.5 times (from about 3.7 before the ids'
+width was bounded by what a check can show), on every web criterion, so under a tight run cap more criteria are set
+aside as `cost_cap`. Raise the cap, or narrow `WebBudget.page_chars`, to keep the same number running.
 
 ### evals: the analyst's headline is the reader's most important takeaway
 

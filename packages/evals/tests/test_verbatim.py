@@ -12,13 +12,12 @@ An excerpt is found with every space dropped, and is still one unbroken stretch.
 
 from __future__ import annotations
 
-import sys
 import unicodedata
 from dataclasses import replace
 
 import pytest
 
-from threetears.evals.kernel.claims.verbatim import QUOTATION_MARKS, VERBATIM_FOLD, excerpt_span, verbatim_span
+from threetears.evals.kernel.claims.verbatim import VERBATIM_FOLD, excerpt_span, verbatim_span
 
 
 def _slice(needle: str, haystack: str) -> str | None:
@@ -190,17 +189,17 @@ def test_an_ellipsis_the_text_holds_is_found_like_any_other_character(
 
 #: The fold's identity on this build's classes and Unicode database, produced by ``VerbatimFold.identity`` itself. It
 #: moves with an edited class or a Python whose Unicode data differs: that is a new definition, written here on purpose.
-_PINNED_FOLD = "verbatim-fold-v3:0b58e64f7e25"
+_PINNED_FOLD = "verbatim-fold-v4:1fda98fafd76"
 
 
 def test_the_folds_identity_is_pinned_and_moves_with_each_class_and_the_revision() -> None:
     assert VERBATIM_FOLD.identity == _PINNED_FOLD, f"pinned at Unicode {unicodedata.unidata_version}"
     moved = {
         replace(VERBATIM_FOLD, quote_categories=frozenset({"Pi"})).identity,
-        replace(VERBATIM_FOLD, quotation_marks=VERBATIM_FOLD.quotation_marks - {"'"}).identity,
+        replace(VERBATIM_FOLD, quotation_property="Dash").identity,
         replace(VERBATIM_FOLD, dash_categories=frozenset()).identity,
         replace(VERBATIM_FOLD, removed_categories=frozenset({"Cf", "Mn"})).identity,
-        replace(VERBATIM_FOLD, revision="verbatim-fold-v4").identity,
+        replace(VERBATIM_FOLD, revision="verbatim-fold-v5").identity,
     }
     assert VERBATIM_FOLD.identity not in moved
     assert len(moved) == 5
@@ -213,12 +212,46 @@ def test_a_changed_class_changes_what_matches() -> None:
     assert kept.span("cooperative", "a co\u00adoperative") is None
 
 
-def test_the_quotation_marks_are_unicodes_quotation_mark_property() -> None:
-    """The fold's quotation marks are Unicode's own class, never a list made for one language."""
-    regex = pytest.importorskip("regex")
-    found = {chr(code) for code in range(sys.maxunicode + 1) if regex.match(r"\p{Quotation_Mark}", chr(code))}
+@pytest.mark.parametrize(
+    ("needle", "haystack", "original"),
+    [
+        pytest.param("Ann Lee", "It is Ann Lee's book.", "Ann Lee", id="apostrophe-after"),
+        pytest.param("Ann Lee", "le livre d\u2019Ann Lee parut", "Ann Lee", id="elided-before"),
+        pytest.param("東京", "東京都に住む", "東京", id="han-inside-a-longer-run"),
+        pytest.param("北京", "我住在北京市", "北京", id="chinese-han-inside-a-longer-run"),
+        pytest.param("アン・リー", "アン・リーは1979年に入社した", "アン・リー", id="katakana-run"),
+        pytest.param("1.5 million", "It cost $1.5 million.", "1.5 million", id="a-whole-number"),
+    ],
+)
+def test_a_needle_starting_and_ending_on_word_edges_is_found(needle: str, haystack: str, original: str) -> None:
+    """Unicode's default word boundaries: an apostrophe between letters is an edge, since the fold makes it a
+    quotation mark, and a run of Han ideographs breaks between every two."""
+    span = verbatim_span(needle, haystack)
 
-    assert found == QUOTATION_MARKS
+    assert span is not None and haystack[span[0] : span[1]] == original
+
+
+@pytest.mark.parametrize(
+    ("needle", "haystack"),
+    [
+        pytest.param("3", "It won 13 awards.", id="a-digit-inside-a-number"),
+        pytest.param("1980", "a record of the 1980s", id="a-year-inside-a-decade"),
+        pytest.param("5 million", "It cost $1.5 million.", id="inside-a-decimal"),
+        pytest.param("79", "It opened in 1979.", id="the-end-of-a-year"),
+        pytest.param("legal", "The merger was illegal.", id="inside-a-word"),
+        pytest.param("Lee", "She moved to Leeds.", id="a-word's-start"),
+        pytest.param("he", "Then the band split.", id="inside-the"),
+        pytest.param("now here", "It led nowhere.", id="a-space-the-text-lacks"),
+    ],
+)
+def test_a_needle_inside_a_longer_word_or_number_is_not_found(needle: str, haystack: str) -> None:
+    """A separator inside a number joins it, so a part of a number is no number the text states."""
+    assert verbatim_span(needle, haystack) is None
+
+
+def test_an_excerpt_ends_on_its_segments_word_edges() -> None:
+    assert excerpt_span("legal", "The merger was illegal.") is None
+    assert excerpt_span("Lee moved", "Ann Lee moved to Leeds.") == (4, 13)
 
 
 @pytest.mark.parametrize(

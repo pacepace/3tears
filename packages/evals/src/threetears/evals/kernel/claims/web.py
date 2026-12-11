@@ -64,6 +64,7 @@ from threetears.evals.kernel.claims.verification import (
     WebGraded,
     anchors_of,
     check_ids,
+    cited_words,
     ids_check_definition,
     number_sentences,
     numbered_text,
@@ -487,10 +488,13 @@ class WebChecker:
         )
         # Each sentence or row of a window takes a line under its id. A sentence holds at least one character and,
         # but for a window's last, the break after it, so a page's windows hold at most one per two characters read
-        # and one more per window.
-        # The widest line's id: a ref as wide as any, and a place as wide as a page's characters (over by a little).
-        prefix = len(numbered_text(f"W{_WIDEST_REF}.{budget.page_chars}", ".").encode("utf-8")) + 1
-        numbering = (budget.page_chars // 2 + per_page) * prefix
+        # and one more per window. Each line's id is no wider than the last window's ref and the last place a page
+        # can number, measured as numbered_text writes one (``[W12.1] .``: its place widened, its text and the
+        # newline before the next line counted in its stead).
+        places = budget.page_chars // 2 + per_page
+        line = numbered_text(f"W{pages * per_page}", ".")
+        prefix = len(line.encode("utf-8")) - len("1.") + len(str(places)) + 1
+        numbering = places * prefix
         windows = "x" * (pages * (4 * budget.page_chars + per_page * (len(heading.encode("utf-8")) + 2) + numbering))
         query = call_ceiling(
             self.client,
@@ -802,11 +806,7 @@ class WebChecker:
             quote=quote,
             subject_span=subject_span,
             value_span=value_span,
-            ids=cited.ids,
-            text=cited.text,
-            subject_id=cited.subject_id,
-            subject_text=cited.subject_text,
-            linking=cited.linking,
+            **cited_words(cited),
         )
         return record, call
 
@@ -967,7 +967,8 @@ def _quote_of(cited: CheckedIds) -> tuple[str, TextSpan | None, TextSpan]:
     ids reads. Its spans are offsets in that stretch; the subject's is None where it does not fit, or a subject id
     names it.
     """
-    text, subject, value = cited.text, cited.subject, cited.value
+    # A subject a subject id names stands in another sentence: the quote holds the value alone.
+    text, subject, value = cited.text, None if cited.subject_id else cited.subject, cited.value
     low, high = (
         (value.start, value.end) if subject is None else (min(subject.start, value.start), max(subject.end, value.end))
     )

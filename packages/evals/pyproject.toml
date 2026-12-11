@@ -27,6 +27,10 @@ dependencies = [
     # tests use them.
     "httpx>=0.27",
     "pydantic>=2.0",
+    # Claims grading reads Unicode's own classes where no stdlib module does: the default word boundaries (UAX #29)
+    # a grader's named words must start and end on, and the Sentence_Terminal and Quotation_Mark properties (owner
+    # ruling 2026-12-11). The floor is the release this was built and checked against.
+    "regex>=2026.9",
     # The SQLite store's statements are the family's shared keyed builders (`threetears.interfaces.keyed`): the one
     # 3tears package evals depends on, and it depends on nothing (owner ruling 2026-11-11).
     "3tears-interfaces>=0.97.0,<0.98.0",

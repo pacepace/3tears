@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -39,7 +38,6 @@ from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedC
 from threetears.evals.kernel.claims import verification as verification_module
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.verification import (
-    SENTENCE_TERMINALS,
     ClaimVerifier,
     Verification,
     WebGraded,
@@ -361,6 +359,25 @@ async def test_two_adjacent_ids_let_a_neighbours_value_pass_every_code_check_and
     assert len(client.calls) == 2, "no repair call"
     assert grade.claims[0].verdict == "supported", "a misbinding across two adjacent ids passes every code check"
     assert grade.claims[0].truth_citations[0].ids == ("S1.2", "S1.3")
+
+
+async def test_a_citation_stores_the_graders_words_and_where_each_stands_in_its_text() -> None:
+    """Which words of a two-sentence text the grader said carry the subject and the value is its judgement, and is
+    stored with the citation, each placed in the text code extracted."""
+    client = _FakeScriptedClient(
+        [
+            _batch(_answer(0, _cite(["S1.2", "S1.3"], subject="bound volume", value="1931"))),
+            _batch(_answer(1), _answer(2)),
+        ]
+    )
+
+    (citation,) = _grade(_CLAIMS, await _verify(client)).claims[0].truth_citations
+
+    assert (citation.subject_words, citation.value_words) == ("bound volume", "1931")
+    assert citation.text is not None and citation.subject_at is not None and citation.value_at is not None
+    assert citation.text[citation.subject_at.start : citation.subject_at.end] == "bound volume"
+    assert citation.text[citation.value_at.start : citation.value_at.end] == "1931"
+    assert citation.value_at.end < citation.subject_at.start, "the value stands in the first sentence, before it"
 
 
 async def test_the_one_joined_and_one_left_example_passes_on_two_ids_and_fails_on_the_first() -> None:
@@ -1719,7 +1736,7 @@ async def test_an_unusable_batch_reply_is_asked_again_in_full_naming_why_then_re
     first, second, third = client.calls
     assert "# Your last reply" not in first["user"]
     assert "No valid JSON object" in second["user"]
-    assert "it must answer claims [0] once each, and it answers none of them" in third["user"]
+    assert "it must answer claims [0] once each, and it leaves out claims [0]" in third["user"]
     (row,) = ledger.rows()
     assert row.call_count == 3
 
@@ -1948,14 +1965,6 @@ async def test_an_id_of_a_part_of_the_document_the_call_was_not_shown_is_asked_a
 # --- code checks language-neutral structure only --------------------------------------------------------------------
 
 
-def test_the_sentence_terminals_are_unicodes_sentence_terminal_property() -> None:
-    """The splitter's terminals are Unicode's own class, never a list made for one language."""
-    regex = pytest.importorskip("regex")
-    found = {chr(code) for code in range(sys.maxunicode + 1) if regex.match(r"\p{Sentence_Terminal}", chr(code))}
-
-    assert found == SENTENCE_TERMINALS
-
-
 def _one_claim(text: str) -> ExtractedClaim:
     return _claim((Segment(text=text, unit=0),), 0, text, text.rstrip("."))
 
@@ -2045,7 +2054,11 @@ async def test_a_subject_named_only_by_reference_is_cited_by_the_sentence_that_n
     assert len(client.calls) == 1, "no repair call"
     (citation,) = grade.claims[0].truth_citations
     assert (citation.subject_id, citation.linking) == (cited["subject_id"], cited["linking"])
-    assert citation.subject_text is not None and "Ann Lee" in citation.subject_text
+    assert citation.subject_text is not None and citation.text is not None
+    assert citation.subject_at is not None and citation.linking_at is not None and citation.value_at is not None
+    assert citation.subject_text[citation.subject_at.start : citation.subject_at.end] == "Ann Lee"
+    assert citation.text[citation.linking_at.start : citation.linking_at.end] == cited["linking"]
+    assert (citation.subject_words, citation.value_words) == ("Ann Lee", "1979")
     assert grade.claims[0].verdict == "supported"
 
 
@@ -2130,20 +2143,42 @@ async def test_an_answer_to_a_claim_not_asked_is_left_out_and_the_asked_ones_are
     assert [claim.verdict for claim in grade.claims] == ["contradicted", "supported", "unverifiable"]
 
 
-async def test_an_asked_claim_the_reply_leaves_unanswered_is_asked_again_alone() -> None:
+@pytest.mark.parametrize(
+    ("first", "failure"),
+    [
+        pytest.param(
+            _batch(_answer(1, _WRITTEN_BY_IDA_VENN), _answer(5)),
+            "it must answer claims [1, 2] once each, and it leaves out claims [2]",
+            id="an-asked-claim-left-out",
+        ),
+        pytest.param(
+            _batch(_answer(2, _WRITTEN_BY_IDA_VENN), _answer(3)),
+            "it must answer claims [1, 2] once each, and it leaves out claims [1]",
+            id="numbered-off-by-one",
+        ),
+        pytest.param(
+            _batch(_answer(1, _WRITTEN_BY_IDA_VENN), _answer(1), _answer(2)),
+            "it must answer claims [1, 2] once each, and it answers claims [1] more than once",
+            id="an-asked-claim-answered-twice",
+        ),
+    ],
+)
+async def test_a_reply_that_leaves_an_asked_claim_out_is_asked_again_in_full(first: _Reply, failure: str) -> None:
+    """A reply missing an asked claim may be numbered off by one, so its answers would be read against their
+    neighbours' claims: it is asked again in full, naming why, and never used, though some of its numbers match."""
     client = _FakeScriptedClient(
         [
             _batch(_answer(0, _CONTRADICTED_BY_THE_BOUND_VOLUME)),
-            _batch(_answer(1, _WRITTEN_BY_IDA_VENN), _answer(5)),
-            _repair(),
+            first,
+            _batch(_answer(1, _WRITTEN_BY_IDA_VENN), _answer(2)),
         ]
     )
 
     grade = _grade(_CLAIMS, await _verify(client))
 
-    assert "the reply gave no answer for this claim" in client.calls[2]["user"]
-    assert "Claim 2" in client.calls[2]["user"] and "Claim 1," not in client.calls[2]["user"]
+    assert failure in client.calls[2]["user"] and "Answer again, in full." in client.calls[2]["user"]
     assert [claim.verdict for claim in grade.claims] == ["contradicted", "supported", "unverifiable"]
+    assert grade.claims[1].decided_by == 2, "the reply asked again in full decided it"
 
 
 # --- refusals and identity ------------------------------------------------------------------------------------------
@@ -2607,7 +2642,7 @@ async def test_the_price_ceiling_bounds_the_reask() -> None:
 #: attempts and fold. Produced by
 #: ``ClaimVerifier.identity`` itself; it moves with any change to them, and with the fold's tables or Unicode
 #: version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/verify|claimverify:3d768f2baef0"
+_PINNED_IDENTITY = "scripted/verify|claimverify:43b9b055abb4"
 
 
 @pytest.mark.parametrize(

@@ -600,7 +600,8 @@ CORE_SCHEMA_VERSION: int = 15
 #:   ``ClaimCitation.ids`` and ``WebCheckRecord.ids`` (default empty, at most two) with ``text`` (default None), the
 #:   text they hold as the evidence holds it; a subject named only by reference adds ``subject_id``,
 #:   ``subject_text`` and ``linking`` (default None), the sentence naming it and the words the grader says refer to
-#:   it. Each is left out while unset. A citation by ids stores no ``quote`` (optional before it); a web check still
+#:   it; ``value_words``, ``value_at``, ``subject_words``, ``subject_at`` and ``linking_at`` store the grader's words
+#:   and where each stands. Each is left out while unset. A citation by ids stores no ``quote`` (optional before it); a web check still
 #:   stores its ``quote`` and ``value_span``, cut from the text to at most CLAIM_QUOTE_CHARS, so an older build reads
 #:   where its value stands.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.

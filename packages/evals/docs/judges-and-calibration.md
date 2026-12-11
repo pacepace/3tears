@@ -1204,7 +1204,10 @@ it, and the words it relies on ("She"). Code checks only structure: that the ids
 they relate, and that the words named stand in the cited text, after Unicode-level folding (case, spacing, quotation
 marks and dashes). Whether the words mean what the claim says is the grader's judgement, stored with the citation,
 never code's, so a French or Japanese document is checked as an English one is. A value written otherwise than the
-sentence writes it ("1979" for "nineteen seventy-nine") is the grader not quoting, and is asked again.
+sentence writes it ("1979" for "nineteen seventy-nine") is the grader not quoting, and is asked again. The words must
+start and end on Unicode's word boundaries: "79" does not stand in "1979", nor "he" in "she", while "Ann Lee" stands in
+"Ann Lee's". Each citation stores the words the grader named and where they stand, so a reader can see what it relied
+on.
 
 A claim is unresolved when the grader's citation for it still fails its checks after its repairs, or the repair budget
 runs out before it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking

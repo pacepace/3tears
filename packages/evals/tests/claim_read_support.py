@@ -35,6 +35,22 @@ FINGERPRINT = "a" * 64
 _CATALOGUE = "The catalogue lists each pamphlet of the shelf by its number and its year."
 
 
+def _by_ids(ref: str, stance: Literal["supports", "contradicts"], at: str, text: str) -> ClaimCitation:
+    """A citation of one sentence by its id, as a verify call's grader answers, its subject and value the sentence's
+    whole text."""
+    whole = TextSpan(start=0, end=len(text))
+    return ClaimCitation(
+        ref=ref,
+        stance=stance,
+        ids=(at,),
+        text=text,
+        value_words=text,
+        value_at=whole,
+        subject_words=text,
+        subject_at=whole,
+    )
+
+
 def _sentence(cell: str, at: int) -> str:
     return f"Pamphlet {at} of shelf {cell} was printed in {1900 + at}."
 
@@ -92,15 +108,13 @@ def graded_cell(
             "decided_by": 0,
             "grounded": ground,
             # The shelf notes' first sentence, cited by its id, as a verify call's grader answers.
-            "ground_citations": (
-                (ClaimCitation(ref="S2", stance="supports", ids=("S2.1",), text=texts[0]),) if ground else ()
-            ),
+            "ground_citations": ((_by_ids("S2", "supports", "S2.1", texts[0]),) if ground else ()),
         }
         if verdict in ("supported", "contradicted"):
             stance: Literal["supports", "contradicts"] = "supports" if verdict == "supported" else "contradicts"
             fields.update(
                 graded_against="case",
-                truth_citations=(ClaimCitation(ref="S1", stance=stance, ids=("S1.1",), text=_CATALOGUE),),
+                truth_citations=(_by_ids("S1", stance, "S1.1", _CATALOGUE),),
             )
         elif verdict == "true_ungrounded":
             fields.update(graded_against="web", suspect=True, nominated_by="judge", web="checked")
@@ -118,6 +132,10 @@ def graded_cell(
                         value_span=TextSpan(start=len(text) - 5, end=len(text) - 1),
                         ids=("W1.1",),
                         text=text,
+                        value_words=text[len(text) - 5 : len(text) - 1],
+                        value_at=TextSpan(start=len(text) - 5, end=len(text) - 1),
+                        subject_words=text,
+                        subject_at=TextSpan(start=0, end=len(text)),
                     )
                 )
         claims.append(GradedClaim.model_validate(fields))

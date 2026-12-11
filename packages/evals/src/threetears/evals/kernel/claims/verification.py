@@ -19,29 +19,32 @@ across the documents, in their order, each document's best remaining tile per ro
 whole is recorded as truncated. Each step's selection is bounded on its own, so the documents a candidate fetched never
 take the case's share: truth reads the same case passages whatever an arm fetched, given the same claims.
 
-**Code checks only language-neutral structure.** The principle every citation check follows (owner, 2026-12-11):
-code checks that cited ids exist and were shown for the claim; how the ids relate (adjacent, same passage, earlier);
-and that the exact words the grader names stand in the cited text under Unicode-level normalization. Every linguistic
-judgement (that words state the claim's value, that a reference means its subject) is the grader's, stated in its
-reply and stored. No pronoun list, number-word table or other language rule lives in code, so a French or Japanese
-document passes the same checks as an English one.
+**Code checks only language-neutral structure.** The principle every citation check follows (owner, 2026-12-11): code
+checks that cited ids exist and were shown for the claim; how the ids relate (adjacent, same passage, earlier); and that
+the exact words the grader names stand in the cited text, starting and ending on its word edges, under Unicode-level
+normalization. Every linguistic judgement (that words state the claim's value, that a reference means its subject) is
+the grader's, stated in its reply and stored. No pronoun list, number-word table or other language rule lives in code,
+so a French or Japanese document passes the same checks as an English one.
 
-**A citation names sentence or row ids, and code reads their text.** Each passage's text, and each key fact's line
-as shown (``A key fact about <entity>: <fact>``), is split into its sentences or table rows, and each is shown on a
-line of its own under an id: ``S3.1``, ``S3.2``, ``K1.1``; a passage's document title is shown above them as ``S3.0``.
-A citation names one id, or two that follow each other in one passage or key fact, so a subject named in one sentence
-and its value stated in the next are cited together; never more
+**A citation names sentence or row ids, and code reads their text.** Each passage's text, and each key fact's line as
+shown (``A key fact about <entity>: <fact>``), is split into its sentences or table rows, and each is shown on a line of
+its own under an id: ``S3.1``, ``S3.2``, ``K1.1``; a passage's document title is shown above them as ``S3.0``. A
+citation names one id, or two that follow each other in one passage or key fact, so a subject named in one sentence and
+its value stated in the next are cited together; never more
 (:data:`~threetears.evals.schema.models.CLAIM_CITATION_IDS`), and never a title. Code extracts the cited text from the
 evidence, from the first id's start to the last id's end, so a citation cannot quote what the evidence does not hold,
-and a model's copying of it cannot fail one. Beside the ids the model names the words of that text that state the
-value at issue, and the words that name the claim's subject. Each must stand in the cited text under the verbatim fold
+and a model's copying of it cannot fail one. Beside the ids the model names the words of that text that state the value
+at issue, and the words that name the claim's subject. Each must stand in the cited text under the verbatim fold
 (:mod:`~threetears.evals.kernel.claims.verbatim`: NFKC, case folding, Unicode whitespace, every quotation mark to one
 and every dash to one), exactly as written there: a value written as a number where the text writes words, or
-translated, is no value the text holds, and is asked again naming that. A value the cited sentences do not state
-fails, however the model words its support. An id must be one shown for that claim: a passage or key fact another
-claim's re-ask lists is no evidence shown for it. The same ids cited again with the same stance are one citation, and
-an id named twice is named once: they state nothing new. What is stored is the ids and the evidence's own text, never
-the model's strings.
+translated, is no value the text holds, and is asked again naming that. A value whose characters the cited sentences do
+not hold fails, however the model words its support. Each must start and end on a word's edge (Unicode's default word
+boundaries, UAX #29): a value of ``79`` does not stand in ``1979``, nor ``5 million`` in ``$1.5 million``, nor linking
+words ``he`` in ``she``, while ``Ann Lee`` stands in ``Ann Lee's`` and ``d'Ann Lee``, and a Han word inside a longer run
+of ideographs is found, since Unicode breaks between them. An id must be one shown for that claim: a passage or key fact
+another claim's re-ask lists is no evidence shown for it. The same ids cited again with the same stance are one
+citation, and an id named twice is named once: they state nothing new. What is stored is the ids and the evidence's own
+text, never the model's strings.
 
 **A subject named only by reference is cited by the sentence that names it.** Where the sentence stating the value
 names the subject only by reference ("He joined in 1979", "Elle a rejoint le groupe en 1979"), the citation adds a
@@ -53,7 +56,7 @@ or not shown fails, as do linking words the cited text does not hold. The subjec
 linking words are stored beside the ids.
 
 **Where a sentence ends.** A sentence or row ends at a character of Unicode's Sentence_Terminal property
-(:data:`SENTENCE_TERMINALS`: ``.``, ``!``, ``?``, ``。``, ``؟``, ``।`` and the rest), with any closing brackets, final
+(:data:`SENTENCE_TERMINAL`: ``.``, ``!``, ``?``, ``。``, ``؟``, ``।`` and the rest), with any closing brackets, final
 quotes or quotation marks after it, before whitespace or the end; a wide terminal (``。``, ``！``) ends one before
 anything but another terminal, since the scripts that use it set no space after it; and a line ends one, so a table's
 rows are one id each. For ``.``, ``!`` and ``?`` alone, shapes that mark an abbreviation or a mark inside a sentence
@@ -108,10 +111,10 @@ A restatement is not asked again: it rides in its original's batch, shown beside
 citations, suspicion and verdict, since it states the same fact. Session claims are about the output itself and are
 never verified here; their finding is None.
 
-**Repair, not refusal.** A reply that will not parse, or answers none of the claims asked, is asked again in full,
-naming why, up to three times, then fails (``unreadable``). A reply is otherwise read by its structure: an answer to a
-claim not asked is left out, one given twice alike is one, and a claim it leaves unanswered, or answers twice
-differently, is asked again alone, as a failing answer is. A claim whose answer fails a check (an id of no sentence
+**Repair, not refusal.** A reply that will not parse, leaves out a claim asked, or answers one twice, is asked again
+in full, naming why, up to three times, then fails (``unreadable``): a reply missing a claim may be numbered off by
+one, and its answers would be read against their neighbours' claims. An answer to a claim not asked, beside an answer
+to every claim asked, is left out, and the reply is used. A claim whose answer fails a check (an id of no sentence
 shown for it, more than two ids or two that do not follow each other, a missing subject or value or one that does not
 stand in the cited text, a piece of evidence cited twice, a suspect claim that cites evidence) is asked again alone,
 with its failure named, within the repair budget: its rounds, and the most items one cell may ask again, which each step
@@ -221,6 +224,8 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+
+import regex
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -237,7 +242,7 @@ from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call, echo_chars, filler
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
-from threetears.evals.kernel.claims.verbatim import QUOTATION_MARKS, VERBATIM_FOLD, verbatim_span
+from threetears.evals.kernel.claims.verbatim import QUOTATION_MARK, VERBATIM_FOLD, unicode_property, verbatim_span
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel
@@ -496,113 +501,21 @@ _REPAIR_TEMPLATE: Final = (
     "# Evidence\n\n{evidence}\n\n# The claim\n\n{claim}\n\n# Your answer\n\n{answer}\n\n# What is wrong\n\n{failure}"
 )
 
-#: Unicode's Sentence_Terminal property (PropList.txt), as code point ranges: the marks that may end a sentence in
-#: any script (``.``, ``!``, ``?``, ``。``, ``！``, ``？``, ``؟``, ``।`` and the rest). ``tests/test_claim_verification.py``
-#: holds it to the property as the ``regex`` package reads it.
-SENTENCE_TERMINALS: Final[frozenset[str]] = frozenset(
-    chr(code)
-    for start, end in (
-        (0x0021, 0x0021),
-        (0x002E, 0x002E),
-        (0x003F, 0x003F),
-        (0x0589, 0x0589),
-        (0x061D, 0x061F),
-        (0x06D4, 0x06D4),
-        (0x0700, 0x0702),
-        (0x07F9, 0x07F9),
-        (0x0837, 0x0837),
-        (0x0839, 0x0839),
-        (0x083D, 0x083E),
-        (0x0964, 0x0965),
-        (0x104A, 0x104B),
-        (0x1362, 0x1362),
-        (0x1367, 0x1368),
-        (0x166E, 0x166E),
-        (0x1735, 0x1736),
-        (0x17D4, 0x17D5),
-        (0x1803, 0x1803),
-        (0x1809, 0x1809),
-        (0x1944, 0x1945),
-        (0x1AA8, 0x1AAB),
-        (0x1B4E, 0x1B4F),
-        (0x1B5A, 0x1B5B),
-        (0x1B5E, 0x1B5F),
-        (0x1B7D, 0x1B7F),
-        (0x1C3B, 0x1C3C),
-        (0x1C7E, 0x1C7F),
-        (0x2024, 0x2024),
-        (0x203C, 0x203D),
-        (0x2047, 0x2049),
-        (0x2CF9, 0x2CFB),
-        (0x2E2E, 0x2E2E),
-        (0x2E3C, 0x2E3C),
-        (0x2E53, 0x2E54),
-        (0x2E60, 0x2E61),
-        (0x3002, 0x3002),
-        (0xA4FF, 0xA4FF),
-        (0xA60E, 0xA60F),
-        (0xA6F3, 0xA6F3),
-        (0xA6F7, 0xA6F7),
-        (0xA876, 0xA877),
-        (0xA8CE, 0xA8CF),
-        (0xA92F, 0xA92F),
-        (0xA9C8, 0xA9C9),
-        (0xAA5D, 0xAA5F),
-        (0xAAF0, 0xAAF1),
-        (0xABEB, 0xABEB),
-        (0xFE12, 0xFE12),
-        (0xFE15, 0xFE16),
-        (0xFE52, 0xFE52),
-        (0xFE56, 0xFE57),
-        (0xFF01, 0xFF01),
-        (0xFF0E, 0xFF0E),
-        (0xFF1F, 0xFF1F),
-        (0xFF61, 0xFF61),
-        (0x10A56, 0x10A57),
-        (0x10F55, 0x10F59),
-        (0x10F86, 0x10F89),
-        (0x11047, 0x11048),
-        (0x110BE, 0x110C1),
-        (0x11141, 0x11143),
-        (0x111C5, 0x111C6),
-        (0x111CD, 0x111CD),
-        (0x111DE, 0x111DF),
-        (0x11238, 0x11239),
-        (0x1123B, 0x1123C),
-        (0x112A9, 0x112A9),
-        (0x113D4, 0x113D5),
-        (0x1144B, 0x1144C),
-        (0x115C2, 0x115C3),
-        (0x115C9, 0x115D7),
-        (0x11641, 0x11642),
-        (0x1173C, 0x1173E),
-        (0x11944, 0x11944),
-        (0x11946, 0x11946),
-        (0x11A42, 0x11A43),
-        (0x11A9B, 0x11A9C),
-        (0x11C41, 0x11C42),
-        (0x11EF7, 0x11EF8),
-        (0x11F43, 0x11F44),
-        (0x16A6E, 0x16A6F),
-        (0x16AF5, 0x16AF5),
-        (0x16B37, 0x16B38),
-        (0x16B44, 0x16B44),
-        (0x16D6E, 0x16D6F),
-        (0x16E98, 0x16E98),
-        (0x1BC9F, 0x1BC9F),
-        (0x1DA88, 0x1DA88),
-    )
-    for code in range(start, end + 1)
-)
+#: A character of Unicode's Sentence_Terminal property, as the ``regex`` package reads it: the marks that may end a
+#: sentence in any script (``.``, ``!``, ``?``, ``。``, ``！``, ``？``, ``؟``, ``।`` and the rest).
+SENTENCE_TERMINAL: Final = regex.compile(r"\p{Sentence_Terminal}")
 
 #: The characters Python and Unicode end a line at: each ends a sentence or table row.
 _LINE_BREAKS: Final[frozenset[str]] = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+#: A place that may end a sentence: a terminal, or a line break.
+_ENDING: Final = regex.compile(r"\p{Sentence_Terminal}|[" + "".join(sorted(_LINE_BREAKS)) + "]")
 
 #: The terminals the abbreviation shapes of :func:`_ends_no_sentence` are read after.
 _ABBREVIATING: Final[frozenset[str]] = frozenset(".!?")
 
 #: The general categories of what may close a sentence after its terminal: closing brackets and final quotes, beside
-#: Unicode's quotation marks (:data:`~threetears.evals.kernel.claims.verbatim.QUOTATION_MARKS`).
+#: Unicode's quotation marks (:data:`~threetears.evals.kernel.claims.verbatim.QUOTATION_MARK`).
 _CLOSING_CATEGORIES: Final[frozenset[str]] = frozenset({"Pe", "Pf"})
 
 #: The token a full stop follows: the letters, and full stops between them, up to it.
@@ -673,9 +586,9 @@ _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
         ),
         "correction": "{failure}; and the last correction could not be used: {why}",
         "shape": "it is not the shape the response format states ({problems})",
-        "answers": "it must answer claims {asked} once each, and it answers none of them",
-        "unanswered": "the reply gave no answer for this claim; answer for it",
-        "answered_twice": "the reply answered this claim more than once, differently; answer for it once",
+        "answers": "it must answer claims {asked} once each, and it {problems}",
+        "missing": "leaves out claims {missing}",
+        "answered_twice": "answers claims {twice} more than once",
     }
 )
 
@@ -1781,7 +1694,7 @@ class ClaimVerifier:
         for batch in batches:
             answers, call = await self._ask_batch(step, batch, cell, shown[step], calls, ledger)
             for position, answer in answers.items():
-                checked[(step, position)] = _read_item(self._check, step, answer, call, shown[step])
+                checked[(step, position)] = self._check(answer, call, shown[step], reply=_item_reply(step, answer))
         return await self._repair(step, checked, cell, calls, ledger)
 
     async def _reask(
@@ -1858,7 +1771,10 @@ class ClaimVerifier:
             calls=calls,
             ledger=ledger,
         )
-        reasked = {item: _read_item(self._check, "truth", answers[item[1]], call, view) for item, view in views.items()}
+        reasked = {
+            item: self._check(answers[item[1]], call, view, reply=_item_reply("truth", answers[item[1]]))
+            for item, view in views.items()
+        }
         await self._repair("truth", reasked, cell, calls, ledger, asked=asked, written_as="reask")
         for item, found in reasked.items():
             if found.citations:
@@ -1915,10 +1831,9 @@ class ClaimVerifier:
         shown: _Shown,
         calls: list[ClaimCall],
         ledger: RoleUsageLedger,
-    ) -> tuple[dict[int, _Answer | str], int]:
+    ) -> tuple[dict[int, _Answer], int]:
         """One batch's answers, by claim position, and the call that gave them, asked again in full, naming why,
-        while a finished reply will not parse or answers none of the claims asked. A claim it leaves unanswered, or
-        answers twice differently, carries that failure in place of its answer (:func:`_asked_answers`).
+        while a finished reply will not parse or does not answer each claim asked once (:func:`_asked_answers`).
 
         :raises ClaimGradingFailed: A reply was cut short, or none of the attempts' replies could be used.
         """
@@ -1940,12 +1855,12 @@ class ClaimVerifier:
         system: str,
         first: str,
         response_format: dict[str, Any],
-        read: Callable[[str], dict[int, _Answer | str]],
+        read: Callable[[str], dict[int, _Answer]],
         what: str,
         calls: list[ClaimCall],
         ledger: RoleUsageLedger,
         step: ClaimStep | None = None,
-    ) -> tuple[dict[int, _Answer | str], int]:
+    ) -> tuple[dict[int, _Answer], int]:
         """A call's answers, by claim position, and its place among the calls, asked again in full, naming why, while
         a finished reply will not be ``read``.
 
@@ -2163,10 +2078,10 @@ def _item_reply(step: _Step, answer: _Answer) -> str:
     return json.dumps(_answer_json(step, answer), ensure_ascii=False)
 
 
-def _read_batch(step: _Step, content: str, batch: tuple[int, ...]) -> dict[int, _Answer | str]:
+def _read_batch(step: _Step, content: str, batch: tuple[int, ...]) -> dict[int, _Answer]:
     """One batch reply's answers, by claim position (:func:`_asked_answers`).
 
-    :raises ValueError: The reply is not its step's shape, or answers none of the claims asked.
+    :raises ValueError: The reply is not its step's shape, or does not answer each claim asked once.
     """
     payload = extract_json(content)
     if step == "truth":
@@ -2182,11 +2097,11 @@ def _read_batch(step: _Step, content: str, batch: tuple[int, ...]) -> dict[int, 
     return _asked_answers(answers, batch)
 
 
-def _read_reask(content: str, asked: tuple[int, ...]) -> dict[int, _Answer | str]:
+def _read_reask(content: str, asked: tuple[int, ...]) -> dict[int, _Answer]:
     """The re-ask reply's answers, by claim position: each claim's citations, and no suspicion
     (:func:`_asked_answers`).
 
-    :raises ValueError: The reply is not the re-ask's shape, or answers none of the claims asked.
+    :raises ValueError: The reply is not the re-ask's shape, or does not answer each claim asked once.
     """
     answers = [
         (item.claim, _Answer(citations=item.citations, suspect=False))
@@ -2195,39 +2110,24 @@ def _read_reask(content: str, asked: tuple[int, ...]) -> dict[int, _Answer | str
     return _asked_answers(answers, asked)
 
 
-def _asked_answers(answers: Sequence[tuple[int, _Answer]], asked: tuple[int, ...]) -> dict[int, _Answer | str]:
-    """Each claim ``asked``, and its answer, read by structure alone: an answer to a claim not asked is left out, and
-    one given twice alike is one; a claim left unanswered, or answered twice differently, carries its failure in
-    place of an answer, so it alone is asked again.
+def _asked_answers(answers: Sequence[tuple[int, _Answer]], asked: tuple[int, ...]) -> dict[int, _Answer]:
+    """Each claim ``asked``, and its answer: a reply answering each once is used, an answer to a claim not asked left
+    out. A reply that leaves an asked claim out, or answers one twice, is refused whole: its numbering may have
+    slipped (a batch asking 3, 4 and 5 answered as 4, 5 and 6), and its answers would be read against their
+    neighbours' claims.
 
-    :raises ValueError: The reply answers none of the claims asked, so it is asked again in full.
+    :raises ValueError: It leaves an asked claim out, or answers one more than once.
     """
-    given: dict[int, list[_Answer]] = {}
-    for position, answer in answers:
-        if position in asked:
-            given.setdefault(position, []).append(answer)
-    if not given and asked:
-        raise ValueError(_FAULTS["answers"].format(asked=list(asked)))
-    read: dict[int, _Answer | str] = {}
-    for position in asked:
-        held = given.get(position, [])
-        if not held:
-            read[position] = _FAULTS["unanswered"]
-        elif any(answer != held[0] for answer in held[1:]):
-            read[position] = _FAULTS["answered_twice"]
-        else:
-            read[position] = held[0]
-    return read
-
-
-def _read_item(check: Callable[..., _Checked], step: _Step, item: _Answer | str, call: int, shown: _Shown) -> _Checked:
-    """One claim's item of a reply, checked; or, for a claim the reply did not answer once, its failure, which asks
-    it again alone, its answer citing nothing until then."""
-    if isinstance(item, str):
-        return _Checked(
-            answer=_Answer(citations=[], suspect=False), call=call, citations=(), fault=item, shown=shown, reply=""
-        )
-    return check(item, call, shown, reply=_item_reply(step, item))
+    named = [position for position, _ in answers if position in asked]
+    missing = sorted(set(asked) - set(named))
+    twice = sorted({position for position in named if named.count(position) > 1})
+    if missing or twice:
+        problems = [
+            *([_FAULTS["missing"].format(missing=missing)] if missing else []),
+            *([_FAULTS["answered_twice"].format(twice=twice)] if twice else []),
+        ]
+        raise ValueError(_FAULTS["answers"].format(asked=list(asked), problems="; ".join(problems)))
+    return {position: answer for position, answer in answers if position in asked}
 
 
 def _read_repair(step: _Step, content: str) -> _Answer:
@@ -2281,18 +2181,24 @@ def _cited_by_ids(cited: _Cited, shown: _Shown) -> tuple[ClaimCitation | None, s
     )
     if checked is None:
         return None, fault
-    return (
-        ClaimCitation(
-            ref=checked.ref,
-            stance=cited.stance,
-            ids=checked.ids,
-            text=checked.text,
-            subject_id=checked.subject_id,
-            subject_text=checked.subject_text,
-            linking=checked.linking,
-        ),
-        None,
-    )
+    return ClaimCitation(ref=checked.ref, stance=cited.stance, **cited_words(checked)), None
+
+
+def cited_words(checked: CheckedIds) -> dict[str, Any]:
+    """What a citation by ids stores, on a claim citation and a web check alike: the ids and their text, the grader's
+    words and where each stands, and a subject by reference."""
+    return {
+        "ids": checked.ids,
+        "text": checked.text,
+        "value_words": checked.value_words,
+        "value_at": checked.value,
+        "subject_words": checked.subject_words,
+        "subject_at": checked.subject,
+        "subject_id": checked.subject_id,
+        "subject_text": checked.subject_text,
+        "linking": checked.linking,
+        "linking_at": checked.linking_at,
+    }
 
 
 @dataclass(frozen=True)
@@ -2302,21 +2208,28 @@ class CheckedIds:
     :ivar ref: The piece of evidence its ids number.
     :ivar ids: Its ids, in order, each once.
     :ivar text: The text they hold, from the first id's start to the last id's end, the evidence's own.
-    :ivar value: Where the words stating the value stand in :attr:`text`.
-    :ivar subject: Where the words naming the subject stand in :attr:`text`; None where a subject id names it.
+    :ivar value_words: The words the reply said state the value, as it gave them.
+    :ivar value: Where they stand in :attr:`text`.
+    :ivar subject_words: The words the reply said name the subject, as it gave them.
+    :ivar subject: Where they stand: in :attr:`subject_text` where a subject id names the subject, else in
+        :attr:`text`.
     :ivar subject_id: The title or earlier sentence that names the subject, where the reply gave one.
     :ivar subject_text: That sentence's own text; None with it.
     :ivar linking: The words of :attr:`text` the reply says refer to the subject, as it gave them; None with it.
+    :ivar linking_at: Where they stand in :attr:`text`; None with it.
     """
 
     ref: str
     ids: tuple[str, ...]
     text: str
+    value_words: str
     value: TextSpan
+    subject_words: str = ""
     subject: TextSpan | None = None
     subject_id: str | None = None
     subject_text: str | None = None
     linking: str | None = None
+    linking_at: TextSpan | None = None
 
 
 def check_ids(
@@ -2365,11 +2278,17 @@ def check_ids(
     if isinstance(where, str):
         return None, where
     cited = CheckedIds(
-        ref=first.ref, ids=tuple(f"{found.ref}.{found.index}" for found in located), text=text, value=where
+        ref=first.ref,
+        ids=tuple(f"{found.ref}.{found.index}" for found in located),
+        text=text,
+        value_words=str(value),
+        value=where,
     )
     if subject_id is None or not subject_id.strip():
         found = _words_in("subject", subject, text, named)
-        return (None, found) if isinstance(found, str) else (replace(cited, subject=found), None)
+        if isinstance(found, str):
+            return None, found
+        return replace(cited, subject_words=str(subject), subject=found), None
     return _subject_by_reference(cited, subject, subject_id.strip(), linking, sentences, first.index)
 
 
@@ -2399,7 +2318,18 @@ def _subject_by_reference(
     link = _words_in("linking words", linking, cited.text, named)
     if isinstance(link, str):
         return None, link
-    return replace(cited, subject_id=subject_id, subject_text=held.text, linking=linking), None
+    return (
+        replace(
+            cited,
+            subject_words=str(subject),
+            subject=found,
+            subject_id=subject_id,
+            subject_text=held.text,
+            linking=linking,
+            linking_at=link,
+        ),
+        None,
+    )
 
 
 def _words_in(what: str, words: str | None, text: str, ids: str) -> TextSpan | str:
@@ -2455,23 +2385,24 @@ def _sentence_ends(text: str) -> Iterator[tuple[int, int]]:
     past it; or a sentence terminal at ``at``, ``after`` past the closing brackets and quotes after it, where
     whitespace or the end follows, or, for a wide terminal (``。``), anything but another terminal. Unicode's classes
     alone decide it."""
-    at = 0
-    while at < len(text):
-        character = text[at]
-        if character in _LINE_BREAKS:
-            yield at, at + 1
-        elif character in SENTENCE_TERMINALS:
-            after = at + 1
-            while after < len(text) and (
-                unicodedata.category(text[after]) in _CLOSING_CATEGORIES or text[after] in QUOTATION_MARKS
-            ):
-                after += 1
-            wide = unicodedata.east_asian_width(character) in ("W", "F")
-            if after == len(text) or text[after].isspace() or (wide and text[after] not in SENTENCE_TERMINALS):
-                yield at, after
-            at = after
+    read = 0
+    for found in _ENDING.finditer(text):
+        at = found.start()
+        if at < read:
             continue
-        at += 1
+        if text[at] in _LINE_BREAKS:
+            read = at + 1
+            yield at, read
+            continue
+        after = at + 1
+        while after < len(text) and (
+            unicodedata.category(text[after]) in _CLOSING_CATEGORIES or QUOTATION_MARK.match(text[after])
+        ):
+            after += 1
+        wide = unicodedata.east_asian_width(text[at]) in ("W", "F")
+        if after == len(text) or text[after].isspace() or (wide and not SENTENCE_TERMINAL.match(text[after])):
+            yield at, after
+        read = after
 
 
 def _sentences(text: str) -> tuple[tuple[int, int], ...]:
@@ -2544,7 +2475,7 @@ def _sentence_break_definition() -> list[Any]:
     """The sentence-break rule as an identity reads it: its revision in words, and the patterns and length it uses."""
     return [
         _SENTENCE_RULE,
-        sorted(SENTENCE_TERMINALS),
+        unicode_property("Sentence_Terminal"),
         sorted(_LINE_BREAKS),
         sorted(_CLOSING_CATEGORIES),
         VERBATIM_FOLD.identity,

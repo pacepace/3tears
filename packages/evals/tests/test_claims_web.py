@@ -1614,3 +1614,95 @@ async def test_a_rejudge_grades_the_other_lost_criterion_and_names_the_one_lost_
     assert set(rejudged.claim_tallies) == {_CRITERION}
     (rescore,) = rejudged.claim_rescores
     assert (rescore.criteria, rescore.skipped) == ([_CRITERION], {other: "evidence_over_cap"})
+
+
+# =============================================================================
+# A web check cites by ids, and its record keeps a quote a build reading no ids reads
+# =============================================================================
+
+#: One window wide enough for a sentence past the quote cap.
+_ONE_WINDOW = WebBudget(
+    max_queries_per_claim=1, max_checked_per_cell=1, results_per_query=1, page_chars=2000, window_chars=1000
+)
+
+#: A sentence of more than 300 characters, its subject at its start and its value near its end.
+_LONG_SENTENCE = (
+    "The Lantern Almanac, "
+    + "which the reading room keeps in a glass case beside the stairs, " * 6
+    + "was first printed in 1921 by Harrow Press."
+)
+
+
+async def test_a_web_record_over_a_long_sentence_quotes_the_stretch_holding_the_value() -> None:
+    """The record stores the whole sentence its id names, and, for a build that reads no ids, the stretch of at most
+    300 characters holding the value: the subject, too far from it to fit, is left out of that quote's spans."""
+    assert len(_LONG_SENTENCE) > 300
+    page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=_LONG_SENTENCE)
+    template = _template(_criterion(web=_ONE_WINDOW))
+
+    _, trace = await _cell(_FakeWebJudge(), _FakeWebSearch(pages=(page,)), template=template)
+
+    (record,) = trace.claim_grades[_CRITERION].web
+    assert (record.ids, record.text) == (("W1.1",), _LONG_SENTENCE)
+    assert record.quote is not None and len(record.quote) <= 300 and _LONG_SENTENCE.endswith(record.quote)
+    assert record.value_span is not None and record.quote[record.value_span.start : record.value_span.end] == "1921"
+    assert record.subject_span is None, "the subject stands more than 300 characters before the value"
+    assert record.value_at is not None and record.text[record.value_at.start : record.value_at.end] == "1921"
+    assert (record.subject_words, record.value_words) == ("The Lantern Almanac", "1921")
+
+
+async def test_a_web_check_naming_its_subject_by_reference_stores_it_on_the_record() -> None:
+    page = WebPage(
+        url=_PAGE.url,
+        title="The Lantern Almanac",
+        text="The Lantern Almanac is a pamphlet. It was first printed in 1921.",
+    )
+    verdict = _verdict(ids=["W1.2"], subject_id="W1.1", linking="It")
+
+    _, trace = await _cell(_FakeWebJudge(script={"claim_web_verdict": [verdict]}), _FakeWebSearch(pages=(page,)))
+
+    (record,) = trace.claim_grades[_CRITERION].web
+    assert (record.subject_id, record.subject_text, record.linking) == (
+        "W1.1",
+        "The Lantern Almanac is a pamphlet.",
+        "It",
+    )
+    assert record.quote == "It was first printed in 1921." and record.subject_span is None
+    assert record.linking_at is not None and record.text is not None
+    assert record.text[record.linking_at.start : record.linking_at.end] == "It"
+
+
+#: A decisive record by ids, every field a check stores.
+_BY_IDS: dict[str, Any] = {
+    **_RECORD.model_dump(),
+    "ids": ("W1.1",),
+    "text": "It was first printed in 1931.",
+    "value_words": "1931",
+    "value_at": {"start": 24, "end": 28},
+    "subject_words": "It",
+    "subject_at": {"start": 0, "end": 2},
+}
+
+
+@pytest.mark.parametrize(
+    ("fields", "refusal"),
+    [
+        pytest.param({"text": None}, "ids store the text they hold", id="ids-without-text"),
+        pytest.param({"quote": "printed in 1932"}, "its quote is a stretch of the text", id="quote-outside-the-text"),
+        pytest.param(
+            {"subject_id": "W1.0", "subject_text": "Almanac"},
+            "a subject id stores its sentence's text and the linking words",
+            id="subject-id-without-linking",
+        ),
+        pytest.param({"value_words": None}, "stores the grader's value and subject words", id="no-value-words"),
+        pytest.param(
+            {"outcome": "inconclusive", "deciding_url": None, "quote": None, "value_span": None},
+            "names no deciding page or quote",
+            id="inconclusive-with-ids",
+        ),
+    ],
+)
+def test_a_web_record_by_ids_holds_together(fields: dict[str, Any], refusal: str) -> None:
+    assert WebCheckRecord.model_validate(_BY_IDS).ids == ("W1.1",)
+    with pytest.raises(ValidationError, match=refusal):
+        WebCheckRecord.model_validate({**_BY_IDS, **fields})
