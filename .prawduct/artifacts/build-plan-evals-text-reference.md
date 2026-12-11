@@ -1,0 +1,115 @@
+---
+artifact: build-plan
+version: 1
+scope: evals-text-reference
+branch: evals/text-reference
+base: evals/main
+working-branches: []
+partition: "Chunks 01 and 02 sequential, one Opus builder in an isolated worktree reset to this branch's tip; the main session integrates on evals/text-reference, runs each chunk Critic, the full suite once and the boundary review, then merges into evals/main with the owner's go."
+last_validated: 2026-12-11
+---
+
+# Build plan: an evidence document carries the host's text map onto its source
+
+## Goals
+
+**Response taken:** Proceed, citing the owner's decision of 2026-12-11 on the text-reference record
+(`.prawduct/artifacts/decision-text-reference.md`, status decided: "Yes to all") and the owner's "yes to all" of
+2026-12-11 that starts this follow-up after `.14`. The shape is the record's "Draft shape of the host's map", revised
+with Discodon's critique (b5e69e30a); the open points below were put to Discodon on 2026-12-11.
+
+**Problem:** a candidate is often shown a text X that is not the document a source holds: a prefix cut, sentence
+excerpts joined by a gap marker, or a render of a raw JSON response. Since `.14`, 3tears stores X's SHA-256
+(`ClaimGrade.documents`) and each cited sentence id's code-point span into X. But nothing ties X to the document it came
+from, so a citation in X cannot reach a source's statements by code. The decided model says the host that cuts,
+excerpts or renders emits a **text map** from X onto its source Y, and 3tears accepts and stores it.
+
+**Success:**
+- An evidence document may carry `source`: a text map from its text X onto one or more source documents, each named
+  `doc_<sha256 of its exact UTF-8>`.
+- 3tears checks everything that can be checked without the sources, at construction, and refuses a map that fails,
+  naming the piece and the rule it broke.
+- The map is stored with the evidence, survives every round trip (trace, export, re-grade) byte-for-byte, and is read
+  back unchanged.
+- The map decides nothing: no claim grade, fingerprint, verifier identity, pooling key or evidence digest reads it. A
+  cell graded with and without a map grades the same.
+- A host that sends no map sees no change.
+
+**The shape (final unless Discodon's answer changes it):**
+- `EvidenceDocument.source` (optional, left out while None): `{document, pieces}`. `document` is the default source,
+  `doc_` + 64 lowercase hex.
+- Each piece has `at: [s, e)`, code points in X, and is exactly one of:
+  - a **span** (`from: [s, e)` in its source, `decoder`, and an optional per-piece `document` that overrides the
+    default);
+  - a **literal** (`literal`: host-written text);
+  - a **rule** (`rule`: a versioned joiner name).
+- Decoders are a closed, versioned set: `identity@1`, `json_string@1`, `json_literal@1`. An unknown decoder is refused.
+- Rules: OPEN, put to Discodon. Either 3tears holds a closed registry (`excerpt-gap@1` = `" <EXCERPT_GAP> "`, unknown
+  refused), or a rule piece carries its text with the name as a label. Settled before the builder starts.
+
+**What 3tears checks without the sources:**
+- The `at` ranges are contiguous and in order, and cover X exactly: the first starts at 0, each starts where the last
+  ended, and the last ends at `len(X)`.
+- No piece is empty.
+- A literal's text equals X[at], and a rule's text equals X[at].
+- `identity@1` and `json_literal@1`: the `from` length equals the `at` length.
+- `json_string@1`: the `from` length is at least the `at` length, since escapes only lengthen the source.
+- `from` is a valid range (0 <= s < e), and every document id is well formed.
+- A cap on pieces per map, sized from Discodon's largest expected render (asked), with a refusal naming the count.
+
+Whoever holds a source checks each span through its decoder. That is not 3tears' job and is out of scope.
+
+**Out of scope:**
+- The join's outcome record (waits on #3727, eval cells telling Hearsay).
+- A helper that maps a citation's span in X onto source pieces (offered to Discodon; added only if chunk 06 needs it).
+- Verifying spans against a source.
+- Any Hearsay call.
+
+**Decisions made in planning (mine, flagged for the boundary review):**
+- The map is provenance only and sits outside every identity, so a host can add or fix a map without moving a single
+  fingerprint or splitting a pool. It counts toward `CLAIM_TRACE_BYTES` like the rest of the evidence.
+- Core schema minor 15.29, additive. 15.28 shipped in `.14` (pinned by Discodon), so it is never reshaped (learning:
+  a minor a consumer pinned is shipped).
+- Refused at construction, never repaired: a malformed map is the host's defect, and silently dropping it would lose
+  the provenance the host meant to give.
+
+**Level:** Medium: a stored-shape addition with validation, no grading change.
+
+## Build Chunks
+
+### Chunk 01: the map is accepted, checked and stored
+
+- **Deliverables:**
+  - The map's models in the evals schema, beside `EvidenceDocument`, exported where `EvidenceDocument` is.
+  - `EvidenceDocument.source`.
+  - Validators for every check above.
+  - Core minor 15.29 in `schema/versioning.py`, with the MIGRATIONS 15.29 note and the CHANGELOG Unreleased entry
+    (Hosts: how to send a map, the checks, and that it decides nothing).
+  - Surface tiers (provisional) and `api/surface.json` regenerated.
+- **Tests:**
+  - Each check refuses its own failure, naming the piece: a gap, an overlap, out of order, short of `len(X)`, an empty
+    piece, a literal that differs from X, a decoder length rule broken, an unknown decoder, a malformed document id,
+    and past the cap.
+  - The draft example from the decision record passes.
+  - A code-point case: X with an emoji and a combining mark, so positions are code points, not UTF-16 or bytes.
+  - Round trip through JSON and through the trace store.
+  - A 15.28 reader keeps `source` under its newer-minor tolerance.
+- **Acceptance:** the decision record's example validates; every check has a refusing test; no existing test or golden
+  moves except the surface and core pins.
+
+### Chunk 02: the map travels and decides nothing
+
+- **Deliverables:**
+  - The map survives every path that carries evidence:
+    - the claim trace;
+    - `campaign_export`'s claim evidence;
+    - a re-grade under either definition (`regrade`, `result_regrade_claims`), which keeps the stored map;
+    - the held-out and writer-case exports, if they carry evidence.
+  - A test that a cell graded with and without a map yields identical grades, fingerprints, verifier identity and
+    pooling coordinates.
+  - The docs page on host evidence (where `EvidenceDocument` is documented) gains the map, with the record's example.
+- **Acceptance:**
+  - Every carrying path round-trips the map byte-for-byte.
+  - The decides-nothing test passes.
+  - The full unit suite runs once and is recorded.
+  - Boundary review (`cumulative`), then the owner's go to merge into `evals/main`.
