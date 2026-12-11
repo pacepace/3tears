@@ -248,8 +248,12 @@ def pdf_reader(
                 next_step="find the document another way",
             ) from exc
         total = parsed.page_count or 0
-        pages_read = int(parsed.metadata.get("pages_read") or total)
-        if total and pages_read < total:
+        # 0 pages read is an answer, not an absence: only a missing count means every page was read
+        stated = parsed.metadata.get("pages_read")
+        pages_read = total if stated is None else int(stated)
+        if total and pages_read == 0:
+            note = f"A PDF of {total} pages: none of its pages was read (this reader reads none)."
+        elif total and pages_read < total:
             note = (
                 f"A PDF of {total} pages: pages 1-{pages_read} were read, the most read from one PDF. "
                 "The rest was not read."

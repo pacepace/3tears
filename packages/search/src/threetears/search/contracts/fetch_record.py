@@ -86,7 +86,8 @@ class Converter(ContractModel):
 
     #: what made the text: ``trafilatura``, ``threetears.search.page_read.page_written``, a provider's id.
     name: str = Field(min_length=1)
-    #: its version. None only for a search provider's text: a provider states none, and none is invented.
+    #: its version. None only for a search provider's text (or a revalidation that reuses it): a provider states
+    #: none, and none is invented.
     version: str | None = Field(default=None, min_length=1)
     #: every option passed to it that changes its output; empty means its defaults at ``version``.
     settings: dict[str, JsonValue] = Field(default_factory=dict)
@@ -219,8 +220,11 @@ class FetchRecord(ContractModel):
             raise ValueError("text coverage and decoding need the converter that made the text")
         if self.coverage is not None and self.coverage.whole and self.body_complete is False:
             raise ValueError("text made from a body that was cut is not whole")
-        if self.converter is not None and self.converter.version is None and self.acquisition != "provider-supplied":
-            raise ValueError("only a search provider's text may name a converter with no version")
+        provider_text = "provider-supplied" in (self.acquisition, self.reused_acquisition)
+        if self.converter is not None and self.converter.version is None and not provider_text:
+            raise ValueError(
+                "only a search provider's text, or a revalidation of it, may name a converter with no version"
+            )
         if self.acquisition in _FETCHED:
             self._require_fetched(has_body=has_body)
         elif self.acquisition == "provider-supplied":

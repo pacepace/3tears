@@ -1522,14 +1522,14 @@ async def _follow_a_thin_page(
         unparsed = "its frames could not be looked for (the process reading them stopped)"
         if isinstance(read, _Read):
             return replace(read, notes=(*read.notes, f"The page is thin, and {unparsed}; this may be only its menu."))
-        return replace(read, reason=f"{read.reason}, and {unparsed}")
+        return _with_reason(read, f"{read.reason}, and {unparsed}")
     except POINTER_UNREADABLE as exc:  # the page's own read stands, and says its frames were not looked for
         contain(exc, log=_logger, what="a thin page's frames and pointers could not be parsed")
         # the exception's type, not its message: a message can quote the page
         unparsed = f"its frames could not be looked for (the HTML parser raised {type(exc).__name__})"
         if isinstance(read, _Read):
             return replace(read, notes=(*read.notes, f"The page is thin, and {unparsed}; this may be only its menu."))
-        return replace(read, reason=f"{read.reason}, and {unparsed}")
+        return _with_reason(read, f"{read.reason}, and {unparsed}")
     if pointed is None:
         return read
     # The address comes from the page's own markup, so it is made a plain URL before a sentence
@@ -1598,6 +1598,22 @@ async def _follow_a_thin_page(
         frame=target,
         earlier=(page_record, *framed.earlier),
     )
+
+
+def _with_reason(read: _Unread, reason: str) -> _Unread:
+    """The same unread carrier, its reason and its record's reason both now ``reason``.
+
+    :param read: the carrier that was not read
+    :ptype read: _Unread
+    :param reason: why, as it now reads
+    :ptype reason: str
+    :return: the carrier with the one reason in both places
+    :rtype: _Unread
+    """
+    records = read.records
+    if records:
+        records = (*records[:-1], records[-1].model_copy(update={"reason": reason}))
+    return replace(read, reason=reason, records=records)
 
 
 @dataclass(frozen=True, slots=True)

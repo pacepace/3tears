@@ -12,9 +12,9 @@ governed_by:
   - artifact: project-preferences
     dispositions:
       - "lockstep family versions; API growth ships in a MINOR → conforms: no version bump in this work (work PRs never bump; 0.97.0 is unreleased, latest tag v0.96.7)"
-      - "leading underscores are a stability contract (no public API only for a test) → conforms: every new public name has a production caller (extract, the Tavily adapter, agent-tools' PDF reader)"
+      - "leading underscores are a stability contract (no public API only for a test) → conforms: every new exported name has a production caller (extract, the Tavily adapter, agent-tools' PDF reader); the one method no production code reads yet, Decoding.declared, answers the issue's declared-or-detected question for consumers"
       - "a failure reaches the caller or is recorded (docs/exceptions.md) → conforms: no new broad handler; an inconsistent record raises at construction"
-      - "test fakes declare parity → conforms: the one new test double, test_fetch_record's _Renderer, declares parity-with HeavyFetcher"
+      - "test fakes declare parity → conforms: test_fetch_record's _Renderer declares parity-with HeavyFetcher; its _DyingWorkers, like the same-named double in test_extract_reads_the_web, is no Fake-named class"
       - "inner-loop verification on testament (owner 2026-11-22) → conforms: ./scripts/test.sh search / agent/tools"
 partition: "single session, no delegates: one package's contract and its one in-family reader"
 ---

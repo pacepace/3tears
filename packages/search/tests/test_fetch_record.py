@@ -46,6 +46,7 @@ from threetears.search.contracts import (
 )
 from threetears.search.contracts.transport import HeavyFetcher
 from threetears.search.extract import (
+    EXTRACTION_REASON_FACET,
     EXTRACTION_STATUS_FACET,
     CarrierReader,
     CarrierText,
@@ -536,6 +537,44 @@ async def test_a_revalidation_with_no_record_of_the_reused_fetch_invents_nothing
         None,
         None,
     )
+
+
+async def test_a_provider_s_text_a_host_holds_validators_for_revalidates_without_a_version() -> None:
+    """A provider names no version; a 304 that reuses its text carries that forward rather than refusing."""
+    provider = FetchRecord(
+        url=_PAGE, acquisition="provider-supplied", fetched_at=_AT, converter=Converter(name=TAVILY_PROVIDER)
+    )
+    held = _candidate().model_copy(
+        update={
+            "content": ContentSlot(text="held", origin="provider-response", etag='"p1"', fetch=provider),
+            "fetches": (provider,),
+        }
+    )
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(status_code=304, body=b"")})
+
+    result = await extract(held, transport=transport, revalidate=True)
+
+    record = _only(result)
+    assert (record.acquisition, record.reused_acquisition, record.fetched_at) == (
+        "revalidated",
+        "provider-supplied",
+        _AT,
+    )
+    assert record.converter == provider.converter
+    assert record.body_sha256 is None
+
+
+async def test_a_thin_page_whose_frame_scan_died_says_so_in_its_record_too() -> None:
+    page = b"<html><body><iframe src='/viewer/42.html'></iframe></body></html>"
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW, _PAGE: RecordedPage(body=page)})
+
+    result = await extract(
+        _candidate(), transport=transport, thin_page_chars=1000, workers=_DyingWorkers("page_pointer")
+    )
+
+    record = _only(result)
+    assert record.reason == result.facets[EXTRACTION_REASON_FACET]
+    assert record.reason is not None and record.reason.endswith("(the process reading them stopped)")
 
 
 async def test_an_error_page_leaves_its_body_and_its_reason() -> None:

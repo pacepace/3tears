@@ -391,6 +391,13 @@ class TestPdfs:
         assert (record.coverage.pages_read, record.coverage.pages_total, record.coverage.whole) == (2, 5, False)
 
     @pytest.mark.asyncio
+    async def test_a_pdf_of_which_no_page_was_read_says_none_was(self) -> None:
+        read = await pdf_reader(max_pages=0).read(_fixture("otter-survey.pdf"))
+
+        assert (read.whole, read.pages_read, read.pages_total) == (False, 0, 5)
+        assert read.notes[0] == "A PDF of 5 pages: none of its pages was read (this reader reads none)."
+
+    @pytest.mark.asyncio
     async def test_a_pdf_read_to_its_last_page_is_whole(self) -> None:
         read = await pdf_reader().read(_fixture("otter-survey.pdf"))
 

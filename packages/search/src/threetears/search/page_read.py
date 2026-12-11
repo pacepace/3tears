@@ -32,11 +32,12 @@ try:
     import trafilatura.metadata
 
     TRAFILATURA_INSTALLED = True
-    #: the installed trafilatura's version, for the record of what made a page's text.
-    TRAFILATURA_VERSION: str | None = version("trafilatura")
 except ImportError:  # NOSILENT: the extract extra is optional; extract() refuses with its name
     TRAFILATURA_INSTALLED = False
-    TRAFILATURA_VERSION = None
+
+#: the installed trafilatura's version, for the record of what made a page's text; read apart from the import, so
+#: missing package metadata raises as itself rather than reading as the extra not being installed.
+TRAFILATURA_VERSION: Final[str | None] = version("trafilatura") if TRAFILATURA_INSTALLED else None
 
 try:
     import charset_normalizer
