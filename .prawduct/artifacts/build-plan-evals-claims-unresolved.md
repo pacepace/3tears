@@ -47,10 +47,11 @@ French passes the same checks as one in English.
 - A truth-step repair failure is unchanged (it still costs the criterion).
 
 - The cause is fixed, not only absorbed: a citation names sentence or row ids that code numbers when it renders
-  evidence, and code extracts the cited text, so "quote not in passage as shown" cannot occur. The value check is
-  normalized in code (casefold, whitespace, quote and dash characters, numbers against number words). A citation may
-  span adjacent ids, so a subject named in one sentence and its value in the next can be cited together. No model
-  judges claim presence (ruling 2026-09-22).
+  evidence, and code extracts the cited text, so "quote not in passage as shown" cannot occur. Code checks
+  provenance only (each cited id exists, was shown for that claim, and belongs to evidence the step may cite); whether
+  the cited sentences support the claim is the grader's judgement, stored and measured by calibration (owner
+  2026-12-11, provenance only). SUPERSEDED 2026-12-11 (provenance only): a value check normalized in code and a
+  citation limited to adjacent ids.
 
 ## Late requirements
 
@@ -76,11 +77,11 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
 - One citation format for both steps: the truth step cites by id too. The rule "a citation names a value and its
   subject, in one sentence or row" is shared today, and two formats would be two checkers and two prompts to keep in
   step; a truth-step misquote also costs the whole criterion, which is worse than the ground step's loss.
-- A citation spans at most 2 adjacent ids (Discodon suggested 2-3). Strict first: every extra id widens what a
+- SUPERSEDED 2026-12-11 (provenance only: a citation may name any number of shown ids): a citation spans at most 2 adjacent ids (Discodon suggested 2-3). Strict first: every extra id widens what a
   misbound subject can pass; the stored failure texts show whether 2 is too tight.
 - SUPERSEDED 2026-12-11 (owner: code parses no language): number words in code. The grader names the value words
   as they stand in the text; code checks presence only.
-- A subject named only by reference: the grader cites the sentence that names it (earlier in the same passage, or the
+- SUPERSEDED 2026-12-11 (provenance only: no subject check in any form): a subject named only by reference: the grader cites the sentence that names it (earlier in the same passage, or the
   title) by id and quotes its linking words; code checks presence only (owner, 2026-12-11).
 - Chunk order: the backstop lands first, so its commit can measure the unresolved rate under the old format, before
   the format change.
@@ -121,7 +122,7 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
   against ids.
 - The stored citation keeps the ids and the extracted text (what a reader and the report quote), additive in the same
   core minor as Chunk 01.
-- The statistics simulations' grader stand-in (`tests/claim_read_support.py` and its kin) answers in ids.
+- The statistics simulations' grader stand-in (`packages/evals/tests/claim_read_support.py` and its kin) answers in ids.
 - Acceptance: a whitespace, curly-quote or window-join difference cannot fail a citation; "1979" matches "nineteen
   seventy-nine"; a subject sentence plus the next sentence's value passes, 3 sentences or non-adjacent ids fail; a value
   absent from the cited sentences still fails (the Bad-arm case); module docstring states the new citation rule.
