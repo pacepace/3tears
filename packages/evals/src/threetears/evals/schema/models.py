@@ -7781,6 +7781,100 @@ class ClaimRescore(EvalDocumentModel, CoreShapeModel):
         return self
 
 
+class ClaimRegradePrior(EvalDocumentModel, CoreShapeModel):
+    """What a result held for one claim criterion before it was graded again under today's definition, verbatim.
+
+    Kept so the grade a re-grade replaced stays readable beside the one that replaced it. **Never read as current and
+    never pooled**: every reading is computed from ``EvalResult.claim_tallies``, and the measure walk reads no
+    re-grade record (``RECORD_CARRIERS``).
+    """
+
+    fingerprint: str | None = Field(
+        pattern=_SHA256_HEX,
+        description="The definition the criterion was graded under (EvalResult.claim_fingerprints, else its tally's); "
+        "None where the cell recorded none.",
+    )
+    tally: ClaimTally | None = Field(
+        default=None, description="Its tally (EvalResult.claim_tallies); None where the cell had lost the criterion."
+    )
+    loss: StoredClaimLoss | None = Field(
+        default=None, description="Its loss (EvalResult.claim_failures); None where the cell had a tally."
+    )
+    grade: ClaimGrade | None = Field(
+        default=None,
+        description="The grade the cell's trace held for it (EvalTrace.claim_grades), which the new grade replaced "
+        "there; None where the trace held none (a criterion lost before it was graded).",
+    )
+
+    @model_validator(mode="after")
+    def _tallied_or_lost(self) -> Self:
+        """Refuse a prior that held both a tally and a loss, or neither: a result holds one of the two per criterion.
+
+        :raises ValueError: Both or neither are set.
+        """
+        if (self.tally is None) == (self.loss is None):
+            raise ValueError("a re-graded criterion held a tally or a loss before it was graded again, never both")
+        return self
+
+
+class ClaimRegrade(EvalDocumentModel, CoreShapeModel):
+    """One re-grade of a result's claim criteria under today's definition, recorded on the result it changed.
+
+    A stored cell graded under an earlier definition of a criterion (its recorded fingerprint is not today's) is graded
+    again from what the cell stored, under today's, whether its grade completed, lost a step, or was lost whole
+    (``regrade(..., claims_definition="current")``). Its new grade, tally and fingerprint replace the old ones where
+    every reader reads them; this entry keeps what it replaced (``prior``), so the old grade stays visible and is never
+    read as current. A :class:`ClaimRescore` records a re-judge under the definition the cell recorded; this records a
+    move to another definition, which is why the two are apart.
+
+    **Its spend is recorded here and nowhere else**, as a :class:`ClaimRescore`'s is: ``EvalResult.cost_usd`` and
+    ``usage`` measure the cell as it ran.
+    """
+
+    rejudged_at: str = Field(default_factory=utc_now_iso, description="When the re-grade was stored.")
+    criteria: list[DimName] = Field(
+        min_length=1, description="The criteria graded again under today's definition, in the template's order."
+    )
+    prior: dict[DimName, ClaimRegradePrior] = Field(
+        description="criterion -> what the result and its trace held for it before this re-grade (ClaimRegradePrior)."
+    )
+    fingerprints: dict[DimName, str] = Field(
+        description="criterion -> the definition it was graded again under: today's fingerprint when it was graded."
+    )
+    lost: dict[DimName, StoredClaimLoss] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="criterion -> why it was lost under today's definition (CLAIM_LOSSES), its old tally kept on "
+        "`prior`. Left out while empty.",
+    )
+    judge_model: str = Field(min_length=1, description="The run's judge pin, which every claims call was sent on.")
+    usage: list[RoleUsage] = Field(default_factory=list, description="The re-grade's own judge-role usage rows.")
+    cost_usd: float | None = Field(
+        ge=0.0,
+        description=(
+            "What the re-grade cost, searches included. Not part of ``EvalResult.cost_usd``. None when any of its calls "
+            "went unpriced: unknown, never zero."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _one_account_per_criterion(self) -> Self:
+        """Refuse a re-grade whose criteria do not add up.
+
+        :raises ValueError: ``prior`` or ``fingerprints`` names other criteria than it graded again, a fingerprint is
+            not a sha256 digest, or a criterion is lost that was not graded again.
+        """
+        if set(self.prior) != set(self.criteria) or set(self.fingerprints) != set(self.criteria):
+            raise ValueError("a claim re-grade's prior and fingerprints name exactly the criteria it graded again")
+        if malformed := sorted(
+            name for name, value in self.fingerprints.items() if not re.fullmatch(_SHA256_HEX, value)
+        ):
+            raise ValueError(f"claim criteria {', '.join(map(repr, malformed))} name a fingerprint that is not sha256")
+        if stray := sorted(set(self.lost) - set(self.criteria)):
+            raise ValueError(f"claim criteria {', '.join(map(repr, stray))} are lost, and were not graded again")
+        return self
+
+
 class RepeatedScore(EvalDocumentModel, CoreShapeModel):
     """One dimension's stored judge score, asked again of the same judge from the same evidence.
 
@@ -8620,6 +8714,13 @@ class EvalResult(CoreDocumentModel):
         default_factory=list,
         exclude_if=lambda rescores: not rescores,
         description="Every re-judge of the cell's claim criteria, in order (ClaimRescore). Empty when none.",
+    )
+    claim_regrades: list[ClaimRegrade] = Field(
+        default_factory=list,
+        exclude_if=lambda regrades: not regrades,
+        description="Every re-grade of the cell's claim criteria under a later definition than it was graded under, in "
+        "order (ClaimRegrade), each keeping the tally, loss and grade it replaced: never read as current, never "
+        "pooled. Empty (left out) when none.",
     )
 
     # Error taxonomy. A result's error is one of two kinds,

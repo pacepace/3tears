@@ -709,6 +709,7 @@ _SPEND_MEASURES: dict[str, GroupMeasure] = {
     "judge_rescores": ("values", "judge_rescores"),
     "cost_roles": ("values", "cost_roles"),
     "claim_rescores": ("values", "claim_rescores"),
+    "claim_regrades": ("values", "claim_regrades"),
     "schema_version": ("values", "schema_version"),
     "schema_minor": ("values", "schema_minor"),
 }
@@ -716,9 +717,11 @@ _SPEND_MEASURES: dict[str, GroupMeasure] = {
 
 #: What a spend read leaves out of each re-judge it reads (``exclude_in_items``): the judge's prose, the reasons each
 #: dimension failed again or could not be scored, and a claims re-judge's usage rows, which the spend lenses never read. Each has a default, so a re-judge
-#: read without it validates as the stored one does; the fields a re-judge requires all ship.
+#: read without it validates as the stored one does; the fields a re-judge requires all ship. A claims re-grade under a
+#: later definition leaves out its usage rows alike; the tallies and grades it replaced (``prior``) are required, which
+#: its validator holds to its ``criteria``, so they are read with it.
 _SPEND_LEFT_OUT_OF_REJUDGES: Mapping[str, Sequence[str]] = MappingProxyType(
-    {"judge_rescores": ("cannot_tell", "errors"), "claim_rescores": ("usage",)}
+    {"judge_rescores": ("cannot_tell", "errors"), "claim_rescores": ("usage",), "claim_regrades": ("usage",)}
 )
 
 
@@ -740,7 +743,9 @@ class _SpendRows:
                         f"a grouped read of the spend figures answered its columns out of step at result {row_id!r}: "
                         "every column comes in the order its group's rows were read, so a row's figures share a place"
                     )
-                (_, cost), (_, rescores), (_, roles), (_, claim_rescores), (_, version), (_, minor) = figures
+                (_, cost), (_, rescores), (_, roles), (_, claim_rescores), (_, regrades), (_, version), (_, minor) = (
+                    figures
+                )
                 # The row's version is read with its figures, so a row a result's read refuses is refused here alike.
                 yield ResultSpend.of_stored(
                     run_id,
@@ -748,6 +753,7 @@ class _SpendRows:
                     rescores,
                     roles,
                     claim_rescores=claim_rescores,
+                    claim_regrades=regrades,
                     schema_version=version,
                     schema_minor=minor,
                 )

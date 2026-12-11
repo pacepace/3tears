@@ -134,7 +134,7 @@ from threetears.evals.run.job_work import (
     run_job_work,
 )
 from threetears.evals.run.rejudge import reproducible_judge_inputs
-from threetears.evals.run.regrade import Regrade, RegradedDim, regrade
+from threetears.evals.run.regrade import Regrade, RegradedCriterion, RegradedDim, regrade
 from threetears.evals.run.remeasure import (
     Attested,
     Remeasure,
@@ -198,7 +198,12 @@ from threetears.evals.run.definition_drift import (
 )
 from threetears.evals.run.jobs import WorkFn
 from threetears.evals.run.judge_service import JudgeClientFactory, JudgeContext, JudgeOutcome
-from threetears.evals.run.rejudge import JudgeInputStore, ReproducibleJudgeInputs, RequestSettingsPolicy
+from threetears.evals.run.rejudge import (
+    ClaimsDefinition,
+    JudgeInputStore,
+    ReproducibleJudgeInputs,
+    RequestSettingsPolicy,
+)
 from threetears.evals.run.runner import EveryCellApparatusFailedError, NothingMeasuredError, RunCallbacks
 from threetears.evals.run.runner import StoredCell, StoredCells
 from threetears.evals.run.resume import (
@@ -249,6 +254,7 @@ __all__ = [
     "JudgeCaseSkip",
     "JudgeClientFactory",
     "JudgeContext",
+    "ClaimsDefinition",
     "JudgeInputStore",
     "JudgeKind",
     "PreparedJudge",
@@ -279,6 +285,7 @@ __all__ = [
     "Regrade",
     "Attested",
     "Remeasure",
+    "RegradedCriterion",
     "RegradedDim",
     "ReproducibleJudgeInputs",
     "RequestSettingsPolicy",

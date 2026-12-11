@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         GoalStateOutcome,
         JudgeCutShort,
         JudgeRepeat,
+        ClaimRegrade,
         ClaimRescore,
         JudgeRescore,
         JudgeTemperature,
@@ -679,8 +680,9 @@ class RescoreReading:
     rejudged_at: str
 
     @classmethod
-    def of(cls, rescore: JudgeRescore | ClaimRescore) -> RescoreReading:
-        """The reading of a stored re-judge, of the dims or of the claim criteria."""
+    def of(cls, rescore: JudgeRescore | ClaimRescore | ClaimRegrade) -> RescoreReading:
+        """The reading of a stored re-judge, of the dims or of the claim criteria, or a re-grade of the claim criteria
+        under a later definition."""
         return cls(cost_usd=rescore.cost_usd, rejudged_at=rescore.rejudged_at)
 
 
@@ -840,6 +842,9 @@ class ResultReading:
     outcome_score: ScoreReading | None
     judge_config_ids: Mapping[str, str]
     judge_rescores: Sequence[RescoreReading]
+    #: Every paid grading again of its claim criteria, as spend and date: its re-judges (``EvalResult.claim_rescores``),
+    #: then its re-grades under a later definition (``EvalResult.claim_regrades``), whose replaced tallies no reader
+    #: reads.
     claim_rescores: Sequence[RescoreReading]
     judge_repeats: Sequence[RepeatReading]
     judge_seconds: Sequence[SecondJudgingReading]
@@ -926,7 +931,10 @@ class ResultReading:
             outcome_score=None if outcome is None else ScoreReading.of(outcome, held, texts),
             judge_config_ids=held.names(result.judge_config_ids, texts),
             judge_rescores=tuple(RescoreReading.of(rescore) for rescore in result.judge_rescores),
-            claim_rescores=tuple(RescoreReading.of(rescore) for rescore in result.claim_rescores),
+            claim_rescores=(
+                *(RescoreReading.of(rescore) for rescore in result.claim_rescores),
+                *(RescoreReading.of(regrade) for regrade in result.claim_regrades),
+            ),
             judge_repeats=tuple(RepeatReading.of(repeat, held, texts) for repeat in result.judge_repeats),
             judge_seconds=tuple(SecondJudgingReading.of(judging, held, texts) for judging in result.judge_seconds),
             cost_usd=result.cost_usd,

@@ -26,7 +26,9 @@ class SpendView(Protocol):
     claim criteria) and what its spend sums.
 
     A stored :class:`~threetears.evals.schema.models.EvalResult` and its compact reading satisfy it, and so does
-    :class:`ResultSpend`, the figures alone, which the spend views read off a grouped read of the store.
+    :class:`ResultSpend`, the figures alone, which the spend views read off a grouped read of the store. The reading and
+    the figures fold a result's re-grades of its claim criteria under a later definition (``claim_regrades``) into its
+    ``claim_rescores``; a hydrated result handed in as it is leaves their spend out.
     """
 
     @property
@@ -42,7 +44,7 @@ class SpendView(Protocol):
 
 
 #: The spend fields of a stored result, read off its row by the spend lenses.
-_SPEND_FIELDS = ("eval_run_id", "cost_usd", "judge_rescores", "claim_rescores", "cost_roles")
+_SPEND_FIELDS = ("eval_run_id", "cost_usd", "judge_rescores", "claim_rescores", "claim_regrades", "cost_roles")
 
 #: The stored read of a result narrowed to its spend fields: a part of a result's document, with no ``doc_type`` field
 #: of its own (so it is no second stored model of the result's type; the row's ``doc_type`` names it in a refusal),
@@ -68,7 +70,8 @@ class ResultSpend:
     :ivar eval_run_id: The run it belongs to.
     :ivar cost_usd: Its blended spend, or ``None`` where it went unpriced.
     :ivar judge_rescores: Each re-judge's spend.
-    :ivar claim_rescores: Each re-judge of its claim criteria's spend.
+    :ivar claim_rescores: Each re-judge of its claim criteria's spend, then each re-grade of them under a later
+        definition's.
     :ivar cost_roles: The roles its blended spend sums, or ``None`` where the row names none.
     """
 
@@ -87,6 +90,7 @@ class ResultSpend:
         cost_roles: Any,
         *,
         claim_rescores: Any = None,
+        claim_regrades: Any = None,
         schema_version: Any = _UNREAD,
         schema_minor: Any = _UNREAD,
     ) -> ResultSpend:
@@ -109,6 +113,8 @@ class ResultSpend:
         :param cost_roles: The row's ``cost_roles``.
         :param claim_rescores: The row's ``claim_rescores``, each re-judge of its claim criteria as stored; only its
             ``cost_usd`` is kept. Absent (``None``, as a grouped read reads it), none.
+        :param claim_regrades: The row's ``claim_regrades``, each re-grade of its claim criteria under a later
+            definition as stored; only its ``cost_usd`` is kept, after the re-judges'. Absent (``None``), none.
         :param schema_version: The row's ``schema_version``; left unread, the version this build writes.
         :param schema_minor: The row's ``schema_minor``; left unread (or absent from the row), the minor this build
             writes.
@@ -128,6 +134,7 @@ class ResultSpend:
             "cost_roles": cost_roles,
             "judge_rescores": judge_rescores,
             "claim_rescores": claim_rescores,
+            "claim_regrades": claim_regrades,
             "schema_minor": None if schema_minor is _UNREAD else schema_minor,
         }
         row.update({name: value for name, value in present.items() if value is not None})
@@ -137,7 +144,9 @@ class ResultSpend:
             cost_usd=read.cost_usd,
             judge_rescores=tuple(RescoreReading.of(rescore) for rescore in read.judge_rescores),
             cost_roles=tuple(read.cost_roles),
-            claim_rescores=tuple(RescoreReading.of(rescore) for rescore in read.claim_rescores),
+            claim_rescores=tuple(
+                RescoreReading.of(rescore) for rescore in (*read.claim_rescores, *read.claim_regrades)
+            ),
         )
 
 

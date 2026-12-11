@@ -196,6 +196,7 @@ from threetears.evals.kernel.judge_temperature import DEFAULT_TEMPERATURE_REPEAT
 from threetears.evals.run.remeasure import attest_served_model
 from threetears.evals.run import (
     Attested,
+    ClaimsDefinition,
     JudgeCaseFreezeReport,
     JudgeRepeatEstimate,
     JudgeTemperatureEstimate,
@@ -1073,6 +1074,16 @@ class ResultRegradeParams(EvalBaseModel):
             "model call: apply with judges=false to store the checks alone."
         ),
     ] = False
+    claims_definition: Annotated[
+        ClaimsDefinition,
+        Field(
+            description="Which definition its claim criteria are graded again under: `recorded` (the default), the one "
+            "the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion "
+            "graded under another definition than today's, completed or lost, with its recorded and today's "
+            "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd). Reading today's fingerprints "
+            "and prices makes no model call; grading them again spends, and is the host's to apply through regrade."
+        ),
+    ] = "recorded"
 
 
 class RunRemeasureParams(EvalBaseModel):
@@ -1806,19 +1817,36 @@ async def _launch_estimate(host: OpsHost, caller: Caller, params: LaunchEstimate
 
 async def _result_regrade(host: OpsHost, caller: Caller, params: ResultRegradeParams) -> Regrade:
     eval_host = host.eval_host
-    checks, judges = params.checks, params.judges
-    reported = await regrade(eval_host, params.result_id, caller.scope_id, checks=checks, judges=judges, apply=False)
+    checks, judges, definition = params.checks, params.judges, params.claims_definition
+    reported = await regrade(
+        eval_host,
+        params.result_id,
+        caller.scope_id,
+        checks=checks,
+        judges=judges,
+        apply=False,
+        claims_definition=definition,
+    )
     if not params.apply:
         return reported
     if reported.judge_dims or reported.claim_criteria:
         asked = ", ".join([*reported.judge_dims, *reported.claim_criteria])
         raise ValidationFailedError(
-            f"result '{params.result_id}' has judged dims or claim criteria whose judging failed ({asked}); "
+            f"result '{params.result_id}' has judged dims or claim criteria to grade again ({asked}); "
             "asking its judge again spends, and this action makes no model call",
             remedy="apply with judges=false to store the re-graded checks; the host asks the judged dims and claim "
-            "criteria again through regrade(..., apply=True), with its web search for a criterion that searches",
+            "criteria again through regrade(..., apply=True, claims_definition=...), with its web search for a "
+            "criterion that searches",
         )
-    return await regrade(eval_host, params.result_id, caller.scope_id, checks=checks, judges=judges, apply=True)
+    return await regrade(
+        eval_host,
+        params.result_id,
+        caller.scope_id,
+        checks=checks,
+        judges=judges,
+        apply=True,
+        claims_definition=definition,
+    )
 
 
 async def _run_remeasure(host: OpsHost, caller: Caller, params: RunRemeasureParams) -> Remeasure:
@@ -3528,7 +3556,17 @@ def _engine_actions() -> tuple[Action, ...]:
                 "what was stored is kept as stored, with why. Judged dims whose judging failed are named, never "
                 "asked: asking a judge spends, so applying while any is named is refused, and the host asks them "
                 "through regrade. Without apply nothing is written; with it the moved check verdicts are stored, "
-                "refused if the result changed since it was read. A run still being written is refused."
+                "refused if the result changed since it was read. A run still being written is refused. "
+                "claims_definition=current reports, first, each claim criterion the cell was graded under another "
+                "definition than today's (completed, a step lost, or lost whole), with its recorded and today's "
+                "fingerprints and its price ceiling: the most grading it again can cost, priced per step under its "
+                "repair budget as the judge phase prices a criterion, a search at the run's rate or the port's "
+                "ceiling. It reads the run's recorded judge and spends nothing; a criterion whose stored evidence or "
+                "documents today's definition cannot grade from is refused by name. The host then applies through "
+                "regrade(..., claims_definition='current', apply=True): each criterion is graded again whole, its new "
+                "grade, tally and fingerprint stored and the old kept on the result's claim_regrades (never read as "
+                "current, never pooled), at the actual cost it reports, paid on top of the cell's own; a second apply "
+                "changes nothing."
             ),
         ),
         Action(
