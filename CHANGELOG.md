@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the memory report is stopped from the event loop by `aclose()`
+
+**Added.** `MemoryReporter.aclose()`: `close()` awaited from the event loop. The stop and the wait for the reporter's
+thread (a sample or report in flight ends first) run on a thread of 3tears' own, so the loop runs meanwhile; harmless
+twice. A failed close is raised to the awaiting caller; a caller cancelled while it runs leaves the close to finish on
+its thread, and a failure then is logged and counted. Owner's ruling 2026-12-11: 3tears gains awaitable forms of its
+blocking calls, so a consumer's serving process never hands one to a thread itself.
+
+**Consumers (reports):** `pod/serve.py` `EnrToolPod.run_serve` awaits `reporter.aclose()` at shutdown in place of
+`asyncio.to_thread(reporter.close)`.
+
 ### core: a table kept across scopes may be stored a part per scope
 
 **Added**. A derived table kept across scopes (`FollowedTable.across_scopes`, `DeclaredTable.across_scopes`) may now
