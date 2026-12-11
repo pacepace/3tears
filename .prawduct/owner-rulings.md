@@ -305,3 +305,77 @@ listing what was compared. (4) The testament cache sweep waits for testament#147
 
 **2026-12-10 (evening).** Asked whether to fast-forward #1163's branch (`evals/trust-numbers`, 16 commits behind) to
 `evals/main` after #1465 landed there (17f6b9dea): "Yes". Done as a plain fast-forward push. Not granted: merging #1163.
+
+**2026-12-10 (late).** The bounded history pricer (`fix/evals-pricer-bounded`, 98151623f) lived only on Discodon's
+integration branch, so a pin cut from `evals/main` would drop it. Asked to carry it: "let's get it into evals/main so we
+don't lose it". Done as a true merge into `evals/main`; the certificate stays current (no file it decides changed). Not granted: moving `evals/trust-numbers`, merging
+any PR.
+
+**2026-12-10 (late).** On the statistics certificate's cost, the owner said "yes to all recommendations": (1) between
+tags, `test_stats_certificate.py` gates whether to re-certify (only a file in `DECIDES` makes it stale); (2) a tag,
+including a consumer pin, stays held to every file the certification imports (no narrowing for now; revisit if pin
+cuts become frequent); (3) fast-forward #1163's branch (`evals/trust-numbers`) to `evals/main`. Not granted: merging
+#1163.
+
+**2026-12-10 (night).** On a governing section for report wording, four asks. (1) One section binds both the code's
+headline and the analyst model's: "Yes". (2) A fixed importance ranking for the headline (setup gate, guardrail shown
+worse, the declared question's answer, another listed measure, plain "no difference"): "This needs to be upleveled and
+to leverage LLM judgment, not be a recipe and checklist. We run this on larger models. It really needs to be framed as
+'most important takeaway'. This is harder to frame but much more useful. The entire eval system (at least where we run
+expensive judges like opus) really needs to focus on helping the model present the most useful report to the user, not
+a report that checks some static list of boxes." (3) Whether a cost difference may lead: "It can be the lead if it's
+important! 'Model X is 20% better but costs 5x as much' is a fine headline. Or 'Switching to model Y doubles cost for
+no benefit'. Judgment, again." This replaces `report/verdict.py`'s "a cost is never the lead" wherever a model writes
+the headline. (4) The no-difference wording ("the evidence cannot tell v2 and v1 apart" without "on any reading"):
+"this seems reasonable, but again judgment. Let the model decide the most clear and accurate and contextually
+meaningful way to express". So the headline is the most important takeaway for the reader, chosen and worded by the
+model's judgment; the governing section states that purpose and what judgment must not break (accuracy), not a
+ranking or a phrasebook. It amends the 12-10 (later) ruling (3) from a rule code applies to the frame the model works
+in. Lands in a new governing section (`information-architecture.md` §3.4) and the analyst skill. Not granted: merging
+any PR.
+
+**2026-12-10 (night, later).** On the governing section's three follow-ups, the owner said "yes to all recs". (1) Where
+an analyst report exists, its headline is also the code-written page's headline, with code's sentence below it as the
+plain facts; `report/verdict.py` adds no further ranking rules and changes only to keep its sentences true. (2) The
+editor's first rubric item, "First screen", becomes "Most important takeaway" (does the page lead with what matters most
+to this reader, and is it true?); the 11-of-14 pass bar stays for now, revisited after the before-and-after pages. (3)
+Live spend approved: about 8 campaigns, each written under the old and the new analyst skill, on the promo-credit
+Anthropic keys, hard cap $40. Lands in `information-architecture.md` §3.4 and `build-plan-evals-report-takeaway.md`
+on `evals/report-takeaway`. Not granted: merging any PR, spend past $40.
+
+**2026-12-10 (night, last).** Two asks, both "yes". (1) Drop the second half of the (night, later) ruling (1): code's
+sentence is not put on the analyst's page. The analyst's page already replaces the code page wherever a readable report
+exists (`analysis/service.py` `campaign_report`), so a campaign shows one headline; the half that would have set code's
+line under the analyst's headline is withdrawn, and `information-architecture.md` §3.4 is amended to match. (2) Fix,
+on `evals/report-takeaway`, an analyst page served over evidence that has since moved: the page itself says so in one
+line at its top (e.g. "Written before 3 more runs finished; regenerate to include them"), reusing the check the
+listing already makes; Discodon is told. Not granted: merging any PR.
+
+**2026-12-10 (night, last).** On the before-and-after run's writer and size, (a) Opus on 6 campaigns, (b) Opus on 8 at
+$60, (c) Sonnet on 8: "yep a". So Chunk 03 runs Opus 5.5 as writer and editor on 6 held-out campaigns, hard cap $40,
+the writer on the promo-credit Anthropic keys with failover and the judge on OpenRouter (disclosed: the harness needs a
+judge of another family; under $1 expected). Not granted: spend past $40.
+
+**2026-12-10 (evening, after the live run).** The live run ($13.69) stopped most reports early on Opus's worst-case
+turn ceiling against a $2.50 budget; the drafted headlines of all six cases were shown side by side. Asked (1) to promote
+the most-important-takeaway candidate to the shipped skill now, on those headlines, rather than rerun at a $60 cap:
+"yes new defaults"; (2) to tell Discodon to check its analyst budget on Opus (and of the page's new moved-evidence
+line): "yes please do". Chunk 04 of `build-plan-evals-report-takeaway.md`. Not granted: merging any PR, further spend.
+
+**2026-12-10 (late evening).** Rung 5's documented writer-eval replay stopped matching once the promoted editor renamed
+rubric item 1, because the scoring and pairwise judges read the shipped rubric. Asked (A) add a writer-eval option to
+pin the judges to an older rubric, or (B) re-record that example's judge calls (about 28 Gemini Flash calls on
+OpenRouter, under $1) and update the docs to the new output: "yeah B is better". So the judges' rubric stays the
+shipped skill's, as designed; the example's judge recordings are re-recorded and the ladder doc shows what they now
+print. Not granted: spend past $1 on this, merging any PR.
+
+**2026-12-10 (night, close).** Two asks, "yes to both". (1) Force the verify pass on `evals/report-takeaway` over the 3
+inherited v0.96.7 failures (`test_api_surface` x2, `test_changelog_names_consumer_changes`), which fail identically on
+`evals/main` and `develop`, as on #1465. (2) Give the page-layout flake (`test_presentation_host_fit`, headless Chromium
+crashing or hanging on loaded Mac runners) a timeout on the render step and capture the browser's own logs on failure,
+on `fix/pool-load-flakes`. Not granted: merging any PR.
+
+**2026-12-11.** Asked (1) to merge `evals/report-takeaway` into `evals/main` as a true merge, then cut the `.13`
+integration tag (`.12` plus `evals/main`), re-certify the statistics claims and send Discodon the SHA; and (2) to delete
+the merged local branch `worktree-agent-a7ccd82e3ccc129bd` and reap the two delegate worktrees whose commits
+`evals/report-takeaway` already carries, the owner said: "Yes to both".

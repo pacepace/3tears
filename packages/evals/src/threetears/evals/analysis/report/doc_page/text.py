@@ -162,6 +162,8 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
     ]
     if page.stopped:
         yield [one_line(page.stopped)]
+    if page.moved:
+        yield [one_line(page.moved)]
     if page.draft:
         yield [draft_line(page)]
     if opened := open_findings_line(page):

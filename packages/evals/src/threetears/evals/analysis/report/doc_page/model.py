@@ -11,7 +11,8 @@ the document: every figure key is already written out, every block already drawn
 text. The parts it shares with the analyst's blocks (the masthead, a drawn chart, the arms key, a decision entry)
 are :mod:`~threetears.evals.analysis.report.parts.model`'s models.
 
-**Above the appendix, then the appendix.** The masthead, a draft's line or a finished page's open-findings line, the
+**Above the appendix, then the appendix.** The masthead, code's line where the campaign's evidence has moved since the
+document was written (on the page the campaign is served alone), a draft's line or a finished page's open-findings line, the
 first screen (headline, lede, flag, confidence, decision, options), the claims with their evidence, explore and next steps are what a reader reads first;
 the appendix is the record under them: the arms key, every table the input holds, what was left out and why, Method,
 the editor's findings left open, and the made line.
@@ -179,6 +180,19 @@ class DocPage(EvalDocumentModel):
             "Code's line where a run the document was written over did not finish: what stopped it, and that there is "
             "no verdict. The page's first line under its masthead, before anything the document says; empty where "
             "every run completed."
+        ),
+    )
+    # Left out of the document while empty, so the page of a report over the campaign's current evidence is the page
+    # it was.
+    moved: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description=(
+            "Code's line where the campaign's evidence has moved since the document was written (other runs, or a run "
+            "it read unfinished has finished since), saying what moved and to regenerate "
+            "(threetears.evals.analysis.evidence_moved): first under the masthead after what stopped a run, before a "
+            "draft's line. Set only on the page the campaign is served; empty on a page built or checked for "
+            "storing, and where nothing moved."
         ),
     )
     degraded: str = Field(

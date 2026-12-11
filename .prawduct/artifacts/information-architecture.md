@@ -210,6 +210,53 @@ three looks.
 | The unfinished run feeds an asked aspect | which run did not finish and why; "3 qualifications below" | no verdict | silenced (F5) | resume or rerun |
 | After the run is resumed and finishes | empty | the split arm's verdict `withheld`; the other candidates' verdicts | three reasons, exactly the cap: A `split` (served model) on the named arm; C judge checked against a model, not people; D looked at 3 times, none planned | per reason: rerun the arm on one model; read 40 items; declare looks. Then the call |
 
+### 3.4 The first screen's words: the most important takeaway
+
+**Governing. Owner, 2026-12-10 (night); amended only by an owner ruling.** It binds every writer of a headline: the
+analyst and its editor, and code where code writes one. §3.1 to §3.3 say where things sit; this says what the words
+are for.
+
+**Purpose.** A report exists to leave its reader with the most useful understanding of the campaign. Its headline is
+the single most important takeaway for the decision the campaign serves. Where a model writes the report, the model
+chooses that takeaway and its words by judgment. No ranking of readings, no phrasebook and no list of what may lead
+stands in for that judgment: a report that checks a static list of boxes is not the goal.
+
+**What the judgment weighs.** These are considerations, in no order, never a recipe:
+
+- What the reader has to decide, and what in this campaign moves that decision most.
+- Size in the reader's terms, with a gain and its price side by side where both matter. "Model X is 20% better but
+  costs 5x as much" and "Switching to model Y doubles cost for no benefit" are good headlines: cost leads when it is
+  the takeaway.
+- "No difference" is the takeaway when it is the news. A tie that is true but obvious is not worth naming when
+  something else is the news, any more than "no arm met the bar" when none did.
+- The words that are clearest, most accurate and most meaningful in this campaign's context.
+
+**What judgment cannot override: the truth of the page.** A broken line here misleads a reader whatever the emphasis,
+so these hold for every writer:
+
+| Id | Line |
+|---|---|
+| T1 | Every figure comes from the campaign's data, never typed |
+| T2 | Nothing is stated stronger than its evidence supports: a difference the evidence leaves undecided is stated neither as a difference nor as sameness |
+| T3 | Words agree with their figures: a direction with its sign, a saving with a saving |
+| T4 | A caveat that could reverse the takeaway travels with it on the first screen |
+| T5 | Every arm is named as its reader knows it, and the arm compared against is identifiable |
+
+T1, T3 where code can read the sign, and T5 are mechanical checks. T2 and T4 are the editor's must-fix. Everything
+else on the first screen is judged, not checked.
+
+**How it is judged.** The editor's first question is whether the page leads with the most useful takeaway for its
+reader, and whether that takeaway is true. Exemplars teach the judgment: each shows a headline with why it served
+its reader. None is asserted as an exact string.
+
+**Where code writes the words.** Code has no judgment of importance, so a code-written first screen states what the
+evidence shows plainly and makes no claim about what matters most. The rules in `report/verdict.py` hold that line;
+they are not a model for the analyst, and they grow only to keep a code sentence true (T1 to T5), never to rank.
+Where the campaign's analysis has a readable report document, the campaign is served the analyst's page whole, so
+its headline is the campaign's one headline and code's line is not on it (owner, 2026-12-10 night, last, withdrawing
+the half of the night-later ruling that set code's sentence under it). A report written over evidence that has since
+moved says so at the top of its page (T2).
+
 ## 4. One state model for "can this be trusted"
 
 | Level | Property | Closed values | Fed by | Feeds |
