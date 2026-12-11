@@ -85,7 +85,7 @@ Whoever holds a source checks each span through its decoder. That is not 3tears'
   - Validators for every check above.
   - Core minor 15.29 in `schema/versioning.py`, with the MIGRATIONS 15.29 note and the CHANGELOG Unreleased entry
     (Hosts: how to send a map, the checks, and that it decides nothing).
-  - Surface tiers (provisional) and `api/surface.json` regenerated.
+  - Surface tiers (provisional) and `packages/evals/api/surface.json` regenerated.
 - **Tests:**
   - Each check refuses its own failure, naming the piece: a gap, an overlap, out of order, short of `len(X)`, an empty
     piece, a literal that differs from X, a decoder length rule broken, an unknown decoder, a malformed document id,
