@@ -6258,8 +6258,12 @@ CLAIM_LOSSES: Final[tuple[str, ...]] = get_args(KnownClaimLoss)
 #: The type of a stored claim loss: one of :data:`CLAIM_LOSSES`, or, on a newer minor's stored read, one it added.
 StoredClaimLoss = Annotated[ClaimLoss, known_unless_newer_minor("claim loss", CLAIM_LOSSES)]
 
-#: The most characters a citation's or a web check's quote holds: one sentence or table row.
+#: The most characters a web check's quote holds, and a citation's in a grade stored before citations named ids: one
+#: sentence or table row.
 CLAIM_QUOTE_CHARS: Final[int] = 300
+
+#: The most sentence or row ids one citation names: one, or two that follow each other in one piece of evidence.
+CLAIM_CITATION_IDS: Final[int] = 2
 
 #: The share of a cell's asserted specific claims its ground step may leave unresolved before the step is lost
 #: (``unresolved_over_ceiling``): past it, the grader, not the candidate, is what the unresolved claims measure.
@@ -6462,8 +6466,23 @@ class ClaimEvidence(CoreShapeModel):
         return self
 
 
+def _subject_by_reference_held(
+    ids: tuple[str, ...], subject_id: str | None, subject_text: str | None, linking: str | None
+) -> None:
+    """Refuse a subject by reference stored apart from what it needs: a subject id stores its sentence's text and the
+    linking words, beside ids, and neither is stored without it.
+
+    :raises ValueError: One of those.
+    """
+    if (subject_id is not None, subject_text is not None, linking is not None) not in ((False,) * 3, (True,) * 3):
+        raise ValueError("a subject id stores its sentence's text and the linking words, and only a subject id does")
+    if subject_id is not None and not ids:
+        raise ValueError("a subject id stands beside the ids whose sentences refer to it")
+
+
 class ClaimCitation(CoreShapeModel):
-    """One piece of evidence a verify call cited for a claim: its ref in the grade's index, its stance, its quote."""
+    """One piece of evidence a verify call cited for a claim: its ref in the grade's index, its stance, and the
+    sentence or row ids it named with their text, or, in a grade stored before citations named ids, its quote."""
 
     model_config = _CLAIM_RECORD
 
@@ -6473,22 +6492,68 @@ class ClaimCitation(CoreShapeModel):
         default=None,
         min_length=1,
         max_length=CLAIM_QUOTE_CHARS,
-        description="The sentence or row quoted, verbatim in the cited text: a passage's, or a key fact's line as "
-        "the call was shown it (`A key fact about <entity>: <fact>`). None for a key fact a grade cited whole, as "
-        "builds that did not quote key facts stored it.",
+        description="In a grade stored before citations named ids: the sentence or row quoted, verbatim in the cited "
+        "text, a passage's or a key fact's line as the call was shown it (`A key fact about <entity>: <fact>`). None "
+        "for a citation by ids, and for a key fact a grade cited whole, as builds that did not quote key facts stored "
+        "it.",
     )
     subject_span: TextSpan | None = Field(default=None, description="Where the quote names the claim's subject.")
     value_span: TextSpan | None = Field(default=None, description="Where the quote states the value at issue.")
+    ids: tuple[str, ...] = Field(
+        default=(),
+        max_length=CLAIM_CITATION_IDS,
+        exclude_if=lambda value: not value,
+        description="The sentence or row ids it named, in order, each under its ref (`S3.2`, `K1.1`): one, or two "
+        "that follow each other. Empty (left out) in a grade stored before citations named ids.",
+    )
+    text: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The cited text as the evidence holds it, from its first id's start to its last id's end: code "
+        "extracts it, never the model. None (left out) where it names no id.",
+    )
+    subject_id: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Where its sentences name the subject only by reference: the id of the title or earlier sentence "
+        "of the same evidence that names it, as the grader gave it. None (left out) otherwise.",
+    )
+    subject_text: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="That title's or sentence's own text, which code holds the subject words to. None (left out) with "
+        "no subject id.",
+    )
+    linking: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The words of its cited text the grader says refer to the subject at its subject id, as it gave "
+        "them: code checks that they stand there, never what they refer to. None (left out) with no subject id.",
+    )
 
     @model_validator(mode="after")
     def _spans_inside_the_quote(self) -> Self:
-        """:raises ValueError: A span is set with no quote, or runs past it."""
+        """:raises ValueError: A span is set with no quote, or runs past it; ids and their text are not set together;
+        a citation by ids quotes; or an id is not under the citation's ref."""
         for name, span in (("subject_span", self.subject_span), ("value_span", self.value_span)):
             if span is None:
                 continue
             if self.quote is None:
                 raise ValueError(f"a citation's {name} is a span of its quote, and it quotes nothing")
             span.within(self.quote, "a citation's quote")
+        if bool(self.ids) != (self.text is not None):
+            raise ValueError("a citation by ids stores the text they hold, and only a citation by ids does")
+        if self.ids and self.quote is not None:
+            raise ValueError("a citation by ids stores their text, never a quote")
+        if stray := [
+            found for found in (*self.ids, self.subject_id or "") if found and not found.startswith(f"{self.ref}.")
+        ]:
+            raise ValueError(f"a citation of {self.ref} names ids {stray} of other evidence")
+        _subject_by_reference_held(self.ids, self.subject_id, self.subject_text, self.linking)
         return self
 
 
@@ -6748,9 +6813,50 @@ class WebCheckRecord(CoreShapeModel):
     windows: tuple[WebWindow, ...] = Field(default=(), description="The windows read.")
     outcome: Literal["true", "false", "inconclusive"]
     deciding_url: str | None = Field(default=None, min_length=1, description="The page whose quote decided it.")
-    quote: str | None = Field(default=None, min_length=1, max_length=CLAIM_QUOTE_CHARS)
+    quote: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=CLAIM_QUOTE_CHARS,
+        description="The deciding quote: where it cites by ids, the stretch of their text, at most CLAIM_QUOTE_CHARS "
+        "characters, that holds the value, with the subject where it fits.",
+    )
     subject_span: TextSpan | None = None
     value_span: TextSpan | None = None
+    ids: tuple[str, ...] = Field(
+        default=(),
+        max_length=CLAIM_CITATION_IDS,
+        exclude_if=lambda value: not value,
+        description="The sentence or row ids of the deciding window it named (`W2.3`): one, or two that follow each "
+        "other. Empty (left out) for an inconclusive check, and in a grade stored before checks named ids.",
+    )
+    text: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The text its ids hold, from the window: code extracts it, never the model. None (left out) where "
+        "it names no id.",
+    )
+    subject_id: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Where its sentences name the subject only by reference: the id of the title or earlier sentence "
+        "of the same evidence that names it, as the grader gave it. None (left out) otherwise.",
+    )
+    subject_text: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="That title's or sentence's own text, which code holds the subject words to. None (left out) with "
+        "no subject id.",
+    )
+    linking: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="The words of its cited text the grader says refer to the subject at its subject id, as it gave "
+        "them: code checks that they stand there, never what they refer to. None (left out) with no subject id.",
+    )
 
     @model_validator(mode="after")
     def _decided_by_a_quote_it_read(self) -> Self:
@@ -6760,7 +6866,10 @@ class WebCheckRecord(CoreShapeModel):
         """
         decided = (self.deciding_url, self.quote, self.value_span)
         if self.outcome == "inconclusive":
-            if any(part is not None for part in (*decided, self.subject_span)):
+            if self.ids or any(
+                part is not None
+                for part in (*decided, self.subject_span, self.text, self.subject_id, self.subject_text, self.linking)
+            ):
                 raise ValueError(f"an inconclusive web check of claim {self.claim} names no deciding page or quote")
             return self
         if any(part is None for part in decided):
@@ -6770,6 +6879,11 @@ class WebCheckRecord(CoreShapeModel):
             )
         if self.deciding_url not in {window.url for window in self.windows}:
             raise ValueError(f"web check of claim {self.claim}: its deciding url is no window it read")
+        if bool(self.ids) != (self.text is not None):
+            raise ValueError(f"web check of claim {self.claim}: ids store the text they hold, and only ids do")
+        if self.text is not None and self.quote is not None and self.quote not in self.text:
+            raise ValueError(f"web check of claim {self.claim}: its quote is a stretch of the text its ids hold")
+        _subject_by_reference_held(self.ids, self.subject_id, self.subject_text, self.linking)
         for span in (self.subject_span, self.value_span):
             if span is not None and self.quote is not None:
                 span.within(self.quote, "a web check's quote")

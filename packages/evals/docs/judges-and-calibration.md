@@ -1196,6 +1196,16 @@ its own, and none enters a case's pass:
 | Grounded share of specific claims (`answer.claims_grounded_share`), with `grounded_in` | Specific claims the candidate's own documents support, an unresolved claim counted as not grounded | Higher |
 | Unresolved share of specific claims (`answer.claims_unresolved_share`), with `grounded_in` | Specific claims whose citation the grader could not repair | Lower |
 
+**How the grader cites.** Each document the grader reads is shown split into its sentences or table rows, each under
+an id (`S3.1`, `S3.2`; its title as `S3.0`). A citation names one id, or two that follow each other, and the exact
+words of those sentences that name the claim's subject and state its value. Where the value's sentence names the
+subject only by reference ("She joined in 1979"), the citation adds the id of the earlier sentence or title that names
+it, and the words it relies on ("She"). Code checks only structure: that the ids were shown for the claim and how
+they relate, and that the words named stand in the cited text, after Unicode-level folding (case, spacing, quotation
+marks and dashes). Whether the words mean what the claim says is the grader's judgement, stored with the citation,
+never code's, so a French or Japanese document is checked as an English one is. A value written otherwise than the
+sentence writes it ("1979" for "nineteen seventy-nine") is the grader not quoting, and is asked again.
+
 A claim is unresolved when the grader's citation for it still fails its checks after its repairs, or the repair budget
 runs out before it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking
 nothing, `_grounded_share_resolved` leaves unresolved claims out, the upper bound. An answer with more unresolved

@@ -15,8 +15,8 @@ granted counts as stated. A host whose domain needs more says so in ``guidance``
 examples, which stay in the host's code and enter the identity.
 
 **The excerpt is the segment's own slice.** Each listed excerpt is found in its segment by
-:func:`~threetears.evals.kernel.claims.verbatim.verbatim_span`, which forgives typography and case and nothing else,
-and the excerpt kept is the segment's text at the offsets found, never the model's string.
+:func:`~threetears.evals.kernel.claims.verbatim.excerpt_span`, which forgives typography, case and spacing and nothing
+else, and the excerpt kept is the segment's text at the offsets found, never the model's string.
 
 **A restatement names its original by quoting it, never by counting.** A claim that states a fact an earlier claim
 already stated gives, as ``restates``, that earlier claim's whole excerpt, and code resolves it among the claims of
@@ -66,7 +66,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
-from threetears.evals.kernel.claims.verbatim import VERBATIM_FOLD, verbatim_span
+from threetears.evals.kernel.claims.verbatim import EXCERPT_RULE, VERBATIM_FOLD, excerpt_span, verbatim_span
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel
@@ -391,7 +391,7 @@ class ClaimExtractor:
     @property
     def definition(self) -> str:
         """A digest of everything but the model that shapes the list: the prompts (with the host's guidance), the
-        reply schemas, the verbatim fold's identity and the retry and repair budgets. What a criterion's fingerprint
+        reply schemas, the verbatim fold's identity, the excerpt rule and the retry and repair budgets. What a criterion's fingerprint
         reads, since which model listed the claims is recorded on each call."""
         shape: dict[str, Any] = {
             "system": self._system_prompt,
@@ -401,6 +401,7 @@ class ClaimExtractor:
             "schema": self.response_format,
             "repair_schema": self.repair_response_format,
             "fold": VERBATIM_FOLD.identity,
+            "excerpt": EXCERPT_RULE,
             "attempts": _ATTEMPTS,
             "repair_rounds": _REPAIR_ROUNDS,
         }
@@ -674,7 +675,7 @@ def _kept_excerpts(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) ->
     kept: list[str] = []
     for item in listed:
         text = cell[item.segment].text
-        span = verbatim_span(item.excerpt, text)
+        span = excerpt_span(item.excerpt, text)
         kept.append(item.excerpt if span is None else text[span[0] : span[1]])
     return kept
 
@@ -774,7 +775,7 @@ def _faults(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) -> dict[i
     faults: dict[int, str] = {}
     for position, (item, (_first, quote_fault)) in enumerate(zip(listed, _restated(listed, cell), strict=True)):
         found: list[str] = []
-        if verbatim_span(item.excerpt, cell[item.segment].text) is None:
+        if excerpt_span(item.excerpt, cell[item.segment].text) is None:
             found.append(
                 f"its excerpt is not in segment {item.segment}; an excerpt is one unbroken stretch of the segment, "
                 "copied as it is written"
@@ -803,7 +804,7 @@ def _checked(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) -> tuple
         if quote_fault is not None:  # pragma: no cover - every item passed _faults, which checks this quote
             raise AssertionError(f"claim {old}'s restates was checked and names no single earlier claim")
         segment = cell[item.segment]
-        span = verbatim_span(item.excerpt, segment.text)
+        span = excerpt_span(item.excerpt, segment.text)
         if span is None:  # pragma: no cover - every item passed _faults, which checks this span
             raise AssertionError(f"claim {old}'s excerpt was checked and is not in its segment")
         start, end = span

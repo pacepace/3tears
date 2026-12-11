@@ -5,18 +5,20 @@ characters, the no-break space, case, whitespace runs, a decomposed accent, a ca
 that the offsets returned slice the original text, typography and all. What it never forgives is held too: a changed
 word, a blank needle, a match from or to the middle of a fold unit, and an elided quote. An ellipsis the text itself
 holds is found like any other character (revision 1 refused it, which made such a stretch impossible to quote). The
-fold's identity is a digest of its revision, both its tables and the Unicode version: changing any table moves it, and
-it is pinned.
+fold reads Unicode's classes, so a French or Japanese text's quotation marks and dashes fold as an English one's. Its
+identity is a digest of its revision, its classes and the Unicode version: changing any moves it, and it is pinned.
+An excerpt is found with every space dropped, and is still one unbroken stretch.
 """
 
 from __future__ import annotations
 
+import sys
 import unicodedata
 from dataclasses import replace
 
 import pytest
 
-from threetears.evals.kernel.claims.verbatim import VERBATIM_FOLD, verbatim_span
+from threetears.evals.kernel.claims.verbatim import QUOTATION_MARKS, VERBATIM_FOLD, excerpt_span, verbatim_span
 
 
 def _slice(needle: str, haystack: str) -> str | None:
@@ -105,6 +107,21 @@ def _slice(needle: str, haystack: str) -> str | None:
             "the Straße",
             id="expanding-case-fold",
         ),
+        pytest.param(
+            '"Harrow" d\'Ann Lee',
+            "le livre «Harrow» d\u2019Ann Lee",
+            "«Harrow» d\u2019Ann Lee",
+            id="guillemets-and-an-elided-name",
+        ),
+        pytest.param(
+            '"Harrow"',
+            "das Buch \u201eHarrow\u201c",
+            "\u201eHarrow\u201c",
+            id="german-low-quote",
+        ),
+        pytest.param("'Harrow'", "\u300cHarrow\u300d", "\u300cHarrow\u300d", id="cjk-corner-brackets"),
+        pytest.param("1890-1894", "1890\u20111894", "1890\u20111894", id="non-breaking-hyphen"),
+        pytest.param("１９７９年", "1979年に入社した", "1979年", id="full-width-digits"),
     ],
 )
 def test_each_forgiven_class_is_found_and_its_offsets_slice_the_original(
@@ -171,28 +188,63 @@ def test_an_ellipsis_the_text_holds_is_found_like_any_other_character(
     assert haystack[span[0] : span[1]] == original
 
 
-#: The fold's identity on this build's tables and Unicode database, produced by ``VerbatimFold.identity`` itself. It
-#: moves with an edited table or a Python whose Unicode data differs: that is a new definition, written here on purpose.
-_PINNED_FOLD = "verbatim-fold-v2:ee4fe759dc40"
+#: The fold's identity on this build's classes and Unicode database, produced by ``VerbatimFold.identity`` itself. It
+#: moves with an edited class or a Python whose Unicode data differs: that is a new definition, written here on purpose.
+_PINNED_FOLD = "verbatim-fold-v3:0b58e64f7e25"
 
 
-def test_the_folds_identity_is_pinned_and_moves_with_each_table_and_the_revision() -> None:
+def test_the_folds_identity_is_pinned_and_moves_with_each_class_and_the_revision() -> None:
     assert VERBATIM_FOLD.identity == _PINNED_FOLD, f"pinned at Unicode {unicodedata.unidata_version}"
     moved = {
-        replace(VERBATIM_FOLD, to_ascii={**VERBATIM_FOLD.to_ascii, "\u2026": "."}).identity,
-        replace(VERBATIM_FOLD, to_ascii={**VERBATIM_FOLD.to_ascii, "\u2014": "--"}).identity,
-        replace(VERBATIM_FOLD, removed=VERBATIM_FOLD.removed | {"\u00a0"}).identity,
-        replace(VERBATIM_FOLD, removed=VERBATIM_FOLD.removed - {"\u00ad"}).identity,
-        replace(VERBATIM_FOLD, revision="verbatim-fold-v3").identity,
+        replace(VERBATIM_FOLD, quote_categories=frozenset({"Pi"})).identity,
+        replace(VERBATIM_FOLD, quotation_marks=VERBATIM_FOLD.quotation_marks - {"'"}).identity,
+        replace(VERBATIM_FOLD, dash_categories=frozenset()).identity,
+        replace(VERBATIM_FOLD, removed_categories=frozenset({"Cf", "Mn"})).identity,
+        replace(VERBATIM_FOLD, revision="verbatim-fold-v4").identity,
     }
     assert VERBATIM_FOLD.identity not in moved
     assert len(moved) == 5
-    reordered = replace(VERBATIM_FOLD, to_ascii=dict(reversed(list(VERBATIM_FOLD.to_ascii.items()))))
-    assert reordered.identity == VERBATIM_FOLD.identity, "a table's order is no part of it"
 
 
-def test_a_changed_table_changes_what_matches() -> None:
-    kept = replace(VERBATIM_FOLD, removed=VERBATIM_FOLD.removed - {"\u00ad"})
+def test_a_changed_class_changes_what_matches() -> None:
+    kept = replace(VERBATIM_FOLD, removed_categories=frozenset())
 
     assert VERBATIM_FOLD.span("cooperative", "a co\u00adoperative") is not None
     assert kept.span("cooperative", "a co\u00adoperative") is None
+
+
+def test_the_quotation_marks_are_unicodes_quotation_mark_property() -> None:
+    """The fold's quotation marks are Unicode's own class, never a list made for one language."""
+    regex = pytest.importorskip("regex")
+    found = {chr(code) for code in range(sys.maxunicode + 1) if regex.match(r"\p{Quotation_Mark}", chr(code))}
+
+    assert found == QUOTATION_MARKS
+
+
+@pytest.mark.parametrize(
+    ("excerpt", "segment", "kept"),
+    [
+        pytest.param(
+            'He said "the bound volume" appeared in 1931',
+            "He said \u201cthe bound volume\u201d appeared in 1931.",
+            "He said \u201cthe bound volume\u201d appeared in 1931",
+            id="curly-quotes",
+        ),
+        pytest.param(
+            "appeared in 1931-from Lantern",
+            "It appeared in\n  1931 \u2014 from Lantern Works.",
+            "appeared in\n  1931 \u2014 from Lantern",
+            id="a-space-more-or-less",
+        ),
+    ],
+)
+def test_an_excerpt_is_found_with_its_spaces_dropped_and_its_offsets_slice_the_segment(
+    excerpt: str, segment: str, kept: str
+) -> None:
+    span = excerpt_span(excerpt, segment)
+
+    assert span is not None and segment[span[0] : span[1]] == kept
+
+
+def test_an_excerpt_is_still_one_unbroken_stretch() -> None:
+    assert excerpt_span("appeared in 1931 from Lantern Works", "It appeared in 1931, from Lantern Works.") is None

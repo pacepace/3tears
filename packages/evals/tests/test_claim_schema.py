@@ -735,6 +735,50 @@ def test_a_tally_stored_before_the_unresolved_count_reads_none_unresolved() -> N
     assert ClaimJudgeCounts.model_validate(stored).unresolved_specific == 0
 
 
+def test_a_citation_by_ids_stores_their_text_and_a_subject_by_reference_stores_its_sentence_and_linking_words() -> None:
+    by_ids = ClaimCitation(ref="S1", stance="supports", ids=("S1.2", "S1.3"), text="It ran. It ran on.")
+    by_reference = ClaimCitation(
+        ref="S1",
+        stance="supports",
+        ids=("S1.3",),
+        text="She joined in 1979.",
+        subject_id="S1.1",
+        subject_text="Ann Lee is a drummer.",
+        linking="She",
+    )
+
+    for citation in (by_ids, by_reference):
+        assert ClaimCitation.model_validate(json.loads(json.dumps(citation.model_dump(mode="json")))) == citation
+    assert not {"ids", "text", "subject_id", "subject_text", "linking"} & set(
+        ClaimCitation(ref="S1", stance="supports").model_dump(mode="json")
+    ), "left out while unset, so a citation stored before ids is stored as before"
+
+
+@pytest.mark.parametrize(
+    ("fields", "refusal"),
+    [
+        pytest.param({"ids": ("S1.2",)}, "stores the text they hold", id="ids-without-text"),
+        pytest.param({"text": "It ran."}, "stores the text they hold", id="text-without-ids"),
+        pytest.param({"ids": ("S1.2",), "text": "It ran.", "quote": "It ran."}, "never a quote", id="ids-and-quote"),
+        pytest.param({"ids": ("S2.2",), "text": "It ran."}, "names ids", id="an-id-of-other-evidence"),
+        pytest.param({"ids": ("S1.1", "S1.2", "S1.3"), "text": "a"}, "too_long", id="three-ids"),
+        pytest.param(
+            {"ids": ("S1.2",), "text": "It ran.", "subject_id": "S1.1"},
+            "stores its sentence's text and the linking words",
+            id="subject-id-alone",
+        ),
+        pytest.param(
+            {"ids": ("S1.2",), "text": "It ran.", "subject_id": "S2.1", "subject_text": "A", "linking": "It"},
+            "names ids",
+            id="subject-id-of-other-evidence",
+        ),
+    ],
+)
+def test_a_citation_by_ids_holds_together(fields: dict[str, Any], refusal: str) -> None:
+    with pytest.raises(ValidationError, match=refusal):
+        ClaimCitation(ref="S1", stance="supports", **fields)
+
+
 def test_a_citation_s_spans_lie_inside_its_quote_and_its_quote_is_one_sentence_long() -> None:
     with pytest.raises(ValidationError, match="quotes nothing"):
         ClaimCitation(ref="S1", stance="supports", value_span=TextSpan(start=0, end=1))

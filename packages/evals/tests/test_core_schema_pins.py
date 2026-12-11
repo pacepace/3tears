@@ -90,7 +90,8 @@ PINNED_CORE_SCHEMA_MINOR = 28
 CORE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken under core 15.28: every core type's ``schema_minor`` default moved, a graded claim gained
     # ``unresolved`` with its failure and reply, a judge's claim counts gained ``unresolved_specific``,
-    # and a claim tally gained ``ground_asked``.
+    # a claim tally gained ``ground_asked``, and a citation and a web check gained the ids they cite with their text,
+    # and a subject by reference.
     "eval_action_job": "fab51a4edd36f1e7565f2d014704860c3df54fcaafc636e2f1deb5899c3a79de",
     "eval_analysis_attempt": "d2a3c33c946a31d60a5d2917dfc76cf854bbbeebef3a5440207e3ed4756ebd75",
     "eval_generation_slot": "93754f329ed9f2c63e1c3edd1d314cac9f684da073e494ac564764b4b027d021",
@@ -102,7 +103,7 @@ CORE_SHAPE_DIGESTS: dict[str, str] = {
     "eval_schedule_fire": "66239fb9423a953b8e54de80b4e00c1411f6447c24c04ba9987be606f03fc5ac",
     "eval_second_judge_pass": "246da36e09ef7cff358308857c9b5d1efd057f76e5f5b2af4852ab2e8392f116",
     "eval_sweep": "71bd71676a3820d66e11658a142af2547d93cc91ff403462006399af56ed16c3",
-    "eval_trace": "f9e5f2a146841e9ee91559cd6ca677448ad3b689fd56caea8e480fb2e705978c",
+    "eval_trace": "04c0482045adefbafc9fb84c544df27e8c6c725cc6c25af6247a7093c7e969c0",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

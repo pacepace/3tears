@@ -184,12 +184,12 @@ def _listing(*claims: dict[str, Any]) -> str:
 
 
 def _truth_supported() -> str:
-    cited = {"ref": "K1", "stance": "supports", "quote": _SENTENCE, "subject": "The Lantern Almanac", "value": "1921"}
+    cited = {"ids": ["K1.1"], "stance": "supports", "subject": "The Lantern Almanac", "value": "1921"}
     return json.dumps({"claims": [{"claim": 0, "citations": [cited], "suspect": False}]})
 
 
 def _ground_supported() -> str:
-    cited = {"ref": "S1", "quote": _NOTES.text, "subject": "The Lantern Almanac", "value": "1921"}
+    cited = {"ids": ["S1.1"], "subject": "The Lantern Almanac", "value": "1921"}
     return json.dumps({"claims": [{"claim": 0, "citations": [cited]}]})
 
 
@@ -433,10 +433,10 @@ async def test_the_extractions_repairs_count_against_the_criterions_repair_budge
 
 
 #: A truth answer citing a key fact the step never showed: a fault every repair is asked to fix.
-_MISCITED = {"ref": "K9", "stance": "supports", "quote": _SENTENCE, "subject": "The Lantern Almanac", "value": "1921"}
+_MISCITED = {"ids": ["K9.1"], "stance": "supports", "subject": "The Lantern Almanac", "value": "1921"}
 
 #: What the truth step names to the model when an answer cites ``K9``.
-_MISCITED_FAULT = "it cites K9, which is no evidence shown here; cite the refs listed under Evidence"
+_MISCITED_FAULT = "it cites K9.1, which is no sentence or row shown here; cite the id of one that is shown"
 
 
 async def test_a_cell_its_truth_repairs_lose_keeps_every_call_it_made_with_the_failure_each_repair_named() -> None:
@@ -462,7 +462,7 @@ async def test_a_cell_its_truth_repairs_lose_keeps_every_call_it_made_with_the_f
 
 
 async def test_a_cell_lost_after_its_last_round_keeps_the_failure_of_the_last_answer_not_the_one_repaired() -> None:
-    other = {**_MISCITED, "ref": "K8"}
+    other = {**_MISCITED, "ids": ["K8.1"]}
     truth = json.dumps({"claims": [{"claim": 0, "citations": [_MISCITED], "suspect": False}]})
     repaired = json.dumps({"citations": [other], "suspect": False})
     judge = _FakeClaimsJudge(script={"claim_truth": [truth], "claim_truth_repair": [repaired]})
@@ -474,8 +474,8 @@ async def test_a_cell_lost_after_its_last_round_keeps_the_failure_of_the_last_an
     record = trace.claim_losses[_CRITERION]
     assert record.calls[-1].reason == _MISCITED_FAULT, "the repair was asked to fix the first fault"
     assert record.failure == (
-        "the claim verifier could not repair 1 claim(s) in 1 round(s): truth claim 0: it cites K8, which is no "
-        "evidence shown here; cite the refs listed under Evidence"
+        "the claim verifier could not repair 1 claim(s) in 1 round(s): truth claim 0: it cites K8.1, which is no "
+        "sentence or row shown here; cite the id of one that is shown"
     ), "the failure kept is the repaired answer's own, which no call named"
 
 
@@ -495,7 +495,7 @@ async def test_a_truth_reply_asked_again_after_it_could_not_be_read_keeps_why_it
 
 async def test_a_fault_past_the_records_cap_is_cut_and_the_criterion_keeps_its_own_loss() -> None:
     # Recording must never change a grade's outcome: a fault longer than the cap is cut, never refused by the record.
-    long = {**_MISCITED, "ref": "K" + "9" * (CLAIM_LOSS_REASON_CHARS + 100)}
+    long = {**_MISCITED, "ids": ["K" + "9" * (CLAIM_LOSS_REASON_CHARS + 100) + ".1"]}
     truth = json.dumps({"claims": [{"claim": 0, "citations": [long], "suspect": False}]})
     repaired = json.dumps({"citations": [long], "suspect": False})
     judge = _FakeClaimsJudge(script={"claim_truth": [truth], "claim_truth_repair": [repaired]})
@@ -534,7 +534,7 @@ async def test_a_cell_its_re_ask_loses_names_the_re_ask_as_the_step_that_spent_t
 async def test_a_ground_claim_its_repairs_leave_failing_is_stored_unresolved_and_the_step_stands() -> None:
     """The claim's ground citation fails its one repair: the cell keeps its ground step, the claim reads not grounded,
     and the trace stores the failure the repair named and the grader's last reply, with no loss to record."""
-    miscited = {"ref": "S9", "quote": _NOTES.text, "subject": "The Lantern Almanac", "value": "1921"}
+    miscited = {"ids": ["S9.1"], "subject": "The Lantern Almanac", "value": "1921"}
     ground = json.dumps({"claims": [{"claim": 0, "citations": [miscited]}]})
     repaired = json.dumps({"citations": [miscited]})
     judge = _FakeClaimsJudge(script={"claim_ground": [ground], "claim_ground_repair": [repaired]})
@@ -548,7 +548,8 @@ async def test_a_ground_claim_its_repairs_leave_failing_is_stored_unresolved_and
     assert [call.role for call in trace.claim_grades[_CRITERION].calls] == ["extract", "truth", "ground", "repair"]
     assert (claim.grounded, claim.unresolved, claim.unresolved_reply) == (False, True, repaired)
     assert (
-        claim.unresolved_failure == "it cites S9, which is no evidence shown here; cite the refs listed under Evidence"
+        claim.unresolved_failure
+        == "it cites S9.1, which is no sentence or row shown here; cite the id of one that is shown"
     )
     assert sum(entry.unresolved_specific for entry in tally.by_judge) == sum(
         entry.asserted_specific for entry in tally.by_judge

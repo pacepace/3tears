@@ -41,6 +41,31 @@ truth readings too (`<c>_false_per_unit`, `<c>_false_unit_share` and the rest), 
 campaign holding runs graded on both sides shares no claim cell across them. To compare older runs with new ones, grade
 the older runs' stored cells again under the current claim definition.
 
+**Changed, citations by id:** the grader no longer copies a quote. Each passage, key fact and web window is shown split
+into its sentences or table rows under ids (`S3.1`, `K1.1`, `W2.3`; a document's title as `S3.0`), and a citation
+names one id, or two that follow each other in one piece of evidence, with the exact words of that text that name the
+claim's subject and state the value. Code extracts the cited text, so a quote that is not on the page, or runs past
+300 characters, can no longer fail a citation; a long sentence is one id. Where the value's sentence names its subject
+only by reference ("She joined in 1979", "Elle a rejoint le groupe en 1979"), the citation adds a subject id, the title
+or an earlier sentence of the same evidence that names it, and the linking words it relies on ("She", "Elle"). Code
+checks only language-neutral structure (owner, 2026-12-11): that the ids were shown for the claim and how they
+relate, and that the words the grader names stand in the cited text under Unicode-level folding (NFKC, case folding,
+Unicode whitespace, every quotation mark and every dash to one). No pronoun list, number-word table or other
+language rule lives in code: a value written otherwise than the sentence writes it ("1979" for "nineteen
+seventy-nine"), or in the claim's own wording, is asked again, the repair naming the words and showing the sentence.
+Sentences end at Unicode's sentence terminals (`。` and `！` included) and at line breaks. The same citation repeated,
+or an id named twice, is one citation; a reply's answer to a claim not asked is left out, and an asked claim it leaves
+unanswered is asked again alone, never the whole reply. The truth step, its re-ask and repairs, the ground step and
+the web step all cite this way. The extractor finds an excerpt in its segment under the same folding with spaces
+dropped, so a space more or less never costs it a repair. The verifier's, the extractor's and the web step's
+identities move again.
+
+**Hosts, citations by id:** `ClaimCitation` and `WebCheckRecord` gain `ids` and `text`, and `subject_id`,
+`subject_text` and `linking` (core minor 15.28, each optional and left out while unset). A citation by ids stores no
+`quote`; a web check's record still stores its `quote` and `value_span`, cut from the cited text to at most 300
+characters, so a reader of quotes still finds the value. A grade stored before keeps its quotes and reads as it did.
+A host that renders a citation reads `text`, and `subject_text` beside it where a subject id is set.
+
 ### evals: the analyst's headline is the reader's most important takeaway
 
 **Changed:** the shipped analyst skill frames a report's headline as the single most important takeaway for the

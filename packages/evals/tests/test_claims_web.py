@@ -127,14 +127,17 @@ def _truth(claim: int, *, suspect: bool = True, cited: list[dict[str, Any]] | No
 
 
 def _verdict(outcome: str = "true", **overrides: Any) -> str:
-    answer: dict[str, Any] = {"outcome": outcome, "ref": None, "quote": None, "subject": None, "value": None}
+    answer: dict[str, Any] = {
+        "outcome": outcome,
+        "ids": None,
+        "subject": None,
+        "value": None,
+        "subject_id": None,
+        "linking": None,
+    }
     if outcome != "inconclusive":
-        answer.update(
-            ref="W1",
-            quote="The Lantern Almanac was first printed in 1921 by Harrow Press.",
-            subject="The Lantern Almanac",
-            value="1921",
-        )
+        # The first window's first sentence: "The Lantern Almanac was first printed in 1921 by Harrow Press."
+        answer.update(ids=["W1.1"], subject="The Lantern Almanac", value="1921")
     answer.update(overrides)
     return json.dumps(answer)
 
@@ -355,7 +358,7 @@ async def test_a_nominated_claim_the_web_confirms_reads_true_ungrounded_by_a_quo
 
 async def test_a_nominated_claim_a_window_contradicts_reads_contradicted_against_the_web() -> None:
     page = WebPage(url="https://example.org/almanac", title="", text="The Lantern Almanac was first printed in 1931.")
-    contradiction = _verdict("false", quote="The Lantern Almanac was first printed in 1931.", value="1931")
+    contradiction = _verdict("false", value="1931")
     judge = _FakeWebJudge(script={"claim_web_verdict": [contradiction]})
 
     result, trace = await _cell(judge, _FakeWebSearch(pages=(page,)))
@@ -369,7 +372,7 @@ async def test_a_nominated_claim_a_window_contradicts_reads_contradicted_against
 async def test_case_evidence_decides_a_claim_the_web_never_searches_past(stance: str) -> None:
     case = EvidenceDocument(id="catalogue", provenance="case", title="Catalogue", text=_FIRST)
     evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(case,))
-    cited = {"ref": "S1", "stance": stance, "quote": _FIRST, "subject": "The Lantern Almanac", "value": "1921"}
+    cited = {"ids": ["S1.1"], "stance": stance, "subject": "The Lantern Almanac", "value": "1921"}
     judge = _FakeWebJudge(script={"claim_truth": [_truth(0, suspect=False, cited=[cited])]})
     port = _FakeWebSearch()
     template = _template()
@@ -407,8 +410,8 @@ async def test_a_case_conflict_the_reask_still_cites_both_sides_of_is_never_sear
     press = EvidenceDocument(id="press-ledger", provenance="case", title="Press ledger", text=later)
     evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(catalogue, press))
     both = [
-        {"ref": "S1", "stance": "supports", "quote": _FIRST, "subject": "The Lantern Almanac", "value": "1921"},
-        {"ref": "S2", "stance": "contradicts", "quote": later, "subject": "The Lantern Almanac", "value": "1923"},
+        {"ids": ["S1.1"], "stance": "supports", "subject": "The Lantern Almanac", "value": "1921"},
+        {"ids": ["S2.1"], "stance": "contradicts", "subject": "The Lantern Almanac", "value": "1923"},
     ]
     judge = _FakeWebJudge(
         script={
@@ -470,7 +473,7 @@ async def test_a_port_with_no_declared_rate_bills_each_query_at_its_own_ceiling_
 
 
 async def test_a_decisive_answer_whose_quote_is_in_no_window_is_asked_again_and_the_fixed_answer_stands() -> None:
-    invented = _verdict(quote="The almanac first appeared in 1921, the press says.")
+    invented = _verdict(value="1921, the press says")
     judge = _FakeWebJudge(script={"claim_web_verdict": [invented]})
 
     _, trace = await _cell(judge, _FakeWebSearch())
@@ -492,14 +495,12 @@ _MIXED = {
         _truth(
             1,
             suspect=False,
-            cited=[
-                {"ref": "S1", "stance": "supports", "quote": _SECOND, "subject": "Its pages", "value": "green cloth"}
-            ],
+            cited=[{"ids": ["S1.1"], "stance": "supports", "subject": "Its pages", "value": "green cloth"}],
         ),
     ],
 }
 
-_UNQUOTED = _verdict("false", quote="It was first printed in 1931.", value="1931")
+_UNQUOTED = _verdict("false", value="1931")
 
 
 @pytest.mark.parametrize(
@@ -546,7 +547,7 @@ async def test_a_failed_web_step_is_its_own_loss_and_every_verdict_case_evidence
 
 def _no_window(ref: str) -> str:
     """What the web step names to the model when an answer cites a window it was not shown."""
-    return f"it cites {ref}, which is no window shown here; cite the refs listed under Windows"
+    return f"it cites {ref}, which is no sentence or row shown here; cite the id of one that is shown"
 
 
 async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_repair_named() -> None:
@@ -554,8 +555,8 @@ async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_
     # answer's own fault as the failure that spent the budget.
     judge = _FakeWebJudge(
         script={
-            "claim_web_verdict": [_verdict(ref="W9")],
-            "claim_web_repair": [_verdict(ref="W8"), _verdict(ref="W7")],
+            "claim_web_verdict": [_verdict(ids=["W9.1"])],
+            "claim_web_repair": [_verdict(ids=["W8.1"]), _verdict(ids=["W7.1"])],
         }
     )
 
@@ -568,11 +569,12 @@ async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_
         ("truth", "truth", None),
         ("web", "web", None),
         ("web", "web", None),
-        ("web", "repair", _no_window("W9")),
-        ("web", "repair", _no_window("W8")),
+        ("web", "repair", _no_window("W9.1")),
+        ("web", "repair", _no_window("W8.1")),
     ], "each repair names the failure it was asked to fix"
     assert record.failure == (
-        "web step: the web check of claim 0 could not be repaired within the step's repair budget: " + _no_window("W7")
+        "web step: the web check of claim 0 could not be repaired within the step's repair budget: "
+        + _no_window("W7.1")
     ), "the failure kept is the last answer's own, which no call named"
     assert [ClaimCall.model_validate(call.model_dump(exclude={"step", "reason"})) for call in record.calls] == list(
         trace.claim_grades[_CRITERION].calls
@@ -594,8 +596,8 @@ async def test_web_replies_asked_again_after_they_could_not_be_read_keep_why_the
     judge = _FakeWebJudge(
         script={
             "claim_web_queries": ["not json", _ANSWERS["claim_web_queries"]],
-            "claim_web_verdict": ["not json", _verdict(ref="W9")],
-            "claim_web_repair": [_verdict(ref="W9")],
+            "claim_web_verdict": ["not json", _verdict(ids=["W9.1"])],
+            "claim_web_repair": [_verdict(ids=["W9.1"])],
         }
     )
 
@@ -624,7 +626,7 @@ async def test_claims_past_the_cells_web_budget_read_skipped_cap_and_unverifiabl
 
 async def test_a_restatement_takes_its_originals_web_outcome_from_the_one_check_made() -> None:
     listing = _listing(_listed(0, _FIRST), {**_listed(2, _FIRST), "restates": _FIRST.rstrip(".")})
-    contradiction = _verdict("false", quote="The Lantern Almanac was first printed in 1931.", value="1931")
+    contradiction = _verdict("false", value="1931")
     page = WebPage(url="https://example.org/almanac", title="", text="The Lantern Almanac was first printed in 1931.")
     judge = _FakeWebJudge(script={"claim_listing": [listing], "claim_web_verdict": [contradiction]})
     port = _FakeWebSearch(pages=(page,))
@@ -1522,7 +1524,7 @@ async def test_a_rejudge_finishes_a_lost_web_step_alone_and_never_searches_a_che
 
 async def test_a_web_step_finished_again_keeps_the_repairs_it_spent_and_loses_only_the_web_again() -> None:
     # The cell's one web repair went on claim 0's first answer; claim 1's search then failed.
-    unquoted = _verdict(quote="The almanac first appeared in 1921, the press says.")
+    unquoted = _verdict(value="1921, the press says")
     listing = _listing(_listed(0, _FIRST), _listed(1, _SECOND))
     first = _FakeWebJudge(
         script={

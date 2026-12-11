@@ -91,13 +91,16 @@ def graded_cell(
             "verdict": verdict,
             "decided_by": 0,
             "grounded": ground,
-            "ground_citations": (ClaimCitation(ref="S2", stance="supports", quote=texts[0]),) if ground else (),
+            # The shelf notes' first sentence, cited by its id, as a verify call's grader answers.
+            "ground_citations": (
+                (ClaimCitation(ref="S2", stance="supports", ids=("S2.1",), text=texts[0]),) if ground else ()
+            ),
         }
         if verdict in ("supported", "contradicted"):
             stance: Literal["supports", "contradicts"] = "supports" if verdict == "supported" else "contradicts"
             fields.update(
                 graded_against="case",
-                truth_citations=(ClaimCitation(ref="S1", stance=stance, quote=_CATALOGUE),),
+                truth_citations=(ClaimCitation(ref="S1", stance=stance, ids=("S1.1",), text=_CATALOGUE),),
             )
         elif verdict == "true_ungrounded":
             fields.update(graded_against="web", suspect=True, nominated_by="judge", web="checked")
@@ -113,6 +116,8 @@ def graded_cell(
                         deciding_url=window.url,
                         quote=text,
                         value_span=TextSpan(start=len(text) - 5, end=len(text) - 1),
+                        ids=("W1.1",),
+                        text=text,
                     )
                 )
         claims.append(GradedClaim.model_validate(fields))

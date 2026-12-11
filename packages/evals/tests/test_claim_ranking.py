@@ -845,6 +845,11 @@ def test_the_aspect_page_names_a_claim_reading_as_the_report_does_and_marks_a_wi
     assert strata_rows and all("withheld: its arms lost cells unevenly" in line for line in strata_rows), (
         "the strata table marks a withheld reading in place of every figure"
     )
+    (unresolved,) = [line for line in page.splitlines() if line.startswith("|") and "Unresolved share" in line]
+    assert "▸" not in unresolved.split(" | ")[0], "only the lookup arm, which read documents, carries the share"
+    assert unresolved.endswith("| 0% ± 0 (n=12) | 0% ± 0 (n=6) | 0% ± 0 (n=6) |"), (
+        "its figures, read over the lookup arm's cells that kept a reading, never withheld against an arm with none"
+    )
 
 
 def test_the_page_calls_a_per_unit_rate_a_number_and_a_share_a_share_never_a_score() -> None:

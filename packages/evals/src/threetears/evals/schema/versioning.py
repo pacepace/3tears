@@ -596,7 +596,13 @@ CORE_SCHEMA_VERSION: int = 15
 #:   ``ClaimLoss`` gains ``unresolved_over_ceiling``: a ground step lost alone because more of the cell's asserted
 #:   specific claims were left unresolved than the larger of 10% of them or 2. In no identity, key, label key or
 #:   digest. An older build reads an unresolved claim as not grounded, which it is, and keeps the fields and the loss
-#:   under its newer-minor tolerance.
+#:   under its newer-minor tolerance. A claim citation, and a web check's record, cite by sentence or row ids:
+#:   ``ClaimCitation.ids`` and ``WebCheckRecord.ids`` (default empty, at most two) with ``text`` (default None), the
+#:   text they hold as the evidence holds it; a subject named only by reference adds ``subject_id``,
+#:   ``subject_text`` and ``linking`` (default None), the sentence naming it and the words the grader says refer to
+#:   it. Each is left out while unset. A citation by ids stores no ``quote`` (optional before it); a web check still
+#:   stores its ``quote`` and ``value_span``, cut from the text to at most CLAIM_QUOTE_CHARS, so an older build reads
+#:   where its value stands.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 CORE_SCHEMA_MINOR: int = 28
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""

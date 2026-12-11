@@ -15,11 +15,13 @@ claim's anchors, at most ``page_chars`` of each page. One more call reads the nu
 ``false`` or ``inconclusive``. A claim past the cell's budget is not checked (``skipped_cap``), and neither is one the
 run's cost cap or the cell's deadline leaves unchecked: what was not checked reads ``unverifiable``, never false.
 
-**A decisive answer quotes a window it was shown**, under the rule every claim's quote follows
-(:func:`~threetears.evals.kernel.claims.verification.check_quote`): one sentence or row of that window, verbatim, at
-most :data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS` characters, with the words naming the claim's subject
-and those stating the value inside it and in one sentence. What is stored is the window's own slice. An answer that
-fails is asked again alone, naming why, within the step's own repair budget, as each verify step's is. The prompt asks
+**A decisive answer cites a window it was shown by ids**, under the rule every claim's citation follows
+(:func:`~threetears.evals.kernel.claims.verification.check_ids`): each window is shown with its sentences or rows
+numbered (``W2.1``, ``W2.2``), the answer names one id or two that follow each other in one window, and the words
+naming the claim's subject and those stating the value must stand in the text they hold, which code extracts. What is
+stored is the ids and the window's own text, with the stretch of it, at most
+:data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS` characters, that holds the value as the record's quote, so a
+build that reads no ids still reads where the value stands. An answer that fails is asked again alone, naming why, within the step's own repair budget, as each verify step's is. The prompt asks
 for the windows and nothing else: what the model remembers never decides a claim.
 
 **What is read is stored, and never searched again.** Each check's searches, every result's address, the windows read
@@ -58,11 +60,13 @@ from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.host.apparatus import ApparatusError
 from threetears.evals.kernel.claims.verification import (
-    CheckedQuote,
+    CheckedIds,
     WebGraded,
     anchors_of,
-    check_quote,
-    quote_check_definition,
+    check_ids,
+    ids_check_definition,
+    number_sentences,
+    numbered_text,
     select_spans,
 )
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
@@ -74,11 +78,13 @@ from threetears.evals.schema.completion import CompletionClient, CompletionProto
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
+    CLAIM_CITATION_IDS,
     CLAIM_QUOTE_CHARS,
     ClaimCall,
     KnownClaimLoss,
     PageBudget,
     RepairBudget,
+    TextSpan,
     WebBudget,
     WebCheckRecord,
     WebWindow,
@@ -114,18 +120,27 @@ _QUERY_SYSTEM: Final = (
 )
 
 _VERDICT_RULES: Final = (
-    # one line: the only placeholder is CLAIM_QUOTE_CHARS, an int; every rule's line is written here in full
+    # one line: the only placeholder is CLAIM_CITATION_IDS, an int; every rule's line is written here in full
     "Read the claim against the numbered windows of web pages given, and nothing else: not what you remember.\n"
     "- outcome true: a window states this same fact about this same subject.\n"
     "- outcome false: a window states a different value for this same subject and relation.\n"
-    "- outcome inconclusive: no window states it, or the windows disagree. Give ref, quote, subject and value as null.\n"
+    "- outcome inconclusive: no window states it, or the windows disagree. Give ids, subject, value, subject_id and "
+    "linking as null.\n"
     "- Bind the value to its subject. A window that states a value for a neighbouring subject (another item, edition, "
     "date, person or place) bears on nothing here, even when its value matches the claim's.\n"
     "- An omission contradicts nothing: a window that does not state the claim's fact is no answer.\n"
-    "- For true or false, give ref: the window's ref (W1, W2, ...); quote: the one sentence or table row of that "
-    f"window that states it, copied exactly as it is written, at most {CLAIM_QUOTE_CHARS} characters, never "
-    "shortened with an ellipsis; subject: the words of that quote that name the claim's subject; and value: the words "
-    "of that quote that state the value at issue."
+    "- For true or false, give ids: each sentence or table row of a window is shown on its own line under an id "
+    "([W2.1], [W2.2], ...), and its page's title under its .0 id ([W2.0]); give the id of the one that states it, or, "
+    "where one names the claim's subject and the next states the value, the ids of those two, never more than "
+    f"{CLAIM_CITATION_IDS}, never a title. Give subject: the words of those sentences that name the claim's subject; "
+    "and value: the words of them that state the value at issue.\n"
+    "- Where the sentence stating the value names the subject only by reference (he, she, it, the band), give "
+    "subject_id: the id of the title or of an earlier sentence of the same window that names it, and subject: the "
+    "words of that sentence that name it; and give linking: the words of the value's sentence that refer to it. "
+    "Otherwise give subject_id and linking as null.\n"
+    "- Copy every word you give exactly as the sentence you cite writes it, in the page's own language and spelling, "
+    "and never in the claim's own wording: never shortened or lengthened, translated, reworded, or written as a "
+    "number where the text writes words."
 )
 
 _VERDICT_SYSTEM: Final = (
@@ -147,7 +162,8 @@ _CLAIM_TEMPLATE: Final = 'The claim: {claim}\nIt is said as: "{excerpt}"'
 
 _QUERY_USER_TEMPLATE: Final = "# The claim\n\n{claim}"
 
-_WINDOW_TEMPLATE: Final = "{ref}. From {title}{snippet}:\n{text}"
+#: A window as a call is shown it: its ref, then its page's title under the ``.0`` id and its sentences, each under its id.
+_WINDOW_TEMPLATE: Final = "{ref}. A window of a web page{snippet}, its title first:\n{text}"
 
 _SNIPPET_NOTE: Final = " (the search result's snippet only)"
 
@@ -160,7 +176,7 @@ _REPAIR_TEMPLATE: Final = (
 )
 
 #: Every failure a web call is told, as the templates it is written from: what the judge is shown, so part of the
-#: identity. A quote's own failures are :func:`~threetears.evals.kernel.claims.verification.check_quote`'s.
+#: identity. A citation's own failures are :func:`~threetears.evals.kernel.claims.verification.check_ids`'s.
 _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
     {
         "shape": "it is not the shape the response format states ({problems})",
@@ -168,8 +184,7 @@ _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
         "too_many": "it writes {count} searches; write at most {most}",
         "blank": "search {place} is blank; each search names what it looks for",
         "twice": "it writes {query!r} more than once; write each search once",
-        "no_ref": "its answer {outcome} names no window; a true or false answer quotes the window that states it",
-        "unknown_ref": "it cites {ref}, which is no window shown here; cite the refs listed under Windows",
+        "no_ref": "its answer {outcome} names no id; a true or false answer cites the window's sentence that states it",
         "correction": "{failure}; and the last correction could not be used: {why}",
     }
 )
@@ -180,9 +195,10 @@ _VERDICT_SCHEMA: Final[dict[str, Any]] = {
     "type": "object",
     "properties": {
         "outcome": {"type": "string", "enum": ["true", "false", "inconclusive"]},
-        "ref": _NULLABLE_STRING,
-        "quote": _NULLABLE_STRING,
+        "ids": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
         "subject": _NULLABLE_STRING,
+        "subject_id": _NULLABLE_STRING,
+        "linking": _NULLABLE_STRING,
         "value": _NULLABLE_STRING,
     },
 }
@@ -298,9 +314,10 @@ class _Queries(EvalBaseModel):
 
 class _Verdict(EvalBaseModel):
     outcome: Literal["true", "false", "inconclusive"]
-    ref: str | None = Field(default=None)
-    quote: str | None = Field(default=None)
+    ids: list[str] | None = Field(default=None)
     subject: str | None = Field(default=None)
+    subject_id: str | None = Field(default=None)
+    linking: str | None = Field(default=None)
     value: str | None = Field(default=None)
 
 
@@ -327,8 +344,8 @@ class WebCheck:
 
 def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> str:
     """A digest of everything that shapes a web check's verdict: the prompts with the host's guidance, the reply
-    schemas, the templates, the failures it names, the quote rule, the budget, the repair budget, the attempts and
-    the title cap. No client is read, so a criterion's fingerprint states it from the criterion alone.
+    schemas, the templates, the failures it names, the citation rule, the quote cap, the budget, the repair budget, the
+    attempts and the title cap. No client is read, so a criterion's fingerprint states it from the criterion alone.
 
     :param budget: The criterion's web budget.
     :param repairs: Its repair budget, which the web step holds on its own.
@@ -352,7 +369,8 @@ def web_definition(budget: WebBudget, repairs: RepairBudget, guidance: str) -> s
             ],
             "schemas": [_query_format(), _verdict_format(), _repair_format()],
             "faults": dict(_FAULTS),
-            "quotes": quote_check_definition(),
+            "citations": ids_check_definition(),
+            "quote_chars": CLAIM_QUOTE_CHARS,
             "budget": budget.model_dump(mode="json"),
             "repairs": repairs.model_dump(mode="json"),
             "attempts": _ATTEMPTS,
@@ -446,7 +464,7 @@ class WebChecker:
 
         Per claim checked, up to ``max_checked_per_cell``: the call writing its searches, each asked up to its
         attempts; ``max_queries_per_claim`` searches at ``query_usd``; and the reading call, up to its attempts, over
-        the most windows the budget lets it read with their headings. Then the most answers the repair budget lets
+        the most windows the budget lets it read with their headings and each sentence's id. Then the most answers the repair budget lets
         the step ask again, each over the same windows. A claim's text is bounded by the echo allowance of the
         longest segment (:func:`~threetears.evals.kernel.claims.extraction.echo_chars`).
 
@@ -463,9 +481,17 @@ class WebChecker:
         pages = budget.max_queries_per_claim * budget.results_per_query
         per_page = budget.page_chars // budget.window_chars + 1
         heading = _WINDOW_TEMPLATE.format(
-            ref=f"W{_WIDEST_REF}", title=filler(_TITLE_CHARS), snippet=_SNIPPET_NOTE, text=""
+            ref=f"W{_WIDEST_REF}",
+            snippet=_SNIPPET_NOTE,
+            text=numbered_text(f"W{_WIDEST_REF}", "", title=filler(_TITLE_CHARS)),
         )
-        windows = "x" * (pages * (4 * budget.page_chars + per_page * (len(heading.encode("utf-8")) + 2)))
+        # Each sentence or row of a window takes a line under its id. A sentence holds at least one character and,
+        # but for a window's last, the break after it, so a page's windows hold at most one per two characters read
+        # and one more per window.
+        # The widest line's id: a ref as wide as any, and a place as wide as a page's characters (over by a little).
+        prefix = len(numbered_text(f"W{_WIDEST_REF}.{budget.page_chars}", ".").encode("utf-8")) + 1
+        numbering = (budget.page_chars // 2 + per_page) * prefix
+        windows = "x" * (pages * (4 * budget.page_chars + per_page * (len(heading.encode("utf-8")) + 2) + numbering))
         query = call_ceiling(
             self.client,
             system=self._prompts.query_system,
@@ -720,9 +746,8 @@ class WebChecker:
         numbered = "\n\n".join(
             _WINDOW_TEMPLATE.format(
                 ref=ref,
-                title=json.dumps(window.title or window.url, ensure_ascii=False),
                 snippet=_SNIPPET_NOTE if window.snippet_only else "",
-                text=window.text,
+                text=numbered_text(ref, window.text, title=window.title or window.url),
             )
             for ref, window in shown.items()
         )
@@ -761,18 +786,27 @@ class WebChecker:
                 loss="repair_budget_spent",
             )
         assert decided is not None
-        ref, quote = decided
-        window = shown[ref] if ref is not None else None
+        if decided.cited is None:
+            return WebCheckRecord(
+                claim=position, queries=queries, urls=urls, windows=windows, outcome=answer.outcome
+            ), call
+        cited = decided.cited
+        quote, subject_span, value_span = _quote_of(cited)
         record = WebCheckRecord(
             claim=position,
             queries=queries,
             urls=urls,
             windows=windows,
             outcome=answer.outcome,
-            deciding_url=None if window is None else window.url,
-            quote=None if quote is None else quote.quote,
-            subject_span=None if quote is None else quote.subject,
-            value_span=None if quote is None else quote.value,
+            deciding_url=shown[cited.ref].url,
+            quote=quote,
+            subject_span=subject_span,
+            value_span=value_span,
+            ids=cited.ids,
+            text=cited.text,
+            subject_id=cited.subject_id,
+            subject_text=cited.subject_text,
+            linking=cited.linking,
         )
         return record, call
 
@@ -896,26 +930,58 @@ class WebChecker:
         ) from refused
 
 
-def _checked(
-    answer: _Verdict, shown: Mapping[str, WebWindow]
-) -> tuple[tuple[str | None, CheckedQuote | None] | None, str | None]:
-    """An answer checked: an inconclusive one as it stands, a decisive one by its quote of a window it was shown.
+@dataclass(frozen=True)
+class _Decided:
+    """An answer that passed its checks: its citation, None for an inconclusive one."""
 
-    :return: The deciding window's ref and the checked quote (both None for inconclusive), or the failure named.
+    cited: CheckedIds | None
+
+
+def _checked(answer: _Verdict, shown: Mapping[str, WebWindow]) -> tuple[_Decided | None, str | None]:
+    """An answer checked: an inconclusive one as it stands, a decisive one by its ids of a window it was shown.
+
+    :return: What it decided, or the failure named.
     """
     if answer.outcome == "inconclusive":
-        return (None, None), None
-    ref = (answer.ref or "").strip()
-    if not ref:
+        return _Decided(cited=None), None
+    if not answer.ids:
         return None, _FAULTS["no_ref"].format(outcome=answer.outcome)
-    if ref not in shown:
-        return None, _FAULTS["unknown_ref"].format(ref=ref)
-    quote, fault = check_quote(
-        ref, quote=answer.quote, subject=answer.subject, value=answer.value, shown=shown[ref].text
+    texts = {ref: window.text for ref, window in shown.items()}
+    cited, fault = check_ids(
+        answer.ids,
+        subject=answer.subject,
+        value=answer.value,
+        subject_id=answer.subject_id,
+        linking=answer.linking,
+        sentences=number_sentences(texts, {ref: window.title or window.url for ref, window in shown.items()}),
+        text_of=texts.__getitem__,
     )
-    if quote is None:
+    if cited is None:
         return None, fault
-    return (ref, quote), None
+    return _Decided(cited=cited), None
+
+
+def _quote_of(cited: CheckedIds) -> tuple[str, TextSpan | None, TextSpan]:
+    """The stretch of a citation's text, at most :data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS`
+    characters, that holds its value, and its subject where both fit: the record's quote, which a build that reads no
+    ids reads. Its spans are offsets in that stretch; the subject's is None where it does not fit, or a subject id
+    names it.
+    """
+    text, subject, value = cited.text, cited.subject, cited.value
+    low, high = (
+        (value.start, value.end) if subject is None else (min(subject.start, value.start), max(subject.end, value.end))
+    )
+    keeps_subject = subject is not None and high - low <= CLAIM_QUOTE_CHARS
+    start = max(0, min(low if keeps_subject else value.start, len(text) - CLAIM_QUOTE_CHARS))
+    end = min(len(text), start + CLAIM_QUOTE_CHARS)
+    value_end = min(value.end, end)
+    shifted_value = TextSpan(start=value.start - start, end=value_end - start)
+    shifted_subject = (
+        TextSpan(start=subject.start - start, end=subject.end - start)
+        if subject is not None and keeps_subject
+        else None
+    )
+    return text[start:end], shifted_subject, shifted_value
 
 
 def _unreadable(refused: ValueError) -> str:
