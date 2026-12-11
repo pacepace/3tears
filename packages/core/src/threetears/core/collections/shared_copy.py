@@ -728,7 +728,13 @@ class AppliedTables:
             held: Mapping[str, Any] = self.parts[table]
         else:
             held = _parts_of(self.files, table)
-        wanted = None if scopes is None or not rule.split else frozenset(scopes)
+        # a table kept across scopes in a part per scope (``PartRule.across``) is seen whole whatever the scopes: a
+        # change's settle reads other scopes' rows of it by key (reports' model finish: a model's rows of every state
+        # by its (model, table) prefix). Its parts are mapped, never loaded; a five-row change of one state reads its
+        # keys' rows by the settle's keyed steps and rewrites that state's part alone (6 rows of the night's 312), the
+        # first shape's one part being all 312 rewritten. A version still holding the first shape's one part
+        # (WHOLE_PART) is read here the same, every row of it
+        wanted = None if scopes is None or not rule.split or rule.across else frozenset(scopes)
         chunks: list[pa.Table] = []
         for part, source in sorted(held.items()):
             # a pack holds many scopes, and so does a split table's one part (it crossed the floor and is re-cut by its
@@ -1450,7 +1456,10 @@ class _Tables:
 
     def packing(self, table: str) -> bool:
         """whether ``table``'s small scopes are packed as it is cut."""
-        return self.rules[table].split and self.pack_below > 0 and table not in self.unpacked
+        # a table kept across scopes in a part per scope is never packed: a pack rewrites every scope of it whole, the
+        # cost its per-scope parts are there to remove (owner's ruling 2026-12-11 19:45Z)
+        rule = self.rules[table]
+        return rule.split and not rule.across and self.pack_below > 0 and table not in self.unpacked
 
     @property
     def merging(self) -> _Merges:
@@ -4292,9 +4301,10 @@ class _Result:
         held = self.base.get(file_name(table, part))
         rule = self.rules.get(table)
         if rule is not None and rule.across_scopes is not None and rows.num_rows > rule.across_scopes:
-            # a table kept across scopes is one part, rewritten by every change to it: its declared bound is what keeps
-            # that rewrite (and its checkpoint's patch, and a start's load of it) sized to the declaration, never to
-            # how far it grew. Refused before anything is written: the job fails and the change is not published
+            # a table kept across scopes in one part is rewritten by every change to it: its declared bound is what
+            # keeps that rewrite (and its checkpoint's patch, and a start's load of it) sized to the declaration, never
+            # to how far it grew; in a part per scope, each part is held to it. Refused before anything is written:
+            # the job fails and the change is not published
             raise ValueError(
                 f"{table} is kept across scopes at most {rule.across_scopes} rows; this change leaves it "
                 f"{rows.num_rows}: raise its declared bound (FollowedTable.across_scopes), or give it a scope"
@@ -7615,7 +7625,7 @@ def _pack_job(context: JobContext, plan: _MergePlan, files: Mapping[str, Any]) -
     rules = frozen(plan.rules)
     best: tuple[int, str, tuple[str, ...]] | None = None
     for table, rule in sorted(rules.items()):
-        if not rule.split or table in plan.unpacked:
+        if not rule.split or rule.across or table in plan.unpacked:
             continue
         sizes = frozen((part, files[file_name(table, part)].nbytes) for part in _parts_of(files, table))
         now, after, small = _packing_due(sizes, below, plan.pack_target)

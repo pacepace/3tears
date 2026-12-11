@@ -509,6 +509,35 @@ class VoteTotals:
         return DerivedPages(pages=[ChangePage(ROWS, VOTE_TOTALS, totals)], whole=frozenset({VOTE_TOTALS}))
 
 
+#: the change-cost test's derived table kept across scopes (``test_kept_across_scopes_change_cost``): each followed
+#: ``votes`` row as a change wrote it, so each state holds its own few rows of it, as reports'
+#: ``lsf_model_state_finish`` holds a state's models x long tables
+MIRRORED = "mirrored_votes"
+MIRRORED_SCHEMA = pa.schema(
+    [pa.field("state", pa.string()), pa.field("geo_id", pa.int64()), pa.field("votes", pa.int64())]
+)
+
+
+@dataclass(frozen=True, slots=True)
+class MirroredVotes:
+    """derives :data:`MIRRORED` from the followed ``votes`` table's change alone: the rows the change wrote, by key,
+    no held row read."""
+
+    def derive(self, applied: AppliedTables) -> Sequence[ChangePage]:
+        """the change's own rows of ``votes``, as :data:`MIRRORED`'s.
+
+        :param applied: what the change did
+        :ptype applied: AppliedTables
+        :return: one rows page, or none
+        :rtype: Sequence[ChangePage]
+        """
+        rows = applied.rows.get("votes")
+        pages: list[ChangePage] = []
+        if rows is not None and rows.num_rows:
+            pages.append(ChangePage(ROWS, MIRRORED, rows.select(MIRRORED_SCHEMA.names).cast(MIRRORED_SCHEMA)))
+        return pages
+
+
 @dataclass(frozen=True, slots=True)
 class TotalsOf:
     """:class:`VoteTotals` over another followed table, ``source``: its changed states' totals marked ``change`` on a

@@ -395,15 +395,25 @@ class PartRule:
     scope_column: str | None = None
     locator: str | None = None
     run_column: str | None = None
-    #: a table kept across scopes (:attr:`DeclaredTable.across_scopes`): the most rows its one part may hold, refused
-    #: past it by the apply that would write more (``shared_copy``); None for no bound
+    #: a table kept across scopes (:attr:`DeclaredTable.across_scopes`): the most rows a part of it may hold, refused
+    #: past it by the apply that would write more (``shared_copy``); None for no bound. With no ``scope_column`` it is
+    #: one part (the first shape); with one, a part per scope value that the change's settle still sees whole
+    #: (:attr:`across`), so a change rewrites its own scopes' parts alone (owner's ruling 2026-12-11 19:45Z)
     across_scopes: int | None = None
 
     def __post_init__(self) -> None:
-        if self.across_scopes is not None and (self.scope_column is not None or self.across_scopes < 1):
+        if self.across_scopes is not None and self.across_scopes < 1:
             raise ValueError(
-                f"{self.table}: a table kept across scopes is one part with no scope column, bounded by a positive "
-                f"row count; got scope column {self.scope_column!r} and bound {self.across_scopes!r}"
+                f"{self.table}: a table kept across scopes is bounded by a positive row count; got {self.across_scopes!r}"
+            )
+        if (
+            self.across_scopes is not None
+            and self.scope_column is not None
+            and (self.locator is not None or self.run_column is not None or self.scope_column not in self.key)
+        ):
+            raise ValueError(
+                f"{self.table}: a table kept across scopes in a part per scope is cut by a key column alone, no locator "
+                f"and no run; got scope column {self.scope_column!r}, locator {self.locator!r}, run {self.run_column!r}"
             )
         if self.run_column is not None and self.scope_column is None:
             raise ValueError(
@@ -430,6 +440,16 @@ class PartRule:
         """
         return self.scope_column is not None
 
+    @property
+    def across(self) -> bool:
+        """whether the table is kept across scopes in a part per scope value: cut as a split table is, yet a change's
+        settle sees every scope's part (``shared_copy.AppliedTables.table``) and nothing packs its parts.
+
+        :return: True for a table kept across scopes with a scope column
+        :rtype: bool
+        """
+        return self.across_scopes is not None and self.scope_column is not None
+
 
 class TableShape(Protocol):
     """what :func:`part_rules` reads of a table: its name, its key and its declared scope. A followed table
@@ -453,8 +473,8 @@ class TableShape(Protocol):
 
     @property
     def across_scopes(self) -> int | None:
-        """for a derived table kept across scopes (no scope; its rows replaced by key), the most rows it holds; None
-        for any other table."""
+        """for a derived table kept across scopes (its rows replaced by key, its settle seeing every scope), the most
+        rows a part of it holds; None for any other table."""
         ...
 
 
@@ -467,7 +487,7 @@ class DeclaredTable:
     :ivar key: its key's columns
     :ivar scope: its scope, ``(column, prefix)``; None for none (one part at every size)
     :ivar across_scopes: a derived table kept across scopes (``copy_follower.FollowedTable.across_scopes``): the most
-        rows it holds, its one part refused by the apply past it; None for none
+        rows a part of it holds, refused by the apply past it; None for none. With a scope, a part per scope value
     """
 
     name: str
@@ -479,10 +499,9 @@ class DeclaredTable:
         object.__setattr__(self, "key", tuple(self.key))
         if not self.key:
             raise ValueError(f"{self.name}: a declared table needs a key")
-        if self.across_scopes is not None and (self.scope is not None or self.across_scopes < 1):
+        if self.across_scopes is not None and self.across_scopes < 1:
             raise ValueError(
-                f"{self.name}: a table kept across scopes declares no scope and a positive row bound; got scope "
-                f"{self.scope!r} and bound {self.across_scopes!r}"
+                f"{self.name}: a table kept across scopes declares a positive row bound; got {self.across_scopes!r}"
             )
 
 
@@ -534,11 +553,20 @@ def part_rules(
             continue
         # the declaration is checked at every size: a run column that is no key column is refused now
         run = runs.get(table.name)
-        tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator, run_column=run)
+        tiered = PartRule(
+            table.name,
+            key,
+            scope_column=table.scope[0],
+            locator=locator,
+            run_column=run,
+            across_scopes=table.across_scopes,
+        )
         if run is not None:
             was = table.name in held and held[table.name].run_column is not None
             if int(sizes.get(table.name, 0)) < (floor // _STAY_TIERED_DIVISOR if was else floor):
-                tiered = PartRule(table.name, key, scope_column=table.scope[0], locator=locator)
+                tiered = PartRule(
+                    table.name, key, scope_column=table.scope[0], locator=locator, across_scopes=table.across_scopes
+                )
         rules.append((table.name, tiered))
     return frozen(rules)
 

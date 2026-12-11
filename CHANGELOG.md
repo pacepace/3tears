@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a table kept across scopes may be stored a part per scope
+
+**Added**. A derived table kept across scopes (`FollowedTable.across_scopes`, `DeclaredTable.across_scopes`) may now
+also declare a scope, by a key column. It is then cut a part per scope value in the copy (`PartRule.across`, never
+packed) and in its checkpoint, so one scope's change rewrites that scope's part alone: one state's 6 rows of a
+52-state, 312-row table write 6 rows, not 312 (owner's ruling 2026-12-11 19:45Z). A change's settle still sees every
+scope's part (`AppliedTables.table` ignores the scopes for it), and a keyed read finds a key's part by its scope as for
+any split table. `PartRule.across_scopes` with a scope column is now taken (a key column, no locator, no run), and
+bounds each part. The checkpoint records such a table under a digest that carries the shape, so an older code version
+never loads it (it leaves the table out and derives it again); this version loads the older one-part entry and writes
+it a part per scope at its first write (`copy_checkpoint_whole_writes_total{why="reshaped"}`, once, at most the
+table's declared bound of rows read from the copy). A table kept across scopes with no scope is unchanged.
+**Consumers**: none need a change; declaring the scope is the opt-in (reports' `lsf_model_state_finish`).
+
 ### core, epoch, nats: a change-log record the log refuses for its size is refused typed and counted
 
 **Changed**. A record whose rows carry their values (an L2-first commit, `advance_continuing`) is stored whole and
