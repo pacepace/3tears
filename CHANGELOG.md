@@ -18,7 +18,14 @@ what copies read. Now a round whose read finds a file gone while a later writer'
 a later holding at its term) answers `stale`, as the publish's fence does: the existing fenced WARNING naming the later
 full, counted under `delta_fold_rounds_total{outcome="stale"}`, no retry wait, nothing handed to a recovery, its files
 kept. The current manifest is read only after the failure, by name; the normal path reads nothing more. A gone file
-under the writer's own full stays the failed round it was. **Consumers:** nothing to change.
+under the writer's own full stays the failed round it was. The same rule now covers every read between a round's term
+check and its publish: a fold round's read of a commit's delta file (made before its term check, so a commit the next
+holder folded and deleted failed the round), a rebuild's read of its staged rows (the next holder's rebuild clears
+`.fulls/rebuild`), and a recovery's stat and read of its held parts; each fenced answer is its round's existing `stale`
+(the rebuild's and recovery's own WARNING and `outcome="stale"` counters), the parts it wrote unlinked as its fenced
+publish unlinks them. A quiet pass needs nothing: its one read between (a file outside the round) already reads a gone
+file as unknown. The fenced WARNING now names the file the round found gone (`missing`) when that is how it was fenced.
+**Consumers:** nothing to change.
 
 ### core: a pass reads the record of recent deletes only in the buckets that can bar its rows
 
