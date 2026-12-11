@@ -2222,14 +2222,26 @@ async def test_a_full_at_a_version_a_delta_listed_is_refused_and_the_listing_sta
     delta = await writer.write_version(
         spec, 5, rows, deletes, data_time=_at(5), start={"results": "inc:10"}, reached={"results": "inc:11"}
     )
-    before = (_files(root, spec) / "live.json").read_bytes()
+    cut_dir = _files(root, spec)
+    # every file of the cut, its bytes and its write time: the version's own job may have rebuilt its full by merge
+    # (a ``full/5-5`` of the delta's record), so "writes nothing" is that no file is added, changed, touched or gone
+    before = {
+        path.relative_to(cut_dir): (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in cut_dir.rglob("*")
+        if path.is_file()
+    }
     with pytest.raises(VersionOvertakenError) as refused:
         await writer.write_full(spec, 5, night.tables(), data_time=_at(5), reached={"results": "inc:20"})
     assert type(refused.value).__name__ == "VersionListedOtherwiseError", "answered the delta's record as this full's"
     assert "inc:11" in str(refused.value) and "inc:20" in str(refused.value), refused.value
-    assert (_files(root, spec) / "live.json").read_bytes() == before, "the listing moved"
-    assert not (_files(root, spec) / "full" / "5-5.arrow").exists(), "a full was saved under the listed version"
-    assert all((_files(root, spec) / entry["name"]).exists() for entry in delta.live["files"]), "a listed file went"
+    after = {
+        path.relative_to(cut_dir): (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in cut_dir.rglob("*")
+        if path.is_file()
+    }
+    assert after.keys() == before.keys(), f"files added or gone: {sorted(map(str, after.keys() ^ before.keys()))}"
+    assert after == before, "the refused full wrote over a file of the cut (the listing, a record or a data file)"
+    assert all((cut_dir / entry["name"]).exists() for entry in delta.live["files"]), "a listed file went"
     # a full of a version a full listed: found, its positions the listed ones (a claim judges them)
     again = await writer.write_full(spec, 4, tables, data_time=_at(4), reached={"results": "inc:30"})
     assert again.already_existed is True and again == first
