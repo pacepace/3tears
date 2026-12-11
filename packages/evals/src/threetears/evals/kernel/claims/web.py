@@ -17,12 +17,14 @@ run's cost cap or the cell's deadline leaves unchecked: what was not checked rea
 
 **A decisive answer cites a window it was shown by ids**, under the rule every claim's citation follows
 (:func:`~threetears.evals.kernel.claims.verification.check_ids`): each window is shown with its sentences or rows
-numbered (``W2.1``, ``W2.2``), the answer names one id or two that follow each other in one window, and the words
-naming the claim's subject and those stating the value must stand in the text they hold, which code extracts. What is
-stored is the ids and the window's own text, with the stretch of it, at most
-:data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS` characters, that holds the value as the record's quote, so a
-build that reads no ids still reads where the value stands. An answer that fails is asked again alone, naming why, within the step's own repair budget, as each verify step's is. The prompt asks
-for the windows and nothing else: what the model remembers never decides a claim.
+numbered (``W2.1``, ``W2.2``), and the answer names the ids of every sentence of one window it relies on, as many as it
+needs. Code checks provenance only: that each id is one of the windows read for this claim. Whether they state the
+claim true or false is the grader's judgement, and the words it says it relied on are stored as it gave them, never
+checked. What is stored is the ids, each id's span (code-point offsets into the window's text), the window's own text
+of them, and the first :data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS` characters of that text as the
+record's quote, its value span the whole of it, so a build that reads no ids still reads what decided the check. An
+answer that fails is asked again alone, naming why, within the step's own repair budget, as each verify step's is. The
+prompt asks for the windows and nothing else: what the model remembers never decides a claim.
 
 **What is read is stored, and never searched again.** Each check's searches, every result's address, the windows read
 and the deciding quote are one :class:`~threetears.evals.schema.models.WebCheckRecord` on the grade. Every call is
@@ -73,13 +75,12 @@ from threetears.evals.kernel.claims.verification import (
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
 from threetears.evals.kernel.spend import reported_price_source
 from threetears.evals.kernel.usage_capture import ExternalRateTable, RoleUsageLedger
-from threetears.evals.schema.base import EvalBaseModel
+from threetears.evals.schema.base import EvalBaseModel, VerbatimText
 from threetears.evals.schema.claims import Segment
 from threetears.evals.schema.completion import CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
-    CLAIM_CITATION_IDS,
     CLAIM_QUOTE_CHARS,
     ClaimCall,
     KnownClaimLoss,
@@ -121,27 +122,23 @@ _QUERY_SYSTEM: Final = (
 )
 
 _VERDICT_RULES: Final = (
-    # one line: the only placeholder is CLAIM_CITATION_IDS, an int; every rule's line is written here in full
+    # one line: no placeholder; every rule's line is written here in full
     "Read the claim against the numbered windows of web pages given, and nothing else: not what you remember.\n"
     "- outcome true: a window states this same fact about this same subject.\n"
     "- outcome false: a window states a different value for this same subject and relation.\n"
-    "- outcome inconclusive: no window states it, or the windows disagree. Give ids, subject, value, subject_id and "
-    "linking as null.\n"
+    "- outcome inconclusive: no window states it, or the windows disagree. Give ids, subject and value as null.\n"
     "- Bind the value to its subject. A window that states a value for a neighbouring subject (another item, edition, "
     "date, person or place) bears on nothing here, even when its value matches the claim's.\n"
     "- An omission contradicts nothing: a window that does not state the claim's fact is no answer.\n"
     "- For true or false, give ids: each sentence or table row of a window is shown on its own line under an id "
-    "([W2.1], [W2.2], ...), and its page's title under its .0 id ([W2.0]); give the id of the one that states it, or, "
-    "where one names the claim's subject and the next states the value, the ids of those two, never more than "
-    f"{CLAIM_CITATION_IDS}, never a title. Give subject: the words of those sentences that name the claim's subject; "
-    "and value: the words of them that state the value at issue.\n"
-    "- Where the sentence stating the value names the subject only by reference (he, she, it, the band), give "
-    "subject_id: the id of the title or of an earlier sentence of the same window that names it, and subject: the "
-    "words of that sentence that name it; and give linking: the words of the value's sentence that refer to it. "
-    "Otherwise give subject_id and linking as null.\n"
-    "- Copy every word you give exactly as the sentence you cite writes it, in the page's own language and spelling, "
-    "and never in the claim's own wording: never shortened or lengthened, translated, reworded, or written as a "
-    "number where the text writes words."
+    "([W2.1], [W2.2], ...), and its page's title under its .0 id ([W2.0]); give the id of every sentence, row or title "
+    "of the one window you rely on, as many as you need, including the one a reference points back to (the sentence "
+    'that names who "he", "she" or "the band" is, or the year "that same year" counts from).\n'
+    "- Give value: the words of those sentences you relied on for the value at issue; and subject: the words you "
+    "relied on for the claim's subject, or null. They are kept as a record of your reading, as you write them.\n"
+    "- You decide whether the window states the claim true or false, however it writes the subject or the value "
+    "(another language, another date or number format, a nickname, a reference, a value stated relative to another): "
+    "no code checks your reading."
 )
 
 _VERDICT_SYSTEM: Final = (
@@ -185,7 +182,10 @@ _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
         "too_many": "it writes {count} searches; write at most {most}",
         "blank": "search {place} is blank; each search names what it looks for",
         "twice": "it writes {query!r} more than once; write each search once",
-        "no_ref": "its answer {outcome} names no id; a true or false answer cites the window's sentence that states it",
+        "no_ref": (
+            "its answer {outcome} names no id; a true or false answer cites the ids of the window's sentences it "
+            "relies on"
+        ),
         "correction": "{failure}; and the last correction could not be used: {why}",
     }
 )
@@ -198,8 +198,6 @@ _VERDICT_SCHEMA: Final[dict[str, Any]] = {
         "outcome": {"type": "string", "enum": ["true", "false", "inconclusive"]},
         "ids": {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}]},
         "subject": _NULLABLE_STRING,
-        "subject_id": _NULLABLE_STRING,
-        "linking": _NULLABLE_STRING,
         "value": _NULLABLE_STRING,
     },
 }
@@ -316,10 +314,8 @@ class _Queries(EvalBaseModel):
 class _Verdict(EvalBaseModel):
     outcome: Literal["true", "false", "inconclusive"]
     ids: list[str] | None = Field(default=None)
-    subject: str | None = Field(default=None)
-    subject_id: str | None = Field(default=None)
-    linking: str | None = Field(default=None)
-    value: str | None = Field(default=None)
+    subject: VerbatimText | None = Field(default=None)
+    value: VerbatimText | None = Field(default=None)
 
 
 @dataclass(frozen=True)
@@ -795,7 +791,9 @@ class WebChecker:
                 claim=position, queries=queries, urls=urls, windows=windows, outcome=answer.outcome
             ), call
         cited = decided.cited
-        quote, subject_span, value_span = _quote_of(cited)
+        # The quote a build that reads no ids reads: the cited text's first characters, its value span the whole of
+        # it, since code places no word in it.
+        quote = cited.text[:CLAIM_QUOTE_CHARS]
         record = WebCheckRecord(
             claim=position,
             queries=queries,
@@ -804,9 +802,8 @@ class WebChecker:
             outcome=answer.outcome,
             deciding_url=shown[cited.ref].url,
             quote=quote,
-            subject_span=subject_span,
-            value_span=value_span,
-            **cited_words(cited),
+            value_span=TextSpan(start=0, end=len(quote)),
+            **cited_words(cited, value=answer.value, subject=answer.subject),
         )
         return record, call
 
@@ -938,7 +935,7 @@ class _Decided:
 
 
 def _checked(answer: _Verdict, shown: Mapping[str, WebWindow]) -> tuple[_Decided | None, str | None]:
-    """An answer checked: an inconclusive one as it stands, a decisive one by its ids of a window it was shown.
+    """An answer checked: an inconclusive one as it stands, a decisive one by its ids of one window it was shown.
 
     :return: What it decided, or the failure named.
     """
@@ -949,40 +946,12 @@ def _checked(answer: _Verdict, shown: Mapping[str, WebWindow]) -> tuple[_Decided
     texts = {ref: window.text for ref, window in shown.items()}
     cited, fault = check_ids(
         answer.ids,
-        subject=answer.subject,
-        value=answer.value,
-        subject_id=answer.subject_id,
-        linking=answer.linking,
         sentences=number_sentences(texts, {ref: window.title or window.url for ref, window in shown.items()}),
-        text_of=texts.__getitem__,
+        offset_of=lambda _ref: 0,
     )
     if cited is None:
         return None, fault
     return _Decided(cited=cited), None
-
-
-def _quote_of(cited: CheckedIds) -> tuple[str, TextSpan | None, TextSpan]:
-    """The stretch of a citation's text, at most :data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS`
-    characters, that holds its value, and its subject where both fit: the record's quote, which a build that reads no
-    ids reads. Its spans are offsets in that stretch; the subject's is None where it does not fit, or a subject id
-    names it.
-    """
-    # A subject a subject id names stands in another sentence: the quote holds the value alone.
-    text, subject, value = cited.text, None if cited.subject_id else cited.subject, cited.value
-    low, high = (
-        (value.start, value.end) if subject is None else (min(subject.start, value.start), max(subject.end, value.end))
-    )
-    keeps_subject = subject is not None and high - low <= CLAIM_QUOTE_CHARS
-    start = max(0, min(low if keeps_subject else value.start, len(text) - CLAIM_QUOTE_CHARS))
-    end = min(len(text), start + CLAIM_QUOTE_CHARS)
-    value_end = min(value.end, end)
-    shifted_value = TextSpan(start=value.start - start, end=value_end - start)
-    shifted_subject = (
-        TextSpan(start=subject.start - start, end=subject.end - start)
-        if subject is not None and keeps_subject
-        else None
-    )
-    return text[start:end], shifted_subject, shifted_value
 
 
 def _unreadable(refused: ValueError) -> str:

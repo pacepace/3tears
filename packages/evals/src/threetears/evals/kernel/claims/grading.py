@@ -48,6 +48,7 @@ from threetears.evals.kernel.claims.verification import (
     WebGraded,
     graded_claims,
     redecided_claims,
+    text_sha256,
     truth_verdict,
 )
 from threetears.evals.kernel.claims.web import (
@@ -508,6 +509,8 @@ async def grade_criterion(
                 claim_evidence_digest=claim_evidence_digest(evidence),
                 calls=(*calls, *verification.calls, *web.calls),
                 evidence=verification.evidence,
+                documents=verification.documents,
+                segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
                 documents_truncated=verification.documents_truncated,
                 claims=graded_claims(claims, verification, calls_before=len(calls), web=outcomes),
                 web=records,

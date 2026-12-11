@@ -42,7 +42,7 @@ from threetears.evals.kernel.claims.grading import (
     criterion_steps,
     web_checker,
 )
-from threetears.evals.kernel.claims.verification import WebGraded, graded_claims, truth_verdict
+from threetears.evals.kernel.claims.verification import WebGraded, graded_claims, text_sha256, truth_verdict
 from threetears.evals.kernel.claims.web import WebCheck
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.completion import CompletionClient
@@ -208,6 +208,8 @@ async def repeat_grade(
         claim_evidence_digest=grade.claim_evidence_digest,
         calls=(*verification.calls, *web.calls),
         evidence=verification.evidence,
+        documents=verification.documents,
+        segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
         documents_truncated=verification.documents_truncated,
         claims=graded_claims(claims, verification, calls_before=0, web=outcomes),
         web=web.records,

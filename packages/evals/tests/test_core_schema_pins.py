@@ -90,20 +90,20 @@ PINNED_CORE_SCHEMA_MINOR = 28
 CORE_SHAPE_DIGESTS: dict[str, str] = {
     # Re-taken under core 15.28: every core type's ``schema_minor`` default moved, a graded claim gained
     # ``unresolved`` with its failure and reply, a judge's claim counts gained ``unresolved_specific``,
-    # a claim tally gained ``ground_asked``, and a citation and a web check gained the ids they cite with their text,
-    # and a subject by reference.
+    # a claim tally gained ``ground_asked``, a citation and a web check gained the ids they cite with each one's span,
+    # their text and the grader's stated words, and a claim grade gained its documents' and segments' SHA-256.
     "eval_action_job": "fab51a4edd36f1e7565f2d014704860c3df54fcaafc636e2f1deb5899c3a79de",
     "eval_analysis_attempt": "d2a3c33c946a31d60a5d2917dfc76cf854bbbeebef3a5440207e3ed4756ebd75",
     "eval_generation_slot": "93754f329ed9f2c63e1c3edd1d314cac9f684da073e494ac564764b4b027d021",
     "eval_judge_temperature_check": "3b786312a5f587b7ea125df97f91617c0f6439686da237ff48b5153aaae0e754",
     "eval_launch": "f15d3a93944165ee716864dc862e12add8d0adc743f35388ba4315968a343a3c",
     "eval_out_of_run_spend": "0776bd1a1bd1e79f984634dbb160e6c9aacf04a037fb7b1c00377845cfc7c187",
-    "eval_result": "447c4c0ccf3e9332343f5d193b5e352126a4788357dad377a214d6179902118c",
+    "eval_result": "a170d73cef2eca79272b23a61ca10027f4481a7ed354a98c08187a8e7fb1b03b",
     "eval_run": "5cd7a673228fbb24cb50ccb07548cb99b7df5bf76bca1394e532fbce5f93289c",
     "eval_schedule_fire": "66239fb9423a953b8e54de80b4e00c1411f6447c24c04ba9987be606f03fc5ac",
     "eval_second_judge_pass": "246da36e09ef7cff358308857c9b5d1efd057f76e5f5b2af4852ab2e8392f116",
     "eval_sweep": "71bd71676a3820d66e11658a142af2547d93cc91ff403462006399af56ed16c3",
-    "eval_trace": "3156cbca6d1721b3d9977bd04715d60e5a634470dcb7b0cd5bcb44641010ed6f",
+    "eval_trace": "4b6be3b1824e3d1d72ac5d14ba7abfe178581a7ac22636ee298d80841e6de893",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

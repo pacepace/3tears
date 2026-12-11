@@ -52,6 +52,7 @@ from threetears.evals.schema.models import (
     ClaimGrade,
     ClaimJudgeCounts,
     ClaimTally,
+    DocumentDigest,
     EvalResult,
     EvalTemplate,
     EvalTrace,
@@ -735,39 +736,32 @@ def test_a_tally_stored_before_the_unresolved_count_reads_none_unresolved() -> N
     assert ClaimJudgeCounts.model_validate(stored).unresolved_specific == 0
 
 
-#: A citation of two adjacent sentences by their ids, with the grader's words and where each stands.
+#: A citation of two sentences by their ids, one not next to the other, with each id's span in the document's text
+#: and the words the grader says it relied on.
 _BY_IDS: dict[str, Any] = {
-    "ids": ("S1.2", "S1.3"),
-    "text": "It ran. It ran on.",
+    "ids": ("S1.2", "S1.5"),
+    "spans": (TextSpan(start=40, end=47), TextSpan(start=90, end=101)),
+    "text": "It ran.\nIt ran on.",
     "value_words": "ran on",
-    "value_at": TextSpan(start=11, end=17),
     "subject_words": "It",
-    "subject_at": TextSpan(start=8, end=10),
 }
 
 
-def test_a_citation_by_ids_stores_their_text_and_a_subject_by_reference_stores_its_sentence_and_linking_words() -> None:
+def test_a_citation_by_ids_stores_their_spans_their_text_and_the_graders_words_as_given() -> None:
     by_ids = ClaimCitation(ref="S1", stance="supports", **_BY_IDS)
-    by_reference = ClaimCitation(
+    titled = ClaimCitation(
         ref="S1",
         stance="supports",
-        ids=("S1.3",),
-        text="She joined in 1979.",
-        value_words="1979",
-        value_at=TextSpan(start=14, end=18),
-        subject_words="Ann Lee",
-        subject_at=TextSpan(start=0, end=7),
-        subject_id="S1.1",
-        subject_text="Ann Lee is a drummer.",
-        linking="She",
-        linking_at=TextSpan(start=0, end=3),
+        ids=("S1.0", "S1.3"),
+        spans=(None, TextSpan(start=0, end=19)),
+        text="Ann Lee\nShe joined in 1979.",
+        value_words="the year after she turned twenty",
     )
 
-    for citation in (by_ids, by_reference):
+    for citation in (by_ids, titled):
         assert ClaimCitation.model_validate(json.loads(json.dumps(citation.model_dump(mode="json")))) == citation
-    assert by_reference.subject_at is not None and by_reference.subject_text is not None
-    assert by_reference.subject_text[by_reference.subject_at.start : by_reference.subject_at.end] == "Ann Lee"
-    assert not {"ids", "text", "subject_id", "subject_text", "linking", "value_words", "value_at"} & set(
+    assert titled.value_words == "the year after she turned twenty", "never checked against the text"
+    assert not {"ids", "spans", "text", "value_words", "subject_words"} & set(
         ClaimCitation(ref="S1", stance="supports").model_dump(mode="json")
     ), "left out while unset, so a citation stored before ids is stored as before"
 
@@ -775,44 +769,45 @@ def test_a_citation_by_ids_stores_their_text_and_a_subject_by_reference_stores_i
 @pytest.mark.parametrize(
     ("fields", "refusal"),
     [
-        pytest.param({"ids": ("S1.2",)}, "stores the text they hold", id="ids-without-text"),
+        pytest.param({"ids": ("S1.2",), "spans": (TextSpan(start=0, end=1),)}, "stores the text", id="ids-no-text"),
         pytest.param({"text": "It ran."}, "stores the text they hold", id="text-without-ids"),
         pytest.param({**_BY_IDS, "quote": "It ran."}, "never a quote", id="ids-and-quote"),
-        pytest.param({**_BY_IDS, "ids": ("S2.2",)}, "names ids", id="an-id-of-other-evidence"),
-        pytest.param({**_BY_IDS, "ids": ("S1.1", "S1.2", "S1.3")}, "too_long", id="three-ids"),
+        pytest.param({**_BY_IDS, "ids": ("S2.2", "S1.5")}, "names ids", id="an-id-of-other-evidence"),
+        pytest.param({**_BY_IDS, "ids": ("S1.2", "S1.2")}, "more than once", id="an-id-twice"),
+        pytest.param({**_BY_IDS, "spans": (TextSpan(start=40, end=47),)}, "one beside each", id="a-span-missing"),
+        pytest.param({**_BY_IDS, "spans": (None, TextSpan(start=90, end=101))}, "none for a sentence", id="no-span"),
         pytest.param(
-            {**_BY_IDS, "subject_id": "S1.1"},
-            "stores its sentence's text and the linking words",
-            id="subject-id-alone",
+            {**_BY_IDS, "ids": ("S1.0", "S1.5")}, "store a span where a title stores none", id="a-title-with-a-span"
         ),
-        pytest.param(
-            {
-                **_BY_IDS,
-                "subject_id": "S2.1",
-                "subject_text": "A",
-                "linking": "It",
-                "linking_at": TextSpan(start=0, end=2),
-            },
-            "names ids",
-            id="subject-id-of-other-evidence",
-        ),
-        pytest.param(
-            {key: value for key, value in _BY_IDS.items() if key != "value_words"},
-            "stores the grader's value and subject words",
-            id="no-value-words",
-        ),
-        pytest.param({**_BY_IDS, "value_at": TextSpan(start=0, end=40)}, "past its", id="value-past-the-text"),
-        pytest.param({"value_words": "ran", "value_at": TextSpan(start=3, end=6)}, "only then", id="words-without-ids"),
-        pytest.param(
-            {**_BY_IDS, "subject_id": "S1.1", "subject_text": "Its subject is named here.", "linking": "It"},
-            "linking words store where they stand",
-            id="linking-without-its-place",
-        ),
+        pytest.param({"value_words": "ran"}, "only then", id="words-without-ids"),
+        pytest.param({"subject_words": "It"}, "only then", id="subject-words-without-ids"),
     ],
 )
 def test_a_citation_by_ids_holds_together(fields: dict[str, Any], refusal: str) -> None:
     with pytest.raises(ValidationError, match=refusal):
         ClaimCitation(ref="S1", stance="supports", **fields)
+
+
+def test_a_citation_by_ids_needs_none_of_the_graders_words() -> None:
+    bare = ClaimCitation(ref="S1", stance="supports", ids=("S1.2",), spans=(TextSpan(start=0, end=7),), text="It ran.")
+
+    assert bare.value_words is None and bare.subject_words is None
+
+
+def test_a_grade_digests_each_document_it_shows_once() -> None:
+    digest = DocumentDigest(document="d", sha256="0" * 64)
+    shown = _grade()
+    passages = {entry.document for entry in shown.evidence if entry.document is not None}
+    digests = tuple(DocumentDigest(document=document, sha256="0" * 64) for document in sorted(passages))
+
+    assert _grade(documents=digests).documents == digests
+    assert "documents" not in shown.model_dump(mode="json"), "left out while empty, as a grade stored before it"
+    with pytest.raises(ValidationError, match="more than once"):
+        _grade(documents=(*digests, digests[0]))
+    with pytest.raises(ValidationError, match="digests none of them"):
+        _grade(documents=(digest,))
+    with pytest.raises(ValidationError, match="pattern"):
+        DocumentDigest(document="d", sha256="A" * 64)
 
 
 def test_a_citation_s_spans_lie_inside_its_quote_and_its_quote_is_one_sentence_long() -> None:
