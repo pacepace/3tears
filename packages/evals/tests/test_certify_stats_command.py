@@ -143,8 +143,10 @@ def test_the_default_run_sends_every_shard_to_the_pool_and_runs_none_here(comman
         pool_options={"every_s": 0.2},
     )
     seen = json.loads((tmp_path / "seen.json").read_text())
-    assert seen["args"][:6] == ["--no-fallback", "--no-cache", "--suite", "simulation", "--json=summary", "--"]
-    assert seen["args"][6] == command.SHARD_FILE
+    assert seen["args"][:7] == [
+        "--no-fallback", "--no-cache", "--retry-failed", "--suite", "simulation", "--json=summary", "--"
+    ]  # fmt: skip
+    assert seen["args"][7] == command.SHARD_FILE
     assert seen["key"] != "deadbeef0000" and len(seen["key"]) == 12
     assert "replacing the key file an earlier run left behind (deadbeef0000)" in log
     assert not key_file.exists()
@@ -182,6 +184,17 @@ def test_the_run_says_what_it_does_as_it_goes(command: ModuleType, tmp_path: Pat
         found = next((index for index in range(at, len(lines)) if expected in lines[index]), None)
         assert found is not None, f"{expected!r} not after line {at}:\n{log}"
         at = found + 1
+    assert code in (0, 1)
+
+
+def test_a_shard_that_passed_on_its_retry_is_named(command: ModuleType, tmp_path: Path) -> None:
+    """A shard testament retried and passed counts, and the log names it, so one that keeps needing a retry is seen."""
+    flaky = {"id": "shard-x", "outcome": "passed", "flaky": {"outcome": "error", "runner": "slow-runner"}}
+    envelope = {"verdict": "passed", "request_id": _REQUEST, "report": {"items": [flaky]}}
+    testament, key_file = _stub(tmp_path, metrics=_every_metric(command), envelope=envelope)
+    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
+    assert f"pool: request {_REQUEST} passed" in log, log
+    assert "pool: shard-x passed on its retry" in log, log
     assert code in (0, 1)
 
 
