@@ -779,6 +779,40 @@ async def test_an_excerpt_differing_from_its_segment_in_quotes_or_spacing_is_kep
     assert claim.excerpt == kept
 
 
+@pytest.mark.parametrize(
+    ("excerpt", "restates"),
+    [
+        pytest.param("$1.5 million", "$1.5 million", id="equal-to-the-excerpt"),
+        pytest.param("The grant was $1.5 million", "The grant was $1.5 million", id="equal-to-a-longer-excerpt"),
+        pytest.param("The grant was $1.5 million in 2019", "grant was $1.5 million", id="held-on-word-edges"),
+    ],
+)
+async def test_a_restates_quote_spaced_as_the_models_own_excerpt_names_the_claim_kept_with_other_spacing(
+    excerpt: str, restates: str
+) -> None:
+    """An excerpt is found with every space left out and kept as the segment's own slice ("$1.5million"); a later
+    claim quoting the excerpt as the model wrote it ("$1.5 million") names that claim, compared under the same rule,
+    with no repair."""
+    cell = (
+        Segment(text="The grant was $1.5million in 2019.", unit=0),
+        Segment(text="Again, the grant was $1.5 million.", unit=1),
+    )
+    client = _FakeScriptedClient(
+        [
+            _listing(
+                _item(0, "The grant was $1.5 million.", excerpt),
+                _item(1, "The grant was $1.5 million.", "the grant was $1.5 million", restates=restates),
+            )
+        ]
+    )
+
+    claims = await _extractor(client).extract(cell, ledger=RoleUsageLedger(role="judge"))
+
+    assert len(client.calls) == 1, "no repair call"
+    assert "1.5million" in claims[0].excerpt
+    assert claims[1].restates == 0
+
+
 async def test_an_excerpt_through_an_ellipsis_the_text_holds_is_kept() -> None:
     cell = (Segment(text="The bridge opened… in 1894, late.", unit=0),)
     client = _FakeScriptedClient([_listing(_item(0, "The bridge opened in 1894.", "opened... in 1894"))])

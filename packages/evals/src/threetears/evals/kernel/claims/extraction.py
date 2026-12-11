@@ -21,8 +21,9 @@ else, and the excerpt kept is the segment's text at the offsets found, never the
 **A restatement names its original by quoting it, never by counting.** A claim that states a fact an earlier claim
 already stated gives, as ``restates``, that earlier claim's whole excerpt, and code resolves it among the claims of
 the same scope listed before it (in an earlier segment, or earlier in the list within the same segment); the claim it
-names is the first claim of that one's chain. A quote equal to an earlier excerpt, under the verbatim fold, names that
-claim, ahead of any claim whose longer excerpt merely holds it. A quote equal to none names a claim only where it
+names is the first claim of that one's chain. It is compared as an excerpt is found, every space left out, so a quote
+copied from the model's own excerpt names the segment's slice kept for it however the two are spaced. A quote equal to
+an earlier excerpt, under the verbatim fold, names that claim, ahead of any claim whose longer excerpt merely holds it. A quote equal to none names a claim only where it
 stands, on word boundaries, in exactly one earlier excerpt and holds no other earlier excerpt whole, so a quote of one
 claim's excerpt with a neighbour's words added never silently names the neighbour. The quote is matched against
 excerpts rather than segments, so a line said word for word in two segments resolves to the one said first, and two
@@ -66,7 +67,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from threetears.evals.kernel.authored import strict_response_format
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
-from threetears.evals.kernel.claims.verbatim import EXCERPT_RULE, VERBATIM_FOLD, excerpt_span, verbatim_span
+from threetears.evals.kernel.claims.verbatim import EXCERPT_RULE, VERBATIM_FOLD, excerpt_span
 from threetears.evals.kernel.provider import describe_incomplete_completion, extract_json
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.base import EvalBaseModel
@@ -97,6 +98,14 @@ _ROLE: Final = "judge"
 #: letter, is a number or a fragment of a word, which an excerpt can hold by chance (a counted place written as a
 #: string, a digit of a year). A short whole excerpt ("1894") is still quoted whole.
 _SHORTEST_QUOTE: Final = 4
+
+#: How a ``restates`` quote is compared with earlier excerpts, by revision and in words: part of the extractor's
+#: identity.
+_RESTATES_RULE: Final = (
+    "restates-v2: the quote and each earlier excerpt kept are compared as an excerpt is found in its segment, both "
+    "folded by the verbatim fold with every space left out; equal names that claim, and held on word edges, or "
+    "holding it whole, names it where nothing equals"
+)
 
 #: Something other than whitespace: what a claim's text and an excerpt must hold.
 _NOT_BLANK: Final = r"\S"
@@ -402,6 +411,7 @@ class ClaimExtractor:
             "repair_schema": self.repair_response_format,
             "fold": VERBATIM_FOLD.identity,
             "excerpt": EXCERPT_RULE,
+            "restates": _RESTATES_RULE,
             "attempts": _ATTEMPTS,
             "repair_rounds": _REPAIR_ROUNDS,
         }
@@ -680,13 +690,20 @@ def _kept_excerpts(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) ->
     return kept
 
 
+def _spaceless(text: str) -> str:
+    """``text`` folded by the verbatim fold with every space left out: how a restatement's quote and an excerpt are
+    compared (:data:`_RESTATES_RULE`)."""
+    return VERBATIM_FOLD.fold(text)[0].replace(" ", "")
+
+
 def _quoted(words: str) -> str:
     return json.dumps(words, ensure_ascii=False)
 
 
 def _on_word_boundaries(quote: str, excerpt: str) -> bool:
-    """Whether ``quote`` stands verbatim in ``excerpt`` (its first occurrence), starting and ending on word boundaries."""
-    span = verbatim_span(quote, excerpt)
+    """Whether ``quote`` stands in ``excerpt`` as an excerpt stands in its segment (:func:`excerpt_span`, spaces
+    left out of both), its first occurrence starting and ending on word boundaries."""
+    span = excerpt_span(quote, excerpt)
     if span is None:
         return False
     start, end = span
@@ -706,7 +723,9 @@ def _restated(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) -> list
     """
     order = _order(listed)
     kept = _kept_excerpts(listed, cell)
-    folded = [VERBATIM_FOLD.fold(excerpt)[0].strip() for excerpt in kept]
+    # Compared as excerpts are found (:func:`excerpt_span`): folded, every space left out, so a quote copied from the
+    # model's own excerpt names the segment's slice kept for it however the two are spaced.
+    folded = [_spaceless(excerpt) for excerpt in kept]
     resolved: dict[int, tuple[int | None, str | None]] = {}
     for rank, position in enumerate(order):
         item = listed[position]
@@ -714,12 +733,13 @@ def _restated(listed: Sequence[_ListedClaim], cell: tuple[Segment, ...]) -> list
             resolved[position] = (None, None)
             continue
         quote = _quoted(item.restates)
-        sought = VERBATIM_FOLD.fold(item.restates)[0].strip()
+        spaced = VERBATIM_FOLD.fold(item.restates)[0].strip()
+        sought = spaced.replace(" ", "")
         earlier = [other for other in order[:rank] if listed[other].scope == item.scope]
         # A whole excerpt names its claim however short it is: an excerpt of "1894" is quoted as "1894".
         named = [other for other in earlier if sought and folded[other] == sought]
         whole = bool(named)
-        if not whole and (len(sought) < _SHORTEST_QUOTE or not any(character.isalpha() for character in sought)):
+        if not whole and (len(spaced) < _SHORTEST_QUOTE or not any(character.isalpha() for character in sought)):
             resolved[position] = (
                 None,
                 f"its restates quotes {quote}, a number or a fragment, which names no claim; restates copies the whole "
