@@ -52,3 +52,15 @@ Where `testament` is installed, `test.sh` hands the run to testament's runners (
 - **Before `--here`, build the sidecar image for the Docker host's own architecture**, or its sidecar test skips (or fails under emulation).
 
 The command, the incident behind each rule, and the list of legitimate dev-box skips: [docs/testing.md](docs/testing.md).
+
+### The mypy cache
+
+`typecheck.sh` keeps mypy's cache outside the checkout, on the container's own disk, because every checkout here sits on a host bind mount where the sqlite cache is slow and each worktree's roughly 230 MB would land on the host's disk. The default is `${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of the sha1 of its absolute path>`: stable for a checkout, distinct between checkouts.
+
+A checkout with no cache directory yet is seeded once with a copy, and the script prints one line saying from where. A linked worktree is seeded from the main worktree's directory; any other checkout, or a worktree when the main one has none, from its own legacy `.mypy_cache`. The copy is never shared live. The sqlite files go through sqlite's backup API, so the copy is consistent while another mypy writes the source, and the copy is renamed into place whole. mypy checks each entry by version, options, size, mtime and content hash, so a copied cache is sound. If seeding fails the run goes cold with a warning and still typechecks.
+
+An explicit `--cache-dir` or `MYPY_CACHE_DIR` wins and nothing is seeded. A container rebuild loses the cache, harmlessly: the next run is cold. `.mypy_cache` stays in `.gitignore`, since editors and a bare `mypy` still write it. To delete the old in-checkout caches on the bind mount (once they are seeded):
+
+```bash
+find /opt/3tears -maxdepth 4 -name .mypy_cache -type d -prune -exec rm -rf {} +
+```
