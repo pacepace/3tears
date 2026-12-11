@@ -1440,7 +1440,8 @@ class DeltaFolds:
         #: the errors a running writer met (:meth:`_advance_list`) not yet raised by :meth:`wait`, in order: each is
         #: raised once, to whoever waits for the fold next
         self._fileless_heard: tuple[FilelessResetError, ...] = ()
-        #: the starts applied whose answer is the tables published once the rounds end
+        #: the starts applied not yet answered: each is answered with the tables published once its walk of the log and
+        #: its recheck ran (:meth:`_answer_starts`), before any fold round
         self._answers: tuple[asyncio.Future[tuple[str, ...]], ...] = ()
         #: whether the round moves each quiet table's full to the log's head before it ends (:meth:`_advance_quiet`):
         #: after a writer's start, after each fold round, and each quiet pass interval (:meth:`_quiet_passes`)
@@ -1685,8 +1686,9 @@ class DeltaFolds:
         """the writer's start: re-learn from the epoch log the delta files not yet folded (module docstring, "A
         restarted writer re-learns"), then rebuild from L3, once, each folded table the current full on the volume
         lacks (no full at all: a lost volume or a new environment; or one without the table), and recover by key each
-        whose log was lost (module docstring, "A lost log"), publishing them at ``version``; then fold each state
-        already due.
+        whose log was lost (module docstring, "A lost log"), publishing them at ``version``. Answered as soon as that
+        part is done: the states already due, a copy's asked states and the quiet pass fold after it returns, in the
+        rounds that run behind every commit, never with the start's caller waiting on them.
         Call it after taking the write lease and beginning the first write, before that write's commit is told to
         :meth:`committed`. Kept for the rebuilds a later round owes (:meth:`start_fresh`, a table with no generation
         yet).
@@ -1834,7 +1836,7 @@ class DeltaFolds:
             self._judged_floors = with_entry(self._judged_floors, name, held)
             if at[1] <= low:
                 # nothing to re-learn; a full whose floor the log's retention passed is recovered by the quiet pass the
-                # start's rounds end with (_advance_quiet), never left for a copy to wait on
+                # rounds run right after the start is answered (_advance_quiet), never left for a copy to wait on
                 continue
             walk = await changes.changes_after(name, f"{held[0]}:{low}", now)
             fileless = _fileless_reset(walk.changes)
@@ -2855,7 +2857,8 @@ class DeltaFolds:
         return True
 
     async def _rounds(self) -> None:
-        """the owner's turn (decision 37): run rounds while there is work, then answer each start applied. Cancelled
+        """the owner's turn (decision 37): run rounds while there is work, each start answered once its own part is
+        done (:meth:`_answer_starts`), any left answered as the rounds end. Cancelled
         (:meth:`_cut`), it applies what was posted and cancels the starts' answers, as their wait was cut; ended by
         an error, it hands the starts that error and raises it.
 
@@ -2877,11 +2880,22 @@ class DeltaFolds:
                     answer.set_exception(error)  # a start waiting raises what ended the rounds
             self._starting = None
             raise
+        self._answer_starts()
+
+    def _answer_starts(self) -> None:
+        """answer each start applied whose walk of the log ran, with the tables rebuilt or recovered and published
+        since it was applied. Called by the round once the start's walk and recheck are done (:meth:`_owned_rounds`),
+        and as the rounds end; a start applied later is answered at its own turn.
+
+        :return: nothing
+        :rtype: None
+        """
         answers, self._answers = self._answers, ()
-        published, self._starting = self._starting or (), None
-        for answer in answers:
-            if not answer.done():
-                answer.set_result(published)
+        if answers:
+            published, self._starting = self._starting or (), None
+            for answer in answers:
+                if not answer.done():
+                    answer.set_result(published)
 
     async def _owned_rounds(self) -> None:
         """run rounds while commits are queued, each after the commands posted are applied, the walk of the log a start
@@ -2916,6 +2930,15 @@ class DeltaFolds:
                 self._drain()
                 if self._relearning:
                     continue
+            # each start is answered here, once its own part is done: its holding claimed (in start, before it posted),
+            # its log re-learned (_relearned, above) and every full the volume lacked rebuilt or recovered (the recheck,
+            # above). Never after the due round, an asked round or the quiet pass: those run behind every commit, and the
+            # start's caller needs none of them. A commit told from here on joins the next round, once (_apply_told).
+            # WHY (dev replay, two pods, 2026-12-11): answered only when the rounds ended, a start waited for whatever
+            # was posted while it ran. One took 28.3 s, against 1.0 to 2.3 s usually, because the pod's own let-go
+            # round of 142 states (26.8 s) was posted 0.9 s after it began, and the next holding's load then waited
+            # 19.5 s on it; another took 40.2 s behind its own due round (250 states, 501 files deleted)
+            self._answer_starts()
             # a table whose recovery waits its turn behind its reset (owner's ruling 2026-12-09, _reset_ahead): this
             # round folds its commits through the reset alone; its commits after the reset, and copies' asks of it, wait
             # for the recovery the loop's next recheck runs. Only what may fold starts a round, so held work never
