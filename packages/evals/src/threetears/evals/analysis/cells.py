@@ -95,8 +95,13 @@ from threetears.evals.schema.reading_states import Coordinate
 #: none being a rig of its own. 16: the cuts a run's cells were counted under (``EvalResult.claim_cut``) join that
 #: dimension, since a cut decides every per-unit reading and every reading a host derives from a claim criterion:
 #: runs counted under two cuts are under two rigs, and a run holding a claim tally whose cut was never recorded is a rig
-#: of its own.
-CELL_MODEL_VERSION: int = 16
+#: of its own. 17: the definitions a run's claim criteria were graded under (``EvalResult.claim_fingerprints``) join
+#: that dimension (owner, 2026-12-11): runs graded under two definitions of a criterion are under two rigs, so an older
+#: run pools and compares only with runs graded under its own definition until it is graded again under today's; a run
+#: graded under two (re-graded in part) is a rig of its own and no pass^k cell's, as is one whose lost criterion
+#: recorded no definition. Every claims run's definitions digest moves; a class id moves only where a campaign's runs
+#: disagree.
+CELL_MODEL_VERSION: int = 17
 
 #: The dimension a cell is split on where the observations of one variant under one rig were answered by more than
 #: one candidate model, or some by a model nothing named (:func:`split_on_served_model`). The confound of the same
@@ -110,9 +115,10 @@ _NO_CANDIDATE_CALL = "no candidate call"
 #: The rig dimension the definitions of the host's measures are read under, present where a campaign's runs were not
 #: all read under one (the assembly adds it to the runs' apparatus levels, so every reader of the rig sees it):
 #: recorded at the digest of the definitions a run recorded or its host stated, composed with the cuts its cells
-#: were counted under (:func:`~threetears.evals.kernel.scoring.definitions_level`), and unrecorded for a run whose
-#: results hold a host measure and that recorded none, or hold a claim tally whose cut was never recorded, whose class is
-#: then alone to it (:func:`apparatus_class_of`).
+#: were counted under and the definitions its claim criteria were graded under
+#: (:func:`~threetears.evals.kernel.scoring.definitions_level`), and unrecorded for a run whose results hold a host
+#: measure and that recorded none, or hold a claim tally whose cut was never recorded, or a claim criterion graded under
+#: two definitions or lost with none recorded, whose class is then alone to it (:func:`apparatus_class_of`).
 MEASURE_DEFINITIONS_DIMENSION = "measure_definitions"
 
 #: The level :data:`MEASURE_DEFINITIONS_DIMENSION` records for a run with no definition to record (it recorded an

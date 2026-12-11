@@ -458,7 +458,9 @@ def current_claim_inputs(
     (``request_settings="today"``); its template must not have been edited since the run launched. A criterion that
     reads groundedness (``grounded_in``) needs the documents the candidate was given: a cell whose evidence declares
     none is refused naming it. Whether a criterion with a web budget has a web search to search on is the caller's to
-    hold, when it applies (:func:`refuse_unsearched_claims`).
+    hold, when it applies (:func:`refuse_unsearched_claims`). A criterion lost to the trace's cap
+    (``evidence_over_cap``) is graded again too, unlike a re-judge under the recorded definition: today's grade cites by
+    id and may fit where the old one did not; one that outgrows the trace again is lost again, its calls paid.
 
     :param storage: The eval store the result lives in.
     :param result: The stored result.
@@ -529,9 +531,15 @@ def apply_claim_regrade(
 
     Each criterion graded again lands its new tally on the result and its grade on the trace, or, lost under today's
     definition, its loss on the result with its old tally and grade taken from where readers read them; either way
-    the result records today's fingerprint for it. What the result and the trace held for it before (its fingerprint,
-    tally or loss, and grade) is kept on a :class:`~threetears.evals.schema.models.ClaimRegrade` appended to the
-    result, which no reading reads. Every other criterion is left as it stands.
+    the result records today's fingerprint for it. What the result held for it before (its fingerprint, and tally or
+    loss) is kept on a :class:`~threetears.evals.schema.models.ClaimRegrade` appended to the result, and the grade the
+    trace held for it is appended to the trace's ``claim_grades_replaced``, in the trace's own write, which lands
+    first: no reading reads either. Every other criterion is left as it stands.
+
+    **A result write that lost after its trace's landed is no prior.** Then the trace holds a grade under today's
+    fingerprint (the lost write's, and the grade it replaced is already on ``claim_grades_replaced``) while the result
+    still records another; that grade replaced nothing the result ever read, so it is dropped rather than kept as the
+    one this re-grade replaced, and the record's ``prior`` names what the result still holds.
 
     :param result: The stored result. Not mutated.
     :param inputs: What the re-grade read (:func:`current_claim_inputs`).
@@ -557,15 +565,18 @@ def apply_claim_regrade(
     failures = dict(result.claim_failures)
     fingerprints = dict(result.claim_fingerprints)
     grades = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in regraded}
+    replaced = {name: list(kept) for name, kept in inputs.trace.claim_grades_replaced.items()}
     prior: dict[str, ClaimRegradePrior] = {}
     lost: dict[str, ClaimLoss] = {}
     for name in inputs.regrade:
+        recorded = recorded_claim_fingerprint(result, name)
         prior[name] = ClaimRegradePrior(
-            fingerprint=recorded_claim_fingerprint(result, name),
-            tally=result.claim_tallies.get(name),
-            loss=result.claim_failures.get(name),
-            grade=inputs.trace.claim_grades.get(name),
+            fingerprint=recorded, tally=result.claim_tallies.get(name), loss=result.claim_failures.get(name)
         )
+        old = inputs.trace.claim_grades.get(name)
+        if old is not None and not (old.criterion_fingerprint == today[name] != recorded):
+            # A grade under today's fingerprint the result does not record is a lost result write's (the docstring).
+            replaced.setdefault(name, []).append(old)
         fingerprints[name] = today[name]
         outcome = regraded[name]
         if isinstance(outcome, str):
@@ -583,7 +594,9 @@ def apply_claim_regrade(
     # A stored record described the grade a criterion graded again replaces, so it goes with it.
     records = {name: record for name, record in inputs.trace.claim_losses.items() if name not in regraded}
     records.update(losses or {})
-    trace = inputs.trace.model_copy(update={"claim_grades": grades, "claim_losses": records})
+    trace = inputs.trace.model_copy(
+        update={"claim_grades": grades, "claim_losses": records, "claim_grades_replaced": replaced}
+    )
     record = ClaimRegrade(
         criteria=list(inputs.regrade),
         prior=prior,

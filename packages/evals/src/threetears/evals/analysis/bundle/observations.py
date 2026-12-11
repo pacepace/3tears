@@ -33,7 +33,14 @@ from threetears.evals.schema.values import SweepableValue
 from threetears.evals.kernel.identity import IDENTITY_VERSION, resolve_variant_identity
 from threetears.evals.kernel.metrics import holds_host_measure
 from threetears.evals.kernel.result_reading import ResultView
-from threetears.evals.kernel.scoring import claim_cuts, definitions_level, definitions_unrecorded, remeasure_unfinished
+from threetears.evals.kernel.scoring import (
+    claim_cuts,
+    claim_definitions,
+    claims_mixed,
+    definitions_level,
+    definitions_unrecorded,
+    remeasure_unfinished,
+)
 from threetears.evals.schema.reading_states import Coordinate
 
 if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime import graph minimal.
@@ -83,8 +90,8 @@ def measure_definition_levels(
 
     Read as pass^k reads it (:func:`~threetears.evals.kernel.scoring.pass_hat_k_cell`), off what each run RECORDED
     (``EvalRun.measure_definitions``: its launch's, a re-measure's or its host's attestation) and what its results
-    hold, the cuts its cells were counted under among it (``EvalResult.claim_cut``), never off the host's
-    registry as it is today. The assembly adds the answer to the runs' apparatus levels,
+    hold, the cuts its cells were counted under (``EvalResult.claim_cut``) and the definitions its claim criteria were
+    graded under (``EvalResult.claim_fingerprints``) among it, never off the host's registry as it is today. The assembly adds the answer to the runs' apparatus levels,
     so the cells, the confound scans, the coverage rows, the divergences and the factor aliasing all read it as they
     read any dimension of the rig.
 
@@ -94,19 +101,24 @@ def measure_definition_levels(
         (:func:`~threetears.evals.kernel.scoring.definitions_level`);
         :data:`~threetears.evals.analysis.cells.NO_MEASURE_DEFINITIONS` where it has none to record (an empty map,
         or none recorded and no host measure held); ``None`` where nothing says which definition its values were
-        read under: its results hold a host measure and it recorded none, a cell holding a claim tally recorded no cut, or a
-        re-measure of it began and did not finish. EMPTY where every run says one known thing: the dimension separates nothing, so it is no dimension
+        read under: its results hold a host measure and it recorded none, a cell holding a claim tally recorded no cut,
+        a cell lost a claim criterion and recorded no definition, its cells were graded under two definitions of one
+        claim criterion (re-graded in part), or a re-measure of it began and did not finish. EMPTY where every run says one known thing: the dimension separates nothing, so it is no dimension
         of this campaign's rig and no class id moves.
     """
     levels: dict[str, str | None] = {}
     for run in runs:
         held = results_by_run.get(run.id, [])
         holds = any(holds_host_measure(result.host_measures) for result in held)
-        cuts = claim_cuts(held)
-        if remeasure_unfinished(run) or definitions_unrecorded(run, holds_host_measures=holds, cuts=cuts):
+        cuts, claims = claim_cuts(held), claim_definitions(held)
+        if (
+            remeasure_unfinished(run)
+            or claims_mixed(claims)
+            or definitions_unrecorded(run, holds_host_measures=holds, cuts=cuts, claims=claims)
+        ):
             levels[run.id] = None
         else:
-            levels[run.id] = definitions_level(run, cuts) or NO_MEASURE_DEFINITIONS
+            levels[run.id] = definitions_level(run, cuts, claims) or NO_MEASURE_DEFINITIONS
     said = set(levels.values())
     # One silent run beside nothing else separates nothing either: there is no other run to pool or contrast it with.
     return levels if len(said) > 1 or (None in said and len(levels) > 1) else {}

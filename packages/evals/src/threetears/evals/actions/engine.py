@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import uuid
 from functools import partial
+from hashlib import sha256
 from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, get_args
 
@@ -185,13 +186,22 @@ from threetears.evals.kernel.host.eval_host import EvalHost
 from threetears.evals.kernel.identity import resolve_variant_identity
 from threetears.evals.schema.models import (
     RUN_LABELS_MAX,
+    ClaimCriterion,
+    ClaimEvidence,
     EvalTrace,
     JudgedArtifact,
     JudgeEvidence,
+    PageBudget,
+    RepairBudget,
     SecondJudge,
     SpendMode,
     eval_trace_doc_id,
 )
+from threetears.evals.schema import Segment
+from threetears.evals.kernel.claims.cuts import cut_of
+from threetears.evals.ops.jobs import AdmittedJob, start_job
+from threetears.evals.run.ceilings import CeilingRaisedError, refuse_raised_ceiling
+from threetears.evals.run.job_work import DEFAULT_ACTION_JOB_BUDGET_S, action_job_work
 from threetears.evals.kernel.judge_temperature import DEFAULT_TEMPERATURE_REPEATS, TemperatureSelection
 from threetears.evals.run.remeasure import attest_served_model
 from threetears.evals.run import (
@@ -210,6 +220,9 @@ from threetears.evals.run import (
     resumable_jobs,
     run_blocking,
 )
+
+#: The name the claims re-grade's action, and its job record, go by.
+_REGRADE_CLAIMS_ACTION = "result_regrade_claims"
 
 # --- the parameters, each declared once ---------------------------------------------------------------
 
@@ -1081,9 +1094,27 @@ class ResultRegradeParams(EvalBaseModel):
             "the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion "
             "graded under another definition than today's, completed or lost, with its recorded and today's "
             "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd). Reading today's fingerprints "
-            "and prices makes no model call; grading them again spends, and is the host's to apply through regrade."
+            "and prices makes no model call; grading them again spends, and is applied through "
+            "result_regrade_claims under a max_regrade_cost_usd cap."
         ),
     ] = "recorded"
+
+
+class ResultRegradeClaimsParams(EvalBaseModel):
+    """``result_regrade_claims``."""
+
+    result_id: ResultId
+    max_regrade_cost_usd: Annotated[
+        float,
+        Field(
+            gt=0,
+            allow_inf_nan=False,
+            description="The cap: the most grading the result's claim criteria again may spend, in dollars. Refused, "
+            "with nothing spent, when their price ceilings together (result_regrade with claims_definition=current "
+            "reports them as claim_ceiling_usd) pass it or one cannot be priced; each criterion is held to its own "
+            "ceiling while it is graded. At or below the host's run cost ceiling, as a launch's max_cost_usd is.",
+        ),
+    ]
 
 
 class RunRemeasureParams(EvalBaseModel):
@@ -1834,9 +1865,10 @@ async def _result_regrade(host: OpsHost, caller: Caller, params: ResultRegradePa
         raise ValidationFailedError(
             f"result '{params.result_id}' has judged dims or claim criteria to grade again ({asked}); "
             "asking its judge again spends, and this action makes no model call",
-            remedy="apply with judges=false to store the re-graded checks; the host asks the judged dims and claim "
-            "criteria again through regrade(..., apply=True, claims_definition=...), with its web search for a "
-            "criterion that searches",
+            remedy="apply with judges=false to store the re-graded checks; grade the claim criteria again under "
+            "today's definition through result_regrade_claims with a max_regrade_cost_usd cap; the host asks the judged dims "
+            "and lost claim criteria again through regrade(..., apply=True), with its web search for a criterion that "
+            "searches",
         )
     return await regrade(
         eval_host,
@@ -1846,6 +1878,60 @@ async def _result_regrade(host: OpsHost, caller: Caller, params: ResultRegradePa
         judges=judges,
         apply=True,
         claims_definition=definition,
+    )
+
+
+async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRegradeClaimsParams) -> JobsStarted:
+    """Admit grading one stored result's claim criteria again under today's definition on its price, then start it.
+
+    Every refusal is made here, with nothing spent or written: a cap above the host's run ceiling, nothing to grade
+    again, a criterion that cannot be graded from what the cell stored, or searches with no web search to search on
+    (none reaches an action), a failed judged dim, a ceiling that passes the cap or cannot be priced. The job grades
+    them through :func:`~threetears.evals.run.regrade`, which admits them on the same cap again and holds each
+    criterion to its ceiling; its result is the :class:`~threetears.evals.run.Regrade`, with the actual cost.
+    """
+    eval_host = host.eval_host
+    settings = host.launch.settings()
+    result_id, scope_id, cap = params.result_id, caller.scope_id, params.max_regrade_cost_usd
+    try:
+        refuse_raised_ceiling(
+            cap,
+            configured=settings.max_cost_usd,
+            name="max_regrade_cost_usd",
+            configured_name=settings.name_of("max_cost_usd"),
+        )
+    except CeilingRaisedError as refused:
+        raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
+    reported = await regrade(
+        eval_host, result_id, scope_id, checks=False, claims_definition="current", max_cost_usd=cap
+    )
+    if not reported.claim_criteria:
+        raise ValidationFailedError(
+            f"result '{result_id}' holds no claim criterion graded under another definition than today's: there is "
+            "nothing to grade again",
+            remedy="read its claim readings as they are",
+        )
+
+    async def work() -> Regrade:
+        return await regrade(
+            eval_host, result_id, scope_id, checks=False, apply=True, claims_definition="current", max_cost_usd=cap
+        )
+
+    label = f"result {result_id}"
+    admitted = action_job_work(
+        scope_id, action=_REGRADE_CLAIMS_ACTION, run=work, label=label, budget_s=DEFAULT_ACTION_JOB_BUDGET_S
+    )
+    # One re-grade of a result at a time: two would each write the trace and the result, and the second's trace
+    # write could land between the first's two writes.
+    return await start_job(
+        host,
+        AdmittedJob(
+            work=admitted,
+            kind="action",
+            target_id=_REGRADE_CLAIMS_ACTION,
+            label=label,
+            key=f"{_REGRADE_CLAIMS_ACTION}:{scope_id}:{result_id}",
+        ),
     )
 
 
@@ -2093,6 +2179,69 @@ async def _analysis_generate_path(stage: ConformanceStage) -> Mapping[str, Any]:
         ),
     )
     return {"campaign_id": campaign.id}
+
+
+#: The claim criterion a conformance re-grade grades again, and the definition its copy says it was graded under:
+#: invented, and never today's.
+_REGRADE_CRITERION = ClaimCriterion(
+    name="conformance.regraded",
+    judge="builtin",
+    pages=PageBudget(per_document_chars=2000, total_chars=4000, window_chars=1000),
+    repairs=RepairBudget(rounds=1, max_items_per_cell=2),
+)
+_EARLIER_DEFINITION = sha256(b"conformance: an earlier claim definition").hexdigest()
+
+
+def _lost_under_an_earlier_definition(eval_host: EvalHost, run_id: str, scope_id: str) -> str:
+    """Store a copy of the run, its template declaring the conformance criterion and one result that lost it under an
+    earlier definition, its trace holding the claim evidence to grade it again from; that result's id. Blocking."""
+    storage = eval_host.storage
+    run = storage.load_eval_run(run_id, scope_id)
+    assert run is not None and run.template_id is not None
+    template = storage.load_template(run.template_id, scope_id)
+    assert template is not None
+    copied = template.model_copy(
+        update={"id": str(uuid.uuid7()), "claim_criteria": [*template.claim_criteria, _REGRADE_CRITERION]}
+    )
+    storage.save_template(copied)
+    copy = run.model_copy(update={"id": str(uuid.uuid7()), "template_id": copied.id})
+    storage.save_eval_run(copy)
+    evidence = ClaimEvidence(
+        segmentation="conformance", segments=(Segment(text="The reading room opened in 1921.", unit=0),), documents=()
+    )
+    result = storage.query_eval_results(scope_id, run_id=run_id)[0]
+    name = _REGRADE_CRITERION.name
+    stored = result.model_copy(
+        update={
+            "id": str(uuid.uuid7()),
+            "eval_run_id": copy.id,
+            "claim_failures": {name: "provider_error"},
+            "claim_fingerprints": {name: _EARLIER_DEFINITION},
+            "claim_cut": cut_of(evidence),
+            "has_trace": True,
+        }
+    )
+    trace = EvalTrace(
+        id=eval_trace_doc_id(stored.id),
+        scope_id=scope_id,
+        result_id=stored.id,
+        eval_run_id=copy.id,
+        claim_evidence=evidence,
+    )
+    storage.save_eval_result(stored, trace)
+    return stored.id
+
+
+async def _regrade_claims_path(stage: ConformanceStage) -> Mapping[str, Any]:
+    """A result of a copy of the sample's finished run that lost a claim criterion under an earlier definition:
+    grading it again under today's asks the judge, whatever the host's kind renders. Arranged in the stage host's own
+    store, under the host's own run ceiling."""
+    run_id = await stage.finished_run()
+    eval_host = stage.host.eval_host
+    result_id = await run_blocking(
+        eval_host.blocking_executor, _lost_under_an_earlier_definition, eval_host, run_id, stage.caller.scope_id
+    )
+    return {"result_id": result_id, "max_regrade_cost_usd": stage.host.launch.settings().max_cost_usd}
 
 
 async def _second_judge_path(stage: ConformanceStage) -> Mapping[str, Any]:
@@ -3562,11 +3711,37 @@ def _engine_actions() -> tuple[Action, ...]:
                 "fingerprints and its price ceiling: the most grading it again can cost, priced per step under its "
                 "repair budget as the judge phase prices a criterion, a search at the run's rate or the port's "
                 "ceiling. It reads the run's recorded judge and spends nothing; a criterion whose stored evidence or "
-                "documents today's definition cannot grade from is refused by name. The host then applies through "
-                "regrade(..., claims_definition='current', apply=True): each criterion is graded again whole, its new "
-                "grade, tally and fingerprint stored and the old kept on the result's claim_regrades (never read as "
-                "current, never pooled), at the actual cost it reports, paid on top of the cell's own; a second apply "
-                "changes nothing."
+                "documents today's definition cannot grade from is refused by name. Applying it is "
+                "result_regrade_claims, under a max_regrade_cost_usd cap."
+            ),
+        ),
+        Action(
+            name="result_regrade_claims",
+            summary="Grade one stored result's claim criteria again under today's definition, under a cap, as a job.",
+            workflow=CURATE,
+            permission="spend",
+            params=ResultRegradeClaimsParams,
+            result=JobsStarted,
+            handler=_result_regrade_claims,
+            long_running=True,
+            happy_path=_regrade_claims_path,
+            example={"result_id": "result-1", "max_regrade_cost_usd": 2.0},
+            detail=(
+                "Price it first with result_regrade (claims_definition=current): each criterion the cell was graded "
+                "under another definition than today's, its two fingerprints and its price ceiling, the most grading "
+                "it again can cost, with nothing spent. This admits the re-grade on that price: refused in the call, "
+                "with nothing spent or written, when max_regrade_cost_usd is above the host's run cost ceiling, the "
+                "ceilings together pass it or one cannot be priced, there is nothing to grade again, a criterion "
+                "cannot be graded from what its cell stored, one has a web budget (no web search reaches an action), "
+                "or a judged dim of the result failed. The job grades each criterion again whole from what its cell "
+                "stored, on the run's recorded judge, each held to its own ceiling: a call that would take it past "
+                "is refused and the criterion lost as hold_exceeded. Its new grade, tally and fingerprint replace the "
+                "old; the old fingerprint and tally are kept on the result's claim_regrades and the old grade on its "
+                "trace (claim_grades_replaced), never read as current, never pooled. job_poll's result, once the job "
+                "completes, is the Regrade, its claim_cost_usd what the re-grade actually cost, paid on top of the "
+                "cell's own. A second call finds nothing to grade again. A run pools again with runs graded under "
+                "today's definition once every cell holding the criterion is graded again; one graded in part is a "
+                "cell of its own."
             ),
         ),
         Action(

@@ -63,6 +63,7 @@ from threetears.evals.kernel.scoring import (
     UnpooledReason,
     ClaimCuts,
     claim_cuts,
+    claim_definitions,
     cut_unrecorded,
     ordered_cuts,
     pass_hat_k_cell,
@@ -1266,6 +1267,7 @@ def _pass_hat_k_cells(
             served_unrecorded=served[run_id].unrecorded,
             holds_host_measures=run_id in holding,
             cuts=cuts_of[run_id],
+            claims=claim_definitions(by_run[run_id]),
         )
         for run_id in weight
     }

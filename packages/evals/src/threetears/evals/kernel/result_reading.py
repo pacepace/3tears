@@ -414,6 +414,8 @@ class ResultView(Protocol):
     @property
     def claim_cut(self) -> ClaimCut | None: ...
     @property
+    def claim_fingerprints(self) -> Mapping[str, str]: ...
+    @property
     def candidate_error(self) -> str | None: ...
     @property
     def candidate_code_raised(self) -> bool | None: ...
@@ -873,6 +875,8 @@ class ResultReading:
     claim_failures: Mapping[str, str]
     #: The cut the cell's tallies are counted under (a frozen stored model).
     claim_cut: ClaimCut | None
+    #: The definition each claim criterion the cell was due was graded under, tallied or lost: what pooling keys on.
+    claim_fingerprints: Mapping[str, str]
     candidate_error: str | None
     candidate_code_raised: bool | None
     infra_error: str | None
@@ -958,6 +962,7 @@ class ResultReading:
             claim_tallies=held.mapping(result.claim_tallies, texts),
             claim_failures=held.mapping(result.claim_failures, texts),
             claim_cut=result.claim_cut,
+            claim_fingerprints=held.mapping(result.claim_fingerprints, texts),
             candidate_error=result.candidate_error,
             candidate_code_raised=result.candidate_code_raised,
             infra_error=result.infra_error,

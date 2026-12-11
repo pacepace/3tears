@@ -41,6 +41,24 @@ truth readings too (`<c>_false_per_unit`, `<c>_false_unit_share` and the rest), 
 campaign holding runs graded on both sides shares no claim cell across them. To compare older runs with new ones, grade
 the older runs' stored cells again under the current claim definition.
 
+**Changed, pooling keys on claim definitions (owner, 2026-12-11):** the definitions a run's claim criteria were graded
+under (`EvalResult.claim_fingerprints`, else a tally's own) join the definitions coordinate beside its measure
+definitions and claim cuts (`definitions_level`, new `claim_definitions`), so pass^k cells, a campaign's cells and
+apparatus classes, the lenses (history, pivot, frontier, series, step) and a two-run bisection never combine runs graded
+under two definitions of a criterion. **What every host sees:** a run graded under an older claim definition pools and
+compares only with runs graded under that same definition, so with none graded under today's: in a campaign holding
+both, an arm's older and newer runs stand in two cells, a frontier point names the older run's cell apart
+(`other_measure_definition`), a comparison set says the claims were graded under more than one definition, and a
+bisection shows each run's `claim_definitions`. It pools again once each of its cells is graded again under today's
+definition (`result_regrade_claims`, below). Attestation does not cover it: `runs_attest` fills a coordinate a run
+never recorded, and every claims run records its definition, so stating one comparable would replace a record; that is
+left for a later change. A run graded again in part (one cell refused by name, or not yet asked) holds two definitions
+of one criterion: its own pass^k would read trials of two instruments as repeats of one, so it is no pass^k cell's
+(`unresolved`, naming the criteria) and a rig of its own in a campaign until the rest of its cells are graded again;
+a cell that cannot be graded again keeps its run so. A cell that lost a criterion and recorded no definition for it
+pools with nothing. `CELL_MODEL_VERSION` is 17: every claims run's definitions digest moves; a stored analysis's cells
+move only in a campaign whose runs disagree. Runs holding no claim criterion move nothing.
+
 **Hosts, grading stored cells again under today's definition:** `regrade` and the `result_regrade` action take
 `claims_definition` (`"recorded"`, the default, unchanged; or `"current"`). Under `"current"` every claim criterion a
 stored result holds under another fingerprint than today's is graded again whole, whether its grade completed, lost its
@@ -50,14 +68,35 @@ it; a criterion whose stored evidence, or documents for a criterion reading grou
 name before anything is written or spent, and a criterion with a web budget searches on the `web_search` you hand in.
 Report first: without `apply` it names each criterion in `claims_redefined`, with its recorded and today's
 fingerprints and `ceiling_usd`, the most grading it again can cost, priced as the judge phase prices a criterion before
-admitting it (each step under its own repair budget, a search at the run's rate or the port's ceiling), and
-`claim_ceiling_usd`, their total; it reads the judge's client for fingerprints and prices and makes no call. Then
+admitting it (each step under its own repair budget, a search at the caller's `external_rates` or the port's ceiling),
+and `claim_ceiling_usd`, their total; it reads the judge's client for fingerprints and prices and makes no call. Then
 `regrade(..., claims_definition="current", apply=True, web_search=...)` grades them, stores the new grade, tally and
 fingerprint, and reports the actual cost in `claim_cost_usd`; the spend is the re-grade's own, never the cell's
-`cost_usd`, and the program budget counts it with the re-judges'. The old tally or loss, grade and fingerprint are
-kept on the result's `claim_regrades` (a `ClaimRegrade` per pass, each criterion's `ClaimRegradePrior`; core minor
-15.28, left out while empty): never read as current, never pooled. A second apply finds every criterion under today's
-fingerprint and changes nothing. The action reports and never applies a claims re-grade, which spends.
+`cost_usd`, and the program budget counts it with the re-judges'. The old fingerprint and tally or loss are kept on the
+result's `claim_regrades` (a `ClaimRegrade` per pass, each criterion's `ClaimRegradePrior`: `fingerprint`, `tally`,
+`loss`), and the old grade on the trace's `claim_grades_replaced` (criterion -> the grades replaced, oldest first, each
+naming the definition it was graded under); both core minor 15.28, left out while empty, never read as current, never
+pooled. The grade goes on the trace, written in the trace's own write before the result's, so a result write that loses
+loses no grade, and a retry never records the grade the lost write left as the one it replaced; and no read of a result
+carries a trace-sized grade. A second apply finds every criterion under today's fingerprint and changes nothing.
+`regrade` takes `max_cost_usd` (keyword, default None): under `"current"` it admits the re-grade on its price, refused
+with nothing spent or written when the criteria's ceilings together pass it, one cannot be priced, one with a web budget
+has no `web_search`, or a judged dim of the result failed (its re-ask is priced nowhere); applied, each criterion is
+held to its own ceiling, as the judge phase holds one, and a call that would take it past is refused and the criterion
+lost as `hold_exceeded`.
+
+**Hosts, applying it through the app:** `result_regrade_claims` (new, a spend action, as a job) applies a re-grade under
+today's definition with a required cap, `max_regrade_cost_usd` (named apart from a launch's `max_cost_usd`, since a tool
+gives one parameter name one meaning), at or below the host's run cost ceiling. Price it first with `result_regrade`
+(`claims_definition="current"`), which spends nothing. The call refuses with nothing spent or written as `regrade` with a
+cap does, and when there is nothing to grade again; no web search reaches an action, so a criterion with a web budget
+is refused by name. The job's result, through `job_poll`, is the `Regrade`, its `claim_cost_usd` the actual cost. One
+re-grade of a result runs at a time. `result_regrade` still reports and never applies a claims re-grade; its refusal
+now names `result_regrade_claims`. **Reach-back:** builds of this line at core minor 28 from before `claim_regrades`
+(the claims-unresolved chunk builds pushed before it) refuse a result carrying it, and a trace carrying
+`claim_grades_replaced` (`extra_forbidden`, naming each), so a host that rolls back to such a pin after applying a
+re-grade cannot read the re-graded results: deploy and roll back this line as one, and roll back only to a build at
+core minor 27 or below, which keeps both under its newer-minor tolerance.
 
 **Changed, citations by id:** the grader no longer copies a quote. Each passage, key fact and web window is shown split
 into its sentences or table rows under ids (`S3.1`, `K1.1`, `W2.3`; a document's title as `S3.0`), and a citation

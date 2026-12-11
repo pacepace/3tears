@@ -467,8 +467,7 @@ AWAITING_SHIPPED_USE: Mapping[str, str] = MappingProxyType(
             "A host marks a `Literal` or `Enum` knob of its kind's overlay with it, so the knob's values are ranked."
         ),
         "threetears.evals.ops.start_action_job": (
-            "A host's own action runs work that is not one paid call as a job through it (`start_paid_call` covers "
-            "one paid call)."
+            "Runs a host action's work as a job (one paid call: `start_paid_call`)."
         ),
     }
 )
