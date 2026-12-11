@@ -3706,3 +3706,34 @@ async def test_a_cut_whose_files_were_keyed_otherwise_is_answered_whole_with_not
     after = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
     assert {update.outcome.outcome for update in after.updates} <= {Outcome.CURRENT}
     assert after.reached is not None and reaches(Recorded(reached=after.reached), _pin(volume))
+
+
+async def test_a_cut_whose_listing_records_another_key_reads_no_key_when_the_copy_was_rekeyed(
+    pool: SharedArrowPool, lists: ProcessWorkers, volume: _Volume, copy: NightCopy, night_parts: dict[str, pa.Table]
+) -> None:
+    """Flips if a cut whose files record the old key, when the definition now keys its table otherwise and the copy's
+    files in its range are still keyed the old way (a range across the copy's re-key), has its keys read: the read
+    refuses it (``DeltaKeyMismatchError``) before its write can say it was redefined, and the cut stays stale until a
+    person acts (the owner's ruling, 2026-12-11 06:06Z: a key change is rebuilt whole, never refused). Decided from the
+    listing the claim read: ``Wrote.REDEFINED``, no key, part or row read, nothing written."""
+    old = _spec("VA")
+    writer = volume.writer()
+    await _full(writer, old, night_parts["VA"], volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    new = _rekeyed("VA")
+    rekeyed = replace(SOURCES[RESULTS_TABLE], key=new.tables[RESULTS_TABLE].key)
+    at = replace(
+        _at(pool, lists, volume, copy),
+        sources=tuple(rekeyed if s.table == RESULTS_TABLE else s for s in SOURCES.values()),
+    )
+    standing = standing_of(await writer.live_positions(old.set_name, old.cut))
+    assert isinstance(standing, Recorded) and standing.defined, "the listing's definitions were not carried"
+    with copy.store.lease(at.copy.version):
+        done = await write_cut_update(at, writer, new, standing)
+    assert done.wrote is Wrote.REDEFINED, done.wrote
+    assert done.costs.rows_read == 0 and done.costs.parts_read == 0, done.costs
+    assert _files(volume, "VA", "d") == [] and _files(volume, "VA", "md") == [], "a delta was saved"
+    # the same cut under its own definition reads its keys as ever
+    with copy.store.lease(at.copy.version):
+        same = await write_cut_update(_at(pool, lists, volume, copy), writer, old, standing)
+    assert same.wrote is Wrote.WRITTEN, same.wrote

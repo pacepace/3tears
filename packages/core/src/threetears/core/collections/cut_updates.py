@@ -279,7 +279,7 @@ from threetears.core.collections.failed_cuts import (
     read_failed,
     record_failed,
 )
-from threetears.core.collections.file_set_files import FileSetRedefinedError, VersionOvertakenError
+from threetears.core.collections.file_set_files import FileSetRedefinedError, VersionOvertakenError, listing_unfit
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
@@ -669,10 +669,13 @@ async def _pass(
     live: Mapping[str, Any] | None = None,
 ) -> CutWrite:
     """the cut's pass (:func:`_read_and_write`), unless its listing records no position for a table the pass reads
-    to (``at.wanted``): a table the set gained after the cut was written. Then nothing is read or written and the
-    answer is :attr:`Wrote.REDEFINED`: the cut is written whole, its full reaching every table. Decided from the
-    standing the claim read already (its ``live.json``), a compare of table names; before it, the range read keyed
-    every table by the listing's position and failed on the one it lacks (``KeyError``), every pass, never healing."""
+    to (``at.wanted``): a table the set gained after the cut was written; or its files record another definition than
+    ``spec`` (other columns or another key, :func:`_listed_unfit`). Then nothing is read or written and the answer is
+    :attr:`Wrote.REDEFINED`: the cut is written whole, its full reaching every table. Decided from the standing the
+    claim read already (its ``live.json``), a compare of table names and digests; before it, the range read keyed
+    every table by the listing's position and failed on the one it lacks (``KeyError``), every pass, never healing,
+    and a cut whose key changed had its keys read against the copy's files keyed the old way and was refused
+    (``moved_keys.DeltaKeyMismatchError``) before its write could say it was redefined."""
     lacking = sorted(set(at.wanted) - set(standing.reached))
     if lacking:
         answer = CutWrite(cut, Wrote.REDEFINED, _NO_COSTS, own_read=start is not None)
@@ -680,9 +683,25 @@ async def _pass(
             "file-set cut: its listing records no position for a table of the pass; written whole",
             extra={"extra_data": {"set": cut.set_name, "cut": cut.cut, "tables": lacking}},
         )
+    elif _listed_unfit(cut, standing, spec):
+        answer = CutWrite(cut, Wrote.REDEFINED, _NO_COSTS, own_read=start is not None)
     else:
         answer = await _read_and_write(at, writer, spec, cut, standing, made, shared, start, choice, live)
     return answer
+
+
+def _listed_unfit(cut: CutKey, standing: Recorded, spec: FileSetSpec) -> bool:
+    """whether the cut's listing records another definition than ``spec`` (``file_set_files.listing_unfit``: a table
+    held with other columns or another key, or one its full lacks), logged with why when it does. The owner's ruling,
+    2026-12-11 06:06Z: a key change is a definition change, rebuilt whole; so the cut reads no key, which a range of
+    the copy's files keyed the old way would refuse. Memory only: the listing the claim read."""
+    unfit = listing_unfit(standing.defined, spec.tables)
+    if unfit:
+        log.info(
+            "file-set cut: its files were written under another definition; written whole, no key read",
+            extra={"extra_data": {"set": cut.set_name, "cut": cut.cut, "unfit": list(unfit)}},
+        )
+    return bool(unfit)
 
 
 async def _read_and_write(
@@ -2445,6 +2464,14 @@ async def update_set(
                     # its listing records no position for a table of the pass (the set gained it after the cut was
                     # written): no range of it can be read from the listing, so it is written whole (:func:`_pass`)
                     written = CutWrite(cut, Wrote.REDEFINED, _NO_COSTS)
+                elif isinstance(standing, Recorded) and _listed_unfit(cut, standing, specs[cut.cut]):
+                    # its files record another definition (other columns or another key: the owner's ruling,
+                    # 2026-12-11 06:06Z): written whole, its own range never read, no choice asked, no row read. The
+                    # set's one read above is per table, from the set's position, for every cut it names; it reads
+                    # no cut's listing, so it cannot leave a cut out, and a copy file keyed otherwise than the
+                    # definition still refuses it whole (``DeltaKeyMismatchError``: the report's key and the copy's
+                    # disagree)
+                    written = CutWrite(cut, Wrote.REDEFINED, _NO_COSTS, reached=_reach(moved))
                 elif isinstance(standing, Recorded):
                     start = await _claim_read(
                         _cut_start(positions, key, tables, standing.reached, position, provisional)

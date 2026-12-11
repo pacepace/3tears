@@ -232,6 +232,7 @@ __all__ = [
     "WRITTEN_GZIP_BYTES_KEY",
     "FileSetPositions",
     "LentRows",
+    "ListedDefinitions",
     "MergeKind",
     "PositionPairs",
     "TablePlan",
@@ -240,6 +241,7 @@ __all__ = [
     "file_set_gzip_path",
     "file_set_time",
     "import_file_set_part",
+    "listing_unfit",
     "read_file_set_first",
     "read_file_set_full",
     "read_live_positions",
@@ -403,6 +405,10 @@ LentRows = tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...]
 #: source positions as they cross to the worker: ``(source, position)`` pairs, sorted by source
 #: (:func:`~threetears.core.collections.file_sets.FileSetWriter.write_version`'s ``start`` and ``reached``)
 PositionPairs = tuple[tuple[str, str], ...]
+#: the definitions a live chain's entries record, as its listing lists them (:attr:`FileSetPositions.defined`): per
+#: listed file, in chain order, its kind and its ``(table, digest)`` pairs (:data:`_DEFINED_KEY`), or None for an entry
+#: that records none (an older writer's). Tuples, so a standing holding it stays hashable
+ListedDefinitions = tuple[tuple[str, tuple[tuple[str, str], ...] | None], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -425,11 +431,15 @@ class FileSetPositions:
         positions are equal whatever versions they were read at. It is carried so a claim that reads where a cut
         stands knows, from the same one read of ``live.json``, which version to announce as landed
         (``cut_claims.CutClaims(landed=)``)
+    :ivar defined: the definitions the live chain's entries record (:data:`ListedDefinitions`), set by
+        :func:`read_live_positions` alone, from the same one read; not compared, as :attr:`version`. It is carried so
+        a pass tells a cut written under another definition before it reads that cut's keys (:func:`listing_unfit`)
     """
 
     start: Mapping[str, str] | None = None
     reached: Mapping[str, str] | None = None
     version: int | None = dataclasses.field(default=None, compare=False)
+    defined: ListedDefinitions = dataclasses.field(default=(), compare=False)
 
     @property
     def recorded(self) -> bool:
@@ -1617,6 +1627,46 @@ def _streams_defined(path: Path) -> dict[str, str]:
     return {name: _columns_digest(rows.schema) for name, clears, rows in _streams_in(path) if clears is None}
 
 
+def listing_unfit(defined: ListedDefinitions, tables: Mapping[str, Any]) -> tuple[str, ...]:
+    """every way a live chain, as its listing records its definitions (:attr:`FileSetPositions.defined`), does not
+    fit ``tables``, as the writer of its next version would refuse it (:func:`_fitted`): a table an entry holds that
+    is declared with other columns or another key (each record compared in its own form, :func:`_fits`); for the full,
+    a table declared that it does not hold. Empty when it fits. An entry that records no definition says nothing here
+    (the writer reads its streams once, at the write) and a first view is not of the chain's data. Memory only: a few
+    digests a table, nothing read.
+
+    WHY before the keys (the owner's ruling, 2026-12-11 06:06Z: a key change is a definition change, rebuilt whole):
+    the pass reads a cut's moved keys before its write compares the definition, and a range of the copy's files keyed
+    the old way refuses that read (``moved_keys.DeltaKeyMismatchError``) before the cut is ever answered
+    ``Wrote.REDEFINED``, so a re-keyed cut stayed stale until a person acted. Decided from the listing the claim read
+    already, a cut so named reads no key and no row.
+
+    :param defined: the chain's recorded definitions
+    :ptype defined: ListedDefinitions
+    :param tables: each declared table (``FileSetSpec.tables``: its ``schema`` and ``key``)
+    :ptype tables: Mapping[str, FileSetTable]
+    :return: each misfit, ``<kind>: <table> ...``, in chain order
+    :rtype: tuple[str, ...]
+    """
+    wanted = {
+        name: (_definition_digest(table.schema, table.key), _columns_digest(table.schema))
+        for name, table in tables.items()
+    }
+    unfit: list[str] = []
+    for kind, pairs in defined:
+        if pairs is None or kind == "first":
+            continue
+        held = dict(pairs)
+        unfit += [
+            f"{kind}: {name} was written with other columns or another key"
+            for name, digest in sorted(held.items())
+            if name in wanted and digest != (wanted[name][0] if digest.startswith(_KEYED_FORM) else wanted[name][1])
+        ]
+        if kind == "full":
+            unfit += [f"{kind}: holds no {name}" for name in sorted(wanted) if name not in held]
+    return tuple(unfit)
+
+
 def _fitted(
     directory: Path, files: Sequence[Mapping[str, Any]], rules: Mapping[str, Any]
 ) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
@@ -1965,7 +2015,11 @@ def read_live_positions(root: Path, set_name: str, cut: str) -> FileSetPositions
     body = _read_json(file_set_dir(root, set_name, cut) / _LIVE)
     if body is None:
         return None
-    return replace(FileSetPositions.of(body["live"]), version=int(body["live"]["version"]))
+    defined = tuple(
+        (str(entry["kind"]), None if entry.get(_DEFINED_KEY) is None else tuple(sorted(entry[_DEFINED_KEY].items())))
+        for entry in body["live"]["files"]
+    )
+    return replace(FileSetPositions.of(body["live"]), version=int(body["live"]["version"]), defined=defined)
 
 
 def read_version_record(root: Path, set_name: str, cut: str, version: int) -> dict[str, Any] | None:

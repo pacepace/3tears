@@ -18,6 +18,14 @@ the columns-only form) is compared in its own form, against the declared columns
 definition rebuilds nothing; such an entry says nothing of its key, so a key changed in the same roll is seen on a
 cut's files written after it, not on those written before.
 
+A pass now tells such a cut before it reads its keys: `read_live_positions` carries the definitions the listing's
+entries record (`FileSetPositions.defined`, from the same one read; not compared), `cut_claims.Recorded.defined` holds
+them, and `listing_unfit(defined, spec.tables)` compares them in memory. `write_cut_update` and `update_set` answer a
+cut whose listing does not fit `Wrote.REDEFINED` with no key, part or row of its own read (before, a range of the
+copy's files still keyed the old way refused the read with `DeltaKeyMismatchError` before the write could say so).
+`update_set`'s one read of the set is per table and reads no cut's listing, so it is unchanged: a copy file keyed
+otherwise than the declared key still refuses it (`DeltaKeyMismatchError`, a report's key and its copy's disagreeing).
+
 **Consumers:** nothing to change; a cut answered `Wrote.REDEFINED` is written whole as before. A consumer that copies
 the digest to compare a listing itself (the reports pod's `file_definitions`) compares a `k1:` digest against the
 columns and key and an unprefixed one against the columns alone.
