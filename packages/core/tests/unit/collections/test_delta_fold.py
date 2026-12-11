@@ -84,7 +84,11 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullPart,
     FullTable,
     STORE_LAYOUT,
+    StaleHoldingError,
+    claim_holding,
+    claimed_holding,
     current_full_manifest,
+    deletable_full_files,
     full_table_floor,
     VolumeFulls,
     publish_full_manifest,
@@ -1260,6 +1264,75 @@ async def test_a_stale_writer_s_fold_publishes_nothing(tmp_path: Path, workers: 
     file = await writer.commit(_votes("TX", range(10), 2))
     assert current_full_manifest(tmp_path) == theirs
     assert (tmp_path / file).exists() and all((tmp_path / name).exists() for name in theirs.files())
+    await writer.folds.close()
+
+
+def test_an_older_holding_s_round_at_the_same_term_neither_publishes_nor_sweeps_a_newer_holding_s_parts(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a fold round of an older writer holding, at the term a newer holding holds too (no write between them:
+    the term is the write's version), publishes its full or deletes a part the newer holding wrote and has not
+    published yet; or if the newer holding cannot publish, or its manifest does not say its holding. Why (decision 61):
+    in a cobalt dev replay both reports pods folded at term 5557 after letting go; one's clean-up (496 files) deleted
+    the other's unpublished parts, which that one then published (522 deleted), so every later full named a part no
+    longer on the volume and every fold round failed on it."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    first = current_full_manifest(tmp_path)
+    assert first is not None and first.holding is None, "a manifest written with no holding reads as before"
+    # the newer holding claims the volume at its start, then writes a part it has not published yet
+    claim_holding(tmp_path, term=7, holding=20)
+    columns = pa.schema([("state", pa.string()), ("geo_id", pa.int64()), ("votes", pa.int64()), ("note", pa.string())])
+    newer = write_full_part(
+        tmp_path, "votes", "state:TX", pa.Table.from_pylist(_votes("TX", range(3), 1), schema=columns), "inc:1"
+    )
+    # the older holding's round, at the same term, with a commit due
+    file = writer.save(_votes("TX", range(10), 1))
+    answer = delta_fold.fold_round(
+        str(tmp_path),
+        7,
+        (FoldedTable.of(schema, scope=_SCOPE).plain(),),
+        (("votes", file, "inc:1"),),
+        (),
+        (),
+        (),
+        (),
+        (),
+        "delete",
+        None,
+        (),
+        (("votes", (EVERY_STATE,)),),
+        (),
+        (),
+        (),
+        False,
+        10,
+    )
+    assert answer[3] == "stale", "the older holding's round publishes nothing"
+    assert current_full_manifest(tmp_path) == first
+    assert (tmp_path / newer.whole_file).exists(), "the newer holding's unpublished part is kept"
+    assert deletable_full_files(tmp_path, term=7, holding=10) == [], "an older holding's clean-up lists nothing"
+    with pytest.raises(StaleHoldingError):
+        publish_full_manifest(tmp_path, term=7, tables=dict(first.tables), holding=10)
+    published = publish_full_manifest(
+        tmp_path, term=7, tables={"votes": FullTable(version="inc:1", parts=(newer,))}, holding=20
+    )
+    current = current_full_manifest(tmp_path)
+    assert current == published and current.holding == 20 and (tmp_path / newer.whole_file).exists()
+
+
+async def test_the_writer_s_start_claims_its_holding_and_its_folds_publish_under_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if ``DeltaFolds.start(holding=)`` does not claim its holding on the volume before its first round, or the
+    writer's rounds publish without it: an older holding's round at the same term is then never refused (decision
+    61)."""
+    writer = _writer(tmp_path, _votes_schema(), workers)
+    await writer.folds.start(_KeyedL3([]), _Generations({"votes": "inc:0"}), changes=_Log(), version=5, holding=40)
+    assert claimed_holding(tmp_path) == (5, 40)
+    await writer.commit(_votes("TX", range(10), 1))
+    current = current_full_manifest(tmp_path)
+    assert current is not None and current.holding == 40
     await writer.folds.close()
 
 
