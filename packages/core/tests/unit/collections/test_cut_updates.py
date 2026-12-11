@@ -2279,9 +2279,10 @@ async def _settle(
     cuts: Sequence[str],
     *,
     wanted: Mapping[str, str] | None = None,
+    files_gone: bool = False,
 ) -> Any:
     """rule 1's settle (``settle_set``) over ``cuts``, as a replica runs it at the end of its fulls; ``wanted`` its
-    copy's position (the log's head by default)."""
+    copy's position (the log's head by default); ``files_gone`` as the caller says it."""
     settle_set = _built("settle_set")
     at = _at(pool, lists, volume, copy)
     if wanted is not None:
@@ -2294,6 +2295,7 @@ async def _settle(
             [_spec(cut) for cut in cuts],
             position_prefix=SET_POSITION_PREFIX,
             failed_prefix=FAILED_CUT_PREFIX,
+            files_gone=files_gone,
         )
 
 
@@ -2394,6 +2396,60 @@ async def test_no_set_position_is_made_while_a_cut_of_the_set_has_no_file(
     assert not settled.created and settled.position is None
     assert settled.unfiled == (UNSCOPED,)
     assert await _stored(positions) is None, "the settle made a position while a cut has no file"
+
+
+def _outlived(position: str) -> str:
+    """a table's set position as a volume reset leaves it in the key: a count at or before the first files' and a list
+    place of the list the reset removed (none of the list begun again is there)."""
+    recorded = RecordedPosition.parse(position)
+    return f"{recorded.incarnation}:{max(recorded.count - 1, 0)}@999"
+
+
+async def test_a_set_position_that_outlived_its_files_is_replaced_by_the_first_files_position_and_never_otherwise(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Holds "A position that outlived its files" (2026-12-11). A reset emptied the volume (every cut's files and the
+    lists) and left the set's key naming a list place gone, with a failed name of before it; every cut then got its
+    first file. Flips if a settle the caller does not mark replaces the key (a set whose files were kept must fail its
+    pass loudly, never be re-derived), or reads any listing for it; if the marked settle keeps the outlived position or
+    its failed name, or makes another than rule 1 makes from the listings; or if a key past the one made (another
+    replica's, moved on) is lowered. Then a change in VA is written from the replaced position."""
+    await _set_up(volume, night_parts)
+    outlived = {table: _outlived(at) for table, at in volume.start.items()}
+    failed_field = _built("_FAILED_FIELD")
+    await positions.put(
+        key=set_position_key(_SET, prefix=SET_POSITION_PREFIX),
+        value=json.dumps({**outlived, failed_field: ["S07"]}).encode(),
+    )
+    unmarked = await _settle(pool, lists, volume, copy, positions, _SET_CUTS)
+    assert not unmarked.created and unmarked.listings_read == 0
+    assert await _stored(positions) == outlived, "a settle the caller did not mark replaced the key"
+
+    replaced = await _settle(pool, lists, volume, copy, positions, _SET_CUTS, files_gone=True)
+    stored = await _stored(positions)
+    assert replaced.created and replaced.unfiled == () and replaced.listings_read == len(_SET_CUTS)
+    assert stored is not None and stored == dict(replaced.position)
+    for table, position in stored.items():
+        assert position != outlived[table], f"{table}: the outlived position was kept"
+        assert RecordedPosition.parse(position).covers(RecordedPosition.parse(volume.start[table]))
+    entry = await positions.get_entry(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
+    assert entry is not None and failed_field not in json.loads(entry[0]), "a failed name of before the reset was kept"
+
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
+    assert not done.rederived and done.named == ("VA",)
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
+
+    # another replica's position, moved on past the first files': a marked settle never lowers it
+    moved_on = await _stored(positions)
+    assert moved_on is not None
+    again = await _settle(pool, lists, volume, copy, positions, _SET_CUTS, files_gone=True)
+    assert not again.created and await _stored(positions) == moved_on
 
 
 async def test_a_set_pass_after_the_fulls_reads_only_the_named_cuts_listings_and_runs_no_placing_job(
