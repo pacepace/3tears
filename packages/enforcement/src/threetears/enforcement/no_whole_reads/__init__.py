@@ -109,6 +109,7 @@ from threetears.enforcement.no_whole_reads.schema import (
 )
 from threetears.enforcement.no_whole_reads.use_the_helper import statement_counts, statement_findings
 from threetears.enforcement.no_whole_reads.walker import (
+    BOUND_KINDS,
     DECLARED_KINDS,
     DECLARED_L1_DELETE_KINDS,
     DECLARED_L1_KINDS,
@@ -258,6 +259,16 @@ class NoWholeReadsConfig:
         that cut, with no condition of its own. Checked, never trusted: the producer binds the key in every relation
         it returns, every other source of the relations is a snapshot's own or a declared one, and a reader of every
         state is the one place the producer is skipped (:mod:`~threetears.enforcement.no_whole_reads.bounded`)
+    :ivar bound_relations: the repo's relations of keys a statement binds as its own parameters (reports'
+        ``KeyRelation``: ``(SELECT unnest($1) AS key) AS __keys_<digest>``), as ``Class.member`` onto its kind:
+        ``"relation"`` for an attribute naming the relation (``KeyRelation.relation``), read as ``unnest($1)``, a
+        bound function relation as ``JOIN unnest($1) k`` is; ``"membership"`` for a method of one argument answering
+        that column's membership of it (``KeyRelation.holds``), read as ``<column> IN (SELECT unnest($1))``, a key
+        predicate on the column. Only on a receiver the walk knows is the class (a parameter's or annotated
+        assignment's annotation, ``self`` in the class), never a member of that name on anything else; a statement
+        over a data table with no key predicate is still a whole read with the key relation beside it. An entry
+        naming no class, of another kind, or that no read of the walk goes through is a finding (owner ruling
+        2026-12-11)
     :ivar clause_builders: the repo's clause builders the use-the-helper rewrite turns into a helper's ``where=``
         (``module:name`` of the builder -> ``module:name`` of its proof subjects): a builder answers `` AND (...)`` or
         ``""``, called ``build(<subject>, "<text>", ..., <args>)``, binding its values onto the end of ``args``; a
@@ -301,6 +312,7 @@ class NoWholeReadsConfig:
     frozen_migrations: tuple[str, ...] = ()
     bounded_producers: Mapping[str, BoundBy] = field(default_factory=dict)
     local_relations_checked: bool = True
+    bound_relations: Mapping[str, str] = field(default_factory=dict)
     clause_builders: Mapping[str, str] = field(default_factory=dict)
     clause_parents: Mapping[str, str] = field(default_factory=dict)
 
@@ -502,6 +514,7 @@ def _hits(config: NoWholeReadsConfig, *, discovering: bool = False) -> tuple[lis
         public_forwarders=config.public_forwarders,
         declared_parameters=config.declared_parameters,
         bounded_producers=config.bounded_producers,
+        bound_relations=config.bound_relations,
     )
     return scan.hits, scan
 
@@ -1064,6 +1077,14 @@ def _unused_declarations(config: NoWholeReadsConfig, scan: WholeReadScan) -> lis
         for entry in sorted(declared)
         if (field, entry) not in used
     ]
+    for entry, kind in sorted(config.bound_relations.items()):
+        if "." not in entry or kind not in BOUND_KINDS:
+            findings.append(
+                f"bound_relations {entry} -> {kind!r}: declare a class's member as Class.member onto one of "
+                f"{sorted(BOUND_KINDS)}"
+            )
+        elif ("bound_relations", entry) not in used:
+            findings.append(f"bound_relations {entry} matches nothing the walk read; delete it")
     if config.bounded_producers and ("bounded_producers", "*") not in used:
         findings.extend(
             f"bounded_producers {entry} matches nothing the walk read; delete it"

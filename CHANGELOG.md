@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### enforcement: the whole-reads check reads a declared bound key relation as the keys its statement binds
+
+**Added.** `NoWholeReadsConfig.bound_relations`: `Class.member` onto `"relation"` or `"membership"`, a relation of keys
+a statement binds as its own parameters. A declared attribute read on a receiver the walk knows is the class (a
+parameter's or annotated assignment's annotation, `self` in the class) reads as `unnest($1)`, a bound function relation
+as `JOIN unnest($1) k` already was; a declared method called with one argument reads as `<column> IN (SELECT
+unnest($1))`, a key predicate on that column. Before, the relation read as an unknown `{}` (a whole read) and the
+membership test as its bare column (the gate read every `holds(...)` as the constant it was handed). A member of the
+same name on any other receiver is unchanged, and a statement over a data table with no key predicate is still a whole
+read with the key relation beside it. An entry naming no class, of another kind, or that no read goes through is a
+finding. Owner's ruling 2026-12-11: a bound key list is a keyed read, declared by the consumer, with no exemption line.
+
+**Consumers (reports):** `tests/enforcement/test_no_whole_reads.py` declares `KeyRelation.relation` (`"relation"`)
+and `KeyRelation.holds` (`"membership"`); `outstanding.places_sql` and `recent_updates._units_sql` are then keyed reads.
+
 ### core: a state's races read by key from the copy's locator (`keyed_version_scope_values`)
 
 **Added.** `shared_copy.keyed_version_scope_values(root, version, rule, scopes)`: for a table split by a scope column
