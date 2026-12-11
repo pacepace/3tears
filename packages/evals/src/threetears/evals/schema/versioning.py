@@ -615,10 +615,13 @@ CORE_SCHEMA_VERSION: int = 15
 #:   ``CLAIM_TRACE_BYTES``: criterion -> the grades replaced, oldest first). Read for its spend and never as a reading:
 #:   no reader pools a prior tally or a replaced grade. In no identity, key, label key or digest. Such a re-grade
 #:   searches nothing: a claim it nominates that no stored web check is of reads ``web`` ``skipped_cap`` with
-#:   ``GradedClaim.web_unstored`` (default False, left out while False) naming why. A build at core minor
+#:   ``GradedClaim.web_unstored`` (default False, left out while False) naming why, counted apart in
+#:   ``ClaimJudgeCounts.web_unstored`` (default 0, left out while 0); a check it re-read that was made of another
+#:   proposition names it, ``WebCheckRecord.searched_for`` (default None, left out while None). A build at core minor
 #:   27 or below reads such a result's new tally, fingerprint and grade as it reads any, and keeps the record, the
-#:   replaced grades and ``web_unstored`` under its newer-minor tolerance, leaving the re-grade's spend out of a budget
-#:   and reading such a claim as ``skipped_cap``, which it is. The builds of this
+#:   replaced grades and the three fields under its newer-minor tolerance, leaving the re-grade's spend out of a
+#:   budget and reading such a claim as ``skipped_cap``, which it is. The same-minor builds before them (below) refuse
+#:   each of the three as they refuse the record. The builds of this
 #:   line at this same minor 28 from before these two fields (the claims-unresolved chunk builds pushed before the
 #:   re-grade) do NOT: the tolerance reaches only a newer minor, so they refuse a result carrying ``claim_regrades`` and a
 #:   trace carrying ``claim_grades_replaced`` (``extra_forbidden``, naming each). A host that rolls back to such a pin

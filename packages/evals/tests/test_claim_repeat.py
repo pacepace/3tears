@@ -212,6 +212,7 @@ async def test_a_claim_the_repeat_doubts_that_was_never_checked_reads_unchecked_
     assert repeat.unsearched == (1,)
     assert repeat.grade is not None
     assert repeat.grade.claims[1].web == "skipped_cap" and repeat.grade.claims[1].verdict == "unverifiable"
+    assert repeat.grade.claims[1].web_unstored, "unchecked for want of a stored window, never for the budget"
     assert judge.asked.count("claim_web_verdict") == 1 and search.queries == ["Lantern Almanac first printed"]
 
 

@@ -999,9 +999,19 @@ class JudgedArm(EvalDocumentModel):
         ge=0,
         exclude_if=lambda value: not value,
         description=(
-            "On a claim reading: cells where the web check left a claim unchecked: past its budget, or, graded "
-            "again from what the cell stored, with no stored web check of it. Each claim skipped reads unverifiable, "
-            "never false, so a cell's truth readings count fewer claims checked than its suspicion asked."
+            "On a claim reading: cells where the web check skipped a claim past its budget. Each claim skipped reads "
+            "unverifiable, never false, so a cell's truth readings count fewer claims checked than its suspicion asked."
+        ),
+    )
+    n_web_unstored: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim reading: cells a grade made again from what they stored (a re-grade under today's claim "
+            "definition) left a claim unchecked in, since no stored web check was of it; no budget skipped it, and "
+            "only a new run, which searches live, checks it. Each reads unverifiable, never false. Read off the "
+            "tally's `web_unstored`."
         ),
     )
     n_web_lost: int = Field(

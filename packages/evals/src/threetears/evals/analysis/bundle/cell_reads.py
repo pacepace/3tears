@@ -207,7 +207,8 @@ def judged_measures(
     (:func:`~threetears.evals.kernel.claims.readings.describe_judged_reading`), a rate or a share and never a level on
     a rubric scale. Only the three that rank are summarised here; the diagnostics stay in the projection. Each arm
     counts the cells its criterion lost, the cells still pending and the cells its candidate said nothing in apart from
-    its mean, a pending or silent cell as no loss, and the cells whose web check skipped a claim past its budget. The
+    its mean, a pending or silent cell as no loss, the cells whose web check skipped a claim past its budget, and those
+    a re-grade from what was stored left a claim unchecked in, with no stored check to read. The
     reading is withheld (``trials_lost``) where the arms' shares of cells left unread (lost, silent, pending, or unread
     by the host's reader) differ beyond chance, by one test across every arm (:func:`_differential_claim_loss`).
 
@@ -296,6 +297,7 @@ def judged_measures(
                     n_claim_unread=len(unread),
                     n_claim_silent=len(silent),
                     n_web_skipped=(0 if criterion is None else _web_skipped_cells(results_by_cell[key], criterion)),
+                    n_web_unstored=(0 if criterion is None else _web_unstored_cells(results_by_cell[key], criterion)),
                     n_web_lost=0 if criterion is None else _web_lost_cells(results_by_cell[key], criterion),
                     n_web_replayed=(0 if criterion is None else _web_replayed_cells(results_by_cell[key], criterion)),
                     mean=sum(values) / len(values) if values else None,
@@ -372,16 +374,28 @@ def _judges_of(result: ResultView, dimension: str, criterion: str | None) -> lis
 
 
 def _web_skipped_cells(members: Sequence[ResultView], criterion: str) -> int:
-    """How many of a cell's results hold a claim the criterion's web check left unchecked: past its budget, or, graded
-    again from what the cell stored, with no stored web check of it (``web_unstored``).
+    """How many of a cell's results hold a claim the criterion's web check skipped past its budget (the cost cap or the
+    deadline included).
 
-    A web step that failed is a cause apart (:func:`_web_lost_cells`, its own caveat).
+    A web step that failed is a cause apart (:func:`_web_lost_cells`, its own caveat), and so is a claim a grade made
+    again from what the cell stored had no stored check for (:func:`_web_unstored_cells`), which no budget skipped.
     """
     return sum(
         1
         for result in members
         if (tally := result.claim_tallies.get(criterion)) is not None
-        and any(entry.web_skipped for entry in tally.by_judge)
+        and any(entry.web_skipped > entry.web_unstored for entry in tally.by_judge)
+    )
+
+
+def _web_unstored_cells(members: Sequence[ResultView], criterion: str) -> int:
+    """How many of a cell's results hold a claim a grade made again from what the cell stored nominated with no stored
+    web check to read (``web_unstored``): unchecked, and checkable only by a new run, which searches live."""
+    return sum(
+        1
+        for result in members
+        if (tally := result.claim_tallies.get(criterion)) is not None
+        and any(entry.web_unstored for entry in tally.by_judge)
     )
 
 

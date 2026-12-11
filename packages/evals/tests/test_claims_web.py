@@ -8,7 +8,10 @@ candidate's own documents are never shown; a web verdict quotes a window it was 
 searches are billed as the cell's judge spend in rows of their own. A stored cell graded again under today's claim
 definition searches nothing: its web step reads the windows the cell stored, through the spend action too, a claim it
 nominates with no stored check reads unchecked and is counted as skipped, and stored checks of other claim evidence
-refuse the criterion by name before any spend. The text is invented: a reading room's almanac.
+refuse the criterion by name before any spend. Its pairing rules: a claim reads the stored check made at its place, of
+its own proposition first and else of another (which its record names), each check once, up to the cell's budget; a
+stored check that read no window stands, inconclusive, with no call; and a check a grade and the grade it replaced
+both hold is read once. The text is invented: a reading room's almanac.
 """
 
 from __future__ import annotations
@@ -41,7 +44,10 @@ from threetears.evals.kernel.claims.grading import (
     criterion_steps,
 )
 from threetears.evals.kernel.claims.readings import claim_readings
-from threetears.evals.kernel.claims.web import stored_checks
+from threetears.evals.kernel.claims.extraction import ExtractedClaim
+from threetears.evals.kernel.claims.verification import WebGraded
+from threetears.evals.kernel.claims.web import StoredCheck, WebChecker, stored_checks
+from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.kernel.host import ReplayMiss
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.provider import withhold_failure_detail
@@ -1853,3 +1859,122 @@ def test_a_web_record_by_ids_holds_together(fields: dict[str, Any], refusal: str
     assert WebCheckRecord.model_validate({**_BY_IDS, "value_words": None, "subject_words": None}).value_words is None
     with pytest.raises(ValidationError, match=refusal):
         WebCheckRecord.model_validate({**_BY_IDS, **fields})
+
+
+# =============================================================================
+# The stored checks a re-grade under today's definition pairs with today's claims
+# =============================================================================
+
+#: The window a stored check read: the page that states the first claim.
+_STORED_WINDOW = WebWindow(url=_PAGE.url, title=_PAGE.title, text=_PAGE.text)
+
+#: A stored check of the first claim that read one window and decided nothing.
+_STORED_RECORD = WebCheckRecord(
+    claim=0,
+    queries=("Lantern Almanac first printed",),
+    urls=(_PAGE.url,),
+    windows=(_STORED_WINDOW,),
+    outcome="inconclusive",
+)
+
+#: The first claim said again in other words: another proposition at the same place.
+_REWORDED = "The Lantern Almanac first appeared in 1921."
+
+
+def _extracted(segment: int, claim: str) -> ExtractedClaim:
+    """A world claim said over the whole of segment ``segment`` but its full stop."""
+    excerpt = _SEGMENTS[segment].text.rstrip(".")
+    return ExtractedClaim(
+        segment=segment,
+        unit=_SEGMENTS[segment].unit,
+        claim=claim,
+        excerpt=excerpt,
+        start=0,
+        end=len(excerpt),
+        specific=True,
+        hedged=False,
+        attributed=False,
+        scope="world",
+        restates=None,
+    )
+
+
+def _stored(segment: int, claim: str, record: WebCheckRecord = _STORED_RECORD) -> StoredCheck:
+    """A stored check made of ``claim``, said where :func:`_extracted` places a claim of ``segment``."""
+    return StoredCheck(
+        place=(segment, 0, len(_SEGMENTS[segment].text.rstrip("."))), claim=claim, record=record, replayed=False
+    )
+
+
+async def _recheck(
+    claims: list[ExtractedClaim], stored: list[StoredCheck], *, budget: WebBudget = _WEB
+) -> tuple[Any, _FakeWebJudge]:
+    """Every claim nominated, read over ``stored`` on a scripted judge whose verdict is true by the first window."""
+    judge = _FakeWebJudge()
+    checker = WebChecker(
+        cast(CompletionClient, judge), budget=budget, repairs=RepairBudget(rounds=2, max_items_per_cell=4)
+    )
+    web = await checker.recheck(
+        claims, list(range(len(claims))), stored, ledger=RoleUsageLedger(role="judge"), calls_before=0
+    )
+    return web, judge
+
+
+async def test_a_stored_check_of_the_same_proposition_pairs_before_one_of_another_said_at_its_place() -> None:
+    web, judge = await _recheck([_extracted(0, _REWORDED), _extracted(0, _FIRST)], [_stored(0, _FIRST)])
+
+    assert web.outcomes == {0: WebGraded("skipped_unstored"), 1: WebGraded("true", 0)}, (
+        "the claim it was made of reads it, though the reworded one comes first in claim order"
+    )
+    (record,) = web.records
+    assert (record.claim, record.searched_for) == (1, None)
+    assert judge.asked == ["claim_web_verdict"]
+
+
+async def test_a_stored_check_of_another_proposition_said_at_the_place_is_read_and_its_record_names_it() -> None:
+    web, judge = await _recheck([_extracted(0, _REWORDED)], [_stored(0, _FIRST)])
+
+    assert web.outcomes == {0: WebGraded("true", 0)}
+    (record,) = web.records
+    assert record.windows == (_STORED_WINDOW,) and record.queries == _STORED_RECORD.queries
+    assert record.searched_for == _FIRST, "its searches read as made for the claim they were made for"
+    assert judge.asked == ["claim_web_verdict"]
+
+
+async def test_stored_checks_past_the_cells_web_budget_read_skipped_for_the_budget_not_for_want_of_a_check() -> None:
+    one = _WEB.model_copy(update={"max_checked_per_cell": 1})
+
+    web, judge = await _recheck(
+        [_extracted(0, _FIRST), _extracted(1, _SECOND)], [_stored(0, _FIRST), _stored(1, _SECOND)], budget=one
+    )
+
+    assert web.outcomes == {0: WebGraded("true", 0), 1: WebGraded("skipped_cap")}
+    assert judge.asked == ["claim_web_verdict"]
+
+
+async def test_a_stored_check_that_read_no_window_stands_inconclusive_with_no_call() -> None:
+    blank = WebCheckRecord(claim=0, queries=("Lantern Almanac first printed",), outcome="inconclusive")
+
+    web, judge = await _recheck([_extracted(0, _REWORDED)], [_stored(0, _FIRST, blank)])
+
+    assert web.outcomes == {0: WebGraded("inconclusive")} and web.calls == ()
+    (record,) = web.records
+    assert (record.claim, record.windows, record.searched_for) == (0, (), _FIRST)
+    assert judge.asked == []
+
+
+def test_a_check_a_grade_and_the_grade_it_replaced_both_hold_is_read_once_from_the_newer() -> None:
+    second = _graded(segment=1, claim=_SECOND, excerpt=_SECOND, end=len(_SECOND))
+    newer = _grade((_graded(),), (_RECORD,))
+    older = _grade(
+        (_graded(), second),
+        (_RECORD.model_copy(update={"queries": ("older search",)}), _RECORD.model_copy(update={"claim": 1})),
+    )
+
+    checks = stored_checks([newer, older])
+
+    assert [(check.place, check.claim) for check in checks] == [
+        ((0, 0, len(_FIRST)), _FIRST),
+        ((1, 0, len(_SECOND)), _SECOND),
+    ], "the first claim's check once, and the second's, which only the replaced grade holds"
+    assert checks[0].record.queries == _RECORD.queries, "the newer grade's"

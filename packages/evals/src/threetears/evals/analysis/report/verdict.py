@@ -1014,6 +1014,11 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
         "claims there may be undercounted.",
     ),
     (
+        "n_web_unstored",
+        "A re-grade of {criterion} found no stored web check for some claims in {who}, and searched nothing: each "
+        "reads unverifiable, never false, so its false claims there may be undercounted; only a new run checks them.",
+    ),
+    (
         "n_web_lost",
         "The web check of {criterion} failed in {who}: its undecided claims read unverifiable, never false, so its "
         "false claims there may be undercounted.",
@@ -1028,8 +1033,8 @@ _CLAIM_LINES: Final[tuple[tuple[str, str], ...]] = (
 
 def claim_caveat_lines(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[str]:
     """What qualifies a claim criterion's readings, said under the scoreboard: a line for each criterion whose cells
-    were lost, are pending, went unread by its claim reader, said nothing, or had claims the web left unchecked, naming
-    each arm.
+    were lost, are pending, went unread by its claim reader, said nothing, or had claims the web left unchecked (past
+    its budget, or, in a re-grade from what was stored, with no stored check), naming each arm.
 
     Each count is an arm's most over the criterion's readings, so a cell is named once however many readings it
     touches.

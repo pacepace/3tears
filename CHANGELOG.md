@@ -71,10 +71,21 @@ read today, so a criterion with a web budget re-reads, under today's prompts, th
 each page, so no new window is cut). Each claim today's grade nominates is read over the windows of the stored check
 made of a claim said at its place (the same proposition first), each stored check for one claim at most, and up to the
 cell's web budget. A nominated claim no stored check is of is never searched: it reads `skipped_cap` and unverifiable,
-with `GradedClaim.web_unstored` (new, core minor 15.28, left out while False) naming why, and counts under
-`web_skipped` and `<c>_web_skipped`, so the `claims_web_skipped` caveat names it (its words now "went unchecked on the
-web"). A criterion whose stored checks were made over other claim evidence than its trace stores is refused by name
-before anything is spent. `web_search` is refused under `"current"`, and `external_rates` is unread.
+with `GradedClaim.web_unstored` (new, core minor 15.28, left out while False) naming why. It counts under
+`web_skipped` and `<c>_web_skipped`, and again apart in `ClaimJudgeCounts.web_unstored` (new, left out while 0), so
+the report tells it from the budget: its own caveat, `claims_web_unstored` ("had no stored web check to re-grade
+from"), whose step is a new run, since only a run searches live and a resume reads what was stored; and a line of its
+own under the scoreboard. The bundle's `n_web_unstored` and the report input's `web_unstored` (by arm) carry it, and
+`n_web_skipped`, `web_skipped` and `claims_web_skipped` now count only cells the budget skipped. A repeat of a stored
+grade marks a claim it doubts that the first grade never checked the same way. A stored check made of another
+proposition said at the same place can decide today's claim; the new record then names that proposition
+(`WebCheckRecord.searched_for`, new, left out while None), so its searches never read as made for this claim. **What
+a re-graded web reading rests on:** the original run's searches and windows, written and cut for the wording then,
+while the grade pools under today's definition beside cells that searched live under it. Where today's web budget
+or query prompt differs from the one the cell ran under, pooled web readings mix the two; re-grade every cell of the
+runs compared alike, as Discodon's re-grade does. A criterion whose stored checks were made over other claim evidence
+than its trace stores is refused by name before anything is spent. `web_search` is refused under `"current"`, and
+`external_rates` is unread.
 Report first: without `apply` it names each criterion in `claims_redefined`, with its recorded and today's
 fingerprints and `ceiling_usd`, the most grading it again can cost, priced as the judge phase prices a criterion before
 admitting it (each step under its own repair budget, the web step on the stored windows with no search),

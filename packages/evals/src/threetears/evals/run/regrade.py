@@ -45,7 +45,12 @@ cell stored: each claim today's grade nominates is read over the windows of the 
 its place, and one with no such check reads ``skipped_cap`` with ``web_unstored``, counted under ``web_skipped``
 (:meth:`~threetears.evals.kernel.claims.web.WebChecker.recheck`); ``web_search`` is refused under ``"current"``. A
 stored check keeps every window's text, title, address and snippet flag, so it is read again in full; a criterion whose
-stored checks were made over other claim evidence than its trace stores is refused by name. **Report first:** without
+stored checks were made over other claim evidence than its trace stores is refused by name. **What such a web reading
+rests on:** the original run's searches and windows, written and cut for the wording then (a check made of another
+proposition at the place names it, ``searched_for``), while the grade pools under today's definition beside cells
+that searched live under it: where today's web budget or query prompt differs from the cell's, the pooled web readings
+mix the two, so a comparison re-grades every cell it holds alike. A claim with no stored check is the report's own
+caveat (``claims_web_unstored``), which only a new run closes. **Report first:** without
 ``apply`` it names each criterion it would grade, its recorded and today's fingerprints, and its price ceiling, the
 most grading it can cost, priced as the judge phase prices a criterion before admitting it
 (:func:`~threetears.evals.kernel.claims.grading.criterion_ceiling`, each step under its own repair budget, the web step

@@ -953,6 +953,7 @@ def _counted(call: ClaimCall, claims: list[GradedClaim]) -> ClaimJudgeCounts:
         evidence_conflicts=sum(claim.evidence_conflict for claim in claims),
         web_checked=sum(claim.web == "checked" for claim in claims),
         web_skipped=sum(claim.web == "skipped_cap" for claim in claims),
+        web_unstored=sum(claim.web_unstored for claim in claims),
     )
 
 

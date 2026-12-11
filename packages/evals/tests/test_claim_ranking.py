@@ -88,9 +88,17 @@ _SHA = "c" * 64
 
 
 def _counts(
-    claims: int, *, false: int = 0, specific: int = 0, grounded: int = 0, skipped: int = 0, model: str = "judge-a"
+    claims: int,
+    *,
+    false: int = 0,
+    specific: int = 0,
+    grounded: int = 0,
+    skipped: int = 0,
+    unstored: int = 0,
+    model: str = "judge-a",
 ) -> ClaimJudgeCounts:
-    """One judge key's counts over asserted world claims: ``false`` contradicted, ``skipped`` past the web budget."""
+    """One judge key's counts over asserted world claims: ``false`` contradicted, ``skipped`` unchecked on the web, of
+    them ``unstored`` with no stored web check in a re-grade and the rest past the web budget."""
     return ClaimJudgeCounts(
         served_model=model,
         judge_temperature=0.0,
@@ -111,6 +119,7 @@ def _counts(
         evidence_conflicts=0,
         web_checked=0,
         web_skipped=skipped,
+        web_unstored=unstored,
     )
 
 
@@ -120,6 +129,7 @@ def _tally(
     grounded: int | None = 0,
     session: int = 0,
     skipped: int = 0,
+    unstored: int = 0,
     units: int = 1,
     ground_loss: str | None = None,
     web_loss: str | None = None,
@@ -138,7 +148,16 @@ def _tally(
         units_with_false=min(1, false, units),
         session_claims=session,
         by_judge=by_judge
-        or (_counts(4, false=false, specific=4, grounded=0 if ground_loss else grounded or 0, skipped=skipped),),
+        or (
+            _counts(
+                4,
+                false=false,
+                specific=4,
+                grounded=0 if ground_loss else grounded or 0,
+                skipped=skipped,
+                unstored=unstored,
+            ),
+        ),
         ground_loss=ground_loss,
         web_loss=web_loss,
         ground_asked=asks and read,
@@ -921,6 +940,43 @@ def test_the_aspect_page_says_each_claims_caveat_under_its_scoreboard_on_the_arm
         named.add(line["arm"])
     assert len(named) == 1, "every line names the one arm whose cells it counts, and no other"
     assert "scout.claims" not in "\n".join(line for line in page.splitlines() if "cell" in line and "claims" in line)
+
+
+def test_a_claim_a_regrade_had_no_stored_web_check_for_is_its_own_caveat_and_line_never_the_budgets() -> None:
+    """A re-grade from what was stored searches nothing, so a claim it nominates with no stored check is unchecked for
+    want of a stored check, not for the budget: the report counts it apart, says so in its own words, and names a new
+    run as its step (only a run searches live), while a cell the budget skipped keeps the budget's line and resume."""
+
+    def lookup(case: int, k: int) -> dict[str, Any]:
+        held: dict[str, Any] = _lookup_cell(case, k)
+        if case == 2 and k == 1:
+            held["claim_tallies"][RULES] = _tally(grounded=3, skipped=1)
+        if case == 3 and k == 1:
+            held["claim_tallies"][RULES] = _tally(grounded=3, skipped=2, unstored=2)
+        return held
+
+    bundle = _bundle(lookup=lookup)
+    built = report_input(campaign_bundle(bundle))
+    assert built.caveat_list is not None
+    caveats = {caveat.id: caveat for caveat in built.caveat_list}
+    budget, unstored = caveats[f"claims_web_skipped:{RULES}"], caveats[f"claims_web_unstored:{RULES}"]
+    assert (unstored.kind, unstored.cls) == ("claims_web_unstored", "B")
+    assert (caveat_step(budget).remedy, caveat_step(budget).action) == ("resume_or_rerun", "job_resume")
+    assert caveat_step(unstored).remedy == "run_live", "a resume reads what was stored; only a run searches live"
+    judged = built.judged[f"{RULES}_false_per_unit"]
+    assert sum(judged.web_skipped.values()) == 1 and sum(judged.web_unstored.values()) == 1, "each cell counted once"
+
+    page = report_markdown(build_code_only_report(bundle, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
+    said = {
+        "budget": r"^The web budget of rules\.claims skipped claims in 1 cell of (?P<arm>.+): each reads unverifiable, "
+        r"never false, so its false claims there may be undercounted\.$",
+        "unstored": r"^A re-grade of rules\.claims found no stored web check for some claims in 1 cell of (?P<arm>.+), "
+        r"and searched nothing: each reads unverifiable, never false, so its false claims there may be undercounted; "
+        r"only a new run checks them\.$",
+    }
+    for pattern in said.values():
+        (line,) = [match for match in (re.match(pattern, held) for held in page.splitlines()) if match]
+        assert line["arm"]
 
 
 def test_a_claim_the_web_never_checked_is_never_a_false_claim() -> None:

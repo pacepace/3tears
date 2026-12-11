@@ -6754,10 +6754,11 @@ class GradedClaim(CoreShapeModel):
     web_unstored: bool = Field(
         default=False,
         exclude_if=lambda value: not value,
-        description="Why it reads `skipped_cap`: a grade made again under today's claim definition from what its cell "
-        "stored, which searches nothing and reads only the web checks the cell stored, nominated it, and no stored "
-        "check is of it (none was made of a claim said at its place). It reads unverifiable, never false, and counts "
-        "under `web_skipped`. False (left out) otherwise.",
+        description="Why it reads `skipped_cap`: a grade made again from what its cell stored (a re-grade under "
+        "today's claim definition, or a repeat of a stored grade), which searches nothing and reads only the web "
+        "checks the cell stored, nominated it, and no stored check is of it (none was made of a claim said at its "
+        "place, or, in a repeat, of this claim). It reads unverifiable, never false, and counts under `web_skipped` "
+        "and `web_unstored`. A new run, which searches live, is what checks it. False (left out) otherwise.",
     )
     decided_by: int | None = Field(
         default=None, ge=0, description="The call whose answer fixed the verdict, by its place in the grade's calls."
@@ -6907,6 +6908,15 @@ class WebCheckRecord(CoreShapeModel):
         exclude_if=lambda value: value is None,
         description="The words the grader said it relied on for the claim's subject, as it gave them: stored for "
         "audit and never checked. None (left out) where it gave none, or names no id.",
+    )
+    searched_for: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Where this check re-read, in a grade made again from what its cell stored, the stored check of "
+        "another claim said at the same place: that claim's proposition, which its `queries` were written for and "
+        "its `windows` cut by, so they read as searched for it and not for this claim. None (left out) where its "
+        "searches were made for this claim's own proposition.",
     )
 
     @model_validator(mode="after")
@@ -7154,8 +7164,16 @@ class ClaimJudgeCounts(CoreShapeModel):
     web_skipped: int = Field(
         ge=0,
         description="Claims nominated and not checked on the web (`skipped_cap`): past the cell's budget, refused by "
-        "the cost cap, cut by the cell's deadline, or, graded again under today's definition, with no stored web "
-        "check to read (`GradedClaim.web_unstored`).",
+        "the cost cap, cut by the cell's deadline, or, graded again from what the cell stored, with no stored web "
+        "check to read (`GradedClaim.web_unstored`, counted again apart in `web_unstored`).",
+    )
+    web_unstored: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Of `web_skipped`, the claims a grade made again from what the cell stored nominated with no "
+        "stored web check to read (`GradedClaim.web_unstored`): no budget skipped them, and only a new run, which "
+        "searches live, checks them. 0 (left out) when none was, and on a tally stored before the count.",
     )
 
     @model_validator(mode="after")
@@ -7197,6 +7215,7 @@ class ClaimJudgeCounts(CoreShapeModel):
             # A conflict reads unverifiable, or supported in a grade stored before conflicts were asked again.
             ("evidence_conflicts", self.evidence_conflicts, supported + self.unverifiable),
             ("web_checked + web_skipped", self.web_checked + self.web_skipped, self.claims),
+            ("web_unstored", self.web_unstored, self.web_skipped),
             ("true_ungrounded", self.true_ungrounded, self.web_checked),
             ("web_decided", self.web_decided, min(self.asserted, self.web_checked)),
         )

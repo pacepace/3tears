@@ -156,6 +156,12 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
   record (never pooled, never read as current), and the cost is reported.
 - The re-graded result pools only with results graded under the same fingerprint, never with the old ones.
 - Writes stay conditional on what was read (`ConflictError`); an applied re-grade is idempotent.
+- Decision made mid-build (integration fix round, not a ruling; flagged for the boundary review): the re-grade
+  under today's definition never searches. It re-judges the web checks the cell stored, per "only what the cell
+  stored" (a live search would grade an old cell against pages read today, and no web search reaches an action), which
+  supersedes "a web budget searches on the caller's web search" above; `web_search` is refused under `current`. A claim
+  today's grade nominates with no stored check reads unverifiable (`web_unstored`), so Discodon's re-grade yields
+  fewer web-decided claims than a live search would.
 - Acceptance: a completed cell with a lost ground step, graded under an older fingerprint, re-grades under today's and
   reads a grounded share; the old grade survives on the rescore record; a cell missing its stored documents refuses by
   name; report-only spends nothing and names the ceiling; a second apply changes nothing.

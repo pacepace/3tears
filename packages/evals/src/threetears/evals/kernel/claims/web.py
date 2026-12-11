@@ -726,7 +726,9 @@ class WebChecker:
 
         Each nominated claim is paired with the stored check made of a claim said at its place (:func:`_paired`), and
         its verdict is asked over that check's windows, as :meth:`check` asks it over windows it read, under the
-        step's own repair budget; the new record keeps the stored check's searches, addresses and windows. A stored
+        step's own repair budget; the new record keeps the stored check's searches, addresses and windows, and, where
+        the stored check was made of another proposition, names it (``searched_for``). Every verdict so rests on the
+        original run's searches and windows, cut for the wording then: nothing is searched for today's. A stored
         check that read no window stands, inconclusive, with no call. Claims are read in claim order up to
         ``max_checked_per_cell``; a paired claim past it reads ``skipped_cap``, as one past the budget does live. A
         nominated claim with no stored check at its place is never searched: it reads ``skipped_unstored`` (stored as
@@ -764,15 +766,24 @@ class WebChecker:
         repairs = _Budget(left=self.repairs.max_items_per_cell)
 
         async def one(position: int) -> tuple[WebCheckRecord, int | None]:
-            record = paired[position].record
+            check = paired[position]
+            record = check.record
+            # The stored check's searches were written for, and its windows cut by, the claim it was made of: where that
+            # is another proposition, the new record names it, so it never reads as searched for this claim.
+            other = None if check.claim == cell[position].claim else check.claim
             if not record.windows:
                 return WebCheckRecord(
-                    claim=position, queries=record.queries, urls=record.urls, outcome="inconclusive"
+                    claim=position,
+                    queries=record.queries,
+                    urls=record.urls,
+                    outcome="inconclusive",
+                    searched_for=other,
                 ), None
             stated = _CLAIM_TEMPLATE.format(claim=cell[position].claim, excerpt=cell[position].excerpt)
-            return await self._decide(
+            decided, call = await self._decide(
                 position, stated, record.queries, record.urls, record.windows, calls, ledger, repairs
             )
+            return decided.model_copy(update={"searched_for": other}), call
 
         records, decided, lost = await self._each(budgeted, one)
         outcomes = {

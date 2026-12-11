@@ -20,7 +20,8 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   caveat per question and rater), every claim criterion whose readings lost cells, hold cells still pending, hold
   cells the host's claim reader could not read, hold cells whose candidate said nothing, or had claims skipped past
   the web budget (``claims_lost:<criterion>``, ``claims_pending:<criterion>``, ``claims_unread:<criterion>``,
-  ``claims_silent:<criterion>``, ``claims_web_skipped:<criterion>``, ``claims_web_lost:<criterion>`` for a web step
+  ``claims_silent:<criterion>``, ``claims_web_skipped:<criterion>``, ``claims_web_unstored:<criterion>`` for claims
+  a re-grade from what was stored had no web check for, ``claims_web_lost:<criterion>`` for a web step
   that failed, and ``claims_web_replayed:<criterion>`` for web checks that read a recording, naming the arms), and
   looks past their plan.
 - *The bundle's* (:func:`from_bundle`): results with no ordered time, and request settings not confirmed as sent.
@@ -178,7 +179,8 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "claims_unread": "B",  # the host's claim reader could not read some cells: its derived readings rest on fewer
         "claims_silent": "B",  # the candidate said nothing in some cells: the readings rest on the cells it spoke in,
         # and an arm silent on a different share of cells is withheld as a lopsided loss is
-        "claims_web_skipped": "B",  # some cells' web checks left claims unchecked (a budget, or nothing stored)
+        "claims_web_skipped": "B",  # some cells' web checks skipped claims past their budget: read unverifiable
+        "claims_web_unstored": "B",  # a re-grade had no stored web check for some claims: read unverifiable
         "claims_web_lost": "B",  # some cells' web steps failed, a cause apart from the budget: read unverifiable
         "claims_web_replayed": "B",  # some cells' web checks read a recording, never a live search
         "request_settings": "B",  # default: the code page's "request settings not confirmed"
@@ -249,6 +251,8 @@ _REMEDY_OF_KIND: Final[Mapping[str, Remedy]] = MappingProxyType(
         # those cells, and no rig is presumed at fault.
         "claims_silent": "inspect_arm",
         "claims_web_skipped": "resume_or_rerun",
+        # Only a run searches live: a resume or a re-grade reads what was stored, which holds no check of the claim.
+        "claims_web_unstored": "run_live",
         "claims_web_lost": "repair_rig",
         "claims_web_replayed": "run_live",
         "request_settings": "record_and_rerun",
@@ -1096,6 +1100,7 @@ _CLAIM_KINDS: Final[tuple[tuple[str, str], ...]] = (
     ("claims_unread", "unread"),
     ("claims_silent", "silent"),
     ("claims_web_skipped", "web_skipped"),
+    ("claims_web_unstored", "web_unstored"),
     ("claims_web_lost", "web_lost"),
     ("claims_web_replayed", "web_replayed"),
 )
@@ -1103,8 +1108,9 @@ _CLAIM_KINDS: Final[tuple[tuple[str, str], ...]] = (
 
 def _claims(report_input: ReportInput) -> Iterator[CaveatEntry]:
     """A caveat per claim criterion whose readings lost cells, have cells still pending, had claims skipped past the
-    web budget, lost their web step to a failure, or read their web checks from a recording: one per criterion and
-    kind, whichever of its readings hold it, naming each arm that does.
+    web budget, had claims a re-grade from what was stored found no stored web check for, lost their web step to a
+    failure, or read their web checks from a recording: one per criterion and kind, whichever of its readings hold
+    it, naming each arm that does.
 
     Each is the evidence not being what it appears: a reading over fewer cells than ran, a population not yet whole,
     claims a suspicious judge could not check, which read unverifiable and never false, or web verdicts a recording
