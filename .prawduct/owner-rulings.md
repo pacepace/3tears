@@ -374,3 +374,8 @@ inherited v0.96.7 failures (`test_api_surface` x2, `test_changelog_names_consume
 `evals/main` and `develop`, as on #1465. (2) Give the page-layout flake (`test_presentation_host_fit`, headless Chromium
 crashing or hanging on loaded Mac runners) a timeout on the render step and capture the browser's own logs on failure,
 on `fix/pool-load-flakes`. Not granted: merging any PR.
+
+**2026-12-11.** Asked (1) to merge `evals/report-takeaway` into `evals/main` as a true merge, then cut the `.13`
+integration tag (`.12` plus `evals/main`), re-certify the statistics claims and send Discodon the SHA; and (2) to delete
+the merged local branch `worktree-agent-a7ccd82e3ccc129bd` and reap the two delegate worktrees whose commits
+`evals/report-takeaway` already carries, the owner said: "Yes to both".
