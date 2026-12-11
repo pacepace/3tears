@@ -13,6 +13,13 @@ seconds, longest 0.27 s, were results closed on the loop thread). `cut_updates`'
 `WriterDrops.name`, now await `MappedSegment.aclose` instead of calling `close`, so the tables are freed on a thread
 that hands the loop its turns. Added `MovedRows.aclose`, which lets every result go off the loop even when one fails;
 `MovedRows.close` stays for synchronous callers. **Consumers:** nothing to change.
+### core: a full naming a missing part is repaired for that table alone
+
+**Fixed** (cobalt dev 2026-12-11: a part deleted by another holding's cleanup, then named by the published full, failed
+every fold round for every table, for ever). A fold round that meets a part file the current full names and the volume
+no longer has leaves that table out (its changes kept) and folds every other table; the writer recovers the table by
+key through the existing recovery (`delta_fold_recoveries_total`, why `part_lost`): the gone state read from L3 by
+state, the table's changed keys by key. Until it publishes, the table's full stays as it was.
 
 ### core: a pool job's wait for a worker, and a writer's drops naming, timed
 
