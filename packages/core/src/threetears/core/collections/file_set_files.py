@@ -148,6 +148,24 @@ when it moved nothing (a version already overtaken, a first view), the one it re
 already has in hand, never by reading ``live.json`` back or listing anything, so a caller that hands a cut's chain on
 (the reports pod's index) has the index with it and never reads ``live.json`` after a write. Only the answer carries
 it: no record holds it, and a record read back has none.
+
+**A file's definition, recorded; a cut written under another is rebuilt whole, never patched** (the owner's ruling,
+2026-12-10, after a dev pass where a consumer's table gained columns: every version kept appending deltas of the new
+columns onto the old full, and each full rebuilt by merge read the whole old full and failed its cast, 252 cuts in
+one pass, each leaving its saved delta unlisted). Each file's entry carries the definition it was written under,
+:data:`_DEFINED_KEY`: per table it holds, a 16-hex digest of its declared columns' names and types
+(:func:`_columns_digest`); a full lists every table the set declared. A version's write compares the declared
+definition with the live chain's entries, in the ``live.json`` it read already (:func:`_fitted`): a table declared
+with other columns than a file holds, or one the full does not hold, refuses the version before any file is saved
+(:class:`FileSetRedefinedError`); the live files stay served, stale, until the caller writes the cut's full at a
+version above the live one, which records the new definition. Nothing compares at a read, nothing is timed or polled,
+and the cost for an unchanged definition is a compare of a few digests a listed file (no file opened). An entry
+listed before the field (an older writer's) is read once from its own streams' schemas and the next chain carries
+the answer. **Rolling upgrade**: the field is one more key in an entry, which a writer or reader from before it never
+reads and a writer from before carries on unchanged in the chain it copies; such a writer's own new entries lack it
+and are read once by the next writer that knows it (so the same definition across a code rollout rebuilds nothing,
+while an older definition's delta in the chain makes the next new writer ask for the cut whole).
+
 """
 
 from __future__ import annotations
@@ -161,7 +179,7 @@ import os
 import re
 import shutil
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -190,6 +208,7 @@ __all__ = [
     "DATA_TIME_KEY",
     "DELETED_COLUMN",
     "FILE_SET_KINDS",
+    "FileSetRedefinedError",
     "WRITTEN_BYTES_KEY",
     "WRITTEN_GZIP_BYTES_KEY",
     "FileSetPositions",
@@ -243,6 +262,14 @@ WRITTEN_GZIP_BYTES_KEY: Final = "written_gzip_bytes"
 _START_KEY: Final = "start"
 #: the key they carry the source positions the file (or version) reaches under, the same shape; absent likewise
 _REACHED_KEY: Final = "reached"
+#: the key a file's entry carries the definition it was written under: table -> a digest of the table's declared
+#: columns, names and types in order (:func:`_columns_digest`), for every table the file holds (a full: every table
+#: the set declared; a delta or bundle: the tables it changes). The module's "A file's definition, recorded"
+_DEFINED_KEY: Final = "defined"
+#: hex characters of a table's columns digest kept: 64 bits. Why: it tells one definition from the next of the same
+#: table, never from an adversary's, so a collision needs two declarations of one table 2**32 deploys apart; at about
+#: 30 bytes a table an entry it keeps ``live.json`` (every reader's fetch) small: a 10-table full adds about 300 bytes
+_DIGEST_HEX: Final = 16
 #: the column the browser derives and a file never carries (``merge.ts``' ``MOST_RECENT``)
 _MOST_RECENT: Final = "most_recent_ind"
 #: the schema metadata key a stream names its table under (``catchUp.ts``' ``TABLE_METADATA``)
@@ -521,10 +548,27 @@ def _time_of(record: Mapping[str, Any]) -> datetime | None:
     return None if text is None else datetime.fromisoformat(text)
 
 
-class _Rule:
-    """one table's declaration, in the worker: its schemas and how it merges."""
+def _columns_digest(schema: Any) -> str:
+    """a table's columns as a file's entry records them (:data:`_DEFINED_KEY`): a digest of each column's name and type
+    in order, the delete marker left out (a delta's rows carry it, a full's never; the columns a row is merged by are
+    the same). Nullability is left out too: a delta holds every non-key column nullable, and a cast across it never
+    fails. Types as pyarrow spells them (``str(type)``); a pyarrow that spells one differently reads as a new definition
+    once, and that cut is rebuilt whole once. Blocking, a few microseconds a table (a hash of its column names).
 
-    __slots__ = ("delta_schema", "full_schema", "key", "kind", "name", "order")
+    :param schema: the table's columns (a declared schema, or a stream's)
+    :ptype schema: pyarrow.Schema
+    :return: the digest, :data:`_DIGEST_HEX` hex characters
+    :rtype: str
+    """
+    columns = [[field.name, str(field.type)] for field in schema if field.name != DELETED_COLUMN]
+    return hashlib.sha256(json.dumps(columns, separators=(",", ":")).encode()).hexdigest()[:_DIGEST_HEX]
+
+
+class _Rule:
+    """one table's declaration, in the worker: its schemas, how it merges, and its columns' digest
+    (:func:`_columns_digest`)."""
+
+    __slots__ = ("delta_schema", "digest", "full_schema", "key", "kind", "name", "order")
 
     def __init__(self, plan: TablePlan) -> None:
         name, key, kind, order, schema_bytes = plan
@@ -540,6 +584,7 @@ class _Rule:
         self.delta_schema = pa.schema(
             [*fields, pa.field(DELETED_COLUMN, pa.bool_(), nullable=False)], metadata={_TABLE_METADATA: name}
         )
+        self.digest = _columns_digest(declared)
 
 
 def _rules(plans: Sequence[TablePlan]) -> dict[str, _Rule]:
@@ -1349,7 +1394,7 @@ def write_file_set_full_job(
             typed = held.select([field.name for field in rule.full_schema]).cast(rule.full_schema)
             typed = typed.take(pa.array(last_rows(typed, rule.key), pa.int64())) if typed.num_rows else typed
             rows[name] = _ordered(typed, rule)
-        full = _positioned(_saved(directory, "full", version, version, rows), None, reached)
+        full = _positioned(_defined(_saved(directory, "full", version, version, rows), rules, rules), None, reached)
     # a reset's full carries the first view before it as any version does: stale until the caller writes this
     # version's own, never missing (the module's "A first view carried")
     carried = _carried_first(directory, live)
@@ -1434,6 +1479,59 @@ def _merged_full(
     return rows
 
 
+def _defined(entry: dict[str, Any], rules: Mapping[str, Any], tables: Iterable[str]) -> dict[str, Any]:
+    """``entry`` (a file just saved) with the definition it was written under: each of ``tables``' declared columns'
+    digest (:data:`_DEFINED_KEY`), in the same JSON the entry is listed in."""
+    entry[_DEFINED_KEY] = {name: rules[name].digest for name in sorted(tables)}
+    return entry
+
+
+def _streams_defined(path: Path) -> dict[str, str]:
+    """the definition a file was written under, read from its own streams' schemas: each table's rows stream's columns
+    digest (:func:`_columns_digest`; a cleared prefix's stream says nothing of the columns). For an entry listed before
+    the definition was recorded alone (:func:`_fitted`). Blocking: the file memory-mapped and its streams walked, no
+    column decoded (uncompressed IPC reads zero-copy)."""
+    return {name: _columns_digest(rows.schema) for name, clears, rows in _streams_in(path) if clears is None}
+
+
+def _fitted(
+    directory: Path, files: Sequence[Mapping[str, Any]], rules: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], tuple[str, ...]]:
+    """the live chain as the next version lists it, each file's definition recorded, and every way it does not fit
+    the declared one (empty when it fits): a table the file holds that the set declares with other columns; for the
+    full, a table the set declares that it does not hold. A table the file holds and the set no longer declares does
+    not unfit it (a caller's narrower spec writes deltas of the tables it declares, as ever).
+
+    **Costs nothing for a chain written under this code** (the owner's ruling: by the cut's own listing, no whole-table
+    read): the entries say their definition, so the check is a compare of a few digests a file of the ``live.json``
+    the job already read; no file opened, nothing listed. **An entry listed before the definition was recorded**
+    (no :data:`_DEFINED_KEY`; a writer from before it, or an older pod in a rollout) is read once, from its own
+    streams' schemas (:func:`_streams_defined`), and the chain this version lists carries the answer, so no writer
+    after reads it again. Why read and not "unknown means rebuild": at the upgrade every cut's chain is such, and a
+    rebuild of each would be a full write of every cut of every set for no change of definition. Blocking.
+
+    :return: the chain, each entry a new mapping, and the reasons it does not fit (``<name>: ...``)
+    :rtype: tuple[list[dict[str, Any]], tuple[str, ...]]
+    """
+    chain: list[dict[str, Any]] = []
+    unfit: list[str] = []
+    for listed in files:
+        entry = dict(listed)
+        defined = entry.get(_DEFINED_KEY)
+        if defined is None:
+            defined = _streams_defined(directory / entry["name"])
+            entry[_DEFINED_KEY] = defined
+        unfit += [
+            f"{entry['name']}: {name} was written with other columns"
+            for name, digest in sorted(defined.items())
+            if name in rules and digest != rules[name].digest
+        ]
+        if entry["kind"] == "full":
+            unfit += [f"{entry['name']}: holds no {name}" for name in sorted(rules) if name not in defined]
+        chain.append(entry)
+    return chain, tuple(unfit)
+
+
 def write_file_set_version_job(
     root: str,
     set_name: str,
@@ -1499,6 +1597,8 @@ def write_file_set_version_job(
     :rtype: str
     :raises LookupError: when the cut has no full yet (write one first)
     :raises VersionOvertakenError: (a ``ValueError``) when the version is not after the live one
+    :raises FileSetRedefinedError: when the live files were written under another definition than ``plans``; nothing
+        written (the module's "A file's definition, recorded")
     :raises ValueError: when a change does not fit its table (a prefix that is no leading slice of the key or holds a
         null included)
     """
@@ -1514,7 +1614,11 @@ def write_file_set_version_job(
     if version <= previous:
         raise VersionOvertakenError(set_name, cut, version, previous)
     rules = _rules(plans)
-    chain: list[dict[str, Any]] = list(live["live"]["files"])
+    # decided before anything is saved, so a refused version leaves no file unlisted (the 2026-12-10 dev log: 252
+    # cuts each saved a delta, read their whole full and failed its cast, the delta orphaned)
+    chain, unfit = _fitted(directory, live["live"]["files"], rules)
+    if unfit:
+        raise FileSetRedefinedError(set_name, cut, version, unfit)
     cleared = dict(clears)
     unchanged = sorted(set(cleared) - {name for name, _, _ in changes})
     if unchanged:
@@ -1528,7 +1632,8 @@ def write_file_set_version_job(
             deletes = None if deletes_name is None else given[deletes_name]
             prefixes = _cleared([given[held] for held in cleared.get(name, ())], rules[name])
             delta[name] = _Change(_delta_rows(rows, deletes, rules[name]), prefixes)
-        written = [_positioned(_saved_changes(directory, "d", previous, version, delta, rules), start, reached)]
+        saved = _defined(_saved_changes(directory, "d", previous, version, delta, rules), rules, delta)
+        written = [_positioned(saved, start, reached)]
     chain.append(written[0])
     full = chain[0]
     # a bundle for each level whose group the new file filled: singles since the last bundle, then bundles since the
@@ -1543,7 +1648,7 @@ def write_file_set_version_job(
             break
         bundle = _combine_files(directory, group, rules)
         begins = int(group[0]["from"])
-        entry = _saved_changes(directory, kind, begins, version, bundle, rules)
+        entry = _defined(_saved_changes(directory, kind, begins, version, bundle, rules), rules, bundle)
         # a bundle starts where its first delta did and reaches where this version does
         entry = _positioned(entry, None if reached is None else _pairs_of(group[0], _START_KEY), reached)
         written.append(entry)
@@ -1551,7 +1656,7 @@ def write_file_set_version_job(
     since_full = sum(int(entry["bytes"]) for entry in chain if _LEVELS.get(entry["kind"]) == 0)
     if since_full >= full_share * int(full["bytes"]):
         rows = _merged_full(directory, full, _cover(chain, int(full["to"]), version), rules)
-        entry = _positioned(_saved(directory, "full", version, version, rows), None, reached)
+        entry = _positioned(_defined(_saved(directory, "full", version, version, rows), rules, rules), None, reached)
         written.append(entry)
         chain = [entry]
         log.info(
@@ -1853,6 +1958,34 @@ class VersionOvertakenError(PicklesWhole, ValueError):
         self.cut = cut
         self.version = version
         self.live = live
+
+
+class FileSetRedefinedError(PicklesWhole, RuntimeError):
+    """a version's write refused because the cut's live files were written under another definition than the one
+    offered: a table the set declares now with other columns, or one its full does not hold (the module's "A file's
+    definition, recorded"). Nothing is written, no delta included, so nothing is left unlisted; the live files stay
+    served as they are (stale, never missing) until the caller writes the cut whole, at a version above the live one
+    (``cut_updates.Wrote.REDEFINED`` says so to a caller of the cut updates).
+
+    WHY not a ``ValueError``: a consumer telling "overtaken" (:class:`VersionOvertakenError`, a ``ValueError``) from its
+    cut's own failed write by catching any ``ValueError`` would read this as either, and it is neither: the cut's data
+    is fine and wants a whole write. Crosses a worker whole (:class:`~threetears.interfaces.errors.PicklesWhole`).
+
+    :ivar set_name: the set
+    :ivar cut: the cut
+    :ivar version: the version offered
+    :ivar unfit: each file of the live chain that does not fit, and why (``<name>: <table> ...``), in chain order
+    """
+
+    def __init__(self, set_name: str, cut: str, version: int, unfit: tuple[str, ...]) -> None:
+        super().__init__(
+            f"file set {set_name}/{cut}: version {version} not written; the live files were written under another "
+            f"definition ({'; '.join(unfit)}): the cut is written whole"
+        )
+        self.set_name = set_name
+        self.cut = cut
+        self.version = version
+        self.unfit = unfit
 
 
 class FileSetImportDigestError(ValueError):

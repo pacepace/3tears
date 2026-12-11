@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a file set's cut written under another definition is rebuilt whole, never patched
+
+**Fixed** (cobalt dev, 2026-12-10: a report's table gained columns and every version kept appending deltas of the
+new columns onto the old full; each full rebuilt by merge read the whole old full and failed its cast, 252 cuts in one
+pass, each leaving its saved delta unlisted; and a report that gained a source table never had a set position again).
+Each file-set entry now records the
+definition it was written under (`defined`: per table a 16-hex digest of its declared columns' names and types).
+`write_version` compares it with the spec, from the `live.json` it reads already, and refuses a cut whose live files
+were written under another definition before saving anything (`FileSetRedefinedError`); `cut_updates` answers such a
+cut `Wrote.REDEFINED` (held like `Wrote.RESET`), as it does a cut whose listing records no position for a table of
+the pass. `settle_set` and `update_set` name the cuts whose listing lacks a table of the set
+(`SetSettled.unpositioned`, `SetUpdate.unpositioned`, `file_set_position_unpositioned_total`) with their own log
+line, no longer "a cut of the set has no file yet". An entry listed before the field is read once from its own
+streams and carried on, so a code rollout with an unchanged definition rebuilds nothing.
+
+**Consumers:** write a cut answered `Wrote.REDEFINED` whole, as `Wrote.BEHIND` is (its old files stay served; not
+`cleared`), at a version above its live one; write each cut in `SetUpdate.unpositioned` whole, then settle.
+
 ### core: a whole rewrite's pool jobs wait behind ordinary background jobs
 
 **Added** (cobalt dev: after a reset, a copy's whole rewrite of its file cuts and the live loads shared the pod's two

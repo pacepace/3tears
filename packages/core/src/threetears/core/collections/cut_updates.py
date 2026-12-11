@@ -101,6 +101,20 @@ lands below the set's position and that cut's next pass, served from the set's r
   named cut's claim a pass reads the key once more; absent, or below the pass's start, the cut reads its own range from
   its listing. A pass never creates the key, nor merges its value over one found below its start (the key was lost and
   made again from the listings).
+- *A table the set gained* (2026-12-10: a report gained a source table and its set never had a position again). A
+  cut whose listing records no position for a table of the pass (``at.wanted``) neither makes the position nor is
+  read from: rule 1 counts it apart from a cut with no file (:attr:`SetSettled.unpositioned`,
+  :attr:`SetUpdate.unpositioned`, ``file_set_position_unpositioned_total``, its own log line), a pass finding the key
+  absent reads nothing while one stands so, and a named one is answered :attr:`Wrote.REDEFINED`, nothing read. The
+  caller writes each such cut whole (its full reaching every table); the settle after those fulls makes the position
+  from the listings as ever. Decided from the ``live.json`` read already, by table names.
+
+**A cut written under another definition** (2026-12-10, the owner's ruling: rebuilt whole, never patched). The writer
+refuses a version whose cut's live files were written under another definition than the spec's
+(``file_set_files.FileSetRedefinedError``, nothing saved; ``file_set_files``' "A file's definition, recorded"), and
+the pass answers :attr:`Wrote.REDEFINED` with the positions the keys reached, as a reset written whole is; the caller
+writes the cut's full at a version above the live one, and the old files stay served until it lands. Caused once per
+change of definition, by the writer of the next version; no reader compares anything.
 
 **A failed cut's record** (the owner, 2026-12-09; :mod:`~threetears.core.collections.failed_cuts`). A cut whose build failed no longer holds its
 set's position: the set moves on, the cut stays failed, and it is built again, whole, only when its own data moves
@@ -234,7 +248,7 @@ from threetears.core.collections.failed_cuts import (
     read_failed,
     record_failed,
 )
-from threetears.core.collections.file_set_files import VersionOvertakenError
+from threetears.core.collections.file_set_files import FileSetRedefinedError, VersionOvertakenError
 from threetears.core.collections.file_sets import FileSetSpec, FileSetVersion, FileSetWriter, SegmentRows
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
@@ -295,7 +309,8 @@ _PASSES = counter(
     "file_set_cut_passes_total",
     description="passes of a claimed file-set cut, by what they wrote (written, nothing_moved, cannot_advance: a "
     "table cannot advance by its keys, nothing written; no_file: the cut needs its first full; behind: the cut stands "
-    "below the set's position, the caller writes it whole)",
+    "below the set's position, the caller writes it whole; redefined: the cut's files were written under another "
+    "definition, the caller writes it whole)",
     label_names=("wrote",),
 )
 
@@ -325,6 +340,13 @@ class Wrote(StrEnum):
     #: never taken from the set's read, which would skip the changes between; nothing written here, no row read; the
     #: caller writes the cut's full, as for :attr:`RESET` (``check_full`` lets a full at its pin land)
     BEHIND = "the cut stands below the set's position: the caller writes the cut whole"
+    #: the cut's files were written under another definition than the spec given (the writer's
+    #: ``FileSetRedefinedError``: a table declared with other columns, or one its full does not hold), or its listing
+    #: records no position for a table of the pass (a table the set gained after it was written): nothing written here,
+    #: no delta left unlisted; the caller writes the cut's full, at a version above the live one, over the files it has,
+    #: which stay served until then (stale, never missing). Unlike :attr:`RESET` nothing of the old files is wrong to
+    #: show; they lack what the new definition adds. Held like :attr:`RESET` (the set's position waits for its full)
+    REDEFINED = "the cut's files were written under another definition: the caller writes the cut whole"
 
 
 class CannotAdvanceKind(StrEnum):
@@ -610,6 +632,35 @@ async def _pass(
     choice: VersionChoice | None = None,
     live: Mapping[str, Any] | None = None,
 ) -> CutWrite:
+    """the cut's pass (:func:`_read_and_write`), unless its listing records no position for a table the pass reads
+    to (``at.wanted``): a table the set gained after the cut was written. Then nothing is read or written and the
+    answer is :attr:`Wrote.REDEFINED`: the cut is written whole, its full reaching every table. Decided from the
+    standing the claim read already (its ``live.json``), a compare of table names; before it, the range read keyed
+    every table by the listing's position and failed on the one it lacks (``KeyError``), every pass, never healing."""
+    lacking = sorted(set(at.wanted) - set(standing.reached))
+    if lacking:
+        answer = CutWrite(cut, Wrote.REDEFINED, _NO_COSTS, own_read=start is not None)
+        log.info(
+            "file-set cut: its listing records no position for a table of the pass; written whole",
+            extra={"extra_data": {"set": cut.set_name, "cut": cut.cut, "tables": lacking}},
+        )
+    else:
+        answer = await _read_and_write(at, writer, spec, cut, standing, made, shared, start, choice, live)
+    return answer
+
+
+async def _read_and_write(
+    at: UpdatePass,
+    writer: FileSetWriter,
+    spec: FileSetSpec,
+    cut: CutKey,
+    standing: Recorded,
+    made: Making,
+    shared: MovedKeys | None,
+    start: CutPosition | None,
+    choice: VersionChoice | None,
+    live: Mapping[str, Any] | None,
+) -> CutWrite:
     """the reads and the write, inside one tally (``making``), so the L3 requests of all of them are counted. With
     ``shared`` (a set's one read, :func:`update_set`) the cut's keys are taken from it and it is not closed here;
     otherwise the cut's own range is read from ``start`` (the listing's, by default) and closed with the pass. ``choice``
@@ -655,26 +706,42 @@ async def _pass(
             if computed.rows or computed.cleared:
                 answer = replace(answer, wrote=Wrote.WRITTEN)
         if answer.wrote is Wrote.WRITTEN and rows is not None:
-            record, reached = await _write(at, writer, spec, standing, moved, rows, chosen, computed, live)
-            files, written = _sizes(record)
-            costs = made.costs(
-                counted,
-                [rows],
-                files_written=files,
-                bytes_written=written,
-                rows_written=rows.emitted,
-                prefixes_written=rows.prefixes_cleared,
-                write_costs=record.costs,
-            )
-            answer = CutWrite(
-                cut,
-                Wrote.WRITTEN,
-                costs,
-                version=record,
-                start=record.positions.start,
-                reached=reached,
-                own_read=start is not None,
-            )
+            try:
+                record, reached = await _write(at, writer, spec, standing, moved, rows, chosen, computed, live)
+            except FileSetRedefinedError as exc:
+                # the writer refused before saving anything: the live files are of another definition. Written whole
+                # by the caller, as a reset is, reaching where the keys read reached; nothing to record as failed
+                answer = CutWrite(
+                    cut,
+                    Wrote.REDEFINED,
+                    made.costs(counted, [rows]),
+                    reached={name: table.recorded for name, table in moved.tables.items()},
+                    own_read=start is not None,
+                )
+                log.info(
+                    "file-set cut: its files were written under another definition; written whole",
+                    extra={"extra_data": {"set": cut.set_name, "cut": cut.cut, "unfit": list(exc.unfit)}},
+                )
+            else:
+                files, written = _sizes(record)
+                costs = made.costs(
+                    counted,
+                    [rows],
+                    files_written=files,
+                    bytes_written=written,
+                    rows_written=rows.emitted,
+                    prefixes_written=rows.prefixes_cleared,
+                    write_costs=record.costs,
+                )
+                answer = CutWrite(
+                    cut,
+                    Wrote.WRITTEN,
+                    costs,
+                    version=record,
+                    start=record.positions.start,
+                    reached=reached,
+                    own_read=start is not None,
+                )
         elif answer.wrote is not Wrote.RESET:
             nothing_moved = answer.wrote is Wrote.NOTHING_MOVED
             answer = CutWrite(
@@ -1044,6 +1111,15 @@ _UNSETTLED = counter(
     "position is created only once every cut has a file)",
 )
 
+#: settles that created no position because a cut's listing records no position for a table of the set (a table
+#: the set gained after the cut was written): the cut is written whole first. Its own count, apart from
+#: ``file_set_position_unsettled_total``, so an operator tells "a cut has no file yet" from "the set's tables changed"
+_UNPOSITIONED = counter(
+    "file_set_position_unpositioned_total",
+    description="file-set settles that created no set position because a cut's listing records no position for a "
+    "table of the set (a table the set gained after the cut was written); the caller writes such cuts whole",
+)
+
 #: fulls refused under their claim as older than the set's position or the cut's own listing (:func:`check_full`)
 _REFUSED_FULLS = counter(
     "file_set_full_below_set_total",
@@ -1091,6 +1167,11 @@ class SetUpdate:
         tables :attr:`read_costs` counts by reason (``CutUpdateCosts.cannot_advance``), named so a caller can say
         which table failed. Bounded by the set's tables, never by rows; empty when the read gave every table's keys
         or none was read
+    :ivar unpositioned: the key was absent and these cuts' listings record no position for some table of the pass (a
+        table the set gained after they were written), in the order given: no position can be made or read from
+        until each is written whole (its full reaching every table), so the pass reads nothing (:attr:`start` None)
+        and the caller writes these cuts whole; a settle after their fulls makes the position (rule 1). Empty
+        otherwise
     """
 
     set_name: str
@@ -1104,6 +1185,7 @@ class SetUpdate:
     read_costs: CutUpdateCosts
     unfiled: tuple[str, ...] = ()
     keys_unknown: Mapping[str, UnknownReason] = EMPTY
+    unpositioned: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1116,6 +1198,8 @@ class SetSettled:
     :ivar unfiled: the given cuts with no file, in the order given: nothing created (rule 1)
     :ivar listings_read: the cuts' listings read (one ``live.json`` a cut); 0 when the key held the position
     :ivar placed: the tables whose position this call placed in their durable delta list to create it
+    :ivar unpositioned: the given cuts whose listing records no position for some table of the pass (a table the set
+        gained after they were written), in the order given: nothing created until each is written whole
     """
 
     set_name: str
@@ -1124,6 +1208,7 @@ class SetSettled:
     unfiled: tuple[str, ...]
     listings_read: int
     placed: int
+    unpositioned: tuple[str, ...] = ()
 
 
 class FullBelowSetError(RuntimeError):
@@ -1274,6 +1359,7 @@ class _Settle:
     :ivar made: the value this settle made (the lowest, capped, placed); None when it made none
     :ivar listings_read: the cuts' listings read
     :ivar placed: the tables placed to make it
+    :ivar unpositioned: the cuts whose listing records no position for a table of the pass (nothing created)
     """
 
     position: CutPosition | None
@@ -1284,6 +1370,7 @@ class _Settle:
     made: CutPosition | None
     listings_read: int
     placed: int
+    unpositioned: tuple[str, ...] = ()
 
 
 async def _placed(at: UpdatePass, position: CutPosition) -> tuple[CutPosition, int]:
@@ -1301,6 +1388,29 @@ async def _placed(at: UpdatePass, position: CutPosition) -> tuple[CutPosition, i
                 count += 1
         placed[table] = text
     return frozen(placed), count
+
+
+def _unsettled(set_name: str, key: str, unfiled: list[str], unpositioned: list[str], read: int) -> None:
+    """a settle that created no position, counted and said with its true reason: a cut has no file yet (counted
+    ``file_set_position_unsettled_total``), a cut's listing records no position for a table of the set
+    (``file_set_position_unpositioned_total``; written whole by the caller), or no cut of the set has a listing to
+    settle from (every cut left out by a failed record)."""
+    detail = {"set": set_name, "key": key, "unfiled": unfiled, "unpositioned": unpositioned, "listings_read": read}
+    why = "no cut of the set has a listing to settle from"
+    if unfiled or not unpositioned:
+        # counted as it always was: a cut with no file, or no listing to settle from
+        _UNSETTLED.inc()
+    if unfiled:
+        why = "a cut of the set has no file yet"
+    if unpositioned:
+        _UNPOSITIONED.inc()
+        why = (
+            "a cut's listing records no position for a table of the set (the set gained it after the cut was "
+            "written); the cut is written whole"
+            if not unfiled
+            else f"{why}, and a cut's listing records no position for a table of the set"
+        )
+    log.warning(f"file set: no set position created; {why}", extra={"extra_data": detail})
 
 
 async def _settle(
@@ -1333,6 +1443,11 @@ async def _settle(
     tables = tuple(at.wanted)
     listed: list[CutPosition] = []
     unfiled: list[str] = []
+    # WHY apart from the cuts with a full listing (the 2026-12-10 dev log: a report gained a source table, no cut's
+    # listing named it, and the set's position was never made again; its pass said "a cut has no file yet", which no
+    # cut lacked): such a cut cannot say where it stands for that table, so the lowest over the others would claim
+    # "every cut at least this far" for it while it holds none of the table's rows
+    unpositioned: list[str] = []
     read = 0
     for cut in cuts:
         # a cut the set's value names as moved past while failed is left out as a recorded one is, its record unread
@@ -1340,19 +1455,17 @@ async def _settle(
             continue
         read += 1
         standing = standing_of(await writer.live_positions(set_name, cut))
-        if isinstance(standing, Recorded):
+        if not isinstance(standing, Recorded):
+            unfiled.append(cut)
+        elif set(tables) <= set(standing.reached):
             listed.append(standing.reached)
         else:
-            unfiled.append(cut)
+            unpositioned.append(cut)
     lowest = _lowest(listed, tables, at.wanted)
     filed = frozen(lowest) if listed and len(lowest) == len(tables) else None
-    if unfiled or filed is None:
-        _UNSETTLED.inc()
-        log.warning(
-            "file set: no set position created; a cut of the set has no file yet",
-            extra={"extra_data": {"set": set_name, "key": key, "unfiled": unfiled, "listings_read": read}},
-        )
-        return _Settle(None, revision, False, tuple(unfiled), filed, None, read, 0)
+    if unfiled or unpositioned or filed is None:
+        _unsettled(set_name, key, unfiled, unpositioned, read)
+        return _Settle(None, revision, False, tuple(unfiled), filed, None, read, 0, tuple(unpositioned))
     made = frozen(_lowest([filed, at.wanted], tables, at.wanted))
     placed = 0
     if place:
@@ -1430,7 +1543,13 @@ async def settle_set(
         failed_prefix=failed_prefix,
     )
     return SetSettled(
-        set_name, settled.position, settled.created, settled.unfiled, settled.listings_read, settled.placed
+        set_name,
+        settled.position,
+        settled.created,
+        settled.unfiled,
+        settled.listings_read,
+        settled.placed,
+        settled.unpositioned,
     )
 
 
@@ -1573,7 +1692,8 @@ def _held_at(
     """the set's position after the pass: per table, the lowest of what the read reached (where the table stays put
     when its keys are unknown) and where each named cut stands in content. A cut advanced stands at its version's
     reach, one with nothing moved at its read's, a current one holds nothing back; a cut held elsewhere, lost, failed,
-    that cannot advance, that has no file or that was answered :attr:`Wrote.RESET` or :attr:`Wrote.BEHIND` holds the
+    that cannot advance, that has no file or that was answered :attr:`Wrote.RESET`, :attr:`Wrote.BEHIND` or
+    :attr:`Wrote.REDEFINED` holds the
     table at the position the pass read. Never below it.
 
     A named cut with a failed record (``recorded``: read under its claim, or written there for its work failing in
@@ -1601,7 +1721,7 @@ def _held_at(
             outcome in (Outcome.ADVANCED, Outcome.UNCHANGED)
             and write is not None
             and write.reached is not None
-            and write.wrote not in (Wrote.RESET, Wrote.BEHIND)
+            and write.wrote not in (Wrote.RESET, Wrote.BEHIND, Wrote.REDEFINED)
         )
         stands.append(write.reached if moved_on and write is not None and write.reached is not None else position)
     lowest = _lowest(stands, tuple(position), wanted)
@@ -1680,6 +1800,10 @@ async def _start_of(
     position = settled.position if settled.position is not None else settled.made
     if settled.unfiled:
         position = settled.filed
+    if settled.unpositioned:
+        # no start can be said for a table the cuts' listings do not all name: nothing is read until they are
+        # written whole (the caller, from :attr:`SetUpdate.unpositioned`)
+        position = None
     log.warning(
         "file set: the set's position was absent from its key; re-derived from the cuts' own listings",
         extra={
@@ -1889,11 +2013,22 @@ async def update_set(
     rederived = settled is not None
     listings = 0 if settled is None else settled.listings_read
     unfiled = () if settled is None else settled.unfiled
+    unpositioned = () if settled is None else settled.unpositioned
     # rule 1: the key absent and a cut with no file: the pass runs from the lowest listing of the cuts with a file and
     # stores nothing
     provisional = bool(unfiled)
     nothing = SetUpdate(
-        set_name, position, rederived, listings, (), (), None if provisional else position, False, _NO_COSTS, unfiled
+        set_name,
+        position,
+        rederived,
+        listings,
+        (),
+        (),
+        None if provisional else position,
+        False,
+        _NO_COSTS,
+        unfiled,
+        unpositioned=unpositioned,
     )
     if position is None or reaches(Recorded(reached=position), at.wanted):
         return nothing
@@ -1936,6 +2071,10 @@ async def update_set(
                     # the cut and read with the position (no read of its own), holds when the record is lost or
                     # deleted by hand: the cut is still written whole, never a delta from the set's read
                     written = CutWrite(cut, Wrote.BEHIND, _NO_COSTS, reached=_reach(moved))
+                elif isinstance(standing, Recorded) and not set(tables) <= set(standing.reached):
+                    # its listing records no position for a table of the pass (the set gained it after the cut was
+                    # written): no range of it can be read from the listing, so it is written whole (:func:`_pass`)
+                    written = CutWrite(cut, Wrote.REDEFINED, _NO_COSTS)
                 elif isinstance(standing, Recorded):
                     start = await _claim_read(
                         _cut_start(positions, key, tables, standing.reached, position, provisional)

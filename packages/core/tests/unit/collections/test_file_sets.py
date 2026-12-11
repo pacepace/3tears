@@ -2035,3 +2035,168 @@ async def test_a_full_rebuilt_by_merge_is_within_its_budget(
         )
     assert full.nbytes >= _FULL_BYTES * 0.95
     assert took <= _FULL_SECONDS
+
+
+# -- a definition changed under existing files: rebuilt whole, never patched (the owner's ruling, 2026-12-10) ----------
+
+#: ``counts`` as an older definition declared it: without ``name`` (the definition then gained the column)
+_COUNTS_BEFORE = pa.schema([field for field in _COUNTS if field.name != "name"])
+
+
+def _redefined_spec(set_name: str, counts: pa.Schema, **tiering: Any) -> FileSetSpec:
+    """a set of ``counts`` alone, its columns ``counts``; tiered as given."""
+    table = FileSetTable(schema=counts, key=("race_id", "county"), kind="newest")
+    return FileSetSpec(set_name=set_name, cut="TX", tables={"counts": table}, **tiering)
+
+
+def _counts(schema: pa.Schema, races: Iterable[str]) -> pa.Table:
+    """one row a race in county 1, every declared column filled."""
+    rows = [{"race_id": race, "county": 1, "votes": 10, "pct": 0.5, "name": f"n-{race}"} for race in races]
+    return pa.Table.from_pylist([{field.name: row[field.name] for field in schema} for row in rows], schema=schema)
+
+
+#: the key a file's entry says the definition it was written under by (the listing's format, as a reader sees it)
+_DEFINED = "defined"
+
+
+def _opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """every file this process memory-maps from now on, by name: a file-set job reads a listed file's streams only
+    that way (the job run here, ``as_the_pool``)."""
+    opened: list[str] = []
+    mapping = pa.memory_map
+
+    def counted(path: str, *args: Any, **kwargs: Any) -> Any:
+        opened.append(Path(path).name)
+        return mapping(path, *args, **kwargs)
+
+    monkeypatch.setattr(pa, "memory_map", counted)
+    return opened
+
+
+def _live_json(root: Path, spec: FileSetSpec) -> dict[str, Any]:
+    return dict(json.loads((_files(root, spec) / "live.json").read_bytes()))
+
+
+async def test_a_version_onto_a_full_of_an_older_narrower_definition_is_refused_whole_and_the_old_full_stays_live(
+    writer: FileSetWriter, root: Path
+) -> None:
+    """Flips if a version whose table gained a column is written onto the full written before (its delta appended,
+    then the full rebuilt by merge failing its cast: the 2026-12-10 dev pass, 252 cuts), if a refused version leaves a
+    delta saved and unlisted, if the old full stops being served before the new one is whole, or if the whole rewrite
+    does not hold the new column. A full share this small rebuilds the full at the first version, where the old code
+    cast the narrower full and failed."""
+    before = _redefined_spec("redefined", _COUNTS_BEFORE, full_share=1e-9)
+    after = _redefined_spec("redefined", _COUNTS, full_share=1e-9)
+    directory = _files(root, before)
+    await writer.write_full(before, 0, {"counts": _counts(_COUNTS_BEFORE, ["r1", "r2"])}, data_time=_at(0))
+    with pytest.raises(Exception) as refused:
+        await writer.write_version(after, 1, {"counts": _counts(_COUNTS, ["r3"])}, {}, data_time=_at(1))
+    assert not (directory / "d").exists(), "the refused version left a delta saved and unlisted"
+    assert not (directory / "versions" / "1.json").exists()
+    assert type(refused.value).__name__ == "FileSetRedefinedError", refused.value
+    assert "counts" in str(refused.value)
+    live = _live_json(root, before)
+    assert live["version"] == "0" and [entry["name"] for entry in live["live"]["files"]] == ["full/0-0.arrow"], (
+        "the old full stopped being served before the new one was whole"
+    )
+    # the caller's whole rewrite, at a version above the live one: the new definition, every row
+    whole = await writer.write_full(after, 1, {"counts": _counts(_COUNTS, ["r1", "r2", "r3"])}, data_time=_at(1))
+    assert [entry["name"] for entry in whole.live["files"]] == ["full/1-1.arrow"]
+    rewritten = _read(root, after, whole.live["files"][0])["counts"]
+    assert rewritten.column_names == _COUNTS.names and rewritten.num_rows == 3
+    assert rewritten["name"].to_pylist() == ["n-r1", "n-r2", "n-r3"]
+    # and the next version, under the definition its full was written with, is a version as ever
+    after_whole = await writer.write_version(after, 2, {"counts": _counts(_COUNTS, ["r4"])}, {}, data_time=_at(2))
+    assert after_whole.version == 2 and {entry["kind"] for entry in after_whole.written} >= {"d"}
+
+
+def _no_change_version(root: Path, spec: FileSetSpec, version: int) -> dict[str, Any]:
+    """a version that changes nothing, the job run here (``as_the_pool``): what the chain's check costs alone."""
+    return dict(
+        json.loads(
+            as_the_pool(
+                write_file_set_version_job,
+                str(root),
+                spec.set_name,
+                spec.cut,
+                version,
+                file_set_time(_at(version)),
+                spec.plans(),
+                (),
+                spec.fan_out,
+                spec.levels,
+                spec.full_share,
+                None,
+            )
+        )
+    )
+
+
+def test_an_unchanged_definition_opens_no_listed_file_and_records_the_definition_on_each_entry(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a version written under the definition its chain was written with reads any listed file to check it
+    (the check is the entries' digests in the ``live.json`` the job reads already; the owner: "costing nothing extra
+    for a cut whose definition is unchanged"), or if the entries a write lists stop saying the definition they were
+    written under. Plan-style: the job's opens of listed files are counted (``_streams_in``, every read of a file's
+    streams), as the night-size change cost (``test_cut_updates``' ``test_a_five_key_change_at_night_size_...``)
+    holds the whole pass to the change's size."""
+    spec = _spec("defined-unchanged", full_share=1e9)
+    as_the_pool(
+        write_file_set_full_job, str(root), spec.set_name, spec.cut, 0, file_set_time(_at(0)), spec.plans(), (), None
+    )
+    opened = _opens(monkeypatch)
+    for version in (1, 2, 3):
+        record = _no_change_version(root, spec, version)
+        assert all(_DEFINED in entry for entry in record["live"]["files"]), record["live"]
+    assert opened == [], f"a version under an unchanged definition read listed files: {opened}"
+    full = _live_json(root, spec)["live"]["files"][0]
+    assert set(full[_DEFINED]) == set(spec.tables), "the full does not say every table it holds"
+
+
+def test_an_entry_listed_before_the_definition_was_recorded_is_read_once_and_carried_on(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if an entry from a writer before the definition was recorded (no ``defined``: the upgrade, or an older
+    pod in a rollout) is taken as a new definition (a whole rebuild of every cut at the upgrade) or is read again by
+    every later writer, or if such a chain of an older definition is not refused: its full's own streams say what it
+    was written with, read once, and the next chain carries it."""
+    spec = _spec("defined-legacy", full_share=1e9)
+    as_the_pool(
+        write_file_set_full_job, str(root), spec.set_name, spec.cut, 0, file_set_time(_at(0)), spec.plans(), (), None
+    )
+    live_path = _files(root, spec) / "live.json"
+    held = json.loads(live_path.read_bytes())
+    for entry in held["live"]["files"]:
+        entry.pop(_DEFINED, None)
+    live_path.write_bytes(json.dumps(held, sort_keys=True).encode())
+    opened = _opens(monkeypatch)
+    _no_change_version(root, spec, 1)
+    _no_change_version(root, spec, 2)
+    assert opened == ["0-0.arrow"], f"the older entry was not read exactly once: {opened}"
+    # the same older chain under a narrower declaration of counts: refused, nothing written
+    narrower = FileSetSpec(
+        set_name="defined-legacy-narrower",
+        cut="TX",
+        tables={**_TABLES, "counts": FileSetTable(schema=_COUNTS_BEFORE, key=("race_id", "county"), kind="newest")},
+        full_share=1e9,
+    )
+    as_the_pool(
+        write_file_set_full_job,
+        str(root),
+        narrower.set_name,
+        narrower.cut,
+        0,
+        file_set_time(_at(0)),
+        spec.plans(),
+        (),
+        None,
+    )
+    other = _files(root, narrower) / "live.json"
+    stripped = json.loads(other.read_bytes())
+    for entry in stripped["live"]["files"]:
+        entry.pop(_DEFINED, None)
+    other.write_bytes(json.dumps(stripped, sort_keys=True).encode())
+    with pytest.raises(file_set_files.FileSetRedefinedError):
+        _no_change_version(root, narrower, 1)
+    assert not (_files(root, narrower) / "d").exists()
