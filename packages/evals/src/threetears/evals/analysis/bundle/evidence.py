@@ -381,6 +381,8 @@ _RESULT: Final[Mapping[str, Any]] = {
     # A claims re-judge's spend is billed beside a dims re-judge's (the program budget), so its cost is evidence too;
     # left out while empty, so naming it moves no stored fingerprint.
     "claim_rescores": _Each(_RESCORE),
+    # A re-grade under a later definition is billed beside them alike: its cost, never the tallies it replaced.
+    "claim_regrades": _Each(_RESCORE),
     "judge_repeats": _Each(_REPEAT),
     "judge_seconds": _Each(_SECOND_JUDGING),
     "judge_cut_short": _Keyed(_CUT_SHORT),

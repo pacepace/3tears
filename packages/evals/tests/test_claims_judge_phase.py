@@ -1742,7 +1742,8 @@ async def test_a_regraded_result_is_read_under_todays_fingerprint_alone_and_its_
         list(stored.cost_roles),
         claim_regrades=[record.model_dump(mode="json") for record in stored.claim_regrades],
     )
-    assert [rescore.cost_usd for rescore in spend.claim_rescores] == [stored.claim_regrades[0].cost_usd]
+    assert [regrade.cost_usd for regrade in spend.claim_regrades] == [stored.claim_regrades[0].cost_usd]
+    assert spend.claim_rescores == (), "a re-grade is read as a re-grade, as the stored result holds it"
     run = off_loop(host.storage.load_eval_run, stored.eval_run_id, "u")
     assert run is not None
     assert compute_program_budget([run], [spend]).rejudge_cost_usd == pytest.approx(0.006)

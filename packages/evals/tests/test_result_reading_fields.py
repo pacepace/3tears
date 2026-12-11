@@ -64,6 +64,8 @@ from threetears.evals.schema.world_events import WorldEvent
 from threetears.evals.schema.models import (
     TRANSCRIPT_DIM_ID,
     AsyncDelivery,
+    ClaimRegrade,
+    ClaimRegradePrior,
     ClaimRescore,
     ClientRequestSettings,
     EvalResult,
@@ -205,7 +207,7 @@ def enrich(host: EvalHost, scope_id: str) -> None:
     failed and substituted), and every fourth is marked read under concurrency (its latency withheld). Each judged
     result also gains a re-judge, a repeat of every score under the result's own judge configs (so each pairs with
     its first answer), a repeat round that did not answer (a can't-tell or an error, alternately), and a second
-    judge's pass.
+    judge's pass, and a claims re-judge and a re-grade of its claim criteria under a later definition.
     """
     storage = host.storage
     for run in list_runs(host, scope_id):
@@ -287,6 +289,16 @@ def _enriched(result: EvalResult, index: int) -> dict[str, Any]:
             judge_model="judge-model",
             usage=[judge_row],
             cost_usd=0.003,
+        )
+    ]
+    fields["claim_regrades"] = [
+        ClaimRegrade(
+            criteria=["enriched.claims"],
+            prior={"enriched.claims": ClaimRegradePrior(fingerprint=None, loss="cost_cap")},
+            fingerprints={"enriched.claims": "e" * 64},
+            judge_model="judge-model",
+            usage=[judge_row],
+            cost_usd=0.002,
         )
     ]
     outcome: dict[str, Any] = (
@@ -569,8 +581,8 @@ def _where(site: str) -> str:
 #: count, outside every digest and fingerprint, so a re-judge's time moves no verdict, interval or figure.
 #:
 #: Every record list a result carries is filled in the enriched campaign, so its items' fields are measured, with
-#: three exceptions: ``judge_rescores[].usage[]`` and ``claim_rescores[].usage[]`` (no family reads a re-judge's own
-#: usage rows, so the reading leaves them out), ``judge_cut_short{}`` (carried whole by the reading; no campaign
+#: three exceptions: ``judge_rescores[].usage[]``, ``claim_rescores[].usage[]`` and ``claim_regrades[].usage[]`` (no
+#: family reads a re-judge's or a re-grade's own usage rows, so the reading leaves them out), ``judge_cut_short{}`` (carried whole by the reading; no campaign
 #: carries a cut-short judge answer, so its items' fields are unmeasured; one item read is known by reading the code,
 #: ``.sent_settings`` at ``analysis/bundle/cell_reads.py``), and ``claim_tallies{}`` with ``claim_failures{}`` (carried
 #: whole; no campaign here is claim-graded, so each tally's counts are unmeasured; ``tests/test_claim_ranking.py``
@@ -650,6 +662,8 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_rescores",
             "claim_rescores",
             "claim_rescores[].cost_usd",
+            "claim_regrades",
+            "claim_regrades[].cost_usd",
             "judge_rescores[].cost_usd",
             "judge_rescores[].rejudged_at",
             "judge_score()",
@@ -1086,6 +1100,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_regrades[].cost_usd",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_seconds[].judge",
@@ -1165,6 +1180,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_regrades[].cost_usd",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_seconds[].judge",
@@ -1246,6 +1262,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_regrades[].cost_usd",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_seconds[].judge",
@@ -1361,6 +1378,7 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_regrades[].cost_usd",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_score()",
