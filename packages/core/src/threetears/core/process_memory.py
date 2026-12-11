@@ -905,6 +905,30 @@ class MemoryReporter:
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join()
 
+    async def aclose(self) -> None:
+        """:meth:`close` from the event loop: the stop and the wait for the reporter's thread run on a thread, awaited,
+        so the loop runs while a sample or report in flight (a ``/proc`` read, a DuckDB size query) ends. Harmless
+        twice.
+
+        WHY here (2026-12-11, the owner's ruling: 3tears gains awaitable forms of its blocking calls): a consumer's
+        serving process may await IO but may not hand work to a thread itself (reports' rule counts its
+        ``asyncio.to_thread(reporter.close)`` at shutdown as a breach). The join is a real blocking wait on another
+        thread, so the hand-off to a thread is the reporter's own, as the shared Arrow store's let-gos
+        (``MappedSegment.aclose``) run theirs.
+
+        A close that fails is raised here. A caller cancelled while it runs leaves it to finish on its thread (a thread
+        cannot be stopped half way); a failure then is logged and counted, since nobody is left to raise it to.
+
+        :return: nothing
+        :rtype: None
+        """
+        running = asyncio.ensure_future(asyncio.to_thread(self.close))
+        try:
+            await asyncio.shield(running)
+        except asyncio.CancelledError:
+            running.add_done_callback(_said_if_close_failed)
+            raise
+
     def _run(self) -> None:
         """the reporter's thread: a sample every ``sample_seconds``, a report every ``report_seconds``, until closed.
 
@@ -1015,6 +1039,20 @@ class MemoryReporter:
         self._holder_names = named
         self.last = made
         return made
+
+
+def _said_if_close_failed(done: asyncio.Future[None]) -> None:
+    """contain what a close whose caller stopped waiting raised on its thread (:meth:`MemoryReporter.aclose`), so a
+    failure is logged and counted, not left to a warning at collection.
+
+    :param done: the close's future, done
+    :ptype done: asyncio.Future[None]
+    :return: nothing
+    :rtype: None
+    """
+    failed = None if done.cancelled() else done.exception()
+    if isinstance(failed, Exception):
+        contain(failed, log=log, what="process memory: a cancelled memory report's close failed")
 
 
 def _gauge_name(bucket: str) -> str:
