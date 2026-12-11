@@ -19,10 +19,35 @@ record cleared goes from both). Where the hub does not declare or grant `pod-sta
 before, for that lease's life. `LandedCuts` keeps its notes there, and `LandedFollow` watches the notes in both buckets
 while pods move over (`pod_state.state_buckets`), so it hears an old pod's note and a new pod's.
 `subject_permissions`: a tool pod is granted `{ns}-pod-state` on its own keys, as it is `{ns}-leases`; the hub holds
-the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
-`await lease.bucket()`, and call it once as the pod starts. Old pods keep working: nothing they read is removed. The
+the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). `landed_cuts.NIGHT_SET_GROUP_BYTES` is now what a
+night group holds in `pod-state`: 251,904 (its longer subject, 3 bytes a key more than in `leases`). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
+`await lease.bucket()`; the first call decides (`LandedFollow.run` makes it as the follow starts). Old pods keep working: nothing they read is removed. The
 contract step (no fallback read, `pod-state` required at start, the old keys purged from `leases`) comes once every
 pod runs this.
+
+### core: a file set's position that outlived its files is replaced once the cuts' first files land
+
+**Fixed**. A data reset empties the delta-files volume: a loading set's files and the changed-key lists go, and the
+lists begin again from place 1. The set's position (`file-set-position.<set>`, NATS) was not touched and named a place
+of the list gone, so after the first fulls every pass of the set raised `DeltaListMismatchError` and its cuts stopped
+advancing. `settle_set(files_gone=True)` (the caller found no cut of the set with a file when its move began) now
+settles the key as rule 1 settles an absent one and replaces its position, at the key's revision, with the one the
+cuts' first files reach; a key past that one (another replica's, moved on) is kept. Counted
+`file_set_position_replaced_total`, logged once. A set whose files were kept never says it, so its pass still fails
+loudly. No read on any other settle.
+
+### core: a cleared failed-cut record leaves nothing in the leases bucket, and a night's landed notes have a proven size
+
+**Fixed**. A file set's failed-cut record (`failed_cuts`, `file_set_failed.<set>.<cut>`) sits in the shared, bounded
+`leases` bucket, and `clear_failed` deleted it plainly: the delete marker stayed as long as the bucket, one per cut
+that ever failed and was cleared (cobalt dev: 417 markers beside 11 live records, about 200 KB of the 1 MiB). The clear
+now leaves the lapsing marker a released lease leaves (`lease.RELEASED_MARKER_TTL`); a cut failing again meanwhile is
+recorded over it. Same KV call count.
+
+**Added**. `landed_cuts.NIGHT_SET_GROUP_BYTES` (248,832): what one night-size group of sets' landed notes and set
+positions hold in the leases bucket (21 sets, 1,075 cuts: 248,233 bytes, about 219 a note), so the bucket's cap is set
+as groups x this + the leases and beats. A unit test builds the group from the code's own keys and encoders and fails
+when a note or a position changes size.
 
 ### agent-tools, core: a background operation's shared record is at most 4 KiB, and a gone writer's or copy's beat leaves nothing in the leases bucket
 

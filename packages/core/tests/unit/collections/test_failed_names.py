@@ -10,6 +10,7 @@ name written meanwhile. Every bucket is the in-memory ``FakeKvBucket``; counted,
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Final, cast
 
 import json
@@ -24,7 +25,7 @@ from threetears.core.collections.cut_updates import (
     record_cut_failed,
     set_position_key,
 )
-from threetears.core.collections.failed_cuts import FAILED_CUT_PREFIX, read_failed, record_failed
+from threetears.core.collections.failed_cuts import FAILED_CUT_PREFIX, clear_failed, read_failed, record_failed
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
 from threetears.nats.kv import KvBucketLike
 
@@ -211,3 +212,25 @@ async def test_a_failure_recorded_while_the_key_is_absent_leaves_a_value_of_name
     assert answer.known is NamesKnown.NOT_MARKED and answer.names == frozenset({"S07"})
     entry = await positions.get_entry(key=_key(set_name))
     assert entry is not None and json.loads(entry[0]) == {"#failed": ["S07"]}
+
+
+async def test_a_cleared_failed_record_leaves_nothing_in_the_bucket_and_the_cut_can_fail_again_at_once(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if clearing a cut's failed record leaves a delete marker kept as long as the bucket. In the shared, bounded
+    leases bucket the records sit in (discard new: full, every new lease is refused), cobalt dev held 417 such markers
+    for 11 live records, about 200 KB, one per cut that ever failed and was cleared. The clear leaves the lapsing marker
+    a released lease leaves (``lease.RELEASED_MARKER_TTL``), and a cut failing again while it stands is recorded over
+    it, as an acquire lands over a released lease's."""
+    kv = cast(KvBucketLike, positions)
+    cut = CutKey(_SETS[0], "S07")
+    await record_failed(kv, cut, version=9, code=_CODE, pinned=_PIN, error="LookupError", prefix=FAILED_CUT_PREFIX)
+    assert await clear_failed(kv, cut, upto=_PIN, prefix=FAILED_CUT_PREFIX)
+    again = await record_failed(
+        kv, cut, version=10, code=_CODE, pinned=_PIN, error="LookupError", prefix=FAILED_CUT_PREFIX
+    )
+    assert await read_failed(kv, cut, prefix=FAILED_CUT_PREFIX) == again, "a failure after a clear was not recorded"
+    assert await clear_failed(kv, cut, upto=_PIN, prefix=FAILED_CUT_PREFIX)
+
+    positions.advance_clock(timedelta(seconds=6))  # past a removal marker's lifetime (lease.RELEASED_MARKER_TTL)
+    assert positions.stored_messages == 0, "a cleared record left a marker that outlives it"
