@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a set's whole rewrite asked by hand, kept in the pod-state bucket
+
+**Added**. `threetears.core.collections.rewrite_requests`: one record a file set (`RewriteRequest`: `set_name`,
+`version`, `committed`, `why`, `when`, `asked`) under the caller's lease-stored `REWRITE_REQUEST_PREFIX`, key
+`rewrite_request_key(set_name, prefix=)`, in the pod-state bucket (no per-entry lifetime). `ask_rewrite(bucket,
+set_name, take=, why=, prefix=)` opens it at a number `take` hands out (`ScopeEpochs.fresh_version`), or answers the
+open one asked again (same number, `asked` raised by compare-and-set so every follow hears it; no second number);
+`read_rewrite` reads it by key; `clear_rewrite(bucket, request, prefix=)` deletes it at its own number alone, leaving a
+lapsing marker. `RewriteFollow(bucket, prefix, heard).run()` watches the prefix and calls back with every open request
+once caught up and after each change, resuming on the client's reconnect as the landed follow does.
+**Consumers**: none need a change; reports' hand rebuild of one report's files uses it (owner ruling 2026-12-11).
+
 ### core: a fresh version number with no data change, and a claim that rewrites a current cut at it
 
 **Added**. `ScopeEpochs.fresh_version(conn=)` takes the next number from the lanes' counter (`WHOLE.issued`) in one
