@@ -432,3 +432,7 @@ arm reading below C as acceptance. This supersedes, in the entries above: the su
 adjacency limit, the subject id and linking words, and word-boundary matching for citations. It keeps: citing by id,
 the unresolved backstop (now for malformed replies), stored replies, and the extractor's excerpt match, which locates a
 claim in the candidate's own output.
+
+**2026-12-11 (claims pooling).** Asked whether run pooling (pass^k cells, comparisons) keys on claim-criterion
+fingerprints, so runs graded under different claim definitions never combine and an older run compares with nothing
+until it is graded again under today's definition or attested comparable, the owner said: "yes". Discodon agreed.

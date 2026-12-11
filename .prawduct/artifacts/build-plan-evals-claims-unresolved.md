@@ -155,6 +155,17 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
   reads a grounded share; the old grade survives on the rescore record; a cell missing its stored documents refuses by
   name; report-only spends nothing and names the ceiling; a second apply changes nothing.
 
+### Chunk 03b: the re-grade applies through the action, and pooling keys on claim definitions
+
+- `result_regrade` (or a sibling action) APPLIES under `claims_definition="current"` as a spend-class action, the way
+  the judge actions that spend do: report-first, a `max_cost_usd` cap held on the run-cap hold model, the actual cost
+  returned (Discodon reaches prod only through the app).
+- Run pooling keys on claim-criterion fingerprints (owner, 2026-12-11): pass^k cells and comparisons never combine
+  results graded under different claim definitions; a run graded under an older one compares with nothing until it is
+  graded again under today's or attested comparable (through the existing attest route if it fits). The CHANGELOG's
+  "never pool" then holds as written.
+- Plus the Chunk 03 Critic's findings.
+
 ### Chunk 04: the page shows the bracket
 
 - The report page shows `grounded_share_resolved` as detail beside the grounded share (the bracket), and
