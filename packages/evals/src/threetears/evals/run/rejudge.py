@@ -46,6 +46,7 @@ from threetears.evals.kernel.claims.derived import ClaimDerivation
 from threetears.evals.kernel.claims.grading import (
     GradedCriterion,
     claim_evidence_digest,
+    claim_payload_bytes,
     criterion_fingerprints,
     grade_tally,
     refuse_web_without_search,
@@ -58,6 +59,7 @@ from threetears.evals.schema.web_search import WebSearch
 from threetears.evals.kernel.scoring import boundary_dim_names
 from threetears.evals.schema.models import (
     CLAIM_PENDING,
+    CLAIM_TRACE_BYTES,
     DEFAULT_JUDGE_TEMPERATURE,
     NON_TERMINAL_RUN_STATUSES,
     OUTCOME_DIM_ID,
@@ -483,6 +485,29 @@ def _regrade_lost_under_today(result: EvalResult, today: Mapping[str, str]) -> f
     return frozenset(lost)
 
 
+def _refuse_a_regrade_past_the_trace(result_id: str, inputs: ReproducibleClaimInputs) -> None:
+    """Refuse, before anything is spent, a re-grade whose trace would outgrow :data:`CLAIM_TRACE_BYTES` with the old
+    grades it keeps: the claim evidence, the grades it leaves, every grade it keeps as replaced (those kept before and
+    each it replaces), and room for each new grade, sized as the grade it replaces. The old grade is never dropped to
+    make room (owner, 2026-12-11: the old grade is kept), so a cell with no room for both is refused by name rather
+    than graded and then lost, its calls paid, when the store refuses the trace.
+
+    :raises ValidationFailedError: It would not fit.
+    """
+    trace, moved = inputs.trace, inputs.regrade
+    # Each new grade sized as the grade it replaces: the same claim evidence, graded again.
+    held = claim_payload_bytes(inputs.claim_evidence, trace.claim_grades, kept_after_regrade(inputs))
+    if held <= CLAIM_TRACE_BYTES:
+        return
+    raise ValidationFailedError(
+        f"result '{result_id}''s claim criteria {', '.join(map(repr, moved))} would be graded again beside the grades "
+        f"they replace, which the trace keeps: with a new grade the size of each old one, its claims payload would "
+        f"take {held} bytes, and CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}, so the grade could not be stored "
+        "after it was paid for",
+        remedy="run the cell again, which grades it under today's definition in a trace of its own",
+    )
+
+
 def current_claim_inputs(
     storage: JudgeInputStore,
     result: EvalResult,
@@ -527,7 +552,8 @@ def current_claim_inputs(
     :raises ValidationFailedError: The run is still running or recorded no judge, its template was edited since it
         launched, or a criterion to grade again has no stored claim evidence, reads groundedness and the cell stored
         no documents, or has a web budget and a stored grade holding web checks of other claim evidence than the trace
-        stores.
+        stores; or the trace has no room for the old grades it keeps beside new ones of their size
+        (:data:`CLAIM_TRACE_BYTES`).
     :raises NotFoundError: The template or the case does not load.
     """
     if run.status in NON_TERMINAL_RUN_STATUSES:
@@ -582,7 +608,7 @@ def current_claim_inputs(
     test_case = storage.load_test_case(result.test_case_id, scope_id)
     if test_case is None:
         raise NotFoundError("test_case", result.test_case_id, remedy=FIND_TEST_CASE)
-    return ReproducibleClaimInputs(
+    inputs = ReproducibleClaimInputs(
         template=template,
         test_case=test_case,
         judge_model=judge_model,
@@ -592,6 +618,24 @@ def current_claim_inputs(
         today={name: today[name] for name in moved},
         stored_web=stored_web,
     )
+    _refuse_a_regrade_past_the_trace(result.id, inputs)
+    return inputs
+
+
+def kept_after_regrade(inputs: ReproducibleClaimInputs) -> dict[str, list[ClaimGrade]]:
+    """Every grade a claims re-judge's trace keeps as replaced once it is written: those it kept before, and, under
+    today's definition (``inputs.today``), each grade a criterion graded again replaces, appended after them, as
+    :func:`apply_claim_regrade` keeps it. The trace's cap counts them beside its live grades.
+
+    :param inputs: What the re-judge read.
+    :return: criterion -> the grades kept, oldest first.
+    """
+    kept = {name: list(grades) for name, grades in inputs.trace.claim_grades_replaced.items()}
+    if inputs.today is not None:
+        for name in inputs.regrade:
+            if (old := inputs.trace.claim_grades.get(name)) is not None:
+                kept.setdefault(name, []).append(old)
+    return kept
 
 
 def apply_claim_regrade(

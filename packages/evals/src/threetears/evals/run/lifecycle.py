@@ -57,6 +57,7 @@ from threetears.evals.run.rejudge import (
     claims_due_rejudge,
     current_claim_inputs,
     failed_judge_dims,
+    kept_after_regrade,
     recorded_judge_pins,
     refuse_claims_over_the_trace,
     reproducible_claim_inputs,
@@ -731,6 +732,9 @@ async def _regrade_claims(
     criteria = {criterion.name: criterion for criterion in inputs.template.claim_criteria}
     stored_web = inputs.stored_web
     graded = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in inputs.regrade}
+    # The grades the trace keeps when it is written: every one kept before, and under today's definition each grade a
+    # criterion graded again replaces (apply_claim_regrade). The trace's cap counts them beside the new grades.
+    replaced = kept_after_regrade(inputs)
     regraded: dict[str, GradedCriterion | str] = {}
     for name in (name for name in criteria if name in {*inputs.regrade, *inputs.web_steps}):
         outcome: GradedCriterion | str
@@ -746,6 +750,7 @@ async def _regrade_claims(
                 search=client.search,
                 derivation=derivations.get(name),
                 cut=inputs.cut,
+                replaced=replaced,
             )
         else:
             outcome = await grade_or_loss(
@@ -761,6 +766,7 @@ async def _regrade_claims(
                 sink=sinks.setdefault(name, ClaimCallSink()),
                 # Under today's definition the web step reads what the cell stored, and searches nothing.
                 stored_web=None if stored_web is None or criteria[name].web is None else stored_web.get(name, ()),
+                replaced=replaced,
             )
         regraded[name] = outcome
         if not isinstance(outcome, str):

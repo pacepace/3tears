@@ -1752,8 +1752,9 @@ def declared_name(name: str, *, what: str) -> str:
 #: as evidence of the wrong kind.
 EvidenceProvenance = Literal["case", "run"]
 
-#: The most bytes the claims payload of one trace may hold, serialized as UTF-8 JSON: its claim evidence and every
-#: criterion's grade, documents and web windows included. Under the row limit a host's store must provide for a trace.
+#: The most bytes the claims payload of one trace may hold, serialized as UTF-8 JSON: its claim evidence, every
+#: criterion's grade and every grade a re-grade replaced and the trace keeps (``EvalTrace.claim_grades_replaced``),
+#: documents and web windows included. Under the row limit a host's store must provide for a trace.
 #: It may rise in a later build and never fall, since a stored trace over a lower cap would no longer read.
 CLAIM_TRACE_BYTES: Final[int] = 3 * 1024 * 1024
 
@@ -7561,8 +7562,9 @@ class EvalTrace(CoreDocumentModel):
     #: name: every grade a re-grade replaced in :attr:`claim_grades`, oldest first, each naming the definition it was
     #: graded under (``criterion_fingerprint``), which the re-grade's record names as its prior's ``fingerprint``.
     #: Written in the same write as the grade that replaced it, so the old grade outlives a result write that loses
-    #: after it. Never read as current: no reading, tally or label reads it. Outside :data:`CLAIM_TRACE_BYTES` (it
-    #: adds at most one grade per re-grade), and in no identity, fingerprint or digest. Empty (left out) for a cell
+    #: after it. Never read as current: no reading, tally or label reads it. Counted in :data:`CLAIM_TRACE_BYTES`
+    #: beside the live grades, so a re-grade is refused before anything is spent when the grade it would keep, beside a
+    #: new grade of its size, would not fit; and in no identity, fingerprint or digest. Empty (left out) for a cell
     #: never graded again under a later definition, or whose criteria held no grade when they were.
     claim_grades_replaced: dict[DimName, list[ClaimGrade]] = Field(
         default_factory=dict, exclude_if=lambda replaced: not replaced
@@ -7585,7 +7587,7 @@ class EvalTrace(CoreDocumentModel):
     @model_validator(mode="after")
     def _claim_grades_read_their_evidence(self) -> Self:
         """Refuse a claim grade with no claim evidence to have graded, a claim that is no slice of its segment, or a
-        claims payload over :data:`CLAIM_TRACE_BYTES`.
+        claims payload (the evidence, the grades and the grades a re-grade replaced) over :data:`CLAIM_TRACE_BYTES`.
 
         :raises ValueError: One of those.
         """
@@ -7603,14 +7605,16 @@ class EvalTrace(CoreDocumentModel):
                     )
                 if segment.text[claim.start : claim.end] != claim.excerpt:
                     raise ValueError(f"{criterion} claim {place}'s excerpt is not its segment's text at its offsets")
-        if self.claim_evidence is not None or self.claim_grades:
+        if self.claim_evidence is not None or self.claim_grades or self.claim_grades_replaced:
             held = _serialized_bytes(
-                self.model_dump(mode="json", include={"claim_evidence", "claim_grades"}, exclude_none=False)
+                self.model_dump(
+                    mode="json", include={"claim_evidence", "claim_grades", "claim_grades_replaced"}, exclude_none=False
+                )
             )
             if held > CLAIM_TRACE_BYTES:
                 raise ValueError(
-                    f"a trace's claim evidence and grades take {held} bytes, and CLAIM_TRACE_BYTES allows "
-                    f"{CLAIM_TRACE_BYTES}"
+                    f"a trace's claim evidence and grades, those a re-grade replaced included, take {held} bytes, and "
+                    f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}"
                 )
         return self
 
