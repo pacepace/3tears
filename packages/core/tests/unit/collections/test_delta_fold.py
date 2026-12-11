@@ -4400,6 +4400,80 @@ async def test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_tab
     await folds.close()
 
 
+async def test_a_full_naming_a_missing_part_is_repaired_by_key_for_that_table_and_every_other_table_folds(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a current full naming a part whose file is gone stalls the fold of every table: each round stats every
+    part of a committed table's full before any fold, so the round failed for every table, for ever, and nothing handed
+    it on (cobalt dev 2026-12-11, two writers at one term: the first to finish deleted a part the second then
+    published, ``FileNotFoundError`` in ``fold_bytes``, six failed rounds, the waiting files growing 1, 8, 14). The
+    table whose part is missing is handed to the existing recovery by key (why ``part_lost``): the missing state's rows
+    read from L3 by a state-led read, the table's changed keys by key, nothing of its other states or of any other
+    table; the other table's commit folds in the same round, no round fails, and nothing is missing."""
+    _no_whole_read(monkeypatch)
+    votes_schema, runs_schema = _votes_schema(), _runs_schema(_NewestRun)
+    _first_full(tmp_path, "votes", "runs")
+    tx, ga, nc = _votes("TX", range(3), 1), _votes("GA", range(200), 1), _votes("NC", range(2000), 1)
+    tx_now = _votes("TX", range(3), 2)
+    l3 = _KeyedL3([*tx_now, *ga, *nc])
+    generations = _Generations({"votes": "inc:0", "runs": "inc:0"})
+    log = _Log()
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(votes_schema, scope=_SCOPE), FoldedTable.of(runs_schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(30.0, 60.0),  # no retry inside the test: a round retried could never get past the missing part
+    )
+    assert await folds.start(l3, generations, changes=log, version=6) == ()
+    votes, runs = _Writer(tmp_path, votes_schema, folds), _Writer(tmp_path, runs_schema, folds)
+    # three states in one commit: no delta can be named as a part, so the round writes each state's part file
+    votes.version, votes.write_open = 5, False
+    first = votes.save([*tx, *ga, *nc])
+    log.append("votes", "inc:1", first)
+    generations.tokens["votes"] = "inc:1"
+    votes.tell(first)
+    await folds.wait()
+    lost = _part(tmp_path, "votes", "state:GA")
+    assert lost is not None and lost.whole_file.startswith(".fulls/"), "GA's rows in a part file of the full's own"
+    nc_part = _part(tmp_path, "votes", "state:NC")
+    assert nc_part is not None
+    (tmp_path / lost.whole_file).unlink()  # deleted by another holding's cleanup; the full still names it
+    votes.version = runs.version = 6
+    update = votes.save(tx_now)
+    runs_rows = _runs("TX", "pres", range(3, 4)) + _runs("GA", "sen", range(2, 3))
+    other = runs.save(runs_rows)
+    log.append("votes", "inc:2", update)
+    log.append("runs", "inc:1", other)
+    generations.tokens.update({"votes": "inc:2", "runs": "inc:1"})
+    failed, before, read_before = _failed_rounds(), _recoveries("part_lost"), len(l3.statements)
+    votes.tell(update)
+    runs.tell(other)
+    await folds.wait()
+    assert _failed_rounds() == failed, "no round fails on the missing part, so none is retried for ever"
+    assert _held(tmp_path, "runs") == _sorted(runs_rows), "the other table's fold advanced in the same round"
+    assert not folds.unfolded
+    assert _recoveries("part_lost") == before + 1, "the table recovered by key, counted with its why"
+    assert _held(tmp_path, "votes") == l3.held(), "the missing state's rows and the update read from L3"
+    repaired = _part(tmp_path, "votes", "state:GA")
+    assert repaired is not None and repaired.file != lost.file and (tmp_path / repaired.whole_file).exists()
+    assert _part(tmp_path, "votes", "state:NC") == dataclasses.replace(nc_part, version=repaired.version), (
+        "a state the repair does not reach keeps its part file as it was"
+    )
+    # the change-cost bound: the repair's reads are the one table's, its missing state and its changed keys alone
+    # every statement reading a table (the engine's version probe reads none)
+    reads = [statement for statement in l3.statements[read_before:] if "FROM " in statement[0]]
+    assert reads and not any('"runs"' in sql for sql, _, _ in reads), "nothing of the other table read"
+    assert all('"votes"' in sql and "WHERE" in sql for sql, _, _ in reads), "keyed reads of votes alone"
+    (state_read,) = [statement for statement in reads if statement[1][:1] == (["GA"],)]
+    assert state_read[2] == len(ga), "the gone state read by a state-led read: its rows alone"
+    assert sum(rows for _, _, rows in reads) == len(ga) + len(tx_now), (
+        "rows read: the missing state's and the changed keys', never NC's nor any other table's"
+    )
+    await folds.close()
+
+
 async def test_a_recovery_builds_its_delta_in_a_worker_and_writes_l3_s_pages_beside_the_fulls(
     tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:

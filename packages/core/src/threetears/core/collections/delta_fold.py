@@ -429,8 +429,9 @@ _FILELESS_RESETS = counter(
 
 #: recoveries of a table's full from the keys its leftover delta files name, read from L3 by key (decision 28), by
 #: table, why (``log_lost``: a record of the epoch log is missing; ``new_incarnation``: the log was replaced, its
-#: generation of a new incarnation) and outcome: ``recovered`` (published), ``stale`` (a later writer's term is
-#: current), ``no_generation`` (none to version it by yet: tried again before the next round), ``failed`` (tried again
+#: generation of a new incarnation; ``part_lost``: the current full names a part whose file is gone, its states read
+#: from L3 by state, :meth:`DeltaFolds._parts_lost`) and outcome: ``recovered`` (published), ``stale`` (a later
+#: writer's term is current), ``no_generation`` (none to version it by yet: tried again before the next round), ``failed`` (tried again
 #: after the recheck's own doubling wait)
 _RECOVERIES = counter(
     "delta_fold_recoveries_total",
@@ -583,8 +584,9 @@ _FreshWhy = Literal["reset", "schema_change"]
 #: why a table is recovered (decision 28): a record of its epoch log missing, or its log replaced (a new incarnation)
 #: why a table is recovered by key: its log lost (a record missing, or the log replaced), or a commit too big to list
 #: its rows lost its delta file (decision 29: its keys were only in the file), or a record names a keys-only file
-#: (lost-write recovery's, a log restore's: its keys without their rows, read from L3 by key, never folded as rows)
-_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "keys_only_file"]
+#: (lost-write recovery's, a log restore's: its keys without their rows, read from L3 by key, never folded as rows), or
+#: the current full names a part whose file is gone (``part_lost``: that state's rows read from L3 by state)
+_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "keys_only_file", "part_lost"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,10 +599,13 @@ class _OwedRecovery:
     :ivar why: why it is recovered
     :ivar restored_from: where the walk that found the restored record began; the recovery walks again from there to
         the generation it reads (``DeltaFolds._held_past``). None for any other recovery
+    :ivar parts_lost: the states whose part file the current full names and the volume no longer has
+        (``DeltaFolds._parts_lost``): each read from L3 by state and its part replaced whole, never read from the volume
     """
 
     why: _RecoveryWhy
     restored_from: str | None = None
+    parts_lost: frozenset[str] = frozenset()
 
 
 #: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
@@ -1381,6 +1386,9 @@ class DeltaFolds:
         self._reset_round = False
         #: tables whose epoch log was lost, by why: recovered by key (decision 28) before any round folds them
         self._recover: Mapping[str, _OwedRecovery] = MappingProxyType({})
+        #: each (table, file) of a table with no scope whose full names a gone part (:meth:`_parts_lost`): logged and
+        #: counted once a process, never recovered by key
+        self._unscoped_lost: frozenset[tuple[str, str]] = frozenset()
         #: each table's delta files lost (missing or unreadable) that decision 29 handed to a recovery, onto the epoch
         #: whose record named each: never read for the recovery's keys, deleted once it is published; the record's
         #: notes bracket or states name the keys instead (decision 31)
@@ -2030,7 +2038,15 @@ class DeltaFolds:
         self._recheck = True
         self._marked = True
 
-    def _owe_recovery(self, table: str, why: _RecoveryWhy, *, detail: str, restored_from: str | None = None) -> None:
+    def _owe_recovery(
+        self,
+        table: str,
+        why: _RecoveryWhy,
+        *,
+        detail: str,
+        restored_from: str | None = None,
+        parts_lost: frozenset[str] = frozenset(),
+    ) -> None:
         """mark ``table`` owed a recovery by key (decision 28) before any round folds it again: its epoch log was lost,
         so the order of its delta files left on the volume, and whether each one's commit landed, is unknown.
 
@@ -2040,6 +2056,9 @@ class DeltaFolds:
         :ptype why: str
         :param detail: what was found, for the log line
         :ptype detail: str
+        :param parts_lost: states whose part file is gone (:meth:`_parts_lost`), joined to any already owed; a recovery
+            already owed for another why keeps its why (and its restored record's walk), the gone states added to it
+        :ptype parts_lost: frozenset[str]
         :return: nothing
         :rtype: None
         """
@@ -2052,7 +2071,9 @@ class DeltaFolds:
         # a recovery already owed for a restored record keeps its walk start: the recovery still vouches past that
         # record
         start = restored_from if restored_from is not None or held is None else held.restored_from
-        self._recover = with_entry(self._recover, table, _OwedRecovery(why, start))
+        gone = parts_lost | (held.parts_lost if held is not None else frozenset())
+        kept_why = held.why if held is not None and parts_lost else why
+        self._recover = with_entry(self._recover, table, _OwedRecovery(kept_why, start, gone))
         self._recheck = True
         self._marked = True
 
@@ -3836,7 +3857,7 @@ class DeltaFolds:
         :return: nothing
         :rtype: None
         """
-        pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes = answer
+        pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes, lost = answer
         self._pending, self._reused, self._doomed = pending, reused, doomed
         OWN_DELTA_SAVES.swept(swept)
         self._taken = ()
@@ -3846,6 +3867,7 @@ class DeltaFolds:
             # a commit of another incarnation than the table's full: never folded across, recovered by key instead
             if table not in self._fresh and table not in self._recover:
                 self._owe_recovery(table, "new_incarnation", detail="a commit's generation is of another incarnation")
+        self._parts_lost(lost)
         if outcome == "no_full":
             # no full on the volume (lost since the writer's start): rebuilt before the next round
             self._recheck = True
@@ -3880,6 +3902,55 @@ class DeltaFolds:
                     }
                 },
             )
+
+    def _parts_lost(self, lost: Sequence[tuple[str, str | None, str]]) -> None:
+        """owe each table whose current full names a part the volume no longer has (:func:`_part_bytes`, a round's
+        answer) the recovery by key (decision 28, why ``part_lost``): the gone states' rows read from L3 by a state-led
+        read and their parts replaced whole (``recovery_round``'s replaced states, decision 31's), every other state
+        folded or kept as the recovery always does. The round that met it left the table out and kept its shares, so
+        every other table's fold went on; until the recovery publishes, the table's full stays the one it was.
+
+        WHY (owner's ruling, 2026-12-11): "when the stored copy names a missing file, that one table is rebuilt by key
+        from the database through the existing recovery, instead of the whole merge retrying". Measured on cobalt dev
+        the same day: a part deleted by another holding's cleanup failed every round for every table, six tries with
+        waits of 1 to 32 s, the waiting files growing 1, 8, 14, and no retry could ever pass it.
+
+        A table with no scope holds its rows in one part, the table itself: no read by key rebuilds it, and the one whole
+        read of a table is the cold start's (decision 14), so it is left out of the rounds, never folded onto the gone
+        part, logged at ERROR and counted (outcome ``unscoped``) once a process, for the owner's call.
+
+        :param lost: each gone part as ``(table, scope, file)``
+        :ptype lost: Sequence[tuple[str, str | None, str]]
+        :return: nothing
+        :rtype: None
+        """
+        by_table: dict[str, dict[str | None, str]] = {}
+        for table, scope, file in lost:
+            if table in self.tables and table not in self._fresh:
+                # a table owed a rebuild reads L3 whole: it holds every state, the gone one too
+                by_table.setdefault(table, {})[scope] = file
+        for table, parts in sorted(by_table.items()):
+            scopes = frozenset(scope for scope in parts if scope is not None)
+            files = sorted(parts.values())
+            if self.tables[table].scope is None or len(scopes) < len(parts):
+                if (table, files[0]) not in self._unscoped_lost:
+                    self._unscoped_lost = self._unscoped_lost | {(table, files[0])}
+                    _RECOVERIES.labels(table=table, why="part_lost", outcome="unscoped").inc()
+                    log.error(
+                        "a full names a part whose file is gone, of a table with no scope: no read by key rebuilds it, so "
+                        "the table is left out of the fold rounds and its full kept as it is",
+                        extra={"extra_data": {"table": table, "files": files}},
+                    )
+                continue
+            held = self._recover.get(table)
+            if held is not None and scopes <= held.parts_lost:
+                continue  # already owed: one log line a loss, not one a round
+            log.warning(
+                "a full names a part whose file is gone: that table alone is left out of the fold round and recovered "
+                "by key, the gone states read from L3 by state; every other table folds",
+                extra={"extra_data": {"table": table, "states": sorted(scopes), "files": files}},
+            )
+            self._owe_recovery(table, "part_lost", detail=f"gone part files {files[:5]}", parts_lost=scopes)
 
     @staticmethod
     def _answered_ranging(ranging: frozenset[tuple[str, str]], outcome: str, folded: Sequence[Any]) -> None:
@@ -4705,7 +4776,7 @@ class DeltaFolds:
         work = f"{_REBUILD_DIR}/{name}/{uuid.uuid7().hex}"
         try:
             file, rows, markers, named, replaced, keyed = await self._recovery_delta(
-                reader, table, work, read, lost, term
+                reader, table, work, read, lost, term, owed.parts_lost
             )
         finally:
             await asyncio.to_thread(_unlink_work, self.root, work)
@@ -4779,7 +4850,12 @@ class DeltaFolds:
             # asked again while it ran (decision 29): that file's epoch may be past the generation read; owed again,
             # its restored record already vouched past by this recovery
             if (held := self._recover.get(name)) is not None:
-                self._recover = with_entry(self._recover, name, replace(held, restored_from=None))
+                # its gone parts replaced by this recovery: only one found gone since is read by state again
+                self._recover = with_entry(
+                    self._recover,
+                    name,
+                    replace(held, restored_from=None, parts_lost=held.parts_lost - owed.parts_lost),
+                )
             self._recheck = True
             self._marked = True
         if lost:
@@ -4842,6 +4918,7 @@ class DeltaFolds:
         files: Sequence[str],
         lost: Mapping[str, str],
         term: int,
+        parts_lost: frozenset[str] = frozenset(),
     ) -> tuple[str, int, int, list[_LostReach], tuple[str, ...], tuple[int, int]]:
         """the recovery delta (decision 28) of ``table``: the keys and prefixes its leftover ``files`` name and the keys
         the lost files' notes name, gathered in a worker process into a file of Arrow (:func:`recovery_reach_job`);
@@ -4862,6 +4939,11 @@ class DeltaFolds:
         :param term: the writer's term: the recovery delta's file is named by it (decision 53), so a later full that
             claims past it covers it by its name
         :ptype term: int
+        :param parts_lost: the states whose part file the current full names and the volume no longer has
+            (:meth:`_parts_lost`): each read from L3 by state (:func:`_state_rows`) and its part replaced whole, as a
+            lost file's states are (decision 31). The read's key is the state: rows touched are that state's rows, the
+            part's own size, never another state's or another table's
+        :ptype parts_lost: frozenset[str]
         :return: the recovery delta's file, its rows and markers, each lost file's reach, the states replaced whole, and
             the keys and prefixes read by key
         :rtype: tuple
@@ -4945,7 +5027,8 @@ class DeltaFolds:
             else:
                 # none gone of an unknown state; or one commit names no states, and its marker is refused (retried)
                 unstated = False
-        replaced = tuple(sorted({scope for lost_reach in named for scope in lost_reach.scopes}))
+        # a gone part's states replaced whole beside a lost file's: the gone file is never read, its rows L3's
+        replaced = tuple(sorted({scope for lost_reach in named for scope in lost_reach.scopes} | parts_lost))
         if any(lost_reach.why == "every_state" for lost_reach in named):
             # a record not marking its states complete (decision 54 (c)): every state the table holds, replaced whole
             replaced = tuple(sorted({*replaced, *await self._every_state(reader, table)}))
@@ -7044,8 +7127,9 @@ def recovery_round(
     # any part is written: a failure here leaves nothing to remove
     begin_delta_list_job(root, (table.name,))
     entry = current.tables[table.name]
-    # each part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's from its manifest (no stat)
-    sizes = {part.scope: part.fold_bytes(base) for part in entry.parts}
+    # each part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's from its manifest (no stat). A
+    # state replaced whole is never measured: its held part is dropped, and may be gone (DeltaFolds._parts_lost)
+    sizes = {part.scope: 0 if part.scope in replaced else part.fold_bytes(base) for part in entry.parts}
     by_scope: dict[str | None, list[_Share]] = {}
     sharing = _shares if share_step is None else share_step
     for share in sharing(base, table, file, token, sizes):
@@ -7690,25 +7774,32 @@ def fold_round(
         exists so a test can fold a state of a hand-built full whose files are not on the volume, and see what the
         round does with the part it gets back, without reaching a private
     :ptype fold_step: Callable | None
-    :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes)``: the
-        state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as ``(table, scope, how,
-        rows)``, the files deleted, the orphans swept (by name), the manifest published (or the current one), this
-        worker's process id, each table a commit of another incarnation than its full's was told of (its log lost:
-        rebuilt, never folded), and each committed or folded table's ``(table, bytes of its current full's parts)``
-        from the sizes the round already took (:data:`_VOLUME_BYTES`)
+    :return: ``(pending, reused, doomed, outcome, folded, deleted, swept, manifest, pid, renewed, full_bytes,
+        parts_lost)``: the state for the next round, the round's outcome (:data:`_ROUNDS`), each state folded as
+        ``(table, scope, how, rows)``, the files deleted, the orphans swept (by name), the manifest published (or the
+        current one), this worker's process id, each table a commit of another incarnation than its full's was told of
+        (its log lost: rebuilt, never folded), each committed or folded table's ``(table, bytes of its current full's
+        parts)`` from the sizes the round already took (:data:`_VOLUME_BYTES`), and each part the current full names
+        whose file is gone as ``(table, scope, file)`` (:func:`_part_bytes`): its table left out of the round, its
+        shares kept, for the writer's recovery by key
     :rtype: tuple
     """
     base = Path(root)
     config = {plain[0]: Folding.of(plain) for plain in tables}
     current = current_full_manifest(base)
     shares = list(pending)
+    # each part the current full names whose file the volume no longer has, as (table, scope, file), met by the stats
+    # this round takes anyway (_part_bytes): its table is left out of the round, its shares kept, and handed back to
+    # the writer for the recovery by key (DeltaFolds._parts_lost). Why: one such part failed every round, for every
+    # table, for ever (cobalt dev 2026-12-11)
+    lost: list[tuple[str, str | None, str]] = []
     # each committed table's full's bytes, from the part sizes its shares are measured against: the volume gauge's
     full_bytes: dict[str, int] = {}
     for table, file, token in committed:
         # a cleared prefix reaches the states the full holds of the table, each counted at its part's size
         held = current.tables.get(table) if current is not None else None
         # a part's fold bytes: a stat of an old-form part's whole file, a pieces-2 part's side bytes from its manifest
-        sizes = {part.scope: part.fold_bytes(base) for part in held.parts} if held is not None else {}
+        sizes = {part.scope: _part_bytes(base, table, part, lost) for part in held.parts} if held is not None else {}
         if held is not None:
             full_bytes[table] = sum(sizes.values()) + sum(_stored_beside(base, part) for part in held.parts)
         shares.extend(_shares(base, config[table], file, token, sizes))
@@ -7729,6 +7820,8 @@ def fold_round(
             os.getpid(),
             renewed,
             tuple(sorted(full_bytes.items())),
+            # a stale writer's round recovers nothing: the later writer's rounds meet the part themselves
+            () if outcome == "stale" else tuple(sorted(set(lost), key=str)),
         )
 
     if current is None:
@@ -7764,6 +7857,16 @@ def fold_round(
     for share in shares:
         if share[0] in current.tables and share[0] not in fresh and share[0] not in renewed:
             by_state.setdefault((share[0], share[1]), []).append(share)
+    # each state's part bytes (decision 10's measure), taken before any state folds, so a part gone leaves its whole
+    # table out of the round (its shares kept, unfolded) before any of its states moved: never half a table folded
+    held_of: dict[tuple[str, str | None], int] = {}
+    for table, scope in by_state:
+        part = next((p for p in current.tables[table].parts if p.scope == scope), None)
+        held_of[(table, scope)] = _part_bytes(base, table, part, lost) if part is not None else 0
+    gone = frozenset(table for table, _, _ in lost)
+    by_state = {state: state_shares for state, state_shares in by_state.items() if state[0] not in gone}
+    # the tables this round leaves as they are: owed a rebuild, a recovery, or (a part gone) a recovery handed back
+    owed = frozenset({*fresh, *renewed, *gone})
     tables_now = dict(current.tables)
     outside_of = dict(outside)
     # an ask the full read above already answers is left out (0.96.6): asked again while a round folded the same
@@ -7777,7 +7880,7 @@ def fold_round(
         part = next((p for p in entry.parts if p.scope == scope), None)
         # decision 10 against the part's fold bytes: an old-form part's whole file (a stat), a pieces-2 part's side
         # bytes from its manifest, the same number its whole file would have, nothing on the volume read (order 8d)
-        held_bytes = part.fold_bytes(base) if part is not None else 0
+        held_bytes = held_of[(table, scope)]
         due = sum(share[4] for share in state_shares) * _DUE_OF >= held_bytes * _DUE_AT
         asked = forced_of.get(table, frozenset())
         was_asked = scope in asked or _EVERY_STATE in asked
@@ -7807,7 +7910,7 @@ def fold_round(
             else _SKIPPED_NO_TABLE
             if table not in tables_now
             else _SKIPPED_REBUILD_OWED
-            if table in fresh or table in renewed
+            if table in owed
             else None
         )
         for scope in scopes:
@@ -7834,7 +7937,7 @@ def fold_round(
         for table, files in outside_of.items()
         if files and table in forced_of and table in config and table in current.tables
     }
-    moved = _current_parts(tables_now, forced_of, shares, unfolded, reach, skip={*fresh, *renewed})
+    moved = _current_parts(tables_now, forced_of, shares, unfolded, reach, skip=owed)
     if not folded and not moved:
         # an orphan is no file a share, a part or the full names: swept by name, as after a publish
         unnamed = {share[2] for share in shares} | set(reused) | set(doomed) | current.files()
@@ -7848,7 +7951,7 @@ def fold_round(
     # carries. A table owed a rebuild or a recovery keeps the coverage it had: its files are not folded, and its
     # recovery reads by that coverage
     for name, entry in list(tables_now.items()):
-        if name in config and name not in fresh and name not in renewed:
+        if name in config and name not in owed:
             tables_now[name] = entry.covered_as(
                 folded_below=below,
                 open_files={*outside_of.get(name, ()), *(share[2] for share in unfolded if share[0] == name)},
@@ -8107,6 +8210,36 @@ def _full_bytes(base: Path, manifest: FullManifest, tables: Collection[str]) -> 
                 continue
         sized.append((table, total))
     return tuple(sized)
+
+
+def _part_bytes(base: Path, table: str, part: FullPart, lost: list[tuple[str, str | None, str]]) -> int:
+    """a part's fold bytes (:meth:`~threetears.core.collections.volume_fulls.FullPart.fold_bytes`), in a fold round's
+    worker; a part whose file the volume no longer has counts nothing and is added to ``lost`` (function-local to the
+    round) as ``(table, scope, file)``.
+
+    Why: the stat a round already takes of each old-form part it measures is the detection, so finding a gone part
+    costs no listing and no read. On cobalt dev (2026-12-11) two writers at one term each ran a round; the first to
+    finish deleted a part the second had written and then published, and from then every round raised
+    ``FileNotFoundError`` here, for every table, retried six times with waits of 1 to 32 s while the waiting files grew
+    1, 8, 14. A pieces-2 part is measured from its manifest with no stat, so a gone piece of one is not met here.
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param table: the part's table
+    :ptype table: str
+    :param part: the part
+    :ptype part: FullPart
+    :param lost: the round's gone parts, added to
+    :ptype lost: list[tuple[str, str | None, str]]
+    :return: the bytes, nothing for a gone part
+    :rtype: int
+    """
+    size = 0
+    try:
+        size = part.fold_bytes(base)
+    except FileNotFoundError:  # NOSILENT: handed back with the round's answer; the writer logs, counts and recovers it
+        lost.append((table, part.scope, part.fold_files()[0]))
+    return size
 
 
 def _stored_beside(base: Path, part: FullPart) -> int:

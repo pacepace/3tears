@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a full naming a missing part is repaired for that table alone
+
+**Fixed** (cobalt dev 2026-12-11: a part deleted by another holding's cleanup, then named by the published full, failed
+every fold round for every table, for ever). A fold round that meets a part file the current full names and the volume
+no longer has leaves that table out (its changes kept) and folds every other table; the writer recovers the table by
+key through the existing recovery (`delta_fold_recoveries_total`, why `part_lost`): the gone state read from L3 by
+state, the table's changed keys by key. Until it publishes, the table's full stays as it was.
+
 ### core: a pool job's wait for a worker, and a writer's drops naming, timed
 
 **Added** (reports' dev replay 2026-12-11: a forecast update's naming of its drops waited 5-34 s for one of the pod's
