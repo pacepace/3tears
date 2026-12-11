@@ -16,7 +16,7 @@ last_validated: 2026-12-11
 **Response taken:** Proceed, citing the owner's decision of 2026-12-11 on the text-reference record
 (`.prawduct/artifacts/decision-text-reference.md`, status decided: "Yes to all") and the owner's "yes to all" of
 2026-12-11 that starts this follow-up after `.14`. The shape is the record's "Draft shape of the host's map", revised
-with Discodon's critique (b5e69e30a); the open points below were put to Discodon on 2026-12-11.
+with Discodon's critique (b5e69e30a); the open points were settled with Discodon on 2026-12-11, against what it emits on its feat/text-reference branch.
 
 **Problem:** a candidate is often shown a text X that is not the document a source holds: a prefix cut, sentence
 excerpts joined by a gap marker, or a render of a raw JSON response. Since `.14`, 3tears stores X's SHA-256
@@ -35,33 +35,45 @@ excerpts or renders emits a **text map** from X onto its source Y, and 3tears ac
   cell graded with and without a map grades the same.
 - A host that sends no map sees no change.
 
-**The shape (final unless Discodon's answer changes it):**
-- `EvidenceDocument.source` (optional, left out while None): `{document, pieces}`. `document` is the default source,
-  `doc_` + 64 lowercase hex.
+**The shape:**
+- `EvidenceDocument.source` (optional, left out while None): `{document, pieces}`. `document` is the default source.
+- A document id is `"doc_"` + the SHA-256 (lowercase hex) of the source's UTF-8 encoding: exact text, no normalization.
+  For a UTF-8 response body with no BOM, kept as decoded, this equals the fetch record's `body_sha256` (#1473), which
+  joins a map to its fetch for free. The spec says so.
 - Each piece has `at: [s, e)`, code points in X, and is exactly one of:
   - a **span** (`from: [s, e)` in its source, `decoder`, and an optional per-piece `document` that overrides the
     default);
   - a **literal** (`literal`: host-written text);
-  - a **rule** (`rule`: a versioned joiner name).
-- Decoders are a closed, versioned set: `identity@1`, `json_string@1`, `json_literal@1`. An unknown decoder is refused.
-- Rules: OPEN, put to Discodon. Either 3tears holds a closed registry (`excerpt-gap@1` = `" <EXCERPT_GAP> "`, unknown
-  refused), or a rule piece carries its text with the name as a label. Settled before the builder starts.
+  - a **rule** (`rule`: a versioned joiner label such as `excerpt@1`, and `text`: the joiner text it wrote).
+- Decoders are a closed, versioned set: `identity@1` and `json_string@1`. An unknown decoder is refused.
+  `json_literal@1`, from the draft, is left out because no host emits it (Discodon copies numbers and dates as
+  strings, or writes them as host text). Adding it later is an additive minor.
+- Rules carry their text, and the label is a name only. 3tears holds no joiner registry, for three reasons
+  (Discodon, 2026-12-11):
+  - One rule writes several texts. `excerpt@1` writes `" "` between adjacent passages, `" … "` between non-adjacent
+    ones, and `"…"` at a cut end.
+  - Which text is right depends on adjacency in the source, which 3tears cannot see.
+  - A registry would tie every host joiner change to a 3tears release.
+
+  Host separators that come from a template (`", "`, `" to "`) are literals.
 
 **What 3tears checks without the sources:**
 - The `at` ranges are contiguous and in order, and cover X exactly: the first starts at 0, each starts where the last
   ended, and the last ends at `len(X)`.
 - No piece is empty.
-- A literal's text equals X[at], and a rule's text equals X[at].
-- `identity@1` and `json_literal@1`: the `from` length equals the `at` length.
+- A literal's text equals X[at], and a rule's text equals X[at]. A rule label matches `<name>@<version>`.
+- `identity@1`: the `from` length equals the `at` length.
 - `json_string@1`: the `from` length is at least the `at` length, since escapes only lengthen the source.
 - `from` is a valid range (0 <= s < e), and every document id is well formed.
-- A cap on pieces per map, sized from Discodon's largest expected render (asked), with a refusal naming the count.
+- At most 16,384 pieces per map, with a refusal naming the count. Discodon's largest render is a MusicBrainz credits
+  render: about 3,500 pieces at the worst, a few hundred typically, at its default line cap, which an operator can
+  raise. `CLAIM_TRACE_BYTES` bounds the bytes anyway.
 
 Whoever holds a source checks each span through its decoder. That is not 3tears' job and is out of scope.
 
 **Out of scope:**
 - The join's outcome record (waits on #3727, eval cells telling Hearsay).
-- A helper that maps a citation's span in X onto source pieces (offered to Discodon; added only if chunk 06 needs it).
+- A helper that maps a citation's span in X onto source pieces (Discodon: not needed now, since the join waits on #3727).
 - Verifying spans against a source.
 - Any Hearsay call.
 
@@ -88,13 +100,14 @@ Whoever holds a source checks each span through its decoder. That is not 3tears'
   - Surface tiers (provisional) and `packages/evals/api/surface.json` regenerated.
 - **Tests:**
   - Each check refuses its own failure, naming the piece: a gap, an overlap, out of order, short of `len(X)`, an empty
-    piece, a literal that differs from X, a decoder length rule broken, an unknown decoder, a malformed document id,
-    and past the cap.
-  - The draft example from the decision record passes.
+    piece, a literal or rule text that differs from X, a malformed rule label, a decoder length rule broken, an unknown
+    decoder (including `json_literal@1`), a malformed document id, and past the cap.
+  - A map in Discodon's actual form passes: excerpt passages joined by `excerpt@1` rule pieces carrying `" "`, `" … "`
+    and `"…"`, and a render of `json_string@1` spans and literals across two source documents.
   - A code-point case: X with an emoji and a combining mark, so positions are code points, not UTF-16 or bytes.
   - Round trip through JSON and through the trace store.
   - A 15.28 reader keeps `source` under its newer-minor tolerance.
-- **Acceptance:** the decision record's example validates; every check has a refusing test; no existing test or golden
+- **Acceptance:** Discodon-form maps validate; every check has a refusing test; no existing test or golden
   moves except the surface and core pins.
 
 ### Chunk 02: the map travels and decides nothing
