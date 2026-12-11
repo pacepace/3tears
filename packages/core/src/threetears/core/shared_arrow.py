@@ -200,6 +200,7 @@ __all__ = [
     "TableParts",
     "VersionFile",
     "WriteStep",
+    "atables_bytes",
     "column_print",
     "epochs_version",
     "serving_fallback_counted",
@@ -1223,6 +1224,56 @@ def version_parts(root: Path | str, version: str) -> dict[str, TablePartFiles]:
     :raises FileNotFoundError: when the version is gone
     """
     return table_parts(version_files(root, version))
+
+
+def _tables_bytes(root: Path | str, version: str, tables: Collection[str]) -> int:
+    """the bytes of the files holding ``tables``' rows in a version (:func:`atables_bytes`). Blocking: reads the
+    version's manifest (:func:`version_parts`).
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version
+    :ptype version: str
+    :param tables: the tables
+    :ptype tables: Collection[str]
+    :return: bytes
+    :rtype: int
+    :raises FileNotFoundError: when the version is gone
+    """
+    parts = version_parts(root, version)
+    return sum(
+        held.nbytes
+        for table in set(tables)
+        if (files := parts.get(table)) is not None
+        for held in ((() if files.whole is None else (files.whole,)) + tuple(files.parts.values()))
+    )
+
+
+async def atables_bytes(root: Path | str, version: str, tables: Collection[str]) -> int:
+    """the bytes of the files holding ``tables``' rows in a version: each table's whole file, or each of its parts
+    (its columns-only file holds no rows and is left out); 0 for a table the version does not hold. What a job reading
+    every row of them reads, and so what its result slot is sized from. Read from the version's manifest
+    (:func:`version_parts`, by the version's name: no file opened, no directory listed) on a thread
+    (:func:`_off_loop_awaited`), the loop running meanwhile. Hold the version while asking, as :func:`version_files`
+    says.
+
+    WHY here (2026-12-11, the owner's ruling): reports sized its result slots by summing ``version_files`` itself, on a
+    thread its serving process handed the read to; the read of the store's own manifest is the store's.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version
+    :ptype version: str
+    :param tables: the tables
+    :ptype tables: Collection[str]
+    :return: bytes
+    :rtype: int
+    :raises FileNotFoundError: when the version is gone
+    """
+    return await _off_loop_awaited(
+        functools.partial(_tables_bytes, root, version, tables),
+        what="a cancelled shared Arrow version's byte count failed",
+    )
 
 
 def parts_apart(now: TablePartFiles | None, before: TablePartFiles | None) -> tuple[TablePartFiles, TablePartFiles]:
@@ -3302,14 +3353,7 @@ class SharedLease:
         :return: nothing
         :rtype: None
         """
-        releasing = asyncio.ensure_future(asyncio.to_thread(self.release))
-        try:
-            await asyncio.shield(releasing)
-        except asyncio.CancelledError:
-            releasing.add_done_callback(
-                functools.partial(_said_if_failed, what="a cancelled shared Arrow version lease's release failed")
-            )
-            raise
+        await _off_loop_awaited(self.release, what="a cancelled shared Arrow version lease's release failed")
 
     def __enter__(self) -> SharedVersion:
         return self.version
@@ -3385,14 +3429,10 @@ class MappedSegment(MappedTables):
         :return: nothing
         :rtype: None
         """
-        closing = asyncio.ensure_future(asyncio.to_thread(self.close, loop=asyncio.get_running_loop()))
-        try:
-            await asyncio.shield(closing)
-        except asyncio.CancelledError:
-            closing.add_done_callback(
-                functools.partial(_said_if_failed, what="a cancelled shared Arrow result's let-go failed")
-            )
-            raise
+        await _off_loop_awaited(
+            functools.partial(self.close, loop=asyncio.get_running_loop()),
+            what="a cancelled shared Arrow result's let-go failed",
+        )
 
 
 def query_batches(
@@ -4122,6 +4162,22 @@ class SharedArrowStore:
         """
         return self._lease(version, self.sweep)
 
+    async def alease(self, version: str | None = None) -> SharedLease:
+        """:meth:`lease` from the event loop, on a thread (:func:`_off_loop_awaited`): the same version held, the same
+        error. A caller cancelled meanwhile has the lease, once taken, released there.
+
+        :param version: the version; None for the current one
+        :ptype version: str | None
+        :return: the lease; release it (:meth:`SharedLease.arelease`) when the reader is done
+        :rtype: SharedLease
+        :raises LookupError: when nothing is current, or the version named is gone
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.lease, version),
+            what="a cancelled shared Arrow version lease failed",
+            let_go=SharedLease.release,
+        )
+
     def _lease(self, version: str | None, on_release: Callable[[], object]) -> SharedLease:
         """:meth:`lease`, calling ``on_release`` as the lease is released.
 
@@ -4181,6 +4237,23 @@ class SharedArrowStore:
             )
             raise SharedArrowFullError(f"no room for a {max_bytes}-byte result in {self._max_bytes} bytes")
         return SegmentSlot(root=str(self._root), slot_id=slot_id, max_bytes=max_bytes)
+
+    async def areserve(self, max_bytes: int) -> SegmentSlot:
+        """:meth:`reserve` from the event loop, on a thread (:func:`_off_loop_awaited`; a reserve sweeps the store's
+        directory first): the same slot, the same error. A caller cancelled meanwhile has the slot, once reserved,
+        discarded there.
+
+        :param max_bytes: the most the result's tables may take
+        :ptype max_bytes: int
+        :return: the slot, to hand to the worker
+        :rtype: SegmentSlot
+        :raises SharedArrowFullError: when the store has no room for it, after a sweep
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.reserve, max_bytes),
+            what="a cancelled shared Arrow result slot's reserve failed",
+            let_go=self.discard,
+        )
 
     def reserve_pieces(self, piece_bytes: int, *, minimum: int | None = None, grow_to: int | None = None) -> PiecedSlot:
         """reserve a slot for one worker's result that grows a piece at a time: one piece of ``piece_bytes`` (or the
@@ -4405,6 +4478,23 @@ class SharedArrowStore:
             self._released(slot.slot_id)
             raise
 
+    async def aclaim(self, slot: SegmentSlot | PiecedSlot) -> MappedSegment | None:
+        """:meth:`claim` from the event loop, on a thread (:func:`_off_loop_awaited`; a claim maps the result's files):
+        the same result, the same error. A caller cancelled meanwhile has the result, once mapped, closed there, as
+        the pool's own claim is (:func:`_close_claimed`).
+
+        :param slot: the slot
+        :ptype slot: SegmentSlot | PiecedSlot
+        :return: the result; None when the worker wrote nothing (the slot is closed)
+        :rtype: MappedSegment | None
+        :raises KeyError: when the slot is not open (claimed or discarded already)
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.claim, slot),
+            what="a cancelled shared Arrow result's claim failed",
+            let_go=_closed_if_claimed,
+        )
+
     def _join_pieces(self, slot_id: str) -> None:
         """a slot in pieces is claimed: its pieces' files are joined under the slot's own name (renamed, never
         copied) and the pieces closed. Called under ``_state``, so no sweep sees a piece between.
@@ -4449,6 +4539,19 @@ class SharedArrowStore:
             self._pieces = without_entries(self._pieces, (slot.slot_id,))
             self._slots = without_entries(self._slots, (slot.slot_id, *(() if opened is None else opened.names)))
         self.sweep()
+
+    async def adiscard(self, slot: SegmentSlot | PiecedSlot) -> None:
+        """:meth:`discard` from the event loop, on a thread (:func:`_off_loop_awaited`; a discard sweeps the store's
+        directory). Harmless twice. A caller cancelled meanwhile leaves it to finish there.
+
+        :param slot: the slot
+        :ptype slot: SegmentSlot | PiecedSlot
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(
+            functools.partial(self.discard, slot), what="a cancelled shared Arrow result slot's discard failed"
+        )
 
     def hand(self, tables: Mapping[str, Any], *, max_bytes: int | None = None) -> HandedTables:
         """write one job's input tables into a hand-off of their own, for a worker to map (:meth:`HandedTables.mapped`):
@@ -4525,6 +4628,26 @@ class SharedArrowStore:
             self._handoff_bytes_made += written
         return HandedTables(root=str(self._root), handoff_id=handoff_id, tables=tuple(tables), nbytes=written)
 
+    async def ahand(self, tables: Mapping[str, Any], *, max_bytes: int | None = None) -> HandedTables:
+        """:meth:`hand` from the event loop, on a thread (:func:`_off_loop_awaited`): the same hand-off, the same error
+        (a refused or failed one keeps nothing). A caller cancelled meanwhile has the hand-off, once written, released
+        there.
+
+        :param tables: as :meth:`hand`
+        :ptype tables: Mapping[str, Any]
+        :param max_bytes: as :meth:`hand`
+        :ptype max_bytes: int | None
+        :return: the hand-off, to pass to the worker; release it (:meth:`arelease`) once its worker is done
+        :rtype: HandedTables
+        :raises SharedArrowFullError: as :meth:`hand`
+        :raises ValueError: as :meth:`hand`
+        """
+        return await _off_loop_awaited(
+            functools.partial(self.hand, tables, max_bytes=max_bytes),
+            what="a cancelled shared Arrow hand-off failed",
+            let_go=self.release,
+        )
+
     def release(self, handed: HandedTables) -> None:
         """the worker is done with a hand-off (its job returned or raised, or its worker died): it goes now, or as soon
         as no worker maps it. Harmless twice.
@@ -4549,6 +4672,19 @@ class SharedArrowStore:
                 target=self._sweep_when_let_go, args=(entry,), name="shared-arrow-handoff-wait", daemon=True
             )
             waiter.start()
+
+    async def arelease(self, handed: HandedTables) -> None:
+        """:meth:`release` from the event loop, on a thread (:func:`_off_loop_awaited`; a release sweeps the store's
+        directory). Harmless twice. A caller cancelled meanwhile leaves it to finish there.
+
+        :param handed: the hand-off
+        :ptype handed: HandedTables
+        :return: nothing
+        :rtype: None
+        """
+        await _off_loop_awaited(
+            functools.partial(self.release, handed), what="a cancelled shared Arrow hand-off's release failed"
+        )
 
     def _sweep_when_let_go(self, entry: Path) -> None:
         """wait until no reader holds ``entry``'s lock, then sweep: a released hand-off's last mapping let go.
@@ -6249,6 +6385,73 @@ def _said_if_failed(done: asyncio.Future[Any], *, what: str) -> None:
     failed = None if done.cancelled() else done.exception()
     if isinstance(failed, Exception):
         contain(failed, log=log, what=what)
+
+
+def _let_go_if_made(done: asyncio.Future[Any], *, let_go: Callable[[Any], object] | None, what: str) -> None:
+    """a store call whose caller stopped waiting, done on its thread: a failure is logged and counted
+    (:func:`_said_if_failed`), and what it made (a slot, a result, a hand-off, a lease) is let go on a thread
+    (``let_go``), as a cancelled claim's result is (:func:`_close_claimed`). Nothing is let go for a call that made
+    nothing (a claim of a slot its worker left empty answers None).
+
+    :param done: the call's future, done
+    :ptype done: asyncio.Future[Any]
+    :param let_go: what lets go of what it made (blocking); None for a call that makes nothing
+    :ptype let_go: Callable[[Any], object] | None
+    :param what: what failed, for the log
+    :ptype what: str
+    :return: nothing
+    :rtype: None
+    """
+    _said_if_failed(done, what=what)
+    made = None if done.cancelled() or done.exception() is not None else done.result()
+    if let_go is not None and made is not None:
+        _off_loop(let_go, made, what=f"{what}: what it made could not be let go")
+
+
+def _closed_if_claimed(segment: MappedSegment | None) -> None:
+    """close a claim's result, if it mapped one (:meth:`SharedArrowStore.aclaim`'s let-go when its caller is gone).
+
+    :param segment: the result; None when its worker wrote nothing
+    :ptype segment: MappedSegment | None
+    :return: nothing
+    :rtype: None
+    """
+    if segment is not None:
+        segment.close()
+
+
+async def _off_loop_awaited[T](work: Callable[[], T], *, what: str, let_go: Callable[[T], object] | None = None) -> T:
+    """``work()`` (a blocking store call) on a thread, awaited: the loop runs while it sweeps, maps, writes or removes
+    the store's files. The one body of every awaitable store call (:meth:`SharedLease.arelease`,
+    :meth:`MappedSegment.aclose`, :meth:`SharedArrowStore.areserve` and its kin): each is its blocking twin run here,
+    the same arguments, the same answer, the same error raised.
+
+    A caller cancelled while it runs leaves it to finish on its thread (a thread cannot be stopped, and a store call
+    stopped half way would leave its bookkeeping half done); its failure is then logged and counted, and what it made
+    is let go (``let_go``), so a cancel never leaves a slot reserved, a result mapped, a hand-off or a version held for
+    nobody until the process ends.
+
+    WHY here (2026-12-11, the owner's ruling): a consumer's serving process may await IO but may not hand work to a
+    thread itself (reports' rule; its enforcement counts each ``asyncio.to_thread`` of a store call as a breach). The
+    hand-off to a thread is the store's, as the pool's own claim (:meth:`SharedArrowPool.run`) and the let-gos
+    (:meth:`SharedLease.arelease`, :meth:`MappedSegment.aclose`) already ran it.
+
+    :param work: the blocking call, its arguments bound
+    :ptype work: Callable[[], T]
+    :param what: what failed, for the log, when the caller is gone
+    :ptype what: str
+    :param let_go: what lets go of what ``work`` made, when its caller is gone; None for a call that makes nothing
+    :ptype let_go: Callable[[T], object] | None
+    :return: what ``work`` answers
+    :rtype: T
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(work))
+    try:
+        made = await asyncio.shield(running)
+    except asyncio.CancelledError:
+        running.add_done_callback(functools.partial(_let_go_if_made, let_go=let_go, what=what))
+        raise
+    return made
 
 
 def _abandon_submitted(submitting: asyncio.Future[Any]) -> None:
