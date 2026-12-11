@@ -4682,6 +4682,9 @@ class NatsChangeLog:
         :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups; nothing is recorded
         :raises ChangeLogKeyMovedError: when ``expected_last`` is not the key's last record (error 10071); nothing is
             recorded
+        :raises KvValueTooLargeError: when the record is over the broker's ``max_payload`` (refused client-side, before
+            anything leaves the process: its size and the advertised limit on the error) or the stream's
+            ``max_msg_size``; nothing is recorded
         :raises KvError: when the append failed otherwise, or its outcome is unknown
         """
         js = self._client.jetstream_context()
@@ -4703,6 +4706,18 @@ class NatsChangeLog:
         except NatsNoStreamResponseError as exc:
             raise KvBucketNotFoundError(
                 f"change log {self._stream} is absent; the append was not recorded", bucket=self._bucket
+            ) from exc
+        except _NatsMaxPayloadError as exc:
+            # refused client-side against the max_payload the server advertised (a NatsError, so it would otherwise
+            # read as a failed call, an outage): the same record is refused every time. The limit is read only to
+            # report it, never measured against here (as_payload_too_large says why)
+            limit = self._client.max_payload
+            raise KvValueTooLargeError(
+                f"change log {self._stream} refused an append: the record is {len(value)} bytes, over the broker's "
+                f"max_payload of {limit if limit is not None else 'unknown'} bytes",
+                bucket=self._bucket,
+                size=len(value),
+                limit=limit,
             ) from exc
         except APIError as exc:
             if supersedes and _ROLLUP_NOT_PERMITTED in api_description(exc).lower():

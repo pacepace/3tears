@@ -121,6 +121,7 @@ from threetears.nats.errors import (
     KvFullError,
     KvReadRefusedError,
     KvRollupRefusedError,
+    KvValueTooLargeError,
     PublishError,
 )
 from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WATCH_RETRY, KvKeyUpdate
@@ -1358,6 +1359,9 @@ class FakeChangeLog:
         self.unreachable: Exception | None = None
         #: a test sets it to fail appends: called with each msg_id, it returns the error to raise, or None
         self.refuse_append: Callable[[str], Exception | None] | None = None
+        #: a test sets it to the broker's advertised ``max_payload``: a record over it is refused before anything is
+        #: stored, as the client refuses the publish (``NatsChangeLog.append``); ``None`` refuses none for its size
+        self.max_payload: int | None = None
         #: a test sets it to the subject patterns a pod's grant names (``s-x.>``, ``_all.groups.e``): a read of
         #: any other key is refused as the broker refuses a subject the grant does not cover, and a read by sequence
         #: (:meth:`at`, :meth:`next_after`) always, as no pod grant names that body-keyed verb. ``None`` grants all
@@ -1617,6 +1621,14 @@ class FakeChangeLog:
             raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
         if self.refuse_append is not None and (refusal := self.refuse_append(msg_id)) is not None:
             raise refusal
+        if self.max_payload is not None and len(value) > self.max_payload:
+            raise KvValueTooLargeError(
+                f"change log {self._bucket} refused an append: the record is {len(value)} bytes, over the broker's "
+                f"max_payload of {self.max_payload} bytes",
+                bucket=self._bucket,
+                size=len(value),
+                limit=self.max_payload,
+            )
         if self._open_to is not None and key != self._open_to:
             # a log open only to its anchor's subject: the publish finds no stream, as the server answers it
             raise KvBucketNotFoundError(f"change log {self._bucket} is absent", bucket=self._bucket)
