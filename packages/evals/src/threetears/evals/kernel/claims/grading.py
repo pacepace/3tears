@@ -261,9 +261,11 @@ def claim_evidence_digest(evidence: ClaimEvidence) -> str:
     """The digest a grade names the evidence it graded by.
 
     :param evidence: The cell's claim evidence.
-    :return: A sha256 hex digest of every field of it.
+    :return: A sha256 hex digest of every field of it but each document's text map
+        (:attr:`~threetears.evals.schema.models.EvidenceDocument.source`), which is provenance and decides nothing, so
+        a host adding or fixing one moves no grade's digest.
     """
-    return canonical_digest(evidence.model_dump(mode="json"))
+    return canonical_digest(evidence.model_dump(mode="json", exclude={"documents": {"__all__": {"source"}}}))
 
 
 def claim_payload_bytes(

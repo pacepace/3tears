@@ -84,26 +84,24 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 28
+PINNED_CORE_SCHEMA_MINOR = 29
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under core 15.28: every core type's ``schema_minor`` default moved, a graded claim gained
-    # ``unresolved`` with its failure and reply, a judge's claim counts gained ``unresolved_specific``,
-    # a claim tally gained ``ground_asked``, a citation and a web check gained the ids they cite with each one's span,
-    # their text and the grader's stated words, and a claim grade gained its documents' and segments' SHA-256.
-    "eval_action_job": "fab51a4edd36f1e7565f2d014704860c3df54fcaafc636e2f1deb5899c3a79de",
-    "eval_analysis_attempt": "d2a3c33c946a31d60a5d2917dfc76cf854bbbeebef3a5440207e3ed4756ebd75",
-    "eval_generation_slot": "93754f329ed9f2c63e1c3edd1d314cac9f684da073e494ac564764b4b027d021",
-    "eval_judge_temperature_check": "3b786312a5f587b7ea125df97f91617c0f6439686da237ff48b5153aaae0e754",
-    "eval_launch": "f15d3a93944165ee716864dc862e12add8d0adc743f35388ba4315968a343a3c",
-    "eval_out_of_run_spend": "0776bd1a1bd1e79f984634dbb160e6c9aacf04a037fb7b1c00377845cfc7c187",
-    "eval_result": "384242bafa73c04b3cc3ce555b6bea7c6c027036ab9093b420af558339a2ee4e",
-    "eval_run": "5cd7a673228fbb24cb50ccb07548cb99b7df5bf76bca1394e532fbce5f93289c",
-    "eval_schedule_fire": "66239fb9423a953b8e54de80b4e00c1411f6447c24c04ba9987be606f03fc5ac",
-    "eval_second_judge_pass": "246da36e09ef7cff358308857c9b5d1efd057f76e5f5b2af4852ab2e8392f116",
-    "eval_sweep": "71bd71676a3820d66e11658a142af2547d93cc91ff403462006399af56ed16c3",
-    "eval_trace": "fa29ddfa39a429b378a58d66d797a406a0864c52ad7d66e4bfa66955605994df",
+    # Re-taken under core 15.29: every core type's ``schema_minor`` default moved, and a trace's evidence document
+    # gained ``source``, the host's text map onto its sources.
+    "eval_action_job": "618cf18c05e8ad3264f7dd86c6dea939a1cca1a24c60ef6a271a1b84fb6484e2",
+    "eval_analysis_attempt": "8db8dcbc57996c4eebb3c17ad91837a972e75ea3bf69b57ce2aa47f6017250a7",
+    "eval_generation_slot": "8779882d3623802f7cd9340137bb3cc2b7449112cf34705a9132a7469e09bda5",
+    "eval_judge_temperature_check": "80e7b2e38c51da6da9e56cb98007a5c20cfece77ab6819b1181d54c9235fa51a",
+    "eval_launch": "4d7b43c7b2d35326cde55d5cc9840605234cc7eb4a1aef7a6305bbdeffc101a7",
+    "eval_out_of_run_spend": "77da6881553338bd12857c1eba39121599ed2812cb4b9a784b76e22c1efdcc7d",
+    "eval_result": "54514c0427afc04d63f8ee0b3bb83bf2805b58c7089cebf1685bc93a0062fd86",
+    "eval_run": "a2c3f0d15fb3f15ff25f1f73008ae05b86fe34202f49c2bf1e6a22f2551c0f9b",
+    "eval_schedule_fire": "0ae712d8b1ff19eafb12720a6970f8a87733b772a4039f6f2e1789d84a72ab7b",
+    "eval_second_judge_pass": "2d461a3317bb879a06d508e0103a5c5d7412b9ef50249a20918d9ee32c632803",
+    "eval_sweep": "4d6d6bb80670bce9f02075b95aa517c9be070211438d9bc6254a9026b6e952dd",
+    "eval_trace": "33b1d893d83e5b3db7afa24f5f7d73ef8db327cbb150d8cfbec7a77d8479c874",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

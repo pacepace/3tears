@@ -6,6 +6,32 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: an evidence document carries the host's text map onto its sources
+
+**Added:** an evidence document may carry `source`, the host's map from the text a candidate was shown onto the
+documents that text was cut, excerpted or rendered from. 3tears checks it when the document is built, stores it with
+the evidence and returns it as sent. The map decides nothing: no grade, fingerprint, identity, pooling key or digest
+reads it, the claim evidence digest a grade names included, so a cell graded with a map grades as it does without one,
+and a host can add or fix a map without moving any of them. A host that sends no map sees no change.
+
+**Hosts:** to send a map, set `EvidenceDocument.source` to a `TextMap` (core minor 15.29, optional, left out while
+unset): `document`, the default source, and `pieces`, in order. A source document is named `doc_` and the SHA-256, in
+lowercase hex, of its exact UTF-8 text, with no normalization, trimming or line-ending change; for a UTF-8 response body
+with no byte-order mark, kept as decoded, that is the search fetch record's `body_sha256`, so a map joins its fetch by
+id. Each piece (`TextMapPiece`) sits at `at`, a [start, end) in code points of the document's text, and is one of:
+
+- a span: `from`, a [start, end) in its source, `decoder` (`identity@1`, the text itself, or `json_string@1`, a JSON
+  string's content with its escapes as written), and `document` where it is not the default;
+- a literal: `literal`, text the host wrote;
+- a rule: `rule`, a label `<name>@<version>` such as `excerpt@1`, and `text`, the text that rule wrote.
+
+A map is refused when built, naming the piece and the rule it broke, when its pieces do not cover the text exactly and
+in order from 0, a piece is empty, a literal's or rule's text is not the text at its place, a rule label is malformed,
+an `identity@1` span's `from` and `at` differ in length, a `json_string@1` span's `from` is shorter than its `at`, a
+decoder is one this build does not know (`TEXT_DECODERS`), a range or document id is malformed, or it holds more than
+`TEXT_MAP_PIECES` (16,384) pieces. A map counts toward `CLAIM_DOCUMENT_BYTES` and `CLAIM_TRACE_BYTES` as the text does.
+Spans are not checked against their sources here; whoever holds a source does that.
+
 ### evals: a citation the grader cannot repair leaves its claim unresolved, not the cell's groundedness lost
 
 **Changed:** a claim whose ground citation still fails its checks after its repair rounds, or that the cell's repair

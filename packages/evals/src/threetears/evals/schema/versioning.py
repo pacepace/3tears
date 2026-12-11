@@ -139,7 +139,9 @@ is refused as before, and the registry is that ``Literal``'s values. The open vo
 (``COST_CAP_ORIGINS``), ``MeteredCallOrigin`` (``METERED_CALL_ORIGINS``), ``CellTimeoutOrigin``
 (``CELL_TIMEOUT_ORIGINS``), ``ModelRoleOrigin`` (``MODEL_ROLE_ORIGINS``), ``RoleModelOrigin``
 (``ROLE_MODEL_ORIGINS``), ``ReasoningEffort`` (``REASONING_EFFORTS``), ``OutOfRunPurpose``
-(``OUT_OF_RUN_PURPOSES``), ``RefusalKind`` (``REFUSAL_KINDS``) and ``ClaimLoss`` (``CLAIM_LOSSES``); on a durable
+(``OUT_OF_RUN_PURPOSES``), ``RefusalKind`` (``REFUSAL_KINDS``), ``ClaimLoss`` (``CLAIM_LOSSES``) and ``TextDecoder``
+(``TEXT_DECODERS``), whose one reader, a text map span's length check, has no rule for a decoder it does not know; on a
+durable
 shape, ``GapKind``
 (``GAP_KINDS``).
 
@@ -633,7 +635,22 @@ CORE_SCHEMA_VERSION: int = 15
 #:   after applying a re-grade cannot read the re-graded cells; the line is deployed and rolled back as one, and rolled
 #:   back past only to minor 27 or below.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 28
+#: - **v15.29** — an evidence document carries the host's text map onto its sources: ``EvidenceDocument.source``
+#:   (a ``TextMap``: a default source ``document`` and ``pieces``, each a ``TextMapPiece``; default None, left out while
+#:   unset, so a document stored before it is stored byte for byte as before). A source document is named ``doc_`` and
+#:   the SHA-256 of its exact UTF-8 text. Each piece sits at ``at``, code points [start, end) of the document's text,
+#:   and is a span of a source (``from``, ``decoder``, and ``document`` where it is not the default), a ``literal`` the
+#:   host wrote, or the ``text`` a host's ``rule`` wrote. The decoder is the open vocabulary ``TextDecoder``
+#:   (``TEXT_DECODERS``: ``identity@1``, ``json_string@1``), read only to check a span's lengths, and a decoder a newer
+#:   minor adds has no length rule here. Checked when built and refused, naming the piece: pieces that do not cover the
+#:   text exactly and in order, an empty piece, a literal or rule text that is not the text at its place, a rule label
+#:   not ``<name>@<version>``, a span's lengths its decoder cannot give, a malformed range or document id, or more than
+#:   ``TEXT_MAP_PIECES`` (16,384) pieces. Provenance only: in no identity, key, label key or digest, the claim evidence
+#:   digest a grade names included, which leaves each document's map out of its pre-image. It counts toward
+#:   ``CLAIM_DOCUMENT_BYTES`` and ``CLAIM_TRACE_BYTES`` as the document's text does. An older build reads a trace
+#:   carrying a map under its newer-minor tolerance, keeps the map on the document it was read on and writes it back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 29
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

@@ -43,12 +43,14 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    SerializerFunctionWrapHandler,
     StrictBool,
     StrictFloat,
     StrictInt,
     StrictStr,
     StringConstraints,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -6322,6 +6324,238 @@ class TextSpan(CoreShapeModel):
             raise ValueError(f"a span of {what} ends at {self.end}, past its {len(text)} characters")
 
 
+#: How a text map's span piece reads its stretch of a source document (:attr:`TextMapPiece.decoder`), versioned by
+#: ``@<n>``: ``identity@1``, the stretch is the text itself, character for character; ``json_string@1``, the stretch is
+#: the content of a JSON string, without its quotes, which decodes to the text (a span may cover part of a string if it
+#: splits no escape, and its positions count each escape as written). An open vocabulary: 3tears reads a decoder only
+#: to check a span's lengths, and has no length rule for a decoder it does not know; whoever holds a source decodes it.
+TextDecoder = str
+
+#: A value of :data:`TextDecoder` this build knows, as a type.
+KnownTextDecoder = Literal["identity@1", "json_string@1"]
+
+#: The text decoders this build knows, in the order its readers list them.
+TEXT_DECODERS: Final[tuple[str, ...]] = get_args(KnownTextDecoder)
+
+#: The type of a stored text decoder: one of :data:`TEXT_DECODERS`, or, on a newer minor's stored read, one it added.
+StoredTextDecoder = Annotated[TextDecoder, known_unless_newer_minor("text decoder", TEXT_DECODERS)]
+
+#: The most pieces one text map holds. A host's largest maps run to a few thousand pieces; past this, a map is
+#: refused rather than stored.
+TEXT_MAP_PIECES: Final[int] = 16_384
+
+#: A source document's id in a text map: ``doc_`` and the SHA-256 of the document's exact text, encoded as UTF-8, in
+#: lowercase hex.
+_SOURCE_DOCUMENT_ID = re.compile(r"doc_[0-9a-f]{64}")
+
+#: A rule piece's label: a lowercase name, ``@`` and a version, a whole number from 1 (``excerpt@1``).
+_RULE_LABEL = re.compile(r"[a-z][a-z0-9_.-]*@[1-9][0-9]*")
+
+
+class TextMapPiece(CoreShapeModel):
+    """One piece of a text map: the stretch of the evidence document's text at :attr:`at`, and where it came from.
+
+    Exactly one of three kinds: a **span** of a source document (``from`` and :attr:`decoder`, and :attr:`document`
+    where it is not the map's default), a **literal** the host wrote (:attr:`literal`), or the text a **rule** of the
+    host's wrote (:attr:`rule` and :attr:`text`). The text map checks each piece (:class:`TextMap`), naming it by its
+    place in the map, and the evidence document checks the pieces against its text.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, validate_by_name=True, validate_by_alias=True)
+
+    at: tuple[int, int] = Field(
+        description="Where the piece sits in the evidence document's text: [start, end), in code points (Python `str` "
+        "indices), never UTF-16 units or bytes."
+    )
+    from_: tuple[int, int] | None = Field(
+        default=None,
+        alias="from",
+        exclude_if=lambda value: value is None,
+        description="A span's stretch of its source document: [start, end), in code points of the source's text, as "
+        "its decoder counts them. Left out of any other piece.",
+    )
+    decoder: StoredTextDecoder | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How a span's stretch of its source reads as the text at `at` (TEXT_DECODERS): `identity@1`, the "
+        "stretch is the text, so the two are one length; `json_string@1`, the stretch is a JSON string's content, "
+        "escapes as written, so it is at least as long. Left out of any other piece.",
+    )
+    document: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="A span's source document, where it is not the map's default (`TextMap.document`), named as that "
+        "is: `doc_` and the SHA-256 of its exact UTF-8. Left out of any other piece.",
+    )
+    literal: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="A literal: text the host wrote itself (a template's words, a computed value), exactly the text "
+        "at `at`. It reaches no source. Left out of any other piece.",
+    )
+    rule: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="A rule piece's label, `<name>@<version>` (`excerpt@1`): the host's rule that wrote `text`, such "
+        "as the joiner between excerpts. A name only: one rule writes several texts, which 3tears does not hold. Left "
+        "out of any other piece.",
+    )
+    text: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The text the rule wrote, exactly the text at `at`. Left out of any other piece.",
+    )
+
+    @model_serializer(mode="wrap")
+    def _from_as_written(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """Write a span's stretch under ``from``, as a host sends it, whatever the dump's alias setting: ``from`` is a
+        Python keyword, so the field is ``from_``."""
+        dumped: dict[str, Any] = handler(self)
+        if "from_" in dumped:
+            return {("from" if key == "from_" else key): value for key, value in dumped.items()}
+        return dumped
+
+
+def _piece_kind(piece: TextMapPiece) -> Literal["span", "literal", "rule"] | None:
+    """Which of the three kinds ``piece`` is, or None where its fields make it none, or more than one, or a kind short
+    of a field it needs."""
+    span = piece.from_ is not None or piece.decoder is not None or piece.document is not None
+    literal = piece.literal is not None
+    rule = piece.rule is not None or piece.text is not None
+    if span + literal + rule != 1:
+        return None
+    if span:
+        return "span" if piece.from_ is not None and piece.decoder is not None else None
+    if rule:
+        return "rule" if piece.rule is not None and piece.text is not None else None
+    return "literal"
+
+
+def _source_document_refusal(document: str) -> str | None:
+    """Why ``document`` is no source document id, or None when it is one."""
+    if _SOURCE_DOCUMENT_ID.fullmatch(document):
+        return None
+    return (
+        f"names its source document {document!r}, and a source document is named `doc_` and the SHA-256 of its exact "
+        "UTF-8 text, in lowercase hex"
+    )
+
+
+def _place_refusal(place: int, pieces: Sequence[TextMapPiece]) -> str | None:
+    """Why the piece at ``place`` in ``pieces`` is empty or not where the piece before it ends, or None when neither.
+
+    :return: The rule it breaks, worded to follow ``text map piece <n>``.
+    """
+    start, end = pieces[place].at
+    if end <= start:
+        return f"is empty: it runs {start} to {end}, and every piece covers at least one character"
+    if not place:
+        return None if start == 0 else f"starts at {start}: the first piece starts at 0"
+    before_start, ended = pieces[place - 1].at
+    if start == ended:
+        return None
+    if start < before_start or (start > ended and any(later.at[0] == ended for later in pieces[place + 1 :])):
+        return (
+            f"starts at {start}, and the piece before it runs {before_start} to {ended}: the pieces are out of order, "
+            "and they run in the order of the text"
+        )
+    if start > ended:
+        return f"starts at {start}, past {ended}, where the piece before it ends: the pieces leave a gap"
+    return f"starts at {start}, inside the piece before it, which ends at {ended}: the pieces overlap"
+
+
+def _span_refusal(piece: TextMapPiece) -> str | None:
+    """Why a span piece's stretch of its source is no range, has a length its decoder cannot give, or names no source
+    document id; None when none of those.
+
+    :return: The rule it breaks, worded to follow ``text map piece <n>``.
+    """
+    assert piece.from_ is not None  # a span reads a stretch (_piece_kind)
+    (source_start, source_end), (start, end) = piece.from_, piece.at
+    read, shown = source_end - source_start, end - start
+    if not 0 <= source_start < source_end:
+        return (
+            f"reads its source from {source_start} to {source_end}, and a span reads [start, end) with 0 <= start < end"
+        )
+    if piece.decoder == "identity@1" and read != shown:
+        return (
+            f"reads {read} characters of its source through identity@1 for {shown} characters of text, and identity@1 "
+            "reads them one for one"
+        )
+    if piece.decoder == "json_string@1" and read < shown:
+        return (
+            f"reads {read} characters of its source through json_string@1 for {shown} characters of text, and a JSON "
+            "string's escapes only lengthen it"
+        )
+    return None if piece.document is None else _source_document_refusal(piece.document)
+
+
+def _piece_refusal(place: int, pieces: Sequence[TextMapPiece]) -> str | None:
+    """Why the piece at ``place`` in ``pieces`` cannot stand there, or None when it can.
+
+    :return: The rule it breaks, worded to follow ``text map piece <n>``.
+    """
+    piece = pieces[place]
+    kind = _piece_kind(piece)
+    if kind is None:
+        return (
+            "is not exactly one of a span (`from` and `decoder`, with an optional `document`), a literal (`literal`) "
+            "or a rule (`rule` and its `text`)"
+        )
+    if refusal := _place_refusal(place, pieces):
+        return refusal
+    if kind == "rule" and piece.rule is not None and not _RULE_LABEL.fullmatch(piece.rule):
+        return f"names its rule {piece.rule!r}, and a rule is labelled `<name>@<version>`, as `excerpt@1`"
+    return _span_refusal(piece) if kind == "span" else None
+
+
+class TextMap(CoreShapeModel):
+    """How an evidence document's text was made from its sources: the host's map from the text a candidate was shown
+    onto the documents it was cut, excerpted or rendered from (:attr:`EvidenceDocument.source`).
+
+    Stored as the host sent it, and read by nothing that grades: it is provenance alone, so a citation in the text can
+    be followed to a source by whoever holds the sources. 3tears checks what it can without them; whoever holds a
+    source checks each span against it through its decoder.
+    """
+
+    model_config = _CLAIM_RECORD
+
+    document: str = Field(
+        description="The default source document, which a span reads where it names no `document` of its own: `doc_` "
+        "and the SHA-256, in lowercase hex, of the source's text exactly as its UTF-8 encoding holds it (no "
+        "normalization, no trimming, no line-ending change). For a response body in UTF-8 with no byte-order mark, "
+        "kept as decoded, it equals the search fetch record's `body_sha256` behind `doc_`, which joins a map to the "
+        "fetch it read."
+    )
+    pieces: tuple[TextMapPiece, ...] = Field(
+        description="The pieces, in order, covering the text exactly: the first starts at 0, each starts where the one "
+        f"before it ends, and the last ends at the text's length. At most TEXT_MAP_PIECES ({TEXT_MAP_PIECES})."
+    )
+
+    @model_validator(mode="after")
+    def _pieces_in_order(self) -> Self:
+        """Refuse a map whose default document is no source document id, that holds no piece or more than
+        :data:`TEXT_MAP_PIECES`, or a piece that is none or several of the three kinds, empty, not where the piece
+        before it ends, a rule with a malformed label, or a span whose stretch is no range, whose length its decoder
+        cannot give, or whose document is no source document id; each piece named by its place in the map.
+
+        :raises ValueError: One of those.
+        """
+        if refusal := _source_document_refusal(self.document):
+            raise ValueError(f"a text map {refusal}")
+        if not self.pieces:
+            raise ValueError("a text map holds at least one piece, since it covers a text that is never empty")
+        if len(self.pieces) > TEXT_MAP_PIECES:
+            raise ValueError(
+                f"a text map holds {len(self.pieces)} pieces, and TEXT_MAP_PIECES allows {TEXT_MAP_PIECES}: piece "
+                f"{TEXT_MAP_PIECES} is past the cap"
+            )
+        for place in range(len(self.pieces)):
+            if refusal := _piece_refusal(place, self.pieces):
+                raise ValueError(f"text map piece {place} {refusal}")
+        return self
+
+
 class EvidenceDocument(CoreShapeModel):
     """One document a cell's claims may be checked against: case evidence, or one the candidate itself was given."""
 
@@ -6343,11 +6577,49 @@ class EvidenceDocument(CoreShapeModel):
         "cited on both sides, read unverifiable, so keep key facts to the values in force. Empty (left out) for a "
         "document that overrides none, and always for a `run` document.",
     )
+    source: TextMap | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The host's map from `text` onto the documents it was cut, excerpted or rendered from: a span of a "
+        "source read through a decoder, a literal the host wrote, or the text a rule of the host's wrote, piece by "
+        "piece. Checked against `text` when built: the pieces cover it exactly, in order, and every literal's and "
+        "rule's text is the text at its place. Provenance only, stored and returned as sent: no grade, fingerprint, "
+        "digest, identity or pooling key reads it, so adding or fixing one moves none. It counts toward the trace's "
+        "bytes like the text does (CLAIM_DOCUMENT_BYTES, CLAIM_TRACE_BYTES). None (left out): the host sent none.",
+    )
 
     @field_validator("text", mode="after")
     @classmethod
     def _text_not_blank(cls, text: str) -> str:
         return _not_blank(text, "an evidence document's text")
+
+    @model_validator(mode="after")
+    def _source_maps_the_text(self) -> Self:
+        """Refuse a text map whose pieces end short of the text or past it, or a literal or rule piece whose text is
+        not the text at its place; each piece named by its place in the map. The map checks the rest itself
+        (:class:`TextMap`).
+
+        :raises ValueError: One of those.
+        """
+        if self.source is None:
+            return self
+        pieces = self.source.pieces
+        if (ends := pieces[-1].at[1]) != len(self.text):
+            raise ValueError(
+                f"evidence document {self.id!r}'s text map ends at {ends} (piece {len(pieces) - 1}), and its text is "
+                f"{len(self.text)} characters long: the pieces cover the text exactly"
+            )
+        for place, piece in enumerate(pieces):
+            written = piece.literal if piece.literal is not None else piece.text
+            start, end = piece.at
+            if written is not None and written != self.text[start:end]:
+                kind = "literal" if piece.literal is not None else f"rule {piece.rule!r}"
+                raise ValueError(
+                    f"evidence document {self.id!r}'s text map piece {place} is a {kind} reading {written!r}, and the "
+                    f"text from {start} to {end} reads {self.text[start:end]!r}: a literal's or a rule's text is the "
+                    "text at its place, exactly"
+                )
+        return self
 
     @model_validator(mode="after")
     def _overrides_other_case_documents(self) -> Self:

@@ -790,7 +790,7 @@ def test_every_vocabulary_on_a_core_shape_is_open_or_listed_closed() -> None:
 
 
 def test_every_open_vocabulary_is_a_string_on_its_stored_fields() -> None:
-    """The thirteen open vocabularies are not ``Literal``s anywhere on a core shape, and each is named in the policy."""
+    """The fourteen open vocabularies are not ``Literal``s anywhere on a core shape, and each is named in the policy."""
     from threetears.evals.schema import versioning
 
     registries = {
@@ -807,6 +807,7 @@ def test_every_open_vocabulary_is_a_string_on_its_stored_fields() -> None:
         "FailedBecause": "FAILED_BECAUSE",
         "ExhaustedBecause": "EXHAUSTED_BECAUSE",
         "ClaimLoss": "CLAIM_LOSSES",
+        "TextDecoder": "TEXT_DECODERS",
     }
     import threetears.evals.schema as schema
 
