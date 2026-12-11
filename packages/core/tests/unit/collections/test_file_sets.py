@@ -38,9 +38,11 @@ from threetears.core.collections import file_set_files
 from threetears.core.collections.delta_files import DeltaFileUnreadableError
 from threetears.core.collections.file_set_files import (
     VersionOvertakenError,
+    chain_unfit,
     file_set_dir,
     file_set_time,
     read_live_merged,
+    table_definition,
     write_file_set_full_job,
     write_file_set_version_job,
 )
@@ -2200,6 +2202,126 @@ def test_an_entry_listed_before_the_definition_was_recorded_is_read_once_and_car
     with pytest.raises(file_set_files.FileSetRedefinedError):
         _no_change_version(root, narrower, 1)
     assert not (_files(root, narrower) / "d").exists()
+
+
+# -- a file's key is part of its definition (the owner's ruling: a key change is rebuilt whole as a column change is) ---
+
+#: the key a file's entry says its tables' key columns by (the listing's format, as a reader sees it)
+_KEYED = "keyed"
+_RACE_COUNTY = ("race_id", "county")
+
+
+def _keyed_spec(set_name: str, key: tuple[str, ...]) -> FileSetSpec:
+    """a set of ``counts`` alone keyed by ``key``, never rebuilt by merge within the test."""
+    table = FileSetTable(schema=_COUNTS, key=key, kind="newest")
+    return FileSetSpec(set_name=set_name, cut="TX", tables={"counts": table}, full_share=1e9)
+
+
+def _full_keyed(root: Path, spec: FileSetSpec) -> None:
+    as_the_pool(
+        write_file_set_full_job, str(root), spec.set_name, spec.cut, 0, file_set_time(_at(0)), spec.plans(), (), None
+    )
+
+
+def _strip_keyed(root: Path, spec: FileSetSpec) -> None:
+    """the cut's listing as a writer from before keys were recorded left it: its entries' columns, no key."""
+    live_path = _files(root, spec) / "live.json"
+    held = json.loads(live_path.read_bytes())
+    for entry in held["live"]["files"]:
+        entry.pop(_KEYED, None)
+    live_path.write_bytes(json.dumps(held, sort_keys=True).encode())
+
+
+@pytest.mark.parametrize(
+    ("written", "declared"),
+    [(_RACE_COUNTY, ("county", "race_id")), (("race_id",), _RACE_COUNTY), (_RACE_COUNTY, ("race_id",))],
+    ids=["reordered", "a key column gained", "a key column dropped"],
+)
+def test_a_version_under_another_key_is_refused_whole_and_the_old_files_stay_live(
+    root: Path, written: tuple[str, ...], declared: tuple[str, ...]
+) -> None:
+    """Flips if a table's key reordered, gained or dropped a column is taken as the same definition: its next version
+    would merge rows by another key over files written by the old one. Refused before anything is saved
+    (``FileSetRedefinedError``, which ``cut_updates`` answers ``Wrote.REDEFINED``), naming both keys, the old full
+    still live."""
+    before = _keyed_spec("rekeyed", written)
+    _full_keyed(root, before)
+    with pytest.raises(file_set_files.FileSetRedefinedError) as refused:
+        _no_change_version(root, _keyed_spec("rekeyed", declared), 1)
+    assert f"keyed by {list(written)}, declared keyed by {list(declared)}" in str(refused.value), refused.value
+    assert not (_files(root, before) / "d").exists()
+    assert _live_json(root, before)["version"] == "0"
+
+
+def test_an_unchanged_key_fits_and_each_entry_records_its_key(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Flips if a version under the key its chain was written by is refused or reads a listed file, or if the entries
+    a write lists stop saying the key they were written by: zero rewrites for an unchanged definition."""
+    spec = _keyed_spec("keyed-unchanged", _RACE_COUNTY)
+    _full_keyed(root, spec)
+    opened = _opens(monkeypatch)
+    for version in (1, 2, 3):
+        record = _no_change_version(root, spec, version)
+        assert record["version"] == str(version)
+        # each entry says the key of every table it holds (a full: counts; a version of no change: none)
+        assert all(
+            entry[_KEYED] == dict.fromkeys(entry[_DEFINED], list(_RACE_COUNTY)) for entry in record["live"]["files"]
+        ), record
+        assert record["live"]["files"][0][_KEYED] == {"counts": list(_RACE_COUNTY)}
+    assert opened == [], f"a version under an unchanged key read listed files: {opened}"
+
+
+@pytest.mark.parametrize("declared", [_RACE_COUNTY, ("county", "race_id")], ids=["same key", "another key"])
+def test_an_entry_listed_before_keys_were_recorded_fits_on_the_key(
+    root: Path, monkeypatch: pytest.MonkeyPatch, declared: tuple[str, ...]
+) -> None:
+    """Flips if an entry whose columns are recorded but not its key (a writer from before keys were recorded) is read
+    as redefined because the format grew: at the deploy every cut of every set would be rewritten whole at once. It
+    fits on the key, whatever key is declared now (its key is unknown, and a stream does not say it), no listed file is
+    read to find out, and its columns are still compared."""
+    spec = _keyed_spec("keyed-legacy", _RACE_COUNTY)
+    _full_keyed(root, spec)
+    _strip_keyed(root, spec)
+    opened = _opens(monkeypatch)
+    record = _no_change_version(root, _keyed_spec("keyed-legacy", declared), 1)
+    assert record["version"] == "1" and opened == [], opened
+    # the same older entry under narrower columns is still refused: only the key is taken on trust
+    narrower = FileSetSpec(
+        set_name="keyed-legacy",
+        cut="TX",
+        tables={"counts": FileSetTable(schema=_COUNTS_BEFORE, key=_RACE_COUNTY, kind="newest")},
+        full_share=1e9,
+    )
+    _strip_keyed(root, spec)
+    with pytest.raises(file_set_files.FileSetRedefinedError):
+        _no_change_version(root, narrower, 2)
+
+
+def test_chain_unfit_says_every_misfit_from_the_entries_alone() -> None:
+    """Flips if the public compare a consumer finds its cuts to rewrite by differs from the writer's: columns, key and
+    its order where recorded, a table the full lacks; an entry that records less fits on what it does not say."""
+    declared = {"counts": table_definition(_COUNTS, _RACE_COUNTY)}
+    digest = declared["counts"].digest
+    full = {
+        "name": "full/0-0.arrow",
+        "kind": "full",
+        _DEFINED: {"counts": digest},
+        _KEYED: {"counts": list(_RACE_COUNTY)},
+    }
+    assert chain_unfit([full], declared) == ()
+    assert chain_unfit([{**full, _KEYED: {"counts": ["county", "race_id"]}}], declared) == (
+        "full/0-0.arrow: counts was written keyed by ['county', 'race_id'], declared keyed by ['race_id', 'county']",
+    )
+    assert chain_unfit([{k: v for k, v in full.items() if k != _KEYED}], declared) == (), "old format read as redefined"
+    assert chain_unfit([{"name": "full/0-0.arrow", "kind": "full"}], declared) == ()
+    narrower = {"counts": table_definition(_COUNTS_BEFORE, _RACE_COUNTY)}
+    assert chain_unfit([full], narrower) == ("full/0-0.arrow: counts was written with other columns",)
+    gained = {**declared, "snaps": table_definition(_SNAPS, ("race_id", "ts"))}
+    assert chain_unfit([full], gained) == ("full/0-0.arrow: holds no snaps",)
+    delta = {"name": "d/1-1.arrow", "kind": "d", _DEFINED: {"counts": digest}, _KEYED: {"counts": ["race_id"]}}
+    assert chain_unfit([full, delta], gained) == (
+        "full/0-0.arrow: holds no snaps",
+        "d/1-1.arrow: counts was written keyed by ['race_id'], declared keyed by ['race_id', 'county']",
+    )
 
 
 # -- a full at a version already listed is that full, or refused (the owner's ruling, 2026-12-10) ----------------------

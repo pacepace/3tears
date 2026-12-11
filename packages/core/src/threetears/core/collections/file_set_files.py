@@ -154,9 +154,12 @@ it: no record holds it, and a record read back has none.
 columns onto the old full, and each full rebuilt by merge read the whole old full and failed its cast, 252 cuts in
 one pass, each leaving its saved delta unlisted). Each file's entry carries the definition it was written under,
 :data:`_DEFINED_KEY`: per table it holds, a 16-hex digest of its declared columns' names and types
-(:func:`_columns_digest`); a full lists every table the set declared. A version's write compares the declared
-definition with the live chain's entries, in the ``live.json`` it read already (:func:`_fitted`): a table declared
-with other columns than a file holds, or one the full does not hold, refuses the version before any file is saved
+(:func:`_columns_digest`), and :data:`_KEYED_KEY`: per table, its key columns in order (the owner's ruling: a
+change to a file's key is a definition change too, rebuilt whole as a column change is); a full lists every table the
+set declared. A version's write compares the declared definition with the live chain's entries, in the ``live.json``
+it read already (:func:`_fitted`, through :func:`chain_unfit`, the one compare, public so a consumer finds the cuts to
+rewrite from the listing it holds by the writer's own rule): a table declared with other columns than a file holds,
+or keyed by other columns or in another order, or one the full does not hold, refuses the version before any file is saved
 (:class:`FileSetRedefinedError`); the live files stay served, stale, until the caller writes the cut's full at a
 version above the live one, which records the new definition. Nothing compares at a read, nothing is timed or polled,
 and the cost for an unchanged definition is a compare of a few digests a listed file (no file opened). An entry
@@ -188,7 +191,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 
 from threetears.core.collections.delta_files import DeltaFileUnreadableError
 from threetears.core.shared_arrow import HandedTables, SegmentTables
@@ -220,8 +223,11 @@ __all__ = [
     "LentRows",
     "MergeKind",
     "PositionPairs",
+    "TableDefinition",
     "TablePlan",
+    "VersionListedOtherwiseError",
     "VersionOvertakenError",
+    "chain_unfit",
     "file_set_dir",
     "file_set_gzip_path",
     "file_set_time",
@@ -234,6 +240,7 @@ __all__ = [
     "read_record_at",
     "read_version_record",
     "remove_cut",
+    "table_definition",
     "write_file_set_first_job",
     "write_file_set_full_job",
     "write_file_set_version_job",
@@ -271,6 +278,12 @@ _REACHED_KEY: Final = "reached"
 #: columns, names and types in order (:func:`_columns_digest`), for every table the file holds (a full: every table
 #: the set declared; a delta or bundle: the tables it changes). The module's "A file's definition, recorded"
 _DEFINED_KEY: Final = "defined"
+#: the key a file's entry carries its tables' key columns under, in order: table -> ``[column, ...]``, for the tables
+#: :data:`_DEFINED_KEY` names. A field of its own, not folded into the columns' digest: WHY (the owner's ruling, a key
+#: change is a definition change): an entry written before keys were recorded has the digest alone, and a digest that
+#: took the key in would read every such entry as redefined, a rewrite of every cut of every set at the deploy. Absent,
+#: the entry fits on the key (:func:`chain_unfit`)
+_KEYED_KEY: Final = "keyed"
 #: hex characters of a table's columns digest kept: 64 bits. Why: it tells one definition from the next of the same
 #: table, never from an adversary's, so a collision needs two declarations of one table 2**32 deploys apart; at about
 #: 30 bytes a table an entry it keeps ``live.json`` (every reader's fetch) small: a 10-table full adds about 300 bytes
@@ -1456,9 +1469,10 @@ def _same_full(
         # a version's changes always write their delta first, a full rebuilt by merge after it: a record with any
         # entry but its full is a version's, never this full job's, whatever full it carries
         why = "the version listed was written by a version's changes, not a full"
-    elif _DEFINED_KEY in fulls[0] and any(
-        fulls[0][_DEFINED_KEY].get(name) != rule.digest for name, rule in rules.items()
+    elif _DEFINED_KEY in fulls[0] and chain_unfit(
+        fulls, {name: TableDefinition(rule.digest, rule.key) for name, rule in rules.items()}
     ):
+        # the one compare the next version's write makes (columns, key where recorded, a table the full lacks)
         why = "the listed full was written under another definition"
     if why is not None:
         held = _read_json(directory / _LIVE)
@@ -1554,9 +1568,84 @@ def _merged_full(
 
 def _defined(entry: dict[str, Any], rules: Mapping[str, Any], tables: Iterable[str]) -> dict[str, Any]:
     """``entry`` (a file just saved) with the definition it was written under: each of ``tables``' declared columns'
-    digest (:data:`_DEFINED_KEY`), in the same JSON the entry is listed in."""
-    entry[_DEFINED_KEY] = {name: rules[name].digest for name in sorted(tables)}
+    digest (:data:`_DEFINED_KEY`) and key columns in order (:data:`_KEYED_KEY`), in the same JSON the entry is listed
+    in."""
+    names = sorted(tables)
+    entry[_DEFINED_KEY] = {name: rules[name].digest for name in names}
+    entry[_KEYED_KEY] = {name: list(rules[name].key) for name in names}
     return entry
+
+
+class TableDefinition(NamedTuple):
+    """one table's definition as a file's entry records it and :func:`chain_unfit` compares it: its columns' digest
+    and its key columns in order. Made by :func:`table_definition`.
+
+    :ivar digest: the columns' digest, names and types in order (16 hex characters)
+    :ivar key: the key columns, in order
+    """
+
+    digest: str
+    key: tuple[str, ...]
+
+
+def table_definition(schema: Any, key: Sequence[str]) -> TableDefinition:
+    """a declared table's definition, as the writer records it on each file it lists: for a consumer comparing its own
+    declared tables with a cut's listing (:func:`chain_unfit`) by the very bytes the writer writes. Memory only, a few
+    microseconds a table (a hash of its column names and types); no pyarrow imported by it, the schema only iterated,
+    so a serving process may call it.
+
+    :param schema: the table's declared columns
+    :ptype schema: pyarrow.Schema
+    :param key: the table's key columns, in order
+    :ptype key: Sequence[str]
+    :return: the definition
+    :rtype: TableDefinition
+    """
+    return TableDefinition(digest=_columns_digest(schema), key=tuple(key))
+
+
+def chain_unfit(files: Sequence[Mapping[str, Any]], declared: Mapping[str, TableDefinition]) -> tuple[str, ...]:
+    """every way a cut's listed files do not fit the tables ``declared`` now, as the writer refuses the cut's next
+    version for (``FileSetRedefinedError``, ``cut_updates.Wrote.REDEFINED``): a table a file holds that is declared
+    with other columns, or keyed by other columns or in another order; for the full, a table declared that it does
+    not hold. A table a file holds and ``declared`` leaves out does not unfit it (a narrower spec writes deltas of the
+    tables it declares). Empty when every file fits. Memory only: the entries are the ``live.json`` the caller holds
+    (``live["files"]``), no file opened.
+
+    **An entry that says less fits on what it does not say** (the owner's ruling: a format that grew must never read as
+    a definition changed, or every cut of every set would be rewritten at the deploy). An entry with no recorded
+    definition (:data:`_DEFINED_KEY`; listed by a writer before it, and a first view) fits here; the writer itself
+    reads such an entry's columns once from its streams (:func:`_fitted`). An entry with its columns recorded but no
+    key (:data:`_KEYED_KEY`; listed by a writer before keys were recorded) fits on the key: its columns are still
+    compared, and its key is learned when the cut's next file is written whole.
+
+    :param files: the cut's live chain's entries, oldest first
+    :ptype files: Sequence[Mapping[str, Any]]
+    :param declared: table -> its definition now (:func:`table_definition`)
+    :ptype declared: Mapping[str, TableDefinition]
+    :return: each misfit, ``<file>: <table> ...``, in chain order
+    :rtype: tuple[str, ...]
+    """
+    unfit: list[str] = []
+    for entry in files:
+        defined = entry.get(_DEFINED_KEY)
+        if defined is None:
+            continue
+        keyed = entry.get(_KEYED_KEY) or {}
+        name = entry["name"]
+        unfit += [
+            f"{name}: {table} was written with other columns"
+            for table, digest in sorted(defined.items())
+            if table in declared and digest != declared[table].digest
+        ]
+        unfit += [
+            f"{name}: {table} was written keyed by {list(keys)}, declared keyed by {list(declared[table].key)}"
+            for table, keys in sorted(keyed.items())
+            if table in declared and tuple(keys) != declared[table].key
+        ]
+        if entry["kind"] == "full":
+            unfit += [f"{name}: holds no {table}" for table in sorted(declared) if table not in defined]
+    return tuple(unfit)
 
 
 def _streams_defined(path: Path) -> dict[str, str]:
@@ -1581,28 +1670,21 @@ def _fitted(
     (no :data:`_DEFINED_KEY`; a writer from before it, or an older pod in a rollout) is read once, from its own
     streams' schemas (:func:`_streams_defined`), and the chain this version lists carries the answer, so no writer
     after reads it again. Why read and not "unknown means rebuild": at the upgrade every cut's chain is such, and a
-    rebuild of each would be a full write of every cut of every set for no change of definition. Blocking.
+    rebuild of each would be a full write of every cut of every set for no change of definition. A file's key is
+    compared only where its entry records one (:data:`_KEYED_KEY`): a stream does not say its key, and an entry from
+    before keys were recorded fits on the key (:func:`chain_unfit`). Blocking.
 
     :return: the chain, each entry a new mapping, and the reasons it does not fit (``<name>: ...``)
     :rtype: tuple[list[dict[str, Any]], tuple[str, ...]]
     """
     chain: list[dict[str, Any]] = []
-    unfit: list[str] = []
     for listed in files:
         entry = dict(listed)
-        defined = entry.get(_DEFINED_KEY)
-        if defined is None:
-            defined = _streams_defined(directory / entry["name"])
-            entry[_DEFINED_KEY] = defined
-        unfit += [
-            f"{entry['name']}: {name} was written with other columns"
-            for name, digest in sorted(defined.items())
-            if name in rules and digest != rules[name].digest
-        ]
-        if entry["kind"] == "full":
-            unfit += [f"{entry['name']}: holds no {name}" for name in sorted(rules) if name not in defined]
+        if entry.get(_DEFINED_KEY) is None:
+            entry[_DEFINED_KEY] = _streams_defined(directory / entry["name"])
         chain.append(entry)
-    return chain, tuple(unfit)
+    declared = {name: TableDefinition(rule.digest, rule.key) for name, rule in rules.items()}
+    return chain, chain_unfit(chain, declared)
 
 
 def write_file_set_version_job(

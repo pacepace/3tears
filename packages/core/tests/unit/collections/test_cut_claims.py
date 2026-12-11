@@ -23,7 +23,7 @@ import asyncio
 import io
 import os
 import pickle
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,7 +33,13 @@ import pyarrow as pa
 import pytest
 from prometheus_client import REGISTRY
 from threetears.core.collections.delta_list import DeltaListPosition, PositionTextError, listed_at
-from threetears.core.collections.file_set_files import file_set_dir, read_live_positions
+from threetears.core.collections.file_set_files import (
+    VersionListedOtherwiseError,
+    chain_unfit,
+    file_set_dir,
+    read_live_positions,
+    table_definition,
+)
 from threetears.core.collections.file_sets import (
     FileSetPositions,
     FileSetSpec,
@@ -682,3 +688,204 @@ async def test_a_second_replica_finding_another_version_listed_still_fails(tmp_p
     assert second.outcome is Outcome.FAILED
     assert isinstance(second.error, AdvanceNotListedError), second.error
     assert second.error.listed == {"counts": "i:6"}
+
+
+# -- a cut asked to be rewritten whole (the module's section of that name) ---------------------------------------------
+
+#: the counts table as a later deploy declares it: a column more, so a cut's files written before are of another
+#: definition
+_COUNTS_WIDER = pa.schema([*_COUNTS, pa.field("note", pa.string())])
+_WIDER = {"counts": FileSetTable(schema=_COUNTS_WIDER, key=("item_id", "part"), kind="newest")}
+
+
+def _wider_spec(cut: CutKey) -> FileSetSpec:
+    return FileSetSpec(set_name=cut.set_name, cut=cut.cut, tables=_WIDER, full_share=1e9)
+
+
+def _wider_counts(version: int) -> pa.Table:
+    narrow = _counts(version)
+    return narrow.append_column("note", pa.array([None] * narrow.num_rows, pa.string())).cast(_COUNTS_WIDER)
+
+
+def _rewriter(
+    writer: FileSetWriter,
+    ran: list[CutKey],
+    *,
+    at_standing: bool = False,
+    spec: Callable[[CutKey], FileSetSpec] = _wider_spec,
+) -> Callable[[CutKey, CutStanding], Awaitable[ListedAt]]:
+    """an advance that writes the cut's full whole at its copy's position, under ``spec``'s definition: at the version
+    above the listed one, or (``at_standing``) at the listed one itself, as a writer that took the listed version for
+    its own would."""
+
+    async def advance(cut: CutKey, standing: CutStanding) -> ListedAt:
+        ran.append(cut)
+        assert isinstance(standing, Recorded)
+        live = await writer.live(cut.set_name, cut.cut)
+        assert live is not None
+        version = int(live["version"]) + (0 if at_standing else 1)
+        rows = {"counts": _wider_counts(version) if spec is _wider_spec else _counts(version)}
+        await writer.write_full(
+            spec(cut), version, rows, data_time=_T0 + timedelta(minutes=version), reached=standing.reached
+        )
+        return ListedAt(reached=standing.reached, version=version)
+
+    return advance
+
+
+def _claims_over(writer: FileSetWriter, bucket: FakeKvBucket) -> CutClaims:
+    return CutClaims(
+        KVLease(None, bucket=cast(KvBucketLike, bucket), pod_id="pod-a", expire_entries=True), listing=writer
+    )
+
+
+@in_virtual_time
+async def test_a_current_cut_named_to_rewrite_is_written_whole_once_and_said_advanced(tmp_path: Path) -> None:
+    """Flips if a cut asked to be rewritten whole whose listing already reaches the copy's position is answered
+    current with its old-definition files kept (the gap: its files stood until its next data move), is written more
+    than once, or if a current cut not named runs the work: the named one is written whole once at the next version,
+    under the new definition, and said advanced; the other is current, its callback never run."""
+    async with _volume(tmp_path) as volume:
+        for name in ("TX", "GA"):
+            await volume.list_at(_cut(name), {"items": "i:3"}, {"items": "i:5"})
+        writer, ran = volume.writer(), list[CutKey]()
+        claims = _claims_over(writer, await _bucket())
+        wanted = {"items": "i:5"}
+        rewritten, current = await claims.advance_behind(
+            [(_cut("TX"), wanted), (_cut("GA"), wanted)],
+            concurrency=2,
+            advance=_rewriter(writer, ran),
+            rewrite=frozenset({_cut("TX")}),
+        )
+        live = await writer.live(_SET, "TX")
+        untouched = await writer.live(_SET, "GA")
+    assert ran == [_cut("TX")], "the work ran for a cut not named, or more than once"
+    assert rewritten.outcome is Outcome.ADVANCED, rewritten.error
+    assert rewritten.version == 2 and rewritten.reached == wanted
+    assert current.outcome is Outcome.CURRENT and current.version == 1
+    assert live is not None and [entry["kind"] for entry in live["files"]] == ["full"], "not rewritten whole"
+    wider = {"counts": table_definition(_COUNTS_WIDER, ("item_id", "part"))}
+    assert chain_unfit(live["files"], wider) == (), "not rewritten under the new definition"
+    assert untouched is not None and chain_unfit(untouched["files"], wider), "the cut not named was rewritten"
+    assert volume.positions(_cut("TX")) == FileSetPositions(reached=wanted)
+
+
+@in_virtual_time
+async def test_a_rewrite_written_at_the_listed_version_with_other_contents_is_refused(tmp_path: Path) -> None:
+    """Flips if a rewrite at the version already listed, under another definition, is taken as written: the writer
+    refuses it (``VersionListedOtherwiseError``), the claim fails with that error, and the old files stand."""
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("PA"), {"items": "i:3"})
+        writer, ran = volume.writer(), list[CutKey]()
+        (refused,) = await _claims_over(writer, await _bucket()).advance_behind(
+            [(_cut("PA"), {"items": "i:3"})],
+            concurrency=1,
+            advance=_rewriter(writer, ran, at_standing=True),
+            rewrite=frozenset({_cut("PA")}),
+        )
+        live = await writer.live(_SET, "PA")
+    assert ran == [_cut("PA")]
+    assert refused.outcome is Outcome.FAILED and isinstance(refused.error, VersionListedOtherwiseError), refused.error
+    assert live is not None and int(live["version"]) == 0
+    narrow = {"counts": table_definition(_COUNTS, ("item_id", "part"))}
+    assert chain_unfit(live["files"], narrow) == (), "the old files did not stand"
+
+
+@in_virtual_time
+async def test_a_rewrite_that_leaves_the_listed_version_where_it_was_fails_never_advanced(tmp_path: Path) -> None:
+    """Flips if a rewrite whose listing, read again, names the version it was found at is said advanced: at the
+    standing positions the listing reaches the answer whether anything was written or not (here the writer answers the
+    listed full, same definition, found), so only a version above the one found is a rewrite."""
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("NV"), {"items": "i:3"})
+        writer, ran = volume.writer(), list[CutKey]()
+        (failed,) = await _claims_over(writer, await _bucket()).advance_behind(
+            [(_cut("NV"), {"items": "i:3"})],
+            concurrency=1,
+            advance=_rewriter(writer, ran, at_standing=True, spec=_spec),
+            rewrite=frozenset({_cut("NV")}),
+        )
+    assert failed.outcome is Outcome.FAILED
+    assert isinstance(failed.error, AdvanceNotListedError), failed.error
+    assert (failed.error.rewritten_from, failed.error.version) == (0, 0)
+    assert "none above it" in str(failed.error)
+    back = pickle.loads(pickle.dumps(failed.error))
+    assert type(back) is AdvanceNotListedError and (back.rewritten_from, back.version) == (0, 0)
+
+
+async def test_a_cut_to_rewrite_that_the_pass_is_not_given_is_refused(tmp_path: Path) -> None:
+    async with _volume(tmp_path) as volume:
+        claims = _claims_over(volume.writer(), await _bucket())
+
+        async def never(cut: CutKey, standing: CutStanding) -> None:
+            raise AssertionError("no cut should be worked")
+
+        with pytest.raises(ValueError, match=r"items/2026-autumn/counts/OH"):
+            await claims.advance_behind(
+                [(_cut("PA"), {"items": "i:1"})], concurrency=1, advance=never, rewrite=frozenset({_cut("OH")})
+            )
+
+
+class _CountedListing:
+    """a listing of many current cuts held in memory, each at version 1 reaching ``i:5``, counting its reads by cut;
+    a cut's "rewrite" raises its version. Stands in for the writer where only the claim's reads are counted."""
+
+    def __init__(self, cuts: Sequence[CutKey]) -> None:
+        self.versions = {cut.cut: 1 for cut in cuts}
+        self.reads: dict[str, int] = {}
+
+    async def live_positions(self, set_name: str, cut: str) -> FileSetPositions | None:
+        self.reads[cut] = self.reads.get(cut, 0) + 1
+        return FileSetPositions(reached={"items": "i:5"}, version=self.versions[cut])
+
+
+class _CountedBucket:
+    """the leases bucket, counting every call made to it."""
+
+    def __init__(self, bucket: FakeKvBucket) -> None:
+        self._bucket = bucket
+        self.calls = 0
+
+    def __getattr__(self, name: str) -> Any:
+        found = getattr(self._bucket, name)
+        if not callable(found):
+            return found
+
+        async def call(*args: Any, **kwargs: Any) -> Any:
+            self.calls += 1
+            return await found(*args, **kwargs)
+
+        return call
+
+
+@in_virtual_time
+async def test_fifty_one_current_cuts_with_two_to_rewrite_cost_two_cuts_of_work_and_reads(tmp_path: Path) -> None:
+    """Flips if asking for two cuts whole costs more than those two: the same 51 claims (one lease, one listing read
+    each), plus for each of the two its work and the one read after it. No cut not named reads, claims or works more
+    than in a pass that names none."""
+    cuts = [_cut(f"C{n:02d}") for n in range(51)]
+    named = frozenset(cuts[7:9])
+    listing = _CountedListing(cuts)
+    bucket = _CountedBucket(await _bucket())
+    claims = CutClaims(
+        KVLease(None, bucket=cast(KvBucketLike, bucket), pod_id="pod-a", expire_entries=True),
+        listing=cast(FileSetWriter, listing),
+    )
+    ran: list[CutKey] = []
+
+    async def rewrite(cut: CutKey, standing: CutStanding) -> ListedAt:
+        ran.append(cut)
+        listing.versions[cut.cut] += 1
+        return ListedAt(reached={"items": "i:5"}, version=listing.versions[cut.cut])
+
+    behind = [(cut, {"items": "i:5"}) for cut in cuts]
+    plain = await claims.advance_behind(behind, concurrency=4, advance=rewrite)
+    plain_reads, plain_calls = dict(listing.reads), bucket.calls
+    listing.reads, bucket.calls = {}, 0
+    asked = await claims.advance_behind(behind, concurrency=4, advance=rewrite, rewrite=named)
+    assert {outcome.outcome for outcome in plain} == {Outcome.CURRENT} and plain_reads == {c.cut: 1 for c in cuts}
+    assert ran == sorted(named, key=lambda cut: cut.cut), "the work ran for a cut not named, or more than once"
+    assert [o.cut for o in asked if o.outcome is Outcome.ADVANCED] == sorted(named, key=lambda cut: cut.cut)
+    assert {o.outcome for o in asked if o.cut not in named} == {Outcome.CURRENT}
+    assert listing.reads == {c.cut: 2 if c in named else 1 for c in cuts}, "reads beyond the two named cuts' one each"
+    assert bucket.calls == plain_calls, "the lease was used more than one claim a cut"

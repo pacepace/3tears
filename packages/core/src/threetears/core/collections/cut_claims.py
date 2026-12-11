@@ -26,6 +26,20 @@ any current claim's is. A listing of that version behind either, or of another v
 before (:class:`AdvanceNotListedError`); so is any listing that differs from a bare-position answer, which names no
 version.
 
+**A cut asked to be rewritten whole** (``claim(..., rewrite=True)``, ``advance_behind(..., rewrite=)``; the owner's
+ruling: a file whose page definition changed is rebuilt whole, never patched, the old file served until the new one is
+whole, once a change and never a viewer). A consumer that finds a cut's files written under another definition than
+its own now (columns or key: ``file_set_files.chain_unfit``, from the ``live.json`` it holds) names it; when the cut's data has not moved, its listing already reaches the position asked, and the claim would answer it
+:attr:`Outcome.CURRENT` without running the work, so the old files would stand until the cut's next data move. For a
+cut named so the claim runs ``advance`` even when the listing reaches ``wanted``, under the same one lease and the
+same one read of the listing, and holds the answer to one rule more: the listing, read again, must name a version
+above the one the claim found. A rewrite at the standing positions (the copy has not moved) is :attr:`Outcome.
+ADVANCED` once the listing names the new version at them. A rewrite that leaves the listed version where it was (the
+writer found that version's own full and wrote nothing, or the advance wrote nothing and answered anyway) is
+:attr:`Outcome.FAILED`, :class:`AdvanceNotListedError` saying so, never an advance; and the writer itself refuses a
+full at the listed version with other contents (``file_set_files.VersionListedOtherwiseError``), which fails the
+claim with that error. A cut not named is claimed exactly as before: no read, no rule and no work of this added.
+
 **A lost lease cancels the work.** The lease reports its loss (another pod took the key, or the renewals failed past
 the TTL); the work is cancelled at once and the outcome says so. What the callback had not listed stays unlisted: the
 3tears file-set writer lists a version only as its last step, and atomically (``file_set_files``: each file and the
@@ -255,7 +269,8 @@ def standing_of(positions: FileSetPositions | None) -> CutStanding:
 class Outcome(StrEnum):
     """what one claim of a cut came to."""
 
-    #: this pod held the cut and the callback listed its next file
+    #: this pod held the cut and the callback listed its next file; for a cut asked to be rewritten whole, at a version
+    #: above the one it stood at (the module's "A cut asked to be rewritten whole")
     ADVANCED = "advanced"
     #: this pod held the cut and its listing already reached the position asked: nothing done. Also a cut taken over:
     #: the advance wrote a version (:class:`ListedAt`) and found it listed by another replica, at or past this pod's
@@ -316,16 +331,39 @@ class AdvanceNotListedError(PicklesWhole, RuntimeError):
     :ptype answered: CutPosition
     :param listed: the position the listing reaches, or None when it records none (no file)
     :ptype listed: CutPosition | None
+    :param rewritten_from: for a cut asked to be rewritten whole, the version its listing named when claimed: the
+        listing, read again, names none above it (the module's "A cut asked to be rewritten whole"); None otherwise
+    :ptype rewritten_from: int | None
+    :param version: with ``rewritten_from``, the version the listing names when read again (None: no file)
+    :ptype version: int | None
     """
 
-    def __init__(self, cut: CutKey, answered: CutPosition, listed: CutPosition | None) -> None:
-        super().__init__(
+    def __init__(
+        self,
+        cut: CutKey,
+        answered: CutPosition,
+        listed: CutPosition | None,
+        *,
+        rewritten_from: int | None = None,
+        version: int | None = None,
+    ) -> None:
+        said = (
             f"file set {cut.set_name}/{cut.cut}: the advance answered {dict(answered)}, the listing reaches "
             f"{None if listed is None else dict(listed)}"
         )
+        if rewritten_from is not None:
+            said += (
+                f"; asked to be rewritten whole from version {rewritten_from}, the listing names version {version}, "
+                "none above it: nothing was rewritten, its files stand as they were"
+            )
+        super().__init__(said)
         self.cut = cut
-        self.answered = answered
-        self.listed = listed
+        # held as plain dicts: a claim's positions are read-only snapshots (``frozen``, a mappingproxy), which do not
+        # pickle, and this error must cross a process whole (``PicklesWhole``)
+        self.answered = dict(answered)
+        self.listed = None if listed is None else dict(listed)
+        self.rewritten_from = rewritten_from
+        self.version = version
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,7 +598,7 @@ class CutClaims:
         """
         return await self._listing.live(cut.set_name, cut.cut, with_times=with_times)
 
-    async def claim(self, cut: CutKey, wanted: CutPosition, *, advance: Advance) -> CutOutcome:
+    async def claim(self, cut: CutKey, wanted: CutPosition, *, advance: Advance, rewrite: bool = False) -> CutOutcome:
         """claim ``cut`` and, held, bring its files to ``wanted`` through ``advance``; skip it when another pod holds
         it.
 
@@ -569,8 +607,12 @@ class CutClaims:
         :param wanted: the position this pod's copy holds, which the cut's files should reach
         :ptype wanted: CutPosition
         :param advance: makes and lists the cut's next file, run only when this pod holds the cut and its listing is
-            behind ``wanted`` (:data:`Advance`); this call's alone, so the caller's pass owns the work
+            behind ``wanted`` (:data:`Advance`), or ``rewrite``; this call's alone, so the caller's pass owns the work
         :ptype advance: Advance
+        :param rewrite: the cut is to be rewritten whole: ``advance`` runs even when the listing reaches ``wanted``,
+            and the listing must then name a version above the one found (the module's "A cut asked to be rewritten
+            whole")
+        :ptype rewrite: bool
         :return: what it came to; a skip (:attr:`Outcome.HELD_ELSEWHERE`) carries ``wanted``
         :rtype: CutOutcome
         """
@@ -592,18 +634,26 @@ class CutClaims:
         outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE, wanted=frozen(wanted))
         if held is not None:
             async with held:
-                outcome = await self._under_lease(held, cut, wanted, advance, extra)
+                outcome = await self._under_lease(held, cut, wanted, advance, extra, rewrite)
         _CLAIMS.labels(outcome=outcome.outcome.value).inc()
         for hook in self._outcome_hooks:
             hook(outcome)
         return outcome
 
     async def _under_lease(
-        self, held: HeldLease, cut: CutKey, wanted: CutPosition, advance: Advance, extra: Mapping[str, str]
+        self,
+        held: HeldLease,
+        cut: CutKey,
+        wanted: CutPosition,
+        advance: Advance,
+        extra: Mapping[str, str],
+        rewrite: bool,
     ) -> CutOutcome:
         """the held work raced against the lease's loss: the work's outcome, :attr:`Outcome.LOST` when the lease went
         first (the work cancelled), :attr:`Outcome.FAILED` when the work raised."""
-        work = asyncio.create_task(self._held_work(cut, wanted, advance), name=f"reader-cut:{cut.set_name}/{cut.cut}")
+        work = asyncio.create_task(
+            self._held_work(cut, wanted, advance, rewrite), name=f"reader-cut:{cut.set_name}/{cut.cut}"
+        )
         lost = asyncio.create_task(held.until_lost())
         try:
             await asyncio.wait({work, lost}, return_when=asyncio.FIRST_COMPLETED)
@@ -638,15 +688,25 @@ class CutClaims:
                 outcome = CutOutcome(cut, Outcome.FAILED, error=error, failed_by=failed_by)
         return outcome
 
-    async def _held_work(self, cut: CutKey, wanted: CutPosition, advance: Advance) -> CutOutcome:
+    async def _held_work(self, cut: CutKey, wanted: CutPosition, advance: Advance, rewrite: bool) -> CutOutcome:
         """the work under the lease: where the cut stands read again, then the callback unless the listing already
-        reaches ``wanted``, then the listing read once more to hold the callback to its answer.
+        reaches ``wanted`` (for a cut to ``rewrite``, whether it reaches or not), then the listing read once more to
+        hold the callback to its answer.
 
         :raises ListingWithoutPositionsError: when the cut's listing records no position
         """
         standing, version = await self._read_listing(cut)
         outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing, version=version)
-        if not reaches(standing, wanted):
+        if rewrite:
+            # the one read above is the claim's own; a rewrite adds the work and the read after it, never a read
+            # before it (the module's "A cut asked to be rewritten whole")
+            if reaches(standing, wanted):
+                log.info(
+                    "file-set cut: asked to be rewritten whole, its listing reaching the position asked",
+                    extra={"extra_data": {"set": cut.set_name, "cut": cut.cut, "version": version}},
+                )
+            outcome = await self._advanced(cut, standing, wanted, advance, rewritten_from=version)
+        elif not reaches(standing, wanted):
             outcome = await self._advanced(cut, standing, wanted, advance)
         await self._announced(outcome)
         return outcome
@@ -679,9 +739,18 @@ class CutClaims:
                 extra={"set": outcome.cut.set_name, "cut": outcome.cut.cut, "version": outcome.version},
             )
 
-    async def _advanced(self, cut: CutKey, standing: CutStanding, wanted: CutPosition, advance: Advance) -> CutOutcome:
+    async def _advanced(
+        self,
+        cut: CutKey,
+        standing: CutStanding,
+        wanted: CutPosition,
+        advance: Advance,
+        *,
+        rewritten_from: int | None = None,
+    ) -> CutOutcome:
         """the callback run from ``standing``, then the listing read once more to hold it to its answer; an answer of
-        None (nothing listed) is :attr:`Outcome.UNCHANGED`, the listing not read again.
+        None (nothing listed) is :attr:`Outcome.UNCHANGED`, the listing not read again. ``rewritten_from``: the version
+        a cut asked to be rewritten whole was found at, which the listing must then be above.
 
         :raises ListingWithoutPositionsError: when the cut's listing then records no position
         """
@@ -698,25 +767,58 @@ class CutClaims:
             raise CutFailure(FailedBy.CUT_WORK, exc) from exc
         outcome = CutOutcome(cut, Outcome.UNCHANGED, standing=standing)
         if isinstance(answer, ListedAt):
-            outcome = await self._held_to(cut, standing, wanted, answer.reached, answer.version)
+            outcome = await self._held_to(
+                cut, standing, wanted, answer.reached, answer.version, rewritten_from=rewritten_from
+            )
         elif answer is not None:
-            outcome = await self._held_to(cut, standing, wanted, answer, None)
+            outcome = await self._held_to(cut, standing, wanted, answer, None, rewritten_from=rewritten_from)
         return outcome
 
     async def _held_to(
-        self, cut: CutKey, standing: CutStanding, wanted: CutPosition, reached: CutPosition, wrote: int | None
+        self,
+        cut: CutKey,
+        standing: CutStanding,
+        wanted: CutPosition,
+        reached: CutPosition,
+        wrote: int | None,
+        *,
+        rewritten_from: int | None = None,
     ) -> CutOutcome:
         """the listing read once more: an advance is :attr:`Outcome.ADVANCED` only when it lists what it answered, and
         :attr:`Outcome.CURRENT` when another replica listed the very version it wrote (``wrote``, from a
         :class:`ListedAt` answer; None for a bare position) at or past both its answer and ``wanted`` (the module's
-        "Another replica's listing of the same version").
+        "Another replica's listing of the same version"). A rewrite (``rewritten_from``, the version the cut was found
+        at) is neither unless the listing names a version above it (the module's "A cut asked to be rewritten whole").
 
         :raises ListingWithoutPositionsError: when the cut's listing then records no position
         """
         extra = {"set": cut.set_name, "cut": cut.cut}
         listed, version = await self._read_listing(cut)
         outcome = CutOutcome(cut, Outcome.ADVANCED, standing=standing, reached=reached, version=version)
-        if isinstance(listed, Recorded) and _taken_over(listed, version, reached, wanted, wrote):
+        if rewritten_from is not None and (version is None or version <= rewritten_from):
+            # WHY first: a rewrite at the standing positions lists the very positions it answers whether it wrote or
+            # not (the writer answers a full of the listed version, same definition, with that record, found), so only
+            # the version tells a rewrite from none. Said failed, loudly, never advanced: the old files stand
+            log.error(
+                "file-set cut: asked to be rewritten whole, the listing names no version above the one found; "
+                "nothing was rewritten",
+                extra={"extra_data": {**extra, "rewritten_from": rewritten_from, "version": version}},
+            )
+            outcome = CutOutcome(
+                cut,
+                Outcome.FAILED,
+                standing=standing,
+                reached=reached,
+                error=AdvanceNotListedError(
+                    cut,
+                    reached,
+                    listed.reached if isinstance(listed, Recorded) else None,
+                    rewritten_from=rewritten_from,
+                    version=version,
+                ),
+                failed_by=FailedBy.WRITER_REFUSAL,
+            )
+        elif isinstance(listed, Recorded) and _taken_over(listed, version, reached, wanted, wrote):
             # another replica listed the very version this advance wrote, at or past this replica's own copy: the
             # cut's file exists and is current, taken over (the module's "Another replica's listing of the same
             # version"); nothing of this replica's is listed, so the outcome carries the listing as found
@@ -757,7 +859,12 @@ class CutClaims:
         return outcome
 
     async def advance_behind(
-        self, behind: Sequence[tuple[CutKey, CutPosition]], *, concurrency: int, advance: Advance
+        self,
+        behind: Sequence[tuple[CutKey, CutPosition]],
+        *,
+        concurrency: int,
+        advance: Advance,
+        rewrite: frozenset[CutKey] = frozenset(),
     ) -> tuple[CutOutcome, ...]:
         """one pass over the cuts that are behind: each claimed as a slot frees, at most ``concurrency`` held at once.
 
@@ -767,16 +874,27 @@ class CutClaims:
         :ptype concurrency: int
         :param advance: makes and lists a held cut's next file (:data:`Advance`), this pass's
         :ptype advance: Advance
+        :param rewrite: the cuts of ``behind`` to rewrite whole, current or not (``claim(..., rewrite=True)``; the
+            module's "A cut asked to be rewritten whole"); every other is claimed as ever
+        :ptype rewrite: frozenset[CutKey]
         :return: each cut's outcome, in the order given
         :rtype: tuple[CutOutcome, ...]
-        :raises ValueError: when ``concurrency`` is below one
+        :raises ValueError: when ``concurrency`` is below one, or ``rewrite`` names a cut ``behind`` does not
         """
         if concurrency < 1:
             raise ValueError(f"a pass works on at least one cut at once, not {concurrency}")
+        if rewrite:
+            # a cut to rewrite that the pass is not given would be silently never rewritten: refused, naming it
+            unnamed = rewrite.difference(cut for cut, _wanted in behind)
+            if unnamed:
+                raise ValueError(
+                    "cuts asked to be rewritten whole are not among the pass's cuts: "
+                    f"{sorted(f'{cut.set_name}/{cut.cut}' for cut in unnamed)}; give each with its position in behind"
+                )
         slots = asyncio.Semaphore(concurrency)
 
         async def one(cut: CutKey, wanted: CutPosition) -> CutOutcome:
             async with slots:
-                return await self.claim(cut, wanted, advance=advance)
+                return await self.claim(cut, wanted, advance=advance, rewrite=cut in rewrite)
 
         return tuple(await asyncio.gather(*(one(cut, wanted) for cut, wanted in behind)))

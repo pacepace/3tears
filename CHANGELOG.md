@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's claim can rewrite a current cut whole; a file's key is part of its definition; the fit check is public
+
+**Fixed** (reports, after the definition rebuild: a cut whose definition changed while its data had not moved was
+answered `CURRENT` by its claim and kept its old-definition files until its next data move). `CutClaims.advance_behind`
+takes `rewrite=` (and `claim` takes `rewrite=True`): a named cut's advance runs even when its listing reaches the
+position asked, under the same one lease and listing read, and is `ADVANCED` only when the listing then names a version
+above the one found; a rewrite that leaves the version where it was is `FAILED` with `AdvanceNotListedError`
+(`rewritten_from`, `version`), and a full at the listed version with other contents is still refused by the writer
+(`VersionListedOtherwiseError`). Cuts not named are claimed exactly as before, no read added; a `rewrite` naming a cut
+the pass is not given is refused. Each file-set entry now also records its tables' key columns in order (`keyed`), and
+a table keyed by other columns or in another order is a definition change (`FileSetRedefinedError`,
+`cut_updates.Wrote.REDEFINED`, a full at a listed version refused) exactly as a column change is; an entry from before
+keys were recorded fits on the key, so the deploy rewrites no cut for the format alone. New in `file_set_files`:
+`chain_unfit(files, declared)` (the writer's own compare, memory only, from the `live.json` a caller holds),
+`table_definition(schema, key)` and `TableDefinition`, so a consumer finds the cuts to rewrite without a copy of the
+digest; `VersionListedOtherwiseError` is exported. `AdvanceNotListedError` holds its positions as plain dicts, so it
+pickles whole when its positions came from a claim's read-only snapshot.
+
 ### core: a file set's cut written under another definition is rebuilt whole; a full at a listed version is that full or refused
 
 **Fixed** (cobalt dev, 2026-12-10: a report's table gained columns and every version kept appending deltas of the
