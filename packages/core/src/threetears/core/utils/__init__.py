@@ -16,6 +16,7 @@ from threetears.core._extras import import_extras_module
 # real imports for mypy and IDEs; ``_LAZY`` is the runtime equivalent.
 if TYPE_CHECKING:
     from threetears.core.utils.atomic_write import atomic_write, atomic_write_sync
+    from threetears.core.utils.file_read import aread_bytes
     from threetears.core.utils.described_statement import DescribedStatement, describe_statement
     from threetears.core.utils.local_time import parse_date_bound, render_local_time, resolve_zone
     from threetears.core.utils.pg_pool_acquire import BoundedAcquirePool, PoolAcquireTimeoutError
@@ -57,6 +58,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "process_write_ledger": ("threetears.core.utils.write_ledger", "process_write_ledger"),
     "write_ledger_connection_class": ("threetears.core.utils.write_ledger", "write_ledger_connection_class"),
     "atomic_write": ("threetears.core.utils.atomic_write", "atomic_write"),
+    "aread_bytes": ("threetears.core.utils.file_read", "aread_bytes"),
     "DescribedStatement": ("threetears.core.utils.described_statement", "DescribedStatement"),
     "describe_statement": ("threetears.core.utils.described_statement", "describe_statement"),
     "atomic_write_sync": ("threetears.core.utils.atomic_write", "atomic_write_sync"),
@@ -128,6 +130,7 @@ __all__ = [
     "PoolExpiryTrigger",
     "PoolStartupTimeoutError",
     "YugabytePoolRecycler",
+    "aread_bytes",
     "atomic_write",
     "atomic_write_sync",
     "create_pool_with_startup_timeout",
