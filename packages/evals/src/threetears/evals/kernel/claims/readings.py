@@ -100,13 +100,13 @@ _GROUNDED_CELLS = (
     "cells with at least one asserted specific world claim whose documents were declared, not lost, and whose ground "
     "step was not lost"
 )
-#: A cell whose ground step asked the grader nothing has no grader noise to read: an arm that did no research must
+#: A cell whose ground step asked the grader nothing has no grader noise to read: an arm given no documents must
 #: not rank best on a share of claims no grader was asked about.
 _ASKED_CELLS = (
     "cells with at least one asserted specific world claim, not lost, whose ground step asked the grader about at "
     "least one passage of a document the candidate was given and was not lost; a cell given no such document, or "
-    "whose tally was stored before the tally recorded that its step asked, carries none, so an arm that did no "
-    "research never reads 0 here"
+    "whose tally was stored before the tally recorded that its step asked, carries none, so an arm given no "
+    "documents never reads 0 here"
 )
 _GROUNDED_BY = (
     "a claim is grounded when the grader judges that sentences it cites, of a document the candidate itself was given "

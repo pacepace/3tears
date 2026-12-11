@@ -434,7 +434,8 @@ def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
             f"result '{report.result_id}''s claim criteria {', '.join(map(repr, unpriced))} cannot be priced: the "
             "judge's client or the web search names no price ceiling for a call, and a cap cannot hold what it cannot "
             "count",
-            remedy="have the host's judge client price its calls (price_ceiling), then admit the re-grade again",
+            remedy="give the host's judge client a rate for the run's judge model, so it prices each call, then admit "
+            "the re-grade again",
         )
     holds = {line.criterion: line.ceiling_usd for line in report.claims_redefined if line.ceiling_usd is not None}
     ceiling = math.fsum(holds.values())

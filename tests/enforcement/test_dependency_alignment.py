@@ -162,7 +162,8 @@ _DEPENDENCY_FLOORS = (
             "SQLite store's keyed statements (the shared builders, never SQL written by hand). Bounded to the "
             "family's minor like every intra-family dependency, so evals installs beside a family of its own "
             "minor. Owner ruling 2026-12-11: regex, which depends on nothing, for the Unicode word boundaries "
-            "and properties claims grading checks a grader's words against. The fastmcp transport is the one extra"
+            "an extractor's excerpt match starts and ends on and the Sentence_Terminal and Quotation_Mark "
+            "properties the claims kernel splits and folds text on. The fastmcp transport is the one extra"
         ),
     ),
 )

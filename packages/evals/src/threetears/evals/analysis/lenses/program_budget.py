@@ -23,12 +23,10 @@ if TYPE_CHECKING:
 
 class SpendView(Protocol):
     """A result as the spend views read it: its run, its blended spend, its re-judges' spend (of its dims and of its
-    claim criteria) and what its spend sums.
+    claim criteria), its re-grades' spend (of its claim criteria under a later definition) and what its spend sums.
 
     A stored :class:`~threetears.evals.schema.models.EvalResult` and its compact reading satisfy it, and so does
-    :class:`ResultSpend`, the figures alone, which the spend views read off a grouped read of the store. The reading and
-    the figures fold a result's re-grades of its claim criteria under a later definition (``claim_regrades``) into its
-    ``claim_rescores``; a hydrated result handed in as it is leaves their spend out.
+    :class:`ResultSpend`, the figures alone, which the spend views read off a grouped read of the store.
     """
 
     @property
@@ -39,6 +37,8 @@ class SpendView(Protocol):
     def judge_rescores(self) -> Sequence[RescoreView]: ...
     @property
     def claim_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_regrades(self) -> Sequence[RescoreView]: ...
     @property
     def cost_roles(self) -> Sequence[str] | None: ...
 
@@ -70,8 +70,8 @@ class ResultSpend:
     :ivar eval_run_id: The run it belongs to.
     :ivar cost_usd: Its blended spend, or ``None`` where it went unpriced.
     :ivar judge_rescores: Each re-judge's spend.
-    :ivar claim_rescores: Each re-judge of its claim criteria's spend, then each re-grade of them under a later
-        definition's.
+    :ivar claim_rescores: Each re-judge of its claim criteria's spend.
+    :ivar claim_regrades: Each re-grade of its claim criteria under a later definition's spend.
     :ivar cost_roles: The roles its blended spend sums, or ``None`` where the row names none.
     """
 
@@ -80,6 +80,7 @@ class ResultSpend:
     judge_rescores: tuple[RescoreReading, ...]
     cost_roles: tuple[str, ...] | None
     claim_rescores: tuple[RescoreReading, ...] = ()
+    claim_regrades: tuple[RescoreReading, ...] = ()
 
     @classmethod
     def of_stored(
@@ -114,7 +115,7 @@ class ResultSpend:
         :param claim_rescores: The row's ``claim_rescores``, each re-judge of its claim criteria as stored; only its
             ``cost_usd`` is kept. Absent (``None``, as a grouped read reads it), none.
         :param claim_regrades: The row's ``claim_regrades``, each re-grade of its claim criteria under a later
-            definition as stored; only its ``cost_usd`` is kept, after the re-judges'. Absent (``None``), none.
+            definition as stored; only its ``cost_usd`` is kept. Absent (``None``), none.
         :param schema_version: The row's ``schema_version``; left unread, the version this build writes.
         :param schema_minor: The row's ``schema_minor``; left unread (or absent from the row), the minor this build
             writes.
@@ -144,9 +145,8 @@ class ResultSpend:
             cost_usd=read.cost_usd,
             judge_rescores=tuple(RescoreReading.of(rescore) for rescore in read.judge_rescores),
             cost_roles=tuple(read.cost_roles),
-            claim_rescores=tuple(
-                RescoreReading.of(rescore) for rescore in (*read.claim_rescores, *read.claim_regrades)
-            ),
+            claim_rescores=tuple(RescoreReading.of(rescore) for rescore in read.claim_rescores),
+            claim_regrades=tuple(RescoreReading.of(regrade) for regrade in read.claim_regrades),
         )
 
 
@@ -264,7 +264,7 @@ class ProgramBudget(EvalBaseModel):
     #: composition change, which is a real caveat on any comparison drawn across it.
     cost_compositions: list[list[str]] = []
     #: The part of the total spent re-judging results after their runs finished
-    #: (``EvalResult.judge_rescores``, and ``claim_rescores`` for its claim criteria). In the total and in each run's row because it is real
+    #: (``EvalResult.judge_rescores``, and ``claim_rescores`` and ``claim_regrades`` for its claim criteria). In the total and in each run's row because it is real
     #: program spend on that run's results; kept apart here because it is not in any result's
     #: ``cost_usd``, which measures the cell as it ran.
     rejudge_cost_usd: float = 0.0
@@ -282,7 +282,8 @@ def compute_program_budget(runs: list[EvalRun], results: Sequence[SpendView]) ->
     would under-count the bill — the one thing a budget view must never do. It
     aggregates ``EvalResult.cost_usd`` (the authoritative blended total) directly
     instead, so a subject-less or failed run's dollars are still counted, plus each
-    result's re-judge spend (``judge_rescores`` and ``claim_rescores``), which that total leaves out.
+    result's re-judge spend (``judge_rescores``, ``claim_rescores`` and ``claim_regrades``), which that total leaves
+    out.
 
     :param runs: Every run in the scope, all statuses. Order is irrelevant; the
         rows are emitted in ``created_at`` order for the cumulative series.
@@ -306,7 +307,7 @@ def compute_program_budget(runs: list[EvalRun], results: Sequence[SpendView]) ->
     # which the result's own ``cost_usd`` deliberately leaves out.
     rejudge_cost = 0.0
     for result in results:
-        rescores = (*result.judge_rescores, *result.claim_rescores)
+        rescores = (*result.judge_rescores, *result.claim_rescores, *result.claim_regrades)
         spends = [result.cost_usd, *(rescore.cost_usd for rescore in rescores)]
         result_rejudge = sum(rescore.cost_usd for rescore in rescores if rescore.cost_usd is not None)
         rejudge_cost += result_rejudge

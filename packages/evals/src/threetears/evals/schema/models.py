@@ -6949,8 +6949,13 @@ class WebCheckRecord(CoreShapeModel):
             raise ValueError(f"web check of claim {self.claim}: its deciding url is no window it read")
         if bool(self.ids) != (self.text is not None):
             raise ValueError(f"web check of claim {self.claim}: ids store the text they hold, and only ids do")
-        if self.text is not None and self.quote is not None and self.quote not in self.text:
-            raise ValueError(f"web check of claim {self.claim}: its quote is a stretch of the text its ids hold")
+        # Both are code's: the text is the cited sentences cut from the window, and the quote its first characters.
+        # So the check is a slice, never a search of one in the other.
+        if self.text is not None and self.quote is not None and self.quote != self.text[:CLAIM_QUOTE_CHARS]:
+            raise ValueError(
+                f"web check of claim {self.claim}: its quote is a stretch of the text its ids hold, their first "
+                f"{CLAIM_QUOTE_CHARS} characters"
+            )
         if len(set(self.ids)) != len(self.ids):
             raise ValueError(f"web check of claim {self.claim}: it names an id more than once")
         _spans_beside_ids(self.ids, self.spans)
