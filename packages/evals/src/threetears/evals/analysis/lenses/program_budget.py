@@ -15,7 +15,7 @@ from pydantic import create_model
 from threetears.evals.schema.base import CoreDocumentModel, EvalBaseModel
 from threetears.evals.schema.models import NON_TERMINAL_RUN_STATUSES, EvalResult
 from threetears.evals.analysis.reporting import _subject_id_of, pooled_cost_compositions
-from threetears.evals.kernel.result_reading import RescoreReading, RescoreView
+from threetears.evals.kernel.result_reading import RescoreReading, RescoreView, rejudge_records
 
 if TYPE_CHECKING:
     from threetears.evals.schema.models import EvalRun
@@ -307,7 +307,7 @@ def compute_program_budget(runs: list[EvalRun], results: Sequence[SpendView]) ->
     # which the result's own ``cost_usd`` deliberately leaves out.
     rejudge_cost = 0.0
     for result in results:
-        rescores = (*result.judge_rescores, *result.claim_rescores, *result.claim_regrades)
+        rescores = rejudge_records(result)
         spends = [result.cost_usd, *(rescore.cost_usd for rescore in rescores)]
         result_rejudge = sum(rescore.cost_usd for rescore in rescores if rescore.cost_usd is not None)
         rejudge_cost += result_rejudge

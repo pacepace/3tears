@@ -84,7 +84,16 @@ from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.declaration import CostLower, DecisionClause, MembershipChange, RateDrop
 from threetears.evals.run.curation import delete_run
 from threetears.evals.schema import EvalResult, RoleUsage
-from threetears.evals.schema.models import EvalRun, GoalStateOutcome, JudgeRepeat, JudgeRescore, RepeatedScore
+from threetears.evals.schema.models import (
+    ClaimRegrade,
+    ClaimRegradePrior,
+    ClaimRescore,
+    EvalRun,
+    GoalStateOutcome,
+    JudgeRepeat,
+    JudgeRescore,
+    RepeatedScore,
+)
 from packages.evals.tests.factories import (
     fixture_variant_key,
     make_aspect_campaign,
@@ -208,6 +217,8 @@ def _bundle(
     shift: float = 0.0,
     seed: str = "looks",
     rescores: int = 0,
+    claim_rescores: int = 0,
+    claim_regrades: int = 0,
     repeats: int = 0,
     joined: dict[int, float] | None = None,
     recorded: bool = True,
@@ -299,6 +310,27 @@ def _bundle(
                                 rejudged_at=_stamp(start + 600 + 60 * each),
                             )
                             for each in range(rescores if case_index == cases[0] else 0)
+                        ],
+                        claim_rescores=[
+                            ClaimRescore(
+                                criteria=["extract.claims"],
+                                prior={"extract.claims": "provider_error"},
+                                judge_model="judge",
+                                cost_usd=None,
+                                rejudged_at=_stamp(start + 600 + 60 * each),
+                            )
+                            for each in range(claim_rescores if case_index == cases[0] else 0)
+                        ],
+                        claim_regrades=[
+                            ClaimRegrade(
+                                criteria=["extract.claims"],
+                                prior={"extract.claims": ClaimRegradePrior(fingerprint="a" * 64, loss="unreadable")},
+                                fingerprints={"extract.claims": "b" * 64},
+                                judge_model="judge",
+                                cost_usd=None,
+                                rejudged_at=_stamp(start + 600 + 60 * each),
+                            )
+                            for each in range(claim_regrades if case_index == cases[0] else 0)
                         ],
                         judge_repeats=[
                             JudgeRepeat(
@@ -414,6 +446,14 @@ def test_more_cases_launched_alone_on_each_arm_are_one_look() -> None:
 
 def test_one_re_judge_pass_over_both_arms_is_one_look_and_a_lower_bound() -> None:
     bundle, _, _ = _bundle([("g1", 0, range(20))], rescores=1)
+    assert _counted(bundle) == Looks(planned=None, taken=2, lower_bound=True)
+
+
+@pytest.mark.parametrize("kind", ["claim_rescores", "claim_regrades"])
+def test_a_claim_rejudge_or_regrade_pass_after_the_first_look_is_a_look_and_a_lower_bound(kind: str) -> None:
+    """A re-judge of a result's claim criteria, or their re-grade under a later definition, changes the claim
+    readings its contrasts read, as a re-judge of its judged dims does: each pass after the first look is one more."""
+    bundle, _, _ = _bundle([("g1", 0, range(20))], **{kind: 1})
     assert _counted(bundle) == Looks(planned=None, taken=2, lower_bound=True)
 
 

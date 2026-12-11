@@ -222,6 +222,39 @@ class RescoreView(Protocol):
     def rejudged_at(self) -> str: ...
 
 
+class CarriesRejudges(Protocol):
+    """What carries a result's re-judge records: each kind of them, as :func:`rejudge_records` reads them."""
+
+    @property
+    def judge_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_regrades(self) -> Sequence[RescoreView]: ...
+
+
+def rejudge_record_kinds(result: CarriesRejudges) -> tuple[Sequence[RescoreView], ...]:
+    """Each kind of re-judge record a result carries, in one fixed order: its judged dims' re-judges
+    (``judge_rescores``), its claim criteria's (``claim_rescores``) and their re-grades under a later definition
+    (``claim_regrades``). The one place that lists the kinds, so every reader of them (the spend a re-judge adds, the
+    program budget, the looks a re-judge pass takes) reads the same ones, and a kind added here reaches them all.
+
+    :param result: A result, its reading or its spend view.
+    :return: One sequence per kind, each in the order its records were made.
+    """
+    return (result.judge_rescores, result.claim_rescores, result.claim_regrades)
+
+
+def rejudge_records(result: CarriesRejudges) -> tuple[RescoreView, ...]:
+    """Every re-judge record a result carries, of every kind (:func:`rejudge_record_kinds`): each a re-judge pass that
+    spent and changed what the result reads, so each is a look at its contrasts.
+
+    :param result: A result, its reading or its spend view.
+    :return: The records, kind by kind.
+    """
+    return tuple(record for kind in rejudge_record_kinds(result) for record in kind)
+
+
 class RepeatedScoreView(Protocol):
     """One score of a repeat of the judge, beside the first answer it repeats."""
 

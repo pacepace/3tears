@@ -31,6 +31,7 @@ from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, StorageError, ValidationFailedError
 from threetears.evals.schema.models import CLAIM_PENDING, NON_TERMINAL_RUN_STATUSES, EvalRun
 from threetears.evals.kernel.result_condition import ResultOutcome, classify_result
+from threetears.evals.kernel.result_reading import rejudge_record_kinds
 from threetears.evals.kernel.scoring import summarize_completeness
 from threetears.evals.kernel.storage import LeaseStore, NonTerminalRunScan
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
@@ -800,9 +801,9 @@ def _rejudge_spend(updated: EvalResult, *, before: EvalResult) -> float | None:
     """What a re-judge's rescores, of its dims and of its claim criteria, cost together; ``None`` when any is
     unpriced."""
     added = [
-        *(rescore.cost_usd for rescore in updated.judge_rescores[len(before.judge_rescores) :]),
-        *(rescore.cost_usd for rescore in updated.claim_rescores[len(before.claim_rescores) :]),
-        *(regrade.cost_usd for regrade in updated.claim_regrades[len(before.claim_regrades) :]),
+        record.cost_usd
+        for now, was in zip(rejudge_record_kinds(updated), rejudge_record_kinds(before), strict=True)
+        for record in now[len(was) :]
     ]
     if any(cost is None for cost in added):
         return None

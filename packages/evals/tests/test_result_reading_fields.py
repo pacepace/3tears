@@ -570,7 +570,7 @@ def _where(site: str) -> str:
 
 
 #: Every attribute path each family reads of a result, over every campaign it is read over (see the module
-#: docstring for the path syntax). Sizes: bundle 203, aggregates 105, planning 133.
+#: docstring for the path syntax). Sizes: bundle 205, aggregates 105, planning 133.
 #:
 #: The measure walk reads each model type's declared fields, never the judge's prose
 #: (``analysis/bundle/measures.py``), so no family reads ``judge_reasoning``, ``world_events`` or ``kind_payload``
@@ -578,7 +578,10 @@ def _where(site: str) -> str:
 #:
 #: ``judge_rescores[].rejudged_at`` (judges D1): when a re-judge was made dates it as a look at the result's contrasts
 #: (``aspect_looks``), which a count of re-judges alone cannot place after the first look. It reaches only the looks
-#: count, outside every digest and fingerprint, so a re-judge's time moves no verdict, interval or figure.
+#: count, outside every digest and fingerprint, so a re-judge's time moves no verdict, interval or figure. So do
+#: ``claim_rescores[].rejudged_at`` and ``claim_regrades[].rejudged_at``: a re-judge of a result's claim criteria, or
+#: their re-grade under a later definition, changes its claim readings, and the looks count reads every kind of
+#: re-judge record through one owner (``rejudge_records``).
 #:
 #: Every record list a result carries is filled in the enriched campaign, so its items' fields are measured, with
 #: three exceptions: ``judge_rescores[].usage[]``, ``claim_rescores[].usage[]`` and ``claim_regrades[].usage[]`` (no
@@ -662,8 +665,10 @@ PINNED: dict[str, frozenset[str]] = {
             "judge_rescores",
             "claim_rescores",
             "claim_rescores[].cost_usd",
+            "claim_rescores[].rejudged_at",
             "claim_regrades",
             "claim_regrades[].cost_usd",
+            "claim_regrades[].rejudged_at",
             "judge_rescores[].cost_usd",
             "judge_rescores[].rejudged_at",
             "judge_score()",
@@ -1100,7 +1105,9 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_rescores[].rejudged_at",
                 "claim_regrades[].cost_usd",
+                "claim_regrades[].rejudged_at",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_seconds[].judge",
@@ -1180,7 +1187,9 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_rescores[].rejudged_at",
                 "claim_regrades[].cost_usd",
+                "claim_regrades[].rejudged_at",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_seconds[].judge",
@@ -1262,7 +1271,9 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_rescores[].rejudged_at",
                 "claim_regrades[].cost_usd",
+                "claim_regrades[].rejudged_at",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_seconds[].judge",
@@ -1378,7 +1389,9 @@ UNREAD: dict[str, dict[str, frozenset[str]]] = {
                 "judge_repeats[].scores[].repeat.served_model",
                 "judge_repeats[].scores[].scale",
                 "claim_rescores[].cost_usd",
+                "claim_rescores[].rejudged_at",
                 "claim_regrades[].cost_usd",
+                "claim_regrades[].rejudged_at",
                 "judge_rescores[].cost_usd",
                 "judge_rescores[].rejudged_at",
                 "judge_score()",
