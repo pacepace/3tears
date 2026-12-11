@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -1669,6 +1670,72 @@ async def test_a_stale_writer_s_rebuild_changes_nothing_readers_see(tmp_path: Pa
     assert sum(l3.statements.values()) == reads
     await folds.close()
     await stale.close()
+
+
+def _the_next_holder_s_rebuild_files(root: Path) -> list[Path]:
+    """a later holder's live files under ``.fulls/rebuild``: a staged read and a recovery's work files."""
+    work = uuid.uuid7().hex
+    files = [
+        root / ".fulls" / "rebuild" / "votes" / f"{uuid.uuid7().hex}.arrow",
+        root / ".fulls" / "rebuild" / "votes" / f"{work}.reach",
+        root / ".fulls" / "rebuild" / "votes" / f"{work}.keys",
+    ]
+    for file in files:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"the next holder's")
+    return files
+
+
+async def test_a_writer_fenced_by_a_later_full_removes_only_its_own_rebuild_files(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a writer whose rebuild finds a later writer's full current clears the whole of ``.fulls/rebuild``: the
+    later writer's live files there (a staged read, a recovery's work files) are deleted under it, and its round fails
+    on a file gone. The stale writer's own kept read goes; the later writer's files stay."""
+    clock = _RetryClock()
+    l3, folds = _l3(), _folds(tmp_path, workers, retry_sleep=clock.sleep)
+    _fails(l3, "votes", 1)
+    assert await folds.start(l3, _Generations({"votes": "inc:7", "runs": "inc:3"}), changes=_Log(), version=12) == ()
+    own = list((tmp_path / ".fulls" / "rebuild" / "runs").glob("*.arrow"))
+    assert own, "runs' finished read is kept for the next try"
+    # the later writer: its full holds votes alone (runs still owed), and its next rebuild's files are on the volume
+    part = write_full_part(
+        tmp_path, "votes", "state:VA", pa.table({"state": ["VA"], "geo_id": [1], "votes": [1], "note": ["x"]}), "inc:20"
+    )
+    publish_full_manifest(tmp_path, term=40, tables={"votes": FullTable("inc:20", (part,))})
+    theirs = _the_next_holder_s_rebuild_files(tmp_path)
+    clock.end()
+    await _until(lambda: not any(file.exists() for file in own), "the stale writer's try removed its own kept read")
+    await folds.wait()
+    assert [file for file in theirs if not file.exists()] == [], "the later writer's live files were deleted"
+    assert l3.statements == Counter({"runs": 1, "votes": 1}), "a stale writer reads nothing more"
+    await folds.close()
+
+
+async def test_a_writer_whose_holding_a_later_one_claimed_removes_only_its_own_rebuild_files(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a writer whose holding a later one claimed on the volume (decision 61), before that holding published
+    any full, clears the whole of ``.fulls/rebuild`` at its rebuild's next try: the later holding's live files there
+    are deleted under it. The fenced writer's own dropped read goes; the later holding's files stay."""
+    clock = _RetryClock()
+    l3, folds = _l3(), _folds(tmp_path, workers, retry_sleep=clock.sleep)
+    _fails(l3, "votes", 1)
+    start = _Generations({"votes": "inc:7", "runs": "inc:3"})
+    assert await folds.start(l3, start, changes=_Log(), version=12, holding=10) == ()
+    own = list((tmp_path / ".fulls" / "rebuild" / "runs").glob("*.arrow"))
+    assert own, "runs' finished read is kept for the next try"
+    # runs asked for since its read: the kept read is dropped at the next try, which is this writer's own to remove
+    folds.start_fresh("runs", why="reset")
+    await folds.wait()
+    assert claim_holding(tmp_path, term=12, holding=20) == (12, 20)
+    theirs = _the_next_holder_s_rebuild_files(tmp_path)
+    clock.end()
+    await _until(lambda: not any(file.exists() for file in own), "the fenced writer's try removed its own dropped read")
+    await folds.wait()
+    assert [file for file in theirs if not file.exists()] == [], "the later holding's live files were deleted"
+    assert current_full_manifest(tmp_path) is None, "a fenced holding publishes nothing"
+    await folds.close()
 
 
 def _fails(l3: _L3, table: str, times: int) -> None:

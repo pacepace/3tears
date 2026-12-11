@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a fenced writer's rebuild removes only its own files under `.fulls/rebuild`, never the next holder's
+
+**Fixed**. A writer whose rebuild found a later writer's full current cleared every table's files under
+`.fulls/rebuild`, and a writer whose holding a later one had claimed on the volume (decision 61) cleared them at its
+next rebuild try, or after a failed one, before that holding published anything. With two pods on one volume, the pod
+that lost the lease deleted the next holder's live files there (its staged rebuild reads, a recovery's work files),
+and the next holder, the current writer, met them gone: a failed round, not the fenced one. Now the whole directory is
+cleared only while the volume says this writer holds it: no later writer's full current and no later holding's claim
+(one small file read by name). Fenced, a writer removes only the files it knows it wrote (its kept reads, and the
+staged files of a try it never handed to the worker); files of a cut stream it was never told the names of are the
+holder's to clear at its next rebuild, as a dead writer's are today.
+
 ### core: a let-go writer's fold round that meets a part the next holder deleted is fenced, not failed
 
 **Fixed** (dev replay, two pods sharing one volume: four `a delta fold round failed` ERRORs in 40 minutes, each a

@@ -276,6 +276,7 @@ from threetears.core.collections.volume_fulls import (
     StaleTermError,
     acurrent_full_manifest,
     claim_holding,
+    claimed_holding,
     current_full_manifest,
     deletable_full_files,
     other_columns_parts,
@@ -4058,8 +4059,11 @@ class DeltaFolds:
         if not owed:
             return False
         if current is not None and current.term > term:
+            # only this writer's own kept rows go: the rest of .fulls/rebuild may be the later writer's live work (its
+            # staged reads, a recovery's work files), which a clear of the whole directory deleted under it
+            own = tuple(file for read in self._kept_reads.values() for file in read.files)
             self._kept_reads = MappingProxyType({})
-            await asyncio.to_thread(_cleared, self.root / _REBUILD_DIR)
+            await asyncio.to_thread(_unlink_all, self.root, own)
             for name, why in owed.items():
                 _REBUILDS.labels(table=name, why=why, outcome="stale").inc()
             log.warning(
@@ -4074,7 +4078,9 @@ class DeltaFolds:
         asked: dict[str, int] = {}
         # a table an earlier try read whole before another's read failed is kept while still good (_KeptRead); every
         # other file there is a rebuild's rows left by a failed try or a writer that died mid-read: only the writer
-        # holding the lease writes there
+        # holding the lease writes there, so the whole directory is cleared only while the volume says this writer
+        # holds it (_rebuilds_cleared); a fenced one removes its own dropped reads alone
+        mine = frozenset(file for read in self._kept_reads.values() for file in read.files)
         self._kept_reads = MappingProxyType(
             {
                 name: read
@@ -4083,9 +4089,12 @@ class DeltaFolds:
             }
         )
         await asyncio.to_thread(
-            _cleared,
-            self.root / _REBUILD_DIR,
+            _rebuilds_cleared,
+            self.root,
+            term=term,
+            holding=self._holding,
             keep=frozenset(file for read in self._kept_reads.values() for file in read.files),
+            own=mine,
         )
         #: each table an earlier try read and kept, published with this try's reads, never read again
         reused: list[tuple[str, tuple[str, ...], str, int]] = []
@@ -4103,11 +4112,11 @@ class DeltaFolds:
                 }
             },
         )
+        #: each table this writer reset itself, published empty at its reset's generation, never read from L3
+        empties: list[tuple[str, tuple[str, ...], str, int]] = []
         try:
             #: each table read, with its generation: every generation read before any table's rows
             reads: list[tuple[str, str, FoldedTable, str]] = []
-            #: each table this writer reset itself, published empty at its reset's generation, never read from L3
-            empties: list[tuple[str, tuple[str, ...], str, int]] = []
             for name, why in sorted(owed.items()):
                 # what was posted before the generation is read is judged covered by it; what comes after, not
                 self._drain()
@@ -4217,12 +4226,22 @@ class DeltaFolds:
                 # the worker unlinks the staged files whatever its outcome (rebuild_round), and a cut round's writer is
                 # stopping or replaced: nothing is kept
                 self._kept_reads = MappingProxyType({})
-            # every stream's file of a table cut mid-read: the rebuild's directory is this writer's. A table read whole
-            # before the failure keeps its files for the next try (_KeptRead's why)
+            # every stream's file of a table cut mid-read: the rebuild's directory is this writer's while the volume
+            # says it holds it (_rebuilds_cleared). Fenced, it removes only what it knows it wrote; a cut stream's
+            # sibling files it was never told the names of are the holder's to clear at its next rebuild, as a dead
+            # writer's are. A table read whole before the failure keeps its files for the next try (_KeptRead's why)
             await asyncio.to_thread(
-                _cleared,
-                self.root / _REBUILD_DIR,
+                _rebuilds_cleared,
+                self.root,
+                term=term,
+                holding=self._holding,
                 keep=frozenset(file for read in self._kept_reads.values() for file in read.files),
+                own=frozenset(file for read in self._kept_reads.values() for file in read.files)
+                | (
+                    frozenset()
+                    if handed
+                    else frozenset(file for _, files, _, _ in (*empties, *staged) for file in files)
+                ),
             )
             if isinstance(error, asyncio.CancelledError):
                 raise
@@ -6267,6 +6286,40 @@ def _cleared(directory: Path, *, keep: frozenset[str] = frozenset()) -> None:
                     path.unlink(missing_ok=True)
 
 
+def _rebuilds_cleared(root: Path, *, term: int, holding: int | None, keep: frozenset[str], own: frozenset[str]) -> None:
+    """clear the rebuilds' directory (:data:`_REBUILD_DIR`) but ``keep`` while the volume says this writer holds it;
+    else remove only ``own`` but ``keep``. Blocking.
+
+    Why: a writer that lost its lease may still run a rebuild try (its round runs on after the next holder began), and
+    a clear of the whole directory then deleted the next holder's live files there (its staged reads, a recovery's work
+    files): the holder met them gone and failed its round. Held means no later writer's full is current
+    (:func:`_fenced_by`, by term, or by holding at this term) and no later holding claimed the volume
+    (:func:`claimed_holding`, one small file by name; a later holding claims before its first round, so before any
+    file of it is written here). The one window is a claim landing between that read and the clear, as at a publish.
+    A dead or fenced writer's leftovers are still cleared, by the holder's next try.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param term: the writer's term
+    :ptype term: int
+    :param holding: its holding of the write lease; None fences by term alone
+    :ptype holding: int | None
+    :param keep: files kept, as :data:`_REBUILD_DIR` ``/<table>/<file>`` (a kept read's, :class:`_KeptRead`)
+    :ptype keep: frozenset[str]
+    :param own: the files this writer knows it wrote there, under the root
+    :ptype own: frozenset[str]
+    :return: nothing
+    :rtype: None
+    :raises OSError: when the volume fails the claim's read
+    """
+    claimed = claimed_holding(root) if holding is not None else None
+    outheld = claimed is not None and holding is not None and claimed > (term, holding)
+    if outheld or _fenced_by(root, term, holding) is not None:
+        _unlink_all(root, sorted(own - keep))
+    else:
+        _cleared(root / _REBUILD_DIR, keep=keep)
+
+
 def rebuild_round(
     root: str,
     term: int,
@@ -6358,7 +6411,7 @@ def rebuild_round(
             stale = current_full_manifest(base)
             return ("stale", stale.name if stale is not None else "", rebuilt, 0, (), (), 0, "")
     except FileNotFoundError as error:
-        # a rows file gone: the next holder's rebuild clears every file under .fulls/rebuild (DeltaFolds._cleared) at
+        # a rows file gone: the next holder's rebuild clears every file under .fulls/rebuild (_rebuilds_cleared) at
         # its start, a let-go writer's staged rows among them. Under a later writer's full that is the fenced round
         # (_fenced_on_missing), answered as the publish's fence answers it; else raised as before. Either way its parts
         # are this writer's alone, named by none
