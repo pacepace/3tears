@@ -333,7 +333,7 @@ def _held_seq(token: str, state: ChangeLogState) -> int | None:
     :rtype: int | None
     """
     parts = split_generation_token(token)
-    if parts is None or parts[0] != state.incarnation or not state.first_seq <= parts[1] <= state.last_seq:
+    if parts is None or parts[0] != state.incarnation or not state.held_from <= parts[1] <= state.last_seq:
         return None
     return parts[1]
 
@@ -698,8 +698,9 @@ class _ChangeLogReading:
         if parts is None or state is None or parts[0] != state.incarnation:
             return None
         seq = parts[1]
-        if seq < state.first_seq or seq > state.last_seq:
-            # retention took it, or the log never held it: the follower is behind
+        if seq < state.held_from or seq > state.last_seq:
+            # retention took it (or the log has aged past it: ChangeLogState.held_from), or the log never held it: the
+            # follower is behind
             return None
         try:
             # WHY (2026-11-24): read by the table's keys, never by sequence. A message get by sequence
@@ -720,7 +721,7 @@ class _ChangeLogReading:
         entry = next((entry for entries in walked for entry in entries if entry.seq == seq), None)
         if entry is None:
             after = await self._state()
-            if after is None or after.incarnation != state.incarnation or seq < after.first_seq:
+            if after is None or after.incarnation != state.incarnation or seq < after.held_from:
                 # retention took it (or the log went) between the reads: the follower is behind, as before them
                 return None
             # the log holds ``seq`` under none of the keys this reader reads ``table_name`` by
@@ -775,7 +776,7 @@ class _ChangeLogReading:
             entry = None if seq is None else found.get(seq)
             if entry is not None:
                 answers.append(read_epoch_change_body(entry.value, table_name, token))
-            elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.first_seq:
+            elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.held_from:
                 # never held, or retention took it (or the log went) between the reads: the follower is behind
                 answers.append(None)
             else:
@@ -788,11 +789,10 @@ class _ChangeLogReading:
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
         """every epoch of ``table_name`` after ``after`` and up to ``upto``, as the log holds them, in order.
 
-        Walks the table's records, never counts: a table's sequences have other tables' between them.
-        The walk is incomplete when the log may have lost one of them, and says which: the log is absent or of
-        another incarnation, or went mid-walk (``record_missing``: the log moved, and the next pass judges it as it
-        then is); its oldest record is newer than the mark's next sequence (``aged_out``: retention); or the walk did
-        not reach the generation read under the mark's own log (``record_dropped``: a record gone for good).
+        Judged by how far the log has aged out (:attr:`~threetears.nats.change_log.ChangeLogState.held_from`): a mark
+        before it is ``aged_out`` even where a kept record of the table still sits there, since an unkept record of the
+        table beside it may have gone and nothing in the log says whether one did (plan 2 T7b: the durable list's own
+        walk is judged so too, so a list past the log's age writes its gap entry, never a silent skip).
 
         :param table_name: the table
         :ptype table_name: str
@@ -811,7 +811,7 @@ class _ChangeLogReading:
             # the log moved (absent, or another incarnation than the mark's): record_missing, the walk's default; the
             # next pass judges the log as it then is
             return EpochWalk(changes=(), complete=False, first_missing=upto)
-        complete = state.first_seq <= low[1] + 1
+        complete = state.held_from <= low[1] + 1
         # the epochs after the mark are gone from the front of the log: retention took them. Otherwise a walk that
         # stops short of the generation read lost a record for good. WHY (owner's ruling 2026-12-04): a record is
         # never "not yet" on this walk: the head it walks to is one the log itself reported, a record's sequence exists
@@ -887,7 +887,7 @@ class _ChangeLogReading:
         state = await self._state()
         if parts is None or state is None or parts[0] != state.incarnation:
             return EpochQuiet(through=None)
-        aged_out = state.first_seq > parts[1] + 1 and state.last_seq > parts[1]
+        aged_out = state.held_from > parts[1] + 1 and state.last_seq > parts[1]
         try:
             newest = await self._newest(table_name)
         except KvBucketNotFoundError:
@@ -1265,6 +1265,7 @@ class EpochGenerationSource(_ChangeLogReading):
         restore_wait: timedelta = _RESTORE_WAIT,
         database: str | None = None,
         owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+        keeps_records: bool = False,
     ) -> None:
         """capture the client; no I/O.
 
@@ -1286,11 +1287,17 @@ class EpochGenerationSource(_ChangeLogReading):
             keep their tables in schemas of their own and two may name a table alike; the source writes one
             database, so the gate is built for it. ``None``, the default, names none (today's records)
         :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
+        :param keeps_records: the log's owner turns the log's kept records on (``allow_msg_ttl``, never off again) when
+            it raises the bound (:meth:`raise_bound`). A change to the site that runs the log, so set only where that
+            site's owner agreed it (the owner's ruling). Off, the default: the log is updated as before, and no
+            record is kept
+        :ptype keeps_records: bool
         :return: nothing
         :rtype: None
         """
         super().__init__(nats_client, database=database)
         self._owners_write_owed = owners_write_owed
+        self._keeps_records = keeps_records
         self._change_retention = change_retention
         self._restored_from_l3 = restored_from_l3
         self._restore_wait = restore_wait
@@ -1443,6 +1450,7 @@ class EpochGenerationSource(_ChangeLogReading):
         copy_prefixes: Sequence[Mapping[str, str]] | None = None,
         unconfirmed_outcome: Mapping[str, Any] | None = None,
         run_deleted_at: Sequence[int] | None = None,
+        keep: bool = False,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
@@ -1522,6 +1530,12 @@ class EpochGenerationSource(_ChangeLogReading):
         :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
             (:attr:`~threetears.core.collections.epoch_change.EpochChange.run_deleted_at`)
         :ptype run_deleted_at: Sequence[int] | None
+        :param keep: the table has a durable list of delta files (its writer said so on the commit,
+            ``COMMIT_LISTED_FIELD``): every record of the write is appended kept (``Nats-TTL: never``) and stays until the
+            hub removes it once the list holds it and the log has aged past it (:meth:`remove_listed`; plan 2 T7b,
+            the owner's ruling). Only where the log keeps records (``ChangeLogState.keeps_records``): on any other log the
+            write is appended as before
+        :ptype keep: bool
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1643,6 +1657,9 @@ class EpochGenerationSource(_ChangeLogReading):
         # a reset voids every older record of its table (each follower already reloads on it), so it replaces them
         # on the log and frees their room; nothing else does: any other record may be a follower's only news of a row
         supersedes = reason == "reset" and rows is None and not keys_unknown
+        # kept only where the log takes it: a stream without allow_msg_ttl refuses the header (10166), and the log a write
+        # last saw says so (allow_msg_ttl is never turned off, so a log that kept records still does)
+        kept = keep and state.keeps_records
         seq = 0
         first: int | None = None
         for owner, stored in bodies:
@@ -1650,11 +1667,12 @@ class EpochGenerationSource(_ChangeLogReading):
             # commit's earlier records between the two by key
             body = stored if first is None else epoch_body_from(stored, first)
             try:
-                seq = await self._append(table_name, body, owner, supersedes=supersedes)
+                seq = await self._append(table_name, body, owner, supersedes=supersedes, keep=kept)
             except KvBucketNotFoundError:
                 state = await self._declare()
+                kept = keep and state.keeps_records
                 try:
-                    seq = await self._append(table_name, body, owner, supersedes=supersedes)
+                    seq = await self._append(table_name, body, owner, supersedes=supersedes, keep=kept)
                 except KvBucketNotFoundError as exc:
                     raise GenerationUnavailableError(
                         f"the epoch change log vanished as {table_name!r} advanced"
@@ -1705,7 +1723,9 @@ class EpochGenerationSource(_ChangeLogReading):
             raise L2LostError(f"the epoch change log went; {table_name!r}'s write does not commit") from exc
         return _token(state.incarnation, seq)
 
-    async def _append(self, table_name: str, body: bytes, tenant: str | None, *, supersedes: bool = False) -> int:
+    async def _append(
+        self, table_name: str, body: bytes, tenant: str | None, *, supersedes: bool = False, keep: bool = False
+    ) -> int:
         """append one epoch's body under the table's key for ``tenant``, and say its sequence.
 
         An ordinary append is refused, as a full log refuses it, once the log holds more than its bound less the
@@ -1720,6 +1740,8 @@ class EpochGenerationSource(_ChangeLogReading):
         :ptype tenant: str | None
         :param supersedes: whether the record replaces its key's older records (a reset)
         :ptype supersedes: bool
+        :param keep: whether the record never expires by age (a listed table's, on a log that keeps records)
+        :ptype keep: bool
         :return: the sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the log is absent
@@ -1733,7 +1755,7 @@ class EpochGenerationSource(_ChangeLogReading):
                 await self._refuse_inside_reserve()
             else:
                 try:
-                    return await change_log.append(key, body, msg_id=msg_id, supersedes=True)
+                    return await change_log.append(key, body, msg_id=msg_id, supersedes=True, keep=keep)
                 except KvRollupRefusedError as exc:
                     # a log whose owner has not permitted rollups yet (mid-deploy) takes the reset plainly, as before;
                     # it then frees nothing. Counted and logged as an L2 refusal, so a log left without rollups shows
@@ -1744,6 +1766,8 @@ class EpochGenerationSource(_ChangeLogReading):
                         what="the epoch change log does not permit rollups yet, so a reset is appended plainly and "
                         "frees none of its table's older records",
                     )
+            if keep:
+                return await change_log.append(key, body, msg_id=msg_id, keep=True)
             return await change_log.append(key, body, msg_id=msg_id)
         except KvBucketNotFoundError:
             raise
@@ -2006,7 +2030,12 @@ class EpochGenerationSource(_ChangeLogReading):
         :raises GenerationUnavailableError: when the log is absent or cannot be read or updated
         """
         try:
-            changes = await self._log().raise_bound(self._change_retention.max_bytes, rollups=rollups)
+            if self._keeps_records:
+                changes = await self._log().raise_bound(
+                    self._change_retention.max_bytes, rollups=rollups, keep_records=True
+                )
+            else:
+                changes = await self._log().raise_bound(self._change_retention.max_bytes, rollups=rollups)
         except KvError as exc:
             raise GenerationUnavailableError(f"the epoch change log's bound could not be raised: {exc}") from exc
         if changes:
@@ -2030,6 +2059,89 @@ class EpochGenerationSource(_ChangeLogReading):
             return await self._log().label_cleanup_floor(floor)
         except KvError as exc:
             raise GenerationUnavailableError(f"the change log's cleanup floor could not be published: {exc}") from exc
+
+    async def publish_aged_out_through(self) -> int | None:
+        """publish how far the log has aged out, N, beside it (``ChangeLogState.aged_out_through``), where it moved: the
+        oldest record the log holds that was not kept, less one. The log's owner (its keeper) calls it at each mark.
+
+        WHY (the owner's ruling): a kept record never expires, so once one is the log's oldest the stream's
+        ``first_seq`` stays on it while the records after it age out; every reader judges age by N instead
+        (``ChangeLogState.held_from``). Read from what the log holds, never from a clock: a record is aged out only once
+        NATS let it go.
+
+        Cost: nothing on a log that keeps no records (the stream's ``allow_msg_ttl`` off: no record can be kept, and
+        ``first_seq`` alone is exact). Else one state read and one read by sequence of each kept record between the N
+        last published and the oldest unkept record, plus one: each kept record is read past once, as the log ages past
+        it, never again; with no kept record at the front, one read. One stream update when N moved.
+
+        Known limit, named: N is as fresh as the keeper's last mark (every 30 s). A reader whose mark lies between the
+        N published and how far the log has truly aged by its read, while a kept record holds the front, is judged as
+        if nothing there aged; a record of an unkept table that aged in that span is not seen missing. Without a kept
+        record at the front, ``first_seq`` is exact and decides alone, as before.
+
+        :return: N as published now, or None when the log keeps no records or is absent
+        :rtype: int | None
+        :raises GenerationUnavailableError: when the log cannot be read or updated
+        """
+        try:
+            state = await self._log().state()
+            if state is None or not state.keeps_records:
+                return None
+            published = state.aged_out_through
+            start = max(state.first_seq, (published or 0) + 1)
+            if start > state.last_seq:
+                return published
+            oldest, _reads = await self._log().oldest_unkept(start)
+            through = (oldest - 1) if oldest is not None else state.last_seq
+            if through < state.first_seq or (published is not None and through <= published):
+                # the log's front is an unkept record (first_seq is exact and decides: held_from), or N did not move:
+                # no stream update
+                return published
+            await self._log().label_aged_out_through(through)
+        except KvError as exc:
+            raise GenerationUnavailableError(
+                f"how far the change log has aged out could not be published: {exc}"
+            ) from exc
+        return through
+
+    async def remove_listed(self, key: str, incarnation: str, through: int) -> int | None:
+        """remove a table's records under ``key`` that its durable list holds and the log has aged past: every record
+        of the key up to ``through``, capped at how far the log has aged out (``ChangeLogState.aged_out_through``). The
+        hub calls it for a pod's ask (``threetears.nats.listed_note_requests``), with ``key`` one of the keys that pod
+        reads the table under; no pod removes anything from the shared log itself (the owner's ruling).
+
+        WHY capped at N: a record younger than the log's age may still be some follower's only news of a row; the log
+        lets go of it only as it would by age. Past N every reader already judges it aged out and reads the list.
+
+        Cost: one state read and, when there is something to remove, one purge of the key's subject.
+
+        :param key: the table's key in the log
+        :ptype key: str
+        :param incarnation: the log the list holds the records of
+        :ptype incarnation: str
+        :param through: the newest sequence the list holds every record of the table through
+        :ptype through: int
+        :return: the sequence removed through, or None when nothing may be removed (another incarnation, a log that
+            keeps no records or published no N, or nothing at or below N)
+        :rtype: int | None
+        :raises GenerationUnavailableError: when the log cannot be read or the purge failed
+        """
+        try:
+            state = await self._log().state()
+            if (
+                state is None
+                or state.incarnation != incarnation
+                or not state.keeps_records
+                or state.aged_out_through is None
+            ):
+                return None
+            upto = min(through, state.aged_out_through)
+            if upto < state.first_seq:
+                return None
+            await self._log().remove_through(key, upto)
+        except KvError as exc:
+            raise GenerationUnavailableError(f"listed records under {key!r} could not be removed: {exc}") from exc
+        return upto
 
     async def observe_change_log_fill(self) -> float | None:
         """measure how full the change log is, set ``threetears_epoch_changes_fill_ratio``, and warn near full.

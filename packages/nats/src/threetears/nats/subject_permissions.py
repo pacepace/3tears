@@ -2220,6 +2220,10 @@ def _tool_pod(
         # schema. The request names no schema; the hub takes it from the VERIFIED token, so this buys reach
         # and never authority over another pod's holds.
         str(Subjects.hub_owed_file_written(namespace=ns)),
+        # the records of a table this pod's durable list holds may leave the epoch change log: the hub removes them
+        # under the keys the VERIFIED pod reads the table by, never past how far the log aged out, so this buys
+        # reach and never authority over the shared log (plan 2 T7b)
+        str(Subjects.hub_listed_records_remove(namespace=ns)),
         # Path-2 consume: a consuming tool resolves an object id -> its stored
         # key (forwarding the invoking agent's identity token; the hub verifies
         # + tenant-scopes). NOT hub_object_commit -- commit is agent-side.
@@ -2554,6 +2558,8 @@ def _hub(
         str(Subjects.hub_cache_index_moved(namespace=ns)),
         # a tool pod wrote an owed delta file: responds by removing its cleanup hold from the pod's own schema
         str(Subjects.hub_owed_file_written(namespace=ns)),
+        # a tool pod's list holds a table's kept records: responds by removing them from the epoch change log
+        str(Subjects.hub_listed_records_remove(namespace=ns)),
         str(Subjects.hub_channel_installs(namespace=ns)),
         str(Subjects.namespace_discover(namespace=ns)),
         str(Subjects.agent_register(namespace=ns)),

@@ -39,6 +39,7 @@ from threetears.core.backends.broker_generation import (
     named_commit_s_min,
     named_commit_scopes,
     named_delta_files,
+    named_listed_tables,
     named_unconfirmed_delta_files,
     note_advanced_generation,
     taken_statement_stamp,
@@ -1203,6 +1204,7 @@ async def advance_for_write(
     owed_kind: OwedKind | None = None,
     copy_prefixes: Sequence[Mapping[str, str]] | None = None,
     unconfirmed_outcome: Mapping[str, Any] | None = None,
+    keep: bool | None = None,
 ) -> str | None:
     """advance ``table_name`` after a write that ran in ``schema``, each record under the tenant its table declares.
 
@@ -1288,6 +1290,11 @@ async def advance_for_write(
         reads this parameter from the signature before it passes it). Named only beside an unconfirmed file; ``None``
         names none, and its writer confirms the file from L3 by key as before
     :ptype unconfirmed_outcome: Mapping[str, Any] | None
+    :param keep: whether the table has a durable list of delta files, so its records are appended kept until the list
+        holds them (plan 2 T7b): the broker passes whether its request named the table in ``COMMIT_LISTED_FIELD``;
+        ``None`` takes whether the commit being settled in this context named it (``naming_listed_tables``), not kept
+        when it named none
+    :ptype keep: bool | None
     :return: the token the advance wrote, as :func:`~threetears.core.collections.epoch_change.advance_recording`
     :rtype: str | None
     :raises SchemaTenantUnknownError: when the table is declared per schema, the source records changes itself,
@@ -1357,6 +1364,7 @@ async def advance_for_write(
         owed_delta_file=owed_delta_file,
         owed_kind=owed_kind,
         copy_prefixes=copy_prefixes if rows is None else None,
+        keep=keep if keep is not None else table_name in named_listed_tables(),
     )
     if isinstance(token, str) and token:
         # a commit settling in this context collects it: a writer folds its delta files by the generation it wrote

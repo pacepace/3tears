@@ -1328,6 +1328,14 @@ class FakeChangeLog:
         self._restoring: str | None = None
         #: the cleanup floor the owner published, and the incarnation it was published for
         self._floor: tuple[str, int] | None = None
+        #: how far the log has aged out, as the owner published it, and the incarnation it was published for
+        self._aged_through: tuple[str, int] | None = None
+        #: whether the log takes kept records (the stream's ``allow_msg_ttl``): never turned off once on
+        self._keeps = False
+        #: the sequences of the kept records it holds: never dropped by :meth:`age_out`. Replaced whole
+        self._kept: frozenset[int] = frozenset()
+        #: every key a purge removed records of, in order, with the sequence it removed through
+        self.removed: list[tuple[str, int]] = []
         self._entries: list[ChangeLogEntry] = []
         self._next_seq = 1
         self._max_bytes: int | None = None
@@ -1413,6 +1421,9 @@ class FakeChangeLog:
             self._continues = continues
             self._restoring = restoring
             self._floor = None
+            self._aged_through = None
+            self._keeps = False
+            self._kept = frozenset()
             self._incarnation = incarnation or f"fake-{uuid7()}"
             self._max_bytes = max_bytes
             self._max_age = max_age
@@ -1454,6 +1465,12 @@ class FakeChangeLog:
             restoring=self._restoring,
             cleanup_floor=self._floor[1] if self._floor is not None and self._floor[0] == self._incarnation else None,
             open_to_writers=self._open_to is None,
+            keeps_records=self._keeps,
+            aged_out_through=(
+                self._aged_through[1]
+                if self._aged_through is not None and self._aged_through[0] == self._incarnation
+                else None
+            ),
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
@@ -1485,13 +1502,32 @@ class FakeChangeLog:
         assert state is not None
         return state
 
-    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]:
-        """raise the bound to ``max_bytes`` when lower (never lowering it), and with ``rollups`` permit them.
+    async def label_aged_out_through(self, through: int) -> ChangeLogState:
+        """publish how far the log has aged out, N, for its current incarnation.
+
+        :param through: N
+        :ptype through: int
+        :return: what it holds after
+        :rtype: ChangeLogState
+        """
+        self._present_or_raise()
+        self._aged_through = (self._incarnation, through)
+        state = await self.state()
+        assert state is not None
+        return state
+
+    async def raise_bound(
+        self, max_bytes: int, *, rollups: bool, keep_records: bool = False
+    ) -> dict[str, tuple[Any, Any]]:
+        """raise the bound to ``max_bytes`` when lower (never lowering it), with ``rollups`` permit them, and with
+        ``keep_records`` permit kept records (never turned off again).
 
         :param max_bytes: the bound the log should hold at least
         :ptype max_bytes: int
         :param rollups: whether to permit superseding appends
         :ptype rollups: bool
+        :param keep_records: whether to permit kept appends
+        :ptype keep_records: bool
         :return: each setting changed, as ``{field: (before, after)}``; empty when nothing changed
         :rtype: dict[str, tuple[Any, Any]]
         :raises KvBucketNotFoundError: when the log is absent
@@ -1505,6 +1541,9 @@ class FakeChangeLog:
         if rollups and not self._rollups:
             changes["allow_rollup_hdrs"] = (False, True)
             self._rollups = True
+        if keep_records and not self._keeps:
+            changes["allow_msg_ttl"] = (False, True)
+            self._keeps = True
         return changes
 
     @property
@@ -1525,8 +1564,11 @@ class FakeChangeLog:
         """
         return self._max_age
 
-    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int:
+    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False, keep: bool = False) -> int:
         """append one record, deduplicated by ``msg_id``, and say its sequence.
+
+        With ``keep`` the record is never dropped by :meth:`age_out`; refused, as the server refuses a ``Nats-TTL``
+        header, while the log takes no kept records (:meth:`raise_bound` with ``keep_records``).
 
         With ``supersedes`` the record replaces every older record under ``key``, as the server's
         ``Nats-Rollup: sub`` does: stored first, so refused at the bound like any append, then every older record
@@ -1542,9 +1584,12 @@ class FakeChangeLog:
         :ptype msg_id: str
         :param supersedes: whether this record replaces every older record under ``key``
         :ptype supersedes: bool
+        :param keep: whether the record never expires by age
+        :ptype keep: bool
         :return: the sequence
         :rtype: int
         :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups
+        :raises KvError: when ``keep`` and the log takes no kept records
         """
         self._reachable()
         if not self._present:
@@ -1560,6 +1605,8 @@ class FakeChangeLog:
             raise KvRollupRefusedError(
                 f"change log {self._bucket} refused a superseding append: rollup not permitted", bucket=self._bucket
             )
+        if keep and not self._keeps:
+            raise KvError(f"change log {self._bucket} refused an append: per-message TTL is disabled")
         size = len(key) + len(value) + _STORED_MESSAGE_OVERHEAD
         if self._max_bytes is not None and self._bytes + size > self._max_bytes:
             raise KvFullError(
@@ -1568,6 +1615,8 @@ class FakeChangeLog:
         seq = self._next_seq
         self._next_seq += 1
         self._entries.append(ChangeLogEntry(seq=seq, key=key, value=value))
+        if keep:
+            self._kept = self._kept | {seq}
         self._bytes += size
         if supersedes:
             superseded = [entry for entry in self._entries if entry.key == key and entry.seq < seq]
@@ -1605,6 +1654,65 @@ class FakeChangeLog:
         self._by_sequence_granted()
         self._present_or_raise()
         return next((entry for entry in self._entries if entry.seq == seq), None)
+
+    async def oldest_unkept(self, seq: int) -> tuple[int | None, int]:
+        """the oldest record at or after ``seq`` that was not appended kept, and the records read to find it (each
+        kept record passed, and the answer).
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: its sequence, or ``None`` when every record from ``seq`` on is kept; and the records read
+        :rtype: tuple[int | None, int]
+        :raises KvReadRefusedError: when :attr:`granted_reads` is set: a pod's grant never names the message get
+        """
+        self._by_sequence_granted()
+        self._present_or_raise()
+        reads = 0
+        for entry in self._entries:
+            if entry.seq < seq:
+                continue
+            reads += 1
+            if entry.seq not in self._kept:
+                return entry.seq, reads
+        return None, reads + 1
+
+    async def remove_through(self, key: str, seq: int) -> None:
+        """remove every record under ``key`` up to and including ``seq``, as a purge of the key's subject does.
+
+        :param key: the key
+        :ptype key: str
+        :param seq: the newest sequence to remove
+        :ptype seq: int
+        :return: None
+        :rtype: None
+        """
+        self._present_or_raise()
+        gone = [entry for entry in self._entries if entry.key == key and entry.seq <= seq]
+        self._entries = [entry for entry in self._entries if entry.key != key or entry.seq > seq]
+        self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in gone)
+        self._kept = self._kept - {entry.seq for entry in gone}
+        self.removed.append((key, seq))
+
+    def advance_head(self, count: int) -> None:
+        """move the log's head on by ``count`` records no test reads, held nowhere (they aged out as they came): a night
+        of other tables' records at no cost a record.
+
+        :param count: the records
+        :ptype count: int
+        :return: None
+        :rtype: None
+        """
+        self._next_seq += count
+
+    def holds(self, seq: int) -> bool:
+        """whether the log holds a record at ``seq``, for a test.
+
+        :param seq: the sequence
+        :ptype seq: int
+        :return: whether it does
+        :rtype: bool
+        """
+        return any(entry.seq == seq for entry in self._entries)
 
     async def next_after(self, key: str, seq: int) -> ChangeLogEntry | None:
         """the first record under ``key`` after ``seq``.
@@ -1701,15 +1809,16 @@ class FakeChangeLog:
             self._watchers = with_entry(self._watchers, key, _without_one(self._watchers[key], queue))
 
     def age_out(self, upto: int) -> None:
-        """drop every record up to and including sequence ``upto``, oldest first, as retention does.
+        """drop every record up to and including sequence ``upto``, oldest first, as retention does; a kept record
+        stays, as one appended ``Nats-TTL: never`` does, and holds the log's front where it is the oldest.
 
         :param upto: the newest sequence to drop
         :ptype upto: int
         :return: None
         :rtype: None
         """
-        gone = [entry for entry in self._entries if entry.seq <= upto]
-        self._entries = [entry for entry in self._entries if entry.seq > upto]
+        gone = [entry for entry in self._entries if entry.seq <= upto and entry.seq not in self._kept]
+        self._entries = [entry for entry in self._entries if entry.seq > upto or entry.seq in self._kept]
         self._bytes -= sum(len(entry.key) + len(entry.value) + _STORED_MESSAGE_OVERHEAD for entry in gone)
         if not self._entries:
             self._next_seq = max(self._next_seq, upto + 1)
@@ -1718,6 +1827,7 @@ class FakeChangeLog:
         """take the log away, as a broker restart on memory storage does."""
         self._present = False
         self._entries = []
+        self._kept = frozenset()
         self._bytes = 0
 
 

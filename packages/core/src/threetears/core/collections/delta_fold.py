@@ -169,7 +169,7 @@ from functools import partial
 from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, Protocol
 
 from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter, gauge, histogram
@@ -302,6 +302,10 @@ from threetears.core.arrow_keys import (
     rows_not_named,
 )
 
+
+if TYPE_CHECKING:
+    from threetears.nats.change_log import ChangeLogState
+
 __all__ = ["DeltaFolds", "FoldedTable", "RebuildConcurrency"]
 
 log = get_logger(__name__)
@@ -322,6 +326,21 @@ class _OwedConfirmer(Protocol):
         :rtype: str
         """
         ...
+
+
+#: what asks the hub to remove a table's records its durable list holds from the epoch change log (the pod wires
+#: ``threetears.nats.listed_record_requests.ask_remove_listed_records`` with its identity): called with the table, the
+#: log's incarnation and the sequence the list holds every record of the table through. Raises when the ask did not
+#: complete; the fold asks again on its next list round
+_ListedRecordsRemover = Callable[[str, str, int], Awaitable[None]]
+
+#: the fold's asks that the hub remove listed records from the change log, by outcome: ``asked`` (the hub answered),
+#: ``failed`` (no answer or a refusal: asked again next round)
+_LISTED_REMOVALS = counter(
+    "delta_list_removal_asks_total",
+    description="the writer's asks that the hub remove change-log records its durable delta lists hold, by outcome",
+    label_names=("outcome",),
+)
 
 
 #: a round's outcome: ``folded`` (a full published), ``nothing_due`` (no state reached half its part), ``no_full`` (no
@@ -1456,6 +1475,15 @@ class DeltaFolds:
         #: holds every record through, by its newest entry or by the reach recorded beside it. A list round records a
         #: reach only where :attr:`_lists`' token is past it. A read-only snapshot replaced whole by the owner
         self._reached: Mapping[str, str] = MappingProxyType({})
+        #: each table's newest record its list is past by an entry (listed, or inside a gap entry's span), as this writer
+        #: wrote it or found it at the list's head: what an ask to remove listed records may reach (plan 2 T7b). A
+        #: read-only snapshot replaced whole
+        self._listed_newest: Mapping[str, str] = MappingProxyType({})
+        #: each table's records the hub was asked to remove from the log, through this token, the ask answered: never
+        #: asked again for the same records. A read-only snapshot replaced whole
+        self._removal_asked: Mapping[str, str] = MappingProxyType({})
+        #: what asks the hub to remove listed records (:meth:`remove_listed_by`); None asks nothing, as before
+        self._remover: _ListedRecordsRemover | None = None
         #: the (table, scope) parts copies asked to be cut by run (:meth:`range_part`), for the next round; then those
         #: the running round rewrites; then those a round could not cut (answered ``unranged`` for the writer's life, so
         #: a copy's ask never loops a rewrite). Each a frozenset replaced whole by the owner
@@ -2371,6 +2399,33 @@ class DeltaFolds:
         """
         self._post(_Confirmed(table=table, file=file, epoch=epoch, keys_only=True))
 
+    def listed_tables(self) -> frozenset[str]:
+        """the tables this writer keeps a durable list of delta files for (:mod:`~threetears.core.collections.
+        delta_list`): every table it folds. Named on each commit and load the writer sends
+        (``NatsProxyL3Backend.tell_listed_tables``), so the broker keeps those tables' records in the change log until
+        the list holds them (plan 2 T7b; the owner's ruling).
+
+        WHY every folded table and not the lists already begun: a list begins at the first list round, and a table
+        whose round failed so far is still one the fold lists; its records are kept from its first commit.
+
+        :return: the table names
+        :rtype: frozenset[str]
+        """
+        return frozenset(self.tables)
+
+    def remove_listed_by(self, remover: _ListedRecordsRemover | None) -> None:
+        """name what asks the hub to remove the change log's records a table's list holds (plan 2 T7b;
+        the owner's ruling: the pod asks, the hub removes). After each list round, for each table whose list holds a
+        record the log has aged past (``ChangeLogState.aged_out_through``) and not yet asked for, the fold asks once.
+        Unset, nothing is asked, as before.
+
+        :param remover: what asks; None stops asking
+        :ptype remover: _ListedRecordsRemover | None
+        :return: nothing
+        :rtype: None
+        """
+        self._remover = remover
+
     def confirm_owed_by(self, confirmer: _OwedConfirmer) -> None:
         """name what writes the owed files this fold's tables' records name (``delta_recreate.DeltaRecreator``, built
         after the fold, which it tells): the fold hands it each owed record its start walk and its durable list's walk
@@ -3133,7 +3188,8 @@ class DeltaFolds:
                 quiet_round,
                 str(self.root),
                 term,
-                (state.incarnation, state.first_seq, state.last_seq),
+                # judged by how far the log has aged out, never by a kept record holding its front (plan 2 T7b)
+                (state.incarnation, state.held_from, state.last_seq),
                 tuple((name, newest.get(name, 0)) for name in judged),
                 busy,
                 tuple(name for name in judged if name not in self._refolded),
@@ -3274,11 +3330,14 @@ class DeltaFolds:
             return
         front: str | None = None
         heard: Mapping[str, _Heard] = {}
+        state: ChangeLogState | None = None
         if isinstance(changes, EpochLogNewest):
             try:
                 state, _ = await changes.newest_epochs(())
                 if state is not None:
-                    front = f"{state.incarnation}:{max(state.first_seq - 1, 0)}"
+                    # a list begun now starts where the log holds every record, past what it aged out (a kept record
+                    # holding the front says nothing of the unkept ones beside it: ChangeLogState.held_from)
+                    front = f"{state.incarnation}:{max(state.held_from - 1, 0)}"
                     heard = await self._heard(changes, state.incarnation, state.last_seq)
             except GenerationUnavailableError as error:
                 # NOSILENT: logged and counted; the next round reads the log again
@@ -3308,6 +3367,53 @@ class DeltaFolds:
                     what="the writer's round adding to a table's delta list failed; walked again next round",
                 )
         await self._record_reaches()
+        if state is not None:
+            await self._ask_removals(state)
+
+    async def _ask_removals(self, state: ChangeLogState) -> None:
+        """ask the hub, once per table and point, to remove the change log's records the table's list holds and the
+        log has aged past (plan 2 T7b): through the older of the list's newest listed record and how far the log aged
+        out (``ChangeLogState.aged_out_through``). Nothing on a log that keeps no records, publishes no aged-out number,
+        or with no remover named. Never raises but on cancellation: a failed ask is logged and counted, and asked again
+        next round.
+
+        Cost: no read (the round's own state read, and what the round listed). One request a table whose newest listed
+        record the log aged past since its last ask: a table that listed nothing new asks nothing, so the asks follow
+        the changes, never the tables or the rounds.
+
+        :param state: the log, as this round read it
+        :ptype state: ChangeLogState
+        :return: nothing
+        :rtype: None
+        """
+        remover = self._remover
+        aged = state.aged_out_through
+        if remover is None or not state.keeps_records or aged is None:
+            return
+        for name, newest in sorted(self._listed_newest.items()):
+            parsed = split_generation_token(newest)
+            if parsed is None or parsed[0] != state.incarnation:
+                continue
+            through = min(parsed[1], aged)
+            asked = split_generation_token(self._removal_asked.get(name, ""))
+            if through < state.first_seq or (asked is not None and asked[0] == parsed[0] and asked[1] >= through):
+                # nothing of the list's at or below what the log aged out is still held, or it was asked already
+                continue
+            try:
+                await remover(name, state.incarnation, through)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # prawduct:allow prawduct/broad-except -- an ask never fails a write: contained, counted, asked again next round
+                _LISTED_REMOVALS.labels(outcome="failed").inc()
+                contain(
+                    error,
+                    log=log,
+                    what="asking the hub to remove a table's listed records from the change log failed; asked again "
+                    "next round",
+                )
+                continue
+            _LISTED_REMOVALS.labels(outcome="asked").inc()
+            self._removal_asked = with_entry(self._removal_asked, name, f"{state.incarnation}:{through}")
 
     async def _heard(self, changes: EpochLogNewest, incarnation: str, head: int) -> Mapping[str, _Heard]:
         """what the list round must read of the log to say how far each table's walk reaches (``delta_list``, "How far
@@ -3341,7 +3447,7 @@ class DeltaFolds:
         if any(newest.get(name, 0) == 0 for name in asked):
             later, _ = await changes.newest_epochs(())
             if later is not None and later.incarnation == incarnation:
-                front_after = later.first_seq
+                front_after = later.held_from
         return {
             name: _Heard(
                 incarnation=incarnation, head=state.last_seq, newest=newest.get(name, 0), front_after=front_after
@@ -3435,10 +3541,17 @@ class DeltaFolds:
                 trusted = _trusted_reach(reach, head[0])
                 through = trusted if trusted is not None and _past(trusted, head[1]) else head[1]
                 held = (incarnation, head[0], through)
+                # the newest record the list names: what a first ask to remove listed records may reach after a start
+                self._listed_newest = with_entry(self._listed_newest, name, head[1])
                 self._reached = with_entry(self._reached, name, through)
         _, position, through = held
         entries: list[tuple[Any, ...]] = []
+        # the newest record this round's entries carry the list past (listed, or inside a gap entry's span)
+        passed: str | None = None
         if split_generation_token(through) is not None and newest > int(through.rpartition(":")[2]):
+            # judged by how far the log aged out (ChangeLogState.held_from), never by a kept record holding its front:
+            # nothing in the log says whether an unkept record of the table beside a kept one aged out (plan 2 T7b,
+            # stopped: the owner's to settle), so a walk past the log's age stays the gap entry below, never a skip
             walk = await changes.changes_after(name, through, now)
             fileless = self._fileless_past_full(name, walk) if name not in self._fileless else None
             if fileless is not None:
@@ -3451,11 +3564,15 @@ class DeltaFolds:
                 # before the list moves past it, so a failed write is met again by the next round's walk
                 await self._confirm_owed(name, walk.changes)
                 entries = [delta_list_entry(position + index, change) for index, change in enumerate(walk.changes, 1)]
+                passed = walk.changes[-1].token if walk.changes else None
             elif walk.reason in ("aged_out", RECORD_DROPPED):
                 # WHY (owner's ruling 2026-12-04): a record the log dropped is gone for good, as one retention took: a
                 # record is never "not yet" on this walk. Walked again, it met the same drop every round, and the
                 # table's list never moved again; it is the same gap
                 entries = [delta_list_gap(position + 1, through, now)]
+                # the list is past every record of the span, kept ones included: they may leave the log once it aged
+                # past them, or a kept record the list will never read would hold the log's room for ever
+                passed = now
                 _LIST_ROUNDS.labels(outcome="gap").inc()
                 log.warning(
                     "records of a table left the epoch log before the writer listed them: its delta list names the "
@@ -3484,6 +3601,8 @@ class DeltaFolds:
             if entries:
                 position = int(entries[-1][0])
                 _LIST_ENTRIES.labels(table=name).inc(len(entries))
+                if passed is not None:
+                    self._listed_newest = with_entry(self._listed_newest, name, passed)
             _LIST_BYTES.labels(table=name).inc(size)
             _LIST_ROUNDS.labels(outcome="written" if files else "current").inc()
             if entries or begun:

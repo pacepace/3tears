@@ -364,7 +364,7 @@ class _QuietSnapshot:
         state = self._state
         if parts is None or parts[0] != state.incarnation:
             return EpochQuiet(through=None)
-        aged_out = state.first_seq > parts[1] + 1 and state.last_seq > parts[1]
+        aged_out = state.held_from > parts[1] + 1 and state.last_seq > parts[1]
         quiet = self._newest.get(table_name, 0) <= parts[1] and state.last_seq > parts[1]
         return EpochQuiet(through=f"{state.incarnation}:{state.last_seq}" if quiet else None, aged_out=aged_out)
 

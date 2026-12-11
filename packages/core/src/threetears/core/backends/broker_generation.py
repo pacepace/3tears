@@ -65,7 +65,7 @@ keeps the two answers the same.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
@@ -88,6 +88,7 @@ __all__ = [
     "CLEANUP_FLOOR_FIELD",
     "COMMIT_SCOPES_FIELD",
     "COMMIT_S_MAX_FIELD",
+    "COMMIT_LISTED_FIELD",
     "COMMIT_S_MIN_FIELD",
     "COPY_PREFIXES_FIELD",
     "DELTA_FILES_FIELD",
@@ -112,6 +113,7 @@ __all__ = [
     "named_in_block",
     "named_commit_generation",
     "named_commit_s_max",
+    "named_listed_tables",
     "named_commit_s_min",
     "named_commit_scopes",
     "named_copy_prefixes",
@@ -120,6 +122,7 @@ __all__ = [
     "naming_changed_rows",
     "naming_commit_generations",
     "naming_commit_s_max",
+    "naming_listed_tables",
     "naming_commit_s_min",
     "naming_commit_scopes",
     "naming_copy_prefixes",
@@ -626,6 +629,42 @@ def named_commit_s_max() -> int | None:
     :rtype: int | None
     """
     return named_in_block(_COMMIT_S_MAX, None)
+
+
+#: the request field naming the writer's tables that have a durable list of delta files, sent on ``l3.tx.commit`` and
+#: ``l3.load_files`` by a pod whose writer keeps lists (``DeltaFolds.listed_tables``): a list of table names. A broker
+#: that knows it appends every epoch record of such a table kept (``Nats-TTL: never``, on a log that keeps records), so
+#: a record stays in the log until the list holds it and the hub removes it (plan 2 T7b; the owner's ruling: told
+#: on each commit, as one optional field). Expand only: a pod that sends none and a broker that ignores it (its request
+#: model drops unknown fields) both keep today's behaviour exactly: no record is kept. The hub imports this name.
+COMMIT_LISTED_FIELD: Final = "listed_tables"
+
+#: the tables with a durable list, as the commit being made in this context names them (:func:`naming_listed_tables`)
+_COMMIT_LISTED: ContextVar[BlockNamed[frozenset[str]] | None] = ContextVar("threetears_commit_listed", default=None)
+
+
+@contextmanager
+def naming_listed_tables(tables: Collection[str]) -> Iterator[None]:
+    """name the tables with a durable list for the commits made inside this block: an advance a process writes its
+    own record for keeps those tables' records (:func:`~threetears.core.collections.generation.advance_for_write`), as
+    the broker does for :data:`COMMIT_LISTED_FIELD`. Replaces what an enclosing block named.
+
+    :param tables: the table names
+    :ptype tables: Collection[str]
+    :return: a context in which the commits name them
+    :rtype: Iterator[None]
+    """
+    with naming_in_block(_COMMIT_LISTED, frozenset(tables)):
+        yield
+
+
+def named_listed_tables() -> frozenset[str]:
+    """the tables with a durable list, as the commit being made in this context names them.
+
+    :return: their names; empty when none is named
+    :rtype: frozenset[str]
+    """
+    return named_in_block(_COMMIT_LISTED, frozenset())
 
 
 #: the request field saying whether the write a request carries stamps row epochs: ``true`` for rows of a table that

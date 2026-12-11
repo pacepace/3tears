@@ -1590,6 +1590,24 @@ class Subjects:
         return Subject(path=f"{_ns_or(namespace)}.hub.owed.file.written", kind="point")
 
     @classmethod
+    def hub_listed_records_remove(cls, *, namespace: str | None = None) -> Subject:
+        """request/reply subject for a tool pod asking the hub to remove from the epoch change log the records of a
+        table its durable list of delta files holds.
+
+        A listed table's records are appended kept (``Nats-TTL: never``) until the list holds them (plan 2 T7b); the
+        writing pod asks (``threetears.nats.listed_record_requests.ask_remove_listed_records``) and the hub removes the
+        table's records under the keys the VERIFIED pod reads it by, up to how far the log has aged out
+        (``threetears.epoch.EpochGenerationSource.remove_listed``). The pod forwards its ``identity_token``; the request
+        names no key, so it buys reach and never authority, and no pod holds a purge of the shared log.
+
+        :param namespace: the subject namespace; the process's default when omitted
+        :ptype namespace: str | None
+        :return: subject ``{ns}.hub.epoch.listed.remove``
+        :rtype: Subject
+        """
+        return Subject(path=f"{_ns_or(namespace)}.hub.epoch.listed.remove", kind="point")
+
+    @classmethod
     def hub_channel_engagement_default_resolve(cls, *, namespace: str | None = None) -> Subject:
         """request/reply subject for resolving a channel's default engagement.
 

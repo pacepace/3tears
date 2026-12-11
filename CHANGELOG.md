@@ -6,6 +6,44 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, nats, epoch: the change log can keep a listed table's records until the hub removes them (plan 2 T7b, expand)
+
+**Added**, every part off until a site turns it on (the owner's rulings):
+
+- *The pod names its listed tables.* `NatsProxyL3Backend.tell_listed_tables(provider)` puts
+  `COMMIT_LISTED_FIELD` (`listed_tables`, a list of table names) on each `l3.tx.commit` and `l3.load_files`; the writer
+  hands in `DeltaFolds.listed_tables()` (every table it folds). No provider, no field: the request is byte for byte as
+  before. `naming_listed_tables` names them for an advance a process writes itself.
+- *The writer keeps those tables' records.* `advance_for_write(..., keep=)` (the broker passes whether its request
+  named the table) and `EpochGenerationSource.advance_with_change(..., keep=True)` append the records with
+  `Nats-TTL: never`, only on a log whose stream takes kept records (`ChangeLogState.keeps_records`, the stream's
+  `allow_msg_ttl`); on any other log, and from a source built before `keep`, the write is appended as before. The
+  stored record is the same bytes either way.
+- *The owner turns it on, per site.* `EpochGenerationSource(..., keeps_records=True)` makes the keeper's
+  `raise_bound` turn on `allow_msg_ttl` (`NatsChangeLog.raise_bound(..., keep_records=True)`), which NATS never turns
+  off again. A change to the site that runs the log: on only where that site's owner agreed it.
+- *How far the log aged out, published.* At each mark the keeper publishes N, the oldest record the log holds that is
+  not kept, less one (`EpochGenerationSource.publish_aged_out_through`, metadata `threetears_aged_out_through`,
+  `ChangeLogState.aged_out_through`): one read on a log with no kept record at its front, nothing on a log that keeps
+  none. Every reader judges age by `ChangeLogState.held_from` (the later of `first_seq` and N + 1): with no N
+  published it is `first_seq`, as before.
+- *The pod asks, the hub removes.* `DeltaFolds.remove_listed_by(remover)`: after each list round the fold asks once a
+  table whose list is past (listed, or a gap entry) a record the log aged past; the pod wires
+  `threetears.nats.listed_record_requests.ask_remove_listed_records` on `Subjects.hub_listed_records_remove`, granted to
+  tool pods and answered by the hub (`TolerantListedRecordsRemoveRequest`). The hub calls
+  `EpochGenerationSource.remove_listed(key, incarnation, through)` for each key the verified pod reads the table under:
+  one purge of that key's subject, never past N (`NatsChangeLog.remove_through`; the log denies deleting one message).
+
+**Not built, the owner's to settle:** a list fallen past the log's age still writes its gap entry, kept records or
+not. The log cannot say whether an unkept record of a listed table, appended after a kept one under the same key,
+aged out; a walk judged by what the log holds skipped such a record silently, and the table's generation read went
+back to the older kept record. Until settled, the writer must never append an unkept record to a key after a kept one.
+
+**Consumers:** the hub reads `COMMIT_LISTED_FIELD` on `l3.tx.commit` and `l3.load_files` and passes
+`keep=table in listed` to `advance_for_write`; answers `hub_listed_records_remove`; sets `keeps_records` per site.
+The reports pod calls `tell_listed_tables(folds.listed_tables)` and `folds.remove_listed_by(...)`. Roll the readers
+(every pod and the hub) before any site turns kept records on.
+
 ### core: a set's failed cuts from one read of its position
 
 **Added** (cobalt dev: a reports move proving 886 unchanged cuts read one failed record a cut, most of a 41 s move).

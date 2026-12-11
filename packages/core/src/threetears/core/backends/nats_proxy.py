@@ -27,7 +27,7 @@ import functools
 import json
 import os
 from datetime import UTC, datetime, timedelta
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn
 from uuid import UUID, uuid7
@@ -60,6 +60,7 @@ from threetears.core.backends.json_in_turns import loads_in_turns
 from threetears.core.backends.broker_generation import (
     CHANGED_ROWS_FIELD,
     CLEANUP_DELETE_FIELD,
+    COMMIT_LISTED_FIELD,
     COMMIT_S_MAX_FIELD,
     COMMIT_S_MIN_FIELD,
     COMMIT_SCOPES_FIELD,
@@ -78,6 +79,7 @@ from threetears.core.backends.broker_generation import (
     named_commit_scopes,
     named_copy_prefixes,
     named_delta_files,
+    named_listed_tables,
     note_load_answer,
     note_sent_request,
     refuse_cleanup_non_delete,
@@ -1079,6 +1081,9 @@ class NatsProxyL3Backend:
         self.ns = namespace_prefix
         self.agent_id = agent_id
         self._identity_token = identity_token
+        #: the writer's tables with a durable list of delta files, asked on each commit and load
+        #: (:meth:`tell_listed_tables`); None names none, and the requests carry no such field, as before
+        self._listed_tables: Callable[[], Collection[str]] | None = None
         self._pop_key = pop_key
         self._unproven_logged = False
         self._on_superseded = on_superseded
@@ -1641,6 +1646,8 @@ class NatsProxyL3Backend:
             payload["key_prefixes"] = [
                 {column: transport_param(value) for column, value in prefix.items()} for prefix in key_prefixes
             ]
+        # the writer's listed tables: the broker keeps the load's records of them until each list holds them (T7b)
+        self.name_listed_tables(payload)
         named = named_delta_files()
         if named:
             # saved before this request (a table that opts in to delta files): the broker names it in the epoch record
@@ -1777,6 +1784,36 @@ class NatsProxyL3Backend:
             # a load of a table that stamps carries its one stamp: the broker commits the load, so its records name it
             **stamp_fields(),
         }
+
+    def tell_listed_tables(self, listed: Callable[[], Collection[str]] | None) -> None:
+        """name, on each commit and load this backend sends, the writer's tables that have a durable list of delta files
+        (:data:`~threetears.core.backends.broker_generation.COMMIT_LISTED_FIELD`): the broker appends those tables'
+        records kept until the list holds them (plan 2 T7b; the owner's ruling). The writer hands in its fold's
+        :meth:`~threetears.core.collections.delta_fold.DeltaFolds.listed_tables`; ``None`` stops naming them.
+
+        :param listed: asked on each request for the table names; never cached, so a table the fold starts listing is
+            named from the next commit on
+        :ptype listed: Callable[[], Collection[str]] | None
+        :return: None
+        :rtype: None
+        """
+        self._listed_tables = listed
+
+    def name_listed_tables(self, payload: dict[str, Any]) -> None:
+        """put the writer's listed tables on ``payload`` (:meth:`tell_listed_tables`, and any named in this context by
+        :func:`~threetears.core.backends.broker_generation.naming_listed_tables`); nothing when none is, so the request
+        is byte for byte as before.
+
+        :param payload: a commit's or a load's request
+        :ptype payload: dict[str, Any]
+        :return: None
+        :rtype: None
+        """
+        named = set(named_listed_tables())
+        if self._listed_tables is not None:
+            named.update(self._listed_tables())
+        if named:
+            payload[COMMIT_LISTED_FIELD] = sorted(named)
 
     def forwarded_identity_token(self) -> str:
         """the CURRENT hub-minted identity token to forward on an L3 request.
@@ -3668,6 +3705,10 @@ class _ProxyTransaction:
             # reads the commit's rows back by an epoch range once its record has left the log (plan T9). A broker
             # built before the field drops it
             payload[COMMIT_S_MAX_FIELD] = s_max
+        if action == "commit":
+            # the writer's tables with a durable list: the broker keeps their records until each list holds them, so no
+            # record leaves the log unlisted (plan 2 T7b). A broker built before the field drops it
+            self._backend.name_listed_tables(payload)
         subject = Subjects.l3_tx(action, namespace=self._backend.ns).path
         if action == "rollback":
             # nothing the session wrote lands, so no collection settling it may be handed a token

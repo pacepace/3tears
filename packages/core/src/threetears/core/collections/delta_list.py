@@ -1102,7 +1102,7 @@ async def quiet_past(reader: EpochLogNewest, marks: Mapping[str, tuple[str, int]
         later, _ = await reader.newest_epochs(())
         for table in held_none:
             incarnation, start = starts[table][0]
-            if later is None or later.incarnation != incarnation or later.first_seq > start + 1:
+            if later is None or later.incarnation != incarnation or later.held_from > start + 1:
                 quiet.discard(table)
     return frozenset(quiet)
 
