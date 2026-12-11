@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 __all__ = [
     "PicklesWhole",
     "ChangeLogKeyRefusedError",
+    "ChangeRecordTooLargeError",
     "CommittedEpochHeldError",
     "ConcurrentModificationError",
     "RestoreTooLargeError",
@@ -79,6 +80,41 @@ class ChangeLogKeyRefusedError(PicklesWhole, GenerationUnavailableError):
         self.table = table
         self.keys = keys
         self.tenants = tenants
+
+
+class ChangeRecordTooLargeError(PicklesWhole, GenerationUnavailableError):
+    """Raised when a change-log record would be past the record bound even after the writer's splitting.
+
+    A commit's rows and a whole-table change's prefixes are split into records that each fit
+    (``epoch_change.changed_row_runs``, ``changed_prefix_runs``); what is left past the bound (one row or one prefix
+    alone too large, or a built record past it) no record can hold. It is refused before anything of the commit is
+    appended, and counted (``threetears_change_log_records_refused_total``, by table): never cut short, never recorded
+    as a whole-table change instead. A :class:`GenerationUnavailableError`, as the refusal always was, so every caller
+    catching that still catches it.
+
+    :ivar table: the table
+    :ivar size: the bytes the record (or the row or prefix alone) would take
+    :ivar limit: the bytes it may take
+    """
+
+    def __init__(self, message: str, *, table: str, size: int, limit: int) -> None:
+        """record what was refused.
+
+        :param message: what was refused, with its size and the limit
+        :ptype message: str
+        :param table: the table
+        :ptype table: str
+        :param size: the bytes it would take
+        :ptype size: int
+        :param limit: the bytes it may take
+        :ptype limit: int
+        :return: nothing
+        :rtype: None
+        """
+        super().__init__(message)
+        self.table = table
+        self.size = size
+        self.limit = limit
 
 
 class CommittedEpochHeldError(PicklesWhole, GenerationUnavailableError):
