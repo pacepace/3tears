@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### datasources: a statement's columns from its result's description, never the catalogue
+
+**Added**. `RedshiftDriver.statement_columns(sql, *params, timeout_seconds=None)` runs the statement and answers its
+result's columns from the description the warehouse sends with it, taking no row off the cursor: each a
+`drivers.statement_columns.StatementColumn` (`name`, `type_code`, `type_name` as the catalogue spells it, e.g.
+`character varying`, `timestamp without time zone`; a `numeric`'s `precision` and `scale`; a character type's
+`length`; `type_name` None for a code it does not know, never a guess). The decoding is
+`drivers.statement_columns.redshift_statement_columns`; the type modifiers come from `redshift_connector`'s row
+description through `_redshift_connector_internals.result_type_modifiers`, pinned by a source test. For a relation's
+columns send a statement of no rows (`SELECT * FROM <relation> WHERE 1 = 0`): no catalogue is read. WHY: the reports
+capture's `svv_columns` reads stalled until the session's 300 s statement timeout cancelled them (57014), three times.
+**Consumers**: the SDK's warehouse session passes it on (`statement_columns`); reports' capture learns each table's
+columns from it in place of `svv_columns`.
+
 ### core: `read_arrow`, a statement's answer as Arrow from any read that answers so
 
 **Added**. `cache.duckdb.read_arrow(read, sql, params=())` answers `read.execute_arrow(sql, params)`, typed by the
