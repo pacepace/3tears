@@ -379,3 +379,14 @@ on `fix/pool-load-flakes`. Not granted: merging any PR.
 integration tag (`.12` plus `evals/main`), re-certify the statistics claims and send Discodon the SHA; and (2) to delete
 the merged local branch `worktree-agent-a7ccd82e3ccc129bd` and reap the two delegate worktrees whose commits
 `evals/report-takeaway` already carries, the owner said: "Yes to both".
+
+**2026-12-11 (claims ground step).** Discodon reported that one claim whose citation cannot be repaired loses the ground
+step, and so `<c>_grounded_share`, for the whole cell (prod career-arc run 01a26527: every graded cell lost it, 1 to 3
+of ~50 claims unresolved). Asked, the owner said "Yes to all": (1) a claim that exhausts its ground repairs no longer
+loses the step; it is carried as unresolved, and its failure text and the grader's last reply are stored on the grade.
+(2) The headline `<c>_grounded_share` counts unresolved claims as not grounded (in the denominator, not the numerator),
+the lower bound; a second share with unresolved claims left out is the upper bound, shown as detail beside the headline.
+(3) `<c>_unresolved_share` (unresolved over asserted specific claims) is its own ranked reading per arm, so grader noise
+is read apart from grounding. (4) The step is still lost, under a loss of its own, when a cell's unresolved claims exceed
+the larger of 10% of its asserted specific claims or 2 claims, so a broken grader stays visible. (5) Built on its own
+evals branch after `.13`, shipped to Discodon as `.14`.
