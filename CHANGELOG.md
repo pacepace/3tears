@@ -31,7 +31,11 @@ for every append once a writer runs this release:
 - *The pod asks, the hub removes.* `DeltaFolds.remove_listed_by(remover)`: after each list round the fold asks once a
   table whose list is past (listed, or a gap entry) a record the log aged past; the pod wires
   `threetears.nats.listed_record_requests.ask_remove_listed_records` on `Subjects.hub_listed_records_remove`, granted to
-  tool pods and answered by the hub (`TolerantListedRecordsRemoveRequest`). The hub calls
+  tool pods and answered by the hub (`TolerantListedRecordsRemoveRequest`), which replies with
+  `ListedRecordsRemoveReply` (its `error_code` one of `LISTED_RECORDS_REQUEST_ERROR_CODES`). The ask waits
+  `DEFAULT_LISTED_RECORDS_REQUEST_TIMEOUT_SECONDS` and raises a `ListedRecordsRequestError`:
+  `ListedRecordsRequestRefusedError` for a refusal, `ListedRecordsRequestUnavailableError` for no usable answer (the
+  records stay kept and the fold asks again). The hub calls
   `EpochGenerationSource.remove_listed(key, incarnation, through)` for each key the verified pod reads the table under:
   one purge of that key's subject, never past N (`NatsChangeLog.remove_through`; the log denies deleting one message).
 
