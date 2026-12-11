@@ -35,7 +35,8 @@ criterion still pending is no loss: applying settles it from its stored grade wi
 **A stored cell is graded again under today's claim definition only when asked** (``claims_definition="current"``;
 the default, ``"recorded"``, is everything above, unchanged). Then every claim criterion the result holds under
 another fingerprint than today's (``EvalResult.claim_fingerprints``) is graded again whole, whether its grade
-completed, lost its ground step or was lost whole; one already under today's is left as it is. It reads only what the
+completed, lost its ground step or was lost whole, and one an earlier such re-grade lost, whole or a step; any
+other already under today's is left as it is. It reads only what the
 cell stored: its claim evidence and documents as its trace keeps them (counted under the cut its result records), its
 case, and the run's recorded judge; anything today's definition needs that was not stored (no claim evidence, no
 documents for a criterion that reads groundedness) refuses the criterion by name before anything is written or spent

@@ -304,7 +304,8 @@ async def rejudge_result(
     **Under ``claims_definition="current"`` the claim criteria move to today's definition instead.** Every criterion
     the result holds under another fingerprint than today's is graded again whole, from what its cell stored
     (:func:`~threetears.evals.run.rejudge.current_claim_inputs`), whether it completed, lost a step or was lost whole,
-    and one already under today's is left as it is, lost or not: the lost, web-step and fingerprint rules above do not
+    and one already under today's is left as it is, lost or not, unless an earlier such re-grade lost it, whole or a
+    step, which is graded again the same way: the lost, web-step and fingerprint rules above do not
     apply. The new grade, tally and fingerprint replace the old, and a
     :class:`~threetears.evals.schema.models.ClaimRegrade` keeps what they replaced
     (:func:`~threetears.evals.run.rejudge.apply_claim_regrade`). **It searches nothing:** a criterion with a web budget

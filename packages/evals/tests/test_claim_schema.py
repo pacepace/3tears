@@ -728,9 +728,7 @@ def test_only_a_ground_step_that_stands_leaves_a_claim_unresolved() -> None:
         _counts(unresolved_specific=1)
 
 
-def test_a_ground_step_lost_to_its_unresolved_ceiling_keeps_each_claims_failure_and_reply_through_its_trace() -> (
-    None
-):
+def test_a_ground_step_lost_to_its_unresolved_ceiling_keeps_each_claims_failure_and_reply_through_its_trace() -> None:
     """The ceiling exists to make a broken grader visible, and the stored failure texts and replies are how its fix
     is confirmed: a grade lost to it keeps them, grounded None, and still grounds nothing."""
     over = {**_UNRESOLVED, "grounded": None}

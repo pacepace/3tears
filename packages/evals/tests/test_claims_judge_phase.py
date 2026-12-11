@@ -2057,6 +2057,61 @@ async def test_the_claims_regrade_action_applies_under_its_cap_as_a_job_and_retu
     assert claim_readings(_CRITERION, stored.claim_tallies[_CRITERION])[f"{_CRITERION}_grounded_share"] == 1.0
 
 
+@pytest.mark.parametrize(
+    ("step", "lost_whole"),
+    [pytest.param("claim_listing", True, id="lost-whole"), pytest.param("claim_ground", False, id="ground-step-lost")],
+)
+async def test_a_criterion_a_claims_regrade_loses_is_graded_again_by_the_next_call_of_the_action(
+    step: str, lost_whole: bool
+) -> None:
+    """A re-grade under today's definition records today's fingerprint even when a provider error loses the
+    criterion, or its ground step, since that is the definition it was graded under. The next call of the spend
+    action grades it again from what the cell stored, rather than finding nothing to do."""
+    again = _FakeClaimsJudge(
+        usd_per_call=0.01, script={step: [ConnectionError("the provider is unavailable"), _ANSWERS[step]]}
+    )
+    host, earlier, _, today = await _ground_lost_earlier(again)
+    ops = OpsHost.reading(host)
+    (tool, *_) = eval_catalogue().mount_all(standard_tools())
+
+    async def regrade_claims() -> Regrade:
+        started = await tool.call(
+            {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+            host=ops,
+            caller=Caller(scope_id="u", identity="agent:regrade"),
+        )
+        assert not started.is_error and started.structured is not None, started.text
+        (status,) = await await_job(ops, JobsStarted.model_validate(started.structured), "u")
+        assert status.state == "completed" and status.result is not None
+        return Regrade.model_validate(status.result)
+
+    await regrade_claims()
+    lost = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert lost is not None and lost.claim_fingerprints == {_CRITERION: today}
+    if lost_whole:
+        assert lost.claim_failures == {_CRITERION: "provider_error"}
+    else:
+        assert lost.claim_tallies[_CRITERION].ground_loss == "provider_error"
+
+    retried = await regrade_claims()
+
+    assert retried.claim_criteria == [_CRITERION]
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored is not None and stored.claim_failures == {}
+    tally = stored.claim_tallies[_CRITERION]
+    assert (tally.criterion_fingerprint, tally.ground_loss) == (today, None)
+    assert claim_readings(_CRITERION, tally)[f"{_CRITERION}_grounded_share"] == 1.0
+    first, second = stored.claim_regrades
+    assert (first.prior[_CRITERION].fingerprint, second.prior[_CRITERION].fingerprint) == (_EARLIER, today)
+    assert bool(first.lost) == lost_whole and not second.lost
+    done = await tool.call(
+        {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+        host=ops,
+        caller=Caller(scope_id="u", identity="agent:regrade"),
+    )
+    assert done.is_error and "nothing to grade again" in done.text, "graded under today's, nothing is left to do"
+
+
 async def test_a_run_graded_under_an_earlier_claim_definition_pools_with_todays_once_graded_again() -> None:
     host, result, trace = await _stored_cell(
         _FakeClaimsJudge(script={"claim_ground": ["not json"]}),
