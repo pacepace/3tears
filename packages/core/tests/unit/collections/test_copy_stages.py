@@ -1004,6 +1004,8 @@ async def test_the_record_read_for_a_passs_keys_probes_each_depth_in_each_bucket
     width, buckets = len(_KEY), len(minutes)
     # 5 full keys, 1 state, 1 reset a bucket: within 5 x (width + 1) a bucket
     assert counts.probes == (5 + 1 + 1) * buckets <= 5 * (width + 1) * buckets
+    # the buckets probed, as the pass's line says them (copy_follower._StageSources, record)
+    assert counts.buckets == buckets
     # one part a bucket mapped, the table's own never (the read is of the record's rule alone)
     assert counts.parts_mapped == buckets
     # key values compared: the binary search's bound, a probe of the record's key (bucket, depth and the table's key)

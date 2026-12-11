@@ -2827,6 +2827,13 @@ class _StageSources:
         never the rows the copy keeps. Why (dev replay 8, 2026-12-11): the stage grew with the copy's kept rows as the
         night went on, the read hashing the whole table, and the line could not say so
     :ivar held_unordered_parts: of those parts, the ones probed whole by hash for not saying they are in key order
+    :ivar record_buckets: the minute buckets the pass's reads of the table's record of recent deletes probed
+        (:meth:`CopyFollower._recorded`)
+    :ivar record_probes: the record keys those reads searched for (``copy_follower_record_probes_total``'s count)
+    :ivar record_seconds: the seconds those reads took, inside ``merged_seconds``. Why (dev replay 11, 2026-12-11):
+        the same 34,001-row forecast pass's merge rose from 0.30 s to 1.42 s over twelve minutes while the held read
+        stayed flat and files per version fell; the record grows a minute bucket a minute and every bucket was probed,
+        and the line could not say so
     """
 
     as_is_files: int = 0
@@ -2840,6 +2847,9 @@ class _StageSources:
     held_parts: int = 0
     held_rows_probed: int = 0
     held_unordered_parts: int = 0
+    record_buckets: int = 0
+    record_probes: int = 0
+    record_seconds: float = 0.0
 
     def said(self) -> dict[str, dict[str, int | float]]:
         """the sources as the pass's line says them.
@@ -2863,6 +2873,11 @@ class _StageSources:
                 "parts": self.held_parts,
                 "rows_probed": self.held_rows_probed,
                 "unordered_parts": self.held_unordered_parts,
+            },
+            "record": {
+                "buckets": self.record_buckets,
+                "probes": self.record_probes,
+                "seconds": round(self.record_seconds, 3),
             },
         }
 
@@ -12955,7 +12970,8 @@ class CopyFollower:
     async def _recorded(self, table: FollowedTable, spec: RecordSpec | None, keys: Any) -> bytes:
         """the entries of ``table``'s record of recent deletes reaching any of ``keys``, as the merge job takes them
         (IPC; empty for none): read by key in a query worker (``CopyReads.record_of_keys``), its probes counted
-        (:data:`_RECORD_PROBES`). A table the copy keeps no record of (``spec`` None) reads nothing.
+        (:data:`_RECORD_PROBES`) and its buckets, probes and seconds added to the pass's line
+        (:class:`_StageSources`, ``record``). A table the copy keeps no record of (``spec`` None) reads nothing.
 
         Why beside the held rows (2026-12-05): the merge seeds each key's floor from these entries, so a late upsert
         below a delete or clear an earlier pass applied is turned away; the read is the held rows' kind, by key in a
@@ -12971,14 +12987,21 @@ class CopyFollower:
         :return: the entries, IPC; empty for none
         :rtype: bytes
         """
-        if spec is None:
-            return b""
-        entries, counts = await self._copy.record_of_keys(spec, keys)
-        if counts.probes:
-            _RECORD_PROBES.labels(table=table.name).inc(counts.probes)
-        if not entries.num_rows:
-            return b""
-        return await asyncio.to_thread(ipc_bytes, entries)
+        found = b""
+        if spec is not None:
+            reading = time.monotonic()
+            entries, counts = await self._copy.record_of_keys(spec, keys)
+            if counts.probes:
+                _RECORD_PROBES.labels(table=table.name).inc(counts.probes)
+            self._sources = replace(
+                self._sources,
+                record_buckets=self._sources.record_buckets + counts.buckets,
+                record_probes=self._sources.record_probes + counts.probes,
+                record_seconds=self._sources.record_seconds + time.monotonic() - reading,
+            )
+            if entries.num_rows:
+                found = await asyncio.to_thread(ipc_bytes, entries)
+        return found
 
     async def _judged(self, table: FollowedTable, spec: RecordSpec | None, kept: Any, unjudged: Any) -> Any:
         """the record rows a pass stages: ``kept`` (judged by the merge against the entries read for the pass's keys)

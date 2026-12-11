@@ -1673,7 +1673,7 @@ def record_version_entries(
 
     **Cost.** ``keys * (width + 1)`` probes a bucket at most (fewer when keys share a leading part), each a binary
     search in its bucket's part: a bucket's part is mapped, never read whole, and no part of the table itself is
-    touched. :attr:`KeyedCounts.probes` counts the probes.
+    touched. :attr:`KeyedCounts.probes` counts the probes, :attr:`KeyedCounts.buckets` the buckets probed.
 
     :param root: the store's directory
     :ptype root: Path | str
@@ -1705,7 +1705,7 @@ def record_version_entries(
     canonical = {column: kind for column, kind in spelled.items() if kind != _INSTANT_CAST}
     probes = record_probes(schema, rule.key[2:], keys, buckets, instants, canonical)
     read = keyed_version_rows(root, version, rule, probes, files=files)
-    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows))
+    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows, buckets=len(buckets)))
 
 
 def record_version_above(

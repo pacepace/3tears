@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pass's line says what its read of the record of recent deletes cost
+
+**Added** (dev replay, two pods: for the same 34,001-row forecast pass, `stage_sources.merged_from_files.seconds` rose
+0.30 -> 0.84 -> 0.98 -> 1.19 -> 1.42 s as the record of recent deletes grew a minute bucket a minute, while the held
+read stayed at 50 parts and files per version fell; the line could not say the record read was the cost). The `copy
+follower pass applied` line's `stage_sources` gains `record`: `buckets` (the minute buckets probed), `probes` (the
+record keys searched, the count `copy_follower_record_probes_total` adds) and `seconds` (the read's time, inside
+`merged_from_files.seconds`). A table the copy keeps no record of says zeros. `KeyedCounts` gains `buckets`.
+**Consumers:** nothing to change.
+
 ### core: a keyed read prunes a per-run part with no run list by the run range in its name
 
 **Fixed** (dev replay, two pods: for the same 34,001-key forecast update the copy stage's held read searched 117 parts,
