@@ -16,11 +16,13 @@ and is now stated as a lower bound: an unresolved claim is in its denominator an
 join it, both only for a criterion declaring `grounded_in`: `<c>_unresolved_share` (ranked, lower is better:
 unresolved over asserted specific claims, so the grader's noise is read apart from grounding) and
 `<c>_grounded_share_resolved` (a diagnostic, the upper bound: grounded over asserted specific claims less the
-unresolved ones). A cell whose unresolved asserted specific claims exceed the larger of 10% of them or 2 still loses
+unresolved ones). The unresolved share is read only where the ground step asked the grader about at least one passage
+of a document the candidate was given: a cell given none carries no unresolved share, never 0, so an arm that did no
+research cannot rank best on it. A cell whose unresolved asserted specific claims exceed the larger of 10% of them or 2 still loses
 its ground step, under a new loss, `unresolved_over_ceiling`, so a grader that cannot cite reads as lost, never as
 ungrounded claims. A hedged or attributed claim left unresolved is stored so and counts toward neither. A truth repair
-that fails still costs the cell the criterion, as before. The verifier's identity moves (the unresolved rule is part
-of it), so a criterion graded before this is another definition and does not pool with one graded after.
+that fails still costs the cell the criterion, as before. The verifier's identity moves (the unresolved rule and the
+ceiling's numbers are part of it), so every claim criterion's fingerprint moves.
 
 **Hosts:** each unresolved claim's grade stores why, beside its `grounded` (False): `GradedClaim.unresolved`,
 `unresolved_failure` (the check its last ground answer failed, as a repair names it to the grader) and
@@ -29,7 +31,15 @@ asserted specific ones (core minor 15.28, each optional and left out while unset
 which is true, since then such a claim lost the step). `CLAIM_LOSSES` gains `unresolved_over_ceiling`, a ground loss
 alone, recorded on `ClaimGrade.ground_loss` and `ClaimTally.ground_loss` like `unreadable`; a host listing the losses
 by name adds it. A host listing a criterion's ranked readings gains `<c>_unresolved_share`, which a cell that lost its
-ground step counts as lost, as it does the grounded share.
+ground step counts as lost, as it does the grounded share. `ClaimTally.ground_asked` (left out while False) records
+that the ground step made a call; a tally stored before it carries no unresolved share. An empty grader reply is
+stored as the empty string it was.
+
+**Hosts, the fingerprint move:** because every claim criterion's fingerprint moves, cells graded before this build and
+after it are two definitions of every claim reading, and never pool: not the groundedness readings alone, but the
+truth readings too (`<c>_false_per_unit`, `<c>_false_unit_share` and the rest), though truth is graded as before. A
+campaign holding runs graded on both sides shares no claim cell across them. To compare older runs with new ones, grade
+the older runs' stored cells again under the current claim definition.
 
 ### evals: the analyst's headline is the reader's most important takeaway
 

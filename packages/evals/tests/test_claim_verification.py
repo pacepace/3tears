@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,6 +34,7 @@ import pytest
 
 from threetears.evals.kernel import RoleUsageLedger
 from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedClaim
+from threetears.evals.kernel.claims import verification as verification_module
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.verification import (
     ClaimVerifier,
@@ -1192,6 +1194,31 @@ async def _truth_only() -> Verification:
     )
 
 
+async def test_an_empty_ground_repair_reply_is_stored_as_given_and_truth_stands() -> None:
+    """A grader that answers a ground repair with nothing, and says it finished, leaves the claim unresolved with the
+    empty reply it gave: the grade still builds, so the cell keeps every truth verdict."""
+    client = _FakeScriptedClient(
+        [
+            _batch(_answer(0, _BAD)),
+            _batch(_answer(1, _WRITTEN_BY_IDA_VENN), _answer(2)),
+            _repair(_CONTRADICTED_BY_THE_BOUND_VOLUME),
+            _ground((0, [_BAD_GROUND])),
+            _ground((1, []), (2, [])),
+            _Reply(content=""),
+            _Reply(content=""),
+        ]
+    )
+
+    verification = await _verify(client, documents=(_PRESS, _MESSY_PAGE), grounded_in=("run",))
+    graded = _grade(_CLAIMS, verification).claims
+
+    assert verification.ground_loss is None
+    assert (graded[0].unresolved, graded[0].unresolved_reply) == (True, "")
+    assert [claim.verdict for claim in graded] == [
+        claim.verdict for claim in _grade(_CLAIMS, await _truth_only()).claims
+    ]
+
+
 async def test_a_ground_claim_the_cells_repair_budget_leaves_unasked_is_unresolved_and_the_step_stands() -> None:
     """Two ground claims fail and the step has one repair item: the first is asked again and resolves, the second is
     left unresolved, storing the failure a repair would name and its item of the batch's reply. The step stands, and
@@ -2343,7 +2370,21 @@ async def test_the_price_ceiling_bounds_the_reask() -> None:
 #: the shipped prompts, schemas, selection, batch, unresolved and sentence-break rules, quote cap, attempts and fold. Produced by
 #: ``ClaimVerifier.identity`` itself; it moves with any change to them, and with the fold's tables or Unicode
 #: version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/verify|claimverify:f1b373fd34af"
+_PINNED_IDENTITY = "scripted/verify|claimverify:4e22daae4701"
+
+
+@pytest.mark.parametrize(
+    ("number", "value"), [("CLAIM_UNRESOLVED_SHARE", Fraction(1, 5)), ("CLAIM_UNRESOLVED_FLOOR", 3)]
+)
+def test_the_identity_moves_with_each_number_of_the_unresolved_ceiling(
+    monkeypatch: pytest.MonkeyPatch, number: str, value: object
+) -> None:
+    """Each number is digested as itself, so a change to it moves the identity whether or not the rule's words are
+    rewritten with it."""
+    before = _verifier(_FakeScriptedClient([])).identity
+    monkeypatch.setattr(verification_module, number, value)
+
+    assert _verifier(_FakeScriptedClient([])).identity != before
 
 
 def test_the_identity_names_the_model_and_moves_with_every_budget_and_setting() -> None:

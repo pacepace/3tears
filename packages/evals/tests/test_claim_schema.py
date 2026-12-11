@@ -716,10 +716,13 @@ def test_only_a_ground_step_that_stands_leaves_a_claim_unresolved() -> None:
     with pytest.raises(ValidationError, match="leaves a claim unresolved, and its ground step was lost"):
         _grade(claims=(_session_claim(), _world_claim(**_UNRESOLVED)), ground_loss="unreadable")
     counted = _counts(grounded_specific=0, unresolved_specific=1)
-    assert _tally(by_judge=(counted,)).by_judge[0].unresolved_specific == 1
-    for changes in ({"ground_loss": "unresolved_over_ceiling"}, {"grounded": False}, {"documents_declared": False}):
+    assert _tally(by_judge=(counted,), ground_asked=True).by_judge[0].unresolved_specific == 1
+    for changes in ({"ground_asked": True, "ground_loss": "unresolved_over_ceiling"}, {"ground_asked": False}):
         with pytest.raises(ValidationError, match="counts unresolved claims"):
             _tally(by_judge=(counted,), **changes)
+    for changes in ({"grounded": False}, {"documents_declared": False}):
+        with pytest.raises(ValidationError, match="ground step asked the grader"):
+            _tally(by_judge=(_counts(grounded_specific=0),), ground_asked=True, **changes)
     with pytest.raises(ValidationError, match="do not nest: grounded_specific \\+ unresolved_specific"):
         _counts(unresolved_specific=1)
 

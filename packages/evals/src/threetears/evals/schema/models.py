@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import math
+from fractions import Fraction
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -6260,6 +6261,14 @@ StoredClaimLoss = Annotated[ClaimLoss, known_unless_newer_minor("claim loss", CL
 #: The most characters a citation's or a web check's quote holds: one sentence or table row.
 CLAIM_QUOTE_CHARS: Final[int] = 300
 
+#: The share of a cell's asserted specific claims its ground step may leave unresolved before the step is lost
+#: (``unresolved_over_ceiling``): past it, the grader, not the candidate, is what the unresolved claims measure.
+CLAIM_UNRESOLVED_SHARE: Final = Fraction(1, 10)
+
+#: The fewest unresolved asserted specific claims that may lose a cell's ground step, whatever their share: a cell of a
+#: few claims is not lost to one or two citations the grader could not repair.
+CLAIM_UNRESOLVED_FLOOR: Final[int] = 2
+
 _CLAIM_RECORD = ConfigDict(extra="forbid", frozen=True)
 
 #: The most of a claim reader's defect a tally records (:attr:`ClaimTally.derived_unread`): enough to name the reader,
@@ -6624,10 +6633,10 @@ class GradedClaim(CoreShapeModel):
     )
     unresolved_reply: str | None = Field(
         default=None,
-        min_length=1,
         exclude_if=lambda value: value is None,
-        description="Where it is unresolved: the grader's last answer for it, as given: a repair's whole reply, or its "
-        "item of a batch's reply. None (left out) otherwise.",
+        description="Where it is unresolved: the grader's last answer for it, exactly as given: a repair's whole reply, "
+        "or its item of a batch's reply. Empty where the grader's reply was empty, which is what it gave. None (left "
+        "out) otherwise.",
     )
     evidence_conflict: bool = Field(
         default=False,
@@ -7061,6 +7070,14 @@ class ClaimTally(CoreShapeModel):
         "grounded share: what lets every reading be computed from the tally, with no template in hand. False (left "
         "out) for a criterion with no groundedness reading.",
     )
+    ground_asked: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether its ground step asked the grader anything: a passage of a document the candidate was "
+        "given was shown, so a ground call was made. False (left out) where none was (the candidate was given no "
+        "document of a grounded_in provenance, or none was read), where the criterion asks no groundedness, and on a "
+        "tally stored before the field: then the cell has no unresolved share, since no grader was read.",
+    )
     ground_loss: StoredClaimLoss | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -7133,6 +7150,7 @@ class ClaimTally(CoreShapeModel):
             self.units
             or self.session_claims
             or self.by_judge
+            or self.ground_asked
             or self.ground_loss is not None
             or self.web_loss is not None
             or self.derived
@@ -7179,8 +7197,13 @@ class ClaimTally(CoreShapeModel):
                 f"a tally counts grounded claims, and the cell lost its ground step ({self.ground_loss!r}), which "
                 "grounds none"
             )
+        if self.ground_asked and not (self.grounded and self.documents_declared):
+            raise ValueError(
+                "a tally's ground step asked the grader, and the criterion asks no groundedness or the cell declared "
+                "no documents"
+            )
         if any(entry.unresolved_specific for entry in self.by_judge) and not (
-            self.grounded and self.documents_declared and self.ground_loss is None
+            self.ground_asked and self.ground_loss is None
         ):
             raise ValueError(
                 "a tally counts unresolved claims, which only a ground step that was asked and not lost leaves"

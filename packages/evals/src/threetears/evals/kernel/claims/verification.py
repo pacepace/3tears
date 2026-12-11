@@ -213,6 +213,8 @@ from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import (
     CLAIM_QUOTE_CHARS,
+    CLAIM_UNRESOLVED_FLOOR,
+    CLAIM_UNRESOLVED_SHARE,
     ClaimCall,
     ClaimStep,
     ClaimCitation,
@@ -233,16 +235,10 @@ log = get_logger(__name__)
 #: How many times one batch is asked in full: the first call and two more when a finished reply will not parse.
 _ATTEMPTS: Final = 3
 
-#: The share of a cell's asserted specific claims the ground step may leave unresolved before it is lost: past it, the
-#: grader, not the candidate, is what the cell's unresolved claims measure.
-_UNRESOLVED_SHARE: Final = Fraction(1, 10)
-
-#: The fewest unresolved asserted specific claims that may lose a cell's ground step, whatever their share: a cell of a
-#: few claims is not lost to one or two citations the grader could not repair.
-_UNRESOLVED_FLOOR: Final = 2
-
-#: The unresolved rule, by revision and in words: part of the identity, raised with any change to which ground answers
-#: are left unresolved or to the ceiling.
+#: The unresolved rule, by revision and in words: part of the identity, beside the ceiling's own numbers
+#: (:data:`~threetears.evals.schema.models.CLAIM_UNRESOLVED_SHARE`, ``CLAIM_UNRESOLVED_FLOOR``), so a change to either
+#: moves the identity even where these words are not raised; raised with any change to which ground answers are left
+#: unresolved.
 _UNRESOLVED_RULE: Final = (
     "unresolved-v1: a ground claim still failing its checks after its repair rounds, or left un-asked by the cell's "
     "repair items (a ground round asks what the budget holds, in claim order), is unresolved: not grounded, with no "
@@ -1226,7 +1222,7 @@ class ClaimVerifier:
                 "selection": [_SELECTION_RULE, _ANCHOR_MIN_CHARS, _WORD.pattern],
                 "batches": _BATCH_RULE,
                 "reask": _REASK_RULE,
-                "unresolved": _UNRESOLVED_RULE,
+                "unresolved": [_UNRESOLVED_RULE, str(CLAIM_UNRESOLVED_SHARE), CLAIM_UNRESOLVED_FLOOR],
                 "repairs": self.repairs.model_dump(mode="json"),
                 "grounded_in": None if self.grounded_in is None else sorted(set(self.grounded_in)),
                 "quote_chars": CLAIM_QUOTE_CHARS,
@@ -1877,7 +1873,7 @@ def _over_ceiling(
     """The ground step's loss when it left more of the cell's asserted specific world claims unresolved than the
     ceiling allows; else None.
 
-    The ceiling is the larger of :data:`_UNRESOLVED_SHARE` of those claims and :data:`_UNRESOLVED_FLOOR` of them,
+    The ceiling is the larger of ``CLAIM_UNRESOLVED_SHARE`` of those claims and ``CLAIM_UNRESOLVED_FLOOR`` of them,
     over the grounded share's own population: a restatement counts as its original reads, as it does there.
     """
     specific = [
@@ -1887,12 +1883,13 @@ def _over_ceiling(
         if claim.scope == "world" and claim.specific and not claim.hedged and not claim.attributed
     ]
     unresolved = [position for position in specific if checked[("ground", _original(position, cell))].fault is not None]
-    if len(unresolved) <= max(Fraction(_UNRESOLVED_FLOOR), len(specific) * _UNRESOLVED_SHARE):
+    if len(unresolved) <= max(Fraction(CLAIM_UNRESOLVED_FLOOR), len(specific) * CLAIM_UNRESOLVED_SHARE):
         return None
     named: list[tuple[_Step, int]] = sorted({("ground", _original(position, cell)) for position in unresolved})
     return ClaimGradingFailed(
         f"the ground step left {len(unresolved)} of the cell's {len(specific)} asserted specific claims unresolved, "
-        f"more than the larger of {_UNRESOLVED_SHARE} of them or {_UNRESOLVED_FLOOR}: {_named(named, checked)}",
+        f"more than the larger of {CLAIM_UNRESOLVED_SHARE} of them or {CLAIM_UNRESOLVED_FLOOR}: "
+        f"{_named(named, checked)}",
         loss="unresolved_over_ceiling",
     )
 

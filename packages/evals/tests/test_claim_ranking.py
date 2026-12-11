@@ -36,6 +36,7 @@ from typing import Any
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.agreement import claim_judge_keys
 from threetears.evals.analysis.bundle.cell_reads import judged_measures, judged_values
+from threetears.evals.analysis.bundle.schema import ClaimCheckReading, ClaimQuestionCheck
 from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.caveats import caveat_step
 from threetears.evals.analysis.bundle.bars import bar_adjudications
@@ -123,9 +124,11 @@ def _tally(
     ground_loss: str | None = None,
     web_loss: str | None = None,
     by_judge: tuple[ClaimJudgeCounts, ...] | None = None,
+    read: bool = True,
 ) -> ClaimTally:
     """A cell's tally: four asserted specific world claims over ``units`` units, ``false`` of them contradicted in one
-    unit; ``grounded`` None for a criterion that asks no groundedness."""
+    unit; ``grounded`` None for a criterion that asks no groundedness; ``read`` False for a cell whose ground step had
+    no document to ask about."""
     asks = grounded is not None
     return ClaimTally(
         criterion_fingerprint=_SHA,
@@ -138,6 +141,7 @@ def _tally(
         or (_counts(4, false=false, specific=4, grounded=0 if ground_loss else grounded or 0, skipped=skipped),),
         ground_loss=ground_loss,
         web_loss=web_loss,
+        ground_asked=asks and read,
     )
 
 
@@ -180,7 +184,10 @@ def _result(run: EvalRun, model: str, case: int, k: int, **fields: Any) -> EvalR
 def _memory_cell(case: int, k: int) -> dict[str, Any]:
     """From memory: a false claim in most answers, and no document to ground any specific claim."""
     return {
-        "claim_tallies": {RULES: _tally(false=1 + (case + k) % 2, grounded=0), SCOUT: _tally(false=1, grounded=None)}
+        "claim_tallies": {
+            RULES: _tally(false=1 + (case + k) % 2, grounded=0, read=False),
+            SCOUT: _tally(false=1, grounded=None),
+        }
     }
 
 
@@ -685,6 +692,27 @@ def _all_on_one_arm(cases: int) -> bool:
     return next(m for m in measured if m.name == f"{RULES}_false_per_unit").withheld is not None
 
 
+def test_a_check_met_on_truth_alone_calibrates_the_truth_readings_and_never_the_groundedness_ones() -> None:
+    """Each claim reading stands on the question its claims rest on: a read that met only ``true`` lifts the truth
+    readings to calibrated, and leaves the grounded and unresolved shares, which rest on ``grounded``, uncalibrated."""
+    run = make_eval_run(status="completed", candidate_model=LOOKUP, template_id="tpl-rules")
+    results = [_result(run, LOOKUP, case, 1, **_lookup_cell(case, 1)) for case in range(CASES)]
+    records = project_score_records([run], results, archived_run_ids=None, profile=toyhost_profile()).records
+    check = ClaimCheckReading(
+        criterion=RULES,
+        read_id="read-1",
+        closed_at="2026-12-11T00:00:00+00:00",
+        questions=[ClaimQuestionCheck(question="true", result="met")],
+    )
+
+    by_cell: dict[tuple[str, str], list[ResultView]] = {(fixture_variant_key(LOOKUP), "rig"): list(results)}
+    measured = judged_measures(records, by_cell, None, tiers=[], claim_checks={RULES: check})
+    tiers = {m.name: {arm.evidence_tier for arm in m.arms} for m in measured if m.instrument == RULES}
+
+    assert tiers[f"{RULES}_false_per_unit"] == tiers[f"{RULES}_false_unit_share"] == {"calibrated"}
+    assert "calibrated" not in tiers[f"{RULES}_grounded_share"] | tiers[f"{RULES}_unresolved_share"]
+
+
 def test_few_losses_are_read_by_their_own_conditional_law() -> None:
     """Four cells lost in four cases, all on one arm: the chi-square law reads p 0.046 and would withhold the reading,
     and the exact chance of so lopsided a split is 1/8, which the permutation reads as no less than 5% (its draws stop
@@ -808,7 +836,12 @@ def test_the_aspect_page_names_a_claim_reading_as_the_report_does_and_marks_a_wi
     page = report_markdown(build_code_only_report(uneven, assembled_at="2026-11-22T00:00:00+00:00", campaign_name="c"))
     assert "Withheld: " in page and "False claims per answer (rules.claims, judged)" in page
     assert "lost cells to claim grading at shares that differ beyond chance" in page
-    strata_rows = [line for line in page.splitlines() if line.startswith("|") and "(rules.claims, judged)" in line]
+    # The memory arm read no document, so it carries no unresolved share, and no arms' losses are compared on that one.
+    strata_rows = [
+        line
+        for line in page.splitlines()
+        if line.startswith("|") and "(rules.claims, judged)" in line and "Unresolved share" not in line
+    ]
     assert strata_rows and all("withheld: its arms lost cells unevenly" in line for line in strata_rows), (
         "the strata table marks a withheld reading in place of every figure"
     )

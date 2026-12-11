@@ -48,6 +48,8 @@ from threetears.evals.schema import (
 )
 from threetears.evals.schema.models import (
     CLAIM_PENDING,
+    CLAIM_UNRESOLVED_FLOOR,
+    CLAIM_UNRESOLVED_SHARE,
     ClaimCall,
     ClaimCriterion,
     GradedClaim,
@@ -95,6 +97,14 @@ _GROUNDED_CELLS = (
     "cells with at least one asserted specific world claim whose documents were declared, not lost, and whose ground "
     "step was not lost"
 )
+#: A cell whose ground step asked the grader nothing has no grader noise to read: an arm that did no research must
+#: not rank best on a share of claims no grader was asked about.
+_ASKED_CELLS = (
+    "cells with at least one asserted specific world claim, not lost, whose ground step asked the grader about at "
+    "least one passage of a document the candidate was given and was not lost; a cell given no such document, or "
+    "whose tally was stored before the tally recorded that its step asked, carries none, so an arm that did no "
+    "research never reads 0 here"
+)
 _GROUNDED_BY = (
     "a claim is grounded when a document the candidate itself was given, of a provenance the criterion's grounded_in "
     "names, supports it by a quote; case evidence counts only where grounded_in names case, and a claim only the web "
@@ -102,8 +112,9 @@ _GROUNDED_BY = (
 )
 _UNRESOLVED = (
     "a claim is unresolved when its ground answer still failed its checks after its repairs, or the cell's repair "
-    "budget left it un-asked; it is not grounded. A cell with more unresolved claims than the larger of 10% of its "
-    "asserted specific claims or 2 loses its ground step (unresolved_over_ceiling), and reads none of these"
+    f"budget left it un-asked; it is not grounded. A cell with more unresolved claims than the larger of "
+    f"{float(CLAIM_UNRESOLVED_SHARE):.0%} of its asserted specific claims or {CLAIM_UNRESOLVED_FLOOR} loses its "
+    "ground step (unresolved_over_ceiling), and reads none of these"
 )
 _SPECIFIC = f"A specific claim states a name, number, date or rule a source could settle; {_ASSERTED}"
 
@@ -142,7 +153,7 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             lower_is_better=True,
             share=True,
             formula="asserted specific world claims the ground step left unresolved / asserted specific world claims",
-            population=_GROUNDED_CELLS,
+            population=_ASKED_CELLS,
             evidence=f"{_UNRESOLVED}. It reads the grader's citations, not the candidate's sources, so the grounded "
             f"share's movement is read apart from it. {_SPECIFIC}",
         ),
@@ -152,7 +163,8 @@ _READINGS: Final[Mapping[str, _ClaimReadingSpec]] = MappingProxyType(
             share=True,
             formula="asserted specific world claims a grounded_in document supports / asserted specific world claims "
             "not left unresolved: the upper bound",
-            population=f"{_GROUNDED_CELLS}, with at least one such claim not left unresolved",
+            population=f"{_GROUNDED_CELLS}, with at least one such claim not left unresolved; a cell whose candidate "
+            "was given no document reads 0, as the grounded share does",
             evidence=f"{_GROUNDED_BY}; {_UNRESOLVED}. Detail beside the grounded share, the bracket's upper end, never "
             f"a figure in its own right. {_SPECIFIC}",
         ),
@@ -398,7 +410,9 @@ def claim_readings(
         "false_per_unit": _ratio(count.asserted_contradicted, tally.units),
         "false_unit_share": _ratio(tally.units_with_false, tally.units),
         "grounded_share": _ratio(count.grounded_specific, count.asserted_specific) if ground_read else None,
-        "unresolved_share": _ratio(count.unresolved_specific, count.asserted_specific) if ground_read else None,
+        "unresolved_share": (
+            _ratio(count.unresolved_specific, count.asserted_specific) if ground_read and tally.ground_asked else None
+        ),
         "grounded_share_resolved": _ratio(count.grounded_specific, resolved) if ground_read else None,
         "false": count.asserted_contradicted,
         "false_hedged": count.hedged_contradicted,
@@ -786,7 +800,9 @@ def claim_tally(
       provenance ``grounded_in`` names: case evidence the candidate was not given never grounds, and is refused.
       A key fact is never a document the candidate was given, so a ground citation of one is refused too.
     - An **unresolved** claim (its ground answer still failing after its repairs, or never repaired) reads not
-      grounded, and counts in ``unresolved_specific`` when asserted and specific.
+      grounded, and counts in ``unresolved_specific`` when asserted and specific. The tally records whether the ground
+      step asked the grader anything (``ground_asked``: the grade made a ground call), which alone gives the cell an
+      unresolved share.
     - A **lost ground step** (``ground_loss``) costs only groundedness: every world claim's ``grounded`` reads None,
       no claim is grounded, the truth counts stand, and the tally records the loss so no grounded share is read. A
       world claim whose ``grounded`` is None under ``grounded_in`` with no such loss is refused, never read as 0.
@@ -899,6 +915,10 @@ def claim_tally(
         web_loss=grade.web_loss,
         web_replayed=grade.web_replayed,
         asserted_true=true,
+        # A cell that declared no documents asked no ground step, whatever calls its grade holds.
+        ground_asked=grounded_in is not None
+        and evidence.documents is not None
+        and any(call.role == "ground" for call in grade.calls),
     )
 
 

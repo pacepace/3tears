@@ -567,12 +567,17 @@ def test_no_research_reads_a_grounded_share_of_zero_and_full_research_one() -> N
         claim if claim.scope == "session" else claim.model_copy(update={"ground_citations": (), "grounded": False})
         for claim in _BASELINE
     )
-    no_research = _readings(ungiven, documents=(_CASE_DOCUMENT,))
-    nothing_at_all = _readings(ungiven, documents=())
+    # Given nothing to read, the ground step asks the grader nothing: the grade makes no ground call.
+    asked_nothing = tuple(call for call in _CALLS if call.role != "ground")
+    no_research = _readings(ungiven, documents=(_CASE_DOCUMENT,), calls=asked_nothing)
+    nothing_at_all = _readings(ungiven, documents=(), calls=asked_nothing)
 
     assert _BASE[f"{_C}_grounded_share"] == 1.0
     assert no_research[f"{_C}_grounded_share"] == nothing_at_all[f"{_C}_grounded_share"] == 0.0
-    assert _moved(_BASE, no_research) == {"grounded_share", "grounded_share_resolved"}
+    assert _moved(_BASE, no_research) == {"grounded_share", "grounded_share_resolved", "unresolved_share"}
+    assert f"{_C}_unresolved_share" not in no_research and f"{_C}_unresolved_share" not in nothing_at_all, (
+        "no grader was asked, so no grader noise is read: an arm that did no research never ranks best on it"
+    )
 
 
 def _ungrounded_by_none(claims: tuple[GradedClaim, ...] = _BASELINE) -> tuple[GradedClaim, ...]:
