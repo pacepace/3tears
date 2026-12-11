@@ -133,6 +133,8 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
   are repaired as now; still failing, the claim is unresolved (Chunk 01's backstop).
 - The grader still states the words it relied on, stored for audit, never checked (no offsets).
 - The extractor's excerpt match (locating a claim in the candidate's own output) stays.
+- Provenance coordinates (owner, 2026-12-11): each evidence document stored with the SHA-256 of its exact text, and
+  each sentence id with its character span [start, end) in that text, so a Hearsay statement joins a citation by code.
 - Docs, docstring limits, CHANGELOG and MIGRATIONS say what code verifies (provenance) and what it does not (support).
 - Acceptance: "He joined that same year" cited with the earlier "1979" sentence passes; an id not shown, or from a
   document of a disallowed provenance, fails; no claim fails because of how a value or subject is written.

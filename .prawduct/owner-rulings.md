@@ -436,3 +436,11 @@ claim in the candidate's own output.
 **2026-12-11 (claims pooling).** Asked whether run pooling (pass^k cells, comparisons) keys on claim-criterion
 fingerprints, so runs graded under different claim definitions never combine and an older run compares with nothing
 until it is graded again under today's definition or attested comparable, the owner said: "yes". Discodon agreed.
+
+**2026-12-11 (claims provenance coordinates; calibration).** After Hearsay's facts (claim shape, async reading with a
+daily cap, music-scoped vocabulary, wording as its largest error class, and its 2026-12-09 claims-flow plan: "Exact
+matches here, the rest to 3tears' engine"), asked (1) to keep sentence ids, not replace them with Hearsay statement
+ids, and record each evidence document's SHA-256 of its exact text and each sentence id's character span, so a Hearsay
+statement (exact spans in `doc_<sha256>`) joins a 3tears citation by code; and (2) to calibrate the claim grader after
+`.14` with a human claim read on the ten prod cells beside a synthetic known-answer set, each priced before spend, the
+Bad arm reading below C being a screen, not a calibration, the owner said: "Yes to both".
