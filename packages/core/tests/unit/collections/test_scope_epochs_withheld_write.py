@@ -59,10 +59,12 @@ async def _write(db: EpochsDb, epochs: ScopeEpochs, version: int, scopes: Iterab
         await epochs.touch(version, scopes, conn=conn, lane=lane)
 
 
-async def _commit(db: EpochsDb, epochs: ScopeEpochs, version: int, lane: str | None) -> int:
+async def _commit(
+    db: EpochsDb, epochs: ScopeEpochs, version: int, lane: str | None, *, release_from: Iterable[str] = ()
+) -> int:
     conn = db.connection()
     async with CallerTransaction(conn):
-        return await epochs.commit(version, (), conn=conn, lane=lane)
+        return await epochs.commit(version, (), conn=conn, lane=lane, release_from=release_from)
     raise AssertionError("the caller's transaction swallowed what commit raised")
 
 
@@ -209,3 +211,42 @@ async def test_a_mark_pending_by_a_gone_withheld_write_is_never_moved_by_another
         "another write's commit moved a mark the gone withheld write left pending"
     )
     assert snapshot.withheld == frozenset(SCOPES[:2])
+
+
+async def test_a_lane_commit_releasing_the_old_lane_moves_the_withheld_mark_a_dead_write_left_there() -> None:
+    """``ScopeEpochs``' "A family of scopes moved to one lane" (reports' forecast scopes onto the ``lsf`` lane, the
+    owner's ruling of 2026-12-11). Flips if a scope a dead write begun withheld on the ``ap`` lane left withheld stays
+    withheld after an ``lsf`` write touches it and commits naming ``ap`` in ``release_from`` (it was never loaded
+    again); or if that commit moves the old lane's mark of a scope it did not move, or one a write in progress there
+    touched; or if a commit not naming the old lane moves its mark."""
+    db, lease = EpochsDb(), _Lease()
+    _, settled = await _settled_scopes(db, lease)
+    writer = _epochs(db, lease)
+    dead = await _begin(db, writer, AP, withheld=True)
+    await _write(db, writer, dead, SCOPES, AP)
+    lease.held_keys.clear()
+    assert not isinstance(await _epochs(db, lease, lanes=()).settled(), Unsettled)
+    lease.held_keys.add("writer")
+
+    # a commit on the new lane not naming the old: the old lane's mark stands
+    version = await _begin(db, writer, LSF)
+    await _write(db, writer, version, SCOPES[:1], LSF)
+    await _commit(db, writer, version, LSF)
+    assert (await _epochs(db, lease, lanes=()).snapshot()).withheld == frozenset(SCOPES)
+
+    # a write in progress on the old lane touches the third scope: its mark is pending, not withheld
+    live = await _begin(db, writer, AP)
+    await _write(db, writer, live, SCOPES[2:], AP)
+    version = await _begin(db, writer, LSF)
+    await _write(db, writer, version, (SCOPES[0], SCOPES[2]), LSF)
+    epoch = await _commit(db, writer, version, LSF, release_from=(AP,))
+
+    snapshot = await _epochs(db, lease, lanes=()).snapshot()
+    assert snapshot.epoch(SCOPES[0]) == epoch
+    assert SCOPES[0] not in snapshot.pending, "the old lane's withheld mark of a scope the commit moved stayed"
+    assert snapshot.epoch(SCOPES[1]) == settled and snapshot.withheld == frozenset({SCOPES[1]}), (
+        "a scope the commit did not move was released"
+    )
+    assert SCOPES[2] in snapshot.pending and snapshot.holders[f"*lane:{AP}|{SCOPES[2]}"] == live, (
+        "a mark a write in progress touched was moved"
+    )

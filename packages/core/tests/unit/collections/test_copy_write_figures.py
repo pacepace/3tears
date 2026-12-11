@@ -17,7 +17,7 @@ import pytest
 from packages.core.tests.unit.collections import copy_hooks
 from threetears.core.collections import shared_copy
 from threetears.core.collections.copy_parts import PartRule
-from threetears.core.collections.shared_copy import ROWS, ApplyHooks, ChangePage, SharedCopyBackend
+from threetears.core.collections.shared_copy import KEYS, ROWS, ApplyHooks, ChangePage, SharedCopyBackend
 from threetears.core.shared_arrow import SharedArrowStore
 
 SCHEMA = pa.schema(
@@ -139,5 +139,37 @@ async def test_a_let_go_logs_its_writes_and_the_change_its_held_keys_bytes(
         assert let_go["parts"] == 1
         assert let_go["rows_lost"] == {"results": 2}
         assert sum(table["bytes"] for table in let_go["written_by_table"].values()) == let_go["written_bytes"]
+    finally:
+        await backend.close()
+
+
+async def test_a_change_line_splits_its_pages_by_kind_and_its_apply_by_step(
+    store: SharedArrowStore, lines: _Lines
+) -> None:
+    """Flips if the change's line loses its pages and rows by kind, or the seconds and parts written of each step of its
+    apply: its own pages, the settle hooks, their derived pages and the let-go's publish. Why: on the dev replay a
+    forecast update's apply took 3.9-4.3 s at 34k rows as at 72k, and its line said one worker total. A change of 50 new
+    rows and one key deleted writes the five states' parts; the hooks let two of VA's rows go, rewriting its part."""
+    gone = (("VA", "G", 3), ("VA", "G", 4))
+    backend = _backend(store, copy_hooks.LetsGo("results", _KEY, gone))
+    try:
+        deleted = _rows("GA", 1).select(list(_KEY))
+        await backend.apply(
+            [
+                ChangePage(ROWS, "results", pa.concat_tables([_rows(state, 10) for state in _STATES])),
+                ChangePage(KEYS, "results", deleted),
+            ]
+        )
+        line = lines.said("copy applied a change")[-1]
+        assert line["pages_by_kind"] == {"keys": {"pages": 1, "rows": 1}, "rows": {"pages": 1, "rows": 50}}
+        steps = line["steps"]
+        assert list(steps) == ["own_pages", "settle_hooks", "derived_pages", "let_go"]
+        assert steps["own_pages"]["parts_written"] == 5
+        assert steps["settle_hooks"]["parts_written"] == 0
+        assert steps["derived_pages"]["parts_written"] == 0, "the hooks derive no pages, they only let go"
+        assert steps["let_go"]["parts_written"] == 1, "VA's part rewritten without its two rows"
+        worker = line["seconds"]["worker"] + 0.001
+        assert all(0 <= steps[step]["seconds"] <= worker for step in ("own_pages", "settle_hooks", "derived_pages"))
+        assert steps["let_go"]["seconds"] == line["seconds"]["let_go"]
     finally:
         await backend.close()

@@ -1302,6 +1302,9 @@ class _Scopes:
         self.held: frozenset[str] | None = None
         #: the scopes a commit withheld (pending at a settled stamp: ScopeEpochs' "A commit may withhold scopes")
         self.withheld: frozenset[str] = frozenset()
+        #: of the scopes held, those only withheld: a dead write's or a commit's, no write touching them since
+        #: (``EpochSnapshot.withheld``, ``Unsettled.withheld``)
+        self.only_withheld: frozenset[str] = frozenset()
         self.on_read: Any = None
         self.reads = 0
 
@@ -1310,8 +1313,16 @@ class _Scopes:
         if self.on_read is not None and self.on_read[0] == self.reads:
             self.on_read[1]()
         if self.held is None:
-            return SimpleNamespace(version=self.version, epochs=dict(self.epochs), pending=self.withheld)
-        return Unsettled("a long write", epochs=dict(self.epochs), pending=self.held, version=self.version)
+            return SimpleNamespace(
+                version=self.version, epochs=dict(self.epochs), pending=self.withheld, withheld=self.only_withheld
+            )
+        return Unsettled(
+            "a long write",
+            epochs=dict(self.epochs),
+            pending=self.held,
+            version=self.version,
+            withheld=self.only_withheld,
+        )
 
     def commit(self, *scopes: str) -> None:
         self.version += 1
@@ -1420,6 +1431,43 @@ async def test_a_scope_a_commit_withheld_stays_settled_until_a_later_commit_move
     assert await follower.catch_up()
     assert _copy(backend) == l3.held()
     assert follower.stamp.epochs == lock.epochs
+
+
+async def test_the_label_names_the_scopes_held_only_because_a_dead_write_withheld_them() -> None:
+    """``PartialStamp.withheld`` (``writer_drops``' "A scope a dead write withheld"). Flips if the copy's label does not
+    say which held scopes are only withheld (a dead write's, no write touching them since), so the writer can never
+    load them again; or says it of a scope a write in progress holds, or of one the copy holds at an older epoch than
+    its last commit (the copy behind that commit, its rows not applied)."""
+    lock = _Scopes()
+    l3, log, backend, follower = _scoped_world(lock)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    # a write died part way through IL, withheld; no write in progress
+    l3.put([("IL", 0, 50)])
+    log.commit([("IL", 0)])
+    lock.withheld = lock.only_withheld = frozenset({"state:IL"})
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == stamp.withheld == frozenset({"state:IL"})
+    # a write in progress touches VA: VA is held, IL is still only withheld
+    lock.held = frozenset({"state:VA", "state:IL"})
+    l3.put([("VA", 1, 77)])
+    log.commit([("VA", 1)])
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:VA", "state:IL"})
+    assert stamp.withheld == frozenset({"state:IL"}), "a scope a write in progress holds was called only withheld"
+    # another commit moved VA while the copy held it back, then the write died and withheld VA: the copy holds VA at
+    # an older epoch than its last commit, so VA is held for that too
+    lock.commit("state:VA")
+    lock.held = None
+    lock.withheld = lock.only_withheld = frozenset({"state:VA", "state:IL"})
+    assert await follower.catch_up()
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:VA", "state:IL"})
+    assert stamp.withheld == frozenset({"state:IL"}), "a scope the copy is behind a commit of was called only withheld"
 
 
 async def test_a_new_replica_is_ready_during_a_long_write_for_every_scope_it_can() -> None:
@@ -3860,6 +3908,35 @@ async def test_keys_heard_and_not_applied_are_reported_as_held_bytes_and_let_go_
     # the pass's line names what is left pending: nothing, once every key applied
     [line] = [record for record in caplog.records if record.getMessage() == "copy follower pass applied"]
     assert line.extra_data["pending"] == {}  # type: ignore[attr-defined]
+
+
+async def test_a_pass_line_splits_its_steps_before_the_stage_and_its_stage_by_source(
+    world: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the pass's line loses the seconds of each step before its stage (the generations read, the stamp, the
+    take of held files, the heard scopes, the deferral, the cleared prefixes, the take) or what its stage read by
+    source. Why: on the dev replay a forecast update's pass spent 1.25-1.52 s before its stage and 1.3-2.4 s staging
+    whatever its size, and its line said one total of each. Three changed keys of a table on no delta files: read from
+    L3 by key, three keys and three rows; nothing from files, nothing as it is."""
+    l3, log, _lock, _backend, follower = world
+    await _warmed(world, 10)
+    l3.put([("VA", 1, 5), ("VA", 2, 6), ("VA", 700, 7)])
+    log.commit([("VA", 1), ("VA", 2), ("VA", 700)])
+    with caplog.at_level(logging.INFO, logger=copy_follower.__name__):
+        assert await follower.catch_up()
+    [line] = [record for record in caplog.records if record.getMessage() == "copy follower pass applied"]
+    said = line.extra_data  # type: ignore[attr-defined]
+    before = said["before_stage"]
+    steps = ("generations", "settled", "take_held_files", "heard_scopes", "deferred_scopes", "cleared_prefixes", "take")
+    assert all(0 <= before[step] <= said["seconds"]["before_stage"] + 0.001 for step in steps), before
+    assert (before["held_files_read"], before["held_file_keys"], before["cleared_prefix_keys"]) == (0, 0, 0)
+    sources = said["stage_sources"]
+    assert (sources["keyed_read"]["keys"], sources["keyed_read"]["rows"]) == (3, 3)
+    assert 0 <= sources["keyed_read"]["seconds"] <= said["seconds"]["stage"] + 0.001
+    assert sources["merged_from_files"] == {"rows": 0, "seconds": 0.0}
+    assert sources["delta_as_is"] == {"files": 0, "rows": 0, "seconds": 0.0}
+    # a table the copy keeps no record of reads none: the record's entry says so, never left out
+    assert sources["record"] == {"buckets": 0, "probes": 0, "seconds": 0.0}
 
 
 async def test_keys_parked_behind_a_write_are_reported_parked_and_put_back_and_the_pass_says_so_at_info(

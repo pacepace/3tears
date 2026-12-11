@@ -169,6 +169,16 @@ table made the ENR pod's two sides take turns: a 15k-row AP upload waited ~60 s 
 - *abandon* is per lane: a lane whose :class:`WriterLease` (``writers=``) is free is committed alone, its record taken
   without waiting; the other lane's write stands.
 
+**A family of scopes moved to one lane** (``commit(release_from=...)``; reports, the owner's ruling of 2026-12-11,
+option A1). A lane's commit moves only its own marks, so a scope written on two lanes and left withheld on one by a
+dead write stays withheld after the other lane rewrites it, and is never loaded again by a writer that waits for it to
+be released (reports' forecast scopes were written on both ``ap`` and ``lsf``). A writer moving a family of scopes onto
+one lane names the old lane in ``release_from`` on the new lane's commits: a withheld mark the old lane holds of a scope
+this commit moves (its write touched it and commits it) is moved with it, as if it were the new lane's mark that a
+touch had overwritten. A mark a write in progress touched is left. One keyed statement a commit: the marks
+``*lane:<old>|<scope>`` of the scopes moved (one for a commit of one scope), changing none when no such mark is left.
+An expand step: the caller drops ``release_from`` once no database holds such a mark.
+
 The default lane (no ``lane=``) is the write this module always described: a writer declaring no lane sends exactly the
 statements it sent before (no ``issued``, no lane row). Lanes need the nullable column ``issued`` (expand: declared
 nullable, so old writers and readers ignore it; a lane on a table without it is refused with how to add it,
@@ -979,6 +989,7 @@ class ScopeEpochs:
                 lane_epochs=snapshot.lane_epochs,
                 writes=snapshot.writes,
                 laned=self._laned(),
+                withheld=snapshot.withheld,
             )
             stalled = seconds is not None and seconds > STALLED_WRITE_SECONDS
             # a write that began long ago and never committed is one that died: say so, with its age
@@ -1485,6 +1496,7 @@ class ScopeEpochs:
         conn: Any,
         withheld: Iterable[str] = (),
         lane: str | None = None,
+        release_from: Iterable[str] = (),
     ) -> int:
         """record the write as committed and move every scope it changed, or touched before, to its commit epoch --
         except the scopes withheld, and those an earlier commit withheld that no write touched since, which stay pending.
@@ -1509,6 +1521,9 @@ class ScopeEpochs:
         :ptype withheld: Iterable[str]
         :param lane: the write's lane; None for the default lane
         :ptype lane: str | None
+        :param release_from: other lanes whose withheld mark of a scope this lane's commit moves is moved with it (the
+            module's "A family of scopes moved to one lane"); none for a commit of the default lane
+        :ptype release_from: Iterable[str]
         :return: the commit epoch: the epoch the moved scopes and the data's version now carry, the commit's term
         :rtype: int
         :raises ValueError: when ``version`` is not the write in progress (of its lane), a scope is :data:`WHOLE` or a
@@ -1622,6 +1637,9 @@ class ScopeEpochs:
             )
         else:
             await self._move_lane(epoch, record, moved, conn=conn)
+            others = sorted(frozenset(release_from) - {lane})
+            if others and moved:
+                await self._release_other_lanes(epoch, others, [_held_scope(mark) for mark in moved], conn=conn)
         for scope in moved:
             transaction.enroll(self._collection, scope)
         if self._open.get(lane) == version:
@@ -1690,6 +1708,46 @@ class ScopeEpochs:
             epoch,
             [*marks, record],
         )
+
+    async def _release_other_lanes(self, epoch: int, lanes: list[str], scopes: list[str], *, conn: Any) -> None:
+        """move each withheld mark another lane holds of a scope this lane's commit moves (the module's "A family of
+        scopes moved to one lane"), as :meth:`_move_lane` moves a mark. By key: the marks ``*lane:<other>|<scope>`` of
+        the scopes moved alone, one statement; a mark a write in progress touched (``pending`` positive) is left.
+
+        :param epoch: the commit epoch
+        :ptype epoch: int
+        :param lanes: the other lanes
+        :ptype lanes: list[str]
+        :param scopes: the scopes this commit moves
+        :ptype scopes: list[str]
+        :param conn: the caller's connection, in the commit's transaction
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        """
+        transaction = CallerTransaction.join(conn, writer="ScopeEpochs.commit")
+        keys = [_lane_mark(other, scope) for other in lanes for scope in scopes]
+        released = await conn.fetch(
+            f"UPDATE {self._table} SET previous_epoch = NULLIF(epoch, 0), epoch = $1, pending = NULL, "  # noqa: S608 - the owner's table name
+            "date_updated = now() WHERE pending < 0 AND scope = ANY($2::text[]) RETURNING scope",
+            epoch,
+            keys,
+        )
+        marks = [str(row["scope"]) for row in released]
+        for mark in marks:
+            transaction.enroll(self._collection, mark)
+        if marks:
+            log.warning(
+                "a commit moved withheld marks another lane left of the scopes it moved: they are now one lane's",
+                extra={
+                    "extra_data": {
+                        "table": self._collection.table_name,
+                        "epoch": epoch,
+                        "released": len(marks),
+                        "examples": marks[:10],
+                    }
+                },
+            )
 
     def on_change(self, listener: Callable[[], None]) -> Callable[[], None]:
         """call ``listener`` whenever an epoch changes: this process's commit, or a peer's broadcast.

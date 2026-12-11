@@ -1380,11 +1380,13 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
             another key
         """
         key = self.key_of(version, request)
-        # no await between this read and the answer: a broadcast evicting the key cannot land between
-        held = self._select_from_l1(key)
+        # The one look into L1 for the answer, on a worker thread: SQLite IO, the row's whole body copied out with
+        # it. Read on the loop, the default-view prewarm's look held cobalt dev's event loop 19 times over two pods
+        # (2026-12-11). The row comes back whole, and an answer at a version is never rewritten, so an eviction
+        # landing during or after the read takes nothing this answer needs.
+        held = await asyncio.to_thread(self._select_from_l1, key)
         if held is not None:
             record_tier_read(self.table_name, ReadTier.L1)
-            # the row is read: an eviction from here on takes nothing this answer needs
             return GivenAnswer(await _body_text(held["body"]), AnswerOutcome.READ)
         refused = await self._recorded(version, key[1], order, scope)
         if refused is not None:
@@ -1399,7 +1401,9 @@ class VersionedAnswers(DerivedCollection[VersionedAnswer]):
         pending = _Pending(compute)
         token = _PENDING.set(pending)
         try:
-            row = await self.ensure(key)
+            # L1 was just looked in, off the loop: ``ensure`` would look again, on it. An answer stored meanwhile is
+            # in L2 before L1, so the pull-through finds it there
+            row = await self._pull_through(key)
         finally:
             _PENDING.reset(token)
         if row is None:

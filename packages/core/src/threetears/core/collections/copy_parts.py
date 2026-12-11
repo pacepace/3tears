@@ -56,6 +56,7 @@ one a row or a key.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -75,6 +76,9 @@ from threetears.core.shared_arrow import RUN_LIST_KEY, RUN_LIST_SCHEMA, run_list
 
 __all__ = [
     "DeclaredTable",
+    "LOCATED_PREFIX",
+    "PACKED_PREFIX",
+    "RULE_METADATA",
     "TableShape",
     "PACK_TARGET_BYTES",
     "RUN_LIST_KEY",
@@ -96,6 +100,7 @@ __all__ = [
     "part_scope",
     "parts_by_scope",
     "parts_of_keys",
+    "recorded_rule_of",
     "run_list",
     "run_list_of",
     "scope_of_part",
@@ -243,6 +248,17 @@ def with_run_list(rows: pa.Table, runs: pa.Table) -> pa.Table:
 
 #: the one part a table with no scope column is held as
 WHOLE_PART: Final = "all"
+
+#: a split table's locator is published beside it as this prefix and its name, a part a scope value; its packs index
+#: as the other, one part (:data:`WHOLE_PART`). Named here, below every reader of a version's tables, so a keyed read
+#: of a mapped version (``keyed_parts.mapped_keyed_rows``, in the copy's merge worker) finds them as the copy's writer
+#: (``shared_copy``, which says why each is cut as it is) publishes them
+LOCATED_PREFIX: Final = "__located__"
+PACKED_PREFIX: Final = "__packed__"
+
+#: the key of a table's columns file's metadata (``{table}@.arrow``, no rows) recording the rule the version's parts
+#: of that table were cut by: JSON of the :class:`PartRule` (``shared_copy.ruled_schema`` writes it; why, there)
+RULE_METADATA: Final = b"threetears.copy.rule"
 
 #: a per-run table holding at least this many bytes (Arrow ``nbytes``) is cut by scope and run, in tiers; under it, a
 #: part per scope (the module's docstring: why). 16 MiB is the old split floor's (measured 2026-11-25,
@@ -774,6 +790,23 @@ def _scope_text(rule: PartRule, column: pa.ChunkedArray | pa.Array) -> pa.Array:
     if values.null_count:
         raise ValueError(f"{rule.table}: {values.null_count} rows hold no {rule.scope_column}, so no part")
     return _part_names(pc.cast(values, pa.string()))
+
+
+def recorded_rule_of(columns: pa.Schema) -> PartRule | None:
+    """the rule a table's columns file records (:data:`RULE_METADATA`), read from its schema: the one reading of it,
+    for a keyed read of a version's files (``shared_copy.recorded_rule``) and of a mapped version
+    (``keyed_parts.mapped_keyed_rows``) alike.
+
+    :param columns: the columns file's schema, its metadata as written
+    :ptype columns: pyarrow.Schema
+    :return: the rule; None when the file records none
+    :rtype: PartRule | None
+    """
+    said = (columns.metadata or {}).get(RULE_METADATA)
+    if said is None:
+        return None
+    fields = json.loads(said)
+    return PartRule(**{**fields, "key": tuple(fields["key"])})
 
 
 @dataclass(frozen=True, slots=True)

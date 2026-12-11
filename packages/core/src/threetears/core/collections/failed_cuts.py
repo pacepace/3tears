@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from typing import Any, Final
 
 from threetears.core.collections.cut_claims import CutKey, CutPosition, Recorded, reaches
+from threetears.core.coordination.lease import RELEASED_MARKER_TTL
 from threetears.core.frozen_state import frozen
 from threetears.nats.kv import KvBucketLike
 from threetears.observe import get_logger
@@ -273,7 +274,12 @@ async def clear_failed(
 
 
 async def _deleted(positions: KvBucketLike, found: FailedCut, revision: int, prefix: str) -> bool:
-    gone = await positions.delete(key=failed_cut_key(found.cut, prefix=prefix), revision=revision)
+    # a lapsing marker, as a released lease leaves: a plain delete's marker was kept as long as the bucket, one per cut
+    # that ever failed and was cleared (cobalt dev: 417 markers beside 11 live records, about 200 KB of the shared
+    # leases bucket's 1 MiB). A cut failing again meanwhile is created over it, as an acquire lands over a release's
+    gone = await positions.delete(
+        key=failed_cut_key(found.cut, prefix=prefix), revision=revision, marker_ttl=RELEASED_MARKER_TTL
+    )
     if gone:
         _CLEARED.inc()
         log.info(

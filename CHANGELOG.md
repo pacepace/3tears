@@ -66,6 +66,353 @@ direct get of a key's last record (already granted for reads). The reports pod c
 `PodTenants` (a wildcard reader past the log's age is judged by age, as before). Roll every reader and writer of the
 log before any site turns kept records on.
 
+### datasources: a statement's columns from its result's description, never the catalogue
+
+**Added**. `RedshiftDriver.statement_columns(sql, *params, timeout_seconds=None)` runs the statement and answers its
+result's columns from the description the warehouse sends with it, taking no row off the cursor: each a
+`drivers.statement_columns.StatementColumn` (`name`, `type_code`, `type_name` as the catalogue spells it, e.g.
+`character varying`, `timestamp without time zone`; a `numeric`'s `precision` and `scale`; a character type's
+`length`; `type_name` None for a code it does not know, never a guess). The decoding is
+`drivers.statement_columns.redshift_statement_columns`; the type modifiers come from `redshift_connector`'s row
+description through `_redshift_connector_internals.result_type_modifiers`, pinned by a source test. For a relation's
+columns send a statement of no rows (`SELECT * FROM <relation> WHERE 1 = 0`): no catalogue is read. WHY: the reports
+capture's `svv_columns` reads stalled until the session's 300 s statement timeout cancelled them (57014), three times.
+**Consumers**: the SDK's warehouse session passes it on (`statement_columns`); reports' capture learns each table's
+columns from it in place of `svv_columns`.
+
+### core: a file set's key is part of its definition: a cut whose key changed is rebuilt whole
+
+**Changed** (the owner's ruling, 2026-12-11: a change to a file's key, reordered or a key column gained, is a
+definition change, rebuilt whole like a column change; before it nothing in a file's entry said its key, and a version
+keyed the new way was written onto a full keyed the old way). Each entry's `defined` digest now holds the table's key
+columns in key order with its columns, in a versioned form (`k1:` then 16 hex characters). `write_version` refuses a
+cut whose live files were written under another key (`FileSetRedefinedError`, nothing saved) and `cut_updates`
+answers it `Wrote.REDEFINED`, as for a changed column. A digest recorded before this (16 hex characters, no prefix:
+the columns-only form) is compared in its own form, against the declared columns alone, so a roll with an unchanged
+definition rebuilds nothing; such an entry says nothing of its key, so a key changed in the same roll is seen on a
+cut's files written after it, not on those written before.
+
+A pass now tells such a cut before it reads its keys: `read_live_positions` carries the definitions the listing's
+entries record (`FileSetPositions.defined`, from the same one read; not compared), `cut_claims.Recorded.defined` holds
+them, and `listing_unfit(defined, spec.tables)` compares them in memory. `write_cut_update` and `update_set` answer a
+cut whose listing does not fit `Wrote.REDEFINED` with no key, part or row of its own read (before, a range of the
+copy's files still keyed the old way refused the read with `DeltaKeyMismatchError` before the write could say so).
+`update_set`'s one read of the set is per table and reads no cut's listing, so it is unchanged: a copy file keyed
+otherwise than the declared key still refuses it (`DeltaKeyMismatchError`, a report's key and its copy's disagreeing).
+
+**Consumers:** nothing to change; a cut answered `Wrote.REDEFINED` is written whole as before. A consumer that copies
+the digest to compare a listing itself (the reports pod's `file_definitions`) compares a `k1:` digest against the
+columns and key and an unprefixed one against the columns alone.
+
+### core: `read_arrow`, a statement's answer as Arrow from any read that answers so
+
+**Added**. `cache.duckdb.read_arrow(read, sql, params=())` answers `read.execute_arrow(sql, params)`, typed by the
+new protocol `cache.duckdb.ArrowRead` (a read with `execute_arrow`: `DuckDBBackend`, and any read over one). No
+fallback: a read with no `execute_arrow` is refused (`AttributeError`), never answered with its `execute_query` rows
+made Arrow. **Consumers**: reports drops its own `tableau.evaluate.read_arrow` (whose fallback served test doubles
+answering rows alone) and calls this; a double handed to a reader answers `execute_arrow` as the real read does.
+
+### core: a cut's choice is told what it wrote before the cut's landed note
+
+**Added**. `VersionChoice.wrote`: an async callback told the version's `FileSetVersion` once it is written, inside
+the pass, so on `update_set` under the caller's claims it runs before the claim announces the cut's landed note. A
+replica that follows its own set's notes (`LandedFollow`) heard what a set's pass wrote only once `update_set`
+returned, after every note, and read each of its own writes back by name: one `live.json` a written cut. Given
+`wrote`, its index names the version before the note and nothing is read back. None (the default) changes nothing.
+**Consumers**: hand the record to your index in `wrote` rather than after the pass returns.
+
+### core, agent-tools: the enforcement suite's reds on the line cleared
+
+**Changed**. A pod-state bucket that cannot be opened (`KVLease.state_bucket`'s fallback to the leases bucket), a key
+that cannot be carried into it, and an old copy that cannot be removed from the leases bucket are counted on
+`threetears_l2_degraded_total{table="pod_state", op="open"|"carry"|"delete_old"}` and logged through `degrade_l2`, in
+place of a plain warning or `contain`. `PodStateBucket.put`/`create`/`update` refuse a `ttl` (`ValueError`): the state
+never lapses, and no caller passed one. A pass's cleared-prefix read of the copy moved to
+`copy_reads.cleared_rows` (with `ClearedRead`, `PREFIX_BATCH`), the copy follower's caller unchanged in what it reads.
+Names added in this line with no caller are gone from the public surface: `background_operation.OUTCOME_RECORD_MAX_BYTES`
+(now private; the bound is unchanged at 4096), `landed_cuts.NIGHT_SET_GROUP_BYTES` (the figure is held by its size
+test) and `volume_fulls.StaleHoldingError` (an older holding's publish raises `StaleTermError`, as every round already
+caught it). None of the three was released.
+
+### core, nats: the file sets' lasting state moves out of the leases bucket into `pod-state` (expand step)
+
+**Changed**. A cut's landed note, a set's position and a failed cut's record never lapse, and they sat in the
+platform's shared `leases` bucket (1 MiB, `discard: new`): on cobalt dev one report set kept about 480 KB there, two
+filled it, and every new lease create was refused (the owner's ruling, 2026-12-11: nothing may crowd out a lease).
+`KVLease.state_bucket()` answers the bucket that state lives in, decided once at its first call and said in one log
+line: for a lease on the shared `leases` bucket opened through its client, `{ns}-pod-state` (`POD_STATE_BUCKET`, which
+the hub declares and bounds), read through to `leases` (`coordination.pod_state.PodStateBucket`: writes land in
+`pod-state` only; a key found there is one get; a key found only in `leases` is carried into `pod-state` once; a failed
+record cleared goes from both). Where the hub does not declare or grant `pod-state` yet, the lease's own bucket, as
+before, for that lease's life. `LandedCuts` keeps its notes there, and `LandedFollow` watches the notes in both buckets
+while pods move over (`pod_state.state_buckets`), so it hears an old pod's note and a new pod's.
+`subject_permissions`: a tool pod is granted `{ns}-pod-state` on its own keys, as it is `{ns}-leases`; the hub holds
+the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). A night group
+holds 251,904 bytes in `pod-state` (`test_landed_cuts`' size test pins it) (its longer subject, 3 bytes a key more than in `leases`). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
+`await lease.bucket()`; the first call decides (`LandedFollow.run` makes it as the follow starts). Old pods keep working: nothing they read is removed. The
+contract step (no fallback read, `pod-state` required at start, the old keys purged from `leases`) comes once every
+pod runs this.
+
+### core: a file set's position that outlived its files is replaced once the cuts' first files land
+
+**Fixed**. A data reset empties the delta-files volume: a loading set's files and the changed-key lists go, and the
+lists begin again from place 1. The set's position (`file-set-position.<set>`, NATS) was not touched and named a place
+of the list gone, so after the first fulls every pass of the set raised `DeltaListMismatchError` and its cuts stopped
+advancing. `settle_set(files_gone=True)` (the caller found no cut of the set with a file when its move began) now
+settles the key as rule 1 settles an absent one and replaces its position, at the key's revision, with the one the
+cuts' first files reach; a key past that one (another replica's, moved on) is kept. Counted
+`file_set_position_replaced_total`, logged once. A set whose files were kept never says it, so its pass still fails
+loudly. No read on any other settle.
+
+### core: awaitable forms of the shared Arrow store's calls, and of a whole file's read
+
+**Added**. A serving process now awaits the store's blocking calls instead of handing them to a thread itself:
+
+| Awaitable | Its blocking twin |
+| --- | --- |
+| `SharedArrowStore.areserve(max_bytes)` | `reserve` |
+| `SharedArrowStore.aclaim(slot)` | `claim` |
+| `SharedArrowStore.adiscard(slot)` | `discard` |
+| `SharedArrowStore.ahand(tables, *, max_bytes=None)` | `hand` |
+| `SharedArrowStore.arelease(handed)` | `release` |
+| `SharedArrowStore.alease(version=None)` | `lease` |
+| `shared_arrow.atables_bytes(root, version, tables)` | none public: the sum a caller made over `version_files` (each table's whole file or parts, its columns-only file left out) |
+| `threetears.core.utils.aread_bytes(path)` | `Path.read_bytes` |
+
+Each takes its twin's arguments, answers its twin's answer and raises its twin's error, running the twin on a thread
+while the loop runs, as `SharedLease.arelease` and `MappedSegment.aclose` already did (now the same helper). A caller
+cancelled mid-call leaves the call to finish there and lets go of what it made: the slot discarded, the result closed,
+the hand-off or the lease released; a call that fails once nobody awaits it is logged and counted.
+
+**What to do** (reports): replace each `await asyncio.to_thread(store.reserve, n)` (and `claim`, `discard`, `hand`,
+`release`, `lease`) with `await store.areserve(n)` (and so on); size a result slot from `atables_bytes`; read a stored
+file with `aread_bytes`.
+
+### core: a cleared failed-cut record leaves nothing in the leases bucket, and a night's landed notes have a proven size
+
+**Fixed**. A file set's failed-cut record (`failed_cuts`, `file_set_failed.<set>.<cut>`) sits in the shared, bounded
+`leases` bucket, and `clear_failed` deleted it plainly: the delete marker stayed as long as the bucket, one per cut
+that ever failed and was cleared (cobalt dev: 417 markers beside 11 live records, about 200 KB of the 1 MiB). The clear
+now leaves the lapsing marker a released lease leaves (`lease.RELEASED_MARKER_TTL`); a cut failing again meanwhile is
+recorded over it. Same KV call count.
+
+**Added**. A proven size for one night-size group of sets' landed notes and set positions in the leases bucket
+(21 sets, 1,075 cuts: 248,233 bytes, about 219 a note), so the bucket's cap is set as groups x this + the leases and
+beats. A unit test (`test_landed_cuts`) builds the group from the code's own keys and encoders, holds the figure, and
+fails when a note or a position changes size.
+
+### agent-tools, core: a background operation's shared record is at most 4 KiB, and a gone writer's or copy's beat leaves nothing in the leases bucket
+
+**Fixed**. The platform's `leases` bucket is bounded (1 MiB, `discard: new`), and a full bucket refuses every new key:
+every lease acquire and cut claim on every pod. Two kinds of entry in it had no bound:
+
+- `SharedOutcome` stored a run's whole rendered result and its whole error. A drain's result grows with the units it
+  ran (the reports' load renders every refresh it made), so one record could take a large part of the bucket: on
+  cobalt dev the bucket swung 687,009 <-> 974,180 bytes and refused writes "maximum bytes exceeded". Now a record is at
+  most 4096 bytes: a failed run's reason is kept to 512 characters (its type and the start of
+  its message, saying it was cut), and a result whose record would be larger is replaced by
+  `{"omitted": "the result is N bytes ..."}`. The replica that ran the run reports it whole from its own memory; a
+  reader on older code reads the note as the result. No KV call is added.
+- A writer's beat (`WriteBackstop`, `write-ledger.<schema>.<process>`) and a copy's beat (`CopyBeats`,
+  `delta-copies.<copy>`) are keyed by a process or copy id that is never written again once it ends, and their clean
+  stop and the recovery of a dead one deleted them plainly: the delete marker stayed in the bucket (and in every
+  recovery pass's listing) until the hub's next start swept it. Each now removes its key with the marker that lapses
+  (`lease.RELEASED_MARKER_TTL`, now public, the one a released lease already leaves), so a gone process leaves nothing.
+  Same KV call count.
+
+### core: a scope a dead write left withheld is ready for the load that replaces what it left
+
+**Fixed**. A write begun withheld that died part way leaves every scope it touched withheld until a later write
+touches it and commits. Its writer's copy labelled such a scope held, and `WriterDrops.ready` refused every held
+scope, so only a load of it could release it and none was ever sent: on reports' dev pods the forecast states a failed
+start-up load touched were left out of every later load. Now the copy's label says which held scopes are only withheld
+(`PartialStamp.withheld`, from `EpochSnapshot.withheld`, carried by `Unsettled.withheld` and `WriterCopy.withheld`):
+held at their last committed epoch, no write touching them since. `WriterDrops.ready(copy, scopes, replacing=...)`
+answers such a scope for that call alone when the caller's load replaces what the dead write left there and hands
+those prefixes to `name(replaces=...)`; a scope held by a write in progress, by the copy's lag behind a commit, or
+still in this writer's note is refused as before. Nothing more is read: with no scope withheld every answer and read
+is the same.
+
+**Added**. `ScopeEpochs.commit(release_from=...)`: a lane's commit also moves another lane's withheld mark of each
+scope it moves (one keyed statement, the marks `*lane:<old>|<scope>`; a mark a write in progress touched is left).
+For a writer moving a family of scopes onto one lane: a dead write's mark left on the old lane would otherwise hold
+the scope withheld after the new lane rewrote it. An expand step, dropped by the caller once no such mark is left.
+
+### core: a writer reads each table's delta list head again at every holding, and after the list refuses its entry
+
+**Fixed**. A writer kept each table's delta list position in memory across its holdings of the write lease and read
+the list's head from the volume only when the log's incarnation changed. With two pods on one volume, the other pod's
+holding listed the next record; a reset then rolled the table's older records out of the log, and this writer's walk
+from its old position found the reset alone and numbered it where the other's entry stood. The list refused it
+(`DeltaListMismatchError`), and every later round walked the same memory against the same log: on dev the same refusal
+came back 21 rounds on 3 tables, their lists never growing, until the process restarted. Now `DeltaFolds.start` drops
+the held positions, so each table's head is read again from the volume by name at its first list round of the holding
+(one head read and one reach read a table a holding; none on any other round), and a refused round drops that
+table's held position, so the next round reads its head again and lists the reset and every record after it.
+
+### core: a fenced writer's rebuild removes only its own files under `.fulls/rebuild`, never the next holder's
+
+**Fixed**. A writer whose rebuild found a later writer's full current cleared every table's files under
+`.fulls/rebuild`, and a writer whose holding a later one had claimed on the volume (decision 61) cleared them at its
+next rebuild try, or after a failed one, before that holding published anything. With two pods on one volume, the pod
+that lost the lease deleted the next holder's live files there (its staged rebuild reads, a recovery's work files),
+and the next holder, the current writer, met them gone: a failed round, not the fenced one. Now the whole directory is
+cleared only while the volume says this writer holds it: no later writer's full current and no later holding's claim
+(one small file read by name). Fenced, a writer removes only the files it knows it wrote (its kept reads, and the
+staged files of a try it never handed to the worker); files of a cut stream it was never told the names of are the
+holder's to clear at its next rebuild, as a dead writer's are today.
+
+### core: a let-go writer's fold round that meets a part the next holder deleted is fenced, not failed
+
+**Fixed** (dev replay, two pods sharing one volume: four `a delta fold round failed` ERRORs in 40 minutes, each a
+`FileNotFoundError` opening a full's part under `.fulls/parts/`, each followed about a second later by the same pod's
+`a later writer's full is current` WARNING). A let-go writer's fold round read the full current at its own term; the
+next holder then published fulls of the next term and its clean-up deleted the parts they replaced (52 to 379 files a
+round); the round's open of one failed, was counted `failed` and retried after its wait, only for the retry to meet the
+term check. The term is checked at a round's start and at its publish, never between, and the pinned fulls hold only
+what copies read. Now a round whose read finds a file gone while a later writer's full is current (a higher term, or
+a later holding at its term) answers `stale`, as the publish's fence does: the existing fenced WARNING naming the later
+full, counted under `delta_fold_rounds_total{outcome="stale"}`, no retry wait, nothing handed to a recovery, its files
+kept. The current manifest is read only after the failure, by name; the normal path reads nothing more. A gone file
+under the writer's own full stays the failed round it was. The same rule now covers every read between a round's term
+check and its publish: a fold round's read of a commit's delta file (made before its term check, so a commit the next
+holder folded and deleted failed the round), a rebuild's read of its staged rows (the next holder's rebuild clears
+`.fulls/rebuild`), and a recovery's stat and read of its held parts; each fenced answer is its round's existing `stale`
+(the rebuild's and recovery's own WARNING and `outcome="stale"` counters), the parts it wrote unlinked as its fenced
+publish unlinks them. A quiet pass needs nothing: its one read between (a file outside the round) already reads a gone
+file as unknown. The fenced WARNING now names the file the round found gone (`missing`) when that is how it was fenced.
+**Consumers:** nothing to change.
+
+### core: a pass reads the record of recent deletes only in the buckets that can bar its rows
+
+**Fixed** (dev replay, two pods: the same 34,001-row forecast pass's merge rose 0.30 -> 1.42 s over twelve minutes as
+the record of recent deletes grew a minute bucket a minute, toward about 20 buckets at the window's full size, while
+the held read stayed flat). The copy follower probed each of a pass's keys' depths in every bucket the record held, so
+a pass cost keys x (width + 1) x buckets probes. It now probes only the buckets from the minute before its commits'
+lowest row epoch on (`copy_key_work.record_since`, from each epoch's `s_min`): an older bucket's entries bar epochs
+below every stamp the pass's commits wrote, so they can neither turn one of its rows away nor stop a record row it
+hands back. A pass of the newest minute probes at most 2 buckets (6 x 20 = 120 probes down to 12 for a 4-key pass at
+20 buckets); a late file of an old commit reaches back to its own minute by itself; an epoch with no `s_min` probes
+every bucket, as before. No clock is read: a bucket and the bound are the same division of a stamp. Identical rows and
+record. `record_version_entries`, `CopyQueries.record_entries` and `CopyReads.record_of_keys` take `since`.
+**Consumers:** nothing to change.
+
+### core: a pass's line says what its read of the record of recent deletes cost
+
+**Added** (dev replay, two pods: for the same 34,001-row forecast pass, `stage_sources.merged_from_files.seconds` rose
+0.30 -> 0.84 -> 0.98 -> 1.19 -> 1.42 s as the record of recent deletes grew a minute bucket a minute, while the held
+read stayed at 50 parts and files per version fell; the line could not say the record read was the cost). The `copy
+follower pass applied` line's `stage_sources` gains `record`: `buckets` (the minute buckets probed), `probes` (the
+record keys searched, the count `copy_follower_record_probes_total` adds) and `seconds` (the read's time, inside
+`merged_from_files.seconds`). A table the copy keeps no record of says zeros. `KeyedCounts` gains `buckets`.
+**Consumers:** nothing to change.
+
+### core: a keyed read prunes a per-run part with no run list by the run range in its name
+
+**Fixed** (dev replay, two pods: for the same 34,001-key forecast update the copy stage's held read searched 117 parts,
+then 901 later in the same replay, rows probed 0.45M -> 2.76M and the stage 0.55 -> 3.8 s, about 4.2 ms a part
+searched, all of it `lsf_projections`' level-0 parts, one a state a change). The copy writes no run list on its
+per-run parts yet, and the keyed read (`keyed_parts.keyed_rows`, so `mapped_keyed_rows` and `CopyQueries.lookup`)
+searched a part with no list for every asked key of its state, bounded only by the tier limit (24 tiers a state x 51
+states), though a new run's keys miss in every older tier. Such a part is now searched only for the keys whose run
+lies inside the run range its own name carries, each such part (ranges may overlap), never one picked by first run; a
+part whose name carries no range is still searched for every key of its state, and a part with a run list is chosen
+by its list as before. A run newer than every range searches no part. At 51 states x 20 tiers: a new run's keys map 0
+parts (1,020 before), one held run's keys 51 (1,020). Identical rows. **Consumers:** nothing to change.
+
+### core: a pass's cleared prefixes of a table are read from the copy in one job
+
+**Fixed** (dev replay, two pods: `before_stage.cleared_prefixes` took 1.16 to 1.5 s on every forecast pass with about
+16k to 18k keys reached, and 0.75 to 1.2 s with 37,788, so the seconds followed the states, not the keys). The copy
+follower read the copy under a pass's cleared `{state, run_id}` prefixes one query worker job per state, awaited one
+after another: about 50 a pass. All prefixes of one shape (the same key columns) now go to one lookup, at most 1,000
+a job, the bound one prefix read always had. The lookup searches each prefix's own part by that prefix, so the rows
+read, and the keys reached, are the same as before. The `copy follower pass applied` line's `before_stage` gains
+`cleared_prefix_reads` (the worker jobs made) and `cleared_prefix_parts` (the parts they searched).
+**Consumers:** nothing to change.
+### core: a writer's start is answered as soon as its own part is done
+
+**Fixed** (dev replay, two pods: a start took 28.3 s, against 1.0 to 2.3 s usually, because the pod's own let-go round
+of 142 states, 26.8 s, was posted 0.9 s after it began, and the next holding's load then waited 19.5 s on it; another
+took 40.2 s behind its own due round of 250 states). `DeltaFolds.start` was answered only once the rounds ended, so any
+work posted while it ran (a let-go `fold_open`, a commit's round, a copy's ask) kept its caller waiting. It is now
+answered once its holding is claimed, its log re-learned and every full the volume lacks rebuilt or recovered. The due
+round, asked rounds and the quiet pass run right after it, behind every commit, as before. A failed walk of the log
+still fails the start; a commit told after it returns is folded once, in the next round. A whole-table reset naming no
+file that the quiet pass meets after the start returns is raised by the next `wait()` or `fold_open()`, as for any
+running writer. **Consumers:** nothing to change; a caller that needs the re-learned files folded awaits `wait()`.
+### core: a copy's stage reads its held rows by key
+
+**Fixed** (dev replay, one reports pod: the same forecast update's stage took 1.30 then 1.76 s at 34k rows and 1.98
+then 3.21 s at 69k, 39 commits apart, identical keys, pages and parts). The copy's merge worker read a pass's held rows
+by one hash of every key column of the whole table, every part joined, so the stage grew with the rows the copy keeps
+(on course for 90-115 s a pass by a night's end). It now reads them as a lookup does, from the mapped version: only the
+parts the pass's keys name (their states', through the locator, a per-run scope's by its run lists), each searched by
+binary search (`keyed_parts.mapped_keyed_rows`). A part written before the key-order mark is probed whole by hash,
+that part alone, and counted. Identical rows; at eight states of 4,000 rows, 75 rows probed for six keys where 32,000
+were. The `copy follower pass applied` line's `stage_sources` gains `held_read`: the parts searched, the rows probed
+and the parts probed whole for want of the mark. **Consumers:** nothing to change.
+### core: a copy's pass and apply lines say each step's seconds
+
+**Added** (dev replay, one reports pod: a forecast update's copy pass took 7.1-7.9 s whether its change was 34k or 72k
+rows, 1.25-1.52 s before its stage, 1.3-2.4 s staging, 3.9-4.3 s applying, and the lines could not say where). The
+`copy follower pass applied` line (and the line of a pass whose stamp moved) gains `before_stage`, the seconds of each
+step before the stage (`generations`, `settled`, `take_held_files`, `heard_scopes`, `deferred_scopes`,
+`cleared_prefixes`, `take`) with the held files read, their keys and the keys cleared prefixes reached, and
+`stage_sources`: rows and seconds staged from delta files as they are (`delta_as_is`, with its files), merged from
+files (`merged_from_files`) and read from L3 by key (`keyed_read`, with its keys). The `copy applied a change` line
+gains `pages_by_kind` (pages and rows of each kind: keys, rows, a full's part files) and `steps`: seconds and parts
+written of the change's own pages, the settle hooks, their derived pages and the let-go's publish. Timing only,
+nothing read more. **Consumers:** nothing to change.
+### core: cut updates let their results go off the event loop
+
+**Fixed** (cobalt dev, two reports pods, 30 minutes of a replayed night: 228 of 283 loop stalls, 23.7 of 27.4 stalled
+seconds, longest 0.27 s, were results closed on the loop thread). `cut_updates`' cut pass and set pass, and
+`WriterDrops.name`, now await `MappedSegment.aclose` instead of calling `close`, so the tables are freed on a thread
+that hands the loop its turns. Added `MovedRows.aclose`, which lets every result go off the loop even when one fails;
+`MovedRows.close` stays for synchronous callers. **Consumers:** nothing to change.
+### core: a full naming a missing part is repaired for that table alone
+
+**Fixed** (cobalt dev 2026-12-11: a part deleted by another holding's cleanup, then named by the published full, failed
+every fold round for every table, for ever). A fold round that meets a part file the current full names and the volume
+no longer has leaves that table out (its changes kept) and folds every other table; the writer recovers the table by
+key through the existing recovery (`delta_fold_recoveries_total`, why `part_lost`): the gone state read from L3 by
+state, the table's changed keys by key. Until it publishes, the table's full stays as it was.
+### core: each writer holding has its own number; an older holding neither publishes a full nor sweeps one (expand)
+
+**Fixed** (cobalt dev replay: both reports pods folded at term 5557 after letting go of the lease. One's clean-up,
+496 files, deleted the parts the other had written but not yet published. The other then published them, 522
+deleted, so every later full named a part no longer on the volume and every fold round failed on it). The fold's term
+is the write's version, so two holdings with no write between share it. `HeldLease.holding` is the KV revision the
+lease's entry got when the holding began, a number every later holding's is above. `CoalescedRun.holding` (and
+`CoalescedOperation.holding` in agent-tools) gives the number of the run in progress. `DeltaFolds.start(holding=)` claims `(term, holding)` on the volume (`.fulls/holding.json`,
+`claim_holding`, `claimed_holding`) and hands it to every round. `publish_full_manifest(holding=)` refuses an older
+pair with a `StaleTermError` whose message names the later holding, so each round's stale path keeps its files.
+`deletable_full_files(term=, holding=)` lists nothing for an older pair. Each manifest records its `holding`. A
+manifest without it reads as before, and old readers ignore it. Design decision 61. **Consumers:** reports must pass
+`holding=` to `DeltaFolds.start` (its refresh operation's `CoalescedOperation.holding`) for the fence to take effect.
+Without it, folds work as before. The contract step, which refuses a publish without a holding, comes later.
+
+### core: a pool job's wait for a worker, and a writer's drops naming, timed
+
+**Added** (reports' dev replay 2026-12-11: a forecast update's naming of its drops waited 5-34 s for one of the pod's
+two shared workers, 179 s of a 189 s opening load, for ~0.12 s of work a 1,000 rows, and no number said so).
+`shared_arrow.JobResult.waited_seconds`: the seconds a `SharedArrowPool.run` job waited for its turn at a worker
+(two clock reads a job; 0 when a worker was free). `writer_drops.DropCounts.waited_seconds` and `job_seconds`: a
+naming's wait for a worker and its job's seconds there (`JobCost.wall_seconds`), set by `WriterDrops.name`; both are
+left out of `DropCounts` equality, so equal work compares equal. `WriterDrops`' `pool` should be a pool of the
+writer's own (reports gives it one worker), never one shared with readers. **Consumers:** reports reads the two
+times into its load's cost line; nothing else changes.
+
+### core: a lost log's recovery of a table with a reset left on the volume completes, by key
+
+**Fixed** (cobalt dev 2026-12-11: after a data reset, twelve reports tables owed a `log_lost` recovery failed every
+try on every fresh pod, `ValueError: a key batch names at least one key column`). A reset's delta file (the clear,
+the empty prefix `{}`, then its rows) left on the volume and never told to the running writer was read as a prefix of
+L3 with no key column. The recovery now says the clear in its recovery delta and never reads under it: the keys
+written at or after the newest reset are read by key, and a key or prefix only a file before it named is held by the
+clear. A reset's clear in a file of the older, unversioned name is refused with its own error. **Consumers:** nothing.
+
 ### core: a set's failed cuts from one read of its position
 
 **Added** (cobalt dev: a reports move proving 886 unchanged cuts read one failed record a cut, most of a 41 s move).

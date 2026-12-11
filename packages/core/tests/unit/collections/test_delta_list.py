@@ -1018,6 +1018,85 @@ async def test_a_commit_a_crash_kept_off_the_list_is_listed_by_the_next_writer_a
     await again.close()
 
 
+# --- another holding added to the list (dev, two pods on one volume) -------------------------------------------------
+# A pod kept its list position across holdings while the other pod's holding listed the next record; a reset then rolled
+# the table's older records out of the log, the pod's walk from its old position found the reset alone and numbered it
+# where the other's entry stood, and the list refused it every round until the process restarted.
+
+
+def _list_failures() -> float:
+    return REGISTRY.get_sample_value("delta_list_rounds_total", {"outcome": "failed"}) or 0.0
+
+
+def _listed_by_another_holding(log: _Log, root: Path, position: int) -> tuple[Any, ...]:
+    """a commit of ``_T`` that another holding (another pod on the volume) recorded and listed at ``position``, as its
+    own list round writes it; this writer is never told of it. Its entry."""
+    log.commit(_T, _save(root, "b0001", version=6))
+    entry = delta_list_entry(position, log.records[log.seq])
+    as_the_pool(append_delta_list_job, str(root), _T, _INC, f"{_INC}:0", (entry,))
+    return entry
+
+
+def _rolled_up(log: _Log, root: Path) -> EpochChange:
+    """a reset of ``_T`` that replaces the table's older records in the log (``Nats-Rollup: sub``): every earlier
+    record of the table leaves it. Its record."""
+    for seq in [seq for seq, record in log.records.items() if record.table == _T]:
+        del log.records[seq]
+    log.add(_T, whole_table=True, reason=RESET_REASON, delta_file=_save(root, "b0002", version=6))
+    return log.records[log.seq]
+
+
+async def test_a_new_holding_reads_the_list_s_head_again_so_another_holding_s_entry_and_a_rolled_up_log_list_on(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a writer's next holding trusts the list position it held in memory from its last holding: another
+    holding listed a record since, then a reset rolled the table's older records out of the log, and the writer's walk
+    from its old position numbers the reset where the other's entry stands (``DeltaListMismatchError``, every round).
+    The new holding reads the list's head from the volume, so the reset is listed after the other's entry, no round
+    fails."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    await _told(folds, log, _save(tmp_path, "w0001"))
+    await _told(folds, log, _save(tmp_path, "w0002"))
+    ours = _entries_on_disk(tmp_path)
+    assert [e[0] for e in ours] == [1, 2]
+    theirs = _listed_by_another_holding(log, tmp_path, 3)
+    reset = _rolled_up(log, tmp_path)
+    publish_full_manifest(tmp_path, term=6, tables={_T: FullTable(version=reset.token)})  # the other holding's full
+    failed = _list_failures()
+    await folds.start(_NoL3(), log, changes=log, version=7)
+    await folds.wait()
+    assert _entries_on_disk(tmp_path) == [*ours, theirs, delta_list_entry(4, reset)]
+    assert _list_failures() == failed, "no list round of the new holding failed"
+    await folds.close()
+
+
+async def test_a_list_that_refuses_the_writer_s_entry_within_a_holding_is_read_again_and_grows_at_the_next_round(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if a list round refused by the list (another holding listed past where this writer last wrote, and a
+    reset rolled the table's older records out of the log) is walked again from the same memory: the same refusal
+    every round, the list never growing until the process restarts. At most the one round fails; the next reads the
+    list's head again by name and lists the reset and every commit after it."""
+    publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
+    log = _Log()
+    folds = await _started(tmp_path, log, workers)
+    await _told(folds, log, _save(tmp_path, "w0001"))
+    ours = _entries_on_disk(tmp_path)
+    theirs = _listed_by_another_holding(log, tmp_path, 2)
+    reset = _rolled_up(log, tmp_path)
+    failed = _list_failures()
+    refused = await _told(folds, log, _save(tmp_path, "w0002"))
+    assert _list_failures() == failed + 1, "the round numbering the reset where the other's entry stands is refused"
+    assert _entries_on_disk(tmp_path) == [*ours, theirs]
+    after = await _told(folds, log, _save(tmp_path, "w0003"))
+    assert _list_failures() == failed + 1, "the next round is not refused again"
+    assert [e[1] for e in _entries_on_disk(tmp_path)] == [ours[0][1], theirs[1], reset.token, refused, after]
+    assert [e[0] for e in _entries_on_disk(tmp_path)] == [1, 2, 3, 4, 5]
+    await folds.close()
+
+
 async def test_a_commit_s_entry_carries_its_bracket_and_an_older_writer_s_record_carries_none(
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
@@ -1375,6 +1454,7 @@ async def test_a_reader_between_a_table_s_first_full_and_its_first_list_round_wa
     log.held = False
     later = log.commit(_T, None)
     await folds.start(_RowsL3() if path != "restore" else _NoL3(), log, changes=log, version=5)
+    await folds.wait()  # the list round runs right after the start is answered
     adopted = await delta_list_position(log, tmp_path, _T, held, workers=workers)
     assert adopted.reason is None and adopted.position is not None
     on = await _at(log, tmp_path, workers, adopted.position, later)
@@ -1411,6 +1491,7 @@ async def test_a_crash_between_beginning_a_list_and_publishing_the_full_is_repai
     log.held = False
     later = log.commit(_T, None)
     await folds.start(l3, log, changes=log, version=6)
+    await folds.wait()  # the list round runs right after the start is answered
     adopted = await delta_list_position(log, tmp_path, _T, held_token, workers=workers)
     assert adopted.position is not None
     on = await _at(log, tmp_path, workers, adopted.position, later)

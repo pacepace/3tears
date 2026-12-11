@@ -74,6 +74,7 @@ __all__ = [
     "rows_at_prefixes",
     "rows_named",
     "rows_found",
+    "rows_found_by_hash",
     "rows_taken",
     "spliced_order",
     "rows_not_named",
@@ -700,6 +701,40 @@ def rows_found(rows: pa.Table, keys: pa.Table, key: Sequence[str], casts: Mappin
         held = held.set_column(at, column, _compared(held.column(column), casts.get(column), kind, asked=False))
         asked = asked.set_column(at, column, _compared(asked.column(column), casts.get(column), kind, asked=True))
     return rows.take(pa.array(rows_named(held, asked, key)))
+
+
+def rows_found_by_hash(
+    held: pa.Table, keys: pa.Table, key: Sequence[str], casts: Mapping[str, str] = EMPTY
+) -> tuple[np.ndarray, np.ndarray]:
+    """the rows of ``held`` whose key ``keys`` names, and which of ``keys`` it holds, by one hash of every row of its
+    key columns (:func:`rows_named`), each key column compared as :func:`rows_found` compares it: the read of a part
+    that does not say it is in its key's order (:data:`KEY_ORDER_MARK`), which :func:`rows_at_keys` refuses. Its cost
+    is the part's rows, never the asked keys': a caller counts it as such.
+
+    :param held: the part
+    :ptype held: pa.Table
+    :param keys: the asked keys (``key``'s columns; others are not read)
+    :ptype keys: pa.Table
+    :param key: the key's columns
+    :ptype key: Sequence[str]
+    :param casts: as :func:`rows_found`
+    :ptype casts: Mapping[str, str]
+    :return: the part's rows found, ascending (a key the part names twice, each of its rows); the asked keys it holds,
+        by their row numbers among ``keys``, ascending
+    :rtype: tuple[np.ndarray, np.ndarray]
+    """
+    on_held = held.select(list(key))
+    asked = keys.select(list(key))
+    typed = asked
+    for at, column in enumerate(key):
+        kind = held.schema.field(column).type
+        compared = _compared(asked.column(column), casts.get(column), kind, asked=True)
+        asked = asked.set_column(at, column, compared)
+        # the asked keys in the part's own types, so the part's rows found are matched back to them as they are
+        typed = typed.set_column(at, column, pc.cast(compared, _value_type(kind)))
+    rows = rows_named(on_held, asked, key)
+    found = rows_named(typed, on_held.take(pa.array(rows, pa.int64())), key) if len(rows) else np.empty(0, np.int64)
+    return rows, found
 
 
 # -- a true keyed read over a part in key order ----------------------------------------------------------------------

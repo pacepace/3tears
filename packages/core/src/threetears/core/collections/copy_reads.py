@@ -26,8 +26,10 @@ publish retires it meanwhile).
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol
 
 import pyarrow as pa
 
@@ -41,17 +43,20 @@ from threetears.core.collections.schema_backed import rail_text
 from threetears.core.collections.volume_fulls import rows_fingerprint
 from threetears.core.frozen_state import frozen
 from threetears.core.sql_fragments import quote_identifier
-from threetears.interfaces.keyed.rows import KeyColumns
+from threetears.interfaces.keyed.rows import DeclaredKey, KeyColumns
 from threetears.observe import get_logger
 
 if TYPE_CHECKING:
     from threetears.core.collections.copy_follower import FollowedTable
 
 __all__ = [
+    "PREFIX_BATCH",
+    "ClearedRead",
     "CopyReads",
     "PinnedCopy",
     "QueriedReads",
     "canonical_keys",
+    "cleared_rows",
     "keyed_job",
     "lookup_casts",
 ]
@@ -114,9 +119,19 @@ class CopyReads(Protocol):
         one of ``keys`` (those columns as text, a row a key): ``out`` of them, each row once."""
         ...
 
-    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+    async def searched_rows_of_keys(
+        self, table: FollowedTable, columns: Sequence[str], keys: Any, out: Sequence[str]
+    ) -> tuple[Any, tuple[str, ...]]:
+        """:meth:`rows_of_keys`, one worker job, and the parts of ``table`` that job searched, by name (none for a
+        table held whole)."""
+        ...
+
+    async def record_of_keys(
+        self, spec: RecordSpec | None, keys: Any, *, since: int | None = None
+    ) -> tuple[Any, KeyedCounts]:
         """the entries of a table's record of recent deletes reaching any of ``keys`` (the table's key columns as
-        text), and what the read cost; for ``spec`` None (a table the copy keeps no record of) nothing, nothing read."""
+        text) in its buckets from ``since`` on (None: every bucket), and what the read cost; for ``spec`` None (a table
+        the copy keeps no record of) nothing, nothing read."""
         ...
 
     async def record_above(self, spec: RecordSpec, rows: Any) -> tuple[Any, KeyedCounts]:
@@ -430,6 +445,26 @@ class QueriedReads:
         :return: the rows found
         :rtype: pa.Table
         """
+        found, _ = await self.searched_rows_of_keys(table, columns, keys, out)
+        return found
+
+    async def searched_rows_of_keys(
+        self, table: FollowedTable, columns: Sequence[str], keys: Any, out: Sequence[str]
+    ) -> tuple[Any, tuple[str, ...]]:
+        """:meth:`rows_of_keys` (one lookup, one query worker job), and the parts of ``table`` it searched
+        (``QueryAnswer.probed_parts``): what a pass's line says its reads of the copy cost.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param columns: the key columns named, a leading part of its key or all of it
+        :ptype columns: Sequence[str]
+        :param keys: the keys, those columns as text, a row a key
+        :ptype keys: Any
+        :param out: the columns read
+        :ptype out: Sequence[str]
+        :return: the rows found, and the parts searched by name (empty for a table held whole)
+        :rtype: tuple[pa.Table, tuple[str, ...]]
+        """
         # a client waits on a pass's keys: given the next free worker ahead of a checkpoint's or a drift check's job.
         # Each key column compared as the copy holds it; a NUMERIC, a UUID or an instant held as text by value, spelled
         # one way on both sides in the worker (an instant's asked text in the copy's stored spelling)
@@ -447,14 +482,17 @@ class QueriedReads:
             casts=_key_casts(table, columns),
         )
         found = answer.table.select(list(out))
+        searched = answer.probed_parts
         await answer.aclose()
-        return found
+        return found, searched
 
-    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+    async def record_of_keys(
+        self, spec: RecordSpec | None, keys: Any, *, since: int | None = None
+    ) -> tuple[Any, KeyedCounts]:
         """the entries of a table's record of recent deletes (``shared_copy.SharedCopyBackend(records=)``) reaching any
-        of ``keys``, read by key in a query worker (``CopyQueries.record_entries``), and what the read cost (its
-        probes among it). For a table the copy keeps no record of (``spec`` None), and for no keys, nothing is read
-        and no worker asked.
+        of ``keys`` in its minute buckets from ``since`` on, read by key in a query worker
+        (``CopyQueries.record_entries``), and what the read cost (its probes among it). For a table the copy keeps no
+        record of (``spec`` None), and for no keys, nothing is read and no worker asked.
 
         Why (2026-12-05): the merge's in-pass floors forgot a delete or clear once its pass ended, so a late upsert of
         the key in a later pass brought it back; the record keeps them for the window, read beside the held rows, by
@@ -464,13 +502,15 @@ class QueriedReads:
         :ptype spec: RecordSpec | None
         :param keys: the pass's keys, the table's key columns as text
         :ptype keys: pa.Table
+        :param since: the oldest bucket probed (``copy_key_work.record_since``); None for every bucket
+        :ptype since: int | None
         :return: the entries (the record's rows; an empty table for none), what the read cost
         :rtype: tuple[pa.Table, KeyedCounts]
         """
         if spec is None or not keys.num_rows:
             return pa.table({}), KeyedCounts(0, 0, 0)
         spelled = {**dict.fromkeys(spec.instants, "timestamptz"), **dict(spec.canonical)}
-        answer = await self._queries.record_entries(spec.name, keys, spec.key, spelled=spelled)
+        answer = await self._queries.record_entries(spec.name, keys, spec.key, spelled=spelled, since=since)
         found, counts = answer.table, answer.counts
         await answer.aclose()
         return found, KeyedCounts(0, 0, 0) if counts is None else counts
@@ -518,3 +558,90 @@ class QueriedReads:
         :rtype: pa.Table
         """
         return await _answered(self._queries, job, args, tables, None)
+
+
+# A pass's cleared key prefixes of a table, read from the copy by those prefixes: one query worker job a shape of
+# prefix, whatever their values (:func:`cleared_rows`).
+#
+# Why one job, not a job a state (dev replay, two pods, 2026-12-11). Grouped by their leading values
+# (``copy_follower._prefix_batches``, made for L3 statements binding the leading values as scalars), a pass's
+# ``{state, run_id}`` prefixes were a job a state, awaited one after another: about 50 a forecast pass, 1.16 to 1.5 s
+# with about 16k to 18k keys reached and 0.75 to 1.2 s with 37,788, the seconds the states', not the keys'. A lookup
+# takes keys of many states at once and searches each prefix's own part by the prefix (``CopyQueries.lookup``), so the
+# copy is read exactly as before, in one job (``test_cleared_prefixes_read_in_one_job``). Here, beside the follower's
+# other reads of its copy, so the follower (``CopyFollower``'s naming of a pass's cleared prefixes) and its test call
+# the one function.
+
+#: the most values of a key prefix's last column one partition read names; the bound on one job's prefixes here too
+PREFIX_BATCH: Final = 1000
+
+
+def _prefix_reads(
+    key: Annotated[Sequence[str], DeclaredKey], prefixes: Sequence[Mapping[str, str]]
+) -> list[tuple[tuple[str, ...], Any]]:
+    """key prefixes grouped into reads of the copy: those of one shape (their columns, in key order) are one read
+    whatever their values, each prefix once, at most :data:`PREFIX_BATCH` prefixes a read (the bound
+    ``copy_follower._prefix_batches`` keeps on one read's values, kept as the bound on one job's keys). Blocking: run it
+    on a thread.
+
+    :param key: the table's key, whose order a prefix's columns take
+    :ptype key: Sequence[str]
+    :param prefixes: the prefixes, each a leading part of the key and its values as text
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :return: ``(columns, the prefixes as a table of those columns as text)`` per read
+    :rtype: list[tuple[tuple[str, ...], pyarrow.Table]]
+    """
+    grouped: dict[tuple[str, ...], dict[tuple[str, ...], None]] = {}
+    for prefix in prefixes:
+        columns = tuple(sorted(prefix, key=lambda c: key.index(c) if c in key else len(key)))
+        grouped.setdefault(columns, {})[tuple(prefix[c] for c in columns)] = None
+    return [
+        (columns, pa.table({c: pa.array([value[at] for value in batch], pa.string()) for at, c in enumerate(columns)}))
+        for columns, values in grouped.items()
+        for batch in (list(values)[start : start + PREFIX_BATCH] for start in range(0, len(values), PREFIX_BATCH))
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class ClearedRead:
+    """the copy's rows under one epoch's cleared prefixes of a table, and what reading them cost
+    (:func:`cleared_rows`): said on the pass's line, beside the keys they reached.
+
+    :ivar rows: the copy's key and scope columns of the rows under the prefixes, in batches (one a worker job)
+    :ivar reads: the query worker jobs made
+    :ivar parts: the parts of the table those jobs searched, summed over the jobs
+    """
+
+    rows: tuple[Any, ...]
+    reads: int
+    parts: int
+
+
+async def cleared_rows(
+    reads: CopyReads, table: FollowedTable, prefixes: Sequence[Mapping[str, str]], out: Sequence[str]
+) -> ClearedRead:
+    """the copy's ``out`` columns of its rows under some cleared prefixes of ``table``, read by those prefixes of the
+    key in query workers (``CopyReads.searched_rows_of_keys``), never L3: one job a shape of
+    :func:`_prefix_reads` (a pass's ``{state, run_id}`` prefixes of a table are one job, whatever the states; the
+    comment above :data:`PREFIX_BATCH` says why).
+
+    :param reads: the copy's reads
+    :ptype reads: CopyReads
+    :param table: the table
+    :ptype table: FollowedTable
+    :param prefixes: the prefixes cleared, each a leading part of the key and its values as text
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param out: the columns read
+    :ptype out: Sequence[str]
+    :return: the rows, the jobs made and the parts searched
+    :rtype: ClearedRead
+    """
+    found: list[Any] = []
+    parts = 0
+    # the prefixes as Arrow for the worker, built in one hop for the whole epoch (14 us for 50 prefixes, 224 us for
+    # 1,000, macOS arm64, 2026-12-11), where the read a state made a hop a state
+    for columns, keys in await asyncio.to_thread(_prefix_reads, table.key, prefixes):
+        rows, searched = await reads.searched_rows_of_keys(table, columns, keys, out)
+        found.append(rows)
+        parts += len(searched)
+    return ClearedRead(tuple(found), len(found), parts)

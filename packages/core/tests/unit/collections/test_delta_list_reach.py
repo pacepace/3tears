@@ -9,7 +9,7 @@ The contract this pins:
 - a token-only position past a quiet table's newest entry is adopted the same way, with no walk;
 - the fold records the point only in a list round where the log's head moved past what it recorded: a fully quiet
   database writes nothing, and a round after the head moved writes one small file a table whose list end the head
-  passed, all in one worker job, its CPU a small share of the night's yardstick (40 tables);
+  passed, all in one worker job handed that table's point alone and nothing of the log (40 tables);
 - never a guess: a table whose records may have left the log unheard (the writer down past the log's retention) gets
   no point, and its reader is told ``list_behind_log`` as before; a range the log no longer holds after the point is a
   real loss, typed as before;
@@ -54,7 +54,6 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
 )
 from threetears.core.collections.volume_fulls import FullTable, publish_full_manifest  # noqa: E402
 from threetears.core.process_workers import JobCost, ProcessWorkers  # noqa: E402
-from threetears.core.testing.change_costs import calibrated_in  # noqa: E402
 from threetears.core.testing.kv import FakeNatsClient  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationReader, EpochGenerationSource  # noqa: E402
@@ -66,6 +65,8 @@ _QUIET, _BUSY, _UNFOLDED = "votes", "tallies", "elsewhere"
 _SCOPE = ("state", "state:")
 #: the worker job the fold records each table's point with, by name (one a list round, whatever the tables)
 _REACH_JOB = "_record_reach_job"
+#: the worker job a writer reads a table's list head with, by name (once a table a holding)
+_HEAD_JOB = "delta_list_head_job"
 #: night size for the list round: the tables one writer folds. Writes scale with this, never with rows or the log
 _NIGHT_TABLES = 40
 #: the night's log behind them: records of a table no fold here lists, moving the head (``test_delta_list``'s history)
@@ -141,19 +142,24 @@ class _Log:
 
 
 class _Counted(ProcessWorkers):
-    """the writer's workers, each job the fold runs named with its cost, in the order run."""
+    """the writer's workers, each job the fold runs named with what it was handed and answered, in the order run."""
 
     def __init__(self) -> None:
         super().__init__(workers=1, name="test delta list reach")
-        self.ran: list[tuple[str, tuple[Any, ...], JobCost]] = []
+        self.ran: list[tuple[str, tuple[Any, ...], Any]] = []
 
     async def run(self, job: Callable[..., Any], *args: Any, inline: bool = False) -> Any:
-        answer, cost = await self.run_costed(job, *args, inline=inline)
-        self.ran.append((getattr(job, "__name__", repr(job)), args, cost))
+        answer, _cost = await self.run_costed(job, *args, inline=inline)
+        self.ran.append((getattr(job, "__name__", repr(job)), args, answer))
         return answer
 
-    def reach_jobs(self, since: int) -> list[tuple[tuple[Any, ...], JobCost]]:
-        return [(args, cost) for name, args, cost in self.ran[since:] if name == _REACH_JOB]
+    def reach_jobs(self, since: int) -> list[tuple[tuple[Any, ...], Any]]:
+        """each reach job run since ``since``: what it was handed, and its answer (each table's bytes written)."""
+        return [(args, answer) for name, args, answer in self.ran[since:] if name == _REACH_JOB]
+
+    def head_reads(self, since: int) -> list[str]:
+        """the tables whose list head a job read from the volume since ``since``, in order."""
+        return sorted(str(args[1]) for name, args, _ in self.ran[since:] if name == _HEAD_JOB)
 
 
 @pytest.fixture
@@ -319,8 +325,15 @@ async def test_a_quiet_database_writes_nothing_and_a_moved_head_one_point_a_tabl
 ) -> None:
     """Flips if a list round on a database whose log did not move writes anything; if a round after the head moved
     writes more than one point a folded table whose list end the head passed, a point for a table whose list already
-    ends at the head, more than one worker job for them, or a job whose CPU is not a small share of the night's
-    yardstick in the same worker. 40 tables, a log of 100,000 records of a table no fold here lists."""
+    ends at the head, more than one worker job for them, or a job handed or writing more than each table's point: its
+    work is one small file a table, whatever the log holds. 40 tables, a log of 100,000 records of a table no fold here
+    lists.
+
+    WHY counts, not CPU: this once held the job's CPU under a tenth of the night's yardstick in the same worker, a
+    ratio of two timings that failed once on the shared test pool and passed alone. The job's work is what it is
+    handed and what it writes (``delta_list._record_reach_job``: a loop over its reaches, one file each), so both are
+    pinned exactly here: nothing of the log's 100,000 records reaches it, and it writes the 40 points' bytes and no
+    others."""
     tables = tuple(f"t{n:02d}" for n in range(_NIGHT_TABLES))
     log = _Log()
     folds = await _started(tmp_path, log, workers, tables)
@@ -344,9 +357,12 @@ async def test_a_quiet_database_writes_nothing_and_a_moved_head_one_point_a_tabl
     for name in tables:
         body = json.loads(_reach_path(tmp_path, name).read_bytes())
         assert body["reached"] == head and body["position"] == (1 if name == tables[0] else 0), (name, body)
-    yardstick = await calibrated_in(workers)
-    ((_, cost),) = jobs
-    assert cost.cpu_seconds * 10 < yardstick.cpu_seconds, (cost, yardstick)
+    ((args, answer),) = jobs
+    points = tuple((name, _INC, head, 1 if name == tables[0] else 0) for name in tables)
+    assert args == (str(tmp_path), points), "the job is handed each table's point alone, nothing of the log"
+    assert answer == tuple((name, _reach_path(tmp_path, name).stat().st_size) for name in tables), (
+        "the job writes each table's point, its bytes the file's, and nothing more"
+    )
     # a commit: the head is that commit's record, whose own list now ends there; every other table's point moves
     files = _records_files(tmp_path, tables)
     since = len(workers.ran)
@@ -359,6 +375,34 @@ async def test_a_quiet_database_writes_nothing_and_a_moved_head_one_point_a_tabl
     }, "the committed table's list ends at the head by its entry: no point for it"
     assert json.loads(_reach_path(tmp_path, tables[0]).read_bytes())["reached"] == last
     assert first != last
+    await folds.close()
+
+
+async def test_each_holding_reads_each_table_s_list_head_once_and_a_list_round_reads_none_at_night_size(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if a list round reads any table's list head from the volume (it holds each list in memory within a
+    holding), or if a new holding does not read each table's head again, once, by name: another holding (another pod on
+    the volume) may have added to the list since, and a writer trusting its old position numbered a record where the
+    other's entry stood, refused every round (dev, two pods on one volume). 40 tables, a log of 100,000 records of a
+    table no fold here lists."""
+    tables = tuple(f"t{n:02d}" for n in range(_NIGHT_TABLES))
+    log = _Log()
+    folds = await _started(tmp_path, log, workers, tables)
+    assert workers.head_reads(0) == sorted(tables), "the first holding: one head read a table"
+    since = len(workers.ran)
+    await _told(folds, log, tmp_path, tables[0], "w0001")
+    log.others(_NIGHT_RECORDS)
+    await _list_round(folds, tables[1])
+    assert workers.head_reads(since) == [], "a list round within the holding reads no list head"
+    since = len(workers.ran)
+    await folds.start(_NoL3(), log, changes=log, version=6)
+    await folds.wait()
+    assert workers.head_reads(since) == sorted(tables), "the next holding: one head read a table, by name"
+    since = len(workers.ran)
+    await _told(folds, log, tmp_path, tables[2], "w0002")
+    await _list_round(folds, tables[1])
+    assert workers.head_reads(since) == [], "and none on its later rounds"
     await folds.close()
 
 

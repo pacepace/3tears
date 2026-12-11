@@ -63,19 +63,26 @@ from threetears.core.arrow_keys import (
     prefix_rows,
     rows_at_keys,
     rows_at_prefixes,
+    rows_found_by_hash,
     rows_taken,
+    states_key_order,
 )
 from threetears.core.collections.copy_parts import (
+    LOCATED_PREFIX,
+    PACKED_PREFIX,
+    WHOLE_PART,
     Locator,
     PartRule,
     is_pack,
     part_name,
     parts_of_keys,
+    recorded_rule_of,
     shape_mismatch,
     tier_of,
     tier_scope,
 )
 from threetears.core.frozen_state import EMPTY
+from threetears.core.shared_arrow import TableParts
 from threetears.interfaces.errors import PicklesWhole
 
 __all__ = [
@@ -87,6 +94,7 @@ __all__ = [
     "keyed_prefix_rows",
     "keyed_rows",
     "located_values",
+    "mapped_keyed_rows",
 ]
 
 
@@ -106,6 +114,11 @@ class KeyedCounts:
     :ivar probes: the record keys a read of a copy's record of recent deletes searched for
         (``shared_copy.record_version_entries``: each pass key's depths in each bucket the record holds); 0 for every
         other read
+    :ivar unordered: parts searched that do not say they are in key order, each probed whole by one hash
+        (:func:`keyed_rows`' ``by_hash_unordered``); 0 for every other read
+    :ivar unordered_rows: the rows of those parts, every one probed
+    :ivar buckets: the minute buckets a read of a copy's record of recent deletes probed
+        (``shared_copy.record_version_entries``); 0 for every other read
     """
 
     parts_mapped: int
@@ -115,6 +128,9 @@ class KeyedCounts:
     sampled: int = 0
     entries: int = 0
     probes: int = 0
+    unordered: int = 0
+    unordered_rows: int = 0
+    buckets: int = 0
 
 
 class MisshapenTableError(PicklesWhole, ValueError):
@@ -157,9 +173,12 @@ class KeyedRows:
     searched: tuple[str, ...] = ()
 
 
-def _mapped(path: Path) -> pa.Table:
-    """a part's file, mapped read-only: its columns are the file's pages, none read until touched."""
-    with pa.memory_map(str(path), "r") as source:
+def _mapped(part: Path | pa.Table) -> pa.Table:
+    """a part's file, mapped read-only: its columns are the file's pages, none read until touched; a part already
+    mapped (a mapped version's, :func:`mapped_keyed_rows`) as it is."""
+    if isinstance(part, pa.Table):
+        return part
+    with pa.memory_map(str(part), "r") as source:
         return ipc.open_file(source).read_all()
 
 
@@ -384,6 +403,7 @@ def keyed_rows(
     packs: pa.Table | None = None,
     casts: Mapping[str, str] = EMPTY,
     runs: Mapping[str, pa.Table] | None = None,
+    by_hash_unordered: bool = False,
 ) -> KeyedRows:
     """the rows of a copied table whose key ``keys`` names, read from the parts holding those keys alone, each
     searched by key (``arrow_keys.rows_at_keys``) and only the found rows taken, of ``columns`` alone.
@@ -393,8 +413,9 @@ def keyed_rows(
     hold the key's run (``copy_parts.tier_of``). A key whose part the table does not hold, or whose run no tier
     holds, or with a null in it, is absent, its part never mapped. An asked key named twice finds its row once.
 
-    :param parts: the table's parts: part name -> its file (``shared_arrow.TablePartFiles.parts``' paths); hold the
-        version while they are read
+    :param parts: the table's parts: part name -> its file (``shared_arrow.TablePartFiles.parts``' paths), or the part
+        itself already mapped (a mapped version's, ``shared_arrow.TableParts.rows``); hold the version while they are
+        read
     :ptype parts: Mapping[str, Path]
     :param rule: the table's rule (its key, scope column, locator, run column)
     :ptype rule: PartRule
@@ -414,12 +435,20 @@ def keyed_rows(
     :ptype casts: Mapping[str, str]
     :param runs: the run lists the table's per-run parts carry in their footers, by part name, decoded with the
         version's mapping (``shared_arrow.TableParts.runs``): given, a per-run scope's parts are chosen by them
-        (:func:`_wanted`), never by the range in their names; None chooses by name ranges
+        (:func:`_wanted`), a part carrying none by the range in its name (every range holding the run); None chooses
+        by name ranges, one tier a run
     :ptype runs: Mapping[str, pa.Table] | None
+    :param by_hash_unordered: a part asked that does not say it is in key order is probed whole by one hash
+        (``arrow_keys.rows_found_by_hash``), that part alone, and counted (:attr:`KeyedCounts.unordered`, its rows in
+        :attr:`KeyedCounts.unordered_rows`); False refuses it. Only the copy's merge worker's read of its held rows
+        asks it (:func:`mapped_keyed_rows`): its old read hashed every part, so a part written before the order mark
+        is read there as before, by that part's rows, while a lookup refuses it as it always has
+    :ptype by_hash_unordered: bool
     :return: the rows, the absent keys, and what the read cost
     :rtype: KeyedRows
     :raises KeyError: for a key column ``keys`` lacks, or a column asked that the table does not hold
-    :raises arrow_keys.PartNotInKeyOrderError: for a part asked, or a locator part, that does not say it is in order
+    :raises arrow_keys.PartNotInKeyOrderError: for a part asked (unless ``by_hash_unordered``), or a locator part, that
+        does not say it is in order
     :raises MisshapenTableError: for a table not in the shape ``rule`` names: its parts' names (``copy_parts.
         shape_mismatch``), its columns, a mapped part's first row, its locator or packs index naming a part it does
         not hold; never an absent answer
@@ -450,24 +479,128 @@ def keyed_rows(
     )
     sampled = _sampled(rule, parts, packs, unheld=unheld and not wanted)
     found: list[pa.Table] = []
-    compared = 0
+    compared = unordered = unordered_rows = 0
     for part in sorted(wanted):
         rows = wanted[part]
         held_rows = _proven(rule, parts, part, packs)
-        hit: KeysAt = rows_at_keys(held_rows, asked.take(pa.array(rows, pa.int64())), key, casts)
-        compared += hit.compared
-        # a key may be searched in more than one part (a run held in two parts, chosen by run lists): found in one
-        at[rows] = np.maximum(at[rows], hit.at)
-        if len(hit.rows):
-            found.append(rows_taken(held_rows, hit.rows, answered))
+        part_keys = asked.take(pa.array(rows, pa.int64()))
+        if by_hash_unordered and not states_key_order(held_rows.schema, key):
+            # a part written before the order mark: this part alone probed whole, counted, never the table
+            hits, holds = rows_found_by_hash(held_rows, part_keys, key, casts)
+            unordered += 1
+            unordered_rows += held_rows.num_rows
+            # only whether a key was found anywhere is read of ``at`` (its absent keys, below): 0 stands for found
+            at[rows[holds]] = np.maximum(at[rows[holds]], 0)
+        else:
+            hit: KeysAt = rows_at_keys(held_rows, part_keys, key, casts)
+            compared += hit.compared
+            # a key may be searched in more than one part (a run held in two parts, chosen by run lists): found in one
+            at[rows] = np.maximum(at[rows], hit.at)
+            hits = hit.rows
+        if len(hits):
+            found.append(rows_taken(held_rows, hits, answered))
     taken = _joined(found, schema, answered)
     absent = asked.take(pa.array(np.flatnonzero(at < 0), pa.int64()))
     return KeyedRows(
         taken,
         absent,
-        KeyedCounts(len(wanted), compared, taken.num_rows, located_compared, sampled),
+        KeyedCounts(
+            len(wanted),
+            compared,
+            taken.num_rows,
+            located_compared,
+            sampled,
+            unordered=unordered,
+            unordered_rows=unordered_rows,
+        ),
         tuple(sorted(wanted)),
     )
+
+
+def mapped_keyed_rows(
+    mapped: Mapping[str, TableParts],
+    table: str,
+    asked: Sequence[str],
+    keys: pa.Table,
+    *,
+    columns: Sequence[str] | None = None,
+    casts: Mapping[str, str] = EMPTY,
+    by_hash_unordered: bool = False,
+) -> KeyedRows:
+    """:func:`keyed_rows` over a version a worker holds mapped (``shared_arrow.read_version``'s
+    ``MappedVersion.parts``): the rows of ``table`` whose key ``keys`` names, from the parts holding those keys alone,
+    each already mapped, never opened again. What ``shared_copy.keyed_version_rows`` reads from the version's files,
+    read here from the mapping: the rule the table's columns file records (``copy_parts.recorded_rule_of``), its
+    locator's parts (``copy_parts.LOCATED_PREFIX``) for keys without its scope column, its packs index
+    (``copy_parts.PACKED_PREFIX``), and its per-run parts' run lists, decoded once with the mapping.
+
+    **Why** (dev replay 8, one pod, 2026-12-11): the copy's merge worker read a pass's held rows from the mapping by
+    one hash of every key column of the whole table, every part of it joined (``arrow_keys.rows_found``), so a pass's
+    stage grew with the rows the copy keeps, never with its change: the same update shape 39 commits apart staged in
+    1.30 then 1.76 s (34k rows) and 1.98 then 3.21 s (69k), on course for 90-115 s a pass by the night's end. Read here,
+    a pass costs its keys' binary searches of their own parts (``asked * (ceil(log2(rows + 1)) + 1)`` rows a part).
+
+    Blocking and CPU: in a worker, the version held (its read lock, ``read_version``).
+
+    :param mapped: the version's tables held in parts, mapped (``MappedVersion.parts``)
+    :ptype mapped: Mapping[str, TableParts]
+    :param table: the table
+    :ptype table: str
+    :param asked: the columns the keys ask by: a table holding no part and recording no rule (a consumer's first
+        version) is read as held whole by them, as ``shared_copy.recorded_rule`` reads it
+    :ptype asked: Sequence[str]
+    :param keys: the asked keys
+    :ptype keys: pa.Table
+    :param columns: the columns answered; None for every column
+    :ptype columns: Sequence[str] | None
+    :param casts: as :func:`keyed_rows`
+    :ptype casts: Mapping[str, str]
+    :param by_hash_unordered: as :func:`keyed_rows`
+    :ptype by_hash_unordered: bool
+    :return: the rows, the absent keys, and what the read cost
+    :rtype: KeyedRows
+    :raises LookupError: when the version holds no such table in parts, or holds parts of it and records no rule
+    :raises MisshapenTableError: as :func:`keyed_rows`
+    :raises arrow_keys.PartNotInKeyOrderError: as :func:`keyed_rows`
+    """
+    held = mapped.get(table)
+    if held is None or held.columns is None:
+        raise LookupError(f"the copy's mapped version holds no table {table!r} in parts")
+    rule = recorded_rule_of(held.columns)
+    if rule is None and held.names:
+        raise LookupError(
+            f"{table}: the copy's version records no rule its parts were cut by (its columns file says none), so it "
+            "cannot be read by key"
+        )
+    ruled = PartRule(table, tuple(asked)) if rule is None else rule
+    by_locator = ruled.locator is not None and ruled.scope_column not in keys.column_names
+    located = mapped.get(f"{LOCATED_PREFIX}{table}")
+    packed = mapped.get(f"{PACKED_PREFIX}{table}")
+    return keyed_rows(
+        held.rows,
+        ruled,
+        keys,
+        held.columns.remove_metadata(),
+        columns=columns,
+        # in part-name order, as the version's files name them (``shared_copy._located_parts``)
+        located=([] if located is None else [located.rows[name] for name in located.names]) if by_locator else None,
+        packs=_packs_index(packed) if ruled.split else None,
+        casts=casts,
+        runs=held.runs,
+        by_hash_unordered=by_hash_unordered,
+    )
+
+
+#: a split table's packs index's columns: each packed scope value's part name, then its pack (``shared_copy`` writes
+#: it so: ``Locator``'s two text columns)
+_PACKS_INDEX = Locator().located.schema
+
+
+def _packs_index(packed: TableParts | None) -> pa.Table:
+    """a split table's packs index as a mapped version holds it (one part, ``copy_parts.WHOLE_PART``); empty for none,
+    as ``shared_copy._index_of`` reads it from the version's files."""
+    held = None if packed is None else packed.rows.get(WHOLE_PART)
+    return _PACKS_INDEX.empty_table() if held is None else held.cast(_PACKS_INDEX)
 
 
 def _answered(rule: PartRule, parts: Mapping[str, Path], schema: pa.Schema, columns: Sequence[str] | None) -> list[str]:
@@ -532,8 +665,9 @@ def _wanted(
     :param runs: the per-run parts' run lists by part name (:func:`keyed_rows`); given, a scope cut by run names
         every per-run part of the scope (``copy_parts.tier_scope``: its name ranged or not) whose run list holds the
         asked run, a key searched in each (one run may lie in two parts, ``design-copy-writes-only-what-changed.md``
-        2.2), and a part carrying no list (written before the lists) for every asked key of its scope; without the run
-        column asked, every per-run part of the scope
+        2.2), and a part carrying no list for every asked key whose run lies inside the run range its name carries
+        (:func:`_held_by_part`; every asked key of its scope when its name carries none); without the run column
+        asked, every per-run part of the scope
     :ptype runs: Mapping[str, pa.Table] | None
     :raises MisshapenTableError: for an index (a locator, a packs index) naming a part the table does not hold
     """
@@ -555,19 +689,7 @@ def _wanted(
                 continue
             asked_runs = pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64())
             for part in own:
-                held_runs = runs.get(part)
-                mine = (
-                    picked
-                    if held_runs is None
-                    else picked[
-                        np.asarray(
-                            pc.is_in(asked_runs, value_set=held_runs.column("run").combine_chunks()).to_numpy(
-                                zero_copy_only=False
-                            ),
-                            dtype=bool,
-                        )
-                    ]
-                )
+                mine = picked[_held_by_part(asked_runs, runs.get(part), part)]
                 if len(mine):
                     wanted[part] = searched[mine]
             continue
@@ -594,6 +716,40 @@ def _wanted(
         for index in np.unique(tier[inside]):
             wanted[tier_names[int(index)]] = searched[picked[inside & (tier == index)]]
     return wanted, unheld
+
+
+def _held_by_part(asked_runs: pa.Array, held_runs: pa.Table | None, part: str) -> np.ndarray:
+    """which asked runs (one a key) a per-run part may hold, as a mask: those its run list names; with no list, those
+    inside the run range its own name carries (``copy_parts.tier_of``); with no list and no range in its name (a
+    marked name of a long scope, ``copy_parts.tier_part``), every one.
+
+    **Why the name's range for a part with no list** (dev replay, two pods, 2026-12-11). The list-less case was kept
+    for parts written before the lists, read as their state's, as the copy was to write a list on every part it
+    writes; it does not yet (``shared_copy`` writes none, only the writer's fold does), so every copy-written part of a
+    per-run table is list-less and was searched for every asked key of its state. For one 34,001-key forecast update
+    the copy stage's held read searched 117 parts, then 901 parts later in the same replay (rows probed 0.45M -> 2.76M, stage
+    0.55 -> 3.8 s, about 4.2 ms a part searched), bounded only by the tier limit (24 tiers a state x 51 states), all of
+    it ``lsf_projections`` (a level-0 part a state a change), while a new run's 15,986 keys all miss in every older
+    tier. A key's run is in its key, so the part's name range prunes it.
+
+    **Why it is safe.** Every name a per-run part is given covers its rows' runs: the copy names a new part by its
+    rows' lowest and highest run and widens a held part's name to every run it places into it
+    (``shared_copy._placed_run_parts``), names a merge by its inputs' joint range, and the writer names a piece by its
+    rows' runs or its held range widened by the runs joining it (``full_pieces._rewritten``, ``_new``). ``_misfit``
+    checks only a part's first row's run against its range (its lowest run only where the run follows the scope in the
+    key), so it is a spot check of the name, never a proof that every row lies inside it. Ranges may overlap (pieces chosen by list
+    may share runs), so each part whose range holds the run is searched, never one picked by its first run: a key in
+    two ranges is searched in both."""
+    if held_runs is not None:
+        inside = pc.is_in(asked_runs, value_set=held_runs.column("run").combine_chunks())
+    else:
+        tier = tier_of(part)
+        inside = (
+            pa.array(np.ones(len(asked_runs), dtype=bool))
+            if tier is None
+            else pc.and_(pc.greater_equal(asked_runs, tier[2]), pc.less_equal(asked_runs, tier[3]))
+        )
+    return np.asarray(pc.fill_null(inside, False).to_numpy(zero_copy_only=False), dtype=bool)
 
 
 def _per_run_parts(parts: Mapping[str, Path]) -> dict[str, list[str]]:

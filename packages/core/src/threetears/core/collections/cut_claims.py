@@ -91,11 +91,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
+from threetears.core.collections.file_set_files import ListedDefinitions
 from threetears.core.collections.file_sets import FileSetPositions, FileSetWriter
 from threetears.core.collections.delta_list import RecordedPosition
 from threetears.core.coordination import HeldLease, KVLease, LeaseUnavailable
@@ -188,10 +189,14 @@ class Recorded:
 
     :ivar reached: per source table, the position the newest listed version reaches
     :ivar start: per source table, the position that version started from (a delta's), or None (a full's)
+    :ivar defined: the definitions the listing's files record (``FileSetPositions.defined``), from the same read; not
+        compared (where a cut stands is its positions). A pass tells a cut written under another definition from them
+        before it reads the cut's keys (``file_set_files.listing_unfit``)
     """
 
     reached: CutPosition
     start: CutPosition | None = None
+    defined: ListedDefinitions = field(default=(), compare=False)
 
 
 #: where a cut stands, as its listing on the volume records it
@@ -248,7 +253,9 @@ def standing_of(positions: FileSetPositions | None) -> CutStanding:
             "was not written by it: remove the cut's directory so the next pass writes it a full"
         )
     return Recorded(
-        reached=frozen(positions.reached), start=None if positions.start is None else frozen(positions.start)
+        reached=frozen(positions.reached),
+        start=None if positions.start is None else frozen(positions.start),
+        defined=positions.defined,
     )
 
 

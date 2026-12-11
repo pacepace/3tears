@@ -188,6 +188,9 @@ from threetears.core.collections.copy_parts import (
     TIER_LIMIT,
     TIER_MERGE_AT,
     TIER_TARGET,
+    LOCATED_PREFIX,
+    PACKED_PREFIX,
+    RULE_METADATA,
     WHOLE_PART,
     Locator,
     PartDeclaration,
@@ -198,6 +201,7 @@ from threetears.core.collections.copy_parts import (
     part_name,
     part_scope,
     parts_of_keys,
+    recorded_rule_of,
     shape_mismatch,
     run_list_of,
     tier_of,
@@ -408,12 +412,13 @@ _TABLE_SUFFIX: Final = ".arrow"
 #: ``copy_parts.part_name``) holding that scope's locator values. WHY a part a scope: held as one part, every change
 #: rewrote the whole table's locator (550 rows of reports' extract for a 442-row state's change, 2026-11-28), against
 #: Pace's rule that a change rewrites its own scopes' rows alone. A version written with the locator as one part
-#: (:data:`WHOLE_PART`) is cut a part a scope by the next change to its table
-_LOCATED_PREFIX: Final = "__located__"
+#: (:data:`WHOLE_PART`) is cut a part a scope by the next change to its table. Named in ``copy_parts``, so a keyed read
+#: of a mapped version below this module finds it too
+_LOCATED_PREFIX: Final = LOCATED_PREFIX
 
 #: a split table's packs index is published beside it as this prefix and its name, one part (:data:`WHOLE_PART`): each
 #: packed scope value's part name and its pack (``copy_parts.pack_name``)
-_PACKED_PREFIX: Final = "__packed__"
+_PACKED_PREFIX: Final = PACKED_PREFIX
 
 #: the prefixes of the tables a version holds beside the copy's own (a locator, a packs index): no query sees them
 INDEX_PREFIXES: Final = (_LOCATED_PREFIX, _PACKED_PREFIX)
@@ -1349,6 +1354,11 @@ class _Outcome:
     held_bytes: int = 0
     #: the held parts whose rows this job's changes read (:attr:`_Result.read`)
     read: int = 0
+    #: the job's own steps, in order: (step, seconds, parts written), said on the change's line ("copy applied a
+    #: change"). Why: on the dev replay a forecast update's apply took 3.9-4.3 s whether its change was 34k or 72k rows,
+    #: and the line said one worker total, so the change's own pages, the settle hooks and their derived pages could
+    #: not be told apart
+    steps: tuple[tuple[str, float, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1508,8 +1518,9 @@ def held_parts(root: Path | str, version: str, table: str) -> Mapping[str, Path]
 #: table keeps its old shape until the next change to it re-cuts it, so a read by the backend's rule of the moment
 #: refused a version cut by the one before (``keyed_parts.MisshapenTableError``). Recorded in the file the version
 #: already writes for the table, in the same publish as its parts, the rule and the parts cannot disagree, and a version
-#: needs no file more
-_RULE_METADATA: Final = b"threetears.copy.rule"
+#: needs no file more. Named in ``copy_parts`` (:func:`~threetears.core.collections.copy_parts.recorded_rule_of` reads
+#: it), so a keyed read of a mapped version below this module reads it too
+_RULE_METADATA: Final = RULE_METADATA
 
 
 class _UnrecordedRuleError(PicklesWhole, LookupError):
@@ -1580,13 +1591,12 @@ def recorded_rule(files: Mapping[str, VersionFile], table: str, *, asked: Sequen
     if columns is None:
         raise LookupError(f"the copy's version holds no table {table!r} in parts")
     with pa.memory_map(str(columns.path), "r") as source:
-        said = (ipc.open_file(source).schema.metadata or {}).get(_RULE_METADATA)
-    if said is None:
+        rule = recorded_rule_of(ipc.open_file(source).schema)
+    if rule is None:
         if asked is None or _parts_of(files, table):
             raise _UnrecordedRuleError(table)
         return PartRule(table, tuple(asked))
-    fields = json.loads(said)
-    return PartRule(**{**fields, "key": tuple(fields["key"])})
+    return rule
 
 
 def keyed_version_rows(
@@ -1651,11 +1661,17 @@ def record_version_entries(
     *,
     spelled: Mapping[str, str] = EMPTY,
     files: Mapping[str, VersionFile] | None = None,
+    since: int | None = None,
 ) -> KeyedRows:
     """the entries of a record of recent deletes (``SharedCopyBackend.record_table``) in ``version`` that reach any of
     ``keys`` (a table's keys): each key's own delete, a clear of each of its leading parts and a reset, in every minute
-    bucket the record holds, found by the copy's keyed read (:func:`keyed_version_rows`) of the exact record keys
-    ``copy_key_work.record_probes`` builds. Blocking and CPU: in a query worker (``copy_queries``), the version leased.
+    bucket the record holds from ``since`` on, found by the copy's keyed read (:func:`keyed_version_rows`) of the exact
+    record keys ``copy_key_work.record_probes`` builds. Blocking and CPU: in a query worker (``copy_queries``), the
+    version leased.
+
+    **Only the buckets that can bar the pass** (2026-12-11): an older bucket's entries are all below every stamp the
+    pass's commits wrote, so they turn none of its rows away (``copy_key_work.record_since`` says why); probing every
+    bucket made a pass's cost grow with the record's age, about 20 buckets at the window's full size.
 
     **The buckets are the version's own** (2026-12-05): the record's parts, one a minute bucket, named in the version's
     manifest (``version_files``, read anyway for the read), never the volume listed. A record holding no part answers
@@ -1663,7 +1679,7 @@ def record_version_entries(
 
     **Cost.** ``keys * (width + 1)`` probes a bucket at most (fewer when keys share a leading part), each a binary
     search in its bucket's part: a bucket's part is mapped, never read whole, and no part of the table itself is
-    touched. :attr:`KeyedCounts.probes` counts the probes.
+    touched. :attr:`KeyedCounts.probes` counts the probes, :attr:`KeyedCounts.buckets` the buckets probed.
 
     :param root: the store's directory
     :ptype root: Path | str
@@ -1678,6 +1694,8 @@ def record_version_entries(
     :ptype spelled: Mapping[str, str]
     :param files: the version's files when the caller has read them; None reads them
     :ptype files: Mapping[str, VersionFile] | None
+    :param since: the oldest bucket probed (``copy_key_work.record_since``); None for every bucket
+    :ptype since: int | None
     :return: the entries found (the record's rows), the probes not found, what the read cost
     :rtype: KeyedRows
     :raises LookupError: when the record holds parts and records no rule for them
@@ -1691,11 +1709,13 @@ def record_version_entries(
     _, schema = _keyed_table(root, version, rule, files)
     # a bucket's part is named by its minute's digits (part_name of an int64's text), read back as the value
     buckets = np.array(sorted(int(scope) for scope in map(part_scope, parts) if scope is not None), dtype=np.int64)
+    if since is not None:
+        buckets = buckets[buckets >= since]
     instants = frozenset(column for column, kind in spelled.items() if kind == _INSTANT_CAST)
     canonical = {column: kind for column, kind in spelled.items() if kind != _INSTANT_CAST}
     probes = record_probes(schema, rule.key[2:], keys, buckets, instants, canonical)
     read = keyed_version_rows(root, version, rule, probes, files=files)
-    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows))
+    return KeyedRows(read.rows, read.absent, replace(read.counts, probes=probes.num_rows, buckets=len(buckets)))
 
 
 def record_version_above(
@@ -6889,6 +6909,9 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         files = view.files
         # the change's own rows its hooks would let go at once, never written (a reload's publish settles whole)
         leave_out = plan.hooks if isinstance(plan.hooks, LeaveOutHooks) and not plan.reloads else None
+        # function-local: the job's steps, (step, seconds, parts written), for the change's line
+        steps: list[tuple[str, float, int]] = []
+        step_began, step_parts = time.monotonic(), len(result.parts)
         settled, after = _apply_pages(
             tables,
             files,
@@ -6899,6 +6922,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             version=version,
             leave_out=leave_out,
         )
+        steps.append(("own_pages", time.monotonic() - step_began, len(result.parts) - step_parts))
         dropped = _dropped_rows(tables, settled, after)
         rows += sum(change.rows.num_rows for change in settled.values())
         derived_keys: tuple[tuple[str, bytes], ...] = ()
@@ -6908,6 +6932,8 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             began = time.monotonic()
             derived = _derived(plan.hooks.derive(applied)) if plan.hooks is not None else DerivedPages()
             hooked = time.monotonic()
+            steps.append(("settle_hooks", hooked - began, 0))
+            step_parts = len(result.parts)
             ahead = result.counts()  # the change's own writes, taken off the derived pages' figures
             kept = _held_units_change(plan.keeps, applied)
             _refuse_kept_by_rule(plan.keeps, derived, _let_go_by_table(tables, derived.let_go))
@@ -6937,6 +6963,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             derived_keys = _derived_keys(tables, more, let_go_rows)
             # held in the result for the let-go's own publish after this one, never a part of this version
             let_go = tuple((table, result.hold(gone)) for table, gone in let_go_rows)
+            steps.append(("derived_pages", time.monotonic() - hooked, len(result.parts) - step_parts))
             # WHY (cobalt prod 2026-12-03): a whole newest-first step's apply ran ~60 s after its settle hooks returned
             # and no line timed it; this one does, beside the hooks' own seconds
             log.info(
@@ -6983,7 +7010,25 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         tables=result.figures(),
         held_bytes=result.held_bytes,
         read=result.read,
+        steps=tuple(steps),
     )
+
+
+def _pages_by_kind(pages: Sequence[ChangePage]) -> dict[str, dict[str, int]]:
+    """a change's pages and their rows by kind (:data:`KEYS`, :data:`ROWS`, part files, ...), for its line: one count a
+    page, no row read.
+
+    :param pages: the change's pages
+    :ptype pages: Sequence[ChangePage]
+    :return: each kind's pages and rows, by kind
+    :rtype: dict[str, dict[str, int]]
+    """
+    kinds: dict[str, dict[str, int]] = {}
+    for page in pages:
+        kind = kinds.setdefault(page.kind, {"pages": 0, "rows": 0})
+        kind["pages"] += 1
+        kind["rows"] += page.rows.num_rows
+    return dict(sorted(kinds.items()))
 
 
 def _dropped_rows(
@@ -8217,6 +8262,8 @@ class SharedCopyBackend:
                     "rows": outcome.rows,
                     "pages": len(sent),
                     "page_rows": sum(page.rows.num_rows for page in sent),
+                    # the pages and their rows by kind (keys, rows, a full's part files, ...): what the change was made of
+                    "pages_by_kind": _pages_by_kind(sent),
                     # part files of a full put in key order as they loaded (an older writer's: 0.96.2)
                     "parts_resorted": outcome.resorted,
                     # part files of a full taken as the parts they are written as, no row converted (Pace, 2026-12-02)
@@ -8244,6 +8291,19 @@ class SharedCopyBackend:
                         "close": round(closed - let_went, 3),
                         "regrown": round(regrown - closed, 3),
                         "total": round(regrown - began, 3),
+                    },
+                    # the worker's own steps and the let-go's publish after it: seconds and parts written each
+                    "steps": {
+                        **{
+                            name: {"seconds": round(seconds, 3), "parts_written": written}
+                            for name, seconds, written in outcome.steps
+                        },
+                        "let_go": {
+                            "seconds": round(let_went - published, 3),
+                            "parts_written": 0
+                            if let_gone is None
+                            else sum(written for gone in let_gone.parts.values() for written in gone.values()),
+                        },
                     },
                 }
             },

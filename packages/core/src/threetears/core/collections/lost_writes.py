@@ -119,7 +119,7 @@ from threetears.core.collections.noted_change import NotedChange
 from threetears.core.collections.owed_holds import hold_owed_file
 from threetears.core.collections.table_restore import RestoredTable, restored_tables
 from threetears.core.collections.generation import GenerationSource, written_l2_first
-from threetears.core.coordination.lease import KVLease, LeaseUnavailable
+from threetears.core.coordination.lease import RELEASED_MARKER_TTL, KVLease, LeaseUnavailable
 from threetears.core.ddl.epoch_catalog import tables_carrying_epoch
 from threetears.core.exceptions import GenerationUnavailableError
 from threetears.core.collections.undeclared_tables import is_undeclared_table
@@ -1228,7 +1228,9 @@ class WriteBackstop:
                     },
                 )
                 continue
-            await bucket.delete(key=key, revision=revision)
+            # a lapsing marker: the key names a process that is gone, so a plain delete's marker was a key nobody
+            # writes again, kept (and listed by every later pass) until the hub's next start swept it
+            await bucket.delete(key=key, revision=revision, marker_ttl=RELEASED_MARKER_TTL)
             recovered.append(beat.process)
             _RECOVERIES.labels(outcome="recovered").inc()
             log.warning(
@@ -1282,7 +1284,8 @@ class WriteBackstop:
                 await self.beat()
             else:
                 bucket = await self._lease.bucket()
-                await bucket.delete(key=self.key)
+                # a lapsing marker, as the recovery removes a dead writer's: this process's key is never written again
+                await bucket.delete(key=self.key, marker_ttl=RELEASED_MARKER_TTL)
         # prawduct:allow prawduct/broad-except -- a key left behind is a stale beat: recovery announces its window once
         except Exception as exc:
             contain(exc, log=log, what="could not settle this writer's beat key on stop; recovery reads it as stale")

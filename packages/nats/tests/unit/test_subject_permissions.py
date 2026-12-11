@@ -30,6 +30,7 @@ from threetears.nats.subject_permissions import (
     CROSS_PLATFORM_CACHE_INVALIDATE,
     DELTA_FILES_FORWARD_FAMILY,
     WRITER_BEAT_KEY_SCOPE,
+    POD_STATE_BUCKET,
     SERVER_USER_INFO_SUBJECT,
     TOOL_POD_OBJECTS_BUCKET_SUFFIX,
     TOOL_POD_POINTERS_BUCKET_SUFFIX,
@@ -114,7 +115,9 @@ _DATA_VERSIONS = f"{_NS}-data-versions"
 _POD_PRINCIPALS = (Principal.AGENT_POD, Principal.TOOL_POD)
 
 #: the shared pod buckets whose keys lead with the owning pod principal's scope.
-_SHARED_OWNER_KEYED = frozenset({f"{_NS}-ratelimits", f"{_NS}-proxy_assertion_nonces", f"{_NS}-leases"})
+_SHARED_OWNER_KEYED = frozenset(
+    {f"{_NS}-ratelimits", f"{_NS}-proxy_assertion_nonces", f"{_NS}-leases", f"{_NS}-{POD_STATE_BUCKET}"}
+)
 
 
 @pytest.fixture(autouse=True)
@@ -2596,7 +2599,7 @@ class TestSharedPodBucketsAreOwnerScoped:
         assert resource.scope == self._AGENT_SCOPE
         assert resource.writable is True
 
-    @pytest.mark.parametrize("suffix", ["proxy_assertion_nonces", "leases"])
+    @pytest.mark.parametrize("suffix", ["proxy_assertion_nonces", "leases", POD_STATE_BUCKET])
     def test_a_tool_pod_holds_its_own_keys_in_each_shared_bucket(self, suffix: str) -> None:
         resource = self._resource(self._tool(), f"{_NS}-{suffix}")
         assert resource.capability is JsCapability.KV_OWNER_KEYS
@@ -2625,6 +2628,7 @@ class TestSharedPodBucketsAreOwnerScoped:
             ("_agent", _AGENT_SCOPE, f"{_NS}-proxy_assertion_nonces"),
             ("_tool", _TOOL_SCOPE, f"{_NS}-proxy_assertion_nonces"),
             ("_tool", _TOOL_SCOPE, f"{_NS}-leases"),
+            ("_tool", _TOOL_SCOPE, f"{_NS}-{POD_STATE_BUCKET}"),
         ],
     )
     def test_the_minted_grant_reaches_only_the_owners_prefix(

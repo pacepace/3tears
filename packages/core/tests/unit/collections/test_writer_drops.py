@@ -9,10 +9,13 @@ is a run's rows of a race (``state, run_id, office_key``); its order value its l
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -21,6 +24,7 @@ import pyarrow.compute as pc
 import pytest
 from prometheus_client import REGISTRY
 
+from threetears.core.collections.copy_follower import PartialStamp
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.delta_files import LoadDelta
 from threetears.core.collections.delta_fold import FoldedTable
@@ -47,7 +51,14 @@ from threetears.core.collections.writer_drops import (
     WriterDecision,
     WriterDrops,
 )
-from threetears.core.shared_arrow import Parts, ResultFileTooBigError, SharedArrowPool, SharedArrowStore, read_version
+from threetears.core.shared_arrow import (
+    JobContext,
+    Parts,
+    ResultFileTooBigError,
+    SharedArrowPool,
+    SharedArrowStore,
+    read_version,
+)
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
 
@@ -149,7 +160,12 @@ class _World:
 
     @contextmanager
     def at(
-        self, applied: str | None, *, held: frozenset[str] = frozenset(), derived: bool = True
+        self,
+        applied: str | None,
+        *,
+        held: frozenset[str] = frozenset(),
+        derived: bool = True,
+        withheld: frozenset[str] = frozenset(),
     ) -> Iterator[WriterCopy]:
         """the copy's current version, leased, as the writer hands it in: with the backend's rules of the moment, as
         the reports pod hands them (``followed_copy.writer_copy``)."""
@@ -157,7 +173,7 @@ class _World:
         assert current is not None
         with self.store.lease(current.name):
             copy = CopyAt(root=str(self.store.root), version=current.name, rules=self.backend.rules, schemas={})
-            yield WriterCopy(copy=copy, applied=applied, held=held, derived=derived)
+            yield WriterCopy(copy=copy, applied=applied, held=held | withheld, derived=derived, withheld=withheld)
 
 
 @pytest.fixture
@@ -549,6 +565,91 @@ async def test_a_takeover_with_its_copy_at_the_head_is_ready_and_names_the_copys
     writer = _writer(world, _Head("inc:12"))
     named = await _named(writer, world, _rows(("GA", 3, "r", "lsf a run 3", "2026-11-03T21:00:00Z")), "inc:12")
     assert _units(named) == [("GA", 1, "r")]
+
+
+async def test_a_scope_a_dead_write_withheld_is_ready_for_a_load_replacing_what_it_left(world: _World) -> None:
+    """Flips if a state a dead write left withheld (the label's ``withheld``: no write in progress touched it) is never
+    ready, so only a load of it could release it and none is sent (reports' dev pods, 2026-12-11); or if it is ready for
+    a load that does not replace what the dead write left, or stays ready once that load is named. The dead write's run
+    9 replaced by the load: the copy's run 1 is let go by the load's run 9, as for any replacing load."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:3")
+    writer = _writer(world, head)
+    ga = writer.scope_of("GA")
+    load = _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z"))
+    with world.at("inc:3", withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, {ga}) == frozenset(), "a withheld state was ready for a load not replacing it"
+        assert _gauge("threetears_keep_units_scope_skipped", ga) == 1
+        assert await writer.ready(copy, {ga}, replacing={ga}) == {ga}
+        assert _gauge("threetears_keep_units_scope_skipped", ga) == 0
+        with pytest.raises(ScopeNotReadyError, match="state:GA"):
+            await writer.name(load, copy)
+        named = await writer.name(load, copy, replaces=[{"state": "GA", "run_id": 9}])
+    assert _units(named) == [("GA", 1, "r")]
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 9}])
+    writer.committed(named, "inc:4")
+    with world.at("inc:3", withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, {ga}) == frozenset(), "a state answered as replacing was kept as ready"
+    assert head.reads == 1
+
+
+async def test_a_scope_held_by_a_write_or_the_copys_lag_is_not_ready_however_replaced(world: _World) -> None:
+    """Flips if ``replacing`` makes ready a state held for any reason but a dead write's withhold: a write in progress
+    holds it (the label's ``held`` alone), or the copy is behind this writer's own commit of it (still noted), or the
+    copy is short of the takeover head, or its held units are not derived. Each is refused exactly as without it."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    ga = writer.scope_of("GA")
+    with world.at("inc:3", held=frozenset({ga})) as copy:
+        assert await writer.ready(copy, {ga}, replacing={ga}) == frozenset(), "a write in progress's state was ready"
+    with world.at("inc:2", withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, {ga}, replacing={ga}) == frozenset(), "a copy short of the head was ready"
+    with world.at("inc:3", withheld=frozenset({ga}), derived=False) as copy:
+        assert await writer.ready(copy, {ga}, replacing={ga}) == frozenset(), "a copy not derived was ready"
+    with world.at("inc:3", withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, {ga}, replacing={ga}) == {ga}
+        named = await writer.name(
+            _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy, replaces=[{"state": "GA", "run_id": 9}]
+        )
+    writer.committed(named, "inc:4")
+    # the copy has not applied this writer's own commit of GA: its label still says withheld, as of its last pass
+    with world.at("inc:3", withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, {ga}, replacing={ga}) == frozenset(), "a state the copy is behind on was ready"
+
+
+async def test_with_nothing_withheld_replacing_changes_no_answer_and_reads_nothing_more(world: _World) -> None:
+    """Flips if ``replacing`` changes readiness when no state is withheld: every answer, the head's reads and the
+    naming's reads are those of the same calls without it."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    every = {"state:GA", "state:CA"}
+    answers: list[list[frozenset[str]]] = []
+    counts: list[DropCounts] = []
+    reads: list[int] = []
+    for replacing in (frozenset(), frozenset(every)):
+        head = _Head("inc:3")
+        writer = _writer(world, head)
+        seen = []
+        with world.at("inc:2") as copy:
+            seen.append(await writer.ready(copy, every, replacing=replacing))
+        with world.at("inc:3", held=frozenset({"state:CA"})) as copy:
+            seen.append(await writer.ready(copy, every, replacing=replacing))
+            named = await writer.name(_rows(("GA", 2, "r", "lsf a run 2", "2026-11-03T21:00:00Z")), copy)
+        answers.append(seen)
+        counts.append(named.counts)
+        reads.append(head.reads)
+    assert answers[0] == answers[1] == [frozenset(), {"state:GA"}]
+    assert counts[0] == counts[1] and reads[0] == reads[1] == 1
+
+
+async def test_the_writers_copy_carries_the_labels_withheld_scopes_of_those_it_holds() -> None:
+    """Flips if ``WriterCopy.of`` drops the label's ``withheld`` (a ``PartialStamp``'s, a settled record's), or keeps a
+    scope as withheld that the label does not hold."""
+    copy = CopyAt(root="/nowhere", version="v1", rules={}, schemas={})
+    partial = PartialStamp(epochs={}, held=frozenset({"state:GA", "state:CA"}), withheld=frozenset({"state:GA"}))
+    assert WriterCopy.of(copy, TABLE, partial, {TABLE: "inc:3"}).withheld == {"state:GA"}
+    settled = SimpleNamespace(epochs={}, pending=frozenset({"state:GA"}), withheld=frozenset({"state:GA", "state:TX"}))
+    assert WriterCopy.of(copy, TABLE, settled, {TABLE: "inc:3"}).withheld == {"state:GA"}
+    assert WriterCopy.of(copy, TABLE, SimpleNamespace(epochs={}), {TABLE: "inc:3"}).withheld == frozenset()
 
 
 async def test_a_copy_whose_whole_settle_is_due_is_not_ready(world: _World) -> None:
@@ -1251,3 +1352,53 @@ async def test_a_loads_removal_at_its_first_request_applies_before_its_rows_at_i
     assert _units(named) == [("GA", 3, "r")]
     assert named.counts.noted_units == 1 and named.counts.removed_units == 1
     assert writer.noted == ("inc:4", "inc:5")
+
+
+# -- the naming's wait for a worker, timed -----------------------------------------------------------------------------
+
+
+def _held_until_unlocked(context: JobContext, path: str) -> None:
+    """a pool job holding its worker until the test lets go of its exclusive lock on ``path`` (a blocking ``flock``:
+    no clock, no poll)."""
+    with open(path, "rb") as file:
+        fcntl.flock(file, fcntl.LOCK_SH)
+
+
+async def test_naming_drops_says_how_long_it_waited_for_a_worker_and_how_long_its_job_took(
+    world: _World, tmp_path: Path
+) -> None:
+    """Flips if :class:`DropCounts` does not time the naming: its wait for a worker of the pool (the pool's one worker
+    held by another job, let go only after the naming asked) at least the span the test held it after the ask, and its
+    job's own seconds in the worker, above 0. Ordering, not a bound: the wait covers the hold however loaded the host.
+    WHY (reports' dev replay, 2026-12-11): the forecast's naming waited 5-34 s an update for a shared worker, counted
+    only, and no number said so."""
+    await world.apply(_rows(_RUN_1))
+    writer = _writer(world, _Head("inc:3"))
+    lock = tmp_path / "held.lock"
+    lock.write_bytes(b"")
+    with open(lock, "rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        holder = asyncio.ensure_future(world.pool.run(_held_until_unlocked, str(lock), read=False))
+        try:
+            # one turn of the loop: the holder asks its turn and is given the pool's one worker
+            await asyncio.sleep(0)
+            with world.at("inc:3") as copy:
+                assert await writer.ready(copy, {"state:GA"}) == {"state:GA"}
+                asked = time.monotonic()
+                naming = asyncio.ensure_future(writer.name(_rows(_RUN_2, geo=1), copy))
+                # one turn: the naming asks its turn (nothing in name awaits before the pool's run) and waits for it
+                await asyncio.sleep(0)
+                assert world.pool.waiting["background"] == 1, "the naming waits behind the held worker"
+                released = time.monotonic()
+                fcntl.flock(held, fcntl.LOCK_UN)
+                named = await naming
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            await holder
+    assert _units(named) == [("GA", 1, "r")]
+    assert named.counts.waited_seconds >= released - asked > 0
+    assert named.counts.job_seconds > 0
+    # a naming with the worker free is timed too
+    with world.at("inc:3") as copy:
+        free = await writer.name(_rows(_RUN_3, geo=5), copy)
+    assert free.counts.job_seconds > 0

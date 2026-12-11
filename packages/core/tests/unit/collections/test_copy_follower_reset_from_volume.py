@@ -437,7 +437,17 @@ class _World:
         rows = [("VA", i, 10 + i) for i in range(4)] + [("IL", i, 20 + i) for i in range(4)]
         for name in (_RESET, _OTHER, _PLAIN):
             self.l3.put(name, rows, 3 if self.stamped and name == _RESET else None)
-        # stamped: ``results``' parts in the fold's columns, the row epoch the fold held among them (3)
+        # on a thread: the writer's files written and fsynced held the loop 0.067 s of its CPU on the reference runner
+        # (monad-1, 2026-12-11), the largest turn of a test of this world there
+        await asyncio.to_thread(self._first_full, rows)
+        await self.follower.start()
+        assert await self.follower.catch_up()
+        assert self.same()
+        self.l3.statements = dict.fromkeys(self.l3.statements, 0)
+
+    def _first_full(self, rows: list[tuple[str, int, int]]) -> None:
+        """the writer's first full at inc:1 published on the volume (file writes: run on a thread, never on the loop).
+        Stamped: ``results``' parts in the fold's columns, the row epoch the fold held among them (3)."""
         publish_full_manifest(
             self.volume,
             term=1,
@@ -446,10 +456,6 @@ class _World:
                 for name in _OPTED
             },
         )
-        await self.follower.start()
-        assert await self.follower.catch_up()
-        assert self.same()
-        self.l3.statements = dict.fromkeys(self.l3.statements, 0)
 
     def write(self, table: str, rows: list[tuple[str, int, int]]) -> None:
         """a commit: L3 changed, and for an opted-in table its delta file saved before the record names it. In a
@@ -5822,6 +5828,12 @@ def _label_holds(world: _World, scope: str) -> bool:
     return isinstance(stamp, PartialStamp) and scope in stamp.held
 
 
+def _commit_keys(n: int) -> Any:
+    """the ``n``th commit's 100,000 VA keys (run on a thread, never on the loop)."""
+    geo = pa.array(range(n * 100_000, (n + 1) * 100_000), pa.int64())
+    return pa.table({"k0": pa.array(["VA"] * 100_000, pa.string()), "k1": geo.cast(pa.string())})
+
+
 def _held_gauge() -> float:
     return REGISTRY.get_sample_value("copy_follower_held_while_waiting_changes", {"table": _RESET}) or 0.0
 
@@ -5841,8 +5853,9 @@ async def test_a_table_waiting_for_its_full_holds_the_files_it_hears_never_their
     count = split_generation_token(bar)
     assert count is not None
     for n in range(20):
-        geo = pa.array(range(n * 100_000, (n + 1) * 100_000), pa.int64())
-        keys = pa.table({"k0": pa.array(["VA"] * 100_000, pa.string()), "k1": geo.cast(pa.string())})
+        # built on a thread: on the loop a commit's 100,000 keys held it 0.675 s of its CPU on a loaded runner
+        # (brooks-5950x, 2026-12-10), past the loop-stall limit
+        keys = await asyncio.to_thread(_commit_keys, n)
         # a commit's keys told to the copy (as a delta file's or a local write's are), at its own epoch
         with world.registry.keys_told(_RESET, keys, f"inc:{count[1] + 1 + n}"):
             pass
