@@ -400,3 +400,16 @@ adjacent ids, so a subject named in one sentence and its value in the next can b
 second model judges whether a claim is present: code checks the structure of LLM output, never its prose (ruling
 2026-09-22). The unresolved path of the ruling above stays as the backstop, and the stored failure texts and replies
 are how the fix is confirmed.
+
+**2026-12-11 (claims citations: code parses no language).** Asked whether checking subjects by pronoun lists and values
+by number words turns code into a language parser that breaks on a French document, the owner answered "Yes to both.
+We really need to get this right in a principled way" to: (1) a subject a value sentence names only by reference is
+cited by the id of the sentence that names it, earlier in the same passage (or the passage's title), with the grader
+quoting the linking words it relies on; code checks only that those words are present. (2) Before anything heavier (a
+model rewriting references, or Hearsay's disambiguated claims, kept for later behind an optional host-supplied
+evidence step), Discodon sorts its stored failure texts by kind and exports the ten prod cells for a local replay,
+priced before any spend. **The principle:** code checks only language-neutral structure: that cited ids exist and
+were shown for the claim, how they relate (adjacent, same passage, earlier), and that the exact words the grader names
+stand in the cited text under Unicode-level normalization (NFKC, casefold, Unicode whitespace, quote and dash
+categories). Every linguistic judgement (that words state the claim's value, that a reference means its subject) is
+the grader's, stated in its reply and stored. No pronoun list, number-word table or other language rule lives in code.

@@ -24,6 +24,11 @@ unreachable on research-heavy cells. Prod (Discodon run 01a26527, career-arc tem
 cell lost it, with 1, 1 and 3 of ~50 claims unresolved. This blocks Discodon's career-arc known-answer check (Bad must
 read below C on the grounded share).
 
+**Governing principle (owner, 2026-12-11):** code checks only language-neutral structure (ids exist and were shown,
+how they relate, the grader's named words stand verbatim in the cited text under Unicode-level normalization); every
+linguistic judgement is the grader's, stated in its reply and stored. No language rule lives in code. A document in
+French passes the same checks as one in English.
+
 **Success:**
 - A claim whose ground answer still fails after its rounds, or that the cell's repair budget leaves un-asked, is
   **unresolved**: the ground step completes, and the claim is not grounded.
@@ -69,7 +74,10 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
   step; a truth-step misquote also costs the whole criterion, which is worse than the ground step's loss.
 - A citation spans at most 2 adjacent ids (Discodon suggested 2-3). Strict first: every extra id widens what a
   misbound subject can pass; the stored failure texts show whether 2 is too tight.
-- Number words: integers and year forms ("nineteen seventy-nine", "two thousand and five") in code, no new dependency.
+- SUPERSEDED 2026-12-11 (owner: code parses no language): number words in code. The grader names the value words
+  as they stand in the text; code checks presence only.
+- A subject named only by reference: the grader cites the sentence that names it (earlier in the same passage, or the
+  title) by id and quotes its linking words; code checks presence only (owner, 2026-12-11).
 - Chunk order: the backstop lands first, so its commit can measure the unresolved rate under the old format, before
   the format change.
 - Reading names: `grounded_share_resolved` sorts beside the headline; `unresolved_share` names what it counts.
