@@ -682,3 +682,46 @@ async def test_a_second_replica_finding_another_version_listed_still_fails(tmp_p
     assert second.outcome is Outcome.FAILED
     assert isinstance(second.error, AdvanceNotListedError), second.error
     assert second.error.listed == {"counts": "i:6"}
+
+
+@in_virtual_time
+async def test_a_whole_rewrite_asked_at_a_fresh_version_is_written_once_though_the_cut_reaches_the_copy(
+    tmp_path: Path,
+) -> None:
+    """Flips if a cut asked to be rewritten whole at a fresh version (the module's "A whole rewrite asked by hand") is
+    answered current because its listing already reaches the copy's position, or if a second replica asked the same
+    rewrite writes it again: the first's full at the asked version is current for the second. Without the asked version
+    the claim judges by position alone, as before."""
+    wanted = {"items": "i:3"}
+    async with _volume(tmp_path) as volume:
+        await volume.list_at(_cut("VA"), wanted)
+        bucket = await _bucket()
+        written: list[tuple[str, CutStanding]] = []
+
+        def whole(pod: str, writer: FileSetWriter) -> Callable[[CutKey, CutStanding], Awaitable[ListedAt]]:
+            async def advance(cut: CutKey, standing: CutStanding) -> ListedAt:
+                written.append((pod, standing))
+                await writer.write_full(_spec(cut), 5, {"counts": _counts(5)}, data_time=_T0, reached=wanted)
+                return ListedAt(reached=wanted, version=5)
+
+            return advance
+
+        plain = _Pod("pod-p", bucket, volume)
+        (unasked,) = await plain.claims.advance_behind(
+            [(_cut("VA"), wanted)], concurrency=1, advance=whole("pod-p", plain.writer)
+        )
+        a, b = _Pod("pod-a", bucket, volume), _Pod("pod-b", bucket, volume)
+        (made,) = await a.claims.advance_behind(
+            [(_cut("VA"), wanted)], concurrency=1, advance=whole("pod-a", a.writer), rewrite_below=5
+        )
+        (found,) = await b.claims.advance_behind(
+            [(_cut("VA"), wanted)], concurrency=1, advance=whole("pod-b", b.writer), rewrite_below=5
+        )
+        live = await volume.writer().live(_SET, "VA")
+    assert unasked.outcome is Outcome.CURRENT and unasked.version == 0
+    assert made.outcome is Outcome.ADVANCED and made.version == 5, made.error
+    assert found.outcome is Outcome.CURRENT and found.version == 5
+    assert [pod for pod, _standing in written] == ["pod-a"]
+    assert written[0][1] == Recorded(reached=wanted)
+    assert live is not None and int(live["version"]) == 5
+    assert [entry["kind"] for entry in live["files"]] == ["full"]

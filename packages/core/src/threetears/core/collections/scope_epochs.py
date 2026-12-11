@@ -169,6 +169,18 @@ table made the ENR pod's two sides take turns: a 15k-row AP upload waited ~60 s 
 - *abandon* is per lane: a lane whose :class:`WriterLease` (``writers=``) is free is committed alone, its record taken
   without waiting; the other lane's write stands.
 
+**A fresh number with no data change** (:meth:`ScopeEpochs.fresh_version`; reports, the owner's ruling of 2026-12-11
+19:46Z: the hand rebuild of one report's files takes a fresh version number). A consumer that rewrites what it made from
+the data (a report's browser files) needs a number above every one it listed, when no commit has come since to give it
+one. It takes the next number from the lanes' counter (:data:`WHOLE` ``.issued``, the one statement ``begin`` takes it
+by) and moves nothing else: no scope, no ``epoch``, no ``writing``, no ``pending``, no row message. So the data's version
+and every reader stand as they were, and the number is never a commit's: every later ``begin`` takes a number above it,
+and every later commit epoch is above it (``issued`` past a lane's version makes its commit take the next number).
+It answers the data's version as it found it (:class:`FreshVersion`): every commit at or below that is in L3, every one
+after is above the number, so a caller labelling a copy's rows with the number reads them from a copy holding at least
+that version. Refused (:class:`FreshVersionRefusedError`) on a table no write has taken the counter on: a write of the
+default lane alone takes its number from ``epoch`` and ``writing`` and would take the very number handed out.
+
 **A family of scopes moved to one lane** (``commit(release_from=...)``; reports, the owner's ruling of 2026-12-11,
 option A1). A lane's commit moves only its own marks, so a scope written on two lanes and left withheld on one by a
 dead write stays withheld after the other lane rewrites it, and is never loaded again by a writer that waits for it to
@@ -243,6 +255,8 @@ __all__ = [
     "WHOLE",
     "EpochRecordBusyError",
     "EpochSnapshot",
+    "FreshVersion",
+    "FreshVersionRefusedError",
     "ScopeEpochs",
     "WriterLease",
     "changed_scopes",
@@ -551,6 +565,25 @@ class WriterLease:
 
     lease: KVLease
     key: str
+
+
+@dataclass(frozen=True)
+class FreshVersion:
+    """a number taken from the one version sequence with no data change (:meth:`ScopeEpochs.fresh_version`).
+
+    :ivar version: the number: above every version and commit epoch before it, below every one after
+    :ivar committed: the data's version (:data:`WHOLE`'s epoch) as the take found it: every commit at or below it is
+        in L3, and every commit after the take takes a number above :attr:`version`. A caller writing a copy's rows at
+        :attr:`version` reads them from a copy holding at least this, so no commit between is labelled by it
+    """
+
+    version: int
+    committed: int
+
+
+class FreshVersionRefusedError(RuntimeError):
+    """a fresh version asked of a table whose writes do not take the lanes' counter: a default-lane ``begin`` there
+    takes its number from ``epoch`` and ``writing`` alone, and could take the very number handed out."""
 
 
 @dataclass(frozen=True)
@@ -1268,6 +1301,54 @@ class ScopeEpochs:
                 version,
             )
         return version, None if row["last_epoch"] is None else int(row["last_epoch"])
+
+    async def fresh_version(self, *, conn: Any) -> FreshVersion:
+        """take the next number from the lanes' counter with no data change (the module's "A fresh number with no data
+        change"): one keyed statement on :data:`WHOLE`, moving its ``issued`` alone.
+
+        :param conn: the caller's connection, its transaction opened by ``CallerTransaction``; commit it before the
+            number is used, so every later ``begin`` and commit sees it taken
+        :ptype conn: Any
+        :return: the number, and the data's version as the take found it
+        :rtype: FreshVersion
+        :raises FreshVersionRefusedError: when no write of the table has ever taken the lanes' counter
+        :raises _LanesNeedIssuedError: when the table lacks the lanes' ``issued`` column
+        """
+        CallerTransaction.join(conn, writer="ScopeEpochs.fresh_version")
+        await self._bound_idle(conn)
+        t = self._table
+        nxt = f"GREATEST({t}.epoch, COALESCE({t}.writing, 0), {t}.issued) + 1"
+        try:
+            # WHY nothing enrolled: nothing a reader reads moved (``epoch``, ``writing`` and ``pending`` are as they
+            # were), so no row message is sent and no reader is woken; the counter is read only by ``begin`` and commit
+            row = await conn.fetchrow(
+                f"UPDATE {t} SET issued = {nxt}, date_updated = now() "  # noqa: S608 - the owner's table name
+                f"WHERE {self._key_column} = $1 AND issued IS NOT NULL RETURNING issued, epoch",
+                WHOLE,
+            )
+        except asyncpg.exceptions.UndefinedColumnError as exc:
+            raise _LanesNeedIssuedError(
+                f"{self._collection.table_name} has no column issued, the lanes' counter: declare the table from "
+                "scope_epochs_schema (it declares issued BIGINT NULL) before a fresh version is taken"
+            ) from exc
+        if row is None:
+            raise FreshVersionRefusedError(
+                f"{self._collection.table_name}: no write has taken the lanes' counter, so a write of the default lane "
+                "alone would take its next number without it; a fresh version is taken only on a table its writers "
+                "write in lanes (ScopeEpochs(lanes=...))"
+            )
+        taken = FreshVersion(version=int(row["issued"]), committed=int(row["epoch"]))
+        log.info(
+            "fresh version taken, no data change",
+            extra={
+                "extra_data": {
+                    "table": self._collection.table_name,
+                    "version": taken.version,
+                    "committed": taken.committed,
+                }
+            },
+        )
+        return taken
 
     async def _observe_last_epochs(self, settled: int | None, *, conn: Any, lane: str | None = None) -> None:
         """move this process's clock past the highest row epoch any earlier write left (the module's "Newest-wins across

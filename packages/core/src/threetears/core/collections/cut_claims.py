@@ -84,6 +84,14 @@ every pass tries every cut it is given (a pass ends only once each has been clai
 a cut behind is skipped only while a live pod is working on it. A failed advance is not retried within the pass: the
 next pass, which a data change causes, tries it again.
 
+**A whole rewrite asked by hand** (``claim(..., rewrite_below=)``, ``advance_behind(..., rewrite_below=)``; reports, the
+owner's ruling of 2026-12-11 19:46Z: the hand rebuild of one report's files takes a fresh version number). A cut to be
+rewritten whole at a number no commit gave (``ScopeEpochs.fresh_version``) already reaches the copy's position, so a
+claim that judged it by position alone would answer it current and never run the work. Given ``rewrite_below``, a
+listing that reaches ``wanted`` is current only when its version is at or past that number; one below it is handed to
+the advance as any cut behind is, under the same lease, read again under it. So two replicas asked the same rewrite
+write it once: the second finds the first's listing at the number and answers current. Without it, nothing changes.
+
 Nothing here knows who reads a page: work is caused by a data change, never by a page load.
 """
 
@@ -567,7 +575,9 @@ class CutClaims:
         """
         return await self._listing.live(cut.set_name, cut.cut, with_times=with_times)
 
-    async def claim(self, cut: CutKey, wanted: CutPosition, *, advance: Advance) -> CutOutcome:
+    async def claim(
+        self, cut: CutKey, wanted: CutPosition, *, advance: Advance, rewrite_below: int | None = None
+    ) -> CutOutcome:
         """claim ``cut`` and, held, bring its files to ``wanted`` through ``advance``; skip it when another pod holds
         it.
 
@@ -578,6 +588,9 @@ class CutClaims:
         :param advance: makes and lists the cut's next file, run only when this pod holds the cut and its listing is
             behind ``wanted`` (:data:`Advance`); this call's alone, so the caller's pass owns the work
         :ptype advance: Advance
+        :param rewrite_below: a whole rewrite asked at this version (the module's "A whole rewrite asked by hand"): a
+            listing reaching ``wanted`` below it is advanced, not current; None judges by position alone
+        :ptype rewrite_below: int | None
         :return: what it came to; a skip (:attr:`Outcome.HELD_ELSEWHERE`) carries ``wanted``
         :rtype: CutOutcome
         """
@@ -599,18 +612,26 @@ class CutClaims:
         outcome = CutOutcome(cut, Outcome.HELD_ELSEWHERE, wanted=frozen(wanted))
         if held is not None:
             async with held:
-                outcome = await self._under_lease(held, cut, wanted, advance, extra)
+                outcome = await self._under_lease(held, cut, wanted, advance, extra, rewrite_below)
         _CLAIMS.labels(outcome=outcome.outcome.value).inc()
         for hook in self._outcome_hooks:
             hook(outcome)
         return outcome
 
     async def _under_lease(
-        self, held: HeldLease, cut: CutKey, wanted: CutPosition, advance: Advance, extra: Mapping[str, str]
+        self,
+        held: HeldLease,
+        cut: CutKey,
+        wanted: CutPosition,
+        advance: Advance,
+        extra: Mapping[str, str],
+        rewrite_below: int | None = None,
     ) -> CutOutcome:
         """the held work raced against the lease's loss: the work's outcome, :attr:`Outcome.LOST` when the lease went
         first (the work cancelled), :attr:`Outcome.FAILED` when the work raised."""
-        work = asyncio.create_task(self._held_work(cut, wanted, advance), name=f"reader-cut:{cut.set_name}/{cut.cut}")
+        work = asyncio.create_task(
+            self._held_work(cut, wanted, advance, rewrite_below), name=f"reader-cut:{cut.set_name}/{cut.cut}"
+        )
         lost = asyncio.create_task(held.until_lost())
         try:
             await asyncio.wait({work, lost}, return_when=asyncio.FIRST_COMPLETED)
@@ -645,15 +666,20 @@ class CutClaims:
                 outcome = CutOutcome(cut, Outcome.FAILED, error=error, failed_by=failed_by)
         return outcome
 
-    async def _held_work(self, cut: CutKey, wanted: CutPosition, advance: Advance) -> CutOutcome:
+    async def _held_work(
+        self, cut: CutKey, wanted: CutPosition, advance: Advance, rewrite_below: int | None = None
+    ) -> CutOutcome:
         """the work under the lease: where the cut stands read again, then the callback unless the listing already
-        reaches ``wanted``, then the listing read once more to hold the callback to its answer.
+        reaches ``wanted`` (at or past ``rewrite_below``'s version, when one is asked), then the listing read once more
+        to hold the callback to its answer.
 
         :raises ListingWithoutPositionsError: when the cut's listing records no position
         """
         standing, version = await self._read_listing(cut)
         outcome = CutOutcome(cut, Outcome.CURRENT, standing=standing, version=version)
-        if not reaches(standing, wanted):
+        # the module's "A whole rewrite asked by hand": a listing below the asked version is behind whatever it reaches
+        below = rewrite_below is not None and (version is None or version < rewrite_below)
+        if below or not reaches(standing, wanted):
             outcome = await self._advanced(cut, standing, wanted, advance)
         await self._announced(outcome)
         return outcome
@@ -764,7 +790,12 @@ class CutClaims:
         return outcome
 
     async def advance_behind(
-        self, behind: Sequence[tuple[CutKey, CutPosition]], *, concurrency: int, advance: Advance
+        self,
+        behind: Sequence[tuple[CutKey, CutPosition]],
+        *,
+        concurrency: int,
+        advance: Advance,
+        rewrite_below: int | None = None,
     ) -> tuple[CutOutcome, ...]:
         """one pass over the cuts that are behind: each claimed as a slot frees, at most ``concurrency`` held at once.
 
@@ -774,6 +805,8 @@ class CutClaims:
         :ptype concurrency: int
         :param advance: makes and lists a held cut's next file (:data:`Advance`), this pass's
         :ptype advance: Advance
+        :param rewrite_below: a whole rewrite asked at this version of every cut given (:meth:`claim`); None for none
+        :ptype rewrite_below: int | None
         :return: each cut's outcome, in the order given
         :rtype: tuple[CutOutcome, ...]
         :raises ValueError: when ``concurrency`` is below one
@@ -784,6 +817,6 @@ class CutClaims:
 
         async def one(cut: CutKey, wanted: CutPosition) -> CutOutcome:
             async with slots:
-                return await self.claim(cut, wanted, advance=advance)
+                return await self.claim(cut, wanted, advance=advance, rewrite_below=rewrite_below)
 
         return tuple(await asyncio.gather(*(one(cut, wanted) for cut, wanted in behind)))

@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a fresh version number with no data change, and a claim that rewrites a current cut at it
+
+**Added**. `ScopeEpochs.fresh_version(conn=)` takes the next number from the lanes' counter (`WHOLE.issued`) in one
+keyed statement and moves nothing else: no scope, no data version, no write in progress, no row message, so no reader
+is woken. It answers `FreshVersion(version, committed)`: every later `begin` and commit epoch is above `version`, and
+`committed` is the data's version the take found (a caller labelling a copy's rows with the number reads a copy
+holding at least it). A table no write has taken the lanes' counter on refuses with `FreshVersionRefusedError`,
+changing nothing. `CutClaims.claim` and `CutClaims.advance_behind` take `rewrite_below=`: a listing reaching the
+asked position below that version is advanced, not answered current, so a cut can be rewritten whole at a fresh
+number once across replicas (the second finds the first's listing at it, current).
+**Consumers**: none need a change; reports' hand rebuild of one report's files uses both (owner ruling 2026-12-11).
+
 ### core, epoch, nats: a change-log record the log refuses for its size is refused typed and counted
 
 **Changed**. A record whose rows carry their values (an L2-first commit, `advance_continuing`) is stored whole and
