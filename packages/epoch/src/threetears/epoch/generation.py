@@ -77,16 +77,18 @@ from threetears.core.collections.epoch_change import (
     changed_row_runs,
     check_change_form,
     epoch_body_from,
+    epoch_body_naming_prev,
     epoch_change_body,
     owed_delta_file_name,
     read_epoch_change_body,
     read_logged_epoch_change,
     record_too_large,
+    stored_prev,
 )
 from threetears.core.collections.generation import split_generation_token, tenancy_of_table
 from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.collections.undeclared_tables import is_undeclared_table
-from threetears.core.frozen_state import EMPTY, with_entry, without_entry
+from threetears.core.frozen_state import EMPTY, HashedMap, hashed_map, with_entry, without_entry
 from threetears.core.exceptions import (
     ChangeLogKeyRefusedError,
     GenerationUnavailableError,
@@ -96,6 +98,7 @@ from threetears.core.exceptions import (
 from threetears.nats.capabilities import ChangeLogBinder
 from threetears.nats.change_log import ChangeLogEntry, ChangeLogLike, ChangeLogState
 from threetears.nats.errors import (
+    ChangeLogKeyMovedError,
     KvBucketNotFoundError,
     KvError,
     KvFullError,
@@ -148,6 +151,23 @@ _RESTORE_POLL_SECONDS: Final = 0.1
 #: broadcasts were lost is caught only once the watch binds, so this bounds how late that is: one
 #: second, a follower's first restart delay, never backed off.
 _ABSENT_LOG_POLL: Final = timedelta(seconds=1)
+
+
+#: the most refused tries in a row an append makes where the key's last record, read again, did not move: a refusal
+#: with no other writer's record landing is no race, and trying on would loop. A refusal after which the key's last
+#: record moved is another writer's append landing, so each such round some writer progresses and the tries go on: N
+#: processes appending to one key at once settle in at most N rounds (the live test's 32 writers on one key)
+_CHAIN_STALLS: Final = 3
+
+
+def _key_moved() -> Any:
+    """the count of appends the log refused because the key's last record was not the one they named (plan 2 T7b),
+    fetched where it is moved, never held at import: each is one keyed read and one more try."""
+    return counter(
+        "collection_epoch_change_key_moved_total",
+        description="epoch change appends refused because the key's last record moved (another writer, or it left the "
+        "log); each read the key's last record again by key and tried again",
+    )
 
 
 def _changes_refused() -> Any:
@@ -335,7 +355,7 @@ def _held_seq(token: str, state: ChangeLogState) -> int | None:
     :rtype: int | None
     """
     parts = split_generation_token(token)
-    if parts is None or parts[0] != state.incarnation or not state.first_seq <= parts[1] <= state.last_seq:
+    if parts is None or parts[0] != state.incarnation or not state.held_from <= parts[1] <= state.last_seq:
         return None
     return parts[1]
 
@@ -357,6 +377,66 @@ def _epoch_runs(seqs: Sequence[int], gap: int) -> list[tuple[int, int]]:
         else:
             runs.append((seq, seq))
     return runs
+
+
+def _chain_break(
+    entries: Sequence[ChangeLogEntry],
+    resets: frozenset[int],
+    keys: tuple[str, ...] | None,
+    low: int,
+    held_from: int,
+) -> str | None:
+    """why a walk of one table's records after ``low`` misses one, judged by each key's chain (plan 2 T7b, option B:
+    the owner's ruling), or ``None`` when it misses none.
+
+    Each record names its key's previous record (:func:`~threetears.core.collections.epoch_change.stored_prev`), the
+    log having checked it at the append. Per key, in the log's order:
+
+    - a link is trusted when the record names its previous one and the record before it in the walk names its own too
+      (or it is the key's first in the walk, the mark before it): then the walk misses nothing between them exactly
+      when the named record is the one before it (or, for the first, at or before the mark). One that names another
+      is a record that left the log: the walk misses it, whatever the log's age says;
+    - a link with a record naming none (a writer built before it, the rolling upgrade's old half) is judged as before,
+      by the log's age: nothing between the two left the log only where the first lies at or past how far it aged out;
+    - a reset (a whole-table record of reason ``reset``) voids every older record of its table, so its own link is
+      never a miss;
+    - after the key's last record in the walk, up to the generation read, only the log's age can say: nothing left the
+      log there only where that record (or the mark) lies at or past how far it aged out. No record names the key's
+      next one, so a later one that aged out with nothing after it is told only so. A key of ``keys`` with no record in
+      the walk is judged so from the mark; a reader of every key (``keys`` ``None``, the wildcard) cannot name the keys
+      it met none of, so past the log's age it misses records as before.
+
+    :param entries: the walk's records, ascending, of every key read
+    :ptype entries: Sequence[ChangeLogEntry]
+    :param resets: the sequences of the resets among them
+    :ptype resets: frozenset[int]
+    :param keys: the keys read, or ``None`` for the wildcard
+    :ptype keys: tuple[str, ...] | None
+    :param low: the mark the walk is after
+    :ptype low: int
+    :param held_from: how far the log has aged out, plus one (:attr:`~threetears.nats.change_log.ChangeLogState.
+        held_from`)
+    :ptype held_from: int
+    :return: ``aged_out`` where a missed record lies below where the log aged out, :data:`RECORD_DROPPED` where it
+        lies within it; ``None`` when nothing is missed
+    :rtype: str | None
+    """
+    if keys is None and low + 1 < held_from:
+        return "aged_out"
+    # each key met: its last record in the walk and whether that names its own previous one (function-local)
+    met: dict[str, tuple[int, bool]] = {}
+    for entry in entries:
+        prev = stored_prev(entry.value)
+        at, names = met.get(entry.key, (low, True))
+        if entry.seq not in resets:
+            if prev is not None and names:
+                if (prev > low) if entry.key not in met else (prev != at):
+                    return "aged_out" if at + 1 < held_from else RECORD_DROPPED
+            elif at + 1 < held_from:
+                return "aged_out"
+        met[entry.key] = (entry.seq, prev is not None)
+    tails = [met.get(key, (low, True))[0] for key in keys] if keys is not None else [at for at, _ in met.values()]
+    return "aged_out" if any(at + 1 < held_from for at in tails) else None
 
 
 async def _records_between(log: ChangeLogLike, after: int, upto: int, key: str) -> list[ChangeLogEntry]:
@@ -542,11 +622,19 @@ class _ChangeLogReading:
         """
         return self._database is not None and change.database is not None and change.database != self._database
 
-    async def _newest(self, table_name: str) -> ChangeLogEntry | None:
-        """the newest record of ``table_name`` among the keys this reader reads.
+    async def _newest(self, table_name: str, held_from: int = 0) -> ChangeLogEntry | None:
+        """the newest record of ``table_name`` among the keys this reader reads, that the log holds within its age.
+
+        A key whose last record lies below ``held_from`` (how far the log aged out:
+        :attr:`~threetears.nats.change_log.ChangeLogState.held_from`) answers none, as a key whose records all aged out
+        does: such a record is held only because it is kept, and a later record of the key that was not kept may have
+        aged out after it with nothing left in the log to name it (plan 2 T7b). Answering the kept one would move the
+        table's generation back to it, and a walk to it would vouch past the one that went.
 
         :param table_name: the table
         :ptype table_name: str
+        :param held_from: the first sequence the log holds every record from, as the state read before this names it
+        :ptype held_from: int
         :return: the record, or ``None`` when it has none
         :rtype: ChangeLogEntry | None
         :raises KvBucketNotFoundError: when the log is absent
@@ -554,7 +642,7 @@ class _ChangeLogReading:
         """
         log = self._log()
         entries = await self._each_key(table_name, log.last)
-        held = [entry for entry in entries if entry is not None]
+        held = [entry for entry in entries if entry is not None and entry.seq >= held_from]
         return max(held, key=lambda entry: entry.seq) if held else None
 
     def _log(self) -> ChangeLogLike:
@@ -616,7 +704,7 @@ class _ChangeLogReading:
         if state is None or not tables:
             return state, {}
         try:
-            newest = await asyncio.gather(*(self._newest(table) for table in tables))
+            newest = await asyncio.gather(*(self._newest(table, state.held_from) for table in tables))
         except KvBucketNotFoundError:
             # NOSILENT: the log went between the reads: as absent as before the first
             return None, {}
@@ -640,7 +728,7 @@ class _ChangeLogReading:
         if state is None:
             return None
         try:
-            newest = await self._newest(table_name)
+            newest = await self._newest(table_name, state.held_from)
         except KvBucketNotFoundError:
             # NOSILENT: the log went between the two reads: as absent as before the first
             return None
@@ -674,7 +762,7 @@ class _ChangeLogReading:
         if state is None:
             return None
         try:
-            newest = await self._newest(table_name)
+            newest = await self._newest(table_name, state.held_from)
         except KvBucketNotFoundError:
             # NOSILENT: the log went between the two reads: as absent as before the first
             return None
@@ -700,8 +788,9 @@ class _ChangeLogReading:
         if parts is None or state is None or parts[0] != state.incarnation:
             return None
         seq = parts[1]
-        if seq < state.first_seq or seq > state.last_seq:
-            # retention took it, or the log never held it: the follower is behind
+        if seq < state.held_from or seq > state.last_seq:
+            # retention took it (or the log has aged past it: ChangeLogState.held_from), or the log never held it: the
+            # follower is behind
             return None
         try:
             # WHY (2026-11-24): read by the table's keys, never by sequence. A message get by sequence
@@ -722,7 +811,7 @@ class _ChangeLogReading:
         entry = next((entry for entries in walked for entry in entries if entry.seq == seq), None)
         if entry is None:
             after = await self._state()
-            if after is None or after.incarnation != state.incarnation or seq < after.first_seq:
+            if after is None or after.incarnation != state.incarnation or seq < after.held_from:
                 # retention took it (or the log went) between the reads: the follower is behind, as before them
                 return None
             # the log holds ``seq`` under none of the keys this reader reads ``table_name`` by
@@ -777,7 +866,7 @@ class _ChangeLogReading:
             entry = None if seq is None else found.get(seq)
             if entry is not None:
                 answers.append(read_epoch_change_body(entry.value, table_name, token))
-            elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.first_seq:
+            elif seq is None or after is None or after.incarnation != state.incarnation or seq < after.held_from:
                 # never held, or retention took it (or the log went) between the reads: the follower is behind
                 answers.append(None)
             else:
@@ -790,11 +879,12 @@ class _ChangeLogReading:
     async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
         """every epoch of ``table_name`` after ``after`` and up to ``upto``, as the log holds them, in order.
 
-        Walks the table's records, never counts: a table's sequences have other tables' between them.
-        The walk is incomplete when the log may have lost one of them, and says which: the log is absent or of
-        another incarnation, or went mid-walk (``record_missing``: the log moved, and the next pass judges it as it
-        then is); its oldest record is newer than the mark's next sequence (``aged_out``: retention); or the walk did
-        not reach the generation read under the mark's own log (``record_dropped``: a record gone for good).
+        Judged by each key's chain (:func:`_chain_break`; plan 2 T7b, option B): every record names its key's previous
+        one, so a walk misses nothing exactly when each key's records link back to the mark, whatever the log's age,
+        and is told a record that left the log (aged out, removed once listed, or kept out) whenever a later record of
+        its key names it. Where no record names the next (after a key's last record in the walk, and for a record a
+        writer built before the chain appended) the log's age judges, as before
+        (:attr:`~threetears.nats.change_log.ChangeLogState.held_from`).
 
         :param table_name: the table
         :ptype table_name: str
@@ -813,13 +903,13 @@ class _ChangeLogReading:
             # the log moved (absent, or another incarnation than the mark's): record_missing, the walk's default; the
             # next pass judges the log as it then is
             return EpochWalk(changes=(), complete=False, first_missing=upto)
-        complete = state.first_seq <= low[1] + 1
-        # the epochs after the mark are gone from the front of the log: retention took them. Otherwise a walk that
-        # stops short of the generation read lost a record for good. WHY (owner's ruling 2026-12-04): a record is
-        # never "not yet" on this walk: the head it walks to is one the log itself reported, a record's sequence exists
-        # only once it is stored, and a short read raises (record_unreadable). Answered as record_missing, three
-        # readers took it as a wait that ends on its own and held on it for ever; its own reason is final everywhere
-        reason = RECORD_DROPPED if complete else "aged_out"
+        within_age = state.held_from <= low[1] + 1
+        # a walk that stops short of the generation read lost a record for good. WHY (owner's ruling 2026-12-04): a
+        # record is never "not yet" on this walk: the head it walks to is one the log itself reported, a record's
+        # sequence exists only once it is stored, and a short read raises (record_unreadable). Answered as
+        # record_missing, three readers took it as a wait that ends on its own and held on it for ever; its own reason
+        # is final everywhere
+        reason = RECORD_DROPPED if within_age else "aged_out"
         changes: list[EpochChange] = []
         seq = low[1]
         try:
@@ -832,16 +922,33 @@ class _ChangeLogReading:
             return EpochWalk(changes=(), complete=False, first_missing=_token(state.incarnation, low[1] + 1))
         except KvError as exc:
             raise GenerationUnavailableError(f"the epochs of {table_name!r} could not be read: {exc}") from exc
-        for entry in sorted((entry for entries in walked for entry in entries), key=lambda entry: entry.seq):
+        ordered = sorted((entry for entries in walked for entry in entries), key=lambda entry: entry.seq)
+        resets: list[int] = []  # function-local
+        for entry in ordered:
             seq = entry.seq
             change = read_epoch_change_body(entry.value, table_name, _token(state.incarnation, seq))
+            if change.whole_table and change.reason == RESET_REASON:
+                resets.append(seq)
             if self._another_databases(change):
                 # WHY (2026-11-16): another database's table of this name (the hub's and identity-core's
                 # coordination_revocations); its keys, truncates and brackets are not this database's rows. Walked
-                # past, so the mark still reaches the head
+                # past, so the mark still reaches the head (its link in its key's chain is judged all the same)
                 _other_database_records().labels(table=table_name).inc()
                 continue
             changes.append(change)
+        # judged by each key's chain, not by the log's age alone (plan 2 T7b, option B): a walk past where the log aged
+        # out is complete when every key's records link back to the mark, and one within it misses a record whose
+        # successor names it, which age alone never told
+        broken = _chain_break(
+            ordered,
+            frozenset(resets),
+            None if self._tenants is None else self._keys(table_name),
+            low[1],
+            state.held_from,
+        )
+        complete = broken is None
+        if broken is not None:
+            reason = broken
         if seq < high[1]:
             # the generation read is past the newest record the walk found: that record is gone, for good
             complete = False
@@ -889,9 +996,9 @@ class _ChangeLogReading:
         state = await self._state()
         if parts is None or state is None or parts[0] != state.incarnation:
             return EpochQuiet(through=None)
-        aged_out = state.first_seq > parts[1] + 1 and state.last_seq > parts[1]
+        aged_out = state.held_from > parts[1] + 1 and state.last_seq > parts[1]
         try:
-            newest = await self._newest(table_name)
+            newest = await self._newest(table_name, state.held_from)
         except KvBucketNotFoundError:
             # NOSILENT: the log went between the reads; nothing is vouched for, and the next judgement reads again
             return EpochQuiet(through=None)
@@ -1267,6 +1374,7 @@ class EpochGenerationSource(_ChangeLogReading):
         restore_wait: timedelta = _RESTORE_WAIT,
         database: str | None = None,
         owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None = None,
+        keeps_records: bool = False,
     ) -> None:
         """capture the client; no I/O.
 
@@ -1288,15 +1396,30 @@ class EpochGenerationSource(_ChangeLogReading):
             keep their tables in schemas of their own and two may name a table alike; the source writes one
             database, so the gate is built for it. ``None``, the default, names none (today's records)
         :ptype owners_write_owed: Callable[[RestoredTable], Awaitable[bool]] | None
+        :param keeps_records: the log's owner turns the log's kept records on (``allow_msg_ttl``, never off again) when
+            it raises the bound (:meth:`raise_bound`). A change to the site that runs the log, so set only where that
+            site's owner agreed it (the owner's ruling). Off, the default: the log is updated as before, and no
+            record is kept
+        :ptype keeps_records: bool
         :return: nothing
         :rtype: None
         """
         super().__init__(nats_client, database=database)
         self._owners_write_owed = owners_write_owed
+        self._keeps_records = keeps_records
         self._change_retention = change_retention
         self._restored_from_l3 = restored_from_l3
         self._restore_wait = restore_wait
         self._declared: ChangeLogState | None = None
+        # each key this source appended to: the log's incarnation and the sequence of the key's last record it appended
+        # (plan 2 T7b, option B). The next record of the key names it and the log checks it, so an append reads nothing
+        # while this holds. A persistent map replaced on each append (log32 of the keys a change), one entry a key
+        # (tables x tenants), never shared mutable state
+        self._last_of: HashedMap[str, tuple[str, int]] = hashed_map()
+        # one lock a key this source appended to: its appends to one key run one at a time, each naming the one before
+        # from :attr:`_last_of`, so concurrent commits of one table in this process never refuse each other (only
+        # another process's appends do). A persistent map gaining a lock the first time a key is appended to
+        self._key_locks: HashedMap[str, asyncio.Lock] = hashed_map()
 
     async def start_log(self, *, anchor_s_min: int | None = None) -> str:
         """declare the log where the broker holds none, for the keeper when its ring has never seen one. Given
@@ -1445,11 +1568,13 @@ class EpochGenerationSource(_ChangeLogReading):
         copy_prefixes: Sequence[Mapping[str, str]] | None = None,
         unconfirmed_outcome: Mapping[str, Any] | None = None,
         run_deleted_at: Sequence[int] | None = None,
+        keep: bool = False,
     ) -> str:
         """append the epochs of one committed write: the rows it changed, the whole table, or keys unknown.
 
-        The sequence the log gives the append is the epoch. An append never contends with another, so
-        concurrent writers to one table each get theirs. Rows too many for one record are appended as
+        The sequence the log gives the append is the epoch. Each record names its key's previous one and the log checks
+        it (:meth:`_append_chained`), so appends to one key take turns: this process's one at a time, another
+        process's refused and tried again at once, and concurrent writers to one table each get theirs. Rows too many for one record are appended as
         one record per run (:func:`~threetears.core.collections.epoch_change.changed_row_runs`), in
         order, and the write's epoch is the last: a follower that missed it applies each run by key.
 
@@ -1524,6 +1649,12 @@ class EpochGenerationSource(_ChangeLogReading):
         :param run_deleted_at: on a whole-table change of a run deleted, each prefix's delete epoch
             (:attr:`~threetears.core.collections.epoch_change.EpochChange.run_deleted_at`)
         :ptype run_deleted_at: Sequence[int] | None
+        :param keep: the table has a durable list of delta files (its writer said so on the commit,
+            ``COMMIT_LISTED_FIELD``): every record of the write is appended kept (``Nats-TTL: never``) and stays until the
+            hub removes it once the list holds it and the log has aged past it (:meth:`remove_listed`; plan 2 T7b,
+            the owner's ruling). Only where the log keeps records (``ChangeLogState.keeps_records``): on any other log the
+            write is appended as before
+        :ptype keep: bool
         :return: the generation token the advance wrote
         :rtype: str
         :raises GenerationUnavailableError: when the epoch could not be appended
@@ -1645,6 +1776,9 @@ class EpochGenerationSource(_ChangeLogReading):
         # a reset voids every older record of its table (each follower already reloads on it), so it replaces them
         # on the log and frees their room; nothing else does: any other record may be a follower's only news of a row
         supersedes = reason == "reset" and rows is None and not keys_unknown
+        # kept only where the log takes it: a stream without allow_msg_ttl refuses the header (10166), and the log a write
+        # last saw says so (allow_msg_ttl is never turned off, so a log that kept records still does)
+        kept = keep and state.keeps_records
         seq = 0
         first: int | None = None
         for owner, stored in bodies:
@@ -1652,11 +1786,12 @@ class EpochGenerationSource(_ChangeLogReading):
             # commit's earlier records between the two by key
             body = stored if first is None else epoch_body_from(stored, first)
             try:
-                seq = await self._append(table_name, body, owner, supersedes=supersedes)
+                seq = await self._append(table_name, body, owner, supersedes=supersedes, keep=kept)
             except KvBucketNotFoundError:
                 state = await self._declare()
+                kept = keep and state.keeps_records
                 try:
-                    seq = await self._append(table_name, body, owner, supersedes=supersedes)
+                    seq = await self._append(table_name, body, owner, supersedes=supersedes, keep=kept)
                 except KvBucketNotFoundError as exc:
                     raise GenerationUnavailableError(
                         f"the epoch change log vanished as {table_name!r} advanced"
@@ -1707,7 +1842,9 @@ class EpochGenerationSource(_ChangeLogReading):
             raise L2LostError(f"the epoch change log went; {table_name!r}'s write does not commit") from exc
         return _token(state.incarnation, seq)
 
-    async def _append(self, table_name: str, body: bytes, tenant: str | None, *, supersedes: bool = False) -> int:
+    async def _append(
+        self, table_name: str, body: bytes, tenant: str | None, *, supersedes: bool = False, keep: bool = False
+    ) -> int:
         """append one epoch's body under the table's key for ``tenant``, and say its sequence.
 
         An ordinary append is refused, as a full log refuses it, once the log holds more than its bound less the
@@ -1722,6 +1859,8 @@ class EpochGenerationSource(_ChangeLogReading):
         :ptype tenant: str | None
         :param supersedes: whether the record replaces its key's older records (a reset)
         :ptype supersedes: bool
+        :param keep: whether the record never expires by age (a listed table's, on a log that keeps records)
+        :ptype keep: bool
         :return: the sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the log is absent
@@ -1736,7 +1875,7 @@ class EpochGenerationSource(_ChangeLogReading):
                 await self._refuse_inside_reserve()
             else:
                 try:
-                    return await change_log.append(key, body, msg_id=msg_id, supersedes=True)
+                    return await self._append_chained(change_log, key, body, msg_id, supersedes=True, keep=keep)
                 except KvRollupRefusedError as exc:
                     # a log whose owner has not permitted rollups yet (mid-deploy) takes the reset plainly, as before;
                     # it then frees nothing. Counted and logged as an L2 refusal, so a log left without rollups shows
@@ -1747,7 +1886,7 @@ class EpochGenerationSource(_ChangeLogReading):
                         what="the epoch change log does not permit rollups yet, so a reset is appended plainly and "
                         "frees none of its table's older records",
                     )
-            return await change_log.append(key, body, msg_id=msg_id)
+            return await self._append_chained(change_log, key, body, msg_id, keep=keep)
         except KvBucketNotFoundError:
             raise
         except KvError as exc:
@@ -1775,6 +1914,197 @@ class EpochGenerationSource(_ChangeLogReading):
                     limit,
                 ) from exc
             raise GenerationUnavailableError(f"the epoch of {table_name!r} could not be appended: {exc}") from exc
+
+    async def _append_chained(
+        self,
+        change_log: ChangeLogLike,
+        key: str,
+        body: bytes,
+        msg_id: str,
+        *,
+        supersedes: bool = False,
+        keep: bool = False,
+        incarnation: str | None = None,
+    ) -> int:
+        """append ``body`` under ``key`` naming the key's previous record, checked by the log (plan 2 T7b, option B).
+
+        The record names the sequence of the key's last record (:func:`~threetears.core.collections.epoch_change.
+        epoch_body_naming_prev`) and the append carries the same as ``Nats-Expected-Last-Subject-Sequence``, so it lands
+        only where that is still the key's last record: a reader then notices any record of the key that went missing
+        after (aged out, removed, or never heard), whoever wrote it, by a link that does not meet.
+
+        The writer knows the key's last record without reading: :attr:`_last_of` holds the one it appended last. On a
+        miss (a key it never appended to, a new incarnation, a start) or a refused append (another writer appended to
+        the key first, or the record it named left the log) it reads the key's last record by key, once
+        (:meth:`_key_last`), and appends again. Never a scan. Its appends to one key run one at a time (a lock a key), so
+        only another process's append refuses one; each such refusal is that process's record landing, so the tries go
+        on while the key's last record moves, and stop after :data:`_CHAIN_STALLS` refusals in a row where it did not.
+
+        :param change_log: the log
+        :ptype change_log: ChangeLogLike
+        :param key: the key
+        :ptype key: str
+        :param body: the stored change, naming no previous record yet
+        :ptype body: bytes
+        :param msg_id: the append's identity, the same on every try: a try whose answer was lost records once
+        :ptype msg_id: str
+        :param supersedes: a reset's rollup
+        :ptype supersedes: bool
+        :param keep: a kept record
+        :ptype keep: bool
+        :param incarnation: the log appended to, as last read; ``None``: the one this source last read
+        :ptype incarnation: str | None
+        :return: the sequence
+        :rtype: int
+        :raises KvError: when the log refused it, or refused it again with the key's last record unmoved
+        """
+        if incarnation is None and self._declared is not None:
+            incarnation = self._declared.incarnation
+        lock = self._key_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._key_locks = self._key_locks.set(key, lock)
+        async with lock:
+            return await self._append_chained_held(
+                change_log, key, body, msg_id, supersedes=supersedes, keep=keep, incarnation=incarnation
+            )
+
+    async def _append_chained_held(
+        self,
+        change_log: ChangeLogLike,
+        key: str,
+        body: bytes,
+        msg_id: str,
+        *,
+        supersedes: bool,
+        keep: bool,
+        incarnation: str | None,
+    ) -> int:
+        """:meth:`_append_chained` under the key's lock.
+
+        :param change_log: the log
+        :ptype change_log: ChangeLogLike
+        :param key: the key
+        :ptype key: str
+        :param body: the stored change, naming no previous record yet
+        :ptype body: bytes
+        :param msg_id: the append's identity
+        :ptype msg_id: str
+        :param supersedes: a reset's rollup
+        :ptype supersedes: bool
+        :param keep: a kept record
+        :ptype keep: bool
+        :param incarnation: the log appended to
+        :ptype incarnation: str | None
+        :return: the sequence
+        :rtype: int
+        :raises KvError: when the log refused it, or refused it again with the key's last record unmoved
+        """
+        known = self._last_of.get(key)
+        prev = known[1] if known is not None and known[0] == incarnation else None
+        expected = prev
+        # the last record a refused try named, and how many refusals in a row found the key's last record unmoved
+        refused: int | None = None
+        stalls = 0
+        while True:
+            if expected is None or prev is None:
+                expected, named = await self._key_last(change_log, key)
+                # never below what this source appended last: that record may have left the log since (aged out, or
+                # removed once listed), and a reader must still be able to say it is missing
+                prev = named if prev is None else max(prev, named)
+                stalls = stalls + 1 if refused is not None and expected == refused else 0
+                if stalls >= _CHAIN_STALLS:
+                    raise KvError(
+                        f"the epoch change log refused {_CHAIN_STALLS} appends in a row under {key!r} naming its last "
+                        f"record {expected}, which did not move"
+                    )
+            try:
+                seq = await change_log.append(
+                    key,
+                    epoch_body_naming_prev(body, prev),
+                    msg_id=msg_id,
+                    supersedes=supersedes,
+                    keep=keep,
+                    expected_last=expected,
+                )
+            except ChangeLogKeyMovedError:
+                # NOSILENT: counted; the key's last record is read again by key and the append tried again
+                _key_moved().inc()
+                refused, expected = expected, None
+                continue
+            if incarnation is not None:
+                held = self._last_of.get(key)
+                if held is None or held[0] != incarnation or held[1] < seq:
+                    self._last_of = self._last_of.set(key, (incarnation, seq))
+            return seq
+
+    async def _key_last(self, change_log: ChangeLogLike, key: str) -> tuple[int, int]:
+        """what an append to ``key`` names, read by key: the key's last record the log must hold for the append to land,
+        and the previous record the new one names.
+
+        Exact (the two the same) where the log's own order says nothing of the key can have left it after its last
+        record held: that record is not kept (records age out oldest first, a removal takes only a key's older records,
+        a reset's rollup only older ones), or it is kept and the log's oldest record that is not kept is the very next
+        sequence. Otherwise the key's records after it, if any, left the log at or below where it has aged out, so the
+        record names that point (the log's oldest unkept record less one): a reader whose mark is at or past it loses
+        nothing, and one behind it is told a gap, never walked past one. Where the log holds no unkept record from
+        there on (every one aged out, or the hub removed the rest), the point is the newest sequence the log no longer
+        holds (``ChangeLogLike.newest_gone``), never the log's head (the owner's ruling 2026-12-11 19:58Z).
+
+        Reads, by key: the key's last record (one direct get on its subject). Then only where the log does not hold
+        the key's last record as an unkept one: the log's state (one ``STREAM.INFO``), and on a log that keeps records
+        its oldest unkept record (reads by sequence, one per kept record passed, plus one); where it holds none, the
+        read back from the head (``newest_gone``: one read by sequence per kept record appended since the last
+        record that left, plus one).
+
+        :param change_log: the log
+        :ptype change_log: ChangeLogLike
+        :param key: the key
+        :ptype key: str
+        :return: ``(expected last, named previous)``; ``0`` expected where the log holds none of the key
+        :rtype: tuple[int, int]
+        :raises KvError: when the log cannot be read
+        """
+        entry = await change_log.last(key)
+        if entry is not None and not entry.kept:
+            return entry.seq, entry.seq
+        held = entry.seq if entry is not None else 0
+        state = await change_log.state()
+        if state is None:
+            # the log went: the append meets its absence and says so
+            return held, held
+        start = held + 1 if entry is not None else state.first_seq
+        gone: int | None = None
+        try:
+            oldest, _ = await change_log.oldest_unkept(start) if state.keeps_records else (state.first_seq, 0)
+            if oldest is None:
+                # WHY (the owner's ruling 2026-12-11 19:58Z): with no unkept record held, "the oldest unkept record
+                # less one" has nothing to stand on, and the head named before is past records appended a moment ago
+                # (another table's, kept): a burst of 40 tables after the log aged out every unkept record, or after the
+                # hub removed a table's listed records, named each previous table's record, and every list behind them
+                # wrote a gap, so every reader reloaded whole (plan 2 T7b, the catch-up test). No marker record and no
+                # clock: what left the log is read from the log. Key of the read: the log's sequence, from its head
+                # down. Bound: every record held between the answer and the head is kept, so the reads are the kept
+                # records appended since the last record that left, plus one: a burst's commits, never the log's length
+                gone, _ = await change_log.newest_gone(start, state.last_seq)
+        except KvReadRefusedError as exc:
+            # a writer granted no read by sequence names the log's head, past anything that left it: a reader behind
+            # it is told a gap, never walked past one. Counted and logged, so a writer left without the grant shows
+            degrade_l2(
+                exc,
+                table=key,
+                op="chain",
+                what="the writer may not read the change log by sequence, so a record after a kept one names the "
+                "log's head as its previous record",
+            )
+            return held, state.last_seq
+        if entry is not None and oldest == start:
+            return held, held
+        if entry is None and not state.keeps_records:
+            return 0, max(state.first_seq - 1, 0)
+        # no unkept record held from ``start`` on: the newest sequence the log no longer holds, or, where it holds every
+        # one from ``start`` to its head, the one before ``start`` (the key's last record held, or the log's front)
+        return held, (oldest - 1 if oldest is not None else gone if gone is not None else max(start - 1, 0))
 
     async def _refuse_inside_reserve(self) -> None:
         """refuse an ordinary append, as a full log does, while the log holds more than its bound less the reserve.
@@ -1980,7 +2310,11 @@ class EpochGenerationSource(_ChangeLogReading):
                             f"the restore of {lost!r} passed its budget of {int(budget)} bytes after {appended} "
                             "records; left unlabelled"
                         )
-                    await self._log().append(key, body, msg_id=f"restore-{incarnation}-{attempt}-{appended}")
+                    # chained as every append is (plan 2 T7b): the restore is the restored log's first writer, so
+                    # each key's first record names none, and each next one the restore's own last of the key
+                    await self._append_chained(
+                        self._log(), key, body, f"restore-{incarnation}-{attempt}-{appended}", incarnation=incarnation
+                    )
                     appended += 1
         except KvError as exc:
             raise GenerationUnavailableError(f"the epoch change log could not be restored: {exc}") from exc
@@ -2025,7 +2359,12 @@ class EpochGenerationSource(_ChangeLogReading):
         :raises GenerationUnavailableError: when the log is absent or cannot be read or updated
         """
         try:
-            changes = await self._log().raise_bound(self._change_retention.max_bytes, rollups=rollups)
+            if self._keeps_records:
+                changes = await self._log().raise_bound(
+                    self._change_retention.max_bytes, rollups=rollups, keep_records=True
+                )
+            else:
+                changes = await self._log().raise_bound(self._change_retention.max_bytes, rollups=rollups)
         except KvError as exc:
             raise GenerationUnavailableError(f"the epoch change log's bound could not be raised: {exc}") from exc
         if changes:
@@ -2049,6 +2388,89 @@ class EpochGenerationSource(_ChangeLogReading):
             return await self._log().label_cleanup_floor(floor)
         except KvError as exc:
             raise GenerationUnavailableError(f"the change log's cleanup floor could not be published: {exc}") from exc
+
+    async def publish_aged_out_through(self) -> int | None:
+        """publish how far the log has aged out, N, beside it (``ChangeLogState.aged_out_through``), where it moved: the
+        oldest record the log holds that was not kept, less one. The log's owner (its keeper) calls it at each mark.
+
+        WHY (the owner's ruling): a kept record never expires, so once one is the log's oldest the stream's
+        ``first_seq`` stays on it while the records after it age out; every reader judges age by N instead
+        (``ChangeLogState.held_from``). Read from what the log holds, never from a clock: a record is aged out only once
+        NATS let it go.
+
+        Cost: nothing on a log that keeps no records (the stream's ``allow_msg_ttl`` off: no record can be kept, and
+        ``first_seq`` alone is exact). Else one state read and one read by sequence of each kept record between the N
+        last published and the oldest unkept record, plus one: each kept record is read past once, as the log ages past
+        it, never again; with no kept record at the front, one read. One stream update when N moved.
+
+        Known limit, named: N is as fresh as the keeper's last mark (every 30 s). A reader whose mark lies between the
+        N published and how far the log has truly aged by its read, while a kept record holds the front, is judged as
+        if nothing there aged; a record of an unkept table that aged in that span is not seen missing. Without a kept
+        record at the front, ``first_seq`` is exact and decides alone, as before.
+
+        :return: N as published now, or None when the log keeps no records or is absent
+        :rtype: int | None
+        :raises GenerationUnavailableError: when the log cannot be read or updated
+        """
+        try:
+            state = await self._log().state()
+            if state is None or not state.keeps_records:
+                return None
+            published = state.aged_out_through
+            start = max(state.first_seq, (published or 0) + 1)
+            if start > state.last_seq:
+                return published
+            oldest, _reads = await self._log().oldest_unkept(start)
+            through = (oldest - 1) if oldest is not None else state.last_seq
+            if through < state.first_seq or (published is not None and through <= published):
+                # the log's front is an unkept record (first_seq is exact and decides: held_from), or N did not move:
+                # no stream update
+                return published
+            await self._log().label_aged_out_through(through)
+        except KvError as exc:
+            raise GenerationUnavailableError(
+                f"how far the change log has aged out could not be published: {exc}"
+            ) from exc
+        return through
+
+    async def remove_listed(self, key: str, incarnation: str, through: int) -> int | None:
+        """remove a table's records under ``key`` that its durable list holds and the log has aged past: every record
+        of the key up to ``through``, capped at how far the log has aged out (``ChangeLogState.aged_out_through``). The
+        hub calls it for a pod's ask (``threetears.nats.listed_note_requests``), with ``key`` one of the keys that pod
+        reads the table under; no pod removes anything from the shared log itself (the owner's ruling).
+
+        WHY capped at N: a record younger than the log's age may still be some follower's only news of a row; the log
+        lets go of it only as it would by age. Past N every reader already judges it aged out and reads the list.
+
+        Cost: one state read and, when there is something to remove, one purge of the key's subject.
+
+        :param key: the table's key in the log
+        :ptype key: str
+        :param incarnation: the log the list holds the records of
+        :ptype incarnation: str
+        :param through: the newest sequence the list holds every record of the table through
+        :ptype through: int
+        :return: the sequence removed through, or None when nothing may be removed (another incarnation, a log that
+            keeps no records or published no N, or nothing at or below N)
+        :rtype: int | None
+        :raises GenerationUnavailableError: when the log cannot be read or the purge failed
+        """
+        try:
+            state = await self._log().state()
+            if (
+                state is None
+                or state.incarnation != incarnation
+                or not state.keeps_records
+                or state.aged_out_through is None
+            ):
+                return None
+            upto = min(through, state.aged_out_through)
+            if upto < state.first_seq:
+                return None
+            await self._log().remove_through(key, upto)
+        except KvError as exc:
+            raise GenerationUnavailableError(f"listed records under {key!r} could not be removed: {exc}") from exc
+        return upto
 
     async def observe_change_log_fill(self) -> float | None:
         """measure how full the change log is, set ``threetears_epoch_changes_fill_ratio``, and warn near full.

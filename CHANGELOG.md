@@ -20,6 +20,76 @@ it a part per scope at its first write (`copy_checkpoint_whole_writes_total{why=
 table's declared bound of rows read from the copy). A table kept across scopes with no scope is unchanged.
 **Consumers**: none need a change; declaring the scope is the opt-in (reports' `lsf_model_state_finish`).
 
+### core, nats, epoch: the change log can keep a listed table's records until the hub removes them (plan 2 T7b, expand)
+
+**Added** (the owner's rulings). Keeping records is off until a site turns it on; the chain (the last two items) is on
+for every append once a writer runs this release:
+
+- *The pod names its listed tables.* `NatsProxyL3Backend.tell_listed_tables(provider)` puts
+  `COMMIT_LISTED_FIELD` (`listed_tables`, a list of table names) on each `l3.tx.commit` and `l3.load_files`; the writer
+  hands in `DeltaFolds.listed_tables()` (every table it folds). No provider, no field: the request is byte for byte as
+  before. `naming_listed_tables` names them for an advance a process writes itself.
+- *The writer keeps those tables' records.* `advance_for_write(..., keep=)` (the broker passes whether its request
+  named the table) and `EpochGenerationSource.advance_with_change(..., keep=True)` append the records with
+  `Nats-TTL: never`, only on a log whose stream takes kept records (`ChangeLogState.keeps_records`, the stream's
+  `allow_msg_ttl`); on any other log, and from a source built before `keep`, the write is appended as before. The
+  stored record is the same bytes either way.
+- *The owner turns it on, per site.* `EpochGenerationSource(..., keeps_records=True)` makes the keeper's
+  `raise_bound` turn on `allow_msg_ttl` (`NatsChangeLog.raise_bound(..., keep_records=True)`), which NATS never turns
+  off again. A change to the site that runs the log: on only where that site's owner agreed it.
+- *How far the log aged out, published.* At each mark the keeper publishes N, the oldest record the log holds that is
+  not kept, less one (`EpochGenerationSource.publish_aged_out_through`, metadata `threetears_aged_out_through`,
+  `ChangeLogState.aged_out_through`): one read on a log with no kept record at its front, nothing on a log that keeps
+  none. Every reader judges age by `ChangeLogState.held_from` (the later of `first_seq` and N + 1): with no N
+  published it is `first_seq`, as before.
+- *The pod asks, the hub removes.* `DeltaFolds.remove_listed_by(remover)`: after each list round the fold asks once a
+  table whose list is past (listed, or a gap entry) a record the log aged past; the pod wires
+  `threetears.nats.listed_record_requests.ask_remove_listed_records` on `Subjects.hub_listed_records_remove`, granted to
+  tool pods and answered by the hub (`TolerantListedRecordsRemoveRequest`), which replies with
+  `ListedRecordsRemoveReply` (its `error_code` one of `LISTED_RECORDS_REQUEST_ERROR_CODES`). The ask waits
+  `DEFAULT_LISTED_RECORDS_REQUEST_TIMEOUT_SECONDS` and raises a `ListedRecordsRequestError`:
+  `ListedRecordsRequestRefusedError` for a refusal, `ListedRecordsRequestUnavailableError` for no usable answer (the
+  records stay kept and the fold asks again). The hub calls
+  `EpochGenerationSource.remove_listed(key, incarnation, through)` for each key the verified pod reads the table under:
+  one purge of that key's subject, never past N (`NatsChangeLog.remove_through`; the log denies deleting one message).
+
+- *Every record names its key's previous one* (option B, the owner's ruling). `EpochGenerationSource` appends each
+  record, on every path (a write's advance, the hub's own, a restore, a single statement's), with `"prev"` (the
+  sequence of the key's last record, `0` for none) as the body's last field, and sends the same as
+  `Nats-Expected-Last-Subject-Sequence` (`ChangeLogLike.append(..., expected_last=)`), so the log refuses it
+  (`ChangeLogKeyMovedError`) unless that is still the key's last record. The writer remembers the last record it
+  appended to each key, so an append reads nothing; on a miss, or a refused append, it reads the key's last record
+  once, by key, and tries again (`collection_epoch_change_key_moved_total`). Night size: 1,000 appends over 40 tables
+  read 40 records. Appends to one key now take turns: one process's run one at a time (a lock a key); another
+  process's is refused and tried again, each refusal another writer's record landing, so N processes writing one key
+  at once settle in at most N rounds (32 on one key, live); three refusals in a row with the key's last record unmoved
+  fail the append, loudly. `ChangeLogEntry.kept` says a record is kept.
+  Where the log holds no record it does not keep after the key's last (every one aged out, or the hub removed the
+  rest), the record names the newest sequence the log no longer holds, read back from the head by sequence
+  (`ChangeLogLike.newest_gone(start, head)`, on `NatsChangeLog` and the test log beside `oldest_unkept`, the owner's
+  read: one read per kept record appended since the last record that left, plus one: a burst, never the log's
+  length), never the head: a burst after the log aged out made every list behind it write a gap (the owner's ruling, 19:58Z). Nothing
+  is appended for it and no clock runs.
+- *Readers judge by the chain.* `changes_after` misses nothing exactly when each key's records link back to the mark,
+  whatever the log's age: a list fallen past the log's age lists the kept records it still holds, and any walk is
+  told a record that left the log once a later record of its key names it. Where nothing names the next record (a
+  record without the field, from a writer built before it; the span after a key's last record) the log's age judges,
+  as before, so a link is trusted only between two records that both carry the field. A table's generation never
+  goes back to a kept record held below the log's age: such a key is read as one whose records aged out. Old readers
+  ignore the field. `stored_prev` reads it off the body's last bytes; `epoch_body_naming_prev` adds it.
+
+**Still judged by age:** a key's last record below the log's age says nothing of a later one that aged out with no
+record after it, so a list behind the log's age on a table quiet since waits (its readers are told it is behind)
+until the table's next record names what came before it.
+
+**Consumers:** the hub reads `COMMIT_LISTED_FIELD` on `l3.tx.commit` and `l3.load_files` and passes
+`keep=table in listed` to `advance_for_write`; answers `hub_listed_records_remove`; sets `keeps_records` per site.
+Its broker's appends carry the chain once it runs this release (no code of its own), and its grant must allow a
+direct get of a key's last record (already granted for reads). The reports pod calls
+`tell_listed_tables(folds.listed_tables)` and `folds.remove_listed_by(...)`, and reads its tables with its
+`PodTenants` (a wildcard reader past the log's age is judged by age, as before). Roll every reader and writer of the
+log before any site turns kept records on.
+
 ### core, epoch, nats: a change-log record the log refuses for its size is refused typed and counted
 
 **Changed**. A record whose rows carry their values (an L2-first commit, `advance_continuing`) is stored whole and

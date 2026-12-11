@@ -552,6 +552,12 @@ def _publish_sites() -> dict[Principal, tuple[_Site, ...]]:
                 "Subjects.hub_owed_file_written()",
                 str(Subjects.hub_owed_file_written()),
             ),
+            # a pod asks the hub to remove from the change log the records its durable list of delta files holds
+            _here(
+                "packages/nats/src/threetears/nats/listed_record_requests.py",
+                "Subjects.hub_listed_records_remove()",
+                str(Subjects.hub_listed_records_remove()),
+            ),
             _here(
                 "packages/agent/tools/src/threetears/agent/tools/object_resolver.py",
                 "Subjects.hub_object_resolve(namespace=self._namespace)",

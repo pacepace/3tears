@@ -49,6 +49,7 @@ _WIRE_MODELS: dict[str, str] = {
     "threetears.conversations.requests.wire._RequestEventBody": "a channel adapter, from the hub",
     "threetears.core.hub_readers.TolerantOwedFileWrittenRequest": "the hub, from a tool pod",
     "threetears.core.hub_readers.TolerantCacheIndexMovedRequest": "the hub, from a tool pod",
+    "threetears.core.hub_readers.TolerantListedRecordsRemoveRequest": "the hub, from a tool pod",
 }
 
 _SOURCE_ROOTS = tuple(

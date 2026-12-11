@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from threetears.nats.kv_watch import KvKeyUpdate
 
 __all__ = [
+    "CHANGE_LOG_AGED_OUT_THROUGH_METADATA",
     "CHANGE_LOG_CLEANUP_FLOOR_METADATA",
     "CHANGE_LOG_CONTINUES_METADATA",
     "CHANGE_LOG_COVERED_FROM_METADATA",
@@ -27,7 +28,10 @@ __all__ = [
     "ChangeLogEntry",
     "ChangeLogLike",
     "ChangeLogState",
+    "KEPT_RECORD_TTL",
+    "aged_out_through_metadata",
     "cleanup_floor_metadata",
+    "published_aged_out_through",
     "published_cleanup_floor",
 ]
 
@@ -51,6 +55,34 @@ CHANGE_LOG_RESTORING_METADATA: Final = "threetears_restoring"
 #: and a log whose owner publishes none (an older hub) has none: that reader's quiet-time cleanup then removes nothing
 CHANGE_LOG_CLEANUP_FLOOR_METADATA: Final = "threetears_cleanup_floor"
 
+#: the metadata key the log's owner (the hub's keeper) publishes how far the log has aged out under, as
+#: ``<incarnation>:<N>``: every record at or below N that was not kept (:data:`KEPT_RECORD_TTL`) is gone by age.
+#: WHY (the owner's ruling): a kept record never expires, so once one sits at the log's front the stream's
+#: ``first_seq`` stays on it while the records after it age out, and a reader judging age by ``first_seq`` would take
+#: a walk over aged-out records for a whole one. A reader judges by :attr:`ChangeLogState.held_from` instead. A log
+#: whose owner publishes none (an older hub, or a log that keeps no records) has none, and ``first_seq`` alone decides,
+#: as before
+CHANGE_LOG_AGED_OUT_THROUGH_METADATA: Final = "threetears_aged_out_through"
+
+#: the ``Nats-TTL`` value a kept record is appended with: it never expires by age (NATS 2.11+, the stream's
+#: ``allow_msg_ttl`` on). The writer keeps only a record of a table whose durable list of delta files has not heard it
+#: yet (plan 2 T7b, the owner's ruling); the hub removes it once the list holds it and the log has aged past it
+KEPT_RECORD_TTL: Final = "never"
+
+
+def _published(value: str | None, incarnation: str) -> int | None:
+    """the number a log's metadata value ``<incarnation>:<n>`` publishes for ``incarnation``.
+
+    :param value: the metadata's value, or ``None`` when absent
+    :ptype value: str | None
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :return: n, or ``None`` when absent, malformed, or published for another incarnation
+    :rtype: int | None
+    """
+    named, _, number = (value or "").rpartition(":")
+    return int(number) if named == incarnation and number.isdigit() else None
+
 
 def published_cleanup_floor(value: str | None, incarnation: str) -> int | None:
     """the floor a log's metadata publishes (:data:`CHANGE_LOG_CLEANUP_FLOOR_METADATA`) for ``incarnation``.
@@ -62,8 +94,33 @@ def published_cleanup_floor(value: str | None, incarnation: str) -> int | None:
     :return: F, or ``None`` when absent, malformed, or published for another incarnation
     :rtype: int | None
     """
-    named, _, floor = (value or "").rpartition(":")
-    return int(floor) if named == incarnation and floor.isdigit() else None
+    return _published(value, incarnation)
+
+
+def published_aged_out_through(value: str | None, incarnation: str) -> int | None:
+    """how far the log has aged out, as its metadata publishes it (:data:`CHANGE_LOG_AGED_OUT_THROUGH_METADATA`).
+
+    :param value: the metadata's value, or ``None`` when absent
+    :ptype value: str | None
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :return: N, or ``None`` when absent, malformed, or published for another incarnation
+    :rtype: int | None
+    """
+    return _published(value, incarnation)
+
+
+def aged_out_through_metadata(through: int, incarnation: str) -> str:
+    """the metadata value publishing ``through`` for ``incarnation`` (:data:`CHANGE_LOG_AGED_OUT_THROUGH_METADATA`).
+
+    :param through: N
+    :ptype through: int
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :return: ``<incarnation>:<N>``
+    :rtype: str
+    """
+    return f"{incarnation}:{through}"
 
 
 def cleanup_floor_metadata(floor: int, incarnation: str) -> str:
@@ -102,6 +159,10 @@ class ChangeLogState:
     :ivar open_to_writers: whether the log takes every key's append. False only between a declaration with an
         anchor and its opening: the log then holds its anchor and refuses every other append as absent, so a writer
         waiting for a restored log waits on
+    :ivar keeps_records: whether the log takes a kept record (the stream's ``allow_msg_ttl``, which NATS never turns
+        off once on): a writer keeps a record only then, since the stream refuses a ``Nats-TTL`` header otherwise
+    :ivar aged_out_through: how far the log has aged out (:data:`CHANGE_LOG_AGED_OUT_THROUGH_METADATA`), as its owner
+        last published it for this incarnation; ``None`` when it published none
     """
 
     first_seq: int
@@ -115,6 +176,21 @@ class ChangeLogState:
     restoring: str | None = None
     cleanup_floor: int | None = None
     open_to_writers: bool = True
+    keeps_records: bool = False
+    aged_out_through: int | None = None
+
+    @property
+    def held_from(self) -> int:
+        """the oldest sequence a reader may count on the log holding every record from: past :attr:`first_seq` and
+        past what the owner published as aged out (:attr:`aged_out_through`). Every record before it is judged aged
+        out, a kept one there included: a reader past the log reads the durable list, which holds it.
+
+        :return: the sequence
+        :rtype: int
+        """
+        if self.aged_out_through is None:
+            return self.first_seq
+        return max(self.first_seq, self.aged_out_through + 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,11 +200,14 @@ class ChangeLogEntry:
     :ivar seq: its stream sequence
     :ivar key: the key it was appended under
     :ivar value: its bytes
+    :ivar kept: whether it never expires by age (appended with ``Nats-TTL: never``): a record held below how far the
+        log aged out only because it is kept, so it says nothing of the key's records after it that were not
     """
 
     seq: int
     key: str
     value: bytes
+    kept: bool = False
 
 
 @runtime_checkable
@@ -155,9 +234,28 @@ class ChangeLogLike(Protocol):
 
     async def label_cleanup_floor(self, floor: int) -> ChangeLogState: ...
 
-    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int: ...
+    async def label_aged_out_through(self, through: int) -> ChangeLogState: ...
 
-    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]: ...
+    async def append(
+        self,
+        key: str,
+        value: bytes,
+        *,
+        msg_id: str,
+        supersedes: bool = False,
+        keep: bool = False,
+        expected_last: int | None = None,
+    ) -> int: ...
+
+    async def raise_bound(
+        self, max_bytes: int, *, rollups: bool, keep_records: bool = False
+    ) -> dict[str, tuple[Any, Any]]: ...
+
+    async def oldest_unkept(self, seq: int) -> tuple[int | None, int]: ...
+
+    async def newest_gone(self, start: int, head: int) -> tuple[int | None, int]: ...
+
+    async def remove_through(self, key: str, seq: int) -> None: ...
 
     async def last(self, key: str) -> ChangeLogEntry | None: ...
 

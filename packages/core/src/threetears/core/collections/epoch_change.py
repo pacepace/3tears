@@ -215,6 +215,7 @@ __all__ = [
     "EpochWalk",
     "epoch_change_body",
     "epoch_body_from",
+    "epoch_body_naming_prev",
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
@@ -223,6 +224,7 @@ __all__ = [
     "EVERY_STATE_NAMED",
     "complete_scopes",
     "names_file_after",
+    "stored_prev",
     "superseded_intents",
     "walk_by_count",
     "read_changes",
@@ -1859,6 +1861,7 @@ async def advance_recording(
     copy_prefixes: Sequence[Mapping[str, str]] | None = None,
     unconfirmed_outcome: Mapping[str, Any] | None = None,
     run_deleted_at: Sequence[int] | None = None,
+    keep: bool = False,
 ) -> str | None:
     """advance ``table_name``'s generation through ``source``, storing the change when the source records changes.
 
@@ -1944,6 +1947,10 @@ async def advance_recording(
         (:attr:`EpochChange.run_deleted_at`), for a source that records it; one that does not records the prefixes as
         before
     :ptype run_deleted_at: Sequence[int] | None
+    :param keep: the table has a durable list of delta files: the source appends its records kept until the list
+        holds them (``EpochGenerationSource.advance_with_change``'s ``keep``; plan 2 T7b). A source built before it is
+        handed none, and appends as before
+    :ptype keep: bool
     :return: the token the advance wrote, as :meth:`GenerationSource.advance`
     :rtype: str | None
     :raises CommittedEpochHeldError: when the advance, or the record of its change, failed with a
@@ -2016,6 +2023,7 @@ async def advance_recording(
             owed_kind=owed_kind,
             copy_prefixes=copied,
             run_deleted_at=deleted_at,
+            keep=keep,
         )
     kept_rows = None if rows is None else list(rows)
 
@@ -2043,6 +2051,7 @@ async def advance_recording(
             owed_kind=owed_kind,
             copy_prefixes=copied,
             run_deleted_at=deleted_at,
+            keep=keep,
         )
 
     try:
@@ -2088,6 +2097,7 @@ async def _advance_recording_once(
     owed_kind: OwedKind | None = None,
     copy_prefixes: list[dict[str, str]] | None = None,
     run_deleted_at: list[int] | None = None,
+    keep: bool = False,
 ) -> str | None:
     """one try of :func:`advance_recording`, its change already checked.
 
@@ -2135,6 +2145,8 @@ async def _advance_recording_once(
     :ptype copy_prefixes: list[dict[str, str]] | None
     :param run_deleted_at: a run deleted's delete epoch a prefix
     :ptype run_deleted_at: list[int] | None
+    :param keep: the table's records are appended kept until its durable list holds them
+    :ptype keep: bool
     :return: the token the advance wrote
     :rtype: str | None
     :raises GenerationUnavailableError: when the advance, or the record of its change, failed
@@ -2187,6 +2199,9 @@ async def _advance_recording_once(
         if cleanup_floor is not None and _takes(source, "cleanup_floor"):
             # a source built before it records cleanup's delete as any write's: a change-log gate then hears it
             extra["cleanup_floor"] = cleanup_floor
+        if keep and _takes(source, "keep"):
+            # a source built before it appends the records as before: they age out with the log (plan 2 T7b)
+            extra["keep"] = True
         if copy_prefixes:
             # handed whatever the source takes: one that cannot record them fails here, never a record that lets every
             # copy keep the rows the commit let go
@@ -2502,9 +2517,12 @@ class _EpochBody(BaseModel):
     #: so every other record's body is unchanged; a reader built before it ignores it, and read as stored (Any):
     #: anything but True on the restore's own form is read as not restored, never as a malformed record
     restored: Any = None
-    #: last of all: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already
-    #: made once that record is appended (:func:`epoch_body_from`)
+    #: a later part's first record's sequence (:attr:`EpochChange.part_from`), added to a body already made once that
+    #: record is appended (:func:`epoch_body_from`)
     part_from: int | None = None
+    #: last of all: the sequence of the key's previous record (:func:`epoch_body_naming_prev`), added as the record is
+    #: appended; a reader built before it ignores it (plan 2 T7b, option B)
+    prev: int | None = None
 
 
 def epoch_change_body(
@@ -2703,6 +2721,55 @@ def epoch_body_from(body: bytes, first: int) -> bytes:
     if not body.endswith(b"}") or _PART_FROM_FIELD in body:
         raise ValueError("a later part's body is a stored record naming no part_from yet")
     return body[:-1] + _PART_FROM_FIELD + str(first).encode() + b"}"
+
+
+#: the stored body's last field once appended: the sequence of its key's previous record (:func:`epoch_body_naming_prev`)
+_PREV_FIELD: Final = b',"prev":'
+#: the most bytes the field and its value take at the body's end: the field, a sequence of up to 19 digits, the brace
+_PREV_TAIL_BYTES: Final = len(_PREV_FIELD) + 19 + 1
+
+
+def epoch_body_naming_prev(body: bytes, prev: int) -> bytes:
+    """``body`` naming the sequence of its key's previous record, the record a reader must have met just before it
+    (plan 2 T7b, option B: the owner's ruling). Added at the append, after every other field (``part_from``
+    included), since only the append knows it: the writer names the key's last record it appends after, and the log
+    refuses the append if that is not the key's last record (``Nats-Expected-Last-Subject-Sequence``). ``0`` names
+    none. The few bytes it adds are within the record overhead every row run keeps free (:func:`changed_row_runs`).
+
+    :param body: a stored body naming no previous record yet
+    :ptype body: bytes
+    :param prev: the previous record's sequence, ``0`` for none
+    :ptype prev: int
+    :return: the body naming it
+    :rtype: bytes
+    :raises ValueError: when ``prev`` is negative, or ``body`` is not a JSON object or names one already
+    """
+    if prev < 0:
+        raise ValueError(f"a record's previous record is a log sequence, or 0 for none: got {prev}")
+    if not body.endswith(b"}") or stored_prev(body) is not None:
+        raise ValueError("a body names its key's previous record once, as it is appended")
+    return body[:-1] + _PREV_FIELD + str(prev).encode() + b"}"
+
+
+def stored_prev(raw: bytes) -> int | None:
+    """the sequence of its key's previous record a stored body names (:func:`epoch_body_naming_prev`), read off its
+    last bytes without parsing the body again; ``None`` when it names none (a writer built before it).
+
+    Why the tail: the field is only ever added last, so a reader walking a night of records does not parse each body
+    twice. A body that names none ends with another field: a JSON string's quote inside a value is escaped, and a
+    nested object's own close is followed by the body's, so no other bytes end as ``,"prev":<digits>}``.
+
+    :param raw: the stored body
+    :ptype raw: bytes
+    :return: the sequence, or ``None``
+    :rtype: int | None
+    """
+    tail = raw[-_PREV_TAIL_BYTES:]
+    at = tail.rfind(_PREV_FIELD)
+    if at < 0 or not tail.endswith(b"}"):
+        return None
+    digits = tail[at + len(_PREV_FIELD) : -1]
+    return int(digits) if digits.isdigit() else None
 
 
 def read_epoch_change_body(raw: bytes, table_name: str, token: str) -> EpochChange:

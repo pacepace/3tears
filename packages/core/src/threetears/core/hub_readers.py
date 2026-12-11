@@ -12,6 +12,8 @@ the VERIFIED token, never from the body.
 
 - :class:`TolerantOwedFileWrittenRequest` reads :class:`threetears.nats.owed_file_requests.OwedFileWrittenRequest`.
 - :class:`TolerantCacheIndexMovedRequest` reads :class:`threetears.nats.cache_index_requests.CacheIndexMovedRequest`.
+- :class:`TolerantListedRecordsRemoveRequest` reads
+  :class:`threetears.nats.listed_record_requests.ListedRecordsRemoveRequest`.
 
 Each IS the contract's model (a subclass), so a hub annotating the request with the contract's type keeps it.
 """
@@ -20,11 +22,12 @@ from __future__ import annotations
 
 from pydantic import ConfigDict
 from threetears.nats.cache_index_requests import CacheIndexMovedRequest
+from threetears.nats.listed_record_requests import ListedRecordsRemoveRequest
 from threetears.nats.owed_file_requests import OwedFileWrittenRequest
 
 from threetears.core.wire import TolerantWireModel
 
-__all__ = ["TolerantCacheIndexMovedRequest", "TolerantOwedFileWrittenRequest"]
+__all__ = ["TolerantCacheIndexMovedRequest", "TolerantListedRecordsRemoveRequest", "TolerantOwedFileWrittenRequest"]
 
 
 class TolerantOwedFileWrittenRequest(OwedFileWrittenRequest, TolerantWireModel):
@@ -41,6 +44,16 @@ class TolerantCacheIndexMovedRequest(CacheIndexMovedRequest, TolerantWireModel):
 
     The fields and bounds are :class:`CacheIndexMovedRequest`'s; a pod on a release before ``report_set`` and
     ``report`` reads as the global index.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+
+class TolerantListedRecordsRemoveRequest(ListedRecordsRemoveRequest, TolerantWireModel):
+    """the hub's reader of a tool pod's ask to remove the change log's records its durable list holds: a newer pod's
+    added field is ignored.
+
+    The fields and bounds are :class:`ListedRecordsRemoveRequest`'s.
     """
 
     model_config = ConfigDict(extra="ignore")

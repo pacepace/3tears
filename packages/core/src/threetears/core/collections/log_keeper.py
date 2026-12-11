@@ -92,6 +92,12 @@ its source to raise the log's ``max_bytes`` to the bound the source declares (ne
 rollups (``EpochGenerationSource.raise_bound(rollups=True)``). Never before the anchor, so a log with rollups on always
 holds one.
 
+**How far the log aged out, published** (plan 2 T7b, the owner's ruling). A listed table's records are appended
+kept (``Nats-TTL: never``) until its durable list holds them, so a kept record can hold the log's front while the
+records after it age out. At each mark the owner publishes N, the oldest record the log holds that is not kept, less
+one (``EpochGenerationSource.publish_aged_out_through``), and every reader judges age by it
+(``ChangeLogState.held_from``). Nothing is read on a log that keeps no records.
+
 **The fill, on the keeper's timer.** At each mark the owner calls its source's ``observe_change_log_fill``: one
 ``STREAM.INFO`` every 30 s sets ``threetears_epoch_changes_fill_ratio`` and its WARNING at 75 %, with no Prometheus
 scrape needed.
@@ -425,6 +431,21 @@ class _ChangeLogKeeping(Protocol):
 
         :return: bytes held over ``max_bytes``; ``None`` when absent, unbounded or unreadable
         :rtype: float | None
+        """
+        ...
+
+
+@runtime_checkable
+class _AgedOutPublishing(Protocol):
+    """a log source that publishes how far the log has aged out (:class:`threetears.epoch.EpochGenerationSource`): one
+    built before it publishes none, and every reader judges age by the log's front, as before."""
+
+    async def publish_aged_out_through(self) -> int | None:
+        """publish N where it moved; nothing on a log that keeps no records.
+
+        :return: N as published, or None
+        :rtype: int | None
+        :raises GenerationUnavailableError: when the log cannot be read or updated
         """
         ...
 
@@ -1012,6 +1033,10 @@ class LogKeeper:
         await self.keep_window_marks(state)
         if self._keeps_log:
             await self._publish_floor(state)
+            if isinstance(self._log, _AgedOutPublishing):
+                # WHY (the owner's ruling): a kept record holds the log's front, so readers judge age by the
+                # number published here (ChangeLogState.held_from). Nothing read on a log that keeps no records
+                await self._log.publish_aged_out_through()
             # WHY here: the fill gauge and its 75 % WARNING were set only when Prometheus scraped the hub; on the mark's
             # timer they need no scrape.
             # One STREAM.INFO a mark (30 s), the observation's own read

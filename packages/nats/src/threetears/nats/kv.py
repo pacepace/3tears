@@ -45,6 +45,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import aclosing
 from datetime import datetime, timedelta
+from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
 from uuid import uuid7
@@ -80,6 +81,7 @@ from threetears.nats._stream_listing import stream_subjects
 from threetears.nats._kv_markers import KV_OPERATION_HEADER, is_kv_removal
 from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.errors import (
+    ChangeLogKeyMovedError,
     ChangeLogUpdateRefusedError,
     KvBucketNotFoundError,
     KvConfigMismatch,
@@ -97,14 +99,18 @@ from threetears.nats.errors import (
 from threetears.nats import kv_watch
 from threetears.nats.capabilities import ChangeLogBinder, KvPublisher, TypedSubscriber
 from threetears.nats.change_log import (
+    CHANGE_LOG_AGED_OUT_THROUGH_METADATA,
     CHANGE_LOG_CLEANUP_FLOOR_METADATA,
     CHANGE_LOG_CONTINUES_METADATA,
     CHANGE_LOG_RESTORING_METADATA,
     CHANGE_LOG_COVERED_FROM_METADATA,
     CHANGE_LOG_INCARNATION_METADATA,
+    KEPT_RECORD_TTL,
     ChangeLogEntry,
     ChangeLogState,
+    aged_out_through_metadata,
     cleanup_floor_metadata,
+    published_aged_out_through,
     published_cleanup_floor,
 )
 from threetears.nats.kv_watch import DEFAULT_KEY_WATCH_HEARTBEAT, DEFAULT_KEY_WATCH_RETRY, KvKeyUpdate
@@ -4240,6 +4246,9 @@ class NatsClientLike(KvDeclaring, KvPublisher, TypedSubscriber, JetStreamPublish
 # The change log: a KV-shaped stream every key of which keeps its whole history
 # ---------------------------------------------------------------------------
 
+#: the header a per-message lifetime rides in (ADR-43); a change log's kept record carries ``never`` in it
+_MSG_TTL_HEADER: Final = "Nats-TTL"
+
 #: how long the broker remembers a published ``Nats-Msg-Id``, so a publish retried inside it records once
 _CHANGE_LOG_DEDUP_WINDOW_SECONDS: Final = 120.0
 
@@ -4525,6 +4534,10 @@ class NatsChangeLog:
             restoring=str(restoring) if restoring else None,
             cleanup_floor=published_cleanup_floor(metadata.get(CHANGE_LOG_CLEANUP_FLOOR_METADATA), str(incarnation)),
             open_to_writers=f"$KV.{self._bucket}.>" in (info.config.subjects or []),
+            keeps_records=bool(getattr(info.config, "allow_msg_ttl", False)),
+            aged_out_through=published_aged_out_through(
+                metadata.get(CHANGE_LOG_AGED_OUT_THROUGH_METADATA), str(incarnation)
+            ),
         )
 
     async def label_restored(self, *, continues: tuple[str, int | None]) -> ChangeLogState:
@@ -4570,6 +4583,26 @@ class NatsChangeLog:
 
         return await self._relabel(published, "labelled with its cleanup floor")
 
+    async def label_aged_out_through(self, through: int) -> ChangeLogState:
+        """publish how far the log has aged out, N, in its metadata for its current incarnation
+        (:data:`~threetears.nats.change_log.CHANGE_LOG_AGED_OUT_THROUGH_METADATA`): what every reader judges age by once a
+        kept record holds the log's front (:attr:`~threetears.nats.change_log.ChangeLogState.held_from`). Only the log's
+        owner calls it, and only when N moved.
+
+        :param through: N
+        :ptype through: int
+        :return: what it holds after
+        :rtype: ChangeLogState
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the stream cannot be read or updated
+        """
+
+        def published(metadata: dict[str, str], incarnation: str) -> dict[str, str]:
+            """the metadata publishing N for the log's incarnation."""
+            return {**metadata, CHANGE_LOG_AGED_OUT_THROUGH_METADATA: aged_out_through_metadata(through, incarnation)}
+
+        return await self._relabel(published, "labelled with how far it has aged out")
+
     async def _relabel(self, change: Callable[[dict[str, str], str], dict[str, str]], what: str) -> ChangeLogState:
         """rewrite the stream's metadata through ``change`` (given it and the log's incarnation), and say what it holds.
 
@@ -4603,8 +4636,22 @@ class NatsChangeLog:
             raise KvBucketNotFoundError(f"change log {self._stream} vanished as it was {what}", bucket=self._bucket)
         return state
 
-    async def append(self, key: str, value: bytes, *, msg_id: str, supersedes: bool = False) -> int:
+    async def append(
+        self,
+        key: str,
+        value: bytes,
+        *,
+        msg_id: str,
+        supersedes: bool = False,
+        keep: bool = False,
+        expected_last: int | None = None,
+    ) -> int:
         """append one record under ``key``, and say the sequence the stream gave it.
+
+        With ``keep`` the publish carries ``Nats-TTL: never`` (:data:`~threetears.nats.change_log.KEPT_RECORD_TTL`): the
+        record never expires by age, and stays until the log's owner removes it (:meth:`remove_through`). A stream
+        without ``allow_msg_ttl`` refuses such a publish (``per-message TTL is disabled``, error 10166, nats-server
+        2.12.6), so a writer keeps a record only on a log whose state says it keeps records.
 
         With ``supersedes`` the publish carries ``Nats-Rollup: sub``: the server stores this record, then drops
         every older record under ``key`` (and no other key's). It stores first and purges after
@@ -4621,11 +4668,20 @@ class NatsChangeLog:
         :param supersedes: whether this record replaces every older record under ``key``; only the log's
             owner permits it (:meth:`raise_bound` with ``rollups``)
         :ptype supersedes: bool
+        :param keep: whether the record never expires by age (the log's owner turns this on: :meth:`raise_bound`
+            with ``keep_records``)
+        :ptype keep: bool
+        :param expected_last: the sequence of the key's last record the log must hold for the append to land (``0``:
+            none), sent as ``Nats-Expected-Last-Subject-Sequence``; the server compares it against the key's subject
+            alone and stores nothing when it differs. ``None`` sends no expectation (as before)
+        :ptype expected_last: int | None
         :return: the record's sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the broker holds no such stream; nothing is created
         :raises KvFullError: when the log is at its bound
         :raises KvRollupRefusedError: when ``supersedes`` and the log does not permit rollups; nothing is recorded
+        :raises ChangeLogKeyMovedError: when ``expected_last`` is not the key's last record (error 10071); nothing is
+            recorded
         :raises KvValueTooLargeError: when the record is over the broker's ``max_payload`` (refused client-side, before
             anything leaves the process: its size and the advertised limit on the error) or the stream's
             ``max_msg_size``; nothing is recorded
@@ -4635,6 +4691,10 @@ class NatsChangeLog:
         headers = {"Nats-Msg-Id": msg_id}
         if supersedes:
             headers[Header.ROLLUP] = "sub"
+        if keep:
+            headers[_MSG_TTL_HEADER] = KEPT_RECORD_TTL
+        if expected_last is not None:
+            headers[Header.EXPECTED_LAST_SUBJECT_SEQUENCE] = str(expected_last)
         try:
             ack = await publish_bounded(
                 js,
@@ -4666,6 +4726,12 @@ class NatsChangeLog:
                 )
                 rollup_refused.server_error_code = api_err_code(exc)
                 raise rollup_refused from exc
+            if expected_last is not None and api_err_code(exc) in _JS_ERR_WRONG_LAST_SEQUENCE:
+                raise ChangeLogKeyMovedError(
+                    f"change log {self._stream} refused an append naming {key}'s last record {expected_last}: {exc}",
+                    bucket=self._bucket,
+                    key=key,
+                ) from exc
             refusal = _refusal_for_its_room_or_size(exc)
             if refusal is not None:
                 raise refusal(f"change log {self._stream} refused an append: {exc}", bucket=self._bucket) from exc
@@ -4676,8 +4742,13 @@ class NatsChangeLog:
             raise KvError(f"change log {self._stream} append failed: {exc}") from exc
         return int(ack.seq)
 
-    async def raise_bound(self, max_bytes: int, *, rollups: bool) -> dict[str, tuple[Any, Any]]:
-        """the owner's in-place update of a live log: raise its bound to ``max_bytes``, and permit rollups.
+    async def raise_bound(
+        self, max_bytes: int, *, rollups: bool, keep_records: bool = False
+    ) -> dict[str, tuple[Any, Any]]:
+        """the owner's in-place update of a live log: raise its bound to ``max_bytes``, permit rollups, and with
+        ``keep_records`` permit kept records (``allow_msg_ttl``, which NATS never turns off again: a stream update that
+        clears it is refused). Turning it on at a shared site is a change to that site, agreed site by site (owner,
+        the owner's ruling), so the hub passes it only where its configuration says so.
 
         Raises the stream's ``max_bytes`` when the live bound is lower, and never lowers it (an unbounded log is
         left unbounded). With ``rollups`` turns ``allow_rollup_hdrs`` on, which JetStream accepts on a live stream;
@@ -4689,6 +4760,8 @@ class NatsChangeLog:
         :ptype max_bytes: int
         :param rollups: whether to permit ``supersedes`` appends (:meth:`append`)
         :ptype rollups: bool
+        :param keep_records: whether to permit kept appends (:meth:`append` with ``keep``)
+        :ptype keep_records: bool
         :return: each setting changed, as ``{field: (before, after)}``; empty when nothing changed
         :rtype: dict[str, tuple[Any, Any]]
         :raises KvBucketNotFoundError: when the broker holds no such stream
@@ -4706,6 +4779,8 @@ class NatsChangeLog:
             changes["max_bytes"] = (live_bound, max_bytes)
         if rollups and not held.allow_rollup_hdrs:
             changes["allow_rollup_hdrs"] = (bool(held.allow_rollup_hdrs), True)
+        if keep_records and not getattr(held, "allow_msg_ttl", False):
+            changes["allow_msg_ttl"] = (False, True)
         if not changes:
             return changes
         updated = dataclasses.replace(held, **{field: after for field, (_before, after) in changes.items()})
@@ -4765,10 +4840,12 @@ class NatsChangeLog:
         """
         subject = str(raw.subject)
         prefix = f"$KV.{self._bucket}."
+        headers = getattr(raw, "headers", None) or {}
         return ChangeLogEntry(
             seq=int(raw.seq),
             key=subject[len(prefix) :] if subject.startswith(prefix) else subject,
             value=raw.data or b"",
+            kept=headers.get(_MSG_TTL_HEADER) == KEPT_RECORD_TTL,
         )
 
     async def last(self, key: str) -> ChangeLogEntry | None:
@@ -4805,6 +4882,105 @@ class NatsChangeLog:
         """
         js = self._client.jetstream_context()
         return await self._read(lambda: js.get_msg(self._stream, seq=seq), "record by sequence")
+
+    async def oldest_unkept(self, seq: int) -> tuple[int | None, int]:
+        """the oldest record at or after ``seq`` that was not appended kept, and how many records were read to find
+        it: what the log's owner says the log has aged out through from (the sequence before it).
+
+        Reads by sequence (a message get naming the next record of any key from a sequence on), so only the log's owner
+        calls it, as :meth:`at`. Each read past a kept record moves one record on: the cost is the kept records between
+        ``seq`` and the answer, plus one. The keeper starts at the number it last published, so a kept record is read
+        past once as the log ages past it, never again.
+
+        :param seq: the sequence to look from
+        :ptype seq: int
+        :return: the record's sequence (``None`` when every record from ``seq`` on is kept, or none is held), and the
+            records read
+        :rtype: tuple[int | None, int]
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the log cannot be read
+        """
+        js = self._client.jetstream_context()
+        every_key = f"$KV.{self._bucket}.>"
+        reads = 0
+        at = seq
+        while True:
+            reads += 1
+            try:
+                raw = await self._call(
+                    partial(js.get_msg, self._stream, seq=at, subject=every_key, next=True), "change log next record"
+                )
+            except NatsNotFoundError:
+                # NOSILENT: no record from ``at`` on, or no stream: told apart by asking for the stream
+                if await self.state() is None:
+                    raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket) from None
+                return None, reads
+            except _BOUNDED_CALL_FAILURES as exc:
+                raise KvError(f"change log {self._stream} next record from {at} failed: {exc}") from exc
+            headers = raw.headers or {}
+            if headers.get(_MSG_TTL_HEADER) != KEPT_RECORD_TTL:
+                return int(raw.seq), reads
+            at = int(raw.seq) + 1
+
+    async def newest_gone(self, start: int, head: int) -> tuple[int | None, int]:
+        """the newest sequence from ``start`` to ``head`` the log no longer holds (aged out, or removed once listed),
+        read back from ``head``, and how many records were read to find it: what a writer names as its key's previous
+        record where :meth:`oldest_unkept` found no unkept record from ``start`` on (the owner's ruling 2026-12-11
+        19:58Z: the writer finds where the log let go itself; no marker record, no clock).
+
+        Reads by sequence (:meth:`at`, one message get a sequence), so only the log's owner calls it, as
+        :meth:`oldest_unkept`. Key of the read: the log's sequence, from ``head`` down. Bound: called where every record
+        held from ``start`` on is kept, so it reads the kept records appended since the last record that left the log,
+        plus one: a burst's commits, never the log's length.
+
+        :param start: the first sequence that may answer
+        :ptype start: int
+        :param head: the log's head, where the read starts
+        :ptype head: int
+        :return: the sequence (``None`` when the log holds every one from ``start`` to ``head``), and the records read
+        :rtype: tuple[int | None, int]
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvReadRefusedError: when this connection's grant does not name the message get
+        :raises KvError: when the log cannot be read
+        """
+        gone: int | None = None
+        reads = 0
+        at = head
+        while gone is None and at >= max(start, 1):
+            reads += 1
+            if await self.at(at) is None:
+                gone = at
+            at -= 1
+        return gone, reads
+
+    async def remove_through(self, key: str, seq: int) -> None:
+        """remove every record under ``key`` up to and including ``seq``: one purge of the key's subject below
+        ``seq + 1``. The log denies deleting one message (``deny_delete``, which a stream update cannot cancel:
+        nats-server 2.12.6 answers 10052), so a key's records are removed by subject, never by sequence alone.
+
+        Only the log's owner calls it, for the records the durable list of delta files holds and the log has aged past
+        (:meth:`threetears.epoch.EpochGenerationSource.remove_listed`): no pod is granted a purge of the shared log.
+
+        :param key: the key
+        :ptype key: str
+        :param seq: the newest sequence to remove
+        :ptype seq: int
+        :return: None
+        :rtype: None
+        :raises KvBucketNotFoundError: when the broker holds no such stream
+        :raises KvError: when the purge failed
+        """
+        js = self._client.jetstream_context()
+        try:
+            await self._call(
+                partial(js.purge_stream, self._stream, subject=self._subject(key), seq=seq + 1), "change log purge"
+            )
+        except NatsNotFoundError:
+            raise KvBucketNotFoundError(f"change log {self._stream} is absent", bucket=self._bucket) from None
+        except APIError as exc:
+            raise KvError(f"change log {self._stream} purge of {key} through {seq} was refused: {exc}") from exc
+        except _BOUNDED_CALL_FAILURES as exc:
+            raise KvError(f"change log {self._stream} purge of {key} through {seq} failed: {exc}") from exc
 
     async def next_after(self, key: str, seq: int) -> ChangeLogEntry | None:
         """the first record under ``key`` after ``seq``, or ``None`` when the log holds none.
