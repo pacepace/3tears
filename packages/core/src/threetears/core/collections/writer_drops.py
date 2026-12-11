@@ -323,9 +323,16 @@ class WriterCopy:
 
 @dataclass(frozen=True, slots=True)
 class DropCounts:
-    """what naming one load's drops cost, counted (never timed). The built-in decision's as said below; a product's
-    decision (:class:`WriterDecision`) counts its own the same way: its group reads as the held reads, its read-back
-    of let-go units as the unit reads, :meth:`Deciding.overlay`'s counts as the noted and removed.
+    """what naming one load's drops cost: counted, and timed in two numbers, the job's wait for a worker and the job's
+    own time. The built-in decision's counts as said below; a product's decision (:class:`WriterDecision`) counts its
+    own the same way: its group reads as the held reads, its read-back of let-go units as the unit reads,
+    :meth:`Deciding.overlay`'s counts as the noted and removed. The two times are :meth:`WriterDrops.name`'s, whatever
+    the decision (a decision's job leaves them 0).
+
+    WHY timed (reports' dev replay, 2026-12-11, the pods' own logs): counted only, nothing said that a forecast update's
+    naming waited 5-34 s for one of the pod's two shared workers, behind reader answers, report-data builds and file
+    rewrites (up to ~9 s each), while the job itself was ~0.12 s a 1,000 rows: 179 s of a 189 s opening load. The
+    writer then got a pool of its own (reports ``ComputeWorkers.writer_pool``); these say whether it waits.
 
     :ivar groups: the groups the load writes
     :ivar held_rows_read: the copy's held-units rows read, by the groups as key prefixes
@@ -338,6 +345,8 @@ class DropCounts:
         (:meth:`WriterDrops.removed`, :meth:`WriterDrops.name`'s ``replaces``), filtered from the rows already read,
         never a read of their own
     :ivar units_named: the units named as drops
+    :ivar waited_seconds: the seconds the naming's job waited for a worker of its pool (``JobResult.waited_seconds``)
+    :ivar job_seconds: the seconds the job took in its worker (``JobResult.cost.wall_seconds``)
     """
 
     groups: int = 0
@@ -348,6 +357,9 @@ class DropCounts:
     noted_units: int = 0
     removed_units: int = 0
     units_named: int = 0
+    # timed, never compared: two namings of the same work are equal counts whatever the host's clock said
+    waited_seconds: float = field(default=0.0, compare=False)
+    job_seconds: float = field(default=0.0, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,8 +517,10 @@ class WriterDrops:
     :param schema: the table's schema: it declares its state scope, and its rule (``delta_keep_units``) unless a
         decision is handed
     :ptype schema: TableSchema
-    :param pool: the pod's worker pool (``ComputeWorkers.pool``), over the copy's store: its store's bound
-        (``SharedArrowPool.max_bytes``) bounds what a decision's result may grow to
+    :param pool: a worker pool over the copy's store: its store's bound (``SharedArrowPool.max_bytes``) bounds what a
+        decision's result may grow to. Give the writer a pool of its own (reports: one worker,
+        ``ComputeWorkers.writer_pool``), never one shared with readers and file builds: a load awaits each naming, so
+        a wait for a shared worker is the load's (:class:`DropCounts`' why: 5-34 s an update)
     :ptype pool: SharedArrowPool
     :param head: the change log's head for the table, read from NATS (the writer's generation source): read once, the
         takeover head
@@ -769,7 +783,7 @@ class WriterDrops:
             drops=drops,
             units=remembered.get(_UNITS) if decision.job is _keep_newest_units else None,
             scopes=frozenset(answer.scopes),
-            counts=answer.counts,
+            counts=replace(answer.counts, waited_seconds=done.waited_seconds, job_seconds=done.cost.wall_seconds),
             remembered=remembered,
         )
 

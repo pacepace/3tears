@@ -5458,11 +5458,17 @@ class JobResult:
         letting them go): CPU and wall seconds and the peak memory it reached
         (:class:`~threetears.core.process_workers.JobCost`). A job that raises carries it on its error
         (:func:`~threetears.core.process_workers.job_cost`)
+    :ivar waited_seconds: the seconds the job waited for a worker of its own (its turn, :class:`_Turns`), from its ask
+        to the turn given, measured in the calling process; 0 when a worker was free at once. WHY (reports' dev replay,
+        2026-12-11): the writer's naming of its drops, about 0.12 s of work a 1,000 rows, waited 5-34 s an update
+        behind reader answers, report-data builds and file rewrites on the pod's two shared workers (179 s of a 189 s
+        opening load), and no number said so: :attr:`cost` is the worker's side alone
     """
 
     value: Any
     segment: MappedSegment | None
     cost: JobCost
+    waited_seconds: float = 0.0
 
 
 def private_bytes() -> int:
@@ -6599,6 +6605,8 @@ class SharedArrowPool:
             # back once given
             # the kind as the job is submitted: this coroutine runs in its caller's task, so the caller's context
             # (job_kind's block, or the task it started inside one) is read here, before any thread hop
+            # the wait for a turn, timed (JobResult.waited_seconds): two clock reads a job, no timer
+            asked = time.monotonic()
             turn = self._turns.ask(reader, _JOB_KIND.get())
             try:
                 await asyncio.wrap_future(turn.future)
@@ -6606,6 +6614,7 @@ class SharedArrowPool:
                 if not self._turns.withdraw(turn):
                     self._turns.give_back()
                 raise
+            waited = time.monotonic() - asked
             # leased, reserved and submitted on a thread: a lease waits on a sweep, and a job with no usable worker at
             # all waits there for a start. A caller that stops waiting meanwhile leaves the thread to finish; what it
             # took is let go then, and the turn given back when the job is done (:meth:`_submit`)
@@ -6680,7 +6689,7 @@ class SharedArrowPool:
                         claiming.add_done_callback(_close_claimed)
                         raise
                 claimed = True
-                return JobResult(value=value, segment=segment, cost=cost)
+                return JobResult(value=value, segment=segment, cost=cost, waited_seconds=waited)
             finally:
                 if not claimed:
                     await _abandoned(run, future)

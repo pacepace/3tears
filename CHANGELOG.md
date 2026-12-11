@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pool job's wait for a worker, and a writer's drops naming, timed
+
+**Added** (reports' dev replay 2026-12-11: a forecast update's naming of its drops waited 5-34 s for one of the pod's
+two shared workers, 179 s of a 189 s opening load, for ~0.12 s of work a 1,000 rows, and no number said so).
+`shared_arrow.JobResult.waited_seconds`: the seconds a `SharedArrowPool.run` job waited for its turn at a worker
+(two clock reads a job; 0 when a worker was free). `writer_drops.DropCounts.waited_seconds` and `job_seconds`: a
+naming's wait for a worker and its job's seconds there (`JobCost.wall_seconds`), set by `WriterDrops.name`; both are
+left out of `DropCounts` equality, so equal work compares equal. `WriterDrops`' `pool` should be a pool of the
+writer's own (reports gives it one worker), never one shared with readers. **Consumers:** reports reads the two
+times into its load's cost line; nothing else changes.
+
 ### core: a lost log's recovery of a table with a reset left on the volume completes, by key
 
 **Fixed** (cobalt dev 2026-12-11: after a data reset, twelve reports tables owed a `log_lost` recovery failed every

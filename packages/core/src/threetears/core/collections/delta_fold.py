@@ -6697,8 +6697,8 @@ def recovery_reach_job(
         for batch in by_key.combine_chunks().to_batches(max_chunksize=max(page, 1)):
             writer.write_batch(batch)
     # the reset's clear first among the prefixes the recovery delta clears (never read: _recovery_delta skips it)
-    said = ((),) if whole is not None else ()
-    return (*said, *(tuple(prefix.items()) for prefix, _ in reads)), int(by_key.num_rows)
+    clear: tuple[tuple[()], ...] = ((),) if whole is not None else ()
+    return (*clear, *(tuple(prefix.items()) for prefix, _ in reads)), int(by_key.num_rows)
 
 
 def _reach_columns(path: Path, read: Sequence[str], delta_scope: str | None, types: Mapping[str, Any]) -> Any:
