@@ -1830,6 +1830,20 @@ async def test_a_web_check_citing_a_reference_with_the_sentence_it_points_back_t
     assert (record.subject_words, record.value_words) == ("the pamphlet", "that first printing")
 
 
+async def test_a_web_id_written_in_its_brackets_as_the_window_shows_it_is_that_id_with_no_repair() -> None:
+    """Each window's sentences are shown under their ids in square brackets; a verdict copying that form names the
+    id."""
+    text = "The Lantern Almanac is a pamphlet. It was first printed in 1921."
+    page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=text)
+    judge = _FakeWebJudge(script={"claim_web_verdict": [_verdict(ids=["[W1.2]", " [W1.1] "])]})
+
+    _, trace = await _cell(judge, _FakeWebSearch(pages=(page,)))
+
+    assert "claim_web_repair" not in judge.asked
+    (record,) = trace.claim_grades[_CRITERION].web
+    assert record.ids == ("W1.1", "W1.2")
+
+
 #: A decisive record by ids, every field a check stores.
 _BY_IDS: dict[str, Any] = {
     **_RECORD.model_dump(),
