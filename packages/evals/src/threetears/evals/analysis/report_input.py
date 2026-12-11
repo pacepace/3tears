@@ -629,7 +629,16 @@ class Judged(_Part):
     lost: dict[str, int] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
-        description="On a claim reading: the cells its criterion lost, by arm, where any did.",
+        description="On a claim reading: the cells it lost, by arm, where any did: its criterion's, and on a "
+        "groundedness reading (the grounded and unresolved shares) its ground step's alone too, which its mean leaves "
+        "out, so it is a share over fewer cells than were graded.",
+    )
+    resolved: dict[str, Number] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a grounded share: the bracket's upper end, by arm, where it differs from the arm's mean (the "
+        "lower end, which leads): the same share with the claims the grader's reply could not place left out rather "
+        "than counted as not grounded. Detail beside the mean, never a figure in its own right.",
     )
     pending: dict[str, int] = Field(
         default_factory=dict,

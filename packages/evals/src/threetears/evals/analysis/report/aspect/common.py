@@ -12,7 +12,7 @@ from types import MappingProxyType
 from typing import Protocol
 
 from threetears.evals.analysis.arms import arm_names, multi_rig_variants, short_digest
-from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, JudgedArm
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT, is_money
@@ -198,6 +198,47 @@ def _readings_table(name: str, title: str, rows: list[dict[str, CellValue]]) -> 
         order="as the bundle lists them",
         total_rows=len(rows),
     )
+
+
+#: What the bracket's upper end on a grounded share is said as, after the share: the share of the claims the grader's
+#: reply placed (every claim but the unresolved ones) that it reads grounded.
+PLACED_CLAIMS = "of placed claims"
+
+#: Said once in the methods' fold where a figure carries a grounded share's bracket (:func:`_placed_text`).
+BRACKET_NOTE = (
+    "A grounded share counts a claim the grader's reply could not place as not grounded, so it is a lower bound, and "
+    "it leads; where some were left so, the share of placed claims after it leaves them out, the upper bound."
+)
+
+
+def _claim_arms(bundle: AnalysisContextBundle) -> dict[tuple[str, str, str], JudgedArm]:
+    """Each claim reading's arms, by ``(reading, variant_key, apparatus_class_id)``: what a row reads a grounded
+    share's bracket and a reading's lost cells off."""
+    return {
+        (measure.name, held.variant_key, held.apparatus_class_id): held
+        for measure in bundle.judged_measures
+        if measure.instrument is not None
+        for held in measure.arms
+    }
+
+
+def _placed_text(
+    held: JudgedArm | None,
+    ruler: MeasureRuler,
+    forms: PageForms,
+    places: ContrastPlaces | None = None,
+    *,
+    measure: str,
+    kind: str | None,
+) -> str:
+    """A grounded share's bracket, its upper end as detail after the arm's figure (``; 92% of placed claims``): the
+    share with the claims the grader's reply could not place left out rather than counted as not grounded. The figure
+    before it leads, the lower bound; nothing where the arm carries no bracket (no claim left unresolved moves it) and
+    on any other reading."""
+    if held is None or held.resolved_mean is None:
+        return ""
+    level = forms.ruled_level(ruler, held.resolved_mean, places, measure=measure, kind=kind, role="share")
+    return f"; {_unit_on(level.text, ruler)} {PLACED_CLAIMS}"
 
 
 def _note(text: str, source: DisclosureSource = "comparisons") -> DisclosureBlock:

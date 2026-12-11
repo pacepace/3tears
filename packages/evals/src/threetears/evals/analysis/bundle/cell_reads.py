@@ -7,6 +7,7 @@ The populations the bars, comparisons and decision surface share — results the
 
 from __future__ import annotations
 
+import math
 import random
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -205,7 +206,9 @@ def judged_measures(
 
     **A claim reading** (a row carrying an ``instrument``) is described as its criterion's reading
     (:func:`~threetears.evals.kernel.claims.readings.describe_judged_reading`), a rate or a share and never a level on
-    a rubric scale. Only the three that rank are summarised here; the diagnostics stay in the projection. Each arm
+    a rubric scale. Only the ones that rank are summarised here; the diagnostics stay in the projection, but for the
+    grounded share's bracket: an arm's grounded share carries the mean of its grounded share of resolved claims over
+    the same cells (``resolved_mean``) where the two differ. Each arm
     counts the cells its criterion lost, the cells still pending and the cells its candidate said nothing in apart from
     its mean, a pending or silent cell as no loss, the cells whose web check skipped a claim past its budget, and those
     a re-grade from what was stored left a claim unchecked in, with no stored check to read. The
@@ -301,6 +304,9 @@ def judged_measures(
                     n_web_lost=0 if criterion is None else _web_lost_cells(results_by_cell[key], criterion),
                     n_web_replayed=(0 if criterion is None else _web_replayed_cells(results_by_cell[key], criterion)),
                     mean=sum(values) / len(values) if values else None,
+                    resolved_mean=(
+                        None if criterion is None else _resolved_mean(dimension, criterion, valued, scored, key, values)
+                    ),
                     sem=clustered_standard_error(values, value_cases) if values else None,
                     case_means=small_sample_case_means(values, value_cases),
                     evidence_tier=(
@@ -338,6 +344,32 @@ def judged_measures(
             )
         )
     return measures
+
+
+def _resolved_mean(
+    dimension: str,
+    criterion: str,
+    valued: Sequence[ScoreRecord],
+    scored: Mapping[str, Mapping[CellKey, list[ScoreRecord]]],
+    key: CellKey,
+    values: Sequence[float],
+) -> float | None:
+    """On a grounded share, the bracket's upper end: the mean of the criterion's grounded share of resolved claims
+    over the cells the arm's grounded share counted, each claim the grader's reply could not place left out rather than
+    counted as not grounded. None on any other reading, and where it reads as the grounded share does, so a campaign
+    with no claim left unresolved carries no bracket."""
+    if dimension != f"{criterion}_grounded_share" or not values:
+        return None
+    counted = {row.result_id for row in valued}
+    resolved = [
+        float(row.value)
+        for row in scored.get(f"{criterion}_grounded_share_resolved", {}).get(key, [])
+        if row.value is not None and row.result_id in counted
+    ]
+    if not resolved:
+        return None
+    upper = sum(resolved) / len(resolved)
+    return None if math.isclose(upper, sum(values) / len(values), abs_tol=1e-12) else upper
 
 
 def _check_met(dimension: str, criterion: str, checks: Mapping[str, ClaimCheckReading]) -> bool:
