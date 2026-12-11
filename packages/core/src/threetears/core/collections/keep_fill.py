@@ -30,6 +30,16 @@ ProcessWorkers`) as Arrow IPC stream bytes (plain data: one buffer, never a Pyth
 its distinct runs (:meth:`~threetears.core.collections.delta_keep.DeltaKeepRule.runs_of`), before the next page is read,
 so the fill never holds more than one page of rows. The state's runs (a few hundred to a few thousand) are decided in a
 worker (:meth:`~threetears.core.collections.delta_keep.DeltaKeepRule.decide`) and come back as the decisions to write.
+
+**The writer's frame, made in the worker too** (``fill_decisions(..., frame=)``). A product whose writer writes a
+frame of the rows (reports: its page writer's operations frame, an ``"up"`` a row) names a :data:`_FrameJob`: a module
+function, the rows in and the frame out, both Arrow. It runs in the worker that made the rows, before they are
+encoded, so the writer is handed the ready frame and only writes it: the decisions in :func:`decide_job`, the cover
+rows built and framed in one :func:`cover_job`. Nothing of either is made in the serving process. The function crosses
+to the worker as its name (bound in a ``functools.partial``, as a pool's job does), never as a pickled object; the
+rows and the frame cross as Arrow IPC stream bytes. With no frame job the writer is handed the rows themselves, as
+before. WHY: reports made the frame on a thread of its serving process, CPU work there (the owner's standing rule: CPU
+in a worker process, IO in a thread).
 """
 
 from __future__ import annotations
@@ -38,6 +48,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Final
 
 import pyarrow as pa
@@ -59,11 +70,16 @@ from threetears.core.keyset import keyset_scope_pages, keyset_scope_values
 from threetears.core.process_workers import ProcessWorkers
 from threetears.observe import get_logger
 
-#: the exported surface: what a product calls. The two worker jobs stay importable (the workers pickle the jobs by
+#: the exported surface: what a product calls. The three worker jobs stay importable (the workers pickle the jobs by
 #: name) but are not exported: no caller outside this module uses them.
 __all__ = ["FillReport", "fill_decisions"]
 
 log = get_logger(__name__)
+
+#: a product's frame of a record table's rows, made in the worker that made them (the module's "The writer's frame"):
+#: a module function, importable by name in a fresh process, called ``frame(table, rows)`` with the record table's
+#: name and its rows (``DECISION_SCHEMA`` or ``COVER_SCHEMA``); it answers the Arrow table the writer is handed
+_FrameJob = Callable[[str, pa.Table], pa.Table]
 
 #: what a decision the fill writes says decided it, before its fill run's id
 _DECIDED_BY: Final = "fill:"
@@ -101,16 +117,19 @@ async def fill_decisions(
     fill_id: str,
     page_size: int,
     workers: ProcessWorkers,
+    frame: _FrameJob | None = None,
 ) -> FillReport:
     """decide every run the states hold of ``table`` and write the decisions, then the cover rows, last.
 
     Hand-run only (the module docstring). Writes go through ``writer``, under the one write version the caller holds:
     each state's decisions as soon as that state is decided (``writer(rows, record.decisions)``), then every cover row
-    at once (``writer(rows, record.cover)``). A failure anywhere raises before the cover rows are written.
+    at once (``writer(rows, record.cover)``). A failure anywhere raises before the cover rows are written. With a
+    ``frame`` job the writer is handed each one's frame instead, made in the worker.
 
     :param l3: the L3 reader
     :ptype l3: Any
-    :param writer: appends Arrow rows to the named record table under the caller's write version
+    :param writer: appends Arrow rows (or ``frame``'s frame of them) to the named record table under the caller's
+        write version
     :ptype writer: Callable[[pyarrow.Table, str], Awaitable[None]]
     :param record: where the product keeps its record
     :ptype record: KeepRecord
@@ -126,6 +145,8 @@ async def fill_decisions(
     :ptype page_size: int
     :param workers: the worker processes the pages are reduced and the runs decided in
     :ptype workers: ProcessWorkers
+    :param frame: the writer's frame of the rows, made in the worker (:data:`_FrameJob`); None hands it the rows
+    :ptype frame: _FrameJob | None
     :return: what the fill did
     :rtype: FillReport
     :raises ValueError: when the table keeps no record, is not scoped by a text state column in its key, names no
@@ -151,17 +172,29 @@ async def fill_decisions(
     counts: list[int] = []
     for state in filled:
         state_rows, state_runs, state_kept = await _fill_state(
-            l3, writer, record, table, rule, types, state, decided_by=decided_by, page_size=page_size, workers=workers
+            l3,
+            writer,
+            record,
+            table,
+            rule,
+            types,
+            state,
+            decided_by=decided_by,
+            page_size=page_size,
+            workers=workers,
+            frame=frame,
         )
         rows_read += state_rows
         runs += state_runs
         kept += state_kept
         counts.append(state_runs)
     covered, written = ([*filled, EVERY_STATE_COVER], [*counts, 0]) if every else (list(filled), counts)
-    # the swap: written only now, after every decision of every state above has been written
-    await writer(
-        cover_rows(table.name, covered, rule_version=rule.version, fill_id=fill_id, decisions=written), record.cover
+    # the swap: written only now, after every decision of every state above has been written; built and framed in a
+    # worker (the module's "The writer's frame")
+    covers = await workers.run(
+        partial(cover_job, frame=frame), table.name, tuple(covered), rule.version, fill_id, tuple(written), record.cover
     )
+    await writer(from_ipc(covers), record.cover)
     report = FillReport(
         table=table.name,
         states=filled,
@@ -202,6 +235,7 @@ async def _fill_state(
     decided_by: str,
     page_size: int,
     workers: ProcessWorkers,
+    frame: _FrameJob | None,
 ) -> tuple[int, int, int]:
     """one state's runs read, decided and written.
 
@@ -225,6 +259,8 @@ async def _fill_state(
     :ptype page_size: int
     :param workers: the worker processes
     :ptype workers: ProcessWorkers
+    :param frame: the writer's frame job; None for the rows themselves
+    :ptype frame: _FrameJob | None
     :return: the rows read, the runs decided (the decisions written) and those kept
     :rtype: tuple[int, int, int]
     """
@@ -251,7 +287,9 @@ async def _fill_state(
         pieces.append(await workers.run(runs_job, rule, table.name, sent))
     if not pieces:
         return 0, 0, 0
-    answer, decided, kept = await workers.run(decide_job, rule, tuple(pieces), decided_by)
+    answer, decided, kept = await workers.run(
+        partial(decide_job, frame=frame), rule, tuple(pieces), decided_by, record.decisions
+    )
     await writer(from_ipc(answer), record.decisions)
     return rows_read, decided, kept
 
@@ -271,8 +309,16 @@ def runs_job(rule: type[DeltaKeepRule], table: str, page: bytes) -> bytes:
     return ipc_bytes(rule.runs_of(table, from_ipc(page)).select(RUN_SCHEMA.names).cast(RUN_SCHEMA))
 
 
-def decide_job(rule: type[DeltaKeepRule], pieces: tuple[bytes, ...], decided_by: str) -> tuple[bytes, int, int]:
-    """a worker's decision of one state's runs: its pages' runs joined and made distinct, decided by the rule, stamped.
+def decide_job(
+    rule: type[DeltaKeepRule],
+    pieces: tuple[bytes, ...],
+    decided_by: str,
+    name: str = "",
+    *,
+    frame: _FrameJob | None = None,
+) -> tuple[bytes, int, int]:
+    """a worker's decision of one state's runs: its pages' runs joined and made distinct, decided by the rule, stamped,
+    and framed for the writer when the product names a frame job.
 
     :param rule: the table's keep rule
     :ptype rule: type[DeltaKeepRule]
@@ -280,7 +326,12 @@ def decide_job(rule: type[DeltaKeepRule], pieces: tuple[bytes, ...], decided_by:
     :ptype pieces: tuple[bytes, ...]
     :param decided_by: what decided them (``fill:<fill_id>``)
     :ptype decided_by: str
-    :return: the decisions (``DECISION_SCHEMA``, Arrow IPC stream bytes), how many, and how many keep their run
+    :param name: the decisions table, as the frame job names it
+    :ptype name: str
+    :param frame: the writer's frame job (:data:`_FrameJob`); None for the decisions themselves
+    :ptype frame: _FrameJob | None
+    :return: the decisions (``DECISION_SCHEMA``, or the frame job's frame of them, Arrow IPC stream bytes), how
+        many, and how many keep their run
     :rtype: tuple[bytes, int, int]
     """
     joined = pa.concat_tables([from_ipc(piece) for piece in pieces])
@@ -288,7 +339,56 @@ def decide_job(rule: type[DeltaKeepRule], pieces: tuple[bytes, ...], decided_by:
     runs = distinct_keys(joined, RUN_SCHEMA.names).cast(RUN_SCHEMA)
     decisions = decision_rows(rule.decide(runs), rule_version=rule.version, decided_by=decided_by)
     kept = pc.sum(decisions.column("kept").cast(pa.int64())).as_py() or 0
-    return ipc_bytes(decisions), decisions.num_rows, int(kept)
+    return ipc_bytes(_framed(decisions, name, frame)), decisions.num_rows, int(kept)
+
+
+def cover_job(
+    table: str,
+    states: tuple[str, ...],
+    rule_version: int,
+    fill_id: str,
+    decisions: tuple[int, ...],
+    name: str,
+    *,
+    frame: _FrameJob | None = None,
+) -> bytes:
+    """a worker's cover rows (:func:`~threetears.core.collections.keep_record.cover_rows`), framed for the writer when
+    the product names a frame job.
+
+    :param table: the table the fill decided
+    :ptype table: str
+    :param states: the states covered, ``*`` among them when every state was
+    :ptype states: tuple[str, ...]
+    :param rule_version: the rule version the fill decided by
+    :ptype rule_version: int
+    :param fill_id: the fill run
+    :ptype fill_id: str
+    :param decisions: the decisions written for each state, in ``states``' order
+    :ptype decisions: tuple[int, ...]
+    :param name: the cover table, as the frame job names it
+    :ptype name: str
+    :param frame: the writer's frame job (:data:`_FrameJob`); None for the cover rows themselves
+    :ptype frame: _FrameJob | None
+    :return: the cover rows (``COVER_SCHEMA``, or the frame job's frame of them), Arrow IPC stream bytes
+    :rtype: bytes
+    """
+    rows = cover_rows(table, list(states), rule_version=rule_version, fill_id=fill_id, decisions=list(decisions))
+    return ipc_bytes(_framed(rows, name, frame))
+
+
+def _framed(rows: pa.Table, name: str, frame: _FrameJob | None) -> pa.Table:
+    """the rows the writer is handed: the frame job's frame of them, or the rows themselves when there is none.
+
+    :param rows: a record table's rows
+    :ptype rows: pyarrow.Table
+    :param name: the record table
+    :ptype name: str
+    :param frame: the frame job; None for none
+    :ptype frame: _FrameJob | None
+    :return: what the writer writes
+    :rtype: pyarrow.Table
+    """
+    return rows if frame is None else frame(name, rows)
 
 
 def _recorded_rule(table: FoldedTable) -> type[DeltaKeepRule]:
