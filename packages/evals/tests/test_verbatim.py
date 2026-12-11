@@ -217,6 +217,30 @@ def test_the_folds_identity_moves_with_the_unicode_data_regex_draws_word_edges_f
     assert VERBATIM_FOLD.identity != before
 
 
+def test_the_unicode_data_regex_draws_word_edges_from_is_digested_once_per_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every claim fingerprint reads the fold's identity several times, and the data it digests cannot change under
+    a running process: it is digested once, however often the identity is read."""
+    digests: list[object] = []
+    digest = verbatim.canonical_digest
+
+    def counted(value: object) -> str:
+        digests.append(value)
+        return digest(value)
+
+    monkeypatch.setattr(verbatim, "canonical_digest", counted)
+    verbatim.regex_unicode_data()
+    digests.clear()
+
+    for _ in range(3):
+        assert verbatim.regex_unicode_data() == verbatim.regex_unicode_data()
+        _ = VERBATIM_FOLD.identity
+
+    assert all("ALetter" not in value for value in digests if isinstance(value, dict)), "the data is digested again"
+    assert len(digests) == 3, "one digest per identity read, of the fold's own classes"
+
+
 def test_a_changed_class_changes_what_matches() -> None:
     kept = replace(VERBATIM_FOLD, removed_categories=frozenset())
 

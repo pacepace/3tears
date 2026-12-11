@@ -109,11 +109,12 @@ def unicode_property(name: str) -> tuple[str, ...]:
     return tuple(regex.findall(rf"\p{{{name}}}", _every_character()))
 
 
+@cache
 def regex_unicode_data() -> str:
     """A digest of the Unicode data ``regex`` draws word boundaries from: each character's Word_Break value and
     Extended_Pictographic, as it reads them. ``regex`` names no Unicode version, so its data stands for one: a
     ``regex`` whose Unicode data moves the boundaries moves every identity that reads the fold, and one that does not
-    moves none.
+    moves none. Computed once per process: the installed data cannot change under it.
 
     :return: A sha256 hex digest.
     """
@@ -146,7 +147,8 @@ class VerbatimFold:
     @property
     def identity(self) -> str:
         """``<revision>:<sha12>``: the revision, and a digest of its classes and the Unicode database version, so a
-        change to any of them is a changed identity."""
+        change to any of them is a changed identity. Cheap to read: the Unicode data it digests is digested once per
+        process (:func:`regex_unicode_data`)."""
         digest = canonical_digest(
             {
                 "revision": self.revision,
