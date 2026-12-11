@@ -4,6 +4,7 @@ type: feature
 scope: fetch-record
 date: 2026-12-11
 title: Each fetch records what it received, and what made it text
+closes: [pacepace/3tears#1469]
 ---
 
 Extract leaves a typed `FetchRecord` for every carrier whose response it received (#1469): the body's SHA-256 and
