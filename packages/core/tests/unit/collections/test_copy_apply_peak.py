@@ -87,6 +87,12 @@ def _state_rows(state: int, rows: int) -> pa.Table:
     )
 
 
+def _rows_held(store: SharedArrowStore, version: str) -> int:
+    """the table's rows in the store's ``version``, as a worker maps it."""
+    with read_version(store.root, version) as mapped:
+        return int(mapped.tables[_TABLE].num_rows)
+
+
 def _pages() -> list[ChangePage]:
     each = _ROWS // _STATES
     return [ChangePage(ROWS, _TABLE, _state_rows(state, each)) for state in range(_STATES)]
@@ -112,8 +118,10 @@ async def test_a_whole_change_of_nine_million_rows_keeps_the_apply_workers_priva
         peak = backend.worker_private_peak
         current = store.current
         assert current is not None
-        with read_version(store.root, current.name) as mapped:
-            held = mapped.tables[_TABLE].num_rows
+        # read_version is a worker's read (a sync map of the version's files): on a thread, never on the loop. On the
+        # loop the 9,000,000 rows' mapping held it 0.30-0.45 s of its CPU on loaded runners (markpace-mbp 2026-12-10,
+        # brooks-14th-mbp 2026-12-08), past the loop-stall limit
+        held = await asyncio.to_thread(_rows_held, store, current.name)
         print(
             f"{_ROWS:,} rows, {table_bytes / 2**30:.2f} GiB: the apply worker's peak private {peak / 2**30:.2f} GiB, "
             f"{took:.1f} s"
