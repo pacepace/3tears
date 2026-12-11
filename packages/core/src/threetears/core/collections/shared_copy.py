@@ -322,6 +322,7 @@ __all__ = [
     "keyed_rows_job",
     "keyed_version_prefix_rows",
     "keyed_version_rows",
+    "keyed_version_scope_values",
     "part_files_page",
     "part_runs_job",
     "record_version_above",
@@ -2028,6 +2029,10 @@ class KeyedRead:
         row a value the copy holds, in the order asked (the locator column as asked; ``part``, the part holding the
         value's rows, its scope's part name; ``scope``, the scope value that part holds, null for a hashed part name), ``{name}.absent`` the values it never held (the locator column as asked). Not with
         ``prefix``; only for a rule that has a locator
+    :ivar scoped: a scope read: ``keys`` holds values of the rule's scope column, and each scope's locator values are
+        answered from its own locator part alone (:func:`keyed_version_scope_values`): ``{name}.rows`` the scope and
+        locator columns, one row a value the scope holds (a state's races), ``{name}.absent`` the scopes holding none.
+        Not with ``prefix`` or ``located``; only for a rule that has a locator
     :ivar columns: the columns answered; None for every column
     :ivar casts: each key column's SQL type, ``(column, type)`` pairs, as ``keyed_parts.keyed_rows``
     :ivar key_columns: the columns of ``keys`` asked by, selected in the worker without a copy, so a lent table
@@ -2042,6 +2047,7 @@ class KeyedRead:
     casts: tuple[tuple[str, str], ...] = ()
     key_columns: tuple[str, ...] | None = None
     located: bool = False
+    scoped: bool = False
 
     def __post_init__(self) -> None:
         if not self.name or _ANSWER_SEPARATOR in self.name or not plain_name(_answer_table(self.name, "absent")):
@@ -2053,6 +2059,11 @@ class KeyedRead:
             raise ValueError(
                 f"keyed read {self.name!r}: a locator read asks a split table's locator values ({self.rule.table} has "
                 f"locator {self.rule.locator!r}), and is no range read"
+            )
+        if self.scoped and (self.prefix or self.located or self.rule.locator is None or not self.rule.split):
+            raise ValueError(
+                f"keyed read {self.name!r}: a scope read asks a split table's scope values for their locator values "
+                f"({self.rule.table} has locator {self.rule.locator!r}), and is no range or locator read"
             )
         if self.located and self.rule.locator in (_LOCATED_PART, _LOCATED_SCOPE):
             raise ValueError(
@@ -2388,7 +2399,11 @@ def _answered_read(
     """one read's answer's tables by their result names, and what it cost."""
     casts = dict(read.casts)
     rows_name, absent_name = KEYED_READ_TABLES[1], KEYED_READ_TABLES[2]
-    if read.located:
+    if read.scoped:
+        scoped = keyed_version_scope_values(root, version, read.rule, asked)
+        tables = {rows_name: scoped.rows, absent_name: scoped.absent}
+        counts = scoped.counts
+    elif read.located:
         placed = _version_located(root, version, read.rule, asked)
         tables = {rows_name: placed.rows, absent_name: placed.absent}
         counts = placed.counts
@@ -2449,6 +2464,79 @@ def _version_located(root: str, version: str, rule: PartRule, asked: pa.Table) -
     absent = values.filter(pc.invert(hit))
     counts = KeyedCounts(0, 0, 0, located=found.compared, entries=rows.num_rows)
     return _LocatorAnswer(rows=rows, absent=absent, counts=counts)
+
+
+def keyed_version_scope_values(
+    root: Path | str,
+    version: str,
+    rule: PartRule,
+    scopes: pa.Table,
+    *,
+    files: Mapping[str, VersionFile] | None = None,
+) -> KeyedRows:
+    """every locator value each asked scope value holds in ``version`` (a state's races, for a table keyed by race
+    without its state), read from that scope's own locator part alone: the version's manifest read for its file
+    names, one locator part mapped a scope asked and read whole (it is that scope's values, one row a value, nothing
+    of another scope), and no data part, no other locator part, no data row touched. Blocking: in a worker, the
+    version leased (``keyed_reads_job``, a :class:`KeyedRead` with ``scoped``).
+
+    **Why** (reports, the state summary as a keyed step, 2026-12-11). A table split by its state but keyed by its race
+    first (``office_key``) cannot be asked by state: the state is not a leading slice of its key, so a prefix read by
+    state is refused (``arrow_keys.KeyPrefixError``), and nothing named a state's races by key. The copy already holds
+    that answer: its locator part of a scope is the scope's locator values, in value order (:func:`_write_locator`).
+    This read answers them, so a consumer reads a state's rows by key in two steps (its races here, then each race's
+    rows by prefix), each touching that state's rows alone.
+
+    **Cost.** One locator part mapped a scope asked that the copy holds; its rows taken are that scope's values, the
+    rows asked for and no other (:attr:`KeyedCounts.entries` and :attr:`KeyedCounts.taken` count them); a scope with
+    no locator part is answered absent having mapped nothing.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param rule: the table's rule: split by its scope column and keyed without it (a locator)
+    :ptype rule: PartRule
+    :param scopes: the asked scope values (the rule's scope column; others are not read); a value asked twice is
+        answered once
+    :ptype scopes: pa.Table
+    :param files: the version's files when the caller has read them; None reads them
+    :ptype files: Mapping[str, VersionFile] | None
+    :return: ``rows``: the scope column (as the table holds it) and the locator column (as the table holds it), one
+        row a value held, each scope's in value order, scopes in the order first asked; ``absent``: the asked scope
+        values holding no locator part (the scope column as the table holds it), a null among them; what the read cost
+    :rtype: KeyedRows
+    :raises ValueError: for a rule with no locator or no scope column
+    :raises LookupError: when the version holds no such table in parts
+    :raises MisshapenTableError: when its locator is held as one part, or it holds the table's parts and no locator part
+    :raises KeyError: when the asked table lacks the scope column
+    """
+    if rule.locator is None or rule.scope_column is None:
+        raise ValueError(f"{rule.table}: a scope's locator values are read of a split table keyed without its scope")
+    files, schema = _keyed_table(root, version, rule, files)
+    scope_field, locator_field = schema.field(rule.scope_column), schema.field(rule.locator)
+    located = _parts_of(files, f"{_LOCATED_PREFIX}{rule.table}")
+    if WHOLE_PART in located:
+        raise MisshapenTableError(rule, "its locator held as one part, not a part a scope")
+    if _parts_of(files, rule.table) and not located:
+        raise MisshapenTableError(rule, "its parts and no locator part")
+    asked = pc.unique(scopes.column(rule.scope_column).combine_chunks().cast(scope_field.type))
+    held: list[pa.Table] = []
+    absent: list[int] = []
+    # one a scope asked (a few states), never a row: each scope's part is named by its value (copy_parts.part_name)
+    for at, text in enumerate(pc.cast(asked, pa.string()).to_pylist()):
+        path = None if text is None else located.get(part_name(text))
+        if path is None:
+            absent.append(at)
+            continue
+        values = _map(path).column(_INDEX_SCOPE).cast(locator_field.type)
+        scope = pa.repeat(asked[at], len(values)).cast(scope_field.type)
+        held.append(pa.Table.from_arrays([scope, values], schema=pa.schema([scope_field, locator_field])))
+    answer = pa.schema([scope_field, locator_field])
+    rows = pa.concat_tables(held) if held else answer.empty_table()
+    gone = pa.Table.from_arrays([asked.take(pa.array(absent, pa.int64()))], schema=pa.schema([scope_field]))
+    counts = KeyedCounts(len(held), 0, rows.num_rows, entries=rows.num_rows)
+    return KeyedRows(rows, gone, counts)
 
 
 def _stepped(step: KeyedStep, answer: object) -> Mapping[str, pa.Table]:

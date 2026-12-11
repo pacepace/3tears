@@ -35,6 +35,8 @@ from threetears.core.collections.shared_copy import (
     keyed_prefix_rows_job,
     keyed_reads_job,
     keyed_rows_job,
+    keyed_version_prefix_rows,
+    keyed_version_scope_values,
     held_parts,
 )
 from threetears.core.shared_arrow import JobResult, SegmentGoneError, SharedArrowPool, SharedArrowStore
@@ -683,3 +685,145 @@ class TestALocatorReadAnswersEachValuesPart:
             KeyedRead("where", BY_STATE, "races", located=True)
         with pytest.raises(ValueError, match="locator"):
             KeyedRead("where", BY_RACE, "races", located=True, prefix=True)
+
+
+# -- a scope's locator values: a state's races, read by key ---------------------------------------------------------
+#
+# ``keyed_version_scope_values`` (reports, the state summary as a keyed step, 2026-12-11): a prefix read by state of a
+# table keyed by race first is refused (``KeyPrefixError``), so nothing named a state's races by key; the copy's
+# locator part of a state is already that state's races, one row a race. Counted (parts mapped, rows taken against
+# rows asked), never timed.
+
+_SCOPE_STATES = tuple(f"S{n:02d}" for n in range(51))
+#: 51 states, 5,100 races of 20 items: 102,000 rows, 100 races a state
+_SCOPE_RACES = 5_100
+_SCOPE_ITEMS = 20
+
+
+def _scope_night() -> pa.Table:
+    at = np.arange(_SCOPE_RACES * _SCOPE_ITEMS, dtype=np.int64)
+    race = at // _SCOPE_ITEMS
+    return pa.table(
+        {
+            "race": pa.array(race, pa.int64()),
+            "state": pa.array(np.array(_SCOPE_STATES)[race % len(_SCOPE_STATES)], pa.string()),
+            "item": pa.array(at, pa.int64()),
+            "votes": pa.array(at % 7, pa.int64()),
+        },
+        schema=RACES,
+    )
+
+
+def _scope_races(state: str) -> list[int]:
+    """a state's races in its locator part's order: the value's text's (a locator holds its values as text)."""
+    index = _SCOPE_STATES.index(state)
+    return sorted((race for race in range(_SCOPE_RACES) if race % len(_SCOPE_STATES) == index), key=str)
+
+
+async def _scope_copy(store: SharedArrowStore, rows: pa.Table) -> tuple[SharedCopyBackend, str]:
+    backend = SharedCopyBackend(store, {"results": RACES}, {"results": BY_RACE})
+    await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
+    current = store.current
+    assert current is not None
+    return backend, current.name
+
+
+async def test_a_states_races_read_its_own_locator_part_alone_and_take_its_races_alone(
+    store: SharedArrowStore,
+) -> None:
+    """Flips if a state's races are read from anything but its own locator part, or take a row more than its races
+    (another state's race, a data row, a race twice), or answer a race wrong: one state of 51 asked, 1 part mapped,
+    100 rows taken of the 5,100 races (102,000 rows) the copy holds, each its race in its text's order, typed as the table
+    types it. Then each race's rows by prefix answer that state's rows alone: rows read = rows the state holds."""
+    backend, version = await _scope_copy(store, _scope_night())
+    try:
+        with store.lease(version):
+            read = keyed_version_scope_values(store.root, version, BY_RACE, pa.table({"state": ["S07"]}))
+            rows = keyed_version_prefix_rows(store.root, version, BY_RACE, read.rows.select(["race"]))
+        assert read.rows.schema == pa.schema([RACES.field("state"), RACES.field("race")])
+        assert read.rows.column("race").to_pylist() == _scope_races("S07")
+        assert pc.all(pc.equal(read.rows.column("state"), "S07")).as_py()
+        assert read.absent.num_rows == 0
+        assert (read.counts.parts_mapped, read.counts.taken, read.counts.entries) == (1, 100, 100)
+        assert read.counts.compared == 0, "no data part searched"
+        # rows read against rows asked: the state's 100 races' 20 items each, nothing of the other 50 states
+        assert rows.rows.num_rows == 100 * _SCOPE_ITEMS
+        assert pc.all(pc.equal(rows.rows.column("state"), "S07")).as_py()
+        assert len(held_parts(store.root, version, "__located__results")) == len(_SCOPE_STATES)
+    finally:
+        await backend.close()
+
+
+async def test_states_never_held_or_null_answer_absent_and_a_state_asked_twice_once(store: SharedArrowStore) -> None:
+    """Flips if a state the copy never held (or a null) is answered a race, or answered absent untyped, or a state
+    asked twice is answered twice: two held states (one asked twice), one never held, one null."""
+    rows = pa.table(
+        {
+            "race": pa.array([1, 1, 2, 9, 4], pa.int64()),
+            "state": pa.array(["VA", "VA", "e x", "OH", "VA"], pa.string()),
+            "item": pa.array([10, 11, 20, 90, 40], pa.int64()),
+            "votes": pa.array([1, 2, 3, 4, 5], pa.int64()),
+        },
+        schema=RACES,
+    )
+    backend, version = await _scope_copy(store, rows)
+    try:
+        with store.lease(version):
+            read = keyed_version_scope_values(
+                store.root, version, BY_RACE, pa.table({"state": pa.array(["VA", "ZZ", None, "e x", "VA"])})
+            )
+        assert read.rows.to_pylist() == [
+            {"state": "VA", "race": 1},
+            {"state": "VA", "race": 4},
+            {"state": "e x", "race": 2},
+        ]
+        assert read.absent.schema == pa.schema([RACES.field("state")])
+        assert read.absent.to_pylist() == [{"state": "ZZ"}, {"state": None}]
+        assert (read.counts.parts_mapped, read.counts.taken) == (2, 3)
+    finally:
+        await backend.close()
+
+
+async def test_a_scope_read_runs_in_the_many_table_job_where_a_prefix_by_state_is_refused(
+    store: SharedArrowStore,
+) -> None:
+    """Flips if the scope read cannot run as a read of the one keyed-reads job, or answers other than the direct read,
+    or if a prefix read by state of the race-keyed table were no longer refused (the gap this read fills)."""
+    backend, version = await _scope_copy(store, _scope_night())
+    pool = SharedArrowPool(store, workers=1, private_bytes=1 << 30, name="scope-values-test")
+    try:
+        with store.lease(version):
+            done = await pool.run(
+                keyed_reads_job,
+                str(store.root),
+                version,
+                (KeyedRead("races", BY_RACE, "states", scoped=True),),
+                read=False,
+                tables={"states": pa.table({"state": ["S03", "S50"]})},
+                result_bytes=_RESULT_BYTES,
+            )
+            with pytest.raises(KeyPrefixError):
+                keyed_version_prefix_rows(store.root, version, BY_RACE, pa.table({"state": ["S03"]}))
+        try:
+            assert done.segment is not None
+            found = done.segment.tables["races.rows"]
+            assert found.column("race").to_pylist() == _scope_races("S03") + _scope_races("S50")
+            counts = done.value.answer("races").counts
+            assert counts is not None
+            assert (counts.parts_mapped, counts.taken) == (2, 200)
+        finally:
+            if done.segment is not None:
+                done.segment.close()
+    finally:
+        await pool.close()
+        await backend.close()
+
+
+def test_a_scope_read_of_a_table_without_a_locator_or_as_a_range_or_locator_read_is_refused() -> None:
+    """Flips if a scope read is accepted for a table with no locator (a prefix read by scope serves it) or combined with a range or locator read: refused where the read is made, before any job."""
+    with pytest.raises(ValueError, match="scope read"):
+        KeyedRead("races", BY_STATE, "states", scoped=True)
+    with pytest.raises(ValueError, match="scope read"):
+        KeyedRead("races", BY_RACE, "states", scoped=True, prefix=True)
+    with pytest.raises(ValueError, match="scope read"):
+        KeyedRead("races", BY_RACE, "states", scoped=True, located=True)
