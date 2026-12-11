@@ -1339,6 +1339,7 @@ async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_uncheck
     assert second.model_dump(mode="json")["web_unstored"] is True, "the reason is stored on the claim"
     (counts,) = stored.claim_tallies[_CRITERION].by_judge
     assert (counts.web_checked, counts.web_skipped, counts.unverifiable) == (1, 1, 1)
+    assert counts.web_unstored == 1, "the tally counts the skip as unstored, apart from the budget's"
     assert claim_readings(_CRITERION, stored.claim_tallies[_CRITERION])[f"{_CRITERION}_web_skipped"] == 1
 
 
