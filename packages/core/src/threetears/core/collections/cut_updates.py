@@ -159,6 +159,25 @@ leaves its cut with no file, and a replica that did not see the failure proves t
   landed); read from the named cut's pass, else from its ``live.json`` by name (no KV read: the value is read by the
   pass already). A value written before the names existed reads as naming none. Bounded by the set's cuts (about
   1.3 KB with every cut of a night-size set named, against NATS's 1 MiB value limit).
+- *Every failed cut named, one read a set* (2026-12-10). WHY: a consumer proving the cuts a change did not name
+  (reports' ``_set_walked_named``) read each one's record, one KV get a cut: after a reset and its refill, 100 of 102
+  candidates of a one-state move, and on cobalt dev 886 unchanged cuts and most of a 41 s move. :func:`failed_names`
+  answers instead from the set's value alone, one get a set, and says whether the answer is whole
+  (:class:`NamesKnown`). It is whole when the value carries the mark (:data:`_NAMED_FIELD`): every cut of the set
+  with a failed record is then named (a name may outlive its record, never the reverse). What keeps it whole:
+  a failed record is written only after its cut's name (:func:`record_cut_failed`, the pass's own record): the name
+  by compare-and-set on the set's value, or, the key absent, a value of names alone created for it (no position:
+  every read of the position takes it as absent, and the settle that makes the position keeps the names). A name is
+  dropped only when its cut's listing reaches the pass's start and the cut has no record still standing (one get by
+  the record's key, a name dropped). The settle writes the names of the cuts it leaves out for a record, and marks
+  the value: it read every cut's record after the key, and writes at the key's revision. A pass keeps the mark only
+  when the value it read had it and, on a lost compare-and-set, the value found has it too. Older code never writes
+  the mark, so a value it wrote reads as not whole, never as whole and wrong. Unmarked, the caller marks it once
+  (:func:`name_failed_cuts`: one get a cut of the set, the record's key, then the compare-and-set); never on a read.
+  The plain :func:`~threetears.core.collections.failed_cuts.record_failed` names nothing: a caller recording a cut's
+  failure outside a pass calls :func:`record_cut_failed`. One gap stays, named: during a rolling upgrade a replica on
+  code older than the mark can write a record without its name into a value a newer replica marked. A caller must not
+  trust the mark while replicas older than it still write.
 - *Rule 1* (:func:`_settle`, :func:`settle_set`): a cut with no file and a record, or named in the position's value,
   does not block the position; the lowest listing is taken over the other cuts. *A lost position* is re-derived the same way, so it is never
   made again from the failed cut's old listing (no range read from before the failure).
@@ -285,7 +304,9 @@ __all__ = [
     "ComputedTables",
     "CutUpdate",
     "CutWrite",
+    "FailedNames",
     "FullBelowSetError",
+    "NamesKnown",
     "SetSettled",
     "SetUpdate",
     "UpdatePass",
@@ -293,6 +314,9 @@ __all__ = [
     "VersionChoices",
     "Wrote",
     "check_full",
+    "failed_names",
+    "name_failed_cuts",
+    "record_cut_failed",
     "set_position_key",
     "settle_set",
     "update_cut",
@@ -1091,6 +1115,10 @@ _POSITION_TRIES: Final = 8
 #: move are one write. Not a table's name: a table is an identifier, never ``#``-led. A value without it, written before
 #: the names existed, names none
 _FAILED_FIELD: Final = "#failed"
+#: the field of the set's position value marking its failed names whole: every cut of the set with a failed record is
+#: named (``Every failed cut named, one read a set`` in the module docstring). Written only by code that keeps that
+#: true; a value without it (older code's, or one this code could not vouch for) reads as not whole
+_NAMED_FIELD: Final = "#named"
 #: the KV value limit the position's value is held far under: NATS's default ``max_payload`` (1 MiB). Worst case, every
 #: cut of a night-size set named (51 states, the national cut and the unscoped one) beside a dozen tables' positions:
 #: about 1.3 KB, near 800 times under it (``test_a_position_naming_every_cut_of_a_night_size_set_...``). Bounded by the
@@ -1214,6 +1242,39 @@ class SetSettled:
     unpositioned: tuple[str, ...] = ()
 
 
+class NamesKnown(StrEnum):
+    """whether a set's failed names (:class:`FailedNames`) are whole."""
+
+    #: the value is marked: every cut of the set with a failed record is named (a name may outlive its record)
+    WHOLE = "whole"
+    #: the set has no value at its key (never settled, or lost with its records): nothing is known
+    NO_POSITION = "no position"
+    #: the value is not marked (written by older code, or by a write that could not vouch for every record): a cut
+    #: not named may still have a record
+    NOT_MARKED = "not marked"
+
+
+@dataclass(frozen=True, slots=True)
+class FailedNames:
+    """a set's failed cuts' names, from one read of its position's key (:func:`failed_names`).
+
+    :ivar set_name: the set
+    :ivar names: the cuts the value names as failed; when :attr:`known` is not :attr:`NamesKnown.WHOLE`, only some
+    :ivar known: whether the names are whole
+    :ivar revision: the key's revision read; None when absent
+    """
+
+    set_name: str
+    names: frozenset[str]
+    known: NamesKnown
+    revision: int | None
+
+    @property
+    def whole(self) -> bool:
+        """whether a cut not in :attr:`names` has no failed record (:attr:`NamesKnown.WHOLE`)."""
+        return self.known is NamesKnown.WHOLE
+
+
 class FullBelowSetError(RuntimeError):
     """a cut's full refused before any of its rows is read (:func:`check_full`): on some table the set's position, or
     the cut's own listing, is past the position the full would reach. Written, the cut's next pass would be served from
@@ -1313,30 +1374,224 @@ async def _cut_start(
     return _own_start(listed, position)
 
 
-def _encoded(position: CutPosition, failed: frozenset[str] = frozenset()) -> bytes:
-    """the set's position value: each table's position, and the failed names (:data:`_FAILED_FIELD`) when there are
-    any."""
+def _encoded(position: CutPosition, failed: frozenset[str] = frozenset(), *, named: bool = False) -> bytes:
+    """the set's position value: each table's position, the failed names (:data:`_FAILED_FIELD`) when there are any,
+    and the mark (:data:`_NAMED_FIELD`) when ``named``."""
     value: dict[str, Any] = dict(sorted(position.items()))
     if failed:
         value[_FAILED_FIELD] = sorted(failed)
+    if named:
+        value[_NAMED_FIELD] = True
     return json.dumps(value, separators=(",", ":")).encode()
+
+
+async def _read_held(
+    positions: KvBucketLike, key: str, tables: Sequence[str]
+) -> tuple[CutPosition | None, int | None, frozenset[str], bool]:
+    """:func:`_read_position`, with whether the value is marked (:data:`_NAMED_FIELD`): one KV read."""
+    entry = await positions.get_entry(key=key)
+    if entry is None:
+        return None, None, frozenset(), False
+    value, revision = entry
+    held = json.loads(value)
+    names = frozenset(str(name) for name in held.get(_FAILED_FIELD, ()))
+    named = held.get(_NAMED_FIELD) is True
+    if not all(isinstance(held.get(table), str) for table in tables):
+        return None, revision, names, named
+    return frozen({table: held[table] for table in tables}), revision, names, named
 
 
 async def _read_position(
     positions: KvBucketLike, key: str, tables: Sequence[str]
 ) -> tuple[CutPosition | None, int | None, frozenset[str]]:
     """the set's position by its key (one KV read), the entry's revision and the failed names it holds; the position
-    None when the key is absent or names no position for a table of the pass (a source table added to the set), the
-    revision None when absent, the names empty when absent or written before they existed."""
+    None when the key is absent or names no position for a table of the pass (a source table added to the set, or a
+    value of names alone, :func:`_name_first`), the revision None when absent, the names empty when absent or written
+    before they existed."""
+    position, revision, names, _named = await _read_held(positions, key, tables)
+    return position, revision, names
+
+
+def _with_names(value: bytes, names: frozenset[str], *, named: bool) -> bytes:
+    """a value read from the set's key, its failed names and mark replaced, every table's position kept as written."""
+    held = json.loads(value)
+    tables = {table: at for table, at in held.items() if not str(table).startswith("#")}
+    return _encoded(tables, names, named=named)
+
+
+async def _name_first(positions: KvBucketLike, key: str, cut: str) -> bool:
+    """the cut named in its set's value before its failed record is written, so the value never lacks the name of a
+    cut with a record (``Every failed cut named, one read a set`` in the module docstring): by compare-and-set at the
+    revision read, the mark and every table's position kept; the key absent, a value of names alone created for it
+    (create-only: no position, so every read of the position takes the key as absent, and the settle that makes it
+    keeps the names). Whether the name stands: False when every try lost, and then no record may be written.
+
+    WHY a name already there is written again (the same value, a new revision): a pass that read the value before
+    this write and found no record for the cut may be about to drop its name (:func:`_pruned`); the new revision makes
+    that pass's compare-and-set lose, and a pass that lost keeps every name it finds. One KV read and one write a try.
+    """
+    for _ in range(_POSITION_TRIES):
+        entry = await positions.get_entry(key=key)
+        if entry is None:
+            landed = await positions.create(key=key, value=_encoded({}, frozenset({cut})))
+        else:
+            value, revision = entry
+            held = json.loads(value)
+            names = frozenset(str(name) for name in held.get(_FAILED_FIELD, ()))
+            named = held.get(_NAMED_FIELD) is True
+            landed = await positions.update(
+                key=key, value=_with_names(value, names | {cut}, named=named), revision=revision
+            )
+        if landed is not None:
+            return True
+    log.warning(
+        "file set: a failed cut's name lost every compare-and-set on its set's value; no record is written",
+        extra={"extra_data": {"key": key, "cut": cut, "tries": _POSITION_TRIES}},
+    )
+    return False
+
+
+async def record_cut_failed(
+    positions: KvBucketLike,
+    cut: CutKey,
+    *,
+    version: int | None,
+    code: str,
+    pinned: CutPosition,
+    error: BaseException | str,
+    position_prefix: str,
+    failed_prefix: str,
+) -> FailedCut | None:
+    """record that a cut's own build failed, its name first written in its set's value: what a caller runs for a
+    full it writes after the set's pass (:attr:`Wrote.NO_FILE`, :attr:`Wrote.RESET`, :attr:`Wrote.BEHIND`,
+    :attr:`Wrote.REDEFINED`) that failed, under the cut's claim, before the claim is let go. The set's pass records
+    its own the same way.
+
+    WHY not ``failed_cuts.record_failed`` alone: a record whose cut the set's value does not name makes
+    :func:`failed_names` wrong for that cut, and a consumer proves it unchanged with its failed change missing.
+
+    Reads and writes, by key: the set's value (one read, one compare-and-set; a name already there is the read
+    alone), then the record (``record_failed``: one read, one create).
+
+    :param positions: the bucket the sets' positions are kept in
+    :ptype positions: KvBucketLike
+    :param cut: the cut
+    :ptype cut: CutKey
+    :param version: the caller's version the build was for; None when it had none yet
+    :ptype version: int | None
+    :param code: the caller's code identity
+    :ptype code: str
+    :param pinned: the copy position the build was pinned at
+    :ptype pinned: CutPosition
+    :param error: the failure (its type name is kept), or that name
+    :ptype error: BaseException | str
+    :param position_prefix: the set position's key's leading token (:func:`set_position_key`): the caller's
+        lease-stored form of :data:`SET_POSITION_PREFIX`
+    :ptype position_prefix: str
+    :param failed_prefix: the record key's leading token: the caller's lease-stored form of ``FAILED_CUT_PREFIX``
+    :ptype failed_prefix: str
+    :return: the record as its key holds it after the call; None when the name could not be written (every
+        compare-and-set lost, logged): nothing is recorded then, and the cut holds the set's position as a cut with no
+        record does
+    :rtype: FailedCut | None
+    :raises Exception: what the KV reads and writes raise
+    """
+    named = await _name_first(positions, set_position_key(cut.set_name, prefix=position_prefix), cut.cut)
+    if not named:
+        return None
+    return await record_failed(
+        positions, cut, version=version, code=code, pinned=pinned, error=error, prefix=failed_prefix
+    )
+
+
+async def failed_names(positions: KvBucketLike, set_name: str, *, position_prefix: str) -> FailedNames:
+    """a set's failed cuts' names, from one KV read of its position's key, and whether they are whole.
+
+    Whole (:attr:`NamesKnown.WHOLE`, the value marked): a cut of the set not named has no failed record, so a caller
+    proving the cuts a change did not name reads a record only for a named one (one get a name), never one a cut. A
+    name may outlive its record (cleared, or lost by hand): its record read then finds none. Not whole
+    (:attr:`NamesKnown.NOT_MARKED`: written by older code, or by a write that could not vouch for every record; or
+    :attr:`NamesKnown.NO_POSITION`): a cut not named may still have one. The caller then marks it
+    (:func:`name_failed_cuts`) or proves nothing; this read never guesses and never reads a cut's record.
+
+    Key: ``<position_prefix>.<set segments>`` (:func:`set_position_key`); one read, whatever the set's size.
+
+    :param positions: the bucket the sets' positions are kept in
+    :ptype positions: KvBucketLike
+    :param set_name: the set
+    :ptype set_name: str
+    :param position_prefix: the set position's key's leading token: the caller's lease-stored form of
+        :data:`SET_POSITION_PREFIX`
+    :ptype position_prefix: str
+    :return: the names and whether they are whole
+    :rtype: FailedNames
+    :raises Exception: what the KV read raises
+    """
+    _position, revision, names, named = await _read_held(
+        positions, set_position_key(set_name, prefix=position_prefix), ()
+    )
+    if revision is None:
+        known = NamesKnown.NO_POSITION
+    elif named:
+        known = NamesKnown.WHOLE
+    else:
+        known = NamesKnown.NOT_MARKED
+    return FailedNames(set_name, names, known, revision)
+
+
+async def name_failed_cuts(
+    positions: KvBucketLike,
+    set_name: str,
+    cuts: Sequence[str],
+    *,
+    position_prefix: str,
+    failed_prefix: str,
+) -> FailedNames:
+    """mark a set's value whole (:func:`failed_names`): once a set whose value is not marked, after an upgrade from
+    code older than the mark, or after a replica on that code wrote it.
+
+    The key read first (one KV read): marked, or absent (the settle that makes it marks it), that is the answer and
+    nothing else is read. Otherwise one get a given cut not named already, by its record's key, then the names and the
+    mark written by compare-and-set at the revision first read. WHY that is exact: every record is written after its
+    name (:func:`record_cut_failed`), and a name written after the first read moves the revision, so the
+    compare-and-set loses rather than mark a value missing it. A lost one answers :attr:`NamesKnown.NOT_MARKED` with
+    the names found; the next call tries again. Never run on a read: its cost is one get a cut of the set, once.
+
+    **The caller's contract.** ``cuts`` is every cut of the set (the list given :func:`update_set`).
+
+    :param positions: the bucket the sets' positions are kept in
+    :ptype positions: KvBucketLike
+    :param set_name: the set
+    :ptype set_name: str
+    :param cuts: every cut of the set
+    :ptype cuts: Sequence[str]
+    :param position_prefix: the set position's key's leading token: the caller's lease-stored form of
+        :data:`SET_POSITION_PREFIX`
+    :ptype position_prefix: str
+    :param failed_prefix: the record keys' leading token: the caller's lease-stored form of ``FAILED_CUT_PREFIX``
+    :ptype failed_prefix: str
+    :return: the names as the key holds them after the call, and whether they are whole
+    :rtype: FailedNames
+    :raises Exception: what the KV reads and writes raise
+    """
+    key = set_position_key(set_name, prefix=position_prefix)
     entry = await positions.get_entry(key=key)
     if entry is None:
-        return None, None, frozenset()
+        return FailedNames(set_name, frozenset(), NamesKnown.NO_POSITION, None)
     value, revision = entry
     held = json.loads(value)
     names = frozenset(str(name) for name in held.get(_FAILED_FIELD, ()))
-    if not all(isinstance(held.get(table), str) for table in tables):
-        return None, revision, names
-    return frozen({table: held[table] for table in tables}), revision, names
+    if held.get(_NAMED_FIELD) is True:
+        return FailedNames(set_name, names, NamesKnown.WHOLE, revision)
+    found = set(names)
+    for cut in cuts:
+        if cut not in names and await read_failed(positions, CutKey(set_name, cut), prefix=failed_prefix) is not None:
+            found.add(cut)
+    whole = frozenset(found)
+    landed = await positions.update(key=key, value=_with_names(value, whole, named=True), revision=revision)
+    if landed is None:
+        return FailedNames(set_name, names, NamesKnown.NOT_MARKED, revision)
+    return FailedNames(set_name, whole, NamesKnown.WHOLE, landed)
 
 
 def _below(found: CutPosition, start: CutPosition) -> bool:
@@ -1457,10 +1712,15 @@ async def _settle(
     # "every cut at least this far" for it while it holds none of the table's rows
     unpositioned: list[str] = []
     partial: list[CutPosition] = []
+    # the cuts left out for a record or a name: named in the value this settle writes, so it says every failed cut
+    # (``Every failed cut named, one read a set``: before 2026-12-10 the settle wrote no names, and a cut whose first
+    # full failed stood with a record no value named)
+    left_out: set[str] = set(named)
     read = 0
     for cut in cuts:
         # a cut the set's value names as moved past while failed is left out as a recorded one is, its record unread
         if cut in named or await read_failed(positions, CutKey(set_name, cut), prefix=failed_prefix) is not None:
+            left_out.add(cut)
             continue
         read += 1
         standing = standing_of(await writer.live_positions(set_name, cut))
@@ -1482,10 +1742,13 @@ async def _settle(
     placed = 0
     if place:
         made, placed = await _placed(at, made)
+    # marked: every given cut is named in the value read or had its record read after it, and the write is at the
+    # revision read (create-only when absent), so a name written meanwhile makes it lose rather than go unmarked
+    value = _encoded(made, frozenset(left_out), named=True)
     if revision is None:
-        written = await positions.create(key=key, value=_encoded(made))
+        written = await positions.create(key=key, value=value)
     else:
-        written = await positions.update(key=key, value=_encoded(made), revision=revision)
+        written = await positions.update(key=key, value=value, revision=revision)
     if written is None:
         # another process wrote the key first: its position is as true, and its revision the one to advance from
         found, revision, _names = await _read_position(positions, key, tables)
@@ -1748,36 +2011,49 @@ async def _stored(
     reached: CutPosition,
     wanted: CutPosition,
     names: tuple[frozenset[str], frozenset[str], frozenset[str]] = (frozenset(), frozenset(), frozenset()),
+    *,
+    named: bool = False,
 ) -> tuple[CutPosition | None, bool]:
     """the set's position written by compare-and-set at the revision the pass read, with its failed names
-    (``names``: as read, as this pass leaves them, and those it pruned); on a loss the names found are kept, less those
-    this pass pruned, plus its own: dropping a name another process wrote would leave a failed cut below the set with
-    nothing saying so, and keeping one it pruned costs at most a whole write of a cut that did not need one. On a loss,
+    (``names``: as read, as this pass leaves them, and those it pruned); on a loss every name found is kept, plus its
+    own: dropping a name another process wrote would leave a failed cut below the set with nothing saying so, and
+    keeping one it pruned costs at most a whole write of a cut that did not need one. On a loss,
     the position is merged with the one found by the higher per table and written again, until it lands or the position found already holds it. The
     position as the key now holds it (None when absent), and whether this pass wrote it.
 
+    The mark (:data:`_NAMED_FIELD`) is carried as found: written when the value the pass read had it (``named``), and
+    after a loss as the value found has it. WHY that keeps it true: the pass drops no name whose cut still has a record
+    (:func:`_pruned`) and every record of its own was named before it was written (:func:`_name_first`), so its names
+    hold every name the found value needs; a value found unmarked (older code's) stays unmarked.
+
     Clause iii of the set position's rules: a pass never creates the key (absent, it was lost while the pass ran, and
     the pass's value is made from the lost one: the next pass settles it from the listings), and never merges over a
-    position found below its start (the key was lost and made again from the listings: the lower one stands)."""
+    position found below its start (the key was lost and made again from the listings: the lower one stands). A value
+    found with no position for the pass's tables (a value of names alone, made for a failed cut's name after the key
+    was lost, :func:`_name_first`) is the key lost too: left as it is, for the next pass's settle."""
     value, at = dict(reached), revision
-    read, failed, pruned = names
+    read, failed, _ = names
     if value == dict(start) and failed == read:
         return start, False
     for _ in range(_POSITION_TRIES):
         if at is None:
             return None, False
-        landed = await positions.update(key=key, value=_encoded(value, failed), revision=at)
+        landed = await positions.update(key=key, value=_encoded(value, failed, named=named), revision=at)
         if landed is not None:
             return frozen(value), True
-        found, at, found_names = await _read_position(positions, key, tuple(value))
-        if found is not None:
-            if _below(found, start):
-                return found, False
-            merged = _highest(value, found, wanted)
-            kept = (found_names - pruned) | failed
-            if merged == dict(found) and kept == found_names:
-                return found, False
-            value, failed = merged, kept
+        found, at, found_names, found_named = await _read_held(positions, key, tuple(value))
+        if found is None:
+            return None, False
+        if _below(found, start):
+            return found, False
+        merged = _highest(value, found, wanted)
+        # WHY nothing pruned after a loss (2026-12-10): a cut this pass found with no record may have failed since,
+        # its name written again (:func:`_name_first`, which is what moved the revision); dropped here, its record
+        # would stand with no name. Kept, a pruned name costs one more record read until the next pass drops it
+        kept = found_names | failed
+        if merged == dict(found) and kept == found_names:
+            return found, False
+        value, failed, named = merged, kept, found_named
     log.warning(
         "file set: the set's position lost every compare-and-set this pass; the next pass moves it",
         extra={"extra_data": {"key": key, "tries": _POSITION_TRIES}},
@@ -1794,17 +2070,19 @@ async def _start_of(
     at: UpdatePass,
     *,
     failed_prefix: str,
-) -> tuple[CutPosition | None, int | None, frozenset[str], _Settle | None]:
+) -> tuple[CutPosition | None, int | None, frozenset[str], bool, _Settle | None]:
     """the set's position the pass reads from and its key's revision: its key's (one KV read), or, absent, settled
     from the cuts' listings (rule 1, :func:`_settle`; another process's, when it created the key first), the settle
     returned too. With a cut that has no file nothing is created, and the start is the lowest listing of the cuts with
-    a file: a provisional pass's.
+    a file: a provisional pass's. Beside them, the failed names read and whether the value is marked
+    (:data:`_NAMED_FIELD`): a settle's own value is, one found after a lost create is taken as not.
 
     WHY the lost key's settle places nothing (unlike :func:`settle_set`'s): it is today's re-derivation, its start the
     listings' own text (``SetUpdate.start``), and the pass's own read places a bare token as it always did."""
-    held = await _read_position(positions, key, tuple(at.wanted))
-    if held[0] is not None:
-        return held[0], held[1], held[2], None
+    position, revision, names, named = await _read_held(positions, key, tuple(at.wanted))
+    if position is not None:
+        return position, revision, names, named, None
+    held = (position, revision, names)
     settled = await _settle(
         positions, key, writer, at, set_name, tuple(specs), held, place=False, failed_prefix=failed_prefix
     )
@@ -1828,20 +2106,27 @@ async def _start_of(
             }
         },
     )
-    return position, settled.revision, held[2], settled
+    return position, settled.revision, names, settled.created, settled
 
 
 async def _pruned(
+    positions: KvBucketLike,
     writer: FileSetWriter,
     set_name: str,
     names: frozenset[str],
     updates: Sequence[CutUpdate],
     start: CutPosition,
+    failed_prefix: str,
 ) -> frozenset[str]:
     """the failed names the pass drops: each cut whose listing now reaches the position the pass started from (its
-    full landed: rule 2 refuses a full below the set, so a listing at or past it is an ordinary cut's). A named cut's
-    listing as its pass left it; any other's read by name (one ``live.json`` a name, no KV read; none when the value
-    names no cut). A cut held elsewhere keeps its name, its listing unread."""
+    full landed: rule 2 refuses a full below the set, so a listing at or past it is an ordinary cut's) and that has no
+    record still standing. A named cut's listing as its pass left it; any other's read by name (one ``live.json`` a
+    name; none when the value names no cut). A cut held elsewhere keeps its name, its listing unread.
+
+    WHY the record is read before a name goes (one KV get by its key, a name about to be dropped; 2026-12-10): a cut
+    whose full after the pass failed has a record whose pin is past its listing, while its listing may reach the
+    set's position, held there for its reset; dropped by the listing alone, its record stood with no name, and
+    :func:`failed_names` said it had none."""
     by_cut = {update.outcome.cut.cut: update for update in updates}
     dropped: set[str] = set()
     for name in sorted(names):
@@ -1855,7 +2140,9 @@ async def _pruned(
         elif isinstance(update.outcome.standing, Recorded):
             listed = update.outcome.standing.reached
         if listed is not None and reaches(Recorded(reached=listed), start):
-            dropped.add(name)
+            found = await read_failed(positions, CutKey(set_name, name), prefix=failed_prefix)
+            if found is None or found.passed_by(listed):
+                dropped.add(name)
     return frozenset(dropped)
 
 
@@ -1893,10 +2180,14 @@ async def _recorded(
     pinned: CutPosition,
     error: Exception,
     prefix: str,
+    key: str,
 ) -> FailedCut | None:
-    """the cut's failed record written; None when the write itself failed (logged): the cut then holds the set's
-    position as before, the safe side."""
+    """the cut's failed record written, its name first in the set's value at ``key`` (:func:`_name_first`); None
+    when either write failed or the name could not be written (logged): the cut then holds the set's position as
+    before, the safe side."""
     try:
+        if not await _name_first(positions, key, cut.cut):
+            return None
         return await record_failed(
             positions, cut, version=version, code=code, pinned=pinned, error=error, prefix=prefix
         )
@@ -2019,7 +2310,7 @@ async def update_set(
     specs = {spec.cut: spec for spec in cuts}
     key = set_position_key(set_name, prefix=position_prefix)
     tables = tuple(at.wanted)
-    position, revision, names, settled = await _start_of(
+    position, revision, names, marked, settled = await _start_of(
         positions, key, writer, set_name, specs, at, failed_prefix=failed_prefix
     )
     rederived = settled is not None
@@ -2110,7 +2401,14 @@ async def update_set(
                 # the cut's own build failed: recorded under its claim before the claim is let go and before the
                 # set's compare-and-set, so the set moves on past it (the owner, 2026-12-09)
                 recorded = await _recorded(
-                    positions, cut, None if choice is None else choice.version, code, at.wanted, exc, failed_prefix
+                    positions,
+                    cut,
+                    None if choice is None else choice.version,
+                    code,
+                    at.wanted,
+                    exc,
+                    failed_prefix,
+                    key,
                 )
                 if recorded is not None:
                     failed[cut] = recorded
@@ -2132,7 +2430,7 @@ async def update_set(
     advanced = False
     if not provisional:
         recorded = frozenset(cut.cut for cut in failed)
-        pruned = await _pruned(writer, set_name, names - recorded, updates, position)
+        pruned = await _pruned(positions, writer, set_name, names - recorded, updates, position, failed_prefix)
         reached, advanced = await _stored(
             positions,
             key,
@@ -2143,6 +2441,7 @@ async def update_set(
             _held_at(position, moved, updates, at.wanted, recorded),
             at.wanted,
             (names, (names - pruned) | recorded, pruned),
+            named=marked,
         )
     log.info(
         "file set: one read for the set",

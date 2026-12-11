@@ -1584,12 +1584,13 @@ async def _set_up(volume: _Volume, night_parts: dict[str, pa.Table], cuts: Seque
 
 
 async def _stored(positions: FakeKvBucket) -> dict[str, str] | None:
-    """the set's position as its key holds it, its tables' positions only (the failed names its value may carry
-    beside them are read by ``_failed_names``); None when absent."""
+    """the set's position as its key holds it, its tables' positions only (the failed names and the mark its value may
+    carry beside them are read by ``_failed_names``); None when absent."""
     entry = await positions.get_entry(key=set_position_key(_SET, prefix=SET_POSITION_PREFIX))
     if entry is None:
         return None
-    return {table: at for table, at in json.loads(entry[0]).items() if table != _built("_FAILED_FIELD")}
+    fields = (_built("_FAILED_FIELD"), _built("_NAMED_FIELD"))
+    return {table: at for table, at in json.loads(entry[0]).items() if table not in fields}
 
 
 async def _hold_at(positions: FakeKvBucket, position: Mapping[str, str]) -> None:
@@ -3269,6 +3270,94 @@ async def test_a_failed_name_is_pruned_once_the_cuts_full_lands_and_an_old_value
     done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
     assert done.named == ("S07",) and done.advanced
     assert await _failed_names(positions) == [], "the failed cut's name outlived its full"
+
+
+async def _names_answer(positions: FakeKvBucket) -> Any:
+    """the set's failed names as a consumer reads them (``failed_names``: one read of the set's key)."""
+    return await _built("failed_names")(cast(KvBucketLike, positions), _SET, position_prefix=SET_POSITION_PREFIX)
+
+
+async def test_the_settle_names_each_cut_it_leaves_out_for_a_record_and_marks_the_names_whole(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if the settle that makes a set's position leaves a recorded cut out of it without naming it (a cut whose
+    first full failed: its record stood with no name, so one read of the set's value said it had none), or does not
+    mark the names whole: VA's first full failed (recorded outside a pass, before the set had a position); the settle
+    over VA, S07 and S01 makes the position from S07 and S01, names VA, and the one read answers whole, VA alone."""
+    record_failed = _failed("record_failed")
+    await _set_up(volume, night_parts, ("S07", "S01"))
+    await record_failed(
+        cast(KvBucketLike, positions),
+        CutKey(_SET, "VA"),
+        version=1,
+        code=_CODE,
+        pinned=_pin(volume),
+        error="E",
+        prefix=FAILED_CUT_PREFIX,
+    )
+    settled = await _settle(pool, lists, volume, copy, positions, ("VA", "S07", "S01"))
+    assert settled.created
+    answer = await _names_answer(positions)
+    assert answer.whole, answer
+    assert answer.names == frozenset({"VA"}), "the settle left a recorded cut out without naming it"
+
+
+async def test_a_name_whose_record_still_stands_is_kept_though_its_listing_reaches_the_sets_start(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a failed cut's name is dropped while its record stands (one read of the set's value would then say
+    it had none, and a consumer prove it unchanged with its failed change missing): the set held at VA's listing (as
+    for a reset), VA's full after the pass failed at a later pin and was recorded through ``record_cut_failed``; the
+    next pass, naming S07 alone, finds VA's listing at its start but VA's record standing, and keeps the name."""
+    record_cut_failed = _built("record_cut_failed")
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    recorded = await record_cut_failed(
+        cast(KvBucketLike, positions),
+        CutKey(_SET, "VA"),
+        version=3,
+        code=_CODE,
+        pinned=_pin(volume),
+        error="E",
+        position_prefix=SET_POSITION_PREFIX,
+        failed_prefix=FAILED_CUT_PREFIX,
+    )
+    assert recorded is not None and await _failed_names(positions) == ["VA"], "named after its record"
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert done.named == ("S07",) and done.advanced
+    assert await _record_of(positions, "VA") is not None
+    assert await _failed_names(positions) == ["VA"], "a name dropped while its record stands"
+
+
+async def test_a_pass_over_a_marked_value_keeps_it_whole_and_names_its_own_failure(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a pass loses the mark it read, or records a cut's failure the one read does not name: the settle makes
+    the position marked; VA's change then fails in its own work; the one read answers whole, VA alone."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    settled = await _settle(pool, lists, volume, copy, positions, ("VA", "S07"))
+    assert settled.created and (await _names_answer(positions)).whole
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    done = await _code_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=_failing("VA", 7))
+    assert _by_cut(done)["VA"].failed is not None and done.advanced
+    answer = await _names_answer(positions)
+    assert answer.whole and answer.names == frozenset({"VA"}), answer
 
 
 def test_a_position_naming_every_cut_of_a_night_size_set_stays_far_under_the_kv_value_limit() -> None:
