@@ -576,7 +576,7 @@ def test_no_research_reads_a_grounded_share_of_zero_and_full_research_one() -> N
     assert no_research[f"{_C}_grounded_share"] == nothing_at_all[f"{_C}_grounded_share"] == 0.0
     assert _moved(_BASE, no_research) == {"grounded_share", "grounded_share_resolved", "unresolved_share"}
     assert f"{_C}_unresolved_share" not in no_research and f"{_C}_unresolved_share" not in nothing_at_all, (
-        "no grader was asked, so no grader noise is read: an arm that did no research never ranks best on it"
+        "no grader was asked, so no grader noise is read: an arm given no documents never ranks best on it"
     )
 
 
