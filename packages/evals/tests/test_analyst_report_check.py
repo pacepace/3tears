@@ -537,7 +537,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: schema), and result_regrade's ``claims_definition`` (its parameter, in the input schema too, its detail naming the
 #: price ceiling and the action that applies it, and its Regrade's claims_definition, claims_redefined and
 #: claim_ceiling_usd). Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "0620e1a00ffad044834c8d97afccafdeb63347cfd08e1e3a11ebc7a1ec99b310"
+#: The evals tool moved again with the claims re-grade's boundary fixes: result_regrade_claims's detail says a second
+#: call grades again what the first lost, and that re-graded web readings pool apart from a live search's. Diffed
+#: against the text served before: nothing else moved.
+_EVALS_BYTES = "3504cc427cfd936a2963a43a9d5d286ef08d37dee01167678e0f1e44715fb68f"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

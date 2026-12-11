@@ -1144,7 +1144,7 @@ async def test_the_hosts_guidance_reaches_both_prompts() -> None:
 #: The identity of :func:`_extractor` over a client of :data:`_MODEL`, from the shipped prompts, schemas, fold, excerpt
 #: rule and budgets. Produced by ``ClaimExtractor.identity`` itself; it moves with any change to them, and with the
 #: fold's classes or Unicode version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/claims|claims:6b6418265283"
+_PINNED_IDENTITY = "scripted/claims|claims:810ac7b2dbe8"
 
 #: The identity the same extractor had while ``restates`` named its original by position in the list. Grades listed
 #: under it never pool with grades whose restatements were named by quote.
