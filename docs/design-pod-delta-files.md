@@ -731,7 +731,7 @@ taken from the notes) is no longer needed once this lands, since nothing expires
     `.fulls/holding.json` before its first round. That one file is read by name and replaced only by a higher pair.
     **Order:** readers still take the highest term, then the newest sequence in it, by name. Nothing a reader does
     changes. Writes are fenced by `(term, holding)`: a publish or a clean-up whose pair is below the claimed pair is
-    refused. A publish is refused with `StaleHoldingError`, a `StaleTermError`, so each round's existing "stale"
+    refused. A publish is refused with a `StaleTermError` (its message names the holding), so each round's existing "stale"
     path keeps its files and leaves its written parts for the newest holding to sweep. A clean-up lists nothing,
     because a part no manifest names yet may be the newest holding's, unpublished. Each manifest carries its holding.
     **Rollout, expand (now):** a writer that passes a holding claims, checks and records it. One that passes none

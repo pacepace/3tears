@@ -1414,7 +1414,7 @@ async def test_the_shared_record_carries_the_run_id_and_one_written_without_it_r
 
 
 # the shared record's bounds, as numbers: the record shares the platform's bounded leases bucket with every lease
-# (background_operation.OUTCOME_RECORD_MAX_BYTES, _RECORDED_ERROR_CHARS)
+# (background_operation._OUTCOME_RECORD_MAX_BYTES, _RECORDED_ERROR_CHARS)
 _RECORD_MAX_BYTES = 4096
 _ERROR_CHARS = 512
 

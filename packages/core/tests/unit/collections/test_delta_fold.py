@@ -85,7 +85,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullPart,
     FullTable,
     STORE_LAYOUT,
-    StaleHoldingError,
+    StaleTermError,
     claim_holding,
     claimed_holding,
     current_full_manifest,
@@ -96,6 +96,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     write_full_part,
 )
 from threetears.core.testing.published_copy import SharedCopy  # noqa: E402
+from packages.core.tests.copy_workers_support import as_the_pool  # noqa: E402
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError  # noqa: E402
 from threetears.core.collections.generation import split_generation_token  # noqa: E402
 from threetears.core.keyed import ThreadedDuckDB, read_keyed_arrow  # noqa: E402
@@ -1289,7 +1290,8 @@ def test_an_older_holding_s_round_at_the_same_term_neither_publishes_nor_sweeps_
     )
     # the older holding's round, at the same term, with a commit due
     file = writer.save(_votes("TX", range(10), 1))
-    answer = delta_fold.fold_round(
+    answer = as_the_pool(
+        delta_fold.fold_round,
         str(tmp_path),
         7,
         (FoldedTable.of(schema, scope=_SCOPE).plain(),),
@@ -1313,7 +1315,7 @@ def test_an_older_holding_s_round_at_the_same_term_neither_publishes_nor_sweeps_
     assert current_full_manifest(tmp_path) == first
     assert (tmp_path / newer.whole_file).exists(), "the newer holding's unpublished part is kept"
     assert deletable_full_files(tmp_path, term=7, holding=10) == [], "an older holding's clean-up lists nothing"
-    with pytest.raises(StaleHoldingError):
+    with pytest.raises(StaleTermError, match="a later holding of the write lease began"):
         publish_full_manifest(tmp_path, term=7, tables=dict(first.tables), holding=10)
     published = publish_full_manifest(
         tmp_path, term=7, tables={"votes": FullTable(version="inc:1", parts=(newer,))}, holding=20

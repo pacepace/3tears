@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, agent-tools: the enforcement suite's reds on the line cleared
+
+**Changed**. A pod-state bucket that cannot be opened (`KVLease.state_bucket`'s fallback to the leases bucket), a key
+that cannot be carried into it, and an old copy that cannot be removed from the leases bucket are counted on
+`threetears_l2_degraded_total{table="pod_state", op="open"|"carry"|"delete_old"}` and logged through `degrade_l2`, in
+place of a plain warning or `contain`. `PodStateBucket.put`/`create`/`update` refuse a `ttl` (`ValueError`): the state
+never lapses, and no caller passed one. A pass's cleared-prefix read of the copy moved to
+`copy_reads.cleared_rows` (with `ClearedRead`, `PREFIX_BATCH`), the copy follower's caller unchanged in what it reads.
+Names added in this line with no caller are gone from the public surface: `background_operation.OUTCOME_RECORD_MAX_BYTES`
+(now private; the bound is unchanged at 4096), `landed_cuts.NIGHT_SET_GROUP_BYTES` (the figure is held by its size
+test) and `volume_fulls.StaleHoldingError` (an older holding's publish raises `StaleTermError`, as every round already
+caught it). None of the three was released.
+
 ### core, nats: the file sets' lasting state moves out of the leases bucket into `pod-state` (expand step)
 
 **Changed**. A cut's landed note, a set's position and a failed cut's record never lapse, and they sat in the
@@ -19,8 +32,8 @@ record cleared goes from both). Where the hub does not declare or grant `pod-sta
 before, for that lease's life. `LandedCuts` keeps its notes there, and `LandedFollow` watches the notes in both buckets
 while pods move over (`pod_state.state_buckets`), so it hears an old pod's note and a new pod's.
 `subject_permissions`: a tool pod is granted `{ns}-pod-state` on its own keys, as it is `{ns}-leases`; the hub holds
-the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). `landed_cuts.NIGHT_SET_GROUP_BYTES` is now what a
-night group holds in `pod-state`: 251,904 (its longer subject, 3 bytes a key more than in `leases`). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
+the whole bucket. `l2_sizes` reports it as its own kind, `pod-state` (kept whole). A night group
+holds 251,904 bytes in `pod-state` (`test_landed_cuts`' size test pins it) (its longer subject, 3 bytes a key more than in `leases`). **Consumers**: pass `await lease.state_bucket()` where a set's positions or failed records took
 `await lease.bucket()`; the first call decides (`LandedFollow.run` makes it as the follow starts). Old pods keep working: nothing they read is removed. The
 contract step (no fallback read, `pod-state` required at start, the old keys purged from `leases`) comes once every
 pod runs this.
@@ -68,10 +81,10 @@ that ever failed and was cleared (cobalt dev: 417 markers beside 11 live records
 now leaves the lapsing marker a released lease leaves (`lease.RELEASED_MARKER_TTL`); a cut failing again meanwhile is
 recorded over it. Same KV call count.
 
-**Added**. `landed_cuts.NIGHT_SET_GROUP_BYTES` (248,832): what one night-size group of sets' landed notes and set
-positions hold in the leases bucket (21 sets, 1,075 cuts: 248,233 bytes, about 219 a note), so the bucket's cap is set
-as groups x this + the leases and beats. A unit test builds the group from the code's own keys and encoders and fails
-when a note or a position changes size.
+**Added**. A proven size for one night-size group of sets' landed notes and set positions in the leases bucket
+(21 sets, 1,075 cuts: 248,233 bytes, about 219 a note), so the bucket's cap is set as groups x this + the leases and
+beats. A unit test (`test_landed_cuts`) builds the group from the code's own keys and encoders, holds the figure, and
+fails when a note or a position changes size.
 
 ### agent-tools, core: a background operation's shared record is at most 4 KiB, and a gone writer's or copy's beat leaves nothing in the leases bucket
 
@@ -81,7 +94,7 @@ every lease acquire and cut claim on every pod. Two kinds of entry in it had no 
 - `SharedOutcome` stored a run's whole rendered result and its whole error. A drain's result grows with the units it
   ran (the reports' load renders every refresh it made), so one record could take a large part of the bucket: on
   cobalt dev the bucket swung 687,009 <-> 974,180 bytes and refused writes "maximum bytes exceeded". Now a record is at
-  most `OUTCOME_RECORD_MAX_BYTES` (4096): a failed run's reason is kept to 512 characters (its type and the start of
+  most 4096 bytes: a failed run's reason is kept to 512 characters (its type and the start of
   its message, saying it was cut), and a result whose record would be larger is replaced by
   `{"omitted": "the result is N bytes ..."}`. The replica that ran the run reports it whole from its own memory; a
   reader on older code reads the note as the result. No KV call is added.
@@ -259,7 +272,7 @@ is the write's version, so two holdings with no write between share it. `HeldLea
 lease's entry got when the holding began, a number every later holding's is above. `CoalescedRun.holding` (and
 `CoalescedOperation.holding` in agent-tools) gives the number of the run in progress. `DeltaFolds.start(holding=)` claims `(term, holding)` on the volume (`.fulls/holding.json`,
 `claim_holding`, `claimed_holding`) and hands it to every round. `publish_full_manifest(holding=)` refuses an older
-pair with `StaleHoldingError`, a `StaleTermError`, so each round's stale path keeps its files.
+pair with a `StaleTermError` whose message names the later holding, so each round's stale path keeps its files.
 `deletable_full_files(term=, holding=)` lists nothing for an older pair. Each manifest records its `holding`. A
 manifest without it reads as before, and old readers ignore it. Design decision 61. **Consumers:** reports must pass
 `holding=` to `DeltaFolds.start` (its refresh operation's `CoalescedOperation.holding`) for the fence to take effect.

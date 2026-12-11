@@ -107,7 +107,6 @@ if TYPE_CHECKING:
     from threetears.core.coordination.lease import KVLease
 
 __all__ = [
-    "OUTCOME_RECORD_MAX_BYTES",
     "BackgroundOperation",
     "OperationOutcome",
     "OperationState",
@@ -164,7 +163,7 @@ _DEFAULT_PUBLISH_ATTEMPTS: Final = 8
 #: 4 KiB is the size of ~30 envelopes, so a pod with a handful of operations takes well under 1% of the bucket with
 #: its records. A record over it keeps everything but its result, which is replaced by a note of its size: the replica
 #: that ran it reports the whole result from its own memory, and its log has it.
-OUTCOME_RECORD_MAX_BYTES: Final = 4096
+_OUTCOME_RECORD_MAX_BYTES: Final = 4096
 
 #: the most characters of a failed run's reason (``<ExceptionType>: <message>``) the shared record keeps. WHY: an
 #: exception's message has no bound (a driver error quoting its statement, a group of errors); the record says the
@@ -236,7 +235,7 @@ class SharedOutcome:
     not encode makes :meth:`publish` raise, and the operation, which logs it, keeps its own outcome.
 
     **A record is small, whatever the run.** The entry shares the platform's bounded ``leases`` bucket with every
-    lease, so it is at most :data:`OUTCOME_RECORD_MAX_BYTES`: a failed run's reason is kept to its type and the start
+    lease, so it is at most :data:`_OUTCOME_RECORD_MAX_BYTES`: a failed run's reason is kept to its type and the start
     of its message (512 characters), and a result whose record would be larger is replaced by a note of its size.
     The replica that ran the run reports it whole from its own memory, and its log has it.
 
@@ -376,16 +375,16 @@ class SharedOutcome:
             "run_id": outcome.run_id,
         }
         value = serialize_to_json(body)
-        if len(value) > OUTCOME_RECORD_MAX_BYTES:
+        if len(value) > _OUTCOME_RECORD_MAX_BYTES:
             # the shared bucket is bounded and shared with every lease: the record keeps the run, never a result of
-            # any size (OUTCOME_RECORD_MAX_BYTES); a reader that predates this reads the note as the result
+            # any size (_OUTCOME_RECORD_MAX_BYTES); a reader that predates this reads the note as the result
             log.warning(
                 "the run's result is too large for the shared record; the record names its size instead",
-                extra={"extra_data": {"key": self._key, "bytes": len(value), "bound": OUTCOME_RECORD_MAX_BYTES}},
+                extra={"extra_data": {"key": self._key, "bytes": len(value), "bound": _OUTCOME_RECORD_MAX_BYTES}},
             )
             body["result"] = {
                 "omitted": f"the result is {len(value)} bytes as JSON, over the shared record's "
-                f"{OUTCOME_RECORD_MAX_BYTES}; replica {self.replica} reports it whole"
+                f"{_OUTCOME_RECORD_MAX_BYTES}; replica {self.replica} reports it whole"
             }
             value = serialize_to_json(body)
         return value

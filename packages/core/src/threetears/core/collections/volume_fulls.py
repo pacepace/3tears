@@ -170,7 +170,6 @@ __all__ = [
     "FullTable",
     "START_PLAN_ORDER",
     "StagedFull",
-    "StaleHoldingError",
     "StaleTermError",
     "StatesNotSplitError",
     "VolumeFulls",
@@ -314,14 +313,12 @@ _ZONED_TEXT: Final = r"(Z|[+-]\d\d(:?\d\d)?)$"
 
 class StaleTermError(RuntimeError):
     """a writer would publish a full under a term older than the current manifest's: another writer took the lease
-    since, so this one's full is refused before it is written (readers would ignore it anyway)."""
+    since, so this one's full is refused before it is written (readers would ignore it anyway).
 
-
-class StaleHoldingError(StaleTermError):
-    """a writer would publish a full from a holding of the write lease older than the one claimed on the volume
-    (:func:`claim_holding`, decision 61): a later holding began since, maybe at the same term, so this one's full is
-    refused before it is written. A :class:`StaleTermError`, so every round's existing stale path takes it: its files
-    are kept for the next round, and the parts it wrote are left for the newest holding's clean-up."""
+    Raised too for a full from a holding of the write lease older than the one claimed on the volume
+    (:func:`claim_holding`, decision 61): a later holding began since, maybe at the same term. Every round's stale path
+    takes both alike (its files are kept for the next round, the parts it wrote left for the newest holding's
+    clean-up), so the message alone tells them apart: no caller catches the holding's case by its own type."""
 
 
 def fingerprint_kinds(types: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -1908,6 +1905,20 @@ def claimed_holding(root: Path) -> tuple[int, int] | None:
     return None if body is None else (int(body["term"]), int(body["holding"]))
 
 
+def _holding_claim(term: int, holding: int) -> bytes:
+    """a holding's claim as the file holds it, the text :func:`claimed_holding` parses: two numbers, written once per
+    holding of the write lease. No row passes here, so it is no slow path: the JSON is the claim file's own form.
+
+    :param term: the writer's term
+    :ptype term: int
+    :param holding: the holding's number
+    :ptype holding: int
+    :return: the claim file's bytes
+    :rtype: bytes
+    """
+    return json.dumps({"term": term, "holding": holding}, sort_keys=True).encode()
+
+
 def claim_holding(root: Path, *, term: int, holding: int) -> tuple[int, int]:
     """claim the volume for a holding of the write lease (decision 61): from now on a publish or a clean-up of an
     older ``(term, holding)`` is refused (:func:`publish_full_manifest`, :func:`deletable_full_files`). Written only
@@ -1934,7 +1945,7 @@ def claim_holding(root: Path, *, term: int, holding: int) -> tuple[int, int]:
         final = root / _FULLS / _HOLDING
         final.parent.mkdir(parents=True, exist_ok=True)
         partial = final.parent / f".{_HOLDING}.{uuid.uuid7().hex}{_PARTIAL_SUFFIX}"
-        raw = json.dumps({"term": term, "holding": holding}, sort_keys=True).encode()
+        raw = _holding_claim(term, holding)
         replaced = False
         try:
             with partial.open("wb") as sink:
@@ -1971,7 +1982,7 @@ def publish_full_manifest(
     :return: the manifest published
     :rtype: FullManifest
     :raises StaleTermError: when the current manifest's term is higher: another writer took the lease since
-    :raises StaleHoldingError: when a later holding claimed the volume (:func:`claimed_holding` above ``(term,
+    :raises StaleTermError: also when a later holding claimed the volume (:func:`claimed_holding` above ``(term,
         holding)``): it may hold this very term, and its parts not yet published are named by no manifest
     :raises FileExistsError: when the name is taken (two writers of one term: the lease was not held)
     """
@@ -1993,7 +2004,7 @@ def publish_full_manifest(
         # rename against the replay's 40 s between the two publishes
         claimed = claimed_holding(root)
         if claimed is not None and claimed > (term, holding):
-            raise StaleHoldingError(
+            raise StaleTermError(
                 f"the volume is claimed by holding {claimed[1]} at term {claimed[0]}, past this writer's holding "
                 f"{holding} at term {term}: a later holding of the write lease began"
             )

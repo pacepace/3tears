@@ -17,7 +17,7 @@ from threetears.core.collections.cut_updates import SET_POSITION_PREFIX, NamesKn
 from threetears.core.collections.failed_cuts import FAILED_CUT_PREFIX
 from threetears.core.collections.file_set_files import read_live_positions
 from threetears.core.collections.file_sets import FileSetPositions
-from threetears.core.collections.landed_cuts import NIGHT_SET_GROUP_BYTES, LandedCuts
+from threetears.core.collections.landed_cuts import LandedCuts
 from threetears.core.coordination import KVLease
 from threetears.core.ddl.row_epoch import restore_floor
 from threetears.core.testing.kv import FakeKvBucket, FakeNatsClient
@@ -176,10 +176,33 @@ def _group_sets() -> tuple[str, ...]:
     return tuple(f"{_CATEGORY}/{_REPORT_SET}/{report}" for report in reports)
 
 
+#: what one night-size group of sets' landed notes and set positions hold in the ``pod-state`` bucket (apart from the
+#: leases since 2026-12-11: ``threetears.core.coordination.pod_state``), as the NATS server's memory store counts a
+#: message (subject + headers + value + 16 bytes), so the bucket's cap is set from a number the code proves: groups
+#: held at once x this, with the failed records' few keys (the hub's ``pod_state_max_bytes``). A group is the sets one
+#: consumer run writes together: on cobalt dev, the reports product's report set, 21 sets (15 reports, 6 with their
+#: internal twin) of 1,075 cuts. The arithmetic, at that shape:
+#:
+#: - a note, 1,075 of them, 238,380 bytes (about 222 each): the subject ``$KV.aibots-pod-state.`` + the stored key
+#:   ``tool_pod-<32 hex>.file-set-landed.<category>.<set>.<report>[.internal].<state>`` (about 126), the version as
+#:   decimal text (an epoch, 17), the compare-and-set header its write carries (``Nats-Expected-Last-Subject-Sequence``
+#:   at a 10-digit revision, 61) and the store's 16;
+#: - a set's position, 21 of them, 13,141 bytes (about 626 each): six tables' ``<incarnation>:<count>@<place>`` and
+#:   the ``#named`` mark, with the same header and overhead;
+#: - 251,521 bytes in all, rounded up to the next KiB here (in the leases bucket's shorter subject, 3 bytes a key
+#:   less: 248,233).
+#:
+#: Neither is ever removed (a note lives as long as the bucket). The size test below builds the group from the code's
+#: own keys and encoders and asserts the sum sits in the KiB under this, so a note made one byte bigger (1,075 bytes a
+#: group) fails it, and so does a smaller one until this is lowered to match. Kept here, where it is proven: no code
+#: reads it (tests/enforcement/test_public_api_has_a_caller.py holds a public name to a caller in src)
+_NIGHT_SET_GROUP_BYTES = 251_904
+
+
 async def test_a_night_size_group_of_sets_notes_and_positions_hold_the_bytes_the_pod_state_bucket_is_sized_by() -> None:
     """Flips if a landed note or a set's position grows, or the group's count of keys moves: the shared pod-state bucket
     (memory, a hard cap, discard new: full, every new note or position is refused) is sized as groups x
-    ``NIGHT_SET_GROUP_BYTES``, and a note is never removed (it lives as long as the bucket). Every key and value is the
+    ``_NIGHT_SET_GROUP_BYTES``, and a note is never removed (it lives as long as the bucket). Every key and value is the
     code's own: ``LandedCuts.announce`` writes each note at an epoch as the reports product's versions are, and each set's
     position is the one ``cut_updates.name_failed_cuts`` stores, at a copy incarnation and position of night size."""
     bucket = await FakeNatsClient().kv_bucket(name=_STATE_BUCKET)
@@ -210,7 +233,7 @@ async def test_a_night_size_group_of_sets_notes_and_positions_hold_the_bytes_the
     held = bucket.stored_bytes + messages * len(_CAS_HEADER)
     print(f"a night group: {messages} keys, {held} bytes, {held / messages:.0f} a key")
     assert (len(sets), messages) == (21, 1_075 + 21), "the group's shape is not the night's"
-    assert held <= NIGHT_SET_GROUP_BYTES < held + 1024, (
-        f"a night group holds {held} bytes in the pod-state bucket; NIGHT_SET_GROUP_BYTES says {NIGHT_SET_GROUP_BYTES}: "
-        "a note or a position changed size, so the bucket's cap and this constant are set again from the new figure"
+    assert held <= _NIGHT_SET_GROUP_BYTES < held + 1024, (
+        f"a night group holds {held} bytes in the pod-state bucket; _NIGHT_SET_GROUP_BYTES says {_NIGHT_SET_GROUP_BYTES}: "
+        "a note or a position changed size, so the bucket's cap and this figure are set again from the new one"
     )
