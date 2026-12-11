@@ -54,7 +54,7 @@ French passes the same checks as one in English.
 
 ## Late requirements
 
-- **LR-1** (2026-12-11 · why: new-consumer · surfaced: 24adca511) — A stored cell graded under an earlier claim
+- **LR-6** (2026-12-11 · why: new-consumer · surfaced: 24adca511) — A stored cell graded under an earlier claim
   definition can be graded again under today's, keeping the old grade: Discodon's owner-approved AFTER re-grade of prod
   runs 01a26527 and 01a26548 (10 cells, every one with a lost ground step) needs it, and Chunk 01 moved the verifier's
   identity. Impact walk: `run/regrade.py` change; `run/rejudge.py` (`claims_due_rejudge`, the fingerprint refusal)
@@ -62,6 +62,8 @@ French passes the same checks as one in English.
   readers of `claim_fingerprints` (`analysis/bundle`, `analysis/lenses`) checked in the chunk; `run_remeasure` checked,
   unaffected (no model call). Found by grep on `claim_fingerprints`, `claims_due_rejudge`, `result_regrade`; a
   paraphrased restatement elsewhere may be missed.
+
+## Scope and planning decisions
 
 **Out of scope:** a classifier or second model judging support. The truth step's repair rule (a truth failure still
 costs the criterion). Discodon's template. The before/after unresolved rate on prod cells is Discodon's re-grade
@@ -97,13 +99,13 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
   out, instead of raising; the ceiling raises with a new loss (name it in the `ClaimLoss` vocabulary and its docs).
   The truth step's path is untouched. The module docstring's "Repair, not refusal" and "Truth and groundedness fail
   apart" paragraphs say the new rule.
-- Schema (`schema/models.py`, `schema/versioning.py`): `GradedClaim` records unresolved, its failure text and the
+- Schema (`packages/evals/src/threetears/evals/schema/models.py`, `packages/evals/src/threetears/evals/schema/versioning.py`): `GradedClaim` records unresolved, its failure text and the
   grader's last reply; `ClaimJudgeCounts` counts `unresolved_specific`; `ClaimTally`/`ClaimGrade` validators accept a
   completed step with unresolved claims; next core minor, additive.
 - `readings.py`: `grounded_share` formula unchanged in words but stated over unresolved claims; add
   `grounded_share_resolved` (diagnostic) and `unresolved_share` (ranked, lower is better), both grounded-only.
-- Every reader of the readings vocabulary that lists them (metrics descriptors, `quick/claims.py`,
-  `analysis/bundle/cell_reads.py`, host vocabulary registers, docs) updated.
+- Every reader of the readings vocabulary that lists them (metrics descriptors, `packages/evals/src/threetears/evals/quick/claims.py`,
+  `packages/evals/src/threetears/evals/analysis/bundle/cell_reads.py`, host vocabulary registers, docs) updated.
 - CHANGELOG `## Unreleased` entry (Changed / Hosts: new readings, new loss name, stored fields).
 - Acceptance: a cell with 1 of 50 unresolved keeps the step and reads 49/50-style lower bound, the resolved upper bound
   and a 2% unresolved share; 3 of 6 loses the step with the new loss; 2 of 6 keeps it (floor of 2); truth repair
