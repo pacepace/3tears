@@ -79,6 +79,7 @@ __all__ = [
     "GATEWAY_DOOR_PROOF_NONCE_BUCKET",
     "KV_STREAM_PREFIX",
     "PARKED_WRITES_BUCKET",
+    "POD_STATE_BUCKET",
     "MAX_COORDINATION_BUCKETS",
     "MAX_COORDINATION_BUCKET_SUFFIX_CHARS",
     "SERVER_USER_INFO_SUBJECT",
@@ -122,6 +123,13 @@ DELTA_FILES_FORWARD_FAMILY: Final = "delta-files"
 #: (``threetears.core.collections.lost_writes``): a tool pod that opts in to delta files reads them, never writes, to
 #: tell a load's writer gone (``threetears.core.collections.delta_recreate``)
 WRITER_BEAT_KEY_SCOPE: Final = "write-ledger"
+
+#: the platform's shared bucket a tool pod keeps its file sets' lasting state in (``{ns}-pod-state``: landed notes,
+#: set positions, failed cuts' records; ``threetears.core.coordination.pod_state``), beside ``{ns}-leases`` and
+#: owner-keyed as it is. WHY its own bucket (the owner's ruling, 2026-12-11): kept in ``leases`` (1 MiB, discard new),
+#: two report sets' notes filled it on cobalt dev and every new lease was refused; apart, a full one refuses state
+#: alone. Declared and bounded by the hub, as every shared pod bucket is
+POD_STATE_BUCKET: Final = "pod-state"
 
 #: grammar every L2 key-scope segment must satisfy, matched as a whole string.
 #:
@@ -2314,6 +2322,10 @@ def _tool_pod(
             # ``scope`` (``threetears.scrape.operator_session``), so replicas of one pod contend
             # for one key and no pod can read, steal or release another pod's claim.
             JsResource.kv_owner_keys(f"{ns}-leases", scope=scope, writable=True),
+            # the file sets' state kept beside those leases and never lapsing (landed notes, set positions, failed
+            # cuts' records: ``threetears.core.coordination.pod_state``), moved out of ``leases`` on 2026-12-11 so a
+            # full one refuses state alone, never a lease. The same owner-keyed grant as ``leases``, nothing wider
+            JsResource.kv_owner_keys(f"{ns}-{POD_STATE_BUCKET}", scope=scope, writable=True),
             # NO grant on the result stream. a result rides JetStream rather than a core publish so
             # a CONSUMER-side reconnect cannot lose an answer that took twenty minutes to compute,
             # but this pod only publishes it -- a core publish acknowledged on its own inbox -- and
@@ -2652,6 +2664,7 @@ def _hub(
             JsResource.kv(f"{ns}-ratelimits", scope=None, writable=True),
             JsResource.kv(f"{ns}-proxy_assertion_nonces", scope=None, writable=True),
             JsResource.kv(f"{ns}-leases", scope=None, writable=True),
+            JsResource.kv(f"{ns}-{POD_STATE_BUCKET}", scope=None, writable=True),
             # the hub's parked writes: extra writes that failed, done again under a lease until they land
             # (``threetears.core.coordination.parked_writes``); the hub alone parks and works them
             JsResource.kv(f"{ns}-{PARKED_WRITES_BUCKET}", scope=None, writable=True),

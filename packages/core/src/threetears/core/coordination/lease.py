@@ -64,10 +64,12 @@ from uuid import uuid7
 
 from threetears.core.serialization import deserialize_from_json, json_datetime, serialize_to_json
 from threetears.core.sync import run as run_sync
-from threetears.nats.errors import LockLossReason
+from threetears.nats.errors import KvError, LockLossReason
+from threetears.nats.subject_permissions import POD_STATE_BUCKET
 from threetears.observe import contain, get_logger
 
 from threetears.core.coordination._owner_scope import owner_scoped_key, validated_key_scope
+from threetears.core.coordination.pod_state import PodStateBucket
 
 if TYPE_CHECKING:
     # From the submodule, not the package: these three are Protocols that
@@ -1008,6 +1010,9 @@ class KVLease:
         self._create_if_missing = create_if_missing
         self._bucket: "KvBucketLike | None" = bucket
         self._bucket_lock = asyncio.Lock()
+        # the bucket the state kept beside the leases lives in (``state_bucket``), decided once
+        self._state: "KvBucketLike | None" = None
+        self._state_lock = asyncio.Lock()
         self._expire_entries = expire_entries
         self._released_marker_ttl = released_marker_ttl
         self._holds = _Holds()
@@ -1085,6 +1090,63 @@ class KVLease:
         :rtype: KvBucketLike
         """
         return await self._ensure_bucket()
+
+    async def state_bucket(self) -> "KvBucketLike":
+        """the bucket the file sets' lasting state kept beside these leases lives in (landed notes, set positions,
+        failed cuts' records: :mod:`~threetears.core.coordination.pod_state`), its keys led by :meth:`stored_key` as
+        the leases' are. Decided once, at the first call, and said in one log line; a consumer calls it as it starts,
+        so the one bind it may wait on is never on a pass.
+
+        - A lease on the platform's shared ``leases`` bucket, opened through its client: the platform's
+          ``pod-state`` bucket (:data:`~threetears.nats.subject_permissions.POD_STATE_BUCKET`), read through to
+          ``leases`` while pods move over (:class:`~threetears.core.coordination.pod_state.PodStateBucket`), opened as
+          the lease opens its own (bind only when the lease binds only).
+        - The same, where ``pod-state`` cannot be bound (absent: a hub that does not declare it yet; or refused: one
+          that does not grant it): the lease's own bucket, for this lease's life, as before the bucket existed.
+        - A lease on any other bucket, or handed its bucket: the lease's own bucket; nothing else is opened.
+
+        :return: the bucket the state is kept in
+        :rtype: KvBucketLike
+        """
+        if self._state is None:
+            async with self._state_lock:
+                if self._state is None:
+                    self._state = await self._opened_state()
+        return self._state
+
+    async def _opened_state(self) -> "KvBucketLike":
+        """open the bucket :meth:`state_bucket` answers (its docstring says which), once.
+
+        :return: the bucket
+        :rtype: KvBucketLike
+        """
+        leases = await self._ensure_bucket()
+        state: "KvBucketLike" = leases
+        if self._client is not None and self._bucket_name == self._default_bucket_name():
+            try:
+                opened = await self._client.kv_bucket(
+                    name=POD_STATE_BUCKET, history=1, create_if_missing=self._create_if_missing
+                )
+            except KvError as exc:
+                # NOSILENT: the hub does not declare (or grant) the bucket yet: the state stays where it was, for this
+                # lease's life, said once here; the next start looks again
+                log.warning(
+                    "pod state: no %s bucket for this process (%s); its file-set state stays in %s for its life, as "
+                    "before; a restart after the hub declares it moves it over",
+                    POD_STATE_BUCKET,
+                    type(exc).__name__,
+                    self._bucket_name,
+                    extra={"extra_data": {"bucket": POD_STATE_BUCKET, "kept_in": self._bucket_name}},
+                )
+            else:
+                state = PodStateBucket(opened, leases, marker_ttl=self._released_marker_ttl)
+                log.info(
+                    "pod state: file-set state is written to %s and read there first, then from %s",
+                    POD_STATE_BUCKET,
+                    self._bucket_name,
+                    extra={"extra_data": {"bucket": POD_STATE_BUCKET, "read_through": self._bucket_name}},
+                )
+        return state
 
     async def holder(self, key: str) -> str | None:
         """who holds the lease named ``key`` now, without contending for it.
