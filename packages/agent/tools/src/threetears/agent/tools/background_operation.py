@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     from threetears.core.coordination.lease import KVLease
 
 __all__ = [
+    "OUTCOME_RECORD_MAX_BYTES",
     "BackgroundOperation",
     "OperationOutcome",
     "OperationState",
@@ -153,6 +154,22 @@ _ENDED_RUN_IDS: Final = 16
 
 #: how many times a write of the shared outcome is tried again after another replica's write beat it
 _DEFAULT_PUBLISH_ATTEMPTS: Final = 8
+
+#: the most bytes one shared outcome record holds (:class:`SharedOutcome`). WHY: the record lives in the platform's
+#: shared ``leases`` bucket, which the hub bounds at 1 MiB with ``discard: new`` -- a full bucket refuses every NEW key,
+#: every lease acquire and cut claim included, on every pod. A record held a run's whole rendered result, and a drain's
+#: result grows with the units it ran (the reports' load renders every refresh it made, each with a report per table),
+#: so one record had no bound: on cobalt dev the bucket swung 687,009 <-> 974,180 bytes (93% of its bound) and refused
+#: writes "maximum bytes exceeded" (2026-12-11). A lease envelope is ~140 bytes and the bucket is sized for ~4k of them;
+#: 4 KiB is the size of ~30 envelopes, so a pod with a handful of operations takes well under 1% of the bucket with
+#: its records. A record over it keeps everything but its result, which is replaced by a note of its size: the replica
+#: that ran it reports the whole result from its own memory, and its log has it.
+OUTCOME_RECORD_MAX_BYTES: Final = 4096
+
+#: the most characters of a failed run's reason (``<ExceptionType>: <message>``) the shared record keeps. WHY: an
+#: exception's message has no bound (a driver error quoting its statement, a group of errors); the record says the
+#: reason's type and its start, the replica's own status and its log keep it whole
+_RECORDED_ERROR_CHARS: Final = 512
 
 #: what both tools answer before the pod has built the operation
 _NOT_READY: Final = "the pod is not ready to run this yet (its storage is still being reached); try again shortly"
@@ -217,6 +234,11 @@ class SharedOutcome:
     read back is that JSON form, already rendered: give this the ``render_result`` the status tool
     is given, and the tool reports a run the same way whichever replica ran it. A result that does
     not encode makes :meth:`publish` raise, and the operation, which logs it, keeps its own outcome.
+
+    **A record is small, whatever the run.** The entry shares the platform's bounded ``leases`` bucket with every
+    lease, so it is at most :data:`OUTCOME_RECORD_MAX_BYTES`: a failed run's reason is kept to its type and the start
+    of its message (512 characters), and a result whose record would be larger is replaced by a note of its size.
+    The replica that ran the run reports it whole from its own memory, and its log has it.
 
     **Which runs are recorded.** Every failed run, and every succeeded run whose result ``ran`` says
     did the work (every one, without ``ran``). A succeeded run that did nothing (another replica
@@ -345,16 +367,28 @@ class SharedOutcome:
         result: Any = outcome.result
         if result is not None and self._render_result is not None:
             result = self._render_result(result)
-        return serialize_to_json(
-            {
-                "replica": self.replica,
-                "started_at": outcome.started_at,
-                "finished_at": outcome.finished_at,
-                "result": result,
-                "error": outcome.error,
-                "run_id": outcome.run_id,
+        body = {
+            "replica": self.replica,
+            "started_at": outcome.started_at,
+            "finished_at": outcome.finished_at,
+            "result": result,
+            "error": _recorded_error(outcome.error),
+            "run_id": outcome.run_id,
+        }
+        value = serialize_to_json(body)
+        if len(value) > OUTCOME_RECORD_MAX_BYTES:
+            # the shared bucket is bounded and shared with every lease: the record keeps the run, never a result of
+            # any size (OUTCOME_RECORD_MAX_BYTES); a reader that predates this reads the note as the result
+            log.warning(
+                "the run's result is too large for the shared record; the record names its size instead",
+                extra={"extra_data": {"key": self._key, "bytes": len(value), "bound": OUTCOME_RECORD_MAX_BYTES}},
+            )
+            body["result"] = {
+                "omitted": f"the result is {len(value)} bytes as JSON, over the shared record's "
+                f"{OUTCOME_RECORD_MAX_BYTES}; replica {self.replica} reports it whole"
             }
-        )
+            value = serialize_to_json(body)
+        return value
 
     def _decoded(self, value: bytes) -> RecordedOutcome | None:
         """the run an entry's value holds.
@@ -1600,6 +1634,22 @@ class OperationStatusTool(_OperationTool):
             where = f", on another replica ({last['replica']})," if last.get("other_replica") else ""
             sentence += f"; the last run{where} {ended} at {last['finished_at']}: {detail}"
         return ToolResult(success=True, content=sentence, metadata=status)
+
+
+def _recorded_error(error: str | None) -> str | None:
+    """a failed run's reason as the shared record keeps it: its type and the start of its message, at most
+    :data:`_RECORDED_ERROR_CHARS` characters, saying when it was cut.
+
+    :param error: the reason, ``<ExceptionType>: <message>``; None for a run that succeeded
+    :ptype error: str | None
+    :return: the reason, cut to the bound when longer; None when there is none
+    :rtype: str | None
+    """
+    recorded = error
+    if error is not None and len(error) > _RECORDED_ERROR_CHARS:
+        said = f" [cut: {len(error)} characters; the replica's log has it whole]"
+        recorded = error[: _RECORDED_ERROR_CHARS - len(said)] + said
+    return recorded
 
 
 def _mark_error_seen(task: asyncio.Task[None]) -> None:

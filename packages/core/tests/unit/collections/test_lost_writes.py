@@ -1503,3 +1503,27 @@ async def test_a_split_run_deleted_of_an_owner_of_owed_files_names_one_owed_file
         for prefix, epoch in zip(record.prefixes or [], record.run_deleted_at or [], strict=True)
     ]
     assert named == _deleted(), "every prefix once, in the change's order, each with its own delete epoch"
+
+
+async def test_a_stopped_and_a_recovered_writer_s_beat_keys_leave_nothing_in_the_leases_bucket() -> None:
+    """Flips if a writer's beat key outlives its process in the shared, bounded leases bucket: a clean stop or the
+    recovery of a dead writer leaving a delete marker that is never written over (the key names a process id no process
+    takes again), kept until the hub's next start swept it and listed by every recovery pass meanwhile."""
+    nats, pool, source = FakeNatsClient(), _Pool(), _Source()
+    writer_clock, holder_clock, clean_clock = _Clock(), _Clock(), _Clock()
+    writer = _backstop(nats, "writer", writer_clock, source, pool, WriteLedger(clock=writer_clock), recover=False)
+    holder = _backstop(nats, "holder", holder_clock, source, pool, WriteLedger(clock=holder_clock))
+    clean = _backstop(nats, "clean", clean_clock, source, pool, WriteLedger(clock=clean_clock), recover=False)
+    bucket = await nats.kv_bucket(name="leases")
+
+    await writer.beat()  # then it died
+    await clean.start()
+    assert await _beaten(bucket, clean.key)
+    assert await clean.stop(drain_seconds=0) == 0
+    holder_clock.at = writer_clock.at + _STALE + 5
+    await holder.beat()
+    assert (await holder.recover_pass()).recovered == ("writer",)
+
+    bucket.advance_clock(timedelta(seconds=6))  # past a removal marker's lifetime (lease.RELEASED_MARKER_TTL)
+    assert bucket.stored_messages == 1, "only the live holder's beat is left"
+    assert await bucket.get(key=holder.key) is not None

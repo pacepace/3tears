@@ -84,6 +84,7 @@ __all__ = [
     "LeaseLost",
     "LeaseTimeout",
     "LeaseUnavailable",
+    "RELEASED_MARKER_TTL",
     "SyncHeldLease",
 ]
 
@@ -103,7 +104,13 @@ RENEWAL_ANSWER_WAIT_SECONDS: Final[float] = 10.0
 #: landed when it starts, and an acquire that lands on the key before it lapses replaces it. Long
 #: enough for an acquire racing the release (a create that finds the marker and swaps against its
 #: revision) to finish against it; short enough that a bucket holds a few seconds of releases at most.
-_RELEASED_MARKER_TTL: Final[timedelta] = timedelta(seconds=5)
+#: The same lifetime serves every key a holder removes from that bucket when the thing it names ends (a writer's
+#: or a copy's beat on a clean stop, or removed by the recovery once stale): those keys carry a process id, so each
+#: removal's marker was a key no one writes again, kept until the hub's next start swept it.
+RELEASED_MARKER_TTL: Final[timedelta] = timedelta(seconds=5)
+
+#: the name this module's own release reads it by
+_RELEASED_MARKER_TTL: Final[timedelta] = RELEASED_MARKER_TTL
 
 #: why a held lease was lost (:attr:`HeldLease.lost_reason`): the one vocabulary
 #: :func:`~threetears.core.coordination.nats_distributed_lock` reports too, so it is that enum, under the name

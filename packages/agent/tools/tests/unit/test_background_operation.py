@@ -1411,3 +1411,77 @@ async def test_the_shared_record_carries_the_run_id_and_one_written_without_it_r
     assert older is not None and older.replica == "replica-c" and older.outcome.run_id is None
     reported = (await other_status.run()).metadata
     assert reported is not None and reported["last"]["replica"] == "replica-c" and reported["last"]["run_id"] is None
+
+
+# the shared record's bounds, as numbers: the record shares the platform's bounded leases bucket with every lease
+# (background_operation.OUTCOME_RECORD_MAX_BYTES, _RECORDED_ERROR_CHARS)
+_RECORD_MAX_BYTES = 4096
+_ERROR_CHARS = 512
+
+
+async def test_a_failed_runs_reason_is_kept_short_in_the_shared_record_and_whole_on_its_replica() -> None:
+    client = FakeNatsClient()
+    body = _gate()
+    # a reason with a traceback's length in it: a driver error quoting its statement, a group of errors
+    reason = "statement: " + "SELECT x FROM t WHERE y IN (...);\n" * 3000
+    body.fail_with = RuntimeError(reason)
+    operation, status, shared = _replica(client, "replica-a", body)
+    _, other_status, _ = _replica(client, "replica-b", _gate())
+
+    await _finish(operation, body)
+
+    stored = await (await _bucket(client)).get(key=_OUTCOME_KEY)
+    assert stored is not None and len(stored) <= _RECORD_MAX_BYTES
+    recorded = await shared.read()
+    assert recorded is not None and recorded.outcome.error is not None
+    assert len(recorded.outcome.error) <= _ERROR_CHARS
+    assert recorded.outcome.error.startswith("RuntimeError: statement: SELECT x FROM t")
+    # the replica that ran it keeps the whole reason; another reports the short one, saying it failed
+    assert operation.last is not None and operation.last.error == f"RuntimeError: {reason}"
+    elsewhere = (await other_status.run()).metadata
+    assert elsewhere is not None and elsewhere["state"] == "failed"
+    assert elsewhere["last"]["error"] == recorded.outcome.error
+
+
+async def test_a_result_too_large_for_the_shared_record_is_named_by_its_size_and_whole_on_its_replica() -> None:
+    client = FakeNatsClient()
+    # a drain's rendered result grows with its units: here 300 of ~1 KB each
+    large = {"refreshes": [{"table": f"t{n}", "timings": "x" * 1000} for n in range(300)]}
+
+    async def body() -> dict[str, Any]:
+        return large
+
+    operation, status, shared = _replica(client, "replica-a", body)
+    _, other_status, _ = _replica(client, "replica-b", _gate())
+
+    operation.start()
+    await operation.wait()
+
+    stored = await (await _bucket(client)).get(key=_OUTCOME_KEY)
+    assert stored is not None and len(stored) <= _RECORD_MAX_BYTES
+    recorded = await shared.read()
+    assert recorded is not None and recorded.outcome.error is None
+    assert isinstance(recorded.outcome.result, dict) and "omitted" in recorded.outcome.result
+    assert (await status.run()).metadata["last"]["result"] is large  # type: ignore[index]
+    elsewhere = (await other_status.run()).metadata
+    assert elsewhere is not None and elsewhere["state"] == "succeeded"
+    assert elsewhere["last"]["result"] == recorded.outcome.result
+
+
+async def test_a_full_runs_record_never_leaves_the_bounded_leases_bucket_refusing_a_lease() -> None:
+    # the platform's leases bucket: bounded, discard new (the hub's declaration, scaled down)
+    client = FakeNatsClient()
+    await client.ensure_kv_bucket(name="leases", max_bytes=32 * 1024)
+    large = {"refreshes": [{"table": f"t{n}", "timings": "x" * 1000} for n in range(30)]}
+
+    async def body() -> dict[str, Any]:
+        return large
+
+    operation, _, _ = _replica(client, "replica-a", body)
+    operation.start()
+    await operation.wait()
+
+    # every lease a pod takes after it is a new key: each must land
+    leases = KVLease(client, pod_id="replica-a", key_scope="enr")
+    taken = [await leases.acquire(f"cut.{n}", ttl_seconds=30, max_wait_seconds=0) for n in range(40)]
+    assert len(taken) == 40

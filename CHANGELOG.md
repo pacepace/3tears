@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-tools, core: a background operation's shared record is at most 4 KiB, and a gone writer's or copy's beat leaves nothing in the leases bucket
+
+**Fixed**. The platform's `leases` bucket is bounded (1 MiB, `discard: new`), and a full bucket refuses every new key:
+every lease acquire and cut claim on every pod. Two kinds of entry in it had no bound:
+
+- `SharedOutcome` stored a run's whole rendered result and its whole error. A drain's result grows with the units it
+  ran (the reports' load renders every refresh it made), so one record could take a large part of the bucket: on
+  cobalt dev the bucket swung 687,009 <-> 974,180 bytes and refused writes "maximum bytes exceeded". Now a record is at
+  most `OUTCOME_RECORD_MAX_BYTES` (4096): a failed run's reason is kept to 512 characters (its type and the start of
+  its message, saying it was cut), and a result whose record would be larger is replaced by
+  `{"omitted": "the result is N bytes ..."}`. The replica that ran the run reports it whole from its own memory; a
+  reader on older code reads the note as the result. No KV call is added.
+- A writer's beat (`WriteBackstop`, `write-ledger.<schema>.<process>`) and a copy's beat (`CopyBeats`,
+  `delta-copies.<copy>`) are keyed by a process or copy id that is never written again once it ends, and their clean
+  stop and the recovery of a dead one deleted them plainly: the delete marker stayed in the bucket (and in every
+  recovery pass's listing) until the hub's next start swept it. Each now removes its key with the marker that lapses
+  (`lease.RELEASED_MARKER_TTL`, now public, the one a released lease already leaves), so a gone process leaves nothing.
+  Same KV call count.
+
 ### core: a writer reads each table's delta list head again at every holding, and after the list refuses its entry
 
 **Fixed**. A writer kept each table's delta list position in memory across its holdings of the write lease and read
