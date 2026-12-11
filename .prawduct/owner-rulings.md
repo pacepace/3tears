@@ -463,3 +463,11 @@ their exact UTF-8 text, positions are code points, a shown text is a verifiable 
 through a named decoder, plus joiners from a versioned rule), and transforms belong to whoever applies them; (2) for a
 JSON source the raw body is canonical and a render maps onto it; (3) Discodon's host work comes first, 3tears accepts
 the map after `.14`, and the eval join waits on #3727.
+
+**2026-12-11 (typecheck: #1472 and #1283).** Relayed by the Discodon session. On the read-only investigation of the
+15-minute local typecheck (84 s cold on CI; the bind-mount cache explains about 22%, roughly 9x unexplained), the owner
+said "yes to both": (1) the findings go on #1472, retitled around the local gap and the cache placement, with the cheap
+fixes (`MYPY_CACHE_DIR` on container disk per worktree, a new worktree's cache seeded by copy, worktree `.venv` on
+ext4) and the correction that mypy 2.4's cache is sqlite; #1283 is "later, if wanted", only paired with a persistent
+incremental cache on the runners; (2) after `.14` ships, this line measures the same probe in the main checkout, in a
+worktree and on files copied to container disk, and the measurement decides #1283.
