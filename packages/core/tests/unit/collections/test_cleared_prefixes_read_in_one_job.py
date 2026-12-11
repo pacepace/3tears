@@ -1,5 +1,5 @@
 """A pass's cleared prefixes of a table are read from the copy in one query worker job, whatever the states they name
-(``copy_follower._cleared_rows``), counted, never timed.
+(``copy_reads.cleared_rows``), counted, never timed.
 
 **Before** (dev replay, two pods, 2026-12-11): the follower read the copy under a pass's cleared ``{state, run_id}``
 prefixes (the previous run of a per-run county table, a part a state) a job a state, awaited one after another:
@@ -8,7 +8,7 @@ state was its own read. ``before_stage.cleared_prefixes`` was 1.16 to 1.5 s on e
 18k keys reached, a 37,788-key shape 0.75 to 1.2 s: the seconds followed the states, not the keys. Here 5 states made
 5 jobs and 50 made 50.
 
-**After**: the prefixes of one shape (their key columns) go to one lookup together (at most ``_PREFIX_BATCH`` a job),
+**After**: the prefixes of one shape (their key columns) go to one lookup together (at most ``PREFIX_BATCH`` a job),
 which searches each prefix's own part by the prefix (``CopyQueries.lookup``): one job for 5 states and for 50, the
 parts searched the prefixes' own, the keys the same as a read prefix by prefix.
 """
@@ -26,10 +26,10 @@ import pyarrow as pa  # type: ignore[import-untyped]
 import pytest
 
 from threetears.core.arrow_keys import KEY_ORDER_MARK
-from threetears.core.collections.copy_follower import _PREFIX_BATCH, FollowedTable, _cleared_rows
+from threetears.core.collections.copy_follower import FollowedTable
 from threetears.core.collections.copy_parts import PartRule, run_list, tier_part, with_run_list
 from threetears.core.collections.copy_queries import CopyQueries, QueryAnswer
-from threetears.core.collections.copy_reads import QueriedReads
+from threetears.core.collections.copy_reads import PREFIX_BATCH, QueriedReads, cleared_rows
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column
 from threetears.core.collections.shared_copy import ruled_schema
 from threetears.core.shared_arrow import Parts, SharedArrowStore
@@ -142,7 +142,7 @@ async def test_a_passs_cleared_prefixes_of_a_table_are_one_job_whatever_the_stat
     are each one job (before: 5 and 50), searching exactly the parts the prefixes name (a state's part holding the run),
     and reach the same keys as a read prefix by prefix."""
     prefixes = _cleared(_STATES[:states])
-    read = await _cleared_rows(QueriedReads(counting), _FOLLOWED, prefixes, _OUT)
+    read = await cleared_rows(QueriedReads(counting), _FOLLOWED, prefixes, _OUT)
     jobs = list(counting.searched)
     named = sorted(_part_name(state, 1) for state in _STATES[:states])
     print(f"{states} states: {read.reads} jobs, {read.parts} parts")  # noqa: T201
@@ -154,11 +154,11 @@ async def test_a_passs_cleared_prefixes_of_a_table_are_one_job_whatever_the_stat
 
 
 async def test_prefixes_past_the_batch_are_one_job_a_batch(counting: _Counting) -> None:
-    """Flips if one job's prefixes are not bounded by ``_PREFIX_BATCH`` (the most values one prefix read names): one
+    """Flips if one job's prefixes are not bounded by ``PREFIX_BATCH`` (the most values one prefix read names): one
     more than it, spread over every state, are two jobs."""
     prefixes = [
-        {"state": _STATES[n % len(_STATES)], "run_id": str(_FIRST_RUN + 100 + n)} for n in range(_PREFIX_BATCH + 1)
+        {"state": _STATES[n % len(_STATES)], "run_id": str(_FIRST_RUN + 100 + n)} for n in range(PREFIX_BATCH + 1)
     ]
-    read = await _cleared_rows(QueriedReads(counting), _FOLLOWED, prefixes, _OUT)
+    read = await cleared_rows(QueriedReads(counting), _FOLLOWED, prefixes, _OUT)
     assert (read.reads, len(counting.searched)) == (2, 2)
     assert read.parts == 0 and _keys(read.rows) == []

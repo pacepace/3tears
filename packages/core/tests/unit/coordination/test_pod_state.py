@@ -111,6 +111,25 @@ async def test_new_state_is_written_to_the_pod_state_bucket_only() -> None:
         assert await leases.get(key=key) is None, key
 
 
+async def test_a_state_write_given_a_lifetime_is_refused_and_writes_nothing() -> None:
+    """Flips if the pod-state bucket takes a per-entry lifetime: the state never lapses (an expiry standing in for an
+    epoch is the epoch discipline's ``ttl-safety-net``), so a write asking one raises and lands nowhere."""
+    client = await _hub()
+    state = await _lease(client).state_bucket()
+    assert isinstance(state, PodStateBucket)
+    lifetime = timedelta(seconds=30)
+    with pytest.raises(ValueError, match="never lapses"):
+        await state.put(key=f"{SCOPE}.a", value=b"1", ttl=lifetime)
+    with pytest.raises(ValueError, match="never lapses"):
+        await state.create(key=f"{SCOPE}.a", value=b"1", ttl=lifetime)
+    revision = await state.put(key=f"{SCOPE}.b", value=b"1")
+    with pytest.raises(ValueError, match="never lapses"):
+        await state.update(key=f"{SCOPE}.b", value=b"2", revision=revision, ttl=lifetime)
+    leases, pod_state = await _buckets(client)
+    assert await pod_state.get(key=f"{SCOPE}.a") is None and await leases.get(key=f"{SCOPE}.a") is None
+    assert await pod_state.get(key=f"{SCOPE}.b") == b"1"
+
+
 async def test_a_key_only_an_old_pod_wrote_is_found_and_carried_over() -> None:
     """(b) a note and a failed record an old pod left in ``leases`` are read by a new pod; the note is raised in
     ``pod-state`` past the old value, and the old keys are left where an old pod reads them."""

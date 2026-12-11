@@ -45,8 +45,9 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from threetears.nats.errors import KvError
-from threetears.observe import contain, get_logger
 from threetears.observe.metrics import counter
+
+from threetears.core.collections.l2_degrade import degrade_l2
 
 if TYPE_CHECKING:
     from threetears.nats.kv import KvBucketLike
@@ -56,8 +57,6 @@ __all__ = [
     "state_buckets",
 ]
 
-log = get_logger(__name__)
-
 #: every key a read found only in the leases bucket and carried over into the pod-state bucket: falls to zero once
 #: every key a pod reads has been carried, or written new, there
 _CARRIED = counter(
@@ -65,6 +64,24 @@ _CARRIED = counter(
     description="file-set state keys (landed notes, set positions, failed records) a read found only in the leases "
     "bucket and carried into the pod-state bucket, while old and new pods run side by side",
 )
+
+#: the ``table`` label a failed carry or old-copy removal is counted under (``threetears_l2_degraded_total``)
+_SCOPE = "pod_state"
+
+
+def _lasting(ttl: timedelta | None) -> None:
+    """refuse a per-entry lifetime: the state never lapses (the module says why), and an expiry standing in for an
+    epoch is what the epoch discipline forbids (``ttl-safety-net``). The parameter is kept only so the bucket is a
+    :class:`~threetears.nats.kv.KvBucketLike`; no caller passes one.
+
+    :param ttl: the lifetime a caller asked for
+    :ptype ttl: timedelta | None
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when a lifetime is given
+    """
+    if ttl is not None:
+        raise ValueError(f"the file sets' state never lapses; the pod-state bucket takes no per-entry lifetime ({ttl})")
 
 
 class PodStateBucket:
@@ -173,13 +190,14 @@ class PodStateBucket:
             try:
                 revision = await self._state.create(key=key, value=found[0])
             except KvError as exc:
-                contain(
+                degrade_l2(
                     exc,
-                    log=log,
+                    table=_SCOPE,
+                    op="carry",
                     what="pod state: a key read from the leases bucket could not be carried into the pod-state "
                     "bucket; the read answers the old value and a write of the key is refused until the bucket has "
                     "room",
-                    extra={"key": key, "bucket": self._state.name},
+                    entity_id=key,
                 )
             else:
                 if revision is None:
@@ -196,12 +214,14 @@ class PodStateBucket:
         :ptype key: str
         :param value: the value
         :ptype value: bytes
-        :param ttl: a per-entry lifetime
+        :param ttl: refused: the state never lapses (:func:`_lasting`)
         :ptype ttl: timedelta | None
         :return: the new revision
         :rtype: int
+        :raises ValueError: when a lifetime is given
         """
-        return await self._state.put(key=key, value=value, ttl=ttl)
+        _lasting(ttl)
+        return await self._state.put(key=key, value=value)
 
     async def create(self, *, key: str, value: bytes, ttl: timedelta | None = None) -> int | None:
         """create the key in the pod-state bucket.
@@ -210,12 +230,14 @@ class PodStateBucket:
         :ptype key: str
         :param value: the value
         :ptype value: bytes
-        :param ttl: a per-entry lifetime
+        :param ttl: refused: the state never lapses (:func:`_lasting`)
         :ptype ttl: timedelta | None
         :return: the new revision, or None when the key is there already
         :rtype: int | None
+        :raises ValueError: when a lifetime is given
         """
-        return await self._state.create(key=key, value=value, ttl=ttl)
+        _lasting(ttl)
+        return await self._state.create(key=key, value=value)
 
     async def update(self, *, key: str, value: bytes, revision: int, ttl: timedelta | None = None) -> int | None:
         """compare-and-set the key in the pod-state bucket.
@@ -226,12 +248,14 @@ class PodStateBucket:
         :ptype value: bytes
         :param revision: the pod-state revision the caller read
         :ptype revision: int
-        :param ttl: a per-entry lifetime
+        :param ttl: refused: the state never lapses (:func:`_lasting`)
         :ptype ttl: timedelta | None
         :return: the new revision, or None when the key moved
         :rtype: int | None
+        :raises ValueError: when a lifetime is given
         """
-        return await self._state.update(key=key, value=value, revision=revision, ttl=ttl)
+        _lasting(ttl)
+        return await self._state.update(key=key, value=value, revision=revision)
 
     async def delete(self, *, key: str, revision: int | None = None, marker_ttl: timedelta | None = None) -> bool:
         """remove the key from the pod-state bucket, and once that landed its old copy from the leases bucket with a
@@ -253,11 +277,12 @@ class PodStateBucket:
             try:
                 await self._old.delete(key=key, marker_ttl=self._marker_ttl)
             except KvError as exc:
-                contain(
+                degrade_l2(
                     exc,
-                    log=log,
+                    table=_SCOPE,
+                    op="delete_old",
                     what="pod state: a removed key's old copy could not be removed from the leases bucket",
-                    extra={"key": key, "bucket": self._old.name},
+                    entity_id=key,
                 )
         return gone
 

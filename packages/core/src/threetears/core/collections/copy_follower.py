@@ -199,7 +199,16 @@ from threetears.core.collections.copy_key_work import (
     without_keys_job,
     without_keys_of,
 )
-from threetears.core.collections.copy_reads import CopyReads, PinnedCopy, QueriedReads, keyed_job, lookup_casts
+from threetears.core.collections.copy_reads import (
+    PREFIX_BATCH,
+    ClearedRead,
+    CopyReads,
+    PinnedCopy,
+    QueriedReads,
+    cleared_rows,
+    keyed_job,
+    lookup_casts,
+)
 from threetears.core.collections.delta_copy_beats import CopyBeats
 from threetears.core.collections.delta_keep import HELD_ORDER, HELD_UNORDERED, KeepNewestUnits
 from threetears.core.collections.delta_files import (
@@ -354,10 +363,6 @@ _NOTES_CANNOT: Final = frozenset({"notes_unavailable", "notes_not_covered", "not
 #: ``restored``: a restored log's record of the table, whose bracket no pod pages (``EpochChange.restored``): the wait
 #: is for a full at or past that record (:meth:`CopyFollower._recovery_wait`)
 _LOG_LOST: Final = frozenset({"replaced", "record_missing", RECORD_DROPPED, "record_lost", "aged_out", "restored"})
-
-
-#: the most values of a key prefix's last column one partition read names
-_PREFIX_BATCH: Final = 1000
 
 
 #: failed passes, by what failed: ``stages_lost`` (the apply worker died and its stages with it: the change is read
@@ -1890,7 +1895,7 @@ def _prefix_batches(
     key: Annotated[Sequence[str], DeclaredKey], parts: Sequence[Mapping[str, str]]
 ) -> list[tuple[tuple[str, ...], tuple[str, ...], list[str]]]:
     """partitions grouped into reads: those of one shape (their columns, in key order, and the values of all but the
-    last) are one read, every value of the last column bound at once, at most :data:`_PREFIX_BATCH` a read.
+    last) are one read, every value of the last column bound at once, at most :data:`PREFIX_BATCH` a read.
 
     :param key: the table's key, whose order a prefix's columns take
     :ptype key: Sequence[str]
@@ -1905,35 +1910,9 @@ def _prefix_batches(
         lead = tuple(part[c] for c in columns[:-1])
         grouped.setdefault((columns, lead), {})[part[columns[-1]]] = None
     return [
-        (columns, lead, list(values)[start : start + _PREFIX_BATCH])
+        (columns, lead, list(values)[start : start + PREFIX_BATCH])
         for (columns, lead), values in grouped.items()
-        for start in range(0, len(values), _PREFIX_BATCH)
-    ]
-
-
-def _prefix_reads(
-    key: Annotated[Sequence[str], DeclaredKey], prefixes: Sequence[Mapping[str, str]]
-) -> list[tuple[tuple[str, ...], Any]]:
-    """key prefixes grouped into reads of the copy: those of one shape (their columns, in key order) are one read
-    whatever their values, each prefix once, at most :data:`_PREFIX_BATCH` prefixes a read (the bound
-    :func:`_prefix_batches` keeps on one read's values, kept as the bound on one job's keys). Blocking: run it on a
-    thread.
-
-    :param key: the table's key, whose order a prefix's columns take
-    :ptype key: Sequence[str]
-    :param prefixes: the prefixes, each a leading part of the key and its values as text
-    :ptype prefixes: Sequence[Mapping[str, str]]
-    :return: ``(columns, the prefixes as a table of those columns as text)`` per read
-    :rtype: list[tuple[tuple[str, ...], pyarrow.Table]]
-    """
-    grouped: dict[tuple[str, ...], dict[tuple[str, ...], None]] = {}
-    for prefix in prefixes:
-        columns = tuple(sorted(prefix, key=lambda c: key.index(c) if c in key else len(key)))
-        grouped.setdefault(columns, {})[tuple(prefix[c] for c in columns)] = None
-    return [
-        (columns, pa.table({c: pa.array([value[at] for value in batch], pa.string()) for at, c in enumerate(columns)}))
-        for columns, values in grouped.items()
-        for batch in (list(values)[start : start + _PREFIX_BATCH] for start in range(0, len(values), _PREFIX_BATCH))
+        for start in range(0, len(values), PREFIX_BATCH)
     ]
 
 
@@ -1950,57 +1929,6 @@ class _ClearedCount:
     keys: int = 0
     reads: int = 0
     parts: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _ClearedRead:
-    """the copy's rows under one epoch's cleared prefixes of a table, and what reading them cost
-    (:func:`_cleared_rows`): said on the pass's line, beside the keys they reached.
-
-    :ivar rows: the copy's key and scope columns of the rows under the prefixes, in batches (one a worker job)
-    :ivar reads: the query worker jobs made
-    :ivar parts: the parts of the table those jobs searched, summed over the jobs
-    """
-
-    rows: tuple[Any, ...]
-    reads: int
-    parts: int
-
-
-async def _cleared_rows(
-    reads: CopyReads, table: FollowedTable, prefixes: Sequence[Mapping[str, str]], out: Sequence[str]
-) -> _ClearedRead:
-    """the copy's ``out`` columns of its rows under some cleared prefixes of ``table``, read by those prefixes of the
-    key in query workers (``CopyReads.searched_rows_of_keys``), never L3: one job a shape of
-    :func:`_prefix_reads` (a pass's ``{state, run_id}`` prefixes of a table are one job, whatever the states).
-
-    Why one job, not a job a state (dev replay, two pods, 2026-12-11): grouped by their leading values
-    (:func:`_prefix_batches`, made for L3 statements binding the leading values as scalars), ``{state, run_id}``
-    prefixes were a job a state, awaited one after another: about 50 a forecast pass, 1.16 to 1.5 s with about 16k to
-    18k keys reached and 0.75 to 1.2 s with 37,788, the seconds the states', not the keys'. A lookup takes keys of many
-    states at once and searches each prefix's own part by the prefix (``CopyQueries.lookup``), so the copy is read
-    exactly as before, in one job (``test_cleared_prefixes_read_in_one_job``).
-
-    :param reads: the copy's reads
-    :ptype reads: CopyReads
-    :param table: the table
-    :ptype table: FollowedTable
-    :param prefixes: the prefixes cleared, each a leading part of the key and its values as text
-    :ptype prefixes: Sequence[Mapping[str, str]]
-    :param out: the columns read
-    :ptype out: Sequence[str]
-    :return: the rows, the jobs made and the parts searched
-    :rtype: _ClearedRead
-    """
-    found: list[Any] = []
-    parts = 0
-    # the prefixes as Arrow for the worker, built in one hop for the whole epoch (14 us for 50 prefixes, 224 us for
-    # 1,000, macOS arm64, 2026-12-11), where the read a state made a hop a state
-    for columns, keys in await asyncio.to_thread(_prefix_reads, table.key, prefixes):
-        rows, searched = await reads.searched_rows_of_keys(table, columns, keys, out)
-        found.append(rows)
-        parts += len(searched)
-    return _ClearedRead(tuple(found), len(found), parts)
 
 
 class FileRecreate(Protocol):
@@ -11761,7 +11689,7 @@ class CopyFollower:
             table = self._tables[name]
             for epoch, prefixes in queued:
                 # the copy's keyed lookup (a query worker over a shared copy); its keys spelled in the worker below
-                read = await _cleared_rows(self._copy, table, prefixes, self._copy_columns(table))
+                read: ClearedRead = await cleared_rows(self._copy, table, prefixes, self._copy_columns(table))
                 reads += read.reads
                 parts += read.parts
                 known = (*self._states[name].heard, *self._staged_heard.get(name, ()))

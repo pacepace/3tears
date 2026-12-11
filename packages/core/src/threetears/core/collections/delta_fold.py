@@ -8172,8 +8172,8 @@ def fold_round(
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
     except StaleTermError:
-        # another writer published a later term, or a later holding claimed the volume (StaleHoldingError), since
-        # this round read the current full: its parts are orphans the current writer's next round deletes
+        # another writer published a later term, or a later holding claimed the volume (its message says which),
+        # since this round read the current full: its parts are orphans the current writer's next round deletes
         return answer("stale", current.name)
     shares = unfolded
     left = {share[2] for share in shares}

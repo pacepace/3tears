@@ -68,6 +68,7 @@ from threetears.nats.errors import KvError, LockLossReason
 from threetears.nats.subject_permissions import POD_STATE_BUCKET
 from threetears.observe import contain, get_logger
 
+from threetears.core.collections.l2_degrade import degrade_l2
 from threetears.core.coordination._owner_scope import owner_scoped_key, validated_key_scope
 from threetears.core.coordination.pod_state import PodStateBucket
 
@@ -113,6 +114,10 @@ RELEASED_MARKER_TTL: Final[timedelta] = timedelta(seconds=5)
 
 #: the name this module's own release reads it by
 _RELEASED_MARKER_TTL: Final[timedelta] = RELEASED_MARKER_TTL
+
+#: the ``table`` label a pod-state bucket that cannot be opened is counted under (``threetears_l2_degraded_total``),
+#: the one :mod:`~threetears.core.coordination.pod_state` counts its own failed carries and removals under
+_POD_STATE_SCOPE: Final = "pod_state"
 
 #: why a held lease was lost (:attr:`HeldLease.lost_reason`): the one vocabulary
 #: :func:`~threetears.core.coordination.nats_distributed_lock` reports too, so it is that enum, under the name
@@ -1128,15 +1133,15 @@ class KVLease:
                     name=POD_STATE_BUCKET, history=1, create_if_missing=self._create_if_missing
                 )
             except KvError as exc:
-                # NOSILENT: the hub does not declare (or grant) the bucket yet: the state stays where it was, for this
-                # lease's life, said once here; the next start looks again
-                log.warning(
-                    "pod state: no %s bucket for this process (%s); its file-set state stays in %s for its life, as "
-                    "before; a restart after the hub declares it moves it over",
-                    POD_STATE_BUCKET,
-                    type(exc).__name__,
-                    self._bucket_name,
-                    extra={"extra_data": {"bucket": POD_STATE_BUCKET, "kept_in": self._bucket_name}},
+                # the hub does not declare (or grant) the bucket yet: the state stays where it was, for this lease's
+                # life, counted and said here (degrade_l2: threetears_l2_degraded_total{table="pod_state",op="open"});
+                # the next start looks again
+                degrade_l2(
+                    exc,
+                    table=_POD_STATE_SCOPE,
+                    op="open",
+                    what=f"pod state: no {POD_STATE_BUCKET} bucket for this process; its file-set state stays in "
+                    f"{self._bucket_name} for its life, as before; a restart after the hub declares it moves it over",
                 )
             else:
                 state = PodStateBucket(opened, leases, marker_ttl=self._released_marker_ttl)
