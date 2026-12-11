@@ -2568,11 +2568,16 @@ class PartialStamp:
     :ivar epochs: each scope's epoch as the copy holds it
     :ivar held: the scopes the write in progress holds, each at an older epoch than L3's rows may be
     :ivar version: the last committed write's version, when the writer's record names it
+    :ivar withheld: of ``held``, the scopes held only because a write that died part way (or a commit) withheld them
+        and no write has touched them since (``EpochSnapshot.withheld``, ``Unsettled.withheld``): never a scope a write
+        in progress touched, nor one held for this pass's own lag (left out of the change, or waiting). Its writer reads
+        it to load such a scope again (``writer_drops``' "A scope a dead write withheld")
     """
 
     epochs: Mapping[str, int]
     held: frozenset[str]
     version: int | None = None
+    withheld: frozenset[str] = frozenset()
 
     def epoch(self, scope: str) -> int:
         """one scope's epoch as the copy holds it; 0 for a scope it holds at none.
@@ -10055,11 +10060,21 @@ class CopyFollower:
         before = _scoped(self._status.stamp)
         kept = before[0] if before is not None else {}
         older = held | left | waiting
+        # each scope's last committed epoch, as the writer's record says, before the held ones are put back
+        committed = dict(epochs)
         for scope in older:
             epochs.pop(scope, None)
             if scope in kept:
                 epochs[scope] = kept[scope]
-        return PartialStamp(epochs=epochs, held=older, version=getattr(first, "version", None))
+        # only withheld: by the writer's record, never left out or waiting in this pass, and held at its last committed
+        # epoch. A scope held back while the copy was still behind a commit of it lacks that commit's rows (and its
+        # removals): it is held for that too, and is not only withheld
+        withheld = frozenset(
+            scope
+            for scope in (frozenset(getattr(first, "withheld", frozenset())) & held) - left - waiting
+            if kept.get(scope) == committed.get(scope)
+        )
+        return PartialStamp(epochs=epochs, held=older, version=getattr(first, "version", None), withheld=withheld)
 
     def _waiting_heard(self, known: _HeardScopes) -> list[tuple[FollowedTable, list[Any]]]:
         """each waiting table whose key names its scope, with its batches heard that ``known`` has not judged: what

@@ -25,6 +25,24 @@ every lease acquire and cut claim on every pod. Two kinds of entry in it had no 
   (`lease.RELEASED_MARKER_TTL`, now public, the one a released lease already leaves), so a gone process leaves nothing.
   Same KV call count.
 
+### core: a scope a dead write left withheld is ready for the load that replaces what it left
+
+**Fixed**. A write begun withheld that died part way leaves every scope it touched withheld until a later write
+touches it and commits. Its writer's copy labelled such a scope held, and `WriterDrops.ready` refused every held
+scope, so only a load of it could release it and none was ever sent: on reports' dev pods the forecast states a failed
+start-up load touched were left out of every later load. Now the copy's label says which held scopes are only withheld
+(`PartialStamp.withheld`, from `EpochSnapshot.withheld`, carried by `Unsettled.withheld` and `WriterCopy.withheld`):
+held at their last committed epoch, no write touching them since. `WriterDrops.ready(copy, scopes, replacing=...)`
+answers such a scope for that call alone when the caller's load replaces what the dead write left there and hands
+those prefixes to `name(replaces=...)`; a scope held by a write in progress, by the copy's lag behind a commit, or
+still in this writer's note is refused as before. Nothing more is read: with no scope withheld every answer and read
+is the same.
+
+**Added**. `ScopeEpochs.commit(release_from=...)`: a lane's commit also moves another lane's withheld mark of each
+scope it moves (one keyed statement, the marks `*lane:<old>|<scope>`; a mark a write in progress touched is left).
+For a writer moving a family of scopes onto one lane: a dead write's mark left on the old lane would otherwise hold
+the scope withheld after the new lane rewrote it. An expand step, dropped by the caller once no such mark is left.
+
 ### core: a writer reads each table's delta list head again at every holding, and after the list refuses its entry
 
 **Fixed**. A writer kept each table's delta list position in memory across its holdings of the write lease and read
