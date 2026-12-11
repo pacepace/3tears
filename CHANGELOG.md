@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a state's races read by key from the copy's locator (`keyed_version_scope_values`)
+
+**Added.** `shared_copy.keyed_version_scope_values(root, version, rule, scopes)`: for a table split by a scope column
+and keyed without it (a locator, `PartRule.locator`: reports' `latest_results_geos`, keyed by `office_key` and cut by
+state), every locator value each asked scope holds, read from that scope's own locator part alone (one part mapped a
+scope, its rows that scope's values and no other's; no data part read). `KeyedRead(..., scoped=True)` asks it inside
+`keyed_reads_job`. Why: a prefix read by the scope of such a table is refused (`KeyPrefixError`), so nothing named a
+state's races by key. Refused (`MisshapenTableError`) for a locator held as one part; a scope with no locator part is
+answered absent.
+
+**Consumers (reports):** the state summary's keyed step (`pod/summary_reads.py`, order O1) reads one state's races by
+it, then their live rows by `office_key` prefix and their geography rows by key, in place of the SQL statement over the
+view.
+
 ### core: the memory report is stopped from the event loop by `aclose()`
 
 **Added.** `MemoryReporter.aclose()`: `close()` awaited from the event loop. The stop and the wait for the reporter's
