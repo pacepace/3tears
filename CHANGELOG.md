@@ -20,7 +20,8 @@ unresolved ones). The unresolved share is read only where the ground step asked 
 of a document the candidate was given: a cell given none carries no unresolved share, never 0, so an arm that did no
 research cannot rank best on it. A cell whose unresolved asserted specific claims exceed the larger of 10% of them or 2 still loses
 its ground step, under a new loss, `unresolved_over_ceiling`, so a grader that cannot cite reads as lost, never as
-ungrounded claims. A hedged or attributed claim left unresolved is stored so and counts toward neither. A truth repair
+ungrounded claims; each unresolved claim on such a grade still stores its failure and the grader's reply (its
+`grounded` None), since they are how a broken grader is seen and its fix confirmed. A hedged or attributed claim left unresolved is stored so and counts toward neither. A truth repair
 that fails still costs the cell the criterion, as before. The verifier's identity moves (the unresolved rule and the
 ceiling's numbers are part of it), so every claim criterion's fingerprint moves.
 
@@ -28,7 +29,8 @@ ceiling's numbers are part of it), so every claim criterion's fingerprint moves.
 `unresolved_failure` (the check its last ground answer failed, as a repair names it to the grader) and
 `unresolved_reply` (the grader's last answer for it, as given), and `ClaimJudgeCounts.unresolved_specific` counts the
 asserted specific ones (core minor 15.28, each optional and left out while unset; a tally stored before it reads 0,
-which is true, since then such a claim lost the step). `CLAIM_LOSSES` gains `unresolved_over_ceiling`, a ground loss
+which is true, since then such a claim lost the step). On a grade lost to `unresolved_over_ceiling` the three fields
+stay set with `grounded` None, and the tally counts none of them unresolved. `CLAIM_LOSSES` gains `unresolved_over_ceiling`, a ground loss
 alone, recorded on `ClaimGrade.ground_loss` and `ClaimTally.ground_loss` like `unreadable`; a host listing the losses
 by name adds it. A host listing a criterion's ranked readings gains `<c>_unresolved_share`, which a cell that lost its
 ground step counts as lost, as it does the grounded share. `ClaimTally.ground_asked` (left out while False) records
@@ -62,7 +64,9 @@ move only in a campaign whose runs disagree. Runs holding no claim criterion mov
 **Hosts, grading stored cells again under today's definition:** `regrade` and the `result_regrade` action take
 `claims_definition` (`"recorded"`, the default, unchanged; or `"current"`). Under `"current"` every claim criterion a
 stored result holds under another fingerprint than today's is graded again whole, whether its grade completed, lost its
-ground step, or was lost whole; one already under today's is left as it is. It reads only what the cell stored: its
+ground step, or was lost whole; one already under today's is left as it is, unless an earlier such re-grade lost
+it, whole or its ground or web step (a provider error, a reply cut short, a hold its calls outgrew), which is graded
+again the same way, so a failed re-grade is retried through the same action. It reads only what the cell stored: its
 claim evidence and documents as its trace keeps them, its case, and the run's recorded judge, asked as the run asked
 it; a criterion whose stored evidence, or documents for a criterion reading groundedness, are missing is refused by
 name before anything is written or spent. **It searches nothing:** a live search would grade an old cell against pages
@@ -81,9 +85,13 @@ grade marks a claim it doubts that the first grade never checked the same way. A
 proposition said at the same place can decide today's claim; the new record then names that proposition
 (`WebCheckRecord.searched_for`, new, left out while None), so its searches never read as made for this claim. **What
 a re-graded web reading rests on:** the original run's searches and windows, written and cut for the wording then,
-while the grade pools under today's definition beside cells that searched live under it. Where today's web budget
-or query prompt differs from the one the cell ran under, pooled web readings mix the two; re-grade every cell of the
-runs compared alike, as Discodon's re-grade does. A criterion whose stored checks were made over other claim evidence
+a known input difference from a cell that searched live under today's definition, so the two are kept apart (session
+lead's decision, flagged for the owner): the grade and tally record it (`ClaimGrade.web_stored`,
+`ClaimTally.web_stored`, new, core minor 15.28, left out while False), and the criterion's definitions coordinate
+reads its fingerprint marked `+stored-web` (`claim_definitions`), so a re-graded web cell and a live one of the same
+criterion share no pass^k cell, campaign cell or lens pool, and a run holding both is graded in part. Re-graded cells
+pool with each other; a criterion with no web budget pools with live cells under today's definition as before. A
+criterion whose stored checks were made over other claim evidence
 than its trace stores is refused by name before anything is spent. `web_search` is refused under `"current"`, and
 `external_rates` is unread.
 Report first: without `apply` it names each criterion in `claims_redefined`, with its recorded and today's
@@ -92,19 +100,33 @@ admitting it (each step under its own repair budget, the web step on the stored 
 and `claim_ceiling_usd`, their total; it reads the judge's client for fingerprints and prices and makes no call. Then
 `regrade(..., claims_definition="current", apply=True)` grades them, stores the new grade, tally and
 fingerprint, and reports the actual cost in `claim_cost_usd`; the spend is the re-grade's own, never the cell's
-`cost_usd`, and the program budget counts it with the re-judges'. The old fingerprint and tally or loss are kept on the
+`cost_usd`, and the program budget counts it with the re-judges'. Every kind of re-judge record a result carries (of its judged
+dims, of its claim criteria, and their re-grades) is a look at an aspect's contrasts when made after the first, so a
+claims re-judge or re-grade now raises an aspect's looks count and marks it a lower bound, as a re-judge of judged dims
+does; the readers take the kinds from one place (`rejudge_records`). The old fingerprint and tally or loss are kept on the
 result's `claim_regrades` (a `ClaimRegrade` per pass, each criterion's `ClaimRegradePrior`: `fingerprint`, `tally`,
 `loss`), and the old grade on the trace's `claim_grades_replaced` (criterion -> the grades replaced, oldest first, each
 naming the definition it was graded under); both core minor 15.28, left out while empty, never read as current, never
 pooled. The grade goes on the trace, written in the trace's own write before the result's, so a result write that loses
 loses no grade, and a retry never records the grade the lost write left as the one it replaced; and no read of a result
-carries a trace-sized grade. A second apply finds every criterion under today's fingerprint and changes nothing.
+carries a trace-sized grade. A second apply finds every criterion under today's fingerprint and changes nothing,
+unless the first lost one. The grades a re-grade replaces count in the trace's `CLAIM_TRACE_BYTES` beside the live
+ones: a cell whose trace has no room for the grade it keeps beside a new grade of its size is refused by name before
+anything is spent (the old grade is never trimmed to make room), and a new grade is fitted to the room left, as a live
+grade is. A re-grade under holds brings the judge's prices up to date before its first call.
 `regrade` takes `max_cost_usd` (keyword, default None): under `"current"` it admits the re-grade on its price, refused
 with nothing spent or written when the criteria's ceilings together pass it, one cannot be priced, or a judged dim of
 the result failed (its re-ask is priced nowhere) and `claims_only` is not set; applied, each criterion is held to its
 own ceiling, as the judge phase holds one, and a call that would take it past is refused and the criterion lost as
 `hold_exceeded`. `regrade` and `rejudge_result` take `claims_only` (keyword, default False): the claim criteria alone
 are graded, and the result's check and judged dims, a failed judged dim included, are left as stored, untouched.
+
+**Hosts, the reading protocols:** `ResultView` and `SpendView` gain `claim_regrades` (each re-grade as a
+`RescoreView`: its spend and when it was made), and `ResultView` gains `claim_fingerprints`; a host class implementing
+either adds them, and `ResultReading` and `ResultSpend` carry them (a host constructing `ResultReading` directly passes
+both). The spend lenses' grouped read asks a host store's `result_groups` for a new `values` measure, `claim_regrades`,
+beside `judge_rescores` and `claim_rescores`; a store that allow-lists measures adds it. A host handing the engine
+`EvalResult` or `ResultReading.of(...)`, or passing `EvalStorage` or a generic store, does nothing.
 
 **Hosts, applying it through the app:** `result_regrade_claims` (new, a spend action, as a job) applies a re-grade under
 today's definition with a required cap, `max_regrade_cost_usd` (named apart from a launch's `max_cost_usd`, since a tool
@@ -122,7 +144,8 @@ core minor 27 or below, which keeps both under its newer-minor tolerance.
 
 **Changed, citations by id:** the grader no longer copies a quote. Each passage, key fact and web window is shown split
 into its sentences or table rows under ids (`S3.1`, `K1.1`, `W2.3`; a document's title as `S3.0`), and a citation
-names the ids of every sentence of one piece of evidence it relies on, as many as it needs: a value's sentence and the
+names the ids of every sentence it relies on, as many as it needs, written bare or in their brackets as shown
+(`[S3.1]`): a value's sentence and the
 earlier one a reference points back to ("Ann Lee joined the band in 1979." and "He left that same year.") are cited
 together. Code checks provenance only (owner, 2026-12-11): that each id exists, was shown for that claim, and belongs
 to evidence the step may cite (the truth step and its re-ask, the case's key facts and documents; the ground step, the
@@ -130,15 +153,19 @@ to evidence the step may cite (the truth step and its re-ask, the case's key fac
 cited sentences support the claim, however they write its subject or value (another language, another date or number
 format, a nickname, a reference, a value stated relative to another), is the grader's judgement, which calibration with
 known answers measures. The grader states the words it relied on, stored with the citation for audit and never
-checked. A reply naming an id not shown for the claim, naming none, or naming ids of two pieces of evidence in one
-citation is asked again, and a ground claim whose reply stays malformed is unresolved. Code extracts the cited text,
+checked. Code stores a citation per piece of evidence: a citation naming ids of several pieces is a citation of each,
+with its stance, and citations of one piece with one stance join into one, ids in order and each distinct stated word
+kept. A reply naming an id not shown for the claim, naming none, or citing one piece both for and against the claim
+is asked again, and a ground claim whose reply stays malformed is unresolved. A web verdict cites the one window that
+decides it. Code extracts the cited text,
 so a quote that is not on the page can no longer fail a citation. Sentences end at Unicode's sentence terminals (`。`
 and `！` included) and at line breaks. The same citation repeated, or an id named twice, is one citation; a reply's
 answer to a claim not asked, beside an answer to every claim asked, is left out and the reply used, while a reply
 leaving an asked claim out is asked again in full, as before, since its numbering may have slipped. The truth step,
 its re-ask and repairs, the ground step and the web step all cite this way. The extractor finds an excerpt in its
 segment under Unicode-level folding with spaces dropped, on Unicode's word boundaries (through `regex`, now a direct
-dependency of `3tears-evals`), so a space more or less never costs it a repair. The verifier's, the extractor's and the
+dependency of `3tears-evals`), so a space more or less never costs it a repair; a restatement's quote is compared
+with the earlier excerpts the same way, spaces left out, so a quote copied from the model's own excerpt names it. The verifier's, the extractor's and the
 web step's identities move again.
 
 **Hosts, citations by id:** `ClaimCitation` and `WebCheckRecord` gain `ids`, `spans`, `text`, `value_words` and

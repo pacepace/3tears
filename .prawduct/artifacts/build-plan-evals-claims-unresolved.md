@@ -187,6 +187,35 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
 - Acceptance: a page golden or test over a campaign with unresolved claims shows the headline, the bracket and the
   unresolved share; a campaign with none shows no bracket noise.
 
+### Chunk 04b: the boundary review's fixes (rev-20261211T184824Z-b9c7fdf7)
+
+- An id written in its brackets as shown (`[S3.1]`, `[W2.1]`) is that id (`check_ids`, all three steps).
+- A restatement's quote is compared with earlier excerpts as an excerpt is found, spaces left out (`restates-v2`).
+- A criterion a re-grade under today's definition lost, whole or its ground or web step, is graded again by the next
+  call of `result_regrade_claims`. Decision (the fingerprint stays today's): that is the definition the criterion was
+  graded under, and its loss pools as any loss under today's does; keeping the prior fingerprint would file a loss made
+  under today's definition under the old one.
+- A held re-grade awaits `refresh_prices` on its judge's client before its first call.
+- Decision (N5, session lead's brief): `EvalTrace.claim_grades_replaced` counts in `CLAIM_TRACE_BYTES` and is checked
+  before any spend, never kept in a bounded form. Why: the owner wants the old grade kept whole, so it is never
+  trimmed or dropped; `current_claim_inputs` (every re-grade path runs it before a call) refuses by name a cell whose
+  trace has no room for the grades it keeps beside a new grade the size of each it replaces, and the new grade is
+  fitted to the room left (`within_the_trace`), so the store write never fails after paid calls.
+- A grade lost to `unresolved_over_ceiling` keeps each unresolved claim's failure and reply, `grounded` None.
+- One reader-side owner of a result's re-judge records (`rejudge_records`, `rejudge_record_kinds`): the program
+  budget, the lifecycle's re-judge spend and the looks counter all read it, so a claims re-judge or re-grade is a look.
+- A citation's ids are grouped by piece of evidence in code; same-piece citations with one stance merge; only a piece
+  cited both for and against a claim is repaired (the `pieces` fault is gone; `twice` became `stances`). A web verdict
+  still cites one window, since its record keeps one deciding window: a web fault of its own (`windows`).
+- Decision (C5, session lead's, flagged for the owner): a re-graded cell's web readings rest on the original run's
+  searches and windows, a known input difference from a live search under the same definition, so they never pool by
+  assumption. The grade and tally record it (`web_stored`, core 15.28 additive), and `claim_definitions` reads the
+  fingerprint marked `+stored-web` for such a tally. A criterion with no web budget is unaffected. Residual: a
+  criterion a re-grade lost whole has no tally, so its loss reads under today's fingerprint unmarked.
+- Records: CHANGELOG and MIGRATIONS 15.28 Hosts lines for `ResultView`/`SpendView`/`ResultReading`/`ResultSpend`
+  gaining `claim_regrades` (and `claim_fingerprints`) and the spend read's `claim_regrades` values measure.
+- `regex_unicode_data` is digested once per process.
+
 ### Chunk 05 (main session): integrate and ship
 
 - Chunk Critic; full suite once on the pool; `test_stats_certificate.py`; then re-certify on the `.14` tree
