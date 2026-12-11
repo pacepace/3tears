@@ -603,7 +603,12 @@ CORE_SCHEMA_VERSION: int = 15
 #:   it; ``value_words``, ``value_at``, ``subject_words``, ``subject_at`` and ``linking_at`` store the grader's words
 #:   and where each stands. Each is left out while unset. A citation by ids stores no ``quote`` (optional before it); a web check still
 #:   stores its ``quote`` and ``value_span``, cut from the text to at most CLAIM_QUOTE_CHARS, so an older build reads
-#:   where its value stands.
+#:   where its value stands. A result graded again under a later claim definition than it was graded under records it:
+#:   ``EvalResult.claim_regrades`` (default empty, left out while empty), each a ``ClaimRegrade`` (``criteria``,
+#:   ``fingerprints``, ``lost``, ``judge_model``, ``usage``, ``cost_usd``, ``rejudged_at``) whose ``prior`` keeps, per
+#:   criterion, a ``ClaimRegradePrior``: the fingerprint, tally or loss, and grade it replaced. Read for its spend and
+#:   never as a reading: no reader pools a prior tally. An older build reads such a result's new tally, fingerprint and
+#:   grade as it reads any, and keeps the record under its newer-minor tolerance, leaving its spend out of a budget.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 CORE_SCHEMA_MINOR: int = 28
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""

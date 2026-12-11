@@ -41,6 +41,24 @@ truth readings too (`<c>_false_per_unit`, `<c>_false_unit_share` and the rest), 
 campaign holding runs graded on both sides shares no claim cell across them. To compare older runs with new ones, grade
 the older runs' stored cells again under the current claim definition.
 
+**Hosts, grading stored cells again under today's definition:** `regrade` and the `result_regrade` action take
+`claims_definition` (`"recorded"`, the default, unchanged; or `"current"`). Under `"current"` every claim criterion a
+stored result holds under another fingerprint than today's is graded again whole, whether its grade completed, lost its
+ground step, or was lost whole; one already under today's is left as it is. It reads only what the cell stored: its
+claim evidence and documents as its trace keeps them, its case, and the run's recorded judge, asked as the run asked
+it; a criterion whose stored evidence, or documents for a criterion reading groundedness, are missing is refused by
+name before anything is written or spent, and a criterion with a web budget searches on the `web_search` you hand in.
+Report first: without `apply` it names each criterion in `claims_redefined`, with its recorded and today's
+fingerprints and `ceiling_usd`, the most grading it again can cost, priced as the judge phase prices a criterion before
+admitting it (each step under its own repair budget, a search at the run's rate or the port's ceiling), and
+`claim_ceiling_usd`, their total; it reads the judge's client for fingerprints and prices and makes no call. Then
+`regrade(..., claims_definition="current", apply=True, web_search=...)` grades them, stores the new grade, tally and
+fingerprint, and reports the actual cost in `claim_cost_usd`; the spend is the re-grade's own, never the cell's
+`cost_usd`, and the program budget counts it with the re-judges'. The old tally or loss, grade and fingerprint are
+kept on the result's `claim_regrades` (a `ClaimRegrade` per pass, each criterion's `ClaimRegradePrior`; core minor
+15.28, left out while empty): never read as current, never pooled. A second apply finds every criterion under today's
+fingerprint and changes nothing. The action reports and never applies a claims re-grade, which spends.
+
 **Changed, citations by id:** the grader no longer copies a quote. Each passage, key fact and web window is shown split
 into its sentences or table rows under ids (`S3.1`, `K1.1`, `W2.3`; a document's title as `S3.0`), and a citation
 names one id, or two that follow each other in one piece of evidence, with the exact words of that text that name the
