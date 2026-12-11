@@ -449,11 +449,13 @@ def test_one_re_judge_pass_over_both_arms_is_one_look_and_a_lower_bound() -> Non
     assert _counted(bundle) == Looks(planned=None, taken=2, lower_bound=True)
 
 
-@pytest.mark.parametrize("kind", ["claim_rescores", "claim_regrades"])
-def test_a_claim_rejudge_or_regrade_pass_after_the_first_look_is_a_look_and_a_lower_bound(kind: str) -> None:
+@pytest.mark.parametrize(("claim_rescores", "claim_regrades"), [(1, 0), (0, 1)], ids=["rejudge", "regrade"])
+def test_a_claim_rejudge_or_regrade_pass_after_the_first_look_is_a_look_and_a_lower_bound(
+    claim_rescores: int, claim_regrades: int
+) -> None:
     """A re-judge of a result's claim criteria, or their re-grade under a later definition, changes the claim
     readings its contrasts read, as a re-judge of its judged dims does: each pass after the first look is one more."""
-    bundle, _, _ = _bundle([("g1", 0, range(20))], **{kind: 1})
+    bundle, _, _ = _bundle([("g1", 0, range(20))], claim_rescores=claim_rescores, claim_regrades=claim_regrades)
     assert _counted(bundle) == Looks(planned=None, taken=2, lower_bound=True)
 
 

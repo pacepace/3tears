@@ -634,7 +634,7 @@ def test_a_ground_step_lost_to_its_unresolved_ceiling_reads_no_grounded_or_unres
     tally = claim_tally(
         _grade(claims, ground_loss="unresolved_over_ceiling"),
         _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT), None),
-        grounded_in=("run",),
+        grounded_in=_RUN_ONLY,
         ground_loss="unresolved_over_ceiling",
     )
     lost = claim_readings(_C, tally, grounded=True)

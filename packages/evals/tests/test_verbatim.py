@@ -13,12 +13,14 @@ An excerpt is found with every space dropped, and is still one unbroken stretch.
 from __future__ import annotations
 
 import unicodedata
+from typing import Any
 from dataclasses import replace
 
 import pytest
 
 from threetears.evals.kernel.claims import verbatim
 from threetears.evals.kernel.claims.verbatim import VERBATIM_FOLD, excerpt_span, verbatim_span
+from threetears.evals.schema.hashing import canonical_digest
 
 
 def _slice(needle: str, haystack: str) -> str | None:
@@ -223,11 +225,10 @@ def test_the_unicode_data_regex_draws_word_edges_from_is_digested_once_per_proce
     """Every claim fingerprint reads the fold's identity several times, and the data it digests cannot change under
     a running process: it is digested once, however often the identity is read."""
     digests: list[object] = []
-    digest = verbatim.canonical_digest
 
-    def counted(value: object) -> str:
+    def counted(value: Any) -> str:
         digests.append(value)
-        return digest(value)
+        return canonical_digest(value)
 
     monkeypatch.setattr(verbatim, "canonical_digest", counted)
     verbatim.regex_unicode_data()

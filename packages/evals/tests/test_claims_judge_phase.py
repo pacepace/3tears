@@ -2150,10 +2150,11 @@ def test_the_grades_a_regrade_replaced_count_in_the_traces_claims_cap(monkeypatc
     assert claim_payload_bytes(_EVIDENCE, {}, {_CRITERION: [grade]}) > alone
     monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", alone + 64)
 
-    ids = {"id": "t", "scope_id": "u", "result_id": "r", "eval_run_id": "run"}
-    EvalTrace(**ids, claim_evidence=_EVIDENCE)
+    trace = EvalTrace(id="t", scope_id="u", result_id="r", eval_run_id="run", claim_evidence=_EVIDENCE)
     with pytest.raises(ValidationError, match="those a re-grade replaced included"):
-        EvalTrace(**ids, claim_evidence=_EVIDENCE, claim_grades_replaced={_CRITERION: [grade] * 4})
+        EvalTrace.model_validate(
+            {**trace.model_dump(), "claim_grades_replaced": {_CRITERION: [grade.model_dump()] * 4}}
+        )
 
 
 async def test_a_run_graded_under_an_earlier_claim_definition_pools_with_todays_once_graded_again() -> None:
