@@ -1093,9 +1093,10 @@ class ResultRegradeParams(EvalBaseModel):
             description="Which definition its claim criteria are graded again under: `recorded` (the default), the one "
             "the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion "
             "graded under another definition than today's, completed or lost, with its recorded and today's "
-            "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd). Reading today's fingerprints "
-            "and prices makes no model call; grading them again spends, and is applied through "
-            "result_regrade_claims under a max_regrade_cost_usd cap."
+            "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), its web step priced on the web "
+            "checks the cell stored, since it searches nothing. Reading today's fingerprints and prices makes no model "
+            "call; grading them again spends, and is applied through result_regrade_claims under a "
+            "max_regrade_cost_usd cap."
         ),
     ] = "recorded"
 
@@ -1885,10 +1886,12 @@ async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRe
     """Admit grading one stored result's claim criteria again under today's definition on its price, then start it.
 
     Every refusal is made here, with nothing spent or written: a cap above the host's run ceiling, nothing to grade
-    again, a criterion that cannot be graded from what the cell stored, or searches with no web search to search on
-    (none reaches an action), a failed judged dim, a ceiling that passes the cap or cannot be priced. The job grades
-    them through :func:`~threetears.evals.run.regrade`, which admits them on the same cap again and holds each
-    criterion to its ceiling; its result is the :class:`~threetears.evals.run.Regrade`, with the actual cost.
+    again, a criterion that cannot be graded from what the cell stored, a ceiling that passes the cap or cannot be
+    priced. It touches the claim criteria alone (``claims_only``): the result's check and judged dims are left as
+    stored, a failed judged dim included, which has a re-judge of its own. A criterion with a web budget searches
+    nothing: its web step reads the web checks the cell stored, so no web search is needed. The job grades them
+    through :func:`~threetears.evals.run.regrade`, which admits them on the same cap again and holds each criterion to
+    its ceiling; its result is the :class:`~threetears.evals.run.Regrade`, with the actual cost.
     """
     eval_host = host.eval_host
     settings = host.launch.settings()
@@ -1903,7 +1906,7 @@ async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRe
     except CeilingRaisedError as refused:
         raise ValidationFailedError(refused.fault, remedy=refused.remedy) from refused
     reported = await regrade(
-        eval_host, result_id, scope_id, checks=False, claims_definition="current", max_cost_usd=cap
+        eval_host, result_id, scope_id, claims_only=True, claims_definition="current", max_cost_usd=cap
     )
     if not reported.claim_criteria:
         raise ValidationFailedError(
@@ -1914,7 +1917,7 @@ async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRe
 
     async def work() -> Regrade:
         return await regrade(
-            eval_host, result_id, scope_id, checks=False, apply=True, claims_definition="current", max_cost_usd=cap
+            eval_host, result_id, scope_id, claims_only=True, apply=True, claims_definition="current", max_cost_usd=cap
         )
 
     label = f"result {result_id}"
@@ -3709,10 +3712,10 @@ def _engine_actions() -> tuple[Action, ...]:
                 "claims_definition=current reports, first, each claim criterion the cell was graded under another "
                 "definition than today's (completed, a step lost, or lost whole), with its recorded and today's "
                 "fingerprints and its price ceiling: the most grading it again can cost, priced per step under its "
-                "repair budget as the judge phase prices a criterion, a search at the run's rate or the port's "
-                "ceiling. It reads the run's recorded judge and spends nothing; a criterion whose stored evidence or "
-                "documents today's definition cannot grade from is refused by name. Applying it is "
-                "result_regrade_claims, under a max_regrade_cost_usd cap."
+                "repair budget as the judge phase prices a criterion, the web step on the windows the cell stored, "
+                "since a re-grade under today's definition searches nothing. It reads the run's recorded judge and "
+                "spends nothing; a criterion whose stored evidence or documents today's definition cannot grade from "
+                "is refused by name. Applying it is result_regrade_claims, under a max_regrade_cost_usd cap."
             ),
         ),
         Action(
@@ -3731,11 +3734,14 @@ def _engine_actions() -> tuple[Action, ...]:
                 "under another definition than today's, its two fingerprints and its price ceiling, the most grading "
                 "it again can cost, with nothing spent. This admits the re-grade on that price: refused in the call, "
                 "with nothing spent or written, when max_regrade_cost_usd is above the host's run cost ceiling, the "
-                "ceilings together pass it or one cannot be priced, there is nothing to grade again, a criterion "
-                "cannot be graded from what its cell stored, one has a web budget (no web search reaches an action), "
-                "or a judged dim of the result failed. The job grades each criterion again whole from what its cell "
-                "stored, on the run's recorded judge, each held to its own ceiling: a call that would take it past "
-                "is refused and the criterion lost as hold_exceeded. Its new grade, tally and fingerprint replace the "
+                "ceilings together pass it or one cannot be priced, there is nothing to grade again, or a criterion "
+                "cannot be graded from what its cell stored. It touches the claim criteria alone: the result's check "
+                "and judged dims are left as stored, a failed judged dim included (re-judge it apart). The job grades "
+                "each criterion again whole from what its cell stored, on the run's recorded judge, each held to its "
+                "own ceiling: a call that would take it past is refused and the criterion lost as hold_exceeded. It "
+                "searches nothing: a criterion with a web budget re-reads, under today's prompts, the web checks the "
+                "cell stored, and a claim it nominates that no stored check is of reads skipped_cap with "
+                "web_unstored, counted under web_skipped. Its new grade, tally and fingerprint replace the "
                 "old; the old fingerprint and tally are kept on the result's claim_regrades and the old grade on its "
                 "trace (claim_grades_replaced), never read as current, never pooled. job_poll's result, once the job "
                 "completes, is the Regrade, its claim_cost_usd what the re-grade actually cost, paid on top of the "

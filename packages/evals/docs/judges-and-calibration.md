@@ -1209,9 +1209,11 @@ it relied on, stored with the citation for audit and never checked.
 **Joining a citation to another record.** A grade stores each document it showed once, with the SHA-256 of its text
 exactly as stored (UTF-8, lowercase hex, never normalized), and each cited id with its span: code-point offsets
 `[start, end)` into that same text, the document's whole text even where a passage of it was shown. It stores each
-output segment's SHA-256 the same way, and a claim's `start` and `end` are code-point offsets into its segment's text.
-A record kept elsewhere that names a text by its SHA-256 and a statement by spans in it joins a citation by code; a
-text extracted or decoded otherwise digests differently, and does not join.
+output segment's SHA-256 too, of its text as 3tears holds it: a segment's text is trimmed of its leading and trailing
+whitespace when the segment is built, and nothing else, so its digest is of the trimmed text, and a claim's `start`
+and `end` are code-point offsets into it. A record kept elsewhere that names a text by its SHA-256 and a statement by
+spans in it joins a citation by code, given that same text: to join on a segment, hand the other side the trimmed
+text. A text extracted or decoded otherwise digests differently, and does not join.
 
 A claim is unresolved when the grader's citation for it still fails its checks after its repairs, or the repair budget
 runs out before it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking

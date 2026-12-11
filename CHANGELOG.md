@@ -65,12 +65,21 @@ stored result holds under another fingerprint than today's is graded again whole
 ground step, or was lost whole; one already under today's is left as it is. It reads only what the cell stored: its
 claim evidence and documents as its trace keeps them, its case, and the run's recorded judge, asked as the run asked
 it; a criterion whose stored evidence, or documents for a criterion reading groundedness, are missing is refused by
-name before anything is written or spent, and a criterion with a web budget searches on the `web_search` you hand in.
+name before anything is written or spent. **It searches nothing:** a live search would grade an old cell against pages
+read today, so a criterion with a web budget re-reads, under today's prompts, the web checks the cell's trace stores
+(each window's text, title, address and snippet flag, all a reading call is shown; what is not stored is the rest of
+each page, so no new window is cut). Each claim today's grade nominates is read over the windows of the stored check
+made of a claim said at its place (the same proposition first), each stored check for one claim at most, and up to the
+cell's web budget. A nominated claim no stored check is of is never searched: it reads `skipped_cap` and unverifiable,
+with `GradedClaim.web_unstored` (new, core minor 15.28, left out while False) naming why, and counts under
+`web_skipped` and `<c>_web_skipped`, so the `claims_web_skipped` caveat names it (its words now "went unchecked on the
+web"). A criterion whose stored checks were made over other claim evidence than its trace stores is refused by name
+before anything is spent. `web_search` is refused under `"current"`, and `external_rates` is unread.
 Report first: without `apply` it names each criterion in `claims_redefined`, with its recorded and today's
 fingerprints and `ceiling_usd`, the most grading it again can cost, priced as the judge phase prices a criterion before
-admitting it (each step under its own repair budget, a search at the caller's `external_rates` or the port's ceiling),
+admitting it (each step under its own repair budget, the web step on the stored windows with no search),
 and `claim_ceiling_usd`, their total; it reads the judge's client for fingerprints and prices and makes no call. Then
-`regrade(..., claims_definition="current", apply=True, web_search=...)` grades them, stores the new grade, tally and
+`regrade(..., claims_definition="current", apply=True)` grades them, stores the new grade, tally and
 fingerprint, and reports the actual cost in `claim_cost_usd`; the spend is the re-grade's own, never the cell's
 `cost_usd`, and the program budget counts it with the re-judges'. The old fingerprint and tally or loss are kept on the
 result's `claim_regrades` (a `ClaimRegrade` per pass, each criterion's `ClaimRegradePrior`: `fingerprint`, `tally`,
@@ -80,17 +89,19 @@ pooled. The grade goes on the trace, written in the trace's own write before the
 loses no grade, and a retry never records the grade the lost write left as the one it replaced; and no read of a result
 carries a trace-sized grade. A second apply finds every criterion under today's fingerprint and changes nothing.
 `regrade` takes `max_cost_usd` (keyword, default None): under `"current"` it admits the re-grade on its price, refused
-with nothing spent or written when the criteria's ceilings together pass it, one cannot be priced, one with a web budget
-has no `web_search`, or a judged dim of the result failed (its re-ask is priced nowhere); applied, each criterion is
-held to its own ceiling, as the judge phase holds one, and a call that would take it past is refused and the criterion
-lost as `hold_exceeded`.
+with nothing spent or written when the criteria's ceilings together pass it, one cannot be priced, or a judged dim of
+the result failed (its re-ask is priced nowhere) and `claims_only` is not set; applied, each criterion is held to its
+own ceiling, as the judge phase holds one, and a call that would take it past is refused and the criterion lost as
+`hold_exceeded`. `regrade` and `rejudge_result` take `claims_only` (keyword, default False): the claim criteria alone
+are graded, and the result's check and judged dims, a failed judged dim included, are left as stored, untouched.
 
 **Hosts, applying it through the app:** `result_regrade_claims` (new, a spend action, as a job) applies a re-grade under
 today's definition with a required cap, `max_regrade_cost_usd` (named apart from a launch's `max_cost_usd`, since a tool
 gives one parameter name one meaning), at or below the host's run cost ceiling. Price it first with `result_regrade`
 (`claims_definition="current"`), which spends nothing. The call refuses with nothing spent or written as `regrade` with a
-cap does, and when there is nothing to grade again; no web search reaches an action, so a criterion with a web budget
-is refused by name. The job's result, through `job_poll`, is the `Regrade`, its `claim_cost_usd` the actual cost. One
+cap does, and when there is nothing to grade again. It grades the claim criteria alone (`claims_only`): a result whose
+judged dim failed is graded, and the failed dim stays as stored for its own re-judge. A criterion with a web budget is
+graded too, over the web checks its cell stored, since nothing is searched. The job's result, through `job_poll`, is the `Regrade`, its `claim_cost_usd` the actual cost. One
 re-grade of a result runs at a time. `result_regrade` still reports and never applies a claims re-grade; its refusal
 now names `result_regrade_claims`. **Reach-back:** builds of this line at core minor 28 from before `claim_regrades`
 (the claims-unresolved chunk builds pushed before it) refuse a result carrying it, and a trace carrying
@@ -129,10 +140,12 @@ own account of its reading, never as checked.
 **Hosts, provenance coordinates:** a grade names the exact texts its offsets index, so a citation joins another
 record by code. `ClaimGrade.documents` stores each document its calls were shown passages of, once, as a
 `DocumentDigest` (its id and the SHA-256 of its text exactly as stored: UTF-8, lowercase hex, never normalized, folded
-or trimmed), and `ClaimGrade.segment_sha256` each output segment's SHA-256 by the same rule (core minor 15.28, each
-left out while empty). Each cited id's span in `spans` is code-point offsets `[start, end)` into that same text: a
+or trimmed), and `ClaimGrade.segment_sha256` each output segment's SHA-256 of its text as 3tears holds it
+(`Segment.text`, which is trimmed of leading and trailing whitespace when the segment is built, and nothing else), so
+a host joining on a segment hands the other side that same trimmed text (core minor 15.28, each left out while
+empty). Each cited id's span in `spans` is code-point offsets `[start, end)` into that same text: a
 passage's into its document's whole text, never the passage; a key fact's into its line as shown; a web window's
-into the window's text. A claim's `start` and `end` are code-point offsets into its segment's text. A record that
+into the window's text. A claim's `start` and `end` are code-point offsets into its segment's trimmed text. A record that
 names a text by its SHA-256 and a statement by spans in it joins where both hold the same string; a page extracted
 otherwise, or a JSON record shown decoded instead of raw, digests differently and does not join.
 

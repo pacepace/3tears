@@ -23,7 +23,9 @@ web step that fails is its own loss (``web_loss``), as a ground step's is: the c
 and ``unverifiable``, and truth stands; so is a web step whose stored windows would outgrow the trace
 (:func:`within_the_trace`). A criterion with no web budget checks nothing, and a nominated claim reads
 ``unverifiable`` with no web state. A re-judge finishes a web step a stored grade lost, and only that step
-(:func:`finish_web_step`).
+(:func:`finish_web_step`). A grade made again under today's claim definition from what its cell stored searches
+nothing: its web step reads the cell's stored checks (``stored_web``,
+:meth:`~threetears.evals.kernel.claims.web.WebChecker.recheck`), and is priced on their windows.
 
 Engine-internal: the judge phase calls it, and nothing here is exported.
 """
@@ -54,6 +56,7 @@ from threetears.evals.kernel.claims.verification import (
 from threetears.evals.kernel.claims.web import (
     QUERY_UNIT,
     Search,
+    StoredCheck,
     WebCheck,
     WebChecker,
     query_price,
@@ -334,20 +337,25 @@ def criterion_ceiling(
     key: ReferenceKey | None,
     client: CompletionClient,
     query_usd: float | None = None,
+    stored_web: Sequence[StoredCheck] | None = None,
 ) -> float | None:
     """The most grading one cell under ``criterion`` can cost, priced before any call is made.
 
     The extraction's, each verify step's and, for a criterion with a web budget, the web step's ceilings, each with
     its own repair budget (:meth:`ClaimExtractor.price_ceiling`, :meth:`ClaimVerifier.price_ceiling`,
-    :meth:`~threetears.evals.kernel.claims.web.WebChecker.price_ceiling`).
+    :meth:`~threetears.evals.kernel.claims.web.WebChecker.price_ceiling`). A grade whose web step reads the cell's
+    stored checks (``stored_web``) prices that step on their windows, with no search
+    (:meth:`~threetears.evals.kernel.claims.web.WebChecker.stored_ceiling`).
 
     :param criterion: The criterion.
     :param evidence: The cell's claim evidence.
     :param key: The case's reference key, or None.
     :param client: The judge's client, its prices brought up to date.
     :param query_usd: What one web search costs, at most; None when it cannot be said, or no search is asked.
+    :param stored_web: The web checks the cell's trace stores, when its web step reads them and searches nothing (a
+        grade made again under today's definition); None for a web step that searches.
     :return: The ceiling in dollars (0 for a cell whose candidate said nothing, which asks nothing), or None when the
-        client cannot price a call, or a criterion with a web budget cannot price a search.
+        client cannot price a call, or a criterion with a web budget searching cannot price a search.
     """
     if not evidence.segments:
         return 0.0
@@ -355,7 +363,13 @@ def criterion_ceiling(
     extraction = extractor.price_ceiling(evidence.segments)
     verification = verifier.price_ceiling(evidence.segments, key=key, documents=evidence.documents)
     checker = web_checker(criterion, client)
-    web = 0.0 if checker is None else checker.price_ceiling(evidence.segments, query_usd=query_usd)
+    web: float | None = 0.0
+    if checker is not None:
+        web = (
+            checker.price_ceiling(evidence.segments, query_usd=query_usd)
+            if stored_web is None
+            else checker.stored_ceiling(evidence.segments, stored_web)
+        )
     if extraction is None or verification is None or web is None:
         return None
     return extraction + verification + web
@@ -428,6 +442,7 @@ async def grade_criterion(
     truth_kept: Callable[[GradedCriterion], None] | None = None,
     search: Search | None = None,
     sink: ClaimCallSink | None = None,
+    stored_web: Sequence[StoredCheck] | None = None,
 ) -> GradedCriterion:
     """Grade one cell under one criterion: list its claims, verify them, check the nominated ones on the web where it
     declares a budget, and keep the grade with its tally. A cell whose candidate said nothing (claim evidence with no
@@ -458,12 +473,17 @@ async def grade_criterion(
         (:attr:`~threetears.evals.schema.models.ClaimGrade.web_replayed`).
     :param sink: The caller's, where every step also writes each call as it returns, with its step and the failure it
         named to the model: what the caller still holds when a step raises past the grade. None writes none.
+    :param stored_web: The web checks the cell's trace stores, for a grade made again from what the cell stored: its
+        web step searches nothing and reads them instead
+        (:meth:`~threetears.evals.kernel.claims.web.WebChecker.recheck`), and ``search`` is not asked for. None (the
+        default) for a web step that searches.
     :return: The grade and its tally.
     :raises ClaimGradingFailed: A step failed (``cut_short``, ``unreadable``, ``repair_budget_spent``, or
         ``cost_cap`` or ``hold_exceeded`` from a client its hold refuses outside the web step), or the grade would
         take the trace past :data:`~threetears.evals.schema.models.CLAIM_TRACE_BYTES` with no web check in it
         (``evidence_over_cap``); web checks past the cap are the web step's loss alone (:func:`within_the_trace`).
-    :raises ValueError: A criterion with a web budget nominated a claim, and no search was given.
+    :raises ValueError: A criterion with a web budget nominated a claim, and neither a search nor stored checks were
+        given.
     """
     extractor, verifier = criterion_steps(criterion, client, sink=sink)
     if not evidence.segments:
@@ -553,6 +573,12 @@ async def grade_criterion(
     to_check = nominated(verification)
     if checker is None or not to_check:
         return kept(verification, unchecked(verification))
+    if stored_web is not None:
+        fallback(verification)
+        web = await checker.recheck(
+            claims, to_check, stored_web, ledger=ledger, calls_before=len(calls) + len(verification.calls)
+        )
+        return kept(verification, web)
     if search is None:
         raise ValueError(
             f"claim criterion {criterion.name!r} declares a web budget and nominated claims {to_check}, and no web "
@@ -582,6 +608,7 @@ async def grade_or_loss(
     truth_kept: Callable[[GradedCriterion], None] | None = None,
     search: Search | None = None,
     sink: ClaimCallSink | None = None,
+    stored_web: Sequence[StoredCheck] | None = None,
 ) -> GradedCriterion | KnownClaimLoss:
     """Grade one cell under one criterion (:func:`grade_criterion`), or name the loss the cell records instead.
 
@@ -606,6 +633,7 @@ async def grade_or_loss(
     :param sink: See :func:`grade_criterion`: the calls a lost criterion made are read from it, never from the loss.
         It is also told the failure that lost the criterion, or its ground or web step, as the engine named it; a
         provider's or a search port's failure is not, since its message is the provider's.
+    :param stored_web: See :func:`grade_criterion`.
     :return: The grade and its tally, or the loss.
     :raises CompletionProtocolDefect: A completion in the extraction or a truth call breaks the protocol.
     :raises ApparatusError: The rig could not serve a call.
@@ -622,6 +650,7 @@ async def grade_or_loss(
             truth_kept=truth_kept,
             search=search,
             sink=sink,
+            stored_web=stored_web,
         )
     except ClaimGradingFailed as failed:
         # Recorded, never swallowed: the loss is the criterion's on the cell, which keeps every other reading.

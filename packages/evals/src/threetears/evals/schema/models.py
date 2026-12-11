@@ -6203,8 +6203,9 @@ class JudgeEvidence(CoreShapeModel):
 #: the output or session itself), its ``verdict`` (``supported``, ``contradicted``, ``unverifiable``,
 #: ``true_ungrounded``), what decided it (``graded_against``: ``case`` or ``web``), who nominated it for the web check
 #: (``nominated_by``: only ``judge``, never the arm's pages), whether the web checked it (``web``: ``checked``,
-#: ``skipped_cap``, ``none``), what a web check found (``true``, ``false``, ``inconclusive``), a citation's ``stance``
-#: (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``, ``web``).
+#: ``skipped_cap``, ``lost``, ``none``), what a web check found (``true``, ``false``, ``inconclusive``), a citation's
+#: ``stance`` (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``,
+#: ``web``).
 
 #: Why a cell lost a claim criterion's readings, which the cell keeps for every other reading: ``cut_short`` (a reply
 #: the provider cut off), ``unreadable`` (a reply that would not parse after its retries), ``repair_budget_spent``
@@ -6681,10 +6682,14 @@ class GradedClaim(CoreShapeModel):
     claim: str = Field(min_length=1, description="The proposition, stated on its own.")
     excerpt: str = Field(min_length=1, description="The segment's own text at start..end that the claim stands in.")
     start: int = Field(
-        ge=0, description="Where the excerpt starts: a code-point offset into the segment's text exactly as stored."
+        ge=0,
+        description="Where the excerpt starts: a code-point offset into the segment's text as 3tears holds it "
+        "(`Segment.text`, trimmed of leading and trailing whitespace when the segment was built).",
     )
     end: int = Field(
-        ge=1, description="Where it ends, excluded: a code-point offset into the segment's text exactly as stored."
+        ge=1,
+        description="Where it ends, excluded: a code-point offset into the segment's text as 3tears holds it "
+        "(`Segment.text`, trimmed of leading and trailing whitespace).",
     )
     scope: Literal["world", "session"] = Field(
         description="`world`, graded for truth, or `session`, about the output itself."
@@ -6742,8 +6747,17 @@ class GradedClaim(CoreShapeModel):
     web: Literal["checked", "skipped_cap", "lost", "none"] = Field(
         default="none",
         description="`checked` on the web; `skipped_cap`, nominated and not checked (past the cell's web budget, "
-        "refused by the cost cap, or cut by the cell's deadline); `lost`, nominated and left undecided by a web step "
-        "that failed (the grade's `web_loss`); or `none`. A restatement reads its original's.",
+        "refused by the cost cap, cut by the cell's deadline, or, graded again under today's definition, with no "
+        "stored web check to read: `web_unstored`); `lost`, nominated and left undecided by a web step that failed "
+        "(the grade's `web_loss`); or `none`. A restatement reads its original's.",
+    )
+    web_unstored: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Why it reads `skipped_cap`: a grade made again under today's claim definition from what its cell "
+        "stored, which searches nothing and reads only the web checks the cell stored, nominated it, and no stored "
+        "check is of it (none was made of a claim said at its place). It reads unverifiable, never false, and counts "
+        "under `web_skipped`. False (left out) otherwise.",
     )
     decided_by: int | None = Field(
         default=None, ge=0, description="The call whose answer fixed the verdict, by its place in the grade's calls."
@@ -6755,8 +6769,9 @@ class GradedClaim(CoreShapeModel):
 
         :raises ValueError: The excerpt's offsets are not its length; a session claim carries a truth or web grade; a
             world claim has no verdict or no deciding call; the verdict and what decided it disagree; a web check
-            nobody nominated; a ground citation that contradicts; or an unresolved claim that is grounded, keeps a
-            ground citation, or lacks its failure or its reply, or a failure or a reply on a claim that is not.
+            nobody nominated; a claim with no stored web check to read whose web check does not read ``skipped_cap``;
+            a ground citation that contradicts; or an unresolved claim that is grounded, keeps a ground citation, or
+            lacks its failure or its reply, or a failure or a reply on a claim that is not.
         """
         if self.end - self.start != len(self.excerpt) or self.end <= self.start:
             raise ValueError(
@@ -6775,6 +6790,7 @@ class GradedClaim(CoreShapeModel):
                 self.grounded is not None,
                 self.evidence_conflict,
                 self.web != "none",
+                self.web_unstored,
                 self.decided_by is not None,
                 self.unresolved,
                 self.unresolved_failure is not None,
@@ -6803,6 +6819,11 @@ class GradedClaim(CoreShapeModel):
             raise ValueError(f"claim {self.claim!r} went to the web check, and nobody nominated it")
         if self.graded_against == "web" and self.web != "checked":
             raise ValueError(f"claim {self.claim!r} was decided by the web, and its web check reads {self.web!r}")
+        if self.web_unstored and self.web != "skipped_cap":
+            raise ValueError(
+                f"claim {self.claim!r} has no stored web check to read, and its web check reads {self.web!r}, not "
+                "'skipped_cap'"
+            )
         if self.nominated_by is not None and not self.suspect:
             raise ValueError(f"claim {self.claim!r} was nominated by the judge, which did not suspect it")
         if any(citation.stance != "supports" for citation in self.ground_citations):
@@ -6959,9 +6980,10 @@ class ClaimGrade(CoreShapeModel):
         default=(),
         exclude_if=lambda value: not value,
         description="Each segment of the candidate's output, in the claim evidence's order, by the SHA-256 of its "
-        "text exactly as stored (`Segment.text`, encoded as UTF-8, lowercase hex, never normalized): the text each "
-        "claim's `start` and `end`, code-point offsets [start, end), index. Empty (left out) in a grade stored before "
-        "it, and for a grade that listed no claim.",
+        "text as 3tears holds it (`Segment.text`, which is trimmed of leading and trailing whitespace when the segment "
+        "is built, and nothing else: encoded as UTF-8, lowercase hex): the text each claim's `start` and `end`, "
+        "code-point offsets [start, end), index. A host joining on it hands the other side that same trimmed text. "
+        "Empty (left out) in a grade stored before it, and for a grade that listed no claim.",
     )
     documents_truncated: tuple[str, ...] = Field(
         default=(), description="The documents its page budget did not read whole, by id."
@@ -7131,8 +7153,9 @@ class ClaimJudgeCounts(CoreShapeModel):
     web_checked: int = Field(ge=0)
     web_skipped: int = Field(
         ge=0,
-        description="Claims nominated and not checked on the web: past the cell's budget, refused by the cost cap, or "
-        "cut by the cell's deadline.",
+        description="Claims nominated and not checked on the web (`skipped_cap`): past the cell's budget, refused by "
+        "the cost cap, cut by the cell's deadline, or, graded again under today's definition, with no stored web "
+        "check to read (`GradedClaim.web_unstored`).",
     )
 
     @model_validator(mode="after")
