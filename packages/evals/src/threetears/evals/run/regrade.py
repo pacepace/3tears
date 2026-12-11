@@ -35,7 +35,8 @@ criterion still pending is no loss: applying settles it from its stored grade wi
 **A stored cell is graded again under today's claim definition only when asked** (``claims_definition="current"``;
 the default, ``"recorded"``, is everything above, unchanged). Then every claim criterion the result holds under
 another fingerprint than today's (``EvalResult.claim_fingerprints``) is graded again whole, whether its grade
-completed, lost its ground step or was lost whole; one already under today's is left as it is. It reads only what the
+completed, lost its ground step or was lost whole, and one an earlier such re-grade lost, whole or a step; any
+other already under today's is left as it is. It reads only what the
 cell stored: its claim evidence and documents as its trace keeps them (counted under the cut its result records), its
 case, and the run's recorded judge; anything today's definition needs that was not stored (no claim evidence, no
 documents for a criterion that reads groundedness) refuses the criterion by name before anything is written or spent
@@ -47,9 +48,10 @@ its place, and one with no such check reads ``skipped_cap`` with ``web_unstored`
 stored check keeps every window's text, title, address and snippet flag, so it is read again in full; a criterion whose
 stored checks were made over other claim evidence than its trace stores is refused by name. **What such a web reading
 rests on:** the original run's searches and windows, written and cut for the wording then (a check made of another
-proposition at the place names it, ``searched_for``), while the grade pools under today's definition beside cells
-that searched live under it: where today's web budget or query prompt differs from the cell's, the pooled web readings
-mix the two, so a comparison re-grades every cell it holds alike. A claim with no stored check is the report's own
+proposition at the place names it, ``searched_for``): a known input difference from a cell that searched live under
+today's definition, so the grade and its tally record it (``web_stored``) and its definitions coordinate reads the
+fingerprint marked apart (:func:`~threetears.evals.kernel.scoring.claim_definitions`): a re-graded web cell pools with
+re-graded ones and never with a live search's. A claim with no stored check is the report's own
 caveat (``claims_web_unstored``), which only a new run closes. **Report first:** without
 ``apply`` it names each criterion it would grade, its recorded and today's fingerprints, and its price ceiling, the
 most grading it can cost, priced as the judge phase prices a criterion before admitting it

@@ -46,6 +46,7 @@ from threetears.evals.kernel.claims.derived import ClaimDerivation
 from threetears.evals.kernel.claims.grading import (
     GradedCriterion,
     claim_evidence_digest,
+    claim_payload_bytes,
     criterion_fingerprints,
     grade_tally,
     refuse_web_without_search,
@@ -58,6 +59,7 @@ from threetears.evals.schema.web_search import WebSearch
 from threetears.evals.kernel.scoring import boundary_dim_names
 from threetears.evals.schema.models import (
     CLAIM_PENDING,
+    CLAIM_TRACE_BYTES,
     DEFAULT_JUDGE_TEMPERATURE,
     NON_TERMINAL_RUN_STATUSES,
     OUTCOME_DIM_ID,
@@ -108,7 +110,8 @@ RequestSettingsPolicy = Literal["today", "as_recorded"]
 #: cell recorded for each (``EvalResult.claim_fingerprints``), so only a lost criterion, or a lost web step, is graded
 #: again, and one whose definition moved is refused by name (:func:`reproducible_claim_inputs`). ``"current"``:
 #: today's, so every criterion recorded under another fingerprint than today's is graded again whole, completed or
-#: lost, and one already under today's is left as it is (:func:`current_claim_inputs`).
+#: lost, and one already under today's is left as it is, unless an earlier such re-grade lost it
+#: (:func:`current_claim_inputs`).
 ClaimsDefinition = Literal["recorded", "current"]
 
 
@@ -446,6 +449,65 @@ def recorded_claim_fingerprint(result: EvalResult, name: str) -> str | None:
     return recorded
 
 
+#: The losses a re-grade under today's definition leaves standing, never retried: the trace's cap (the same evidence
+#: outgrows it again), a pending tally (no loss), undeclared documents (nothing the cell stored changes), and the
+#: unresolved ceiling (the grader's own reading of the cell, which is what it measures).
+_REGRADE_LOSSES_KEPT: Final[frozenset[str]] = frozenset(
+    {_UNCHANGED_EVIDENCE_LOSS, CLAIM_PENDING, "documents_undeclared", "unresolved_over_ceiling"}
+)
+
+
+def _regrade_lost_under_today(result: EvalResult, today: Mapping[str, str]) -> frozenset[str]:
+    """The claim criteria a re-grade under today's definition moved to today's fingerprint and lost: whole, or its
+    ground or web step, to anything but :data:`_REGRADE_LOSSES_KEPT`. A re-grade that fails (a provider error, a
+    reply cut short, a hold its calls outgrew) still records today's fingerprint, since that is the definition it
+    was graded under, and its loss pools as any loss under today's does; so it is graded again under today's by the
+    same route, from what the cell stored, rather than left with no route back.
+
+    :param result: The stored result.
+    :param today: Today's fingerprint of each criterion the template declares.
+    :return: Their names.
+    """
+    moved_by_a_regrade = {
+        name
+        for record in result.claim_regrades
+        for name, fingerprint in record.fingerprints.items()
+        if fingerprint == today.get(name)
+    }
+    lost: set[str] = set()
+    for name in moved_by_a_regrade:
+        if recorded_claim_fingerprint(result, name) != today[name]:
+            continue
+        tally = result.claim_tallies.get(name)
+        losses = [result.claim_failures.get(name)] if tally is None else [tally.ground_loss, tally.web_loss]
+        if any(loss is not None and loss not in _REGRADE_LOSSES_KEPT for loss in losses):
+            lost.add(name)
+    return frozenset(lost)
+
+
+def _refuse_a_regrade_past_the_trace(result_id: str, inputs: ReproducibleClaimInputs) -> None:
+    """Refuse, before anything is spent, a re-grade whose trace would outgrow :data:`CLAIM_TRACE_BYTES` with the old
+    grades it keeps: the claim evidence, the grades it leaves, every grade it keeps as replaced (those kept before and
+    each it replaces), and room for each new grade, sized as the grade it replaces. The old grade is never dropped to
+    make room (owner, 2026-12-11: the old grade is kept), so a cell with no room for both is refused by name rather
+    than graded and then lost, its calls paid, when the store refuses the trace.
+
+    :raises ValidationFailedError: It would not fit.
+    """
+    trace, moved = inputs.trace, inputs.regrade
+    # Each new grade sized as the grade it replaces: the same claim evidence, graded again.
+    held = claim_payload_bytes(inputs.claim_evidence, trace.claim_grades, kept_after_regrade(inputs))
+    if held <= CLAIM_TRACE_BYTES:
+        return
+    raise ValidationFailedError(
+        f"result '{result_id}''s claim criteria {', '.join(map(repr, moved))} would be graded again beside the grades "
+        f"they replace, which the trace keeps: with a new grade the size of each old one, its claims payload would "
+        f"take {held} bytes, and CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}, so the grade could not be stored "
+        "after it was paid for",
+        remedy="run the cell again, which grades it under today's definition in a trace of its own",
+    )
+
+
 def current_claim_inputs(
     storage: JudgeInputStore,
     result: EvalResult,
@@ -459,8 +521,9 @@ def current_claim_inputs(
 
     The criteria graded again are every one the template declares that the result holds (tallied or lost) under
     another fingerprint than today's (:func:`~threetears.evals.kernel.claims.grading.criterion_fingerprints`), or
-    under none recorded, whether its grade completed, lost a step, or was lost whole; one already under today's is
-    left as it is. Each is graded again whole from what the cell stored and nothing else: the claim evidence and
+    under none recorded, whether its grade completed, lost a step, or was lost whole; and every one an earlier re-grade
+    under today's definition lost, whole or a step (:func:`_regrade_lost_under_today`). Any other already under today's
+    is left as it is. Each is graded again whole from what the cell stored and nothing else: the claim evidence and
     documents its trace keeps (counted under the cut the result records, so a cell a re-measure re-cut stays counted
     under the re-cut), its case's reference key, and the run's recorded judge, asked as the run asked it
     (``request_settings="today"``); its template must not have been edited since the run launched. A criterion that
@@ -485,11 +548,12 @@ def current_claim_inputs(
     :param client: The judge's client the calls would be sent on, which names its model; today's fingerprints are
         read through it.
     :return: The records and the criteria to grade again, each with today's fingerprint (``today``); None when every
-        criterion the result holds is already under today's definition.
+        criterion the result holds is already under today's definition and no earlier re-grade under it lost one.
     :raises ValidationFailedError: The run is still running or recorded no judge, its template was edited since it
         launched, or a criterion to grade again has no stored claim evidence, reads groundedness and the cell stored
         no documents, or has a web budget and a stored grade holding web checks of other claim evidence than the trace
-        stores.
+        stores; or the trace has no room for the old grades it keeps beside new ones of their size
+        (:data:`CLAIM_TRACE_BYTES`).
     :raises NotFoundError: The template or the case does not load.
     """
     if run.status in NON_TERMINAL_RUN_STATUSES:
@@ -501,7 +565,12 @@ def current_claim_inputs(
     template = judged_template(storage, run, scope_id)
     today = criterion_fingerprints(template, client)
     held = {*result.claim_tallies, *result.claim_failures}
-    moved = tuple(name for name in today if name in held and recorded_claim_fingerprint(result, name) != today[name])
+    retried = _regrade_lost_under_today(result, today)
+    moved = tuple(
+        name
+        for name in today
+        if name in held and (recorded_claim_fingerprint(result, name) != today[name] or name in retried)
+    )
     if not moved:
         return None
     trace = storage.load_eval_trace(result.id, scope_id)
@@ -539,7 +608,7 @@ def current_claim_inputs(
     test_case = storage.load_test_case(result.test_case_id, scope_id)
     if test_case is None:
         raise NotFoundError("test_case", result.test_case_id, remedy=FIND_TEST_CASE)
-    return ReproducibleClaimInputs(
+    inputs = ReproducibleClaimInputs(
         template=template,
         test_case=test_case,
         judge_model=judge_model,
@@ -549,6 +618,24 @@ def current_claim_inputs(
         today={name: today[name] for name in moved},
         stored_web=stored_web,
     )
+    _refuse_a_regrade_past_the_trace(result.id, inputs)
+    return inputs
+
+
+def kept_after_regrade(inputs: ReproducibleClaimInputs) -> dict[str, list[ClaimGrade]]:
+    """Every grade a claims re-judge's trace keeps as replaced once it is written: those it kept before, and, under
+    today's definition (``inputs.today``), each grade a criterion graded again replaces, appended after them, as
+    :func:`apply_claim_regrade` keeps it. The trace's cap counts them beside its live grades.
+
+    :param inputs: What the re-judge read.
+    :return: criterion -> the grades kept, oldest first.
+    """
+    kept = {name: list(grades) for name, grades in inputs.trace.claim_grades_replaced.items()}
+    if inputs.today is not None:
+        for name in inputs.regrade:
+            if (old := inputs.trace.claim_grades.get(name)) is not None:
+                kept.setdefault(name, []).append(old)
+    return kept
 
 
 def apply_claim_regrade(

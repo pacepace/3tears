@@ -47,6 +47,7 @@ from threetears.evals.kernel.claims.readings import claim_readings
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
 from threetears.evals.kernel.claims.verification import WebGraded
 from threetears.evals.kernel.claims.web import StoredCheck, WebChecker, stored_checks
+from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, claims_mixed, pass_hat_k_cell
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.kernel.host import ReplayMiss
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
@@ -1311,6 +1312,33 @@ async def test_the_claims_regrade_action_grades_a_web_criterion_again_over_the_s
     assert not [row for row in stored.claim_regrades[0].usage if row.provider == _PORT], "no search in its spend"
 
 
+async def test_a_regraded_web_cell_and_a_live_web_cell_of_the_same_criterion_share_no_pass_hat_k_cell() -> None:
+    """A re-graded cell's web readings rest on the original run's searches and windows, a known input difference from
+    a cell that searched live under the same definition: the two never pool by assumption (owner principle)."""
+    port = _FakeWebSearch()
+    host, live = await _stored_web_cell(_FakeWebJudge(), _FakeWebJudge(), port)
+    run = off_loop(host.storage.load_eval_run, live.eval_run_id, "u")
+    assert run is not None
+    # A sibling run of the same cell, which searched live under today's definition.
+    sibling = run.model_copy(update={"id": f"{run.id}-today"})
+    searched_live = live.model_copy(update={"id": f"{live.id}-today", "eval_run_id": sibling.id})
+    earlier, _ = _graded_earlier(host, live)
+    port.failure = AssertionError("a re-grade under today's definition searched")
+
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    regraded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert regraded is not None
+    assert regraded.claim_fingerprints == live.claim_fingerprints, "graded under the same definition"
+    assert regraded.claim_tallies[_CRITERION].web_stored and not live.claim_tallies[_CRITERION].web_stored
+
+    def cell(of: Any, results: list[Any]) -> Any:
+        return pass_hat_k_cell(of, None, cuts=claim_cuts(results), claims=claim_definitions(results))
+
+    assert cell(run, [regraded]) != cell(sibling, [searched_live]), "a re-read of stored windows is another input"
+    assert claims_mixed(claim_definitions([regraded, searched_live])) == [_CRITERION], "one run of both is mixed"
+
+
 async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_unchecked_and_is_counted_as_skipped() -> None:
     both = json.dumps(
         {
@@ -1828,6 +1856,20 @@ async def test_a_web_check_citing_a_reference_with_the_sentence_it_points_back_t
         "It was first printed in 1921.",
     ]
     assert (record.subject_words, record.value_words) == ("the pamphlet", "that first printing")
+
+
+async def test_a_web_id_written_in_its_brackets_as_the_window_shows_it_is_that_id_with_no_repair() -> None:
+    """Each window's sentences are shown under their ids in square brackets; a verdict copying that form names the
+    id."""
+    text = "The Lantern Almanac is a pamphlet. It was first printed in 1921."
+    page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=text)
+    judge = _FakeWebJudge(script={"claim_web_verdict": [_verdict(ids=["[W1.2]", " [W1.1] "])]})
+
+    _, trace = await _cell(judge, _FakeWebSearch(pages=(page,)))
+
+    assert "claim_web_repair" not in judge.asked
+    (record,) = trace.claim_grades[_CRITERION].web
+    assert record.ids == ("W1.1", "W1.2")
 
 
 #: A decisive record by ids, every field a check stores.

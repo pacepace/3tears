@@ -37,6 +37,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import pytest
+from pydantic import ValidationError
 
 from packages.evals.tests.factories import declared, make_eval_run, memory_storage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
@@ -56,6 +57,7 @@ from threetears.evals.kernel.candidate_kind import (
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.readings import claim_judge_config_id, claim_readings
 from threetears.evals.kernel.claims.grading import (
+    claim_payload_bytes,
     criterion_ceiling,
     criterion_fingerprint,
     criterion_steps,
@@ -74,6 +76,7 @@ from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedErro
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService
 from threetears.evals.run.launch import build_judge_service
+from threetears.evals.run import rejudge as rejudge_module
 from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.run.runner import (
     RunnerOptions,
@@ -93,12 +96,15 @@ from threetears.evals.schema.completion import (
     ProviderFailure,
     ProviderFailureDescriber,
 )
+from threetears.evals.schema import models as models_module
 from threetears.evals.schema.models import (
     CLAIM_LOSS_REASON_CHARS,
     ClaimCriterion,
     ClaimEvidence,
+    ClaimGrade,
     EvalTemplate,
     EvalTestCase,
+    EvalTrace,
     EvidenceDocument,
     JudgedArtifact,
     JudgeEvidence,
@@ -1971,6 +1977,36 @@ async def test_a_capped_regrade_holds_its_criterion_to_its_ceiling_and_loses_it_
     assert stored.claim_fingerprints == {_CRITERION: today}
 
 
+@dataclass
+class _FakePricedOnceRefreshedJudge(_FakeClaimsJudge):
+    """A judge that prices a call only in a task that brought its prices up to date, as the shipped model's catalogue
+    read belongs to the task that made it."""
+
+    refreshed_in: set[asyncio.Task[Any] | None] = field(default_factory=set)
+
+    async def refresh_prices(self) -> None:
+        self.refreshed_in.add(asyncio.current_task())
+
+    def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float | None:
+        if asyncio.current_task() not in self.refreshed_in:
+            return None
+        return super().price_ceiling(system=system, user=user, response_format=response_format)
+
+
+async def test_a_held_regrade_brings_its_judges_prices_up_to_date_before_its_first_call() -> None:
+    """Under a hold each call is priced against its criterion's ceiling; a client nobody refreshed in the task making
+    the calls prices nothing, which would lose every criterion as hold_exceeded with nothing wrong."""
+    again = _FakePricedOnceRefreshedJudge(usd_per_call=0.01)
+    host, earlier, _, today = await _ground_lost_earlier(again)
+
+    stored = await rejudge_result(host, earlier.id, "u", claims_definition="current", claim_holds={_CRITERION: 1.0})
+
+    assert stored.claim_failures == {}
+    assert again.asked == ["claim_listing", "claim_truth", "claim_ground"]
+    assert stored.claim_tallies[_CRITERION].ground_loss is None
+    assert stored.claim_fingerprints == {_CRITERION: today}
+
+
 @pytest.mark.parametrize(
     ("usd_per_call", "cap", "refusal"),
     [
@@ -2025,6 +2061,100 @@ async def test_the_claims_regrade_action_applies_under_its_cap_as_a_job_and_retu
     stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
     assert stored is not None and stored.claim_fingerprints == {_CRITERION: today}
     assert claim_readings(_CRITERION, stored.claim_tallies[_CRITERION])[f"{_CRITERION}_grounded_share"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("step", "lost_whole"),
+    [pytest.param("claim_listing", True, id="lost-whole"), pytest.param("claim_ground", False, id="ground-step-lost")],
+)
+async def test_a_criterion_a_claims_regrade_loses_is_graded_again_by_the_next_call_of_the_action(
+    step: str, lost_whole: bool
+) -> None:
+    """A re-grade under today's definition records today's fingerprint even when a provider error loses the
+    criterion, or its ground step, since that is the definition it was graded under. The next call of the spend
+    action grades it again from what the cell stored, rather than finding nothing to do."""
+    again = _FakeClaimsJudge(
+        usd_per_call=0.01, script={step: [ConnectionError("the provider is unavailable"), _ANSWERS[step]]}
+    )
+    host, earlier, _, today = await _ground_lost_earlier(again)
+    ops = OpsHost.reading(host)
+    (tool, *_) = eval_catalogue().mount_all(standard_tools())
+
+    async def regrade_claims() -> Regrade:
+        started = await tool.call(
+            {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+            host=ops,
+            caller=Caller(scope_id="u", identity="agent:regrade"),
+        )
+        assert not started.is_error and started.structured is not None, started.text
+        (status,) = await await_job(ops, JobsStarted.model_validate(started.structured), "u")
+        assert status.state == "completed" and status.result is not None
+        return Regrade.model_validate(status.result)
+
+    await regrade_claims()
+    lost = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert lost is not None and lost.claim_fingerprints == {_CRITERION: today}
+    if lost_whole:
+        assert lost.claim_failures == {_CRITERION: "provider_error"}
+    else:
+        assert lost.claim_tallies[_CRITERION].ground_loss == "provider_error"
+
+    retried = await regrade_claims()
+
+    assert retried.claim_criteria == [_CRITERION]
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored is not None and stored.claim_failures == {}
+    tally = stored.claim_tallies[_CRITERION]
+    assert (tally.criterion_fingerprint, tally.ground_loss) == (today, None)
+    assert claim_readings(_CRITERION, tally)[f"{_CRITERION}_grounded_share"] == 1.0
+    first, second = stored.claim_regrades
+    assert (first.prior[_CRITERION].fingerprint, second.prior[_CRITERION].fingerprint) == (_EARLIER, today)
+    assert bool(first.lost) == lost_whole and not second.lost
+    done = await tool.call(
+        {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+        host=ops,
+        caller=Caller(scope_id="u", identity="agent:regrade"),
+    )
+    assert done.is_error and "nothing to grade again" in done.text, "graded under today's, nothing is left to do"
+
+
+async def test_a_regrade_whose_trace_has_no_room_to_keep_the_old_grade_beside_a_new_one_is_refused_before_spend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old grade is kept on the trace, inside its cap: a cell whose trace could hold its old grade but not a new
+    one of the same size beside it is refused by name before any call, rather than graded and then refused by the
+    store with its calls paid."""
+    again = _FakeClaimsJudge(usd_per_call=0.01)
+    host, earlier, earlier_trace, _ = await _ground_lost_earlier(again)
+    assert earlier_trace.claim_evidence is not None
+    held = claim_payload_bytes(earlier_trace.claim_evidence, earlier_trace.claim_grades)
+    monkeypatch.setattr(rejudge_module, "CLAIM_TRACE_BYTES", held + 1024)
+    (tool, *_) = eval_catalogue().mount_all(standard_tools())
+
+    refused = await tool.call(
+        {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+        host=OpsHost.reading(host),
+        caller=Caller(scope_id="u", identity="agent:regrade"),
+    )
+
+    assert refused.is_error and "beside the grades they replace" in refused.text, refused.text
+    assert again.asked == [], "nothing was asked"
+    assert off_loop(host.storage.load_eval_result, earlier.id, "u") == earlier
+    assert off_loop(host.storage.load_eval_trace, earlier.id, "u") == earlier_trace
+
+
+def test_the_grades_a_regrade_replaced_count_in_the_traces_claims_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A replaced grade is part of the trace's claims payload, which a host's store is told it must hold."""
+    grade = ClaimGrade(criterion_fingerprint="0" * 64, claim_evidence_digest="1" * 64, calls=())
+    alone = claim_payload_bytes(_EVIDENCE, {})
+    assert claim_payload_bytes(_EVIDENCE, {}, {_CRITERION: [grade]}) > alone
+    monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", alone + 64)
+
+    trace = EvalTrace(id="t", scope_id="u", result_id="r", eval_run_id="run", claim_evidence=_EVIDENCE)
+    with pytest.raises(ValidationError, match="those a re-grade replaced included"):
+        EvalTrace.model_validate(
+            {**trace.model_dump(), "claim_grades_replaced": {_CRITERION: [grade.model_dump()] * 4}}
+        )
 
 
 async def test_a_run_graded_under_an_earlier_claim_definition_pools_with_todays_once_graded_again() -> None:

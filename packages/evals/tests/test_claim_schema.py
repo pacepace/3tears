@@ -728,6 +728,28 @@ def test_only_a_ground_step_that_stands_leaves_a_claim_unresolved() -> None:
         _counts(unresolved_specific=1)
 
 
+def test_a_ground_step_lost_to_its_unresolved_ceiling_keeps_each_claims_failure_and_reply_through_its_trace() -> None:
+    """The ceiling exists to make a broken grader visible, and the stored failure texts and replies are how its fix
+    is confirmed: a grade lost to it keeps them, grounded None, and still grounds nothing."""
+    over = {**_UNRESOLVED, "grounded": None}
+    grade = _grade(claims=(_session_claim(), _world_claim(**over)), ground_loss="unresolved_over_ceiling")
+    trace = _claims_trace(claim_grades={"rules.claims": grade})
+
+    stored = EvalTrace.from_dict(trace.to_dict()).claim_grades["rules.claims"]
+
+    assert stored.ground_loss == "unresolved_over_ceiling"
+    (_, claim) = stored.claims
+    assert (claim.unresolved, claim.grounded) == (True, None)
+    assert (claim.unresolved_failure, claim.unresolved_reply) == (
+        _UNRESOLVED["unresolved_failure"],
+        _UNRESOLVED["unresolved_reply"],
+    )
+    with pytest.raises(ValidationError, match="grounded None where the step was lost to its unresolved ceiling"):
+        _grade(claims=(_session_claim(), _world_claim(**_UNRESOLVED)), ground_loss="unresolved_over_ceiling")
+    with pytest.raises(ValidationError, match="reads not grounded where its ground step stands"):
+        _grade(claims=(_session_claim(), _world_claim(**over)))
+
+
 def test_a_tally_stored_before_the_unresolved_count_reads_none_unresolved() -> None:
     """Under the rule before the count, a cell with any unresolved claim lost its ground step, so 0 is true of it."""
     stored = _counts().model_dump(mode="json")

@@ -266,16 +266,26 @@ def claim_evidence_digest(evidence: ClaimEvidence) -> str:
     return canonical_digest(evidence.model_dump(mode="json"))
 
 
-def claim_payload_bytes(evidence: ClaimEvidence, grades: Mapping[str, ClaimGrade]) -> int:
+def claim_payload_bytes(
+    evidence: ClaimEvidence,
+    grades: Mapping[str, ClaimGrade],
+    replaced: Mapping[str, Sequence[ClaimGrade]] | None = None,
+) -> int:
     """How many bytes a trace's claims payload takes, serialized as the trace's own cap counts it.
 
     :param evidence: The cell's claim evidence.
     :param grades: Every criterion's grade the trace would hold.
+    :param replaced: Every grade a re-grade replaced that the trace would keep (``EvalTrace.claim_grades_replaced``),
+        which the cap counts too; None keeps none.
     :return: The bytes, as UTF-8 JSON.
     """
     payload = {
         "claim_evidence": evidence.model_dump(mode="json", exclude_none=False),
         "claim_grades": {name: grade.model_dump(mode="json", exclude_none=False) for name, grade in grades.items()},
+        "claim_grades_replaced": {
+            name: [grade.model_dump(mode="json", exclude_none=False) for grade in kept]
+            for name, kept in (replaced or {}).items()
+        },
     }
     return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
@@ -443,6 +453,7 @@ async def grade_criterion(
     search: Search | None = None,
     sink: ClaimCallSink | None = None,
     stored_web: Sequence[StoredCheck] | None = None,
+    replaced: Mapping[str, Sequence[ClaimGrade]] | None = None,
 ) -> GradedCriterion:
     """Grade one cell under one criterion: list its claims, verify them, check the nominated ones on the web where it
     declares a budget, and keep the grade with its tally. A cell whose candidate said nothing (claim evidence with no
@@ -477,6 +488,8 @@ async def grade_criterion(
         web step searches nothing and reads them instead
         (:meth:`~threetears.evals.kernel.claims.web.WebChecker.recheck`), and ``search`` is not asked for. None (the
         default) for a web step that searches.
+    :param replaced: The grades a re-grade replaced that the trace will keep (``EvalTrace.claim_grades_replaced``),
+        which its cap counts beside this one; None keeps none.
     :return: The grade and its tally.
     :raises ClaimGradingFailed: A step failed (``cut_short``, ``unreadable``, ``repair_budget_spent``, or
         ``cost_cap`` or ``hold_exceeded`` from a client its hold refuses outside the web step), or the grade would
@@ -537,13 +550,14 @@ async def grade_criterion(
                 ground_loss=verification.ground_loss,
                 web_loss=loss,
                 web_replayed=web.replayed and bool(records),
+                web_stored=stored_web is not None,
             )
 
         grade, failure = within_the_trace(
             criterion.name,
             built,
             web,
-            size=lambda grade: claim_payload_bytes(evidence, {**graded, criterion.name: grade}),
+            size=lambda grade: claim_payload_bytes(evidence, {**graded, criterion.name: grade}, replaced),
         )
         tally = grade_tally(grade, evidence, criterion, derivation=derivation, cut=cut)
         return GradedCriterion(
@@ -609,6 +623,7 @@ async def grade_or_loss(
     search: Search | None = None,
     sink: ClaimCallSink | None = None,
     stored_web: Sequence[StoredCheck] | None = None,
+    replaced: Mapping[str, Sequence[ClaimGrade]] | None = None,
 ) -> GradedCriterion | KnownClaimLoss:
     """Grade one cell under one criterion (:func:`grade_criterion`), or name the loss the cell records instead.
 
@@ -634,6 +649,7 @@ async def grade_or_loss(
         It is also told the failure that lost the criterion, or its ground or web step, as the engine named it; a
         provider's or a search port's failure is not, since its message is the provider's.
     :param stored_web: See :func:`grade_criterion`.
+    :param replaced: See :func:`grade_criterion`.
     :return: The grade and its tally, or the loss.
     :raises CompletionProtocolDefect: A completion in the extraction or a truth call breaks the protocol.
     :raises ApparatusError: The rig could not serve a call.
@@ -651,6 +667,7 @@ async def grade_or_loss(
             search=search,
             sink=sink,
             stored_web=stored_web,
+            replaced=replaced,
         )
     except ClaimGradingFailed as failed:
         # Recorded, never swallowed: the loss is the criterion's on the cell, which keeps every other reading.
@@ -707,6 +724,7 @@ async def finish_web_step(
     search: Search,
     derivation: ClaimDerivation | None,
     cut: ClaimCut | None,
+    replaced: Mapping[str, Sequence[ClaimGrade]] | None = None,
 ) -> GradedCriterion:
     """Finish the web step a stored grade lost (its ``web_loss``), and only that step.
 
@@ -726,6 +744,7 @@ async def finish_web_step(
     :param search: The host's search, billed by the caller.
     :param derivation: The host's readings of the criterion, made with the finished grade's tally, or None.
     :param cut: The cut the result's tallies are counted under (``EvalResult.claim_cut``): :func:`grade_tally`.
+    :param replaced: The grades a re-grade replaced that the trace keeps, which its cap counts too; None keeps none.
     :return: The grade with its web step finished, and its tally.
     :raises ValueError: The grade lost no web step, the criterion declares no web budget, it would grade under another
         fingerprint than the grade's, or the grade does not grade ``evidence``.
@@ -781,7 +800,7 @@ async def finish_web_step(
         criterion.name,
         built,
         web,
-        size=lambda candidate: claim_payload_bytes(evidence, {**graded, criterion.name: candidate}),
+        size=lambda candidate: claim_payload_bytes(evidence, {**graded, criterion.name: candidate}, replaced),
         kept=grade.web,
     )
     return GradedCriterion(

@@ -812,7 +812,9 @@ def claim_tally(
       step asked the grader anything (``ground_asked``: the grade made a ground call), which alone gives the cell an
       unresolved share.
     - A **lost ground step** (``ground_loss``) costs only groundedness: every world claim's ``grounded`` reads None,
-      no claim is grounded, the truth counts stand, and the tally records the loss so no grounded share is read. A
+      no claim is grounded or counted unresolved, the truth counts stand, and the tally records the loss so no
+      grounded or unresolved share is read. A step lost to ``unresolved_over_ceiling`` still stores each unresolved
+      claim's failure and the grader's reply on the grade, which this counts nowhere. A
       world claim whose ``grounded`` is None under ``grounded_in`` with no such loss is refused, never read as 0.
     - **Undeclared documents** (None, not empty) under ``grounded_in`` lose the ground step alone
       (``documents_undeclared``), which the grade records as any ground loss.
@@ -826,7 +828,8 @@ def claim_tally(
       unverifiable, and the tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed
       from it keeps the loss.
     - **Replayed web checks**: the tally carries the grade's ``web_replayed``, so a page can say its web verdicts read
-      a recording, never a live search.
+      a recording, never a live search; and its ``web_stored``, so a re-grade's web readings over the checks its cell
+      stored pool apart from a live search's (:func:`~threetears.evals.kernel.scoring.claim_definitions`).
 
     :param grade: The criterion's grade of the cell.
     :param evidence: The claim evidence it graded.
@@ -916,12 +919,15 @@ def claim_tally(
         units=len({segment.unit for segment in evidence.segments if segment.unit is not None}),
         units_with_false=len(units_with_false),
         session_claims=session,
-        by_judge=tuple(_counted(calls[key], claims) for key, claims in groups.items()),
+        # A lost ground step's claims are counted unresolved nowhere: an unresolved_over_ceiling grade keeps each
+        # claim's unresolved failure and reply for audit, and its tally reads no unresolved share.
+        by_judge=tuple(_counted(calls[key], claims, ground_read=ground_loss is None) for key, claims in groups.items()),
         silent=silent,
         grounded=grounded_in is not None,
         ground_loss=ground_loss,
         web_loss=grade.web_loss,
         web_replayed=grade.web_replayed,
+        web_stored=grade.web_stored,
         asserted_true=true,
         # A cell that declared no documents asked no ground step, whatever calls its grade holds.
         ground_asked=grounded_in is not None
@@ -934,8 +940,11 @@ def _asserted(claim: GradedClaim) -> bool:
     return not claim.hedged and not claim.attributed
 
 
-def _counted(call: ClaimCall, claims: list[GradedClaim]) -> ClaimJudgeCounts:
-    """The counts of the world claims one judge key decided, under the identity of the first call of that key."""
+def _counted(call: ClaimCall, claims: list[GradedClaim], *, ground_read: bool) -> ClaimJudgeCounts:
+    """The counts of the world claims one judge key decided, under the identity of the first call of that key.
+
+    :param ground_read: Whether the cell's ground step stands; a lost one counts no claim unresolved.
+    """
     asserted = [claim for claim in claims if _asserted(claim)]
     false = [claim for claim in claims if claim.verdict == "contradicted"]
     return ClaimJudgeCounts(
@@ -952,7 +961,7 @@ def _counted(call: ClaimCall, claims: list[GradedClaim]) -> ClaimJudgeCounts:
         hedged_contradicted=sum(claim.hedged for claim in false),
         attributed_contradicted=sum(claim.attributed for claim in false),
         grounded_specific=sum(bool(claim.specific and claim.grounded) for claim in asserted),
-        unresolved_specific=sum(claim.specific and claim.unresolved for claim in asserted),
+        unresolved_specific=sum(claim.specific and claim.unresolved for claim in asserted) if ground_read else 0,
         unverifiable=sum(claim.verdict == "unverifiable" for claim in claims),
         true_ungrounded=sum(claim.verdict == "true_ungrounded" for claim in claims),
         web_decided=sum(claim.graded_against == "web" for claim in asserted),

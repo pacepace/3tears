@@ -18,8 +18,9 @@ run's cost cap or the cell's deadline leaves unchecked: what was not checked rea
 **A decisive answer cites a window it was shown by ids**, under the rule every claim's citation follows
 (:func:`~threetears.evals.kernel.claims.verification.check_ids`): each window is shown with its sentences or rows
 numbered (``W2.1``, ``W2.2``), and the answer names the ids of every sentence of one window it relies on, as many as it
-needs. Code checks provenance only: that each id is one of the windows read for this claim. Whether they state the
-claim true or false is the grader's judgement, and the words it says it relied on are stored as it gave them, never
+needs, each written bare or in its brackets as shown (``[W2.1]``). Code checks provenance only: that each id is one of
+the windows read for this claim, and that they are of the one window the record keeps as deciding the check. Whether
+they state the claim true or false is the grader's judgement, and the words it says it relied on are stored as it gave them, never
 checked. What is stored is the ids, each id's span (code-point offsets into the window's text), the window's own text
 of them, and the first :data:`~threetears.evals.schema.models.CLAIM_QUOTE_CHARS` characters of that text as the
 record's quote, its value span the whole of it, so a build that reads no ids still reads what decided the check. An
@@ -189,6 +190,10 @@ _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
         "no_ref": (
             "its answer {outcome} names no id; a true or false answer cites the ids of the window's sentences it "
             "relies on"
+        ),
+        "windows": (
+            "its answer names ids of more than one window ({refs}); a true or false answer cites the one window that "
+            "decides it"
         ),
         "correction": "{failure}; and the last correction could not be used: {why}",
     }
@@ -1166,7 +1171,10 @@ def _checked(answer: _Verdict, shown: Mapping[str, WebWindow]) -> tuple[_Decided
     )
     if cited is None:
         return None, fault
-    return _Decided(cited=cited), None
+    if len(cited) > 1:
+        # A check's record keeps the one window that decided it.
+        return None, _FAULTS["windows"].format(refs=", ".join(piece.ref for piece in cited))
+    return _Decided(cited=cited[0]), None
 
 
 def _unreadable(refused: ValueError) -> str:

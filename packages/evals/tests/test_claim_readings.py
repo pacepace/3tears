@@ -202,7 +202,11 @@ def _readings(
 
 
 def _grade(
-    claims: tuple[GradedClaim, ...], *, web: tuple[WebCheckRecord, ...] = (), calls: tuple[ClaimCall, ...] = _CALLS
+    claims: tuple[GradedClaim, ...],
+    *,
+    web: tuple[WebCheckRecord, ...] = (),
+    calls: tuple[ClaimCall, ...] = _CALLS,
+    ground_loss: Any = None,
 ) -> ClaimGrade:
     return ClaimGrade(
         criterion_fingerprint=_SHA,
@@ -211,6 +215,7 @@ def _grade(
         evidence=_EVIDENCE,
         claims=claims,
         web=web,
+        ground_loss=ground_loss,
     )
 
 
@@ -619,6 +624,25 @@ def test_one_unresolved_claim_in_fifty_brackets_the_grounded_share_and_reads_its
         1 / 50,
     )
     assert _moved(one, hedged) == {"claims", "hedged_share"}
+
+
+def test_a_ground_step_lost_to_its_unresolved_ceiling_reads_no_grounded_or_unresolved_share() -> None:
+    """Its claims keep their unresolved failures and replies on the grade, for audit; the tally counts none of them
+    unresolved, and the cell reads the loss, never a share."""
+    grounded = tuple(_claim(1 + place % 4, ground_citations=(), grounded=None) for place in range(3))
+    claims = (_session(), *grounded, *(_unresolved(2, grounded=None) for _ in range(3)))
+    tally = claim_tally(
+        _grade(claims, ground_loss="unresolved_over_ceiling"),
+        _evidence((_CASE_DOCUMENT, _RUN_DOCUMENT), None),
+        grounded_in=_RUN_ONLY,
+        ground_loss="unresolved_over_ceiling",
+    )
+    lost = claim_readings(_C, tally, grounded=True)
+
+    assert sum(entry.unresolved_specific for entry in tally.by_judge) == 0
+
+    assert lost[f"{_C}_ground_lost"] == 1.0
+    assert not {f"{_C}_grounded_share", f"{_C}_unresolved_share", f"{_C}_grounded_share_resolved"} & set(lost)
 
 
 def test_no_grounded_in_gives_no_groundedness_reading() -> None:

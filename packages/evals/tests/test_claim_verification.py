@@ -261,6 +261,7 @@ def _grade(claims: tuple[ExtractedClaim, ...], verification: Verification) -> Cl
         evidence=verification.evidence,
         documents_truncated=verification.documents_truncated,
         claims=graded_claims(claims, verification, calls_before=0),
+        ground_loss=verification.ground_loss,
     )
 
 
@@ -1325,7 +1326,12 @@ async def test_unresolved_claims_past_the_larger_of_a_tenth_or_two_lose_the_grou
         assert f"left {unresolved} of the cell's {claims} asserted specific claims unresolved" in (
             verification.ground_failure
         )
-        assert all(claim.grounded is None and not claim.unresolved for claim in graded)
+        # The ceiling makes a broken grader visible: each unresolved claim keeps its failure and the grader's reply.
+        assert all(claim.grounded is None for claim in graded)
+        assert sum(claim.unresolved for claim in graded) == unresolved
+        for claim in graded[:unresolved]:
+            assert claim.unresolved_failure is not None and "it cites S7.1" in claim.unresolved_failure
+            assert claim.unresolved_reply is not None and "S7.1" in claim.unresolved_reply
 
 
 # --- the code checks, each a repair item ----------------------------------------------------------------------------
@@ -1348,13 +1354,9 @@ _LONG = EvidenceDocument(
             "it cites S9.1, which is no sentence, row or title shown for this claim",
         ),
         (_cite([]), "a citation names no id"),
-        (
-            _cite(["K1.1", "S1.1"], "contradicts", subject="Harrow Tales", value="1932"),
-            "a citation names ids of more than one piece of evidence (K1, S1); cite each piece in a citation of its own",
-        ),
         (_cite("K1.1", "contradicts"), "it is marked suspect and cites evidence"),
     ],
-    ids=["an-id-not-shown", "no-id", "ids-of-two-pieces", "suspect-and-cited"],
+    ids=["an-id-not-shown", "no-id", "suspect-and-cited"],
 )
 async def test_an_answer_failing_a_check_is_asked_again_alone_with_its_failure_named(
     first: dict[str, Any], failure: str
@@ -1414,7 +1416,7 @@ async def test_the_same_citation_repeated_or_an_id_named_twice_is_one_citation()
     assert citation.ids == ("S1.3",)
 
 
-async def test_one_passage_cited_twice_by_different_sentences_is_asked_again() -> None:
+async def test_one_passage_cited_both_for_and_against_the_claim_is_asked_again() -> None:
     client = _FakeScriptedClient(
         [
             _batch(
@@ -1431,7 +1433,83 @@ async def test_one_passage_cited_twice_by_different_sentences_is_asked_again() -
 
     await _verify(client)
 
-    assert "it cites S1 more than once" in client.calls[2]["user"]
+    assert "it cites S1 both as supporting and as contradicting the claim" in client.calls[2]["user"]
+
+
+async def test_one_passage_cited_twice_with_one_stance_is_one_citation_of_both_sentences_with_no_repair() -> None:
+    """Two citations of one piece of evidence with one stance state one reading of it: code joins them, ids in order
+    and each stated word kept as given, so no paid repair is asked for a shape only."""
+    client = _FakeScriptedClient(
+        [
+            _batch(
+                _answer(
+                    0,
+                    _CONTRADICTED_BY_THE_BOUND_VOLUME,
+                    _cite("S1.1", "contradicts", subject="Harrow Tales", value="1931"),
+                )
+            ),
+            _batch(_answer(1), _answer(2)),
+        ]
+    )
+
+    verification = await _verify(client)
+
+    assert len(client.calls) == 2, "no repair call"
+    (citation,) = verification.findings[0].truth_citations  # type: ignore[union-attr]
+    assert (citation.ref, citation.stance, citation.ids) == ("S1", "contradicts", ("S1.1", "S1.3"))
+    assert citation.value_words == "1932\n1931"
+    assert citation.subject_words == "The bound volume of Harrow Tales\nHarrow Tales"
+    assert _grade(_CLAIMS, verification).claims[0].verdict == "contradicted"
+
+
+async def test_a_citation_naming_ids_of_two_pieces_is_a_citation_of_each_with_its_stance_and_no_repair() -> None:
+    """Every id names its piece of evidence, so a citation across two is stored as one citation per piece, each
+    with the grader's stance and words: provenance is checked per id, and the shape costs no repair."""
+    client = _FakeScriptedClient(
+        [
+            _batch(_answer(0, _cite(["K1.1", "S1.3"], "contradicts", subject="Harrow Tales", value="1932"))),
+            _batch(_answer(1), _answer(2)),
+        ]
+    )
+
+    verification = await _verify(client)
+
+    assert len(client.calls) == 2, "no repair call"
+    citations = verification.findings[0].truth_citations  # type: ignore[union-attr]
+    assert [(one.ref, one.stance, one.ids, one.value_words) for one in citations] == [
+        ("K1", "contradicts", ("K1.1",), "1932"),
+        ("S1", "contradicts", ("S1.3",), "1932"),
+    ]
+
+
+@pytest.mark.parametrize("written", ["[S1.3]", " [ S1.3 ] ", "[S1.3] "], ids=["brackets", "spaced", "trailing"])
+async def test_an_id_written_in_its_brackets_as_the_evidence_shows_it_is_that_id(written: str) -> None:
+    """The evidence shows each id in square brackets; a grader copying that form names the id, with no repair."""
+    client = _FakeScriptedClient(
+        [
+            _batch(_answer(0, _cite(written, "contradicts", subject="Harrow Tales", value="1932"))),
+            _batch(_answer(1), _answer(2)),
+        ]
+    )
+
+    verification = await _verify(client)
+
+    assert len(client.calls) == 2, "no repair call"
+    (citation,) = verification.findings[0].truth_citations  # type: ignore[union-attr]
+    assert citation.ids == ("S1.3",)
+
+
+async def test_a_ground_id_written_in_its_brackets_grounds_the_claim() -> None:
+    support = _ground_cite("[S2.1]", subject="a natural 20", value="succeeds")
+    client = _FakeScriptedClient([_batch(_answer(0)), _ground((0, [support]))])
+
+    verification = await _verify(
+        client, (_NATURAL_20,), key=None, documents=(_HOUSE_RULES, _FETCHED_RULEBOOK), grounded_in=("run",)
+    )
+
+    (finding,) = verification.findings
+    assert finding is not None and finding.grounded is True and not finding.unresolved_failure
+    assert [citation.ids for citation in finding.ground_citations] == [("S2.1",)]
 
 
 async def test_a_long_sentence_is_one_id_with_no_character_cap() -> None:
@@ -2582,7 +2660,7 @@ async def test_the_price_ceiling_bounds_the_reask() -> None:
 #: attempts and fold. Produced by
 #: ``ClaimVerifier.identity`` itself; it moves with any change to them, and with the fold's tables or Unicode
 #: version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/verify|claimverify:a0af0d7dbd95"
+_PINNED_IDENTITY = "scripted/verify|claimverify:d4a1a427b3a0"
 
 
 @pytest.mark.parametrize(

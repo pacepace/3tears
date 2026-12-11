@@ -1910,8 +1910,8 @@ async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRe
     )
     if not reported.claim_criteria:
         raise ValidationFailedError(
-            f"result '{result_id}' holds no claim criterion graded under another definition than today's: there is "
-            "nothing to grade again",
+            f"result '{result_id}' holds no claim criterion graded under another definition than today's, nor one "
+            "an earlier re-grade under today's lost: there is nothing to grade again",
             remedy="read its claim readings as they are",
         )
 
@@ -3742,14 +3742,16 @@ def _engine_actions() -> tuple[Action, ...]:
                 "searches nothing: a criterion with a web budget re-reads, under today's prompts, the web checks the "
                 "cell stored, and a claim it nominates that no stored check is of reads skipped_cap with "
                 "web_unstored, counted under web_skipped and apart as web_unstored. Its web readings so rest on the "
-                "original run's searches and windows, cut for the wording then, yet pool under today's definition: "
-                "re-grade every cell of the runs you compare alike. Its new grade, tally and fingerprint replace the "
+                "original run's searches and windows, cut for the wording then, a known input difference: they pool "
+                "with other re-graded cells, never with cells that searched live (web_stored marks the tally, and the "
+                "definitions coordinate reads it). Its new grade, tally and fingerprint replace the "
                 "old; the old fingerprint and tally are kept on the result's claim_regrades and the old grade on its "
                 "trace (claim_grades_replaced), never read as current, never pooled. job_poll's result, once the job "
                 "completes, is the Regrade, its claim_cost_usd what the re-grade actually cost, paid on top of the "
-                "cell's own. A second call finds nothing to grade again. A run pools again with runs graded under "
-                "today's definition once every cell holding the criterion is graded again; one graded in part is a "
-                "cell of its own."
+                "cell's own. A second call finds nothing to grade again, unless the re-grade lost a criterion or a "
+                "step of it (a provider error, a reply cut short, a hold its calls outgrew): a second call grades "
+                "that again. A run pools again with runs graded under today's definition once every cell holding the "
+                "criterion is graded again; one graded in part is a cell of its own."
             ),
         ),
         Action(

@@ -31,10 +31,11 @@ from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, StorageError, ValidationFailedError
 from threetears.evals.schema.models import CLAIM_PENDING, NON_TERMINAL_RUN_STATUSES, EvalRun
 from threetears.evals.kernel.result_condition import ResultOutcome, classify_result
+from threetears.evals.kernel.result_reading import rejudge_record_kinds
 from threetears.evals.kernel.scoring import summarize_completeness
 from threetears.evals.kernel.storage import LeaseStore, NonTerminalRunScan
 from threetears.evals.kernel.claims.derived import ClaimDerivation, claim_derivations
-from threetears.evals.kernel.capped_completion import call_ceiling
+from threetears.evals.kernel.capped_completion import call_ceiling, refresh_prices
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
 from threetears.evals.kernel.claims.grading import GradedCriterion, finish_web_step, grade_or_loss
@@ -57,6 +58,7 @@ from threetears.evals.run.rejudge import (
     claims_due_rejudge,
     current_claim_inputs,
     failed_judge_dims,
+    kept_after_regrade,
     recorded_judge_pins,
     refuse_claims_over_the_trace,
     reproducible_claim_inputs,
@@ -304,7 +306,8 @@ async def rejudge_result(
     **Under ``claims_definition="current"`` the claim criteria move to today's definition instead.** Every criterion
     the result holds under another fingerprint than today's is graded again whole, from what its cell stored
     (:func:`~threetears.evals.run.rejudge.current_claim_inputs`), whether it completed, lost a step or was lost whole,
-    and one already under today's is left as it is, lost or not: the lost, web-step and fingerprint rules above do not
+    and one already under today's is left as it is, lost or not, unless an earlier such re-grade lost it, whole or a
+    step, which is graded again the same way: the lost, web-step and fingerprint rules above do not
     apply. The new grade, tally and fingerprint replace the old, and a
     :class:`~threetears.evals.schema.models.ClaimRegrade` keeps what they replaced
     (:func:`~threetears.evals.run.rejudge.apply_claim_regrade`). **It searches nothing:** a criterion with a web budget
@@ -452,6 +455,11 @@ async def rejudge_result(
             updated = apply_rejudge(result, inputs.template, outcomes, judge_model=inputs.judge_model)
         trace = None
         if claim_inputs is not None:
+            if current and claim_holds is not None:
+                # Each call is held to its criterion's ceiling, priced on this service's client: brought up to date
+                # here, in the task that makes the calls, as the judge phase does before it prices a criterion. A
+                # client whose catalogue was never read prices nothing, and every criterion would be lost unpriced.
+                await refresh_prices(judge_service.default_client())
             billing = _BilledClaimsClient(
                 judge_service.default_client(),
                 web=None if current else web_search,
@@ -725,6 +733,9 @@ async def _regrade_claims(
     criteria = {criterion.name: criterion for criterion in inputs.template.claim_criteria}
     stored_web = inputs.stored_web
     graded = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in inputs.regrade}
+    # The grades the trace keeps when it is written: every one kept before, and under today's definition each grade a
+    # criterion graded again replaces (apply_claim_regrade). The trace's cap counts them beside the new grades.
+    replaced = kept_after_regrade(inputs)
     regraded: dict[str, GradedCriterion | str] = {}
     for name in (name for name in criteria if name in {*inputs.regrade, *inputs.web_steps}):
         outcome: GradedCriterion | str
@@ -740,6 +751,7 @@ async def _regrade_claims(
                 search=client.search,
                 derivation=derivations.get(name),
                 cut=inputs.cut,
+                replaced=replaced,
             )
         else:
             outcome = await grade_or_loss(
@@ -755,6 +767,7 @@ async def _regrade_claims(
                 sink=sinks.setdefault(name, ClaimCallSink()),
                 # Under today's definition the web step reads what the cell stored, and searches nothing.
                 stored_web=None if stored_web is None or criteria[name].web is None else stored_web.get(name, ()),
+                replaced=replaced,
             )
         regraded[name] = outcome
         if not isinstance(outcome, str):
@@ -788,9 +801,9 @@ def _rejudge_spend(updated: EvalResult, *, before: EvalResult) -> float | None:
     """What a re-judge's rescores, of its dims and of its claim criteria, cost together; ``None`` when any is
     unpriced."""
     added = [
-        *(rescore.cost_usd for rescore in updated.judge_rescores[len(before.judge_rescores) :]),
-        *(rescore.cost_usd for rescore in updated.claim_rescores[len(before.claim_rescores) :]),
-        *(regrade.cost_usd for regrade in updated.claim_regrades[len(before.claim_regrades) :]),
+        record.cost_usd
+        for now, was in zip(rejudge_record_kinds(updated), rejudge_record_kinds(before), strict=True)
+        for record in now[len(was) :]
     ]
     if any(cost is None for cost in added):
         return None

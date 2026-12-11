@@ -35,14 +35,16 @@ languages), never by code.
 **A citation names sentence or row ids, and code reads their text.** Each passage's text, and each key fact's line as
 shown (``A key fact about <entity>: <fact>``), is split into its sentences or table rows, and each is shown on a line of
 its own under an id: ``S3.1``, ``S3.2``, ``K1.1``; a passage's document title is shown above them as ``S3.0``. A
-citation names the ids of every sentence it relies on, of one passage or key fact, as many as it needs and in any
-order: a value's sentence and the earlier sentence or title a reference in it points back to ("Ann Lee joined the band
-in 1979." and "He left that same year.") are cited together. Several pieces of evidence are several citations. Code
+citation names the ids of every sentence it relies on, as many as it needs and in any order: a value's sentence and
+the earlier sentence or title a reference in it points back to ("Ann Lee joined the band in 1979." and "He left that
+same year.") are cited together. An id written as it is shown, in its brackets (``[S3.1]``), is that id. Code stores a
+citation per piece of evidence: ids of several pieces in one citation are a citation of each, with its stance. Code
 extracts the cited text from the evidence, each cited sentence's own text on a line of its own in id order, so a
 citation cannot quote what the evidence does not hold, and a model's copying of it cannot fail one. Beside the ids the
 grader states the words it relied on, for the value and for the subject, which are stored as it gave them, for audit,
-and never checked. The same ids cited again with the same stance are one citation, and an id named twice is named once:
-they state nothing new. What is stored is the ids, the evidence's own text and the grader's stated words.
+and never checked. Ids of one piece cited again with the same stance join its one citation, and an id named twice is
+named once: they state nothing new. One piece cited both for and against a claim is a contradiction, asked again. What
+is stored is the ids, the evidence's own text and the grader's stated words.
 
 **Provenance coordinates.** So a record kept elsewhere (a statement held as exact character spans into a document
 named by the digest of its text) joins a citation by code, the grade stores each document it showed passages of once,
@@ -106,8 +108,8 @@ never verified here; their finding is None.
 in full, naming why, up to three times, then fails (``unreadable``): a reply missing a claim may be numbered off by
 one, and its answers would be read against their neighbours' claims. An answer to a claim not asked, beside an answer
 to every claim asked, is left out, and the reply is used. A claim whose answer fails a check (a citation naming no
-id, an id of no sentence shown for it, ids of more than one piece of evidence in one citation, a piece of evidence
-cited twice, a suspect claim that cites evidence) is asked again alone, with its failure named, within the repair
+id, an id of no sentence shown for it, a piece of evidence cited both for and against it, a suspect claim that cites
+evidence) is asked again alone, with its failure named, within the repair
 budget: its rounds, and the most items one cell may ask again, which each step holds on its own. Only failing claims
 are asked again. A reply cut short fails at once (``cut_short``). In the truth step, a claim still failing, or a round
 past the budget, fails (``repair_budget_spent``).
@@ -121,7 +123,9 @@ ninety-eight times in a hundred would keep its ground step about a third of the 
 grounded share counts an unresolved claim in its denominator and never its numerator (a lower bound), and the
 unresolved share counts them apart. A grader that cannot cite many claims is read as broken, never as ungrounded
 claims: when a cell's unresolved asserted specific claims exceed the larger of 10% of its asserted specific claims or
-2, the ground step is lost (``unresolved_over_ceiling``). The ceiling is decided here, where every claim's tags are
+2, the ground step is lost (``unresolved_over_ceiling``), and every unresolved claim still stores its failure and the
+grader's last reply, grounded None: they are how a broken grader is seen and its fix confirmed. The ceiling is
+decided here, where every claim's tags are
 known, over the grounded share's own population: a hedged or attributed claim left unresolved is stored so, and
 counts toward neither.
 
@@ -443,14 +447,16 @@ _SENTENCE_LINE: Final = "[{id}] {text}"
 #: The citation rule, by revision and in words: part of the identity, raised with any change to how evidence is
 #: numbered or a citation by ids is checked.
 _CITATION_RULE: Final = (
-    "ids-v2: each passage's text and each key fact's line is split into sentences or rows by the sentence-break rule, "
+    "ids-v3: each passage's text and each key fact's line is split into sentences or rows by the sentence-break rule, "
     "each numbered <ref>.<n> from 1 in order, a blank piece unnumbered, and a passage's document title shown as "
-    "<ref>.0; a citation names one or more ids of one passage, key fact or window, each shown for that claim, in any "
-    "number and order; its text is each cited sentence's own text, one line per id in id order; each id's span is "
-    "its code-point offsets into the stored text it is cut from (a passage's document's whole text, a key fact's "
-    "line, a window's text), none for a title; the grader's stated value and subject words are stored as given and "
-    "never checked; code checks provenance only, never words; the same ids cited again with the same stance are one "
-    "citation; a piece of evidence is cited at most once per claim"
+    "<ref>.0; a citation names one or more ids, each shown for that claim, in any number and order, an id written in "
+    "one pair of square brackets read as the id inside them; its ids are stored as one citation per piece of "
+    "evidence they number, and a piece's ids cited again with the same stance join its one citation, the grader's "
+    "distinct stated words for it kept one per line; a piece cited both for and against a claim is repaired; a "
+    "citation's text is each cited sentence's own text, one line per id in id order; each id's span is its code-point "
+    "offsets into the stored text it is cut from (a passage's document's whole text, a key fact's line, a window's "
+    "text), none for a title; the grader's stated value and subject words are stored as given and never checked; "
+    "code checks provenance only, never words"
 )
 
 _NO_EVIDENCE: Final = "None."
@@ -534,15 +540,15 @@ _INSIDE_AFTER_BANG: Final = "("
 #: shown, so part of the identity.
 _FAULTS: Final[Mapping[str, str]] = MappingProxyType(
     {
-        "twice": "it cites {refs} more than once; cite each piece of evidence once, naming every id of it you rely on",
+        "stances": (
+            "it cites {refs} both as supporting and as contradicting the claim; cite each piece of evidence with one "
+            "stance"
+        ),
         "suspect": "it is marked suspect and cites evidence; suspect means no evidence given bears on the claim",
         "no_ids": "a citation names no id; cite the ids of the sentences or rows you rely on",
         "unknown_id": (
             "it cites {id}, which is no sentence, row or title shown for this claim; cite only ids of the evidence "
             "shown for it"
-        ),
-        "pieces": (
-            "a citation names ids of more than one piece of evidence ({refs}); cite each piece in a citation of its own"
         ),
         "correction": "{failure}; and the last correction could not be used: {why}",
         "shape": "it is not the shape the response format states ({problems})",
@@ -671,7 +677,8 @@ class ClaimFinding:
         citation stands, or a conflict's, whatever it cited. A restatement's is its original's.
     :ivar ground_citations: Documents the candidate was given that support it, each checked; empty when not asked.
     :ivar grounded: Whether one supports it; None when the criterion names no ``grounded_in``, or the ground step was
-        lost. False where it is unresolved.
+        lost. False where it is unresolved and the step stands; None where the step was lost to its unresolved
+        ceiling, which keeps its unresolved failure and reply.
     :ivar unresolved_failure: Where its ground answer still failed after its repairs, or was never repaired: the
         check it failed, as a repair names it. None otherwise.
     :ivar unresolved_reply: Beside it, the grader's last answer for it, as given. None otherwise.
@@ -698,7 +705,8 @@ class Verification:
     :ivar ground_loss: Why the ground step was lost (``cut_short``, ``unreadable``, ``unresolved_over_ceiling``,
         ``cost_cap``, ``hold_exceeded``, ``provider_error``, ``protocol_defect`` or, never asked, ``documents_undeclared``), its
         own loss and never the criterion's: the truth findings stand, and every finding's ``grounded`` reads None.
-        None when the step was not lost, or not asked.
+        Under ``unresolved_over_ceiling`` each unresolved finding keeps its failure and reply. None when the step was
+        not lost, or not asked.
     :ivar ground_failure: What failed in the ground step, named, beside :attr:`ground_loss`; None with it.
     :ivar outranks: Each truth passage's ref whose document overrides another shown document, and the refs of that
         document's passages: the precedence :func:`truth_verdict` applies. Empty when no shown document overrides one.
@@ -1638,7 +1646,12 @@ class ClaimVerifier:
             evidence=_index(shown),
             documents_truncated=tuple(document.id for document in given if document.id in {*truth_cut, *ground_cut}),
             calls=tuple(calls),
-            findings=_findings(cell, checked, grounded=self.grounded_in is not None and lost is None),
+            findings=_findings(
+                cell,
+                checked,
+                grounded=self.grounded_in is not None and lost is None,
+                unresolved_kept=lost is not None and lost.loss == "unresolved_over_ceiling",
+            ),
             ground_loss=None if lost is None else lost.loss,
             ground_failure=None if lost is None else str(lost),
             outranks=shown["truth"].outranks(),
@@ -1866,27 +1879,23 @@ class ClaimVerifier:
         :param reply: The answer as the grader gave it, kept beside the check.
         """
         faults: list[str] = []
-        citations: list[ClaimCitation] = []
-        # The same ids cited again with the same stance state nothing new: they are one citation, the first that
-        # passes its checks, or the first, failing.
-        alike: dict[tuple[tuple[str, ...], str], list[_Cited]] = {}
+        # Each citation's ids, checked, by the piece of evidence they number. A citation naming ids of several pieces
+        # is a citation of each; ids of one piece cited again with the stance they were cited with state nothing new
+        # and join its one citation; one piece cited both for and against the claim is a contradiction to repair.
+        by_ref: dict[str, list[tuple[_Cited, CheckedIds]]] = {}
         for cited in answer.citations:
-            alike.setdefault((tuple(sorted({one.strip() for one in cited.ids})), cited.stance), []).append(cited)
-        checked = []
-        for repeats in alike.values():
-            tried = [_cited_by_ids(cited, shown) for cited in repeats]
-            checked.append(next((one for one in tried if one[1] is None), tried[0]))
-        # A citation's ref is its ids' evidence: ids of one passage cite it once.
-        refs = [citation.ref for citation, _ in checked if citation is not None]
-        if twice := sorted({ref for ref in refs if refs.count(ref) > 1}):
-            faults.append(_FAULTS["twice"].format(refs=", ".join(twice)))
+            pieces, fault = check_ids(cited.ids, sentences=shown.sentences, offset_of=shown.offset_of)
+            if pieces is None:
+                if fault is not None and fault not in faults:
+                    faults.append(fault)
+                continue
+            for piece in pieces:
+                by_ref.setdefault(piece.ref, []).append((cited, piece))
+        if torn := sorted(ref for ref, found in by_ref.items() if len({cited.stance for cited, _ in found}) > 1):
+            faults.append(_FAULTS["stances"].format(refs=", ".join(torn)))
+        citations = [_citation_of(found, shown) for ref, found in by_ref.items() if ref not in torn]
         if answer.suspect and answer.citations:
             faults.append(_FAULTS["suspect"])
-        for citation, fault in checked:
-            if fault is not None:
-                faults.append(fault)
-            elif citation is not None:
-                citations.append(citation)
         return _Checked(
             answer=answer,
             call=call,
@@ -2132,18 +2141,37 @@ def _fact_line(entity: str, fact: ReferenceFact) -> str:
     return _FACT_LINE.format(entity=entity, claim=fact.claim)
 
 
-def _cited_by_ids(cited: _Cited, shown: _Shown) -> tuple[ClaimCitation | None, str | None]:
-    """A verify reply's citation checked (:func:`check_ids`) against the evidence shown for its claim: its provenance,
-    and nothing its words say.
+def _citation_of(found: Sequence[tuple[_Cited, CheckedIds]], shown: _Shown) -> ClaimCitation:
+    """The one citation of a piece of evidence, from every citation of a reply that named ids of it with one stance:
+    their ids joined (:func:`check_ids` again, over the union), and the words the grader stated for each, as given,
+    each distinct one on a line of its own (None where it gave none).
 
-    :return: The stored citation, its text the evidence's own and its words the grader's, or the failure named.
+    :param found: Each citation naming ids of the piece, beside its checked ids of it, in reply order; one stance.
     """
-    checked, fault = check_ids(cited.ids, sentences=shown.sentences, offset_of=shown.offset_of)
-    if checked is None:
-        return None, fault
+    first = found[0][0]
+    if len(found) == 1:
+        piece = found[0][1]
+    else:
+        joined, _ = check_ids(
+            [one for _, piece in found for one in piece.ids], sentences=shown.sentences, offset_of=shown.offset_of
+        )
+        assert joined is not None and len(joined) == 1, "ids already checked, of one piece"
+        piece = joined[0]
     return ClaimCitation(
-        ref=checked.ref, stance=cited.stance, **cited_words(checked, value=cited.value, subject=cited.subject)
-    ), None
+        ref=piece.ref,
+        stance=first.stance,
+        **cited_words(
+            piece,
+            value=_joined_words(cited.value for cited, _ in found),
+            subject=_joined_words(cited.subject for cited, _ in found),
+        ),
+    )
+
+
+def _joined_words(given: Iterable[str | None]) -> str | None:
+    """The words a grader stated across citations merged into one: each distinct one as given, in order, on a line of
+    its own; None where it gave none."""
+    return "\n".join(dict.fromkeys(words for words in given if words)) or None
 
 
 def cited_words(checked: CheckedIds, *, value: str | None, subject: str | None) -> dict[str, Any]:
@@ -2175,45 +2203,58 @@ class CheckedIds:
     text: str
 
 
+def _bare_id(named: str) -> str:
+    """An id as a model named it, read as the id it names: its ends' whitespace left out, then one pair of square
+    brackets around it, as the evidence shows each id (``[S3.1]``), and the whitespace inside them. Structure, never
+    words: the same in every language."""
+    found = named.strip()
+    if len(found) >= 2 and found.startswith("[") and found.endswith("]"):
+        found = found[1:-1].strip()
+    return found
+
+
 def check_ids(
     ids: Sequence[str],
     *,
     sentences: Mapping[str, Sentence],
     offset_of: Callable[[str], int],
-) -> tuple[CheckedIds | None, str | None]:
+) -> tuple[tuple[CheckedIds, ...] | None, str | None]:
     """Check one citation by ids, the rule every claim's citation follows (a passage's, a key fact's, a web
-    window's). Code checks provenance and never words: the citation names at least one id, each id is one of
-    ``sentences`` (the evidence shown for this claim, which holds only evidence of a provenance its step allows), and
-    its ids are of one piece of evidence. It names as many as it needs, adjacent or not, a title among them. An id
-    named twice is named once.
+    window's). Code checks provenance and never words: the citation names at least one id, and each id is one of
+    ``sentences`` (the evidence shown for this claim, which holds only evidence of a provenance its step allows). It
+    names as many as it needs, adjacent or not, of one piece of evidence or several, a title among them. An id named
+    twice is named once, and an id written as the evidence shows it, in its brackets (``[S3.1]``), is that id
+    (:func:`_bare_id`).
 
     :param ids: The ids the model named.
     :param sentences: Every sentence and title shown for this claim, by id (:func:`number_sentences`).
     :param offset_of: Where the text a ref shows starts in the stored text it was cut from (a passage's start in its
         document's text; 0 for a key fact's line or a window).
-    :return: The checked citation, or the failure named, as a repair tells it.
+    :return: The checked citation, one :class:`CheckedIds` per piece of evidence its ids number, in the order the
+        pieces are first named; or the failure named, as a repair tells it.
     """
-    named_ids = list(dict.fromkeys(found.strip() for found in ids))
+    named_ids = list(dict.fromkeys(_bare_id(found) for found in ids))
     if not named_ids:
         return None, _FAULTS["no_ids"]
     if unknown := next((found for found in named_ids if found not in sentences), None):
         return None, _FAULTS["unknown_id"].format(id=unknown)
-    located = sorted((sentences[found] for found in named_ids), key=lambda found: (found.ref, found.index))
-    if len(refs := list(dict.fromkeys(found.ref for found in located))) > 1:
-        return None, _FAULTS["pieces"].format(refs=", ".join(refs))
-    ref = located[0].ref
-    offset = offset_of(ref)
-    return (
-        CheckedIds(
-            ref=ref,
-            ids=tuple(f"{found.ref}.{found.index}" for found in located),
-            spans=tuple(
-                None if found.index == 0 else TextSpan(start=offset + found.start, end=offset + found.end)
-                for found in located
-            ),
-            text="\n".join(found.text for found in located),
+    by_ref: dict[str, list[Sentence]] = {}
+    for found in named_ids:
+        by_ref.setdefault(sentences[found].ref, []).append(sentences[found])
+    return tuple(_piece(ref, located, offset_of(ref)) for ref, located in by_ref.items()), None
+
+
+def _piece(ref: str, located: Sequence[Sentence], offset: int) -> CheckedIds:
+    """The checked ids of one piece of evidence, in id order: each id, its span and its sentence's text."""
+    ordered = sorted(located, key=lambda found: found.index)
+    return CheckedIds(
+        ref=ref,
+        ids=tuple(f"{found.ref}.{found.index}" for found in ordered),
+        spans=tuple(
+            None if found.index == 0 else TextSpan(start=offset + found.start, end=offset + found.end)
+            for found in ordered
         ),
-        None,
+        text="\n".join(found.text for found in ordered),
     )
 
 
@@ -2404,9 +2445,18 @@ def _document_digests(shown: Mapping[_Step, _Shown]) -> tuple[DocumentDigest, ..
 
 
 def _findings(
-    cell: tuple[ExtractedClaim, ...], checked: Mapping[tuple[_Step, int], _Checked], *, grounded: bool
+    cell: tuple[ExtractedClaim, ...],
+    checked: Mapping[tuple[_Step, int], _Checked],
+    *,
+    grounded: bool,
+    unresolved_kept: bool = False,
 ) -> tuple[ClaimFinding | None, ...]:
-    """One finding per claim: a world original's own, a restatement its original's, a session claim None."""
+    """One finding per claim: a world original's own, a restatement its original's, a session claim None.
+
+    :param grounded: Whether the ground step stands, so each claim reads grounded or not; else every claim reads None.
+    :param unresolved_kept: The step was lost to its unresolved ceiling: each unresolved claim still records its
+        failure and the grader's last reply, grounded None, so the stored texts show what the grader did.
+    """
     findings: list[ClaimFinding | None] = []
     for position, claim in enumerate(cell):
         # prose-canary: allow — `scope` is the closed Literal world/session the extractor checked, not free text
@@ -2415,11 +2465,11 @@ def _findings(
             continue
         original = _original(position, cell)
         truth = checked[("truth", original)]
-        ground = checked.get(("ground", original)) if grounded else None
+        ground = checked.get(("ground", original)) if grounded or unresolved_kept else None
         # An unresolved claim reads not grounded and keeps none of its citations: what it is graded on is that its
         # answer failed, which its failure and reply record, never the part of it that passed.
         unresolved = ground if ground is not None and ground.fault is not None else None
-        ground_citations = () if ground is None or unresolved is not None else ground.citations
+        ground_citations = () if not grounded or ground is None or unresolved is not None else ground.citations
         findings.append(
             ClaimFinding(
                 truth_citations=truth.citations,
