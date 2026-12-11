@@ -24,7 +24,9 @@ unreachable on research-heavy cells. Prod (Discodon run 01a26527, career-arc tem
 cell lost it, with 1, 1 and 3 of ~50 claims unresolved. This blocks Discodon's career-arc known-answer check (Bad must
 read below C on the grounded share).
 
-**Governing principle (owner, 2026-12-11):** code checks only language-neutral structure (ids exist and were shown,
+**Governing principle (owner, 2026-12-11, "provenance only", superseding the word rules below):** code checks
+provenance only (cited ids exist, were shown for the claim, and belong to a document of an allowed provenance); whether
+the cited text supports the claim is the grader's judgement, stored and measured by calibration. Earlier wording: code checks only language-neutral structure (ids exist and were shown,
 how they relate, the grader's named words stand verbatim in the cited text under Unicode-level normalization); every
 linguistic judgement is the grader's, stated in its reply and stored. No language rule lives in code. A document in
 French passes the same checks as one in English.
@@ -121,6 +123,19 @@ costs the criterion). Discodon's template. The before/after unresolved rate on p
 - Acceptance: a whitespace, curly-quote or window-join difference cannot fail a citation; "1979" matches "nineteen
   seventy-nine"; a subject sentence plus the next sentence's value passes, 3 sentences or non-adjacent ids fail; a value
   absent from the cited sentences still fails (the Bad-arm case); module docstring states the new citation rule.
+
+### Chunk 02b: provenance only
+
+- Remove every word-level check from citations: value words, subject words, subject id, linking words, the adjacency
+  limit, and word-boundary matching for citations. A citation names one or more shown ids of one claim's evidence.
+- Code checks: each id exists, was shown for that claim, and belongs to a document of a provenance the step allows
+  (ground: a `grounded_in` document the candidate was given). Malformed replies (unknown ids, claims missing or doubled)
+  are repaired as now; still failing, the claim is unresolved (Chunk 01's backstop).
+- The grader still states the words it relied on, stored for audit, never checked (no offsets).
+- The extractor's excerpt match (locating a claim in the candidate's own output) stays.
+- Docs, docstring limits, CHANGELOG and MIGRATIONS say what code verifies (provenance) and what it does not (support).
+- Acceptance: "He joined that same year" cited with the earlier "1979" sentence passes; an id not shown, or from a
+  document of a disallowed provenance, fails; no claim fails because of how a value or subject is written.
 
 ### Chunk 03: a stored cell is graded again under today's claim definition
 

@@ -418,3 +418,17 @@ the grader's, stated in its reply and stored. No pronoun list, number-word table
 the words a grader names (value, subject, linking, an extractor's excerpt) must start and end on Unicode word
 boundaries (UAX #29), tailored so an apostrophe between letters is an edge ("Ann Lee" in "Ann Lee's", "d'Ann Lee")
 and a separator inside a number is not ("3" not in "13", "5 million" not in "$1.5 million"), the owner said: "Yes".
+
+**2026-12-11 (claims citations: provenance only).** After working through subjects named by pronoun or description,
+nicknames and middle initials, dates in other formats and locales ("2026-02-01", "February 1 2026", "2/1/2026"), and
+values stated relatively ("that same year", "ten years later"), the owner agreed ("Yeah that's better") that no check on
+words has a sound basis: words present may be the wrong referent, and words absent may be a reference. **Code checks
+provenance only:** a citation names sentence ids, which must exist, have been shown for that claim, and belong to a
+document of a provenance the criterion allows (for the ground step, one the candidate was given). A citation may name
+any number of shown ids. **Whether the cited sentences support the claim is the grader's judgement**, stored for audit
+(its ids and the words it says it relied on, never checked) and measured by calibration with known answers (nicknames,
+initials, homonyms, references, relative values, date and number formats and locales, other languages), with the Bad
+arm reading below C as acceptance. This supersedes, in the entries above: the subject and value word checks, the
+adjacency limit, the subject id and linking words, and word-boundary matching for citations. It keeps: citing by id,
+the unresolved backstop (now for malformed replies), stored replies, and the extractor's excerpt match, which locates a
+claim in the candidate's own output.
