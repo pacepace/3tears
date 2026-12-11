@@ -8585,3 +8585,112 @@ def test_a_raw_statement_over_a_declared_parameter_is_judged_against_each_declar
     # undeclared, the keyed statement is unknown too: the declaration, not the statement's shape, keys it
     found = _symbols(_config(tmp_path / "bare", modules))
     assert ("keyed", "unknown-schema {}") in found, found
+
+
+#: a relation of keys a statement binds as its own parameters (reports' ``KeyRelation``), read as a relation and through
+#: its membership test, beside a declared table keyed by ``office_key``; ``Other`` has members of the same names
+_BOUND_KEY_RELATION = """
+    from dataclasses import dataclass
+
+    from threetears.core.collections.schema_backed import TableSchema
+
+    RACES = TableSchema(name="races", primary_key=("office_key",), columns=[])
+
+
+    @dataclass(frozen=True)
+    class KeyRelation:
+        name: str
+
+        @property
+        def relation(self) -> str:
+            return f"(SELECT unnest($1) AS key) AS {self.name}"
+
+        def holds(self, column: str) -> str:
+            return f"{column} IN (SELECT key FROM {self.relation})"
+
+
+    @dataclass(frozen=True)
+    class Other:
+        relation: str
+
+        def holds(self, column: str) -> str:
+            return column
+
+
+    def the_keys(keys: KeyRelation) -> str:
+        return f"SELECT key FROM {keys.relation}"
+
+
+    def placed(units: str, keys: KeyRelation | None) -> str:
+        return (
+            f"SELECT k.race, t.* FROM ({units}) AS t JOIN (SELECT key AS race, row_number() OVER (ORDER BY key) AS at "
+            f"FROM {keys.relation}) AS k ON k.at = t.at"
+        )
+
+
+    def races_held(keys: KeyRelation) -> str:
+        return f"SELECT f.office_key, f.v FROM races AS f WHERE {keys.holds('f.office_key')}"
+
+
+    def races_beside_the_keys(keys: KeyRelation) -> str:
+        return f"SELECT r.office_key, r.v FROM races AS r CROSS JOIN {keys.relation}"
+
+
+    def races_held_off_the_key(keys: KeyRelation) -> str:
+        return f"SELECT f.office_key, f.v FROM races AS f WHERE {keys.holds('f.state')}"
+
+
+    def other_relation(units: str, other: Other) -> str:
+        return (
+            f"SELECT k.race, t.* FROM ({units}) AS t JOIN (SELECT key AS race, row_number() OVER (ORDER BY key) AS at "
+            f"FROM {other.relation}) AS k ON k.at = t.at"
+        )
+
+
+    def other_holds(other: Other) -> str:
+        return f"SELECT f.office_key, f.v FROM races AS f WHERE {other.holds('f.office_key')}"
+
+
+    def untyped(units: str, keys) -> str:
+        return (
+            f"SELECT k.race, t.* FROM ({units}) AS t JOIN (SELECT key AS race, row_number() OVER (ORDER BY key) AS at "
+            f"FROM {keys.relation}) AS k ON k.at = t.at"
+        )
+"""
+
+_BOUND = {"KeyRelation.relation": "relation", "KeyRelation.holds": "membership"}
+
+
+def test_a_declared_bound_key_relation_is_read_as_the_keys_its_statement_binds(tmp_path: Path) -> None:
+    """Flips if a declared bound key relation (``bound_relations``: reports' ``KeyRelation``, owner ruling 2026-12-11)
+    read whole, or a declared table read through its membership test on the key, is flagged; if a statement reading a
+    declared table with no key predicate passes because the key relation sits beside it, or one whose membership test
+    names another column does; or if a member of the same name on another class, or on a receiver the walk cannot
+    type, is read as the bound relation."""
+    found = _symbols(_config(tmp_path / "declared", {"keys.py": _BOUND_KEY_RELATION}, bound_relations=_BOUND))
+    functions = {function for function, _ in found}
+    for keyed_read in ("the_keys", "placed", "races_held"):
+        assert keyed_read not in functions, found
+    assert ("races_beside_the_keys", "whole-select races") in found, found
+    assert ("races_held_off_the_key", "non-key-where races") in found, found
+    assert ("other_relation", "whole-select {}") in found, found
+    assert ("other_holds", "unbound-where races") in found, found
+    assert ("untyped", "whole-select {}") in found, found
+    # undeclared, the same statements are the reads the gate saw before: the declaration, not their shape, keys them
+    bare = _symbols(_config(tmp_path / "bare", {"keys.py": _BOUND_KEY_RELATION}))
+    assert {("placed", "whole-select {}"), ("races_held", "unbound-where races")} <= bare, bare
+
+
+def test_a_bound_relation_declaration_unused_or_malformed_is_a_finding(tmp_path: Path) -> None:
+    """Flips if a ``bound_relations`` entry no read goes through is not reported as unused, if one in use is, or if an
+    entry naming no class or of an unknown kind is accepted (a bare member name would loosen every object's)."""
+    declared = {**_BOUND, "KeyRelation.gone": "relation", "relation": "relation", "KeyRelation.name": "table"}
+    findings = no_whole_reads_findings(_config(tmp_path, {"keys.py": _BOUND_KEY_RELATION}, bound_relations=declared))
+    bound = [finding for finding in findings if finding.startswith("bound_relations ")]
+    assert bound == [
+        "bound_relations KeyRelation.gone matches nothing the walk read; delete it",
+        "bound_relations KeyRelation.name -> 'table': declare a class's member as Class.member onto one of "
+        "['membership', 'relation']",
+        "bound_relations relation -> 'relation': declare a class's member as Class.member onto one of "
+        "['membership', 'relation']",
+    ], bound
