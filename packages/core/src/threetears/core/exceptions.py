@@ -83,7 +83,8 @@ class ChangeLogKeyRefusedError(PicklesWhole, GenerationUnavailableError):
 
 
 class ChangeRecordTooLargeError(PicklesWhole, GenerationUnavailableError):
-    """Raised when a change-log record would be past the record bound even after the writer's splitting.
+    """Raised when a change-log record would be past the record bound even after the writer's splitting, or the log
+    refused it for its size.
 
     A commit's rows and a whole-table change's prefixes are split into records that each fit
     (``epoch_change.changed_row_runs``, ``changed_prefix_runs``); what is left past the bound (one row or one prefix
@@ -92,12 +93,17 @@ class ChangeRecordTooLargeError(PicklesWhole, GenerationUnavailableError):
     as a whole-table change instead. A :class:`GenerationUnavailableError`, as the refusal always was, so every caller
     catching that still catches it.
 
+    A record whose rows carry their values (an L2-first commit) is not held to the record bound: it is the commit
+    itself, stored whole. The log's own size refusal of it (``KvValueTooLargeError`` at the append) is this error
+    too, counted on the same counter, with the log's limit as :attr:`limit`.
+
     :ivar table: the table
     :ivar size: the bytes the record (or the row or prefix alone) would take
-    :ivar limit: the bytes it may take
+    :ivar limit: the bytes it may take; ``None`` when the log refused it without saying its limit (a stream's
+        ``max_msg_size``)
     """
 
-    def __init__(self, message: str, *, table: str, size: int, limit: int) -> None:
+    def __init__(self, message: str, *, table: str, size: int, limit: int | None) -> None:
         """record what was refused.
 
         :param message: what was refused, with its size and the limit
@@ -106,8 +112,8 @@ class ChangeRecordTooLargeError(PicklesWhole, GenerationUnavailableError):
         :ptype table: str
         :param size: the bytes it would take
         :ptype size: int
-        :param limit: the bytes it may take
-        :ptype limit: int
+        :param limit: the bytes it may take; ``None`` when the log did not say
+        :ptype limit: int | None
         :return: nothing
         :rtype: None
         """

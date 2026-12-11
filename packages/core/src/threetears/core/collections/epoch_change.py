@@ -218,6 +218,7 @@ __all__ = [
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
+    "record_too_large",
     "EVERY_STATE",
     "EVERY_STATE_NAMED",
     "complete_scopes",
@@ -359,13 +360,15 @@ _EPOCH_CHANGE_MAX_RECORD_BYTES: Final = 256 * 1024
 #: what a record holds beside its rows (the table, the token, the field names), kept free under the bound.
 _RECORD_OVERHEAD_BYTES: Final = 1024
 
-#: records refused for their size (:func:`_too_large`): left past the bound after the writer's splitting, so no record
-#: can hold them and nothing of the commit is appended. Counted rather than logged and passed over, so a table whose
-#: writes are refused shows on a dashboard; what to do about one is the alerting's, configured where the metrics are
+#: records refused for their size (:func:`record_too_large`): left past the bound after the writer's splitting, or
+#: refused by the log itself for its size, so nothing of the record is appended. Counted rather than logged and passed
+#: over, so a table whose writes are refused shows on a dashboard; what to do about one is the alerting's, configured
+#: where the metrics are
 _RECORDS_REFUSED = counter(
     "threetears_change_log_records_refused_total",
-    description="change-log records refused because they are past the 256 KiB record bound even after splitting (one "
-    "row or key prefix alone too large, or a built record past it), by table: nothing of the commit was appended",
+    description="change-log records refused for their size, by table: past the 256 KiB record bound even after "
+    "splitting (one row or key prefix alone too large, or a built record past it), or refused by the log itself for "
+    "its size (an L2-first record, stored whole); nothing of the record was appended",
     label_names=("table",),
 )
 
@@ -2228,7 +2231,7 @@ def changed_row_runs(table_name: str, rows: Sequence[ChangedRow]) -> list[list[C
         # measured as the fullest form any record stores it in, so every record of the run fits
         size = len(row.model_dump_json()) + 1
         if size > budget:
-            raise _too_large(
+            raise record_too_large(
                 f"a changed row of {table_name!r} is {size} bytes, past the {budget}-byte record bound: no epoch "
                 f"record can name it",
                 table_name,
@@ -2299,7 +2302,7 @@ def changed_prefix_runs(
         size = named + (len(str(deleted_at[index])) + 1 if deleted_at else 0)
         # alone in its run, a prefix is named twice (also as the older partition)
         if size + named > budget:
-            raise _too_large(
+            raise record_too_large(
                 f"a key prefix of {table_name!r} takes {size + named} bytes, past the {budget}-byte record bound: no "
                 f"epoch record can name it",
                 table_name,
@@ -2320,12 +2323,13 @@ def changed_prefix_runs(
     return runs
 
 
-def _too_large(message: str, table_name: str, size: int, limit: int) -> ChangeRecordTooLargeError:
-    """the refusal of a record past the bound, counted as it is made (:data:`_RECORDS_REFUSED`).
+def record_too_large(message: str, table_name: str, size: int, limit: int | None) -> ChangeRecordTooLargeError:
+    """the refusal of a record for its size, counted as it is made (:data:`_RECORDS_REFUSED`).
 
     Every size refusal of a change record is made here: a row or a prefix alone past the split budget
-    (:func:`changed_row_runs`, :func:`changed_prefix_runs`) and a built record past the bound (:func:`_within_bound`).
-    The caller raises it before anything of its commit is appended.
+    (:func:`changed_row_runs`, :func:`changed_prefix_runs`), a built record past the bound (:func:`_within_bound`),
+    and a record the log itself refused for its size at the append (the writer's ``_append``: an L2-first record,
+    stored whole, is not held to the bound). The caller raises it; nothing of the record is appended.
 
     :param message: what was refused, naming its size and the limit
     :ptype message: str
@@ -2333,8 +2337,8 @@ def _too_large(message: str, table_name: str, size: int, limit: int) -> ChangeRe
     :ptype table_name: str
     :param size: the bytes it would take
     :ptype size: int
-    :param limit: the bytes it may take
-    :ptype limit: int
+    :param limit: the bytes it may take; ``None`` when the log refused it without saying its limit
+    :ptype limit: int | None
     :return: the error to raise
     :rtype: ChangeRecordTooLargeError
     """
@@ -2355,7 +2359,7 @@ def _within_bound(stored: bytes, table_name: str) -> bytes:
         :func:`changed_row_runs` (or a whole-table change's prefixes with :func:`changed_prefix_runs`)
     """
     if len(stored) > _EPOCH_CHANGE_MAX_RECORD_BYTES:
-        raise _too_large(
+        raise record_too_large(
             f"an epoch record of {table_name!r} is {len(stored)} bytes, past the {_EPOCH_CHANGE_MAX_RECORD_BYTES}-byte "
             f"bound: split its rows with changed_row_runs (its prefixes with changed_prefix_runs)",
             table_name,

@@ -487,20 +487,29 @@ class KvValueTooLargeError(KvError):
     the same value is refused every time, so the remedy is a smaller value or a larger limit.
 
     :ivar bucket: the fully-qualified bucket name
+    :ivar size: the refused value's bytes, when the refusal measured it (``None`` otherwise)
+    :ivar limit: the limit it passed, when known: the broker's advertised ``max_payload`` for a client-side refusal;
+        ``None`` for a server's ``max_msg_size`` refusal, which does not say it
     """
 
-    def __init__(self, message: str, *, bucket: str) -> None:
-        """build the error, carrying the bucket's name on the instance.
+    def __init__(self, message: str, *, bucket: str, size: int | None = None, limit: int | None = None) -> None:
+        """build the error, carrying the bucket's name, and the size and limit when known, on the instance.
 
         :param message: human-readable explanation
         :ptype message: str
         :param bucket: the fully-qualified bucket name
         :ptype bucket: str
+        :param size: the refused value's bytes, when measured
+        :ptype size: int | None
+        :param limit: the limit it passed, when known
+        :ptype limit: int | None
         :return: nothing
         :rtype: None
         """
         super().__init__(message)
         self.bucket = bucket
+        self.size = size
+        self.limit = limit
 
 
 class ObjectStoreError(NatsClientError):

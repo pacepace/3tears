@@ -22,6 +22,7 @@ from threetears.nats import (
     KvFullError,
     KvStoreExhaustedError,
     KvValueTooLargeError,
+    NatsChangeLog,
     NatsKvBucket,
 )
 
@@ -150,3 +151,36 @@ async def test_a_key_not_found_is_never_misread_as_a_refusal_for_room() -> None:
         await bucket.create(key="k", value=b"v")
     assert not isinstance(raised.value, AttributeError), raised.value
     assert not isinstance(raised.value, (KvFullError, KvStoreExhaustedError, KvValueTooLargeError))
+
+
+# parity-exempt: a client whose JetStream publish refuses every payload over its advertised max_payload, as nats-py does
+class _PayloadBoundClient:
+    """a connected client advertising ``max_payload``, whose publish refuses a payload over it client-side."""
+
+    def __init__(self, max_payload: int) -> None:
+        self.max_payload = max_payload
+        self.published: list[bytes] = []
+
+    def jetstream_context(self) -> _PayloadBoundClient:
+        return self
+
+    async def publish(self, subject: str, payload: bytes, **_kwargs: object) -> object:
+        if len(payload) > self.max_payload:
+            raise NatsMaxPayloadError()
+        self.published.append(payload)
+        return type("_Ack", (), {"seq": len(self.published)})()
+
+
+async def test_a_change_log_record_over_the_brokers_max_payload_is_too_large_naming_its_size_and_the_limit() -> None:
+    """Flips if a change-log append the client refuses for its size reads as a plain failure (an outage), or does not
+    carry the record's size and the broker's advertised limit."""
+    client = _PayloadBoundClient(max_payload=1024)
+    change_log = NatsChangeLog(client, "epoch_changes", "ns_epoch_changes")  # type: ignore[arg-type]
+
+    with pytest.raises(KvValueTooLargeError) as raised:
+        await change_log.append("t._all", b"x" * 1025, msg_id="m1")
+
+    assert (raised.value.bucket, raised.value.size, raised.value.limit) == ("ns_epoch_changes", 1025, 1024)
+    assert "1025" in str(raised.value) and "1024" in str(raised.value)
+    assert client.published == [], "nothing was published"
+    assert await change_log.append("t._all", b"x" * 1024, msg_id="m2") == 1, "a record at the limit is appended"
