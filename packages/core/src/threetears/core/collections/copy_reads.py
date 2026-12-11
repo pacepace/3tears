@@ -121,9 +121,12 @@ class CopyReads(Protocol):
         table held whole)."""
         ...
 
-    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+    async def record_of_keys(
+        self, spec: RecordSpec | None, keys: Any, *, since: int | None = None
+    ) -> tuple[Any, KeyedCounts]:
         """the entries of a table's record of recent deletes reaching any of ``keys`` (the table's key columns as
-        text), and what the read cost; for ``spec`` None (a table the copy keeps no record of) nothing, nothing read."""
+        text) in its buckets from ``since`` on (None: every bucket), and what the read cost; for ``spec`` None (a table
+        the copy keeps no record of) nothing, nothing read."""
         ...
 
     async def record_above(self, spec: RecordSpec, rows: Any) -> tuple[Any, KeyedCounts]:
@@ -478,11 +481,13 @@ class QueriedReads:
         await answer.aclose()
         return found, searched
 
-    async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
+    async def record_of_keys(
+        self, spec: RecordSpec | None, keys: Any, *, since: int | None = None
+    ) -> tuple[Any, KeyedCounts]:
         """the entries of a table's record of recent deletes (``shared_copy.SharedCopyBackend(records=)``) reaching any
-        of ``keys``, read by key in a query worker (``CopyQueries.record_entries``), and what the read cost (its
-        probes among it). For a table the copy keeps no record of (``spec`` None), and for no keys, nothing is read
-        and no worker asked.
+        of ``keys`` in its minute buckets from ``since`` on, read by key in a query worker
+        (``CopyQueries.record_entries``), and what the read cost (its probes among it). For a table the copy keeps no
+        record of (``spec`` None), and for no keys, nothing is read and no worker asked.
 
         Why (2026-12-05): the merge's in-pass floors forgot a delete or clear once its pass ended, so a late upsert of
         the key in a later pass brought it back; the record keeps them for the window, read beside the held rows, by
@@ -492,13 +497,15 @@ class QueriedReads:
         :ptype spec: RecordSpec | None
         :param keys: the pass's keys, the table's key columns as text
         :ptype keys: pa.Table
+        :param since: the oldest bucket probed (``copy_key_work.record_since``); None for every bucket
+        :ptype since: int | None
         :return: the entries (the record's rows; an empty table for none), what the read cost
         :rtype: tuple[pa.Table, KeyedCounts]
         """
         if spec is None or not keys.num_rows:
             return pa.table({}), KeyedCounts(0, 0, 0)
         spelled = {**dict.fromkeys(spec.instants, "timestamptz"), **dict(spec.canonical)}
-        answer = await self._queries.record_entries(spec.name, keys, spec.key, spelled=spelled)
+        answer = await self._queries.record_entries(spec.name, keys, spec.key, spelled=spelled, since=since)
         found, counts = answer.table, answer.counts
         await answer.aclose()
         return found, KeyedCounts(0, 0, 0) if counts is None else counts

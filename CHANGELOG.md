@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a pass reads the record of recent deletes only in the buckets that can bar its rows
+
+**Fixed** (dev replay, two pods: the same 34,001-row forecast pass's merge rose 0.30 -> 1.42 s over twelve minutes as
+the record of recent deletes grew a minute bucket a minute, toward about 20 buckets at the window's full size, while
+the held read stayed flat). The copy follower probed each of a pass's keys' depths in every bucket the record held, so
+a pass cost keys x (width + 1) x buckets probes. It now probes only the buckets from the minute before its commits'
+lowest row epoch on (`copy_key_work.record_since`, from each epoch's `s_min`): an older bucket's entries bar epochs
+below every stamp the pass's commits wrote, so they can neither turn one of its rows away nor stop a record row it
+hands back. A pass of the newest minute probes at most 2 buckets (6 x 20 = 120 probes down to 12 for a 4-key pass at
+20 buckets); a late file of an old commit reaches back to its own minute by itself; an epoch with no `s_min` probes
+every bucket, as before. No clock is read: a bucket and the bound are the same division of a stamp. Identical rows and
+record. `record_version_entries`, `CopyQueries.record_entries` and `CopyReads.record_of_keys` take `since`.
+**Consumers:** nothing to change.
+
 ### core: a pass's line says what its read of the record of recent deletes cost
 
 **Added** (dev replay, two pods: for the same 34,001-row forecast pass, `stage_sources.merged_from_files.seconds` rose

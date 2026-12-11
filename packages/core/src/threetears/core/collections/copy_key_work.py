@@ -75,6 +75,7 @@ __all__ = [
     "record_above",
     "record_fill",
     "record_probes",
+    "record_since",
     "record_rows",
     "held_files_job",
     "held_file_states_job",
@@ -3690,6 +3691,39 @@ def record_probes(
     bucket = pa.array(np.repeat(held, once.num_rows))
     probes = once.take(index)
     return pa.Table.from_arrays([bucket, *probes.columns], names=names).cast(probe_schema)
+
+
+def record_since(lows: Sequence[int | None]) -> int | None:
+    """the oldest minute bucket of the record of recent deletes a pass must probe (``shared_copy.record_version_entries``'
+    ``since``), from the lowest row epoch each of its epochs' commits stamped (``EpochChange.s_min``, or the durable
+    list's): the bucket of the epoch just below the lowest. None when an epoch says none, or there is none: every
+    bucket, as before.
+
+    **Why** (dev replay 11, two pods, 2026-12-11): every bucket the record held was probed, about 20 at the window's
+    full size (``cleanup_floor``, 20 minutes), so the same 34,001-row forecast pass's merge rose 0.30 -> 1.42 s over
+    twelve minutes as the record grew a bucket a minute, the held read flat.
+
+    **Why it misses nothing.** No clock is read: a bucket is its entry's stamp's minute (``stamp // _EPOCHS_A_MINUTE``,
+    :func:`_record_page`) and ``since`` is the same division of a stamp, so the writers' clocks and their skew enter
+    only as the stamps themselves, compared as L3 compares them. An entry of bucket ``b`` is stamped below the first
+    epoch of minute ``b + 1``, so its bar (its stamp, a copy-only clear's plus one: :func:`_record_bars`) is at most
+    that epoch. For ``b < since`` that is at most ``since`` minute's first epoch, at most ``low - 1``: below every
+    stamp the pass's commits wrote (``EpochChange.s_min``: ``[s_min, s_max]`` brackets every row, marker and clear a
+    commit wrote). So such an entry can neither turn away a row of the pass (``HeldDeltaRows._newer_or_unknown``: a row
+    below the bar) nor stop a record row the pass hands back (:func:`record_above`: a row at or below the held bar),
+    and the answer is the one every bucket gives. The bucket of ``low - 1``, not of ``low``, keeps that strict: an
+    entry of ``low``'s previous minute can bar exactly ``low``. A late file of an old commit lowers ``low`` by itself.
+
+    :param lows: each of the pass's epochs' lowest row epoch; None for one that says none
+    :ptype lows: Sequence[int | None]
+    :return: the oldest bucket to probe; None for every bucket
+    :rtype: int | None
+    """
+    known = [low for low in lows if low is not None]
+    since = None
+    if lows and len(known) == len(lows):
+        since = max(0, min(known) - 1) // _EPOCHS_A_MINUTE
+    return since
 
 
 def _record_bars(entries: pa.Table) -> pa.Array:

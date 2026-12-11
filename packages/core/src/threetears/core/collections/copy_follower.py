@@ -181,6 +181,7 @@ from threetears.core.collections.copy_key_work import (
     past_floor_job,
     past_floor_of,
     past_states_job,
+    record_since,
     row_scope_counts,
     scopes_by_epoch,
     stage_cut,
@@ -1736,6 +1737,8 @@ class _MergeInputs:
     :ivar cleared: the record's rows of the clears of the files applied as they are that the merge never reads, IPC;
         empty for none
     :ivar newest: the highest row epoch the pass's change records name; None when none does
+    :ivar since: the oldest minute bucket of the record the pass's read probes (``copy_key_work.record_since``, from
+        its epochs' lowest stamps); None for every bucket
     """
 
     plan: _EpochPlan
@@ -1749,6 +1752,7 @@ class _MergeInputs:
     recorded: bytes
     cleared: bytes
     newest: int | None
+    since: int | None = None
 
 
 def _copied(table: Any) -> Any:
@@ -12271,7 +12275,7 @@ class CopyFollower:
             # the record's entries of the keys merged, read by key in a query worker (_recorded), as _merge_from_files
             # reads them beside the held rows
             merging = take.keys if flags is None else take.keys.filter(pa.array(~flags))
-            recorded = await self._recorded(table, spec, merging)
+            recorded = await self._recorded(table, spec, merging, inputs.since)
         # the copy's rows of the pass's keys (each held row, and for a table whose scope is in its rows the key and
         # scope columns of every key's rows) are read by the worker, by key, off the version leased here
         # (copy_key_work.merged_job's held_at): only the keys, the version's name, its store and the rows' rail schema
@@ -12743,7 +12747,7 @@ class CopyFollower:
         keys_ipc, held_ipc, plan_bytes = await asyncio.to_thread(_merge_ipc, take.keys, held, plan)
         if not early:
             # read by key beside the held rows for the keys merged
-            recorded = await self._recorded(table, spec, merging)
+            recorded = await self._recorded(table, spec, merging, inputs.since)
         wait, rows, at, from_l3, fell_back, applied, dropped, kept, unjudged = merged_answer(
             await self._workers.run(
                 merged_job,
@@ -12868,7 +12872,10 @@ class CopyFollower:
         # keys merged were the pass's keys already. A copy holding no epoch keeps today's read, after the check, for the
         # keys merged alone (the check applies its files whatever the record says, and records nothing)
         early = spec is not None and EPOCH_COLUMN in self._reads[table.name].types
-        recorded = await self._recorded(table, spec, take.keys) if early else b""
+        # the record's buckets that can bar a row of this pass: from the minute before its lowest stamp's on, never the
+        # clock (copy_key_work.record_since says why nothing is missed). Every epoch of the plan has its range here
+        since = record_since(tuple(ranges[epoch][0] for epoch in plan.order))
+        recorded = await self._recorded(table, spec, take.keys, since) if early else b""
         # the files applied as they are, and the keys they hold: no held row read for them, and no merge
         flags, as_is, cleared = await self._as_is(
             table, take, plan, named, whys, root, ranges, spec if early else None, recorded
@@ -12885,6 +12892,7 @@ class CopyFollower:
             recorded=recorded,
             cleared=cleared,
             newest=newest,
+            since=since,
         )
 
     async def _as_is(
@@ -12967,7 +12975,9 @@ class CopyFollower:
             order, positions, bounds, no_epoch = epoch_plan_answer(await self._workers.run(epoch_plan_job, blob, count))
         return _EpochPlan(order=order, positions=positions, bounds=bounds, no_epoch=no_epoch)
 
-    async def _recorded(self, table: FollowedTable, spec: RecordSpec | None, keys: Any) -> bytes:
+    async def _recorded(
+        self, table: FollowedTable, spec: RecordSpec | None, keys: Any, since: int | None = None
+    ) -> bytes:
         """the entries of ``table``'s record of recent deletes reaching any of ``keys``, as the merge job takes them
         (IPC; empty for none): read by key in a query worker (``CopyReads.record_of_keys``), its probes counted
         (:data:`_RECORD_PROBES`) and its buckets, probes and seconds added to the pass's line
@@ -12984,13 +12994,15 @@ class CopyFollower:
         :param keys: the keys read for, key columns as text: the pass's keys for a copy holding the row epoch (read
             once before the as-is check, record build order step 4), else the keys merged
         :ptype keys: pyarrow.Table
+        :param since: the oldest bucket probed (``copy_key_work.record_since``); None for every bucket
+        :ptype since: int | None
         :return: the entries, IPC; empty for none
         :rtype: bytes
         """
         found = b""
         if spec is not None:
             reading = time.monotonic()
-            entries, counts = await self._copy.record_of_keys(spec, keys)
+            entries, counts = await self._copy.record_of_keys(spec, keys, since=since)
             if counts.probes:
                 _RECORD_PROBES.labels(table=table.name).inc(counts.probes)
             self._sources = replace(
