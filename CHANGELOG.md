@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: `read_arrow`, a statement's answer as Arrow from any read that answers so
+
+**Added**. `cache.duckdb.read_arrow(read, sql, params=())` answers `read.execute_arrow(sql, params)`, typed by the
+new protocol `cache.duckdb.ArrowRead` (a read with `execute_arrow`: `DuckDBBackend`, and any read over one). No
+fallback: a read with no `execute_arrow` is refused (`AttributeError`), never answered with its `execute_query` rows
+made Arrow. **Consumers**: reports drops its own `tableau.evaluate.read_arrow` (whose fallback served test doubles
+answering rows alone) and calls this; a double handed to a reader answers `execute_arrow` as the real read does.
+
 ### core, agent-tools: the enforcement suite's reds on the line cleared
 
 **Changed**. A pod-state bucket that cannot be opened (`KVLease.state_bucket`'s fallback to the leases bucket), a key
