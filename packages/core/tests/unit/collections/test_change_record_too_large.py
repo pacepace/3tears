@@ -17,9 +17,9 @@ import pytest
 from prometheus_client import REGISTRY
 
 from threetears.core.collections.epoch_change import ChangedRow, epoch_change_body
-from threetears.core.exceptions import ChangeRecordTooLargeError, GenerationUnavailableError
+from threetears.core.exceptions import ChangeRecordTooLargeError, GenerationUnavailableError, L2LostError
 from threetears.core.testing.kv import FakeNatsClient
-from threetears.epoch import EpochGenerationSource
+from threetears.epoch import EPOCH_CHANGES_BUCKET, EpochGenerationSource
 from threetears.nats import set_default_namespace
 
 #: the record bound (``epoch_change._EPOCH_CHANGE_MAX_RECORD_BYTES``), spelled here so a bound that moves fails on
@@ -70,6 +70,7 @@ async def test_an_oversize_single_row_is_refused_typed_counted_and_nothing_appen
         await source.advance_with_change(_TABLE, [_row_of(300 * 1024)])
 
     assert refused.value.table == _TABLE
+    assert refused.value.limit is not None, "the bound's refusal always names its limit"
     assert refused.value.size > refused.value.limit
     assert refused.value.limit <= _RECORD_BOUND
     assert str(refused.value.size) in str(refused.value) and str(refused.value.limit) in str(refused.value)
@@ -114,3 +115,47 @@ def test_the_refusal_crosses_a_process_as_itself() -> None:
     assert type(rebuilt) is ChangeRecordTooLargeError
     assert (rebuilt.table, rebuilt.size, rebuilt.limit) == (_TABLE, 300_000, _RECORD_BOUND)
     assert str(rebuilt) == str(error) and rebuilt.args == error.args
+
+
+#: a broker's advertised ``max_payload`` small enough for a test's L2-first record to pass it
+_MAX_PAYLOAD: Final = 4096
+
+
+async def _payload_bound_source() -> tuple[FakeNatsClient, EpochGenerationSource]:
+    """a started log whose broker refuses a record over :data:`_MAX_PAYLOAD`, as the client refuses a publish."""
+    bus = FakeNatsClient()
+    source = EpochGenerationSource(bus, database="platform")
+    await source.start_log()
+    bus.change_log(EPOCH_CHANGES_BUCKET).max_payload = _MAX_PAYLOAD
+    return bus, source
+
+
+async def test_an_l2_first_record_the_log_refuses_for_its_size_is_refused_typed_counted_and_not_appended() -> None:
+    """Flips if an L2-first record (rows with their values: stored whole, not held to the record bound) that the log
+    refuses for its size is raised untyped, without its size and the log's limit, is not counted once, or anything
+    of it was appended."""
+    bus, source = await _payload_bound_source()
+    head = await source.read(_TABLE)
+    last = (await source.log_state()).last_seq  # type: ignore[union-attr]
+    before = _refused()
+
+    with pytest.raises(ChangeRecordTooLargeError) as refused:
+        await source.advance_continuing(_TABLE, [ChangedRow(ids=["k"], value=b"x" * _MAX_PAYLOAD)])
+
+    assert refused.value.table == _TABLE and refused.value.limit == _MAX_PAYLOAD
+    assert refused.value.size is not None and refused.value.size > _MAX_PAYLOAD
+    assert str(refused.value.size) in str(refused.value) and str(_MAX_PAYLOAD) in str(refused.value)
+    assert not isinstance(refused.value, L2LostError), "the log is there: it refused the record"
+    assert _refused() - before == 1
+    assert await source.read(_TABLE) == head and (await source.log_state()).last_seq == last, "nothing appended"  # type: ignore[union-attr]
+
+
+async def test_an_l2_first_record_the_log_takes_is_appended_and_not_counted() -> None:
+    """Flips if an L2-first record under the log's limit is refused or counted."""
+    _, source = await _payload_bound_source()
+    before = _refused()
+
+    token = await source.advance_continuing(_TABLE, [ChangedRow(ids=["k"], value=b"x" * 1024)])
+
+    assert await source.read(_TABLE) == token
+    assert _refused() == before

@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, epoch, nats: a change-log record the log refuses for its size is refused typed and counted
+
+**Changed**. A record whose rows carry their values (an L2-first commit, `advance_continuing`) is stored whole and
+never held to the 256 KiB record bound; only the log's own limit refuses it. That refusal is now typed and counted
+like the bound's: `NatsChangeLog.append` raises `KvValueTooLargeError` for a record over the broker's `max_payload`
+(before, nats-py's client-side `MaxPayloadError` surfaced as a plain `KvError`, reading as an outage), and
+`KvValueTooLargeError` gains optional `size` and `limit` (the advertised `max_payload`; `None` for a stream's
+`max_msg_size` refusal, which does not say it). The epoch writer's append (`EpochGenerationSource._append`) raises
+it as `ChangeRecordTooLargeError` (the record's size, the log's limit), counted on
+`threetears_change_log_records_refused_total` by table through the now public `epoch_change.record_too_large`;
+nothing is appended, retried, cut short or turned into a whole-table change. `ChangeRecordTooLargeError.limit` is
+now `int | None`. The ERROR log line and `collection_epoch_change_refused_total` count it as before. The test fake
+`FakeChangeLog` takes a `max_payload` and refuses a record over it as the client does.
+**Consumers**: none need a change (still a `GenerationUnavailableError`, and still a `KvError`).
+
 ### core: a change-log record past the 256 KiB bound is refused typed and counted
 
 **Changed**. A change record left past the record bound after the writer's splitting (one row or one key prefix

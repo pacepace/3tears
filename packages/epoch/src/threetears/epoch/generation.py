@@ -81,6 +81,7 @@ from threetears.core.collections.epoch_change import (
     owed_delta_file_name,
     read_epoch_change_body,
     read_logged_epoch_change,
+    record_too_large,
 )
 from threetears.core.collections.generation import split_generation_token, tenancy_of_table
 from threetears.core.collections.l2_degrade import degrade_l2
@@ -100,6 +101,7 @@ from threetears.nats.errors import (
     KvFullError,
     KvReadRefusedError,
     KvRollupRefusedError,
+    KvValueTooLargeError,
 )
 from threetears.observe import BuildOnce, get_logger
 from threetears.observe.metrics import counter, gauge
@@ -1723,7 +1725,8 @@ class EpochGenerationSource(_ChangeLogReading):
         :return: the sequence
         :rtype: int
         :raises KvBucketNotFoundError: when the log is absent
-        :raises GenerationUnavailableError: when the log refused it or could not be reached
+        :raises ChangeRecordTooLargeError: when the log refused it for its size; counted, nothing appended
+        :raises GenerationUnavailableError: when the log refused it otherwise or could not be reached
         """
         key = generation_kv_key(table_name, tenant)
         msg_id = str(uuid7())
@@ -1750,11 +1753,27 @@ class EpochGenerationSource(_ChangeLogReading):
         except KvError as exc:
             _changes_refused().labels(table=table_name).inc()
             full = isinstance(exc, KvFullError)
+            too_large = isinstance(exc, KvValueTooLargeError)
             log.error(
                 "an epoch was not appended after a committed write; a follower that missed its broadcasts cannot "
-                "apply it" + (": the change log is FULL" if full else ""),
-                extra={"extra_data": {"table": table_name, "error": str(exc), "full": full}},
+                "apply it"
+                + (": the change log is FULL" if full else "")
+                + (": the record is TOO LARGE" if too_large else ""),
+                extra={"extra_data": {"table": table_name, "error": str(exc), "full": full, "too_large": too_large}},
             )
+            if isinstance(exc, KvValueTooLargeError):
+                # the log's own size refusal: a record carrying its rows' values (an L2-first commit) is stored whole,
+                # never held to the 256 KiB record bound, so only the log's limit (the broker's max_payload) refuses
+                # it. Typed and counted as the bound's refusals are; the same record is refused every time, so it is
+                # never retried, cut short or turned into a whole-table change
+                limit = exc.limit
+                raise record_too_large(
+                    f"the epoch record of {table_name!r} is {len(body)} bytes, refused by the change log for its size "
+                    f"(its limit {limit if limit is not None else 'unknown'} bytes): {exc}",
+                    table_name,
+                    len(body),
+                    limit,
+                ) from exc
             raise GenerationUnavailableError(f"the epoch of {table_name!r} could not be appended: {exc}") from exc
 
     async def _refuse_inside_reserve(self) -> None:
