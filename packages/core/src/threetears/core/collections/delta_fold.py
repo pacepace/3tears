@@ -226,6 +226,7 @@ from threetears.core.collections.delta_keep import (
 )
 from threetears.core.collections.keep_units import check_rule, held_units_of, units_let_go
 from threetears.core.collections.delta_list import (
+    DeltaListMismatchError,
     _reach_job,
     _record_reach_job,
     _trusted_reach,
@@ -1466,7 +1467,8 @@ class DeltaFolds:
         self._refolded: frozenset[str] = frozenset()
         #: each table's durable list (:mod:`~threetears.core.collections.delta_list`) as this writer last wrote it:
         #: (incarnation, newest position, the token the list holds every record through). Learned from the volume by
-        #: name at the first round; a read-only snapshot replaced whole by the owner
+        #: name at the first round of each holding (dropped by :meth:`start`, and for a table whose list refused this
+        #: writer's entry: another holding added to it); a read-only snapshot replaced whole by the owner
         self._lists: Mapping[str, tuple[str, int, str]] = MappingProxyType({})
         #: each table's point as the volume holds it (``delta_list``, "How far the walk reached"): the token its list
         #: holds every record through, by its newest entry or by the reach recorded beside it. A list round records a
@@ -1771,6 +1773,15 @@ class DeltaFolds:
         # start's own: its walk judges the log again from the full (_relearn). Within the existing begin, no timer
         self._fileless = frozenset()
         self._judged_floors = MappingProxyType({})
+        # each table's list as this writer last wrote it, and its point, end with the holding too: another holding
+        # (another pod on the volume) may have added to the list since, so each table's head is read again from the
+        # volume by name at its first list round of this holding (_advance_list). Cost: one head read (and one reach
+        # read) by name per table per holding, none on any other round. WHY (dev, two pods on one volume): a pod kept
+        # its position 207 across holdings while the other pod's holding listed 208, then a reset rolled the table's
+        # older records out of the log; the pod's walk from 207 found the reset alone and numbered it 208, the list
+        # refused it, and the same refusal came back 21 rounds on 3 tables, their lists never growing, until restart
+        self._lists = MappingProxyType({})
+        self._reached = MappingProxyType({})
         # the start is called within the write it began: that write is open until a commit told says otherwise
         self._in_flight_from = (
             started.version if self._in_flight_from is None else min(self._in_flight_from, started.version)
@@ -3369,6 +3380,20 @@ class DeltaFolds:
                     "the writer could not walk the epoch log for a table's delta list; the next round walks again",
                     extra={"extra_data": {"table": name, "error": str(error)}},
                 )
+            except DeltaListMismatchError as error:
+                # NOSILENT: logged and counted. The list on the volume holds another entry where this writer numbered
+                # one: another holding listed past where this writer last wrote (the writer's memory is behind the
+                # volume). The table's held list is dropped, so the next round reads its head again by name (one read,
+                # this table only) and walks the log from there; walked again from the same memory it met the same
+                # refusal every round (dev, two pods on one volume: 21 rounds on 3 tables, until restart)
+                _LIST_ROUNDS.labels(outcome="failed").inc()
+                self._lists = without_entry(self._lists, name)
+                self._reached = without_entry(self._reached, name)
+                log.warning(
+                    "a table's delta list holds another entry where the writer numbered one: another holding added to "
+                    "it; the next round reads the list's head again and walks the log from there",
+                    extra={"extra_data": {"table": name, "error": str(error)}},
+                )
             except Exception as error:  # prawduct:allow prawduct/broad-except -- a list round never fails a write: contained, counted, walked again next round
                 _LIST_ROUNDS.labels(outcome="failed").inc()
                 contain(
@@ -3489,7 +3514,8 @@ class DeltaFolds:
         begun = False
         if held is None or held[0] != incarnation:
             # key: (table, incarnation); the list's newest block by name, then (a list there) its recorded reach, one
-            # small file by name. Once per table and incarnation a writer holds, never a round
+            # small file by name. Once per table, incarnation and holding (and after the list refused an entry), never
+            # a round
             head = await self._workers.run(delta_list_head_job, str(self.root), name, incarnation)
             reach = None if head is None else await self._workers.run(_reach_job, str(self.root), name, incarnation)
             if head is None:

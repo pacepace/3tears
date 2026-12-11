@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer reads each table's delta list head again at every holding, and after the list refuses its entry
+
+**Fixed**. A writer kept each table's delta list position in memory across its holdings of the write lease and read
+the list's head from the volume only when the log's incarnation changed. With two pods on one volume, the other pod's
+holding listed the next record; a reset then rolled the table's older records out of the log, and this writer's walk
+from its old position found the reset alone and numbered it where the other's entry stood. The list refused it
+(`DeltaListMismatchError`), and every later round walked the same memory against the same log: on dev the same refusal
+came back 21 rounds on 3 tables, their lists never growing, until the process restarted. Now `DeltaFolds.start` drops
+the held positions, so each table's head is read again from the volume by name at its first list round of the holding
+(one head read and one reach read a table a holding; none on any other round), and a refused round drops that
+table's held position, so the next round reads its head again and lists the reset and every record after it.
+
 ### core: a fenced writer's rebuild removes only its own files under `.fulls/rebuild`, never the next holder's
 
 **Fixed**. A writer whose rebuild found a later writer's full current cleared every table's files under

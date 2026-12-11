@@ -66,6 +66,8 @@ _QUIET, _BUSY, _UNFOLDED = "votes", "tallies", "elsewhere"
 _SCOPE = ("state", "state:")
 #: the worker job the fold records each table's point with, by name (one a list round, whatever the tables)
 _REACH_JOB = "_record_reach_job"
+#: the worker job a writer reads a table's list head with, by name (once a table a holding)
+_HEAD_JOB = "delta_list_head_job"
 #: night size for the list round: the tables one writer folds. Writes scale with this, never with rows or the log
 _NIGHT_TABLES = 40
 #: the night's log behind them: records of a table no fold here lists, moving the head (``test_delta_list``'s history)
@@ -154,6 +156,10 @@ class _Counted(ProcessWorkers):
 
     def reach_jobs(self, since: int) -> list[tuple[tuple[Any, ...], JobCost]]:
         return [(args, cost) for name, args, cost in self.ran[since:] if name == _REACH_JOB]
+
+    def head_reads(self, since: int) -> list[str]:
+        """the tables whose list head a job read from the volume since ``since``, in order."""
+        return sorted(str(args[1]) for name, args, _ in self.ran[since:] if name == _HEAD_JOB)
 
 
 @pytest.fixture
@@ -359,6 +365,34 @@ async def test_a_quiet_database_writes_nothing_and_a_moved_head_one_point_a_tabl
     }, "the committed table's list ends at the head by its entry: no point for it"
     assert json.loads(_reach_path(tmp_path, tables[0]).read_bytes())["reached"] == last
     assert first != last
+    await folds.close()
+
+
+async def test_each_holding_reads_each_table_s_list_head_once_and_a_list_round_reads_none_at_night_size(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if a list round reads any table's list head from the volume (it holds each list in memory within a
+    holding), or if a new holding does not read each table's head again, once, by name: another holding (another pod on
+    the volume) may have added to the list since, and a writer trusting its old position numbered a record where the
+    other's entry stood, refused every round (dev, two pods on one volume). 40 tables, a log of 100,000 records of a
+    table no fold here lists."""
+    tables = tuple(f"t{n:02d}" for n in range(_NIGHT_TABLES))
+    log = _Log()
+    folds = await _started(tmp_path, log, workers, tables)
+    assert workers.head_reads(0) == sorted(tables), "the first holding: one head read a table"
+    since = len(workers.ran)
+    await _told(folds, log, tmp_path, tables[0], "w0001")
+    log.others(_NIGHT_RECORDS)
+    await _list_round(folds, tables[1])
+    assert workers.head_reads(since) == [], "a list round within the holding reads no list head"
+    since = len(workers.ran)
+    await folds.start(_NoL3(), log, changes=log, version=6)
+    await folds.wait()
+    assert workers.head_reads(since) == sorted(tables), "the next holding: one head read a table, by name"
+    since = len(workers.ran)
+    await _told(folds, log, tmp_path, tables[2], "w0002")
+    await _list_round(folds, tables[1])
+    assert workers.head_reads(since) == [], "and none on its later rounds"
     await folds.close()
 
 
