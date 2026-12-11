@@ -36,6 +36,7 @@ from threetears.core.collections.keep_record import (  # noqa: E402
     read_decisions,
 )
 from threetears.core.keyed import ThreadedDuckDB  # noqa: E402
+from threetears.core.process_memory import job_name  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers, require_plain  # noqa: E402
 
 _FEED = "kf_feed"
@@ -185,14 +186,30 @@ class _Workers:
         self.events = events
 
     async def run(self, job: Any, *args: Any, inline: bool = False) -> Any:
-        require_plain(args, what=job.__name__)
+        name = job_name(job)
+        require_plain(args, what=name)
         if job is keep_fill.runs_job:
             self.events.seen.append(("runs_job", from_ipc(args[2]).num_rows))
         else:
-            self.events.seen.append((job.__name__, None))
-        answer = job(*args)
-        require_plain(answer, what=job.__name__)
+            self.events.seen.append((name, None))
+        _IN_A_JOB.append(name)
+        try:
+            answer = job(*args)
+        finally:
+            _IN_A_JOB.pop()
+        require_plain(answer, what=name)
         return answer
+
+
+#: the job the stand-in pool is running now, if any: what the frame job checks it is called inside
+_IN_A_JOB: list[str] = []
+
+
+def _framed_for_test(name: str, rows: Any) -> Any:
+    """a product's frame job, as the writer writes it: the record table's name and its rows as one struct column,
+    called only inside a worker job (the stand-in pool's)."""
+    assert _IN_A_JOB, "the frame was made outside a worker job"
+    return pa.table({"made_in": pa.repeat(pa.scalar(_IN_A_JOB[-1]), rows.num_rows), name: rows.to_struct_array()})
 
 
 class _Writer:
@@ -342,6 +359,41 @@ async def test_fill_twice_gives_the_same_decisions(db: Any) -> None:
         assert set(read.column("decided_by").to_pylist()) == {"fill:f2"}
     cover = await read_cover(_L3(db, _Events()), _RECORD, _FEED)
     assert set(cover.column("fill_id").to_pylist()) == {"f2"}
+
+
+async def test_a_frame_job_hands_the_writer_frames_made_in_the_workers(db: Any) -> None:
+    """Flips if the frame of the decisions or of the cover rows is made outside a worker job (in the serving process),
+    the cover rows are built and framed in more than one job, or a frame holds other rows than the rows the fill
+    writes with no frame job."""
+    _seed(db, _two_states())
+    plain = _Writer(db, epoch=10)
+    await _fill(db, writer=plain)
+    framed: list[tuple[str, Any]] = []
+
+    async def writer(rows: Any, name: str) -> None:
+        framed.append((name, rows))
+
+    events = _Events()
+    await fill_decisions(
+        _L3(db, events),
+        writer,
+        _RECORD,
+        _table(),
+        states=None,
+        fill_id="f1",
+        page_size=4,
+        workers=_Workers(events),  # type: ignore[arg-type]
+        frame=_framed_for_test,
+    )
+    assert [name for name, _ in framed] == [name for name, _ in plain.calls] == [_DECISIONS, _DECISIONS, _COVER]
+    assert [frame.column("made_in").unique().to_pylist() for _, frame in framed] == [
+        ["decide_job"],
+        ["decide_job"],
+        ["cover_job"],
+    ]
+    assert [event for event in events.seen if event[0] == "cover_job"] == [("cover_job", None)]
+    for (name, frame), (_, rows) in zip(framed, plain.calls, strict=True):
+        assert pa.Table.from_struct_array(frame.column(name).combine_chunks()) == rows
 
 
 async def test_cover_rows_are_written_after_every_decision(db: Any) -> None:

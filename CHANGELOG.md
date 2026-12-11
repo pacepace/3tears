@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: the kept-rows fill makes the writer's frame in the worker that made the rows
+
+**Added**. `keep_fill.fill_decisions(..., frame=)` takes a frame job: a module function, `frame(table, rows)`, Arrow
+rows in and the Arrow table the writer writes out. It runs in the worker that made the rows, before they are encoded:
+each state's decisions are framed in the decide job, and the cover rows are now built and framed in one worker job
+(`cover_job`) instead of in the serving process. The function crosses to the worker by its name, the rows and the
+frame as Arrow IPC bytes. With no frame job the writer is handed the rows, as before (the cover rows are built in a
+worker either way; the rows are the same). **Consumers**: reports passes its operations frame
+(`operation_frames.upserts_frame`), so its writer only writes; the hub and the SDK do not call the fill.
+
 ### core: a table kept across scopes may be stored a part per scope
 
 **Added**. A derived table kept across scopes (`FollowedTable.across_scopes`, `DeclaredTable.across_scopes`) may now
