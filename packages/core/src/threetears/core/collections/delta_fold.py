@@ -275,6 +275,7 @@ from threetears.core.collections.volume_fulls import (
     FullTable,
     StaleTermError,
     acurrent_full_manifest,
+    claim_holding,
     current_full_manifest,
     deletable_full_files,
     other_columns_parts,
@@ -720,6 +721,7 @@ class _Started:
     notes: NotedKeysReader | None
     version: int
     answer: asyncio.Future[tuple[str, ...]]
+    holding: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1318,6 +1320,10 @@ class DeltaFolds:
         #: what writes the owed files its tables' records name (:meth:`confirm_owed_by`); None sets them aside
         self._owed: _OwedConfirmer | None = None
         self._term: int | None = None
+        #: this writer's holding of the write lease (decision 61, :meth:`start`), handed to every round so its publish
+        #: and clean-up are refused once a later holding claimed the volume; None until a start names one (the expand
+        #: step: fenced by term alone, as before)
+        self._holding: int | None = None
         #: each (delta file, state) share not folded yet, the deltas named as parts, the covered deltas not deleted
         self._pending: tuple[_Share, ...] = ()
         self._reused: tuple[str, ...] = ()
@@ -1666,6 +1672,7 @@ class DeltaFolds:
         version: int,
         page_size: int = DEFAULT_PAGE_SIZE,
         notes: NotedKeysReader | None = None,
+        holding: int | None = None,
     ) -> tuple[str, ...]:
         """the writer's start: re-learn from the epoch log the delta files not yet folded (module docstring, "A
         restarted writer re-learns"), then rebuild from L3, once, each folded table the current full on the volume
@@ -1692,6 +1699,11 @@ class DeltaFolds:
         :param notes: the change notes' reader, which names a lost file's keys while its bracket is covered (decision
             31); None takes ``l3`` when it reads notes (the rail's proxy: the broker's ``l3.noted_keys``)
         :ptype notes: NotedKeysReader | None
+        :param holding: this holding of the write lease, a number every later holding's is above (``HeldLease.holding``,
+            ``CoalescedRun.holding``; decision 61): claimed on the volume before any round of it, and handed to every
+            round, so a round of an older holding still running (in this process or another pod) at the same term
+            publishes nothing and deletes nothing. None fences by term alone, as before (the expand step)
+        :ptype holding: int | None
         :return: the tables rebuilt or recovered and published, in order; empty when the full held every one and every
             log was whole (or this writer's term is no longer the highest, or a read failed: logged and counted,
             retried after the recheck's own doubling wait)
@@ -1699,9 +1711,16 @@ class DeltaFolds:
         :raises ValueError: when ``page_size`` is under one, or a table names no column types (``FoldedTable.of``)
         :raises GenerationUnavailableError: when the epoch log cannot be read: a fold without the deltas it would
             not know of would publish parts lacking their rows, so the writer's start fails and is tried again
+        :raises OSError: when the volume fails the holding's claim: an unclaimed holding cannot fence an older one's
+            rounds, so the start fails and is tried again
         """
         if page_size < 1:
             raise ValueError("page_size must be at least one")
+        if holding is not None:
+            # before anything of this holding is posted: from here on a round of an older holding at this term is
+            # refused its publish and its clean-up. Why (decision 61): in a cobalt dev replay two pods' rounds at term
+            # 5557 each published over the other's full and each one's clean-up deleted the other's unpublished parts
+            await asyncio.to_thread(claim_holding, self.root, term=version, holding=holding)
         for table in self.tables.values():
             _table_types(table)  # refuses a table it could not read
         running = self._round is not None and not self._round.done()
@@ -1717,6 +1736,7 @@ class DeltaFolds:
                 notes=notes if notes is not None else l3 if isinstance(l3, NotedKeysReader) else None,
                 version=version,
                 answer=answer,
+                holding=holding,
             )
         )
         return await answer
@@ -1734,6 +1754,8 @@ class DeltaFolds:
         self._changes = started.changes
         self._notes = started.notes
         self._term = started.version if self._term is None else max(self._term, started.version)
+        if started.holding is not None:
+            self._holding = started.holding if self._holding is None else max(self._holding, started.holding)
         # a holding's fileless marks end with it, and the floors the list judges resets naming no file by are this
         # start's own: its walk judges the log again from the full (_relearn). Within the existing begin, no timer
         self._fileless = frozenset()
@@ -2962,6 +2984,7 @@ class DeltaFolds:
                     ),
                     # positional: a worker job takes its arguments by position
                     asked_round,
+                    self._holding,
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried after its wait
                 self._queued = (*taken, *self._queued)
@@ -3144,6 +3167,7 @@ class DeltaFolds:
                     if name not in self._refolded and (files := self._outside_round(name))
                 ),
                 tuple(sorted(asked.intersection(judged))),
+                self._holding,
             )
         except asyncio.CancelledError:
             raise
@@ -4088,6 +4112,7 @@ class DeltaFolds:
                 self._kept_files(covered=frozenset().union(*known.values())),
                 self.retention,
                 await self._pinned_fulls(),
+                self._holding,
             )
         except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried after the recheck's wait
             self._rebuilding = None
@@ -4752,6 +4777,7 @@ class DeltaFolds:
                 below,
                 self._open_files(name, covered=known | {file}),
                 await self._pinned_fulls(),
+                self._holding,
             )
         except BaseException:
             await asyncio.to_thread(_unlink_all, self.root, [file])
@@ -6142,6 +6168,7 @@ def rebuild_round(
     kept: tuple[str, ...],
     retention: DeltaRetention,
     pinned: tuple[str, ...] | None = (),
+    holding: int | None = None,
 ) -> tuple[Any, ...]:
     """a rebuild, in a worker process: each table's rows read from L3 split into its parts by state, the keep rule
     applied, the parts written and the manifest published at the writer's term; then the fulls' old files dropped, and
@@ -6178,6 +6205,9 @@ def rebuild_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
+    :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
+        later holding claimed the volume; None fences by term alone, as before
+    :ptype holding: int | None
     :return: ``(outcome, manifest, rebuilt, deleted, full_bytes, covered, volume_errors)``: ``"rebuilt"`` or
         ``"stale"``, the manifest published (or the current one), each table as ``(table, generation, rows)``, the
         fulls' files deleted, each rebuilt table's ``(table, bytes of its parts)`` (none when stale), deleting, the old
@@ -6211,7 +6241,7 @@ def rebuild_round(
                 folded_below=below, open_files=open_of.get(name, ())
             )
         try:
-            published = publish_full_manifest(base, term=term, tables=tables_now)
+            published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
         except StaleTermError:
             # a later writer published since this one looked: its parts are this writer's alone, named by none
             _unlink_all(base, written)
@@ -6251,7 +6281,7 @@ def rebuild_round(
     deleted = 0
     # the fulls' own files only: the old delta files are handed back, deleted by the owner once every copy is past them
     # (decision 54)
-    for file in deletable_full_files(base, pinned=pinned):
+    for file in deletable_full_files(base, pinned=pinned, term=term, holding=holding):
         try:
             (base / file).unlink(missing_ok=True)
         except OSError as error:  # NOSILENT: logged; the file is listed again by the next round
@@ -6980,6 +7010,7 @@ def recovery_round(
     below: int | None,
     open_files: tuple[str, ...],
     pinned: tuple[str, ...] | None = (),
+    holding: int | None = None,
     *,
     share_step: Callable[[Path, Folding, str, str, Mapping[str | None, int] | None], list[_Share]] | None = None,
 ) -> tuple[Any, ...]:
@@ -7022,6 +7053,9 @@ def recovery_round(
     :param pinned: the full manifests live copies read now (``CopyPositions.pinned_fulls``), read by the owner before
         this round: every file one names is kept; None (the beats could not be read) deletes no file of the fulls
     :ptype pinned: tuple[str, ...] | None
+    :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
+        later holding claimed the volume; None fences by term alone, as before
+    :ptype holding: int | None
     :param share_step: shares the recovery delta among the states from each part's size (``root, table, file, token,
         sizes``); None, as every caller in this package passes, is the recovery's own sharing. It exists so a test can
         see the sizes the sharing receives without reaching a private: the recovery neither returns nor logs them
@@ -7074,7 +7108,7 @@ def recovery_round(
         folded_below=below, open_files=open_files
     )
     try:
-        published = publish_full_manifest(base, term=term, tables=tables_now)
+        published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
     except StaleTermError:
         _unlink_all(base, written)
         stale = current_full_manifest(base)
@@ -7083,7 +7117,7 @@ def recovery_round(
     # the fulls' own files only: kept (decision 51) no delta file goes; deleting, the leftovers it covers and its own
     # delta are handed back, deleted by the owner once every copy is past them (decision 54)
     covered = tuple(sorted({*doomable, file})) if retention == "delete" else ()
-    for doomed in deletable_full_files(base, pinned=pinned):
+    for doomed in deletable_full_files(base, pinned=pinned, term=term, holding=holding):
         try:
             (base / doomed).unlink(missing_ok=True)
         except OSError as error:  # NOSILENT: logged; a later round lists it again
@@ -7265,6 +7299,7 @@ def quiet_round(
     pinned: tuple[str, ...] | None = (),
     outside: tuple[tuple[tuple[Any, ...], tuple[str, ...]], ...] = (),
     asked: tuple[str, ...] = (),
+    holding: int | None = None,
 ) -> QuietRound:
     """the writer's quiet pass over the current full, in a worker process (:meth:`DeltaFolds._advance_quiet`): each
     judged table the log vouches unchanged since its oldest version, and not open, moved to the log's head; one
@@ -7299,6 +7334,9 @@ def quiet_round(
     :param asked: the judged tables a copy asked for since the last pass (:meth:`DeltaFolds.full_owed`): walked from
         their full's floor, not its version (:func:`_walk_from`)
     :ptype asked: tuple[str, ...]
+    :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
+        later holding claimed the volume; None fences by term alone, as before
+    :ptype holding: int | None
     :return: the pass's outcome and what it found
     :rtype: QuietRound
     """
@@ -7345,13 +7383,13 @@ def quiet_round(
     if not moved:
         return QuietRound("quiet", current.name, (), tuple(aged), (), tuple(renewed), tuple(past))
     try:
-        published = publish_full_manifest(base, term=term, tables=tables_now)
+        published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
     except StaleTermError:
         later = current_full_manifest(base)
         return QuietRound(
             "stale", later.name if later is not None else "", (), tuple(aged), (), tuple(renewed), tuple(past)
         )
-    for doomed in deletable_full_files(base, pinned=pinned):
+    for doomed in deletable_full_files(base, pinned=pinned, term=term, holding=holding):
         if not doomed.startswith(f"{_FULLS_MANIFESTS}/"):
             continue  # a part stays until a fold, rebuild or recovery publishes past it
         try:
@@ -7626,6 +7664,7 @@ def fold_round(
     ranging: tuple[tuple[str, tuple[str, ...]], ...] = (),
     asked_at: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (),
     only_asked: bool = False,
+    holding: int | None = None,
     *,
     fold_step: Callable[[Path, Folding, str | None, FullPart | None, Sequence[_Share]], tuple[FullPart, str]]
     | None = None,
@@ -7685,6 +7724,9 @@ def fold_round(
     :ptype asked_at: tuple
     :param only_asked: fold the asked states alone, whatever else is due
     :ptype only_asked: bool
+    :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
+        later holding claimed the volume, at this term or past it; None fences by term alone, as before
+    :ptype holding: int | None
     :param fold_step: folds one due state into its new part (``root, table, scope, part, shares``) and says how
         (``"written"`` or ``"reused"``); None, as every caller in this package passes, is the round's own fold. It
         exists so a test can fold a state of a hand-built full whose files are not on the volume, and see what the
@@ -7854,10 +7896,10 @@ def fold_round(
                 open_files={*outside_of.get(name, ()), *(share[2] for share in unfolded if share[0] == name)},
             )
     try:
-        published = publish_full_manifest(base, term=term, tables=tables_now)
+        published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
     except StaleTermError:
-        # another writer published a later term since this round read the current full: its parts are orphans
-        # the current writer's next round deletes
+        # another writer published a later term, or a later holding claimed the volume (StaleHoldingError), since
+        # this round read the current full: its parts are orphans the current writer's next round deletes
         return answer("stale", current.name)
     shares = unfolded
     left = {share[2] for share in shares}
@@ -7865,7 +7907,7 @@ def fold_round(
     kept_reused = set(reused) | set(named_parts) if deletes else set()
     # only the fulls' own old manifests and parts go here: a delta file never (kept, decision 51; deleting, the owner
     # deletes each covered one once every copy is past it, reading the copies' beats right before, decision 54)
-    listed = deletable_full_files(base, pinned=pinned)
+    listed = deletable_full_files(base, pinned=pinned, term=term, holding=holding)
     deleted: set[str] = set()
     for file in listed:
         try:

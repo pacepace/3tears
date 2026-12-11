@@ -491,6 +491,8 @@ class HeldLease:
         """
         loop = asyncio.get_running_loop()
         self._handle = handle
+        # the revision the entry got when this holding began, kept as renewals move the handle's on (holding)
+        self._holding = handle.revision
         self._retake = retake
         self._name = name
         self._renew_failure_level = renew_failure_level
@@ -514,6 +516,19 @@ class HeldLease:
         if holds is not None:
             holds.started()
             self._renewal.add_done_callback(lambda _task: holds.finished())
+
+    @property
+    def holding(self) -> int:
+        """this holding's number: the KV revision the lease's entry got when it was taken. Renewals keep it. Every
+        later holding's number is above it, by this pod or another, since a KV revision is the bucket's stream
+        sequence, raised by every write to the bucket: a fencing number that needs no clock (decision 61 of the pod
+        delta files' design: a writer's rounds of an older holding are refused their publish). If the bucket is ever
+        recreated, its sequence starts again.
+
+        :return: the number
+        :rtype: int
+        """
+        return self._holding
 
     @property
     def held(self) -> bool:

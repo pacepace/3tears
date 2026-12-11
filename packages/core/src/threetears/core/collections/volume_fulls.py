@@ -170,10 +170,13 @@ __all__ = [
     "FullTable",
     "START_PLAN_ORDER",
     "StagedFull",
+    "StaleHoldingError",
     "StaleTermError",
     "StatesNotSplitError",
     "VolumeFulls",
     "acurrent_full_manifest",
+    "claim_holding",
+    "claimed_holding",
     "current_full_manifest",
     "deletable_full_files",
     "fingerprint_columns",
@@ -253,6 +256,9 @@ _FORMAT: Final = 1
 #: full plus what was added", section E): a pieces-2 part has no whole file, so a reader of format 1 alone (0.96.5,
 #: 0.96.6) would misread it; it refuses this number instead. Every other number is refused
 _FORMAT_PIECES: Final = 2
+#: the newest writer holding's claim (decision 61), one small file under :data:`_FULLS`, read by name: no listing of
+#: the manifests or parts lists it, so no clean-up deletes it
+_HOLDING: Final = "holding.json"
 #: a part's suffix: the delta files' own, so a delta named as a part reads the same way
 _SUFFIX: Final = ".arrow"
 #: the suffix of a file being written, before its rename; never a name a manifest holds
@@ -309,6 +315,13 @@ _ZONED_TEXT: Final = r"(Z|[+-]\d\d(:?\d\d)?)$"
 class StaleTermError(RuntimeError):
     """a writer would publish a full under a term older than the current manifest's: another writer took the lease
     since, so this one's full is refused before it is written (readers would ignore it anyway)."""
+
+
+class StaleHoldingError(StaleTermError):
+    """a writer would publish a full from a holding of the write lease older than the one claimed on the volume
+    (:func:`claim_holding`, decision 61): a later holding began since, maybe at the same term, so this one's full is
+    refused before it is written. A :class:`StaleTermError`, so every round's existing stale path takes it: its files
+    are kept for the next round, and the parts it wrote are left for the newest holding's clean-up."""
 
 
 def fingerprint_kinds(types: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -1050,12 +1063,15 @@ class FullManifest:
     :ivar previous: the name of the manifest that was current when this one was published (kept beside it, since a
         reader may still be loading it); None for the first
     :ivar tables: each table's entry
+    :ivar holding: the writer's holding of the write lease that published it (decision 61); None for a manifest a
+        writer that passed no holding published, which reads as every manifest did before
     """
 
     term: int
     seq: int
     previous: str | None
     tables: Mapping[str, FullTable]
+    holding: int | None = None
 
     @property
     def name(self) -> str:
@@ -1088,6 +1104,10 @@ class FullManifest:
             "previous": self.previous,
             "tables": {name: entry.encode() for name, entry in sorted(self.tables.items())},
         }
+        if self.holding is not None:
+            # written only when known, so a manifest with none encodes byte for byte as before; an older reader
+            # ignores the key (decode reads its fields by name)
+            body["holding"] = self.holding
         return json.dumps(body, sort_keys=True).encode()
 
     @classmethod
@@ -1101,11 +1121,13 @@ class FullManifest:
         if body.get("format") not in (_FORMAT, _FORMAT_PIECES):
             raise ValueError(f"a full manifest of format {body.get('format')!r}, not {_FORMAT} or {_FORMAT_PIECES}")
         previous = body.get("previous")
+        holding = body.get("holding")
         manifest = cls(
             term=int(body["term"]),
             seq=int(body["seq"]),
             previous=None if previous is None else str(previous),
             tables={str(name): FullTable.decode(entry) for name, entry in body["tables"].items()},
+            holding=None if holding is None else int(holding),
         )
         pieced = any(part.layout == PIECES_2_LAYOUT for entry in manifest.tables.values() for part in entry.parts)
         if pieced and body["format"] != _FORMAT_PIECES:
@@ -1867,7 +1889,70 @@ async def acurrent_full_manifest(root: Path) -> FullManifest | None:
     return await asyncio.to_thread(current_full_manifest, root)
 
 
-def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTable]) -> FullManifest:
+def claimed_holding(root: Path) -> tuple[int, int] | None:
+    """the newest writer holding's claim on the volume (decision 61, :func:`claim_holding`), as ``(term, holding)``:
+    one small file read by name. Blocking: run it on a thread.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :return: the claim; None when no writer that passes a holding has claimed the volume
+    :rtype: tuple[int, int] | None
+    :raises OSError: when the volume fails the read with anything but "not there"
+    :raises ValueError: when the file is not a claim
+    """
+    try:
+        raw: bytes | None = (root / _FULLS / _HOLDING).read_bytes()
+    except FileNotFoundError:  # NOSILENT: no writer passing a holding has claimed the volume: nothing is fenced by one
+        raw = None
+    body = json.loads(raw) if raw is not None else None
+    return None if body is None else (int(body["term"]), int(body["holding"]))
+
+
+def claim_holding(root: Path, *, term: int, holding: int) -> tuple[int, int]:
+    """claim the volume for a holding of the write lease (decision 61): from now on a publish or a clean-up of an
+    older ``(term, holding)`` is refused (:func:`publish_full_manifest`, :func:`deletable_full_files`). Written only
+    when above the claim on the volume, under a temporary name, flushed and renamed over it. Call it at the holding's
+    start, before its first round. Blocking: run it on a thread.
+
+    Why a file and not the lease alone: a round runs in a worker process and may go on after its pod let go of the
+    lease (the quiet fold before letting go); the volume is what both pods' rounds share. Only a holder of the lease
+    calls this, and holdings follow one another, so no two claims race.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param term: the writer's term at its start (the write's version)
+    :ptype term: int
+    :param holding: the holding's number: the write lease's KV revision when the holding began (``HeldLease.holding``)
+    :ptype holding: int
+    :return: the claim on the volume after this call: this one, or a later one already there
+    :rtype: tuple[int, int]
+    :raises OSError: when the volume fails the read or the write
+    """
+    mine = (term, holding)
+    claimed = claimed_holding(root)
+    if claimed is None or mine > claimed:
+        final = root / _FULLS / _HOLDING
+        final.parent.mkdir(parents=True, exist_ok=True)
+        partial = final.parent / f".{_HOLDING}.{uuid.uuid7().hex}{_PARTIAL_SUFFIX}"
+        raw = json.dumps({"term": term, "holding": holding}, sort_keys=True).encode()
+        replaced = False
+        try:
+            with partial.open("wb") as sink:
+                sink.write(raw)
+                sink.flush()
+                os.fsync(sink.fileno())
+            os.replace(partial, final)
+            replaced = True
+        finally:
+            if not replaced:
+                partial.unlink(missing_ok=True)
+        _fsync_directory(final.parent)
+    return mine if claimed is None or mine > claimed else claimed
+
+
+def publish_full_manifest(
+    root: Path, *, term: int, tables: Mapping[str, FullTable], holding: int | None = None
+) -> FullManifest:
     """publish a full: a manifest of ``tables`` at ``term``, the next sequence in it, naming the current manifest as
     its previous; written under a temporary name, flushed, renamed into place. Blocking: run it on a thread.
 
@@ -1880,9 +1965,14 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
     :ptype term: int
     :param tables: every table the full holds, each with every part (those it keeps of the previous full, and new ones)
     :ptype tables: Mapping[str, FullTable]
+    :param holding: the writer's holding of the write lease (decision 61, :func:`claim_holding`), recorded in the
+        manifest; None publishes unfenced by holding, as every writer did before (the expand step)
+    :ptype holding: int | None
     :return: the manifest published
     :rtype: FullManifest
     :raises StaleTermError: when the current manifest's term is higher: another writer took the lease since
+    :raises StaleHoldingError: when a later holding claimed the volume (:func:`claimed_holding` above ``(term,
+        holding)``): it may hold this very term, and its parts not yet published are named by no manifest
     :raises FileExistsError: when the name is taken (two writers of one term: the lease was not held)
     """
     if term < 0:
@@ -1895,8 +1985,22 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
         raise StaleTermError(
             f"the current full is of term {listed[-1][0]}, above this writer's {term}: another writer took the lease"
         )
+    if holding is not None:
+        # Why (decision 61): the term is the write's version, so two holdings with no write between share it. In a
+        # cobalt dev replay both reports pods folded at term 5557 after letting go, each publishing in turn over the
+        # other's full: the later one named parts the earlier one's clean-up had deleted. One read by name, right
+        # before the write: a holding that claims between this read and the rename below is not seen, a window of one
+        # rename against the replay's 40 s between the two publishes
+        claimed = claimed_holding(root)
+        if claimed is not None and claimed > (term, holding):
+            raise StaleHoldingError(
+                f"the volume is claimed by holding {claimed[1]} at term {claimed[0]}, past this writer's holding "
+                f"{holding} at term {term}: a later holding of the write lease began"
+            )
     seq = max((s for t, s, _ in listed if t == term), default=0) + 1
-    manifest = FullManifest(term=term, seq=seq, previous=listed[-1][2] if listed else None, tables=dict(tables))
+    manifest = FullManifest(
+        term=term, seq=seq, previous=listed[-1][2] if listed else None, tables=dict(tables), holding=holding
+    )
     for file in manifest.files():
         _relative_file(file)
     raw = manifest.encode()
@@ -1916,7 +2020,12 @@ def publish_full_manifest(root: Path, *, term: int, tables: Mapping[str, FullTab
 
 
 def deletable_full_files(
-    root: Path, *, covered_deltas: Collection[str] = (), pinned: Collection[str] | None = ()
+    root: Path,
+    *,
+    covered_deltas: Collection[str] = (),
+    pinned: Collection[str] | None = (),
+    term: int | None = None,
+    holding: int | None = None,
 ) -> list[str]:
     """the files of the fulls the writer may delete: every manifest but the current one, its previous and each one a
     live copy is reading (``pinned``), every part none of them names, every temporary file left by a write that died,
@@ -1944,21 +2053,48 @@ def deletable_full_files(
     :param pinned: the manifests live copies read now, kept with every file each names; None when they could not be
         read, which lists nothing
     :ptype pinned: Collection[str] | None
+    :param term: the caller's term, with ``holding``
+    :ptype term: int | None
+    :param holding: the caller's holding of the write lease (decision 61): when a later ``(term, holding)`` claimed the
+        volume (:func:`claimed_holding`), nothing is listed, since a part no manifest names yet may be that holding's,
+        written and not yet published. None (or no ``term``) lists as before (the expand step)
+    :ptype holding: int | None
     :return: the files, relative to ``root``; none when the volume fails a lookup (when in doubt, keep)
     :rtype: list[str]
     """
-    if pinned is None:
-        return []
-    try:
-        return _deletable_full_files(root, covered_deltas, pinned)
-    except OSError as error:
-        # NOSILENT: logged; nothing is listed this round (when in doubt, keep), and the next round lists again. Why
-        # not raised: every caller lists after its own publish, and a round failed past its publish is tried whole
-        log.warning(
-            "the fulls' files to delete could not be listed: the volume failed a lookup, so none is deleted this round",
-            extra={"extra_data": {"root": str(root), "error": repr(error)}},
-        )
-        return []
+    listed: list[str] = []
+    if pinned is not None:
+        try:
+            # Why (decision 61): in a cobalt dev replay one pod's clean-up after its publish (496 files deleted) took
+            # the parts the other pod's round, at the same term, had written and not yet published; that pod then
+            # published them, so every later full named a part no longer on the volume
+            outheld = _outheld(root, term, holding)
+            listed = [] if outheld else _deletable_full_files(root, covered_deltas, pinned)
+            if outheld:
+                log.info(
+                    "an older writer holding's clean-up deletes nothing: a later holding claimed the volume",
+                    extra={"extra_data": {"root": str(root), "term": term, "holding": holding}},
+                )
+        except OSError as error:
+            # NOSILENT: logged; nothing is listed this round (when in doubt, keep), and the next round lists again.
+            # Why not raised: every caller lists after its own publish, and a round failed past its publish is tried
+            # whole
+            log.warning(
+                "the fulls' files to delete could not be listed: the volume failed a lookup, so none is deleted this "
+                "round",
+                extra={"extra_data": {"root": str(root), "error": repr(error)}},
+            )
+    return listed
+
+
+def _outheld(root: Path, term: int | None, holding: int | None) -> bool:
+    """whether a later writer holding than ``(term, holding)`` claimed the volume (decision 61); False when either is
+    None (a caller that passes no holding is fenced by term alone, as before).
+
+    :raises OSError: when the volume fails the claim's read
+    """
+    claimed = claimed_holding(root) if term is not None and holding is not None else None
+    return claimed is not None and term is not None and holding is not None and claimed > (term, holding)
 
 
 def _deletable_full_files(root: Path, covered_deltas: Collection[str], pinned: Collection[str]) -> list[str]:

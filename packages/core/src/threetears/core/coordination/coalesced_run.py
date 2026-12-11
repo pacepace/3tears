@@ -86,6 +86,19 @@ class CoalescedRun:
         self._ttl = ttl
         self._renew_every = renew_every
         self._requested_key = lease.stored_key(f"{key}{_REQUESTED_SUFFIX}")
+        #: the run in progress's holding of the lease (:attr:`HeldLease.holding`); None outside a run
+        self._holding: int | None = None
+
+    @property
+    def holding(self) -> int | None:
+        """the holding of the lease the run in progress runs under (:attr:`HeldLease.holding`): a number every later
+        holding's is above, whichever replica takes it. A run that fences what it writes by holding reads it here (a
+        writer's ``DeltaFolds.start(holding=)``, decision 61 of the pod delta files' design).
+
+        :return: the number; None outside a run
+        :rtype: int | None
+        """
+        return self._holding
 
     async def request(self) -> None:
         """record that a run is wanted; whichever replica drains next runs it.
@@ -189,6 +202,8 @@ class CoalescedRun:
         async def once() -> Any:
             return await self._run()
 
+        # set before the run starts, so the run reads its own holding from its first step
+        self._holding = held.holding
         work: asyncio.Task[Any] = asyncio.create_task(once(), name=f"coalesced-run:{self._key}")
         lost = asyncio.create_task(held.until_lost(), name=f"coalesced-run-lease:{self._key}")
         finished = False
@@ -205,6 +220,7 @@ class CoalescedRun:
                 # to be done, and a cancellation arriving later must not skip this
                 ending += [asyncio.create_task(self.request(), name=f"coalesced-run-ask-again:{self._key}"), work]
             interrupted = await _until_ended(ending)
+            self._holding = None
             if stopped:
                 log.warning(
                     "a run was stopped before it finished; stopped it and asked again",
