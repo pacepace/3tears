@@ -390,3 +390,13 @@ the lower bound; a second share with unresolved claims left out is the upper bou
 is read apart from grounding. (4) The step is still lost, under a loss of its own, when a cell's unresolved claims exceed
 the larger of 10% of its asserted specific claims or 2 claims, so a broken grader stays visible. (5) Built on its own
 evals branch after `.13`, shipped to Discodon as `.14`.
+
+**2026-12-11 (claims citation format, relayed by Discodon).** On fixing the cause behind unresolved ground citations,
+the owner approved ("Yes that's a much better approach"): (1) cite by id, not by quote: evidence is rendered with each
+passage's sentences or table rows numbered, a citation names ids, and code extracts the text, so a quote that is not in
+the passage cannot occur; (2) the check that a value stands in the cited text is normalized deterministically in code
+(casefold, whitespace, quote and dash characters, numbers against number words); (3) a citation may span a short run of
+adjacent ids, so a subject named in one sentence and its value in the next can be cited together. No classifier or
+second model judges whether a claim is present: code checks the structure of LLM output, never its prose (ruling
+2026-09-22). The unresolved path of the ruling above stays as the backstop, and the stored failure texts and replies
+are how the fix is confirmed.
