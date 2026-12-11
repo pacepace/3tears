@@ -79,3 +79,22 @@ structured search, not a document) stay free-standing 3tears documents; the same
    than the shown render being canonical.
 3. Sequencing: Discodon's host work first; 3tears accepts the map in a follow-up after `.14`; the eval join waits on
    #3727.
+
+## Draft shape of the host's map (for the follow-up after `.14`; not in `.14`)
+
+Optional, on a host-supplied evidence document X:
+
+```json
+"source": {
+  "document": "doc_<sha256 hex of Y's exact UTF-8>",
+  "pieces": [
+    {"at": [0, 412], "from": [1180, 1592], "decoder": "identity"},
+    {"at": [412, 427], "joiner": "excerpt-gap@1"},
+    {"at": [427, 803], "from": [4410, 4801], "decoder": "json_string"}
+  ]
+}
+```
+
+Positions are code points; `at` ranges are in order and cover X exactly; `from` is into Y. A `joiner` piece names a
+versioned rule whose literal text must equal X at `at`. 3tears checks without Y: the pieces cover X in order, and every
+joiner's literal matches. Whoever holds Y checks the rest: each `from` span, through its decoder, equals X at `at`.
