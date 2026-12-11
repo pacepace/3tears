@@ -658,6 +658,41 @@ async def _stored(text: str) -> tuple[FakeNatsClient, Callable[[], Awaitable[str
     return bus, compute
 
 
+class TestTheHeldAnswerIsLookedForOffTheLoop:
+    """whether this replica's L1 holds the answer is read on a worker thread, a hit and a miss alike: read on the
+    loop, the default-view prewarm's look into L1 held cobalt dev's event loop 19 times over two pods (2026-12-11)."""
+
+    @pytest.fixture
+    def looked(self, monkeypatch: pytest.MonkeyPatch) -> list[int]:
+        """the thread each read of an answer row from L1 ran on."""
+        threads: list[int] = []
+        select = SQLiteBackend.select_by_id
+
+        def recording(self: SQLiteBackend, table: str, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+            if table == "kept_answers":
+                threads.append(threading.get_ident())
+            return select(self, table, *args, **kwargs)
+
+        monkeypatch.setattr(SQLiteBackend, "select_by_id", recording)
+        return threads
+
+    async def test_a_held_answer_is_read_on_a_worker_thread(self, looked: list[int]) -> None:
+        answers = _l1_replica(FakeNatsClient())
+        assert (await answers.answer_with_outcome("v1", "q", _text, order=1)).outcome is AnswerOutcome.COMPUTED
+        looked.clear()
+        given = await answers.answer_with_outcome("v1", "q", _text, order=1)
+        assert given.outcome is AnswerOutcome.READ and gzip.decompress(given.body) == b'{"rows": [1, 2, 3]}'
+        assert looked, "the held answer was not read from L1"
+        assert threading.get_ident() not in looked, "the held answer was read from L1 on the event loop"
+
+    async def test_an_answer_not_held_is_looked_for_on_a_worker_thread(self, looked: list[int]) -> None:
+        answers = _l1_replica(FakeNatsClient())
+        given = await answers.answer_with_outcome("v1", "q", _text, order=1)
+        assert given.outcome is AnswerOutcome.COMPUTED
+        assert looked, "L1 was not asked for the answer"
+        assert threading.get_ident() not in looked, "L1 was asked for the answer on the event loop"
+
+
 class TestALargeAnswerReadFromL2IsDecodedAndKeptOffTheLoop:
     """reading a large answer a peer stored decodes its row and writes it into this replica's L1 on worker threads:
     on the loop the two held it 4 ms for 12.5 MB on a laptop, and four to five times that on a CI runner (2026-11-07).
