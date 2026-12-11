@@ -82,19 +82,32 @@ structured search, not a document) stay free-standing 3tears documents; the same
 
 ## Draft shape of the host's map (for the follow-up after `.14`; not in `.14`)
 
-Optional, on a host-supplied evidence document X:
+Optional, on a host-supplied evidence document X (revised with Discodon's critique of its excerpt builder and
+MusicBrainz renderer):
 
 ```json
 "source": {
-  "document": "doc_<sha256 hex of Y's exact UTF-8>",
+  "document": "doc_<sha256 of the default source's exact UTF-8>",
   "pieces": [
-    {"at": [0, 412], "from": [1180, 1592], "decoder": "identity"},
-    {"at": [412, 427], "joiner": "excerpt-gap@1"},
-    {"at": [427, 803], "from": [4410, 4801], "decoder": "json_string"}
+    {"at": [0, 31],    "literal": "Found 12 result(s) (40 in all)\n"},
+    {"at": [31, 58],   "from": [1180, 1207], "decoder": "json_string@1"},
+    {"at": [58, 65],   "literal": " score "},
+    {"at": [65, 67],   "from": [1240, 1242], "decoder": "json_literal@1"},
+    {"at": [67, 70],   "rule": "excerpt-gap@1"},
+    {"at": [70, 402],  "from": [88, 420], "decoder": "identity@1", "document": "doc_<sha256 of a second page>"}
   ]
 }
 ```
 
-Positions are code points; `at` ranges are in order and cover X exactly; `from` is into Y. A `joiner` piece names a
-versioned rule whose literal text must equal X at `at`. 3tears checks without Y: the pieces cover X in order, and every
-joiner's literal matches. Whoever holds Y checks the rest: each `from` span, through its decoder, equals X at `at`.
+- Positions are code points. The `at` ranges are in order and cover X exactly; any kind of piece may start or end X.
+- A **span** piece reads `from` in its `document` (the top-level one by default, so a render built from several raw
+  responses names each) through a versioned decoder: `identity@1` (plain text); `json_string@1` (a JSON string's
+  content without its quotes, a partial span allowed if it splits no escape; positions count escapes, Hearsay's
+  `Passage.json_string` convention); `json_literal@1` (a JSON number, `true`, `false` or `null`, read as the raw token
+  as written; where a renderer prints a number differently, that piece is a literal).
+- A **literal** piece is host-written text, inline: template words and computed values ("Found 12 result(s)", "?" for
+  a missing date). It reaches no source: a claim citing it is grounded on the host's own words, which is what the
+  candidate read.
+- A **rule** piece names a versioned joiner whose text is fixed (`excerpt-gap@1`): a named special case of a literal.
+- 3tears checks without the sources: the pieces cover X in order, and every literal and rule text equals X at `at`.
+  Whoever holds a source checks each span through its decoder.
