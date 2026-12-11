@@ -170,8 +170,11 @@ async def record_failed(
     error: BaseException | str,
     prefix: str,
 ) -> FailedCut:
-    """record that the cut's own build failed: run under the cut's claim, by whoever ran the build (a set's pass for
-    the cut's work in it; the caller for a full it writes after the pass), before the claim is let go.
+    """record that the cut's own build failed: run under the cut's claim, by whoever ran the build, before the claim
+    is let go. The record alone: the set's value does not name the cut here. A caller (a full it writes after the
+    set's pass) calls ``cut_updates.record_cut_failed``, which names the cut in its set's value first and then calls
+    this; a record written here alone, into a set whose value is marked whole, makes ``cut_updates.failed_names``
+    wrong for that cut (``Every failed cut named, one read a set`` in :mod:`~threetears.core.collections.cut_updates`).
 
     Create-only; found, the record is replaced by compare-and-set at its revision only when this one supersedes it
     (:meth:`FailedCut.supersedes`: another code, or a newer version). Two replicas failing the same cut at the same
