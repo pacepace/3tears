@@ -432,7 +432,8 @@ def keyed_rows(
     :ptype casts: Mapping[str, str]
     :param runs: the run lists the table's per-run parts carry in their footers, by part name, decoded with the
         version's mapping (``shared_arrow.TableParts.runs``): given, a per-run scope's parts are chosen by them
-        (:func:`_wanted`), never by the range in their names; None chooses by name ranges
+        (:func:`_wanted`), a part carrying none by the range in its name (every range holding the run); None chooses
+        by name ranges, one tier a run
     :ptype runs: Mapping[str, pa.Table] | None
     :param by_hash_unordered: a part asked that does not say it is in key order is probed whole by one hash
         (``arrow_keys.rows_found_by_hash``), that part alone, and counted (:attr:`KeyedCounts.unordered`, its rows in
@@ -661,8 +662,9 @@ def _wanted(
     :param runs: the per-run parts' run lists by part name (:func:`keyed_rows`); given, a scope cut by run names
         every per-run part of the scope (``copy_parts.tier_scope``: its name ranged or not) whose run list holds the
         asked run, a key searched in each (one run may lie in two parts, ``design-copy-writes-only-what-changed.md``
-        2.2), and a part carrying no list (written before the lists) for every asked key of its scope; without the run
-        column asked, every per-run part of the scope
+        2.2), and a part carrying no list for every asked key whose run lies inside the run range its name carries
+        (:func:`_held_by_part`; every asked key of its scope when its name carries none); without the run column
+        asked, every per-run part of the scope
     :ptype runs: Mapping[str, pa.Table] | None
     :raises MisshapenTableError: for an index (a locator, a packs index) naming a part the table does not hold
     """
@@ -684,19 +686,7 @@ def _wanted(
                 continue
             asked_runs = pc.cast(named.column(rule.run_column).take(pa.array(picked, pa.int64())), pa.int64())
             for part in own:
-                held_runs = runs.get(part)
-                mine = (
-                    picked
-                    if held_runs is None
-                    else picked[
-                        np.asarray(
-                            pc.is_in(asked_runs, value_set=held_runs.column("run").combine_chunks()).to_numpy(
-                                zero_copy_only=False
-                            ),
-                            dtype=bool,
-                        )
-                    ]
-                )
+                mine = picked[_held_by_part(asked_runs, runs.get(part), part)]
                 if len(mine):
                     wanted[part] = searched[mine]
             continue
@@ -723,6 +713,40 @@ def _wanted(
         for index in np.unique(tier[inside]):
             wanted[tier_names[int(index)]] = searched[picked[inside & (tier == index)]]
     return wanted, unheld
+
+
+def _held_by_part(asked_runs: pa.Array, held_runs: pa.Table | None, part: str) -> np.ndarray:
+    """which asked runs (one a key) a per-run part may hold, as a mask: those its run list names; with no list, those
+    inside the run range its own name carries (``copy_parts.tier_of``); with no list and no range in its name (a
+    marked name of a long scope, ``copy_parts.tier_part``), every one.
+
+    **Why the name's range for a part with no list** (dev replay, two pods, 2026-12-11). The list-less case was kept
+    for parts written before the lists, read as their state's, as the copy was to write a list on every part it
+    writes; it does not yet (``shared_copy`` writes none, only the writer's fold does), so every copy-written part of a
+    per-run table is list-less and was searched for every asked key of its state. For one 34,001-key forecast update
+    the copy stage's held read searched 117 parts, then 901 parts later in the same replay (rows probed 0.45M -> 2.76M, stage
+    0.55 -> 3.8 s, about 4.2 ms a part searched), bounded only by the tier limit (24 tiers a state x 51 states), all of
+    it ``lsf_projections`` (a level-0 part a state a change), while a new run's 15,986 keys all miss in every older
+    tier. A key's run is in its key, so the part's name range prunes it.
+
+    **Why it is safe.** Every name a per-run part is given covers its rows' runs: the copy names a new part by its
+    rows' lowest and highest run and widens a held part's name to every run it places into it
+    (``shared_copy._placed_run_parts``), names a merge by its inputs' joint range, and the writer names a piece by its
+    rows' runs or its held range widened by the runs joining it (``full_pieces._rewritten``, ``_new``). ``_misfit``
+    checks only a part's first row's run against its range (its lowest run only where the run follows the scope in the
+    key), so it is a spot check of the name, never a proof that every row lies inside it. Ranges may overlap (pieces chosen by list
+    may share runs), so each part whose range holds the run is searched, never one picked by its first run: a key in
+    two ranges is searched in both."""
+    if held_runs is not None:
+        inside = pc.is_in(asked_runs, value_set=held_runs.column("run").combine_chunks())
+    else:
+        tier = tier_of(part)
+        inside = (
+            pa.array(np.ones(len(asked_runs), dtype=bool))
+            if tier is None
+            else pc.and_(pc.greater_equal(asked_runs, tier[2]), pc.less_equal(asked_runs, tier[3]))
+        )
+    return np.asarray(pc.fill_null(inside, False).to_numpy(zero_copy_only=False), dtype=bool)
 
 
 def _per_run_parts(parts: Mapping[str, Path]) -> dict[str, list[str]]:

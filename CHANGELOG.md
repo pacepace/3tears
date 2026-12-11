@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a keyed read prunes a per-run part with no run list by the run range in its name
+
+**Fixed** (dev replay, two pods: for the same 34,001-key forecast update the copy stage's held read searched 117 parts,
+then 901 later in the same replay, rows probed 0.45M -> 2.76M and the stage 0.55 -> 3.8 s, about 4.2 ms a part
+searched, all of it `lsf_projections`' level-0 parts, one a state a change). The copy writes no run list on its
+per-run parts yet, and the keyed read (`keyed_parts.keyed_rows`, so `mapped_keyed_rows` and `CopyQueries.lookup`)
+searched a part with no list for every asked key of its state, bounded only by the tier limit (24 tiers a state x 51
+states), though a new run's keys miss in every older tier. Such a part is now searched only for the keys whose run
+lies inside the run range its own name carries, each such part (ranges may overlap), never one picked by first run; a
+part whose name carries no range is still searched for every key of its state, and a part with a run list is chosen
+by its list as before. A run newer than every range searches no part. At 51 states x 20 tiers: a new run's keys map 0
+parts (1,020 before), one held run's keys 51 (1,020). Identical rows. **Consumers:** nothing to change.
+
 ### core: a writer's start is answered as soon as its own part is done
 
 **Fixed** (dev replay, two pods: a start took 28.3 s, against 1.0 to 2.3 s usually, because the pod's own let-go round
