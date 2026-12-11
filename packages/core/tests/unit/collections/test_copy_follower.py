@@ -3862,6 +3862,33 @@ async def test_keys_heard_and_not_applied_are_reported_as_held_bytes_and_let_go_
     assert line.extra_data["pending"] == {}  # type: ignore[attr-defined]
 
 
+async def test_a_pass_line_splits_its_steps_before_the_stage_and_its_stage_by_source(
+    world: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if the pass's line loses the seconds of each step before its stage (the generations read, the stamp, the
+    take of held files, the heard scopes, the deferral, the cleared prefixes, the take) or what its stage read by
+    source. Why: on the dev replay a forecast update's pass spent 1.25-1.52 s before its stage and 1.3-2.4 s staging
+    whatever its size, and its line said one total of each. Three changed keys of a table on no delta files: read from
+    L3 by key, three keys and three rows; nothing from files, nothing as it is."""
+    l3, log, _lock, _backend, follower = world
+    await _warmed(world, 10)
+    l3.put([("VA", 1, 5), ("VA", 2, 6), ("VA", 700, 7)])
+    log.commit([("VA", 1), ("VA", 2), ("VA", 700)])
+    with caplog.at_level(logging.INFO, logger=copy_follower.__name__):
+        assert await follower.catch_up()
+    [line] = [record for record in caplog.records if record.getMessage() == "copy follower pass applied"]
+    said = line.extra_data  # type: ignore[attr-defined]
+    before = said["before_stage"]
+    steps = ("generations", "settled", "take_held_files", "heard_scopes", "deferred_scopes", "cleared_prefixes", "take")
+    assert all(0 <= before[step] <= said["seconds"]["before_stage"] + 0.001 for step in steps), before
+    assert (before["held_files_read"], before["held_file_keys"], before["cleared_prefix_keys"]) == (0, 0, 0)
+    sources = said["stage_sources"]
+    assert (sources["keyed_read"]["keys"], sources["keyed_read"]["rows"]) == (3, 3)
+    assert 0 <= sources["keyed_read"]["seconds"] <= said["seconds"]["stage"] + 0.001
+    assert sources["merged_from_files"] == {"rows": 0, "seconds": 0.0}
+    assert sources["delta_as_is"] == {"files": 0, "rows": 0, "seconds": 0.0}
+
+
 async def test_keys_parked_behind_a_write_are_reported_parked_and_put_back_and_the_pass_says_so_at_info(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -1349,6 +1349,11 @@ class _Outcome:
     held_bytes: int = 0
     #: the held parts whose rows this job's changes read (:attr:`_Result.read`)
     read: int = 0
+    #: the job's own steps, in order: (step, seconds, parts written), said on the change's line ("copy applied a
+    #: change"). Why: on the dev replay a forecast update's apply took 3.9-4.3 s whether its change was 34k or 72k rows,
+    #: and the line said one worker total, so the change's own pages, the settle hooks and their derived pages could
+    #: not be told apart
+    steps: tuple[tuple[str, float, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -6889,6 +6894,9 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         files = view.files
         # the change's own rows its hooks would let go at once, never written (a reload's publish settles whole)
         leave_out = plan.hooks if isinstance(plan.hooks, LeaveOutHooks) and not plan.reloads else None
+        # function-local: the job's steps, (step, seconds, parts written), for the change's line
+        steps: list[tuple[str, float, int]] = []
+        step_began, step_parts = time.monotonic(), len(result.parts)
         settled, after = _apply_pages(
             tables,
             files,
@@ -6899,6 +6907,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             version=version,
             leave_out=leave_out,
         )
+        steps.append(("own_pages", time.monotonic() - step_began, len(result.parts) - step_parts))
         dropped = _dropped_rows(tables, settled, after)
         rows += sum(change.rows.num_rows for change in settled.values())
         derived_keys: tuple[tuple[str, bytes], ...] = ()
@@ -6908,6 +6917,8 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             began = time.monotonic()
             derived = _derived(plan.hooks.derive(applied)) if plan.hooks is not None else DerivedPages()
             hooked = time.monotonic()
+            steps.append(("settle_hooks", hooked - began, 0))
+            step_parts = len(result.parts)
             ahead = result.counts()  # the change's own writes, taken off the derived pages' figures
             kept = _held_units_change(plan.keeps, applied)
             _refuse_kept_by_rule(plan.keeps, derived, _let_go_by_table(tables, derived.let_go))
@@ -6937,6 +6948,7 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
             derived_keys = _derived_keys(tables, more, let_go_rows)
             # held in the result for the let-go's own publish after this one, never a part of this version
             let_go = tuple((table, result.hold(gone)) for table, gone in let_go_rows)
+            steps.append(("derived_pages", time.monotonic() - hooked, len(result.parts) - step_parts))
             # WHY (cobalt prod 2026-12-03): a whole newest-first step's apply ran ~60 s after its settle hooks returned
             # and no line timed it; this one does, beside the hooks' own seconds
             log.info(
@@ -6983,7 +6995,25 @@ def apply_job(context: JobContext, plan: ApplyPlan) -> _Outcome:
         tables=result.figures(),
         held_bytes=result.held_bytes,
         read=result.read,
+        steps=tuple(steps),
     )
+
+
+def _pages_by_kind(pages: Sequence[ChangePage]) -> dict[str, dict[str, int]]:
+    """a change's pages and their rows by kind (:data:`KEYS`, :data:`ROWS`, part files, ...), for its line: one count a
+    page, no row read.
+
+    :param pages: the change's pages
+    :ptype pages: Sequence[ChangePage]
+    :return: each kind's pages and rows, by kind
+    :rtype: dict[str, dict[str, int]]
+    """
+    kinds: dict[str, dict[str, int]] = {}
+    for page in pages:
+        kind = kinds.setdefault(page.kind, {"pages": 0, "rows": 0})
+        kind["pages"] += 1
+        kind["rows"] += page.rows.num_rows
+    return dict(sorted(kinds.items()))
 
 
 def _dropped_rows(
@@ -8217,6 +8247,8 @@ class SharedCopyBackend:
                     "rows": outcome.rows,
                     "pages": len(sent),
                     "page_rows": sum(page.rows.num_rows for page in sent),
+                    # the pages and their rows by kind (keys, rows, a full's part files, ...): what the change was made of
+                    "pages_by_kind": _pages_by_kind(sent),
                     # part files of a full put in key order as they loaded (an older writer's: 0.96.2)
                     "parts_resorted": outcome.resorted,
                     # part files of a full taken as the parts they are written as, no row converted (Pace, 2026-12-02)
@@ -8244,6 +8276,19 @@ class SharedCopyBackend:
                         "close": round(closed - let_went, 3),
                         "regrown": round(regrown - closed, 3),
                         "total": round(regrown - began, 3),
+                    },
+                    # the worker's own steps and the let-go's publish after it: seconds and parts written each
+                    "steps": {
+                        **{
+                            name: {"seconds": round(seconds, 3), "parts_written": written}
+                            for name, seconds, written in outcome.steps
+                        },
+                        "let_go": {
+                            "seconds": round(let_went - published, 3),
+                            "parts_written": 0
+                            if let_gone is None
+                            else sum(written for gone in let_gone.parts.values() for written in gone.values()),
+                        },
                     },
                 }
             },
