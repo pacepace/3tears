@@ -174,11 +174,13 @@ from threetears.core.backends.broker_generation import (
 from threetears.core.backends.protocol import LoadOutcome
 from threetears.core.cache.base import stored_instant
 from threetears.core.exceptions import (
+    ChangeRecordTooLargeError,
     CommittedEpochHeldError,
     GenerationNotCommittedError,
     GenerationUnavailableError,
 )
 from threetears.core.utils.write_ledger import process_write_ledger
+from threetears.observe.metrics import counter
 
 if TYPE_CHECKING:
     from threetears.core.collections.delta_files import DeltaKeyRows
@@ -216,6 +218,7 @@ __all__ = [
     "read_epoch_change_body",
     "read_logged_epoch_change",
     "recordable_scopes",
+    "record_too_large",
     "EVERY_STATE",
     "EVERY_STATE_NAMED",
     "complete_scopes",
@@ -356,6 +359,18 @@ _EPOCH_CHANGE_MAX_RECORD_BYTES: Final = 256 * 1024
 
 #: what a record holds beside its rows (the table, the token, the field names), kept free under the bound.
 _RECORD_OVERHEAD_BYTES: Final = 1024
+
+#: records refused for their size (:func:`record_too_large`): left past the bound after the writer's splitting, or
+#: refused by the log itself for its size, so nothing of the record is appended. Counted rather than logged and passed
+#: over, so a table whose writes are refused shows on a dashboard; what to do about one is the alerting's, configured
+#: where the metrics are
+_RECORDS_REFUSED = counter(
+    "threetears_change_log_records_refused_total",
+    description="change-log records refused for their size, by table: past the 256 KiB record bound even after "
+    "splitting (one row or key prefix alone too large, or a built record past it), or refused by the log itself for "
+    "its size (an L2-first record, stored whole); nothing of the record was appended",
+    label_names=("table",),
+)
 
 #: a delta file's name as a record holds it, ``<table>/<write id>.arrow`` under the delta files' directory
 #: (``delta_files._delta_file_name``): relative, one directory deep, so a reader never opens anything outside the
@@ -2206,7 +2221,7 @@ def changed_row_runs(table_name: str, rows: Sequence[ChangedRow]) -> list[list[C
     :ptype rows: Sequence[ChangedRow]
     :return: the runs, in order; one run when every row fits in one record
     :rtype: list[list[ChangedRow]]
-    :raises GenerationUnavailableError: when one row alone is past the bound, so no record can name it
+    :raises ChangeRecordTooLargeError: when one row alone is past the bound, so no record can name it; counted
     """
     budget = _EPOCH_CHANGE_MAX_RECORD_BYTES - _RECORD_OVERHEAD_BYTES
     runs: list[list[ChangedRow]] = []
@@ -2216,9 +2231,12 @@ def changed_row_runs(table_name: str, rows: Sequence[ChangedRow]) -> list[list[C
         # measured as the fullest form any record stores it in, so every record of the run fits
         size = len(row.model_dump_json()) + 1
         if size > budget:
-            raise GenerationUnavailableError(
+            raise record_too_large(
                 f"a changed row of {table_name!r} is {size} bytes, past the {budget}-byte record bound: no epoch "
-                f"record can name it"
+                f"record can name it",
+                table_name,
+                size,
+                budget,
             )
         if run and used + size > budget:
             runs.append(run)
@@ -2267,7 +2285,7 @@ def changed_prefix_runs(
     :return: the runs, in order; one run when every prefix fits in one record
     :rtype: list[PrefixRun]
     :raises ValueError: when ``deleted_at`` names some epochs but not one a prefix
-    :raises GenerationUnavailableError: when one prefix alone is past the bound, so no record can name it
+    :raises ChangeRecordTooLargeError: when one prefix alone is past the bound, so no record can name it; counted
     """
     if deleted_at and len(deleted_at) != len(prefixes):
         raise ValueError(f"a run's delete epochs are one a prefix: {len(deleted_at)} for {len(prefixes)} prefixes")
@@ -2284,9 +2302,12 @@ def changed_prefix_runs(
         size = named + (len(str(deleted_at[index])) + 1 if deleted_at else 0)
         # alone in its run, a prefix is named twice (also as the older partition)
         if size + named > budget:
-            raise GenerationUnavailableError(
+            raise record_too_large(
                 f"a key prefix of {table_name!r} takes {size + named} bytes, past the {budget}-byte record bound: no "
-                f"epoch record can name it"
+                f"epoch record can name it",
+                table_name,
+                size + named,
+                budget,
             )
         if run and used + size > budget:
             runs.append(PrefixRun(tuple(run), tuple(epochs), used + first if len(run) == 1 else used))
@@ -2302,6 +2323,29 @@ def changed_prefix_runs(
     return runs
 
 
+def record_too_large(message: str, table_name: str, size: int, limit: int | None) -> ChangeRecordTooLargeError:
+    """the refusal of a record for its size, counted as it is made (:data:`_RECORDS_REFUSED`).
+
+    Every size refusal of a change record is made here: a row or a prefix alone past the split budget
+    (:func:`changed_row_runs`, :func:`changed_prefix_runs`), a built record past the bound (:func:`_within_bound`),
+    and a record the log itself refused for its size at the append (the writer's ``_append``: an L2-first record,
+    stored whole, is not held to the bound). The caller raises it; nothing of the record is appended.
+
+    :param message: what was refused, naming its size and the limit
+    :ptype message: str
+    :param table_name: the table
+    :ptype table_name: str
+    :param size: the bytes it would take
+    :ptype size: int
+    :param limit: the bytes it may take; ``None`` when the log refused it without saying its limit
+    :ptype limit: int | None
+    :return: the error to raise
+    :rtype: ChangeRecordTooLargeError
+    """
+    _RECORDS_REFUSED.labels(table=table_name).inc()
+    return ChangeRecordTooLargeError(message, table=table_name, size=size, limit=limit)
+
+
 def _within_bound(stored: bytes, table_name: str) -> bytes:
     """``stored``, refused when it is past the record bound.
 
@@ -2311,13 +2355,16 @@ def _within_bound(stored: bytes, table_name: str) -> bytes:
     :ptype table_name: str
     :return: ``stored``
     :rtype: bytes
-    :raises GenerationUnavailableError: when it is past the bound; the caller splits with :func:`changed_row_runs` (or a
-        whole-table change's prefixes with :func:`changed_prefix_runs`)
+    :raises ChangeRecordTooLargeError: when it is past the bound, counted; the caller splits with
+        :func:`changed_row_runs` (or a whole-table change's prefixes with :func:`changed_prefix_runs`)
     """
     if len(stored) > _EPOCH_CHANGE_MAX_RECORD_BYTES:
-        raise GenerationUnavailableError(
+        raise record_too_large(
             f"an epoch record of {table_name!r} is {len(stored)} bytes, past the {_EPOCH_CHANGE_MAX_RECORD_BYTES}-byte "
-            f"bound: split its rows with changed_row_runs (its prefixes with changed_prefix_runs)"
+            f"bound: split its rows with changed_row_runs (its prefixes with changed_prefix_runs)",
+            table_name,
+            len(stored),
+            _EPOCH_CHANGE_MAX_RECORD_BYTES,
         )
     return stored
 
@@ -2349,7 +2396,7 @@ def epoch_change_record(
     :return: the record, as stored
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, or a reach on a change that is not whole-table
-    :raises GenerationUnavailableError: when the record is past the bound
+    :raises ChangeRecordTooLargeError: when the record is past the bound; counted
     """
     check_change_form(rows, keys_unknown=keys_unknown)
     prefixes = [dict(prefix) for prefix in reach.prefixes] if reach is not None and reach.prefixes else None
@@ -2555,7 +2602,7 @@ def epoch_change_body(
     :rtype: bytes
     :raises ValueError: when ``keys_unknown`` is set with rows, a partition with either, a delta file name that is
         not one (:func:`_check_delta_file`), or ``restored`` on any other form than a restore's
-    :raises GenerationUnavailableError: when a record naming rows without their values is past the bound
+    :raises ChangeRecordTooLargeError: when a record naming rows without their values is past the bound; counted
     """
     check_change_form(rows, keys_unknown=keys_unknown)
     _check_delta_file(delta_file)

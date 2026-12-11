@@ -2253,3 +2253,100 @@ async def test_a_full_at_a_version_a_delta_listed_is_refused_and_the_listing_sta
     again = await writer.write_full(spec, 4, tables, data_time=_at(4), reached={"results": "inc:30"})
     assert again.already_existed is True and again == first
     assert again.positions.reached == {"results": "inc:10"}
+
+
+# -- a file's key is part of its definition (the owner's ruling, 2026-12-11 06:06Z: rebuilt whole, never refused) -----
+
+
+def _keyed_spec(set_name: str, key: tuple[str, ...]) -> FileSetSpec:
+    """a set of ``counts`` alone, keyed ``key``; its full never rebuilt by merge (only the definition decides)."""
+    table = FileSetTable(schema=_COUNTS, key=key, kind="newest")
+    return FileSetSpec(set_name=set_name, cut="TX", tables={"counts": table}, full_share=1e9)
+
+
+#: the counts key before, and the keys a definition may change it to: reordered, or a key column gained
+_KEY_BEFORE = ("race_id", "county")
+_KEYS_AFTER = {"reordered": ("county", "race_id"), "gains_a_column": ("race_id", "county", "votes")}
+
+
+def test_the_digest_holds_the_key_in_order_and_says_its_form() -> None:
+    """Flips if a file's recorded definition leaves its key out (a reordered key, or one that gained a column, read as
+    the same definition: the cut patched by deltas keyed the new way onto a full keyed the old way), if it stops
+    saying its form (a record from before the key was recorded then compared as a keyed one: every cut rebuilt at
+    the roll), or if the columns-only form recorded before drifts from the bytes already on the volumes."""
+    keyed = file_set_files._definition_digest(_COUNTS, _KEY_BEFORE)  # noqa: SLF001 - the digest is the contract
+    assert keyed.startswith(file_set_files._KEYED_FORM)  # noqa: SLF001
+    assert keyed == file_set_files._definition_digest(_COUNTS, list(_KEY_BEFORE))  # noqa: SLF001
+    for key in _KEYS_AFTER.values():
+        assert file_set_files._definition_digest(_COUNTS, key) != keyed, key  # noqa: SLF001
+    # the columns-only form as every entry before this recorded it: 16 hex characters of the columns' names and types
+    columns = [[field.name, str(field.type)] for field in _COUNTS]
+    before = hashlib.sha256(json.dumps(columns, separators=(",", ":")).encode()).hexdigest()[:16]
+    assert file_set_files._columns_digest(_COUNTS) == before  # noqa: SLF001
+    assert not before.startswith(file_set_files._KEYED_FORM)  # noqa: SLF001
+
+
+@pytest.mark.parametrize("change", sorted(_KEYS_AFTER))
+async def test_a_version_onto_a_full_keyed_otherwise_is_refused_whole_and_the_old_full_stays_live(
+    writer: FileSetWriter, root: Path, change: str
+) -> None:
+    """Flips if a version whose table's key changed (reordered, or a key column gained) is written onto the full keyed
+    the old way (a delta keyed the new way merged over rows sorted and keyed the old way), if the refusal leaves a
+    delta saved and unlisted, if the old full stops being served before the new one is whole, or if the cut written
+    whole under the new key does not advance by versions after: the key is part of the definition, and the cut takes
+    the road a changed column takes."""
+    before = _keyed_spec(f"rekeyed-{change}", _KEY_BEFORE)
+    after = _keyed_spec(f"rekeyed-{change}", _KEYS_AFTER[change])
+    directory = _files(root, before)
+    await writer.write_full(before, 0, {"counts": _counts(_COUNTS, ["r1", "r2"])}, data_time=_at(0))
+    with pytest.raises(file_set_files.FileSetRedefinedError) as refused:
+        await writer.write_version(after, 1, {"counts": _counts(_COUNTS, ["r3"])}, {}, data_time=_at(1))
+    assert "counts" in str(refused.value) and refused.value.unfit, refused.value
+    assert not (directory / "d").exists(), "the refused version left a delta saved and unlisted"
+    live = _live_json(root, before)
+    assert live["version"] == "0" and [entry["name"] for entry in live["live"]["files"]] == ["full/0-0.arrow"], (
+        "the old full stopped being served before the new one was whole"
+    )
+    whole = await writer.write_full(after, 1, {"counts": _counts(_COUNTS, ["r1", "r2", "r3"])}, data_time=_at(1))
+    assert [entry["name"] for entry in whole.live["files"]] == ["full/1-1.arrow"]
+    assert _read(root, after, whole.live["files"][0])["counts"].num_rows == 3
+    next_one = await writer.write_version(after, 2, {"counts": _counts(_COUNTS, ["r4"])}, {}, data_time=_at(2))
+    assert next_one.version == 2 and [entry["kind"] for entry in next_one.written] == ["d"]
+
+
+async def test_an_entry_recording_the_columns_only_form_is_compared_in_that_form(
+    writer: FileSetWriter, root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a set written before the key was recorded (each entry's digest the columns-only form) is rebuilt at the
+    first version after the roll though nothing changed (every cut of every set written whole for no change of
+    definition), if such a chain is read from its files to tell, or if its columns are no longer checked: the next
+    versions under the same columns and key keep the full and add deltas, no listed file opened, each new entry
+    recording the keyed form; the same chain under other columns is refused."""
+    spec = _spec("defined-columns-only", full_share=1e9)
+    night = _Night(7)
+    await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
+    live_path = _files(root, spec) / "live.json"
+    held = json.loads(live_path.read_bytes())
+    old_form = {name: file_set_files._columns_digest(table.schema) for name, table in spec.tables.items()}  # noqa: SLF001
+    for entry in held["live"]["files"]:
+        entry[_DEFINED] = old_form
+    live_path.write_bytes(json.dumps(held, sort_keys=True).encode())
+    opened = _opens(monkeypatch)
+    record = _no_change_version(root, spec, 1)
+    assert opened == [], f"a columns-only record was read from its files: {opened}"
+    assert record["live"]["files"][0]["name"] == "full/0-0.arrow", "a set of an unchanged definition was rebuilt"
+    assert record["live"]["files"][0][_DEFINED] == old_form, "the full's own record was rewritten"
+    rows, deletes = night.step()
+    moved = await writer.write_version(spec, 2, rows, deletes, data_time=_at(2))
+    files = moved.live["files"]
+    assert files[0]["name"] == "full/0-0.arrow" and [entry["kind"] for entry in moved.written] == ["d"], moved.written
+    assert all(digest.startswith(file_set_files._KEYED_FORM) for digest in files[-1][_DEFINED].values())  # noqa: SLF001
+    # the same old-form full under a narrower declaration of counts is still refused
+    narrower = FileSetSpec(
+        set_name=spec.set_name,
+        cut=spec.cut,
+        tables={**_TABLES, "counts": FileSetTable(schema=_COUNTS_BEFORE, key=("race_id", "county"), kind="newest")},
+        full_share=1e9,
+    )
+    with pytest.raises(file_set_files.FileSetRedefinedError):
+        _no_change_version(root, narrower, 3)
