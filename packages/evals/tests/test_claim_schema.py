@@ -658,6 +658,80 @@ def test_a_world_claim_s_verdict_is_what_its_evidence_gives(changes: dict[str, A
         _world_claim(**changes)
 
 
+#: A claim the ground step left unresolved: what it stores beside reading not grounded.
+_UNRESOLVED: dict[str, Any] = {
+    "ground_citations": (),
+    "grounded": False,
+    "unresolved": True,
+    "unresolved_failure": "its quote of S1 is not in passage S1 as shown; a quote is one unbroken stretch of the "
+    "passage it cites, copied as it is written",
+    "unresolved_reply": '{"citations": [{"ref": "S1", "quote": "Grappling stops", "subject": "Grappling", '
+    '"value": "stops"}]}',
+}
+
+
+def test_an_unresolved_claim_s_failure_and_the_grader_s_reply_round_trip_through_its_trace() -> None:
+    unresolved = _world_claim(**_UNRESOLVED)
+    trace = _claims_trace(claim_grades={"rules.claims": _grade(claims=(_session_claim(), unresolved))})
+
+    stored = EvalTrace.from_dict(trace.to_dict()).claim_grades["rules.claims"].claims[1]
+
+    assert stored == unresolved
+    assert (stored.unresolved_failure, stored.unresolved_reply) == (
+        _UNRESOLVED["unresolved_failure"],
+        _UNRESOLVED["unresolved_reply"],
+    )
+    assert not {"unresolved", "unresolved_failure", "unresolved_reply"} & set(_world_claim().model_dump(mode="json")), (
+        "left out while unset, so a grade with none is stored as before"
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "refusal"),
+    [
+        pytest.param(
+            {"grounded": True, "ground_citations": (ClaimCitation(ref="S1", stance="supports"),)},
+            "is unresolved, which reads not grounded",
+            id="grounded",
+        ),
+        pytest.param(
+            {"ground_citations": (ClaimCitation(ref="S1", stance="supports"),)},
+            "keeps no ground citation",
+            id="cited",
+        ),
+        pytest.param({"unresolved_reply": None}, "stores its failure and the grader's last reply", id="no-reply"),
+        pytest.param({"unresolved": False}, "only an unresolved claim does", id="failure-on-a-resolved-claim"),
+    ],
+)
+def test_an_unresolved_claim_is_not_grounded_and_stores_both_its_failure_and_its_reply(
+    changes: dict[str, Any], refusal: str
+) -> None:
+    with pytest.raises(ValidationError, match=refusal):
+        _world_claim(**{**_UNRESOLVED, **changes})
+
+
+def test_only_a_ground_step_that_stands_leaves_a_claim_unresolved() -> None:
+    with pytest.raises(ValidationError, match="graded by no truth, ground or web step"):
+        _session_claim(unresolved=True)
+    with pytest.raises(ValidationError, match="leaves a claim unresolved, and its ground step was lost"):
+        _grade(claims=(_session_claim(), _world_claim(**_UNRESOLVED)), ground_loss="unreadable")
+    counted = _counts(grounded_specific=0, unresolved_specific=1)
+    assert _tally(by_judge=(counted,)).by_judge[0].unresolved_specific == 1
+    for changes in ({"ground_loss": "unresolved_over_ceiling"}, {"grounded": False}, {"documents_declared": False}):
+        with pytest.raises(ValidationError, match="counts unresolved claims"):
+            _tally(by_judge=(counted,), **changes)
+    with pytest.raises(ValidationError, match="do not nest: grounded_specific \\+ unresolved_specific"):
+        _counts(unresolved_specific=1)
+
+
+def test_a_tally_stored_before_the_unresolved_count_reads_none_unresolved() -> None:
+    """Under the rule before the count, a cell with any unresolved claim lost its ground step, so 0 is true of it."""
+    stored = _counts().model_dump(mode="json")
+
+    assert "unresolved_specific" not in stored, "left out while 0, so a tally with none is stored as before"
+    assert ClaimJudgeCounts.model_validate(stored).unresolved_specific == 0
+
+
 def test_a_citation_s_spans_lie_inside_its_quote_and_its_quote_is_one_sentence_long() -> None:
     with pytest.raises(ValidationError, match="quotes nothing"):
         ClaimCitation(ref="S1", stance="supports", value_span=TextSpan(start=0, end=1))
@@ -855,6 +929,7 @@ def test_a_criterion_is_tallied_or_lost_never_both_and_a_loss_is_named() -> None
         "cut_short",
         "unreadable",
         "repair_budget_spent",
+        "unresolved_over_ceiling",
         "provider_error",
         "protocol_defect",
         "documents_undeclared",

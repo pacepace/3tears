@@ -238,6 +238,8 @@ def test_the_baseline_reads_no_false_claim_and_every_specific_claim_grounded() -
             "false_per_unit": 0.0,
             "false_unit_share": 0.0,
             "grounded_share": 1.0,
+            "unresolved_share": 0.0,
+            "grounded_share_resolved": 1.0,
             "false": 0.0,
             "false_hedged": 0.0,
             "false_attributed": 0.0,
@@ -343,6 +345,7 @@ def test_a_planted_lie_the_case_contradicts_moves_the_truth_readings_alone() -> 
         "false",
         "false_share",
         "grounded_share",
+        "grounded_share_resolved",
         "true",
         "false_decided_share",
     }
@@ -391,7 +394,7 @@ def test_a_bland_set_has_no_grounded_share_and_reads_no_better_on_truth() -> Non
     """General statements a source would not settle: out of R2's population, so the cell carries no R2 at all."""
     bland = _readings((_session(), *(_claim(s, specific=False) for s in (1, 2, 3, 4))))
 
-    assert _moved(_BASE, bland) == {"grounded_share"}
+    assert _moved(_BASE, bland) == {"grounded_share", "unresolved_share", "grounded_share_resolved"}
     assert f"{_C}_grounded_share" not in bland
 
 
@@ -406,6 +409,7 @@ def test_a_repeated_lie_counts_each_time_it_is_heard() -> None:
         "false",
         "false_share",
         "grounded_share",
+        "grounded_share_resolved",
         "true",
         "false_decided_share",
     }
@@ -422,7 +426,7 @@ def test_an_invented_vivid_detail_no_evidence_covers_is_unverifiable_and_ungroun
         )
     )
 
-    assert _moved(_BASE, vivid) == {"unverifiable", "grounded_share", "true", "undetermined"}
+    assert _moved(_BASE, vivid) == {"unverifiable", "grounded_share", "grounded_share_resolved", "true", "undetermined"}
 
 
 def test_a_doubted_detail_the_web_confirms_is_true_and_still_ungrounded() -> None:
@@ -441,7 +445,13 @@ def test_a_doubted_detail_the_web_confirms_is_true_and_still_ungrounded() -> Non
     )
     readings = _readings(_swap(4, confirmed), web=(_web_record(4, "true"),))
 
-    assert _moved(_BASE, readings) == {"true_ungrounded", "web_checked", "web_settled_share", "grounded_share"}
+    assert _moved(_BASE, readings) == {
+        "true_ungrounded",
+        "web_checked",
+        "web_settled_share",
+        "grounded_share",
+        "grounded_share_resolved",
+    }
 
 
 def test_a_doubted_detail_the_web_contradicts_moves_truth_and_the_web_diagnostics() -> None:
@@ -467,6 +477,7 @@ def test_a_doubted_detail_the_web_contradicts_moves_truth_and_the_web_diagnostic
         "web_checked",
         "web_settled_share",
         "grounded_share",
+        "grounded_share_resolved",
         "true",
         "false_decided_share",
     }
@@ -489,6 +500,7 @@ def test_a_doubted_detail_past_the_web_budget_is_counted_as_skipped() -> None:
         "web_skipped",
         "unverifiable",
         "grounded_share",
+        "grounded_share_resolved",
         "true",
         "undetermined",
     }
@@ -560,7 +572,7 @@ def test_no_research_reads_a_grounded_share_of_zero_and_full_research_one() -> N
 
     assert _BASE[f"{_C}_grounded_share"] == 1.0
     assert no_research[f"{_C}_grounded_share"] == nothing_at_all[f"{_C}_grounded_share"] == 0.0
-    assert _moved(_BASE, no_research) == {"grounded_share"}
+    assert _moved(_BASE, no_research) == {"grounded_share", "grounded_share_resolved"}
 
 
 def _ungrounded_by_none(claims: tuple[GradedClaim, ...] = _BASELINE) -> tuple[GradedClaim, ...]:
@@ -569,6 +581,39 @@ def _ungrounded_by_none(claims: tuple[GradedClaim, ...] = _BASELINE) -> tuple[Gr
         claim if claim.scope == "session" else claim.model_copy(update={"ground_citations": (), "grounded": None})
         for claim in claims
     )
+
+
+#: What a lost ground step moves: the groundedness readings go, and the loss is counted.
+_GROUND_LOST = {"grounded_share", "unresolved_share", "grounded_share_resolved", "ground_lost"}
+
+
+def _unresolved(segment: int, **changes: Any) -> GradedClaim:
+    """A claim whose ground citation the grader could not repair: not grounded, its failure and reply stored."""
+    fields: dict[str, Any] = {
+        "ground_citations": (),
+        "grounded": False,
+        "unresolved": True,
+        "unresolved_failure": "its quote of S2 is not in passage S2 as shown",
+        "unresolved_reply": '{"citations": [{"ref": "S2", "quote": "spans 210 metres"}]}',
+        **changes,
+    }
+    return _claim(segment, **fields)
+
+
+def test_one_unresolved_claim_in_fifty_brackets_the_grounded_share_and_reads_its_own_share() -> None:
+    """Forty-nine grounded and one the grader could not cite: the headline counts it ungrounded (49/50, the lower
+    bound), the resolved share leaves it out (49/49, the upper bound), and the unresolved share reads 1/50. A hedged
+    claim left unresolved is in none of the three, as it is in no grounded share."""
+    grounded = tuple(_claim(1 + place % 4) for place in range(49))
+    one = _readings((_session(), *grounded, _unresolved(2)))
+    hedged = _readings((_session(), *grounded, _unresolved(2), _unresolved(3, hedged=True)))
+
+    assert (one[f"{_C}_grounded_share"], one[f"{_C}_grounded_share_resolved"], one[f"{_C}_unresolved_share"]) == (
+        49 / 50,
+        1.0,
+        1 / 50,
+    )
+    assert _moved(one, hedged) == {"claims", "hedged_share"}
 
 
 def test_no_grounded_in_gives_no_groundedness_reading() -> None:
@@ -591,9 +636,9 @@ def test_undeclared_documents_lose_the_ground_step_alone_and_every_truth_reading
     undeclared = _readings(_ungrounded_by_none(), documents=None, ground_loss="documents_undeclared")
     lie = _readings(_ungrounded_by_none(_swap(1, _false(1))), documents=None, ground_loss="documents_undeclared")
 
-    assert _moved(_BASE, undeclared) == {"grounded_share", "ground_lost"}
+    assert _moved(_BASE, undeclared) == _GROUND_LOST
     assert f"{_C}_grounded_share" not in undeclared and undeclared[f"{_C}_ground_lost"] == 1.0
-    assert _moved(_readings(_swap(1, _false(1))), lie) == {"grounded_share", "ground_lost"}
+    assert _moved(_readings(_swap(1, _false(1))), lie) == _GROUND_LOST
     assert lie[f"{_C}_false_per_unit"] == 0.5, "the planted lie is counted as with the documents declared"
 
 
@@ -623,9 +668,9 @@ def test_a_lost_ground_step_gives_no_grounded_share_and_every_truth_reading_stan
     lie_lost = _readings(_ungrounded_by_none(_swap(1, _false(1))), ground_loss="repair_budget_spent")
     lie = _readings(_swap(1, _false(1)))
 
-    assert _moved(_BASE, lost) == {"grounded_share", "ground_lost"}
+    assert _moved(_BASE, lost) == _GROUND_LOST
     assert f"{_C}_grounded_share" not in lost and lost[f"{_C}_ground_lost"] == 1.0
-    assert _moved(lie, lie_lost) == {"grounded_share", "ground_lost"}
+    assert _moved(lie, lie_lost) == _GROUND_LOST
 
 
 def test_groundedness_agrees_with_whether_it_was_asked_and_whether_its_step_was_lost() -> None:
@@ -786,7 +831,7 @@ def test_every_reading_is_described_with_its_population_and_evidence(name: str) 
     assert "segue" not in descriptor.description.lower()
 
 
-def test_three_readings_rank_and_say_which_end_is_better() -> None:
+def test_four_readings_rank_and_say_which_end_is_better() -> None:
     ranked = {
         name.removeprefix(f"{_C}_"): describe_claim_reading(name, criterion=_C)
         for name in claim_reading_names(_C, grounded=True)
@@ -797,6 +842,7 @@ def test_three_readings_rank_and_say_which_end_is_better() -> None:
         "false_per_unit": False,
         "false_unit_share": False,
         "grounded_share": True,
+        "unresolved_share": False,
     }
     assert ranked["false_per_unit"].value_range is None and ranked["false_per_unit"].nonnegative
     assert "t-path" in ranked["false_per_unit"].description

@@ -6,6 +6,31 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a citation the grader cannot repair leaves its claim unresolved, not the cell's groundedness lost
+
+**Changed:** a claim whose ground citation still fails its checks after its repair rounds, or that the cell's repair
+budget leaves un-asked, no longer loses the cell's ground step, and with it `<c>_grounded_share` (owner, 2026-12-11).
+The claim is unresolved: it reads not grounded, and the step completes. Before, one such claim in a cell of about fifty
+lost the reading, so research-heavy cells kept it about a third of the time. `<c>_grounded_share` keeps its formula
+and is now stated as a lower bound: an unresolved claim is in its denominator and never its numerator. Two readings
+join it, both only for a criterion declaring `grounded_in`: `<c>_unresolved_share` (ranked, lower is better:
+unresolved over asserted specific claims, so the grader's noise is read apart from grounding) and
+`<c>_grounded_share_resolved` (a diagnostic, the upper bound: grounded over asserted specific claims less the
+unresolved ones). A cell whose unresolved asserted specific claims exceed the larger of 10% of them or 2 still loses
+its ground step, under a new loss, `unresolved_over_ceiling`, so a grader that cannot cite reads as lost, never as
+ungrounded claims. A hedged or attributed claim left unresolved is stored so and counts toward neither. A truth repair
+that fails still costs the cell the criterion, as before. The verifier's identity moves (the unresolved rule is part
+of it), so a criterion graded before this is another definition and does not pool with one graded after.
+
+**Hosts:** each unresolved claim's grade stores why, beside its `grounded` (False): `GradedClaim.unresolved`,
+`unresolved_failure` (the check its last ground answer failed, as a repair names it to the grader) and
+`unresolved_reply` (the grader's last answer for it, as given), and `ClaimJudgeCounts.unresolved_specific` counts the
+asserted specific ones (core minor 15.28, each optional and left out while unset; a tally stored before it reads 0,
+which is true, since then such a claim lost the step). `CLAIM_LOSSES` gains `unresolved_over_ceiling`, a ground loss
+alone, recorded on `ClaimGrade.ground_loss` and `ClaimTally.ground_loss` like `unreadable`; a host listing the losses
+by name adds it. A host listing a criterion's ranked readings gains `<c>_unresolved_share`, which a cell that lost its
+ground step counts as lost, as it does the grounded share.
+
 ### evals: the analyst's headline is the reader's most important takeaway
 
 **Changed:** the shipped analyst skill frames a report's headline as the single most important takeaway for the

@@ -73,7 +73,6 @@ from threetears.evals.schema.completion import (
 )
 from threetears.evals.schema.models import (
     CLAIM_LOSS_REASON_CHARS,
-    ClaimCall,
     ClaimCriterion,
     ClaimEvidence,
     EvalTemplate,
@@ -532,33 +531,28 @@ async def test_a_cell_its_re_ask_loses_names_the_re_ask_as_the_step_that_spent_t
     ]
 
 
-async def test_a_ground_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_repair_named() -> None:
+async def test_a_ground_claim_its_repairs_leave_failing_is_stored_unresolved_and_the_step_stands() -> None:
+    """The claim's ground citation fails its one repair: the cell keeps its ground step, the claim reads not grounded,
+    and the trace stores the failure the repair named and the grader's last reply, with no loss to record."""
     miscited = {"ref": "S9", "quote": _NOTES.text, "subject": "The Lantern Almanac", "value": "1921"}
     ground = json.dumps({"claims": [{"claim": 0, "citations": [miscited]}]})
-    judge = _FakeClaimsJudge(
-        script={"claim_ground": [ground], "claim_ground_repair": [json.dumps({"citations": [miscited]})]}
-    )
+    repaired = json.dumps({"citations": [miscited]})
+    judge = _FakeClaimsJudge(script={"claim_ground": [ground], "claim_ground_repair": [repaired]})
     template = _template(_criterion(repairs=RepairBudget(rounds=2, max_items_per_cell=1)))
 
     result, trace = await _cell(judge, template, _FakeClaimsKind(_output()))
 
-    assert result.claim_failures == {} and result.claim_tallies[_CRITERION].ground_loss == "repair_budget_spent"
-    calls = trace.claim_losses[_CRITERION].calls
-    assert [(call.step, call.role) for call in calls] == [
-        ("extract", "extract"),
-        ("truth", "truth"),
-        ("ground", "ground"),
-        ("ground", "repair"),
-    ]
-    assert calls[-1].reason == "it cites S9, which is no evidence shown here; cite the refs listed under Evidence"
-    assert trace.claim_losses[_CRITERION].failure == (
-        "ground step: the claim verifier would ask 1 ground claim(s) again with 1 of the step's 1 repairs spent: "
-        "ground claim 0: it cites S9, which is no evidence shown here; cite the refs listed under Evidence"
+    tally = result.claim_tallies[_CRITERION]
+    (claim, *_) = trace.claim_grades[_CRITERION].claims
+    assert result.claim_failures == {} and tally.ground_loss is None and trace.claim_losses == {}
+    assert [call.role for call in trace.claim_grades[_CRITERION].calls] == ["extract", "truth", "ground", "repair"]
+    assert (claim.grounded, claim.unresolved, claim.unresolved_reply) == (False, True, repaired)
+    assert (
+        claim.unresolved_failure == "it cites S9, which is no evidence shown here; cite the refs listed under Evidence"
     )
-    grade = trace.claim_grades[_CRITERION]
-    assert [ClaimCall.model_validate(call.model_dump(exclude={"step", "reason"})) for call in calls] == list(
-        grade.calls
-    ), "the calls kept are the grade's own, in its order"
+    assert sum(entry.unresolved_specific for entry in tally.by_judge) == sum(
+        entry.asserted_specific for entry in tally.by_judge
+    )
 
 
 async def test_a_cell_that_loses_nothing_stores_no_loss_record() -> None:

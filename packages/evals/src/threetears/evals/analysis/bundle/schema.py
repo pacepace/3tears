@@ -959,7 +959,8 @@ class JudgedArm(EvalDocumentModel):
         exclude_if=lambda value: not value,
         description=(
             "On a claim reading: cells whose claim criterion lost the reading (a reply cut short, a budget spent, the "
-            "cost cap, the deadline; on the grounded share, its ground step alone), left out of `n` and the mean."
+            "cost cap, the deadline; on the grounded and unresolved shares, its ground step alone), left out of `n` "
+            "and the mean."
         ),
     )
     n_claim_pending: int = Field(

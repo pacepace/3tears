@@ -9,7 +9,12 @@ arms on their own, never in a composite and never in a case's pass:
   (``<name>_false_unit_share``): claims the case's own evidence contradicts, or, for a claim no case evidence covers
   that the grader doubts, a quote from the web. Lower is better.
 - **The grounded share** (``<name>_grounded_share``), with ``grounded_in``: of the specific claims an answer makes,
-  the share its own documents support. Higher is better.
+  the share its own documents support. Higher is better. A claim whose citation the grader could not repair is
+  unresolved: it counts as not grounded, so the share is a lower bound, and ``<name>_grounded_share_resolved``, a
+  diagnostic, leaves such claims out, the upper bound.
+- **The unresolved share** (``<name>_unresolved_share``), with ``grounded_in``: of the same claims, the share left
+  unresolved, which reads the grader's noise apart from grounding. Lower is better. An answer with more unresolved
+  claims than the larger of 10% of them or 2 reads no groundedness at all (``unresolved_over_ceiling``).
 
 What the grader reads, each the eval's to say:
 

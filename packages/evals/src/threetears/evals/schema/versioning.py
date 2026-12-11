@@ -584,7 +584,19 @@ CORE_SCHEMA_VERSION: int = 15
 #:   three. In no identity, key, label key or digest. An older build reads such a result under its newer-minor
 #:   tolerance and keeps the field.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 27
+#: - **v15.28** — a claim whose ground citation cannot be repaired is left unresolved, and its ground step stands:
+#:   ``GradedClaim.unresolved`` (default False), ``GradedClaim.unresolved_failure`` and
+#:   ``GradedClaim.unresolved_reply`` (default None: the check its last ground answer failed, and that answer as the
+#:   grader gave it), each left out while unset, so a grade stored before them is stored byte for byte as before. An
+#:   unresolved claim reads ``grounded`` False with no ground citation. ``ClaimJudgeCounts.unresolved_specific``
+#:   (default 0, left out while 0) counts the asserted specific ones; a tally stored before it reads 0, which is true,
+#:   since then such a claim lost the cell its ground step. The open vocabulary ``ClaimLoss`` gains
+#:   ``unresolved_over_ceiling``: a ground step lost alone because more of the cell's asserted specific claims were
+#:   left unresolved than the larger of 10% of them or 2. In no identity, key, label key or digest. An older build
+#:   reads an unresolved claim as not grounded, which it is, and keeps the fields and the loss under its newer-minor
+#:   tolerance.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 28
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

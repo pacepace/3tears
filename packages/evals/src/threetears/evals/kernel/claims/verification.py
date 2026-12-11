@@ -96,8 +96,21 @@ full, naming why, up to three times, then fails (``unreadable``). A claim whose 
 evidence shown, a quote not in the passage cited or over the length, a missing or misplaced span, a subject and value
 in different sentences, a suspect claim that cites evidence) is asked again alone, with its failure named, within the
 repair budget: its rounds, and the most items one cell may ask again, which each step holds on its own. Only failing
-claims are asked again. Still failing, or past the budget, fails (``repair_budget_spent``); a reply cut short fails at
-once (``cut_short``).
+claims are asked again. A reply cut short fails at once (``cut_short``). In the truth step, a claim still failing, or a
+round past the budget, fails (``repair_budget_spent``).
+
+In the ground step a claim still failing fails nothing: a claim whose ground answer still fails after its rounds, or
+that the cell's repair items leave un-asked (a round asks what the budget holds, in claim order), is **unresolved**.
+It reads not grounded, with no ground citation, and the step completes; the grade stores on the claim the failure a
+repair names and the grader's last answer for it. A restatement takes its original's. One citation the grader cannot
+repair costs its own claim, never the cell's groundedness: a cell of fifty asserted claims whose citations each pass
+ninety-eight times in a hundred would keep its ground step about a third of the time if one failure lost it. So the
+grounded share counts an unresolved claim in its denominator and never its numerator (a lower bound), and the
+unresolved share counts them apart. A grader that cannot cite many claims is read as broken, never as ungrounded
+claims: when a cell's unresolved asserted specific claims exceed the larger of 10% of its asserted specific claims or
+2, the ground step is lost (``unresolved_over_ceiling``). The ceiling is decided here, where every claim's tags are
+known, over the grounded share's own population: a hedged or attributed claim left unresolved is stored so, and
+counts toward neither.
 
 **Two kinds of claim are asked again, all in one call per cell (the re-ask),** once the truth step's repairs pass.
 
@@ -151,10 +164,11 @@ the contradiction an overriding document gave reads the support it kept. The re-
 binding stays the model's, as in the truth batch.
 
 **Truth and groundedness fail apart.** A truth failure raises
-:class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, costing the cell this criterion. A ground
-failure never touches truth: the documents an arm fetched differ by arm, so they must not decide whether its cell
-keeps a truth reading. That holds for every way a ground call can fail: a reply cut short, unreadable or past its
-repairs, the run's cost cap, the provider failing the call, and a completion that breaks the protocol on it. The
+:class:`~threetears.evals.kernel.claims.failures.ClaimGradingFailed`, costing the cell this criterion, a truth repair
+that fails included. A ground failure never touches truth: the documents an arm fetched differ by arm, so they must
+not decide whether its cell keeps a truth reading. A ground answer that fails its repairs is no failure of the step,
+only an unresolved claim (above). What loses the step is a reply cut short or unreadable, more unresolved claims than
+the ceiling, the run's cost cap, the provider failing the call, and a completion that breaks the protocol on it. The
 verification comes back with every truth finding, no groundedness, and the ground step's loss on
 :attr:`Verification.ground_loss`, for the judge phase to record against the groundedness reading alone. Only a call
 the rig could not serve (a replay's miss) is raised from the ground step, since that fails the run. A cell whose
@@ -164,8 +178,8 @@ so its ground step is lost as ``documents_undeclared`` and truth is checked as f
 **It records what it spent, and how it read.** Every completion is folded into the cell's ``judge`` ledger and
 recorded as a :class:`~threetears.evals.schema.models.ClaimCall`. :attr:`ClaimVerifier.identity` names the model and a
 digest of everything that shapes a verdict: the prompts with the host's guidance, the reply schemas, the page budget
-and the selection rule, the batch rule, the repair budget, the re-ask rule, ``grounded_in``, the quote cap, the
-attempts and the verbatim fold's identity.
+and the selection rule, the batch rule, the repair budget, the re-ask rule, the unresolved rule and its ceiling,
+``grounded_in``, the quote cap, the attempts and the verbatim fold's identity.
 
 Engine-internal: the judge phase builds and calls it, and nothing here is exported.
 """
@@ -218,6 +232,24 @@ log = get_logger(__name__)
 
 #: How many times one batch is asked in full: the first call and two more when a finished reply will not parse.
 _ATTEMPTS: Final = 3
+
+#: The share of a cell's asserted specific claims the ground step may leave unresolved before it is lost: past it, the
+#: grader, not the candidate, is what the cell's unresolved claims measure.
+_UNRESOLVED_SHARE: Final = Fraction(1, 10)
+
+#: The fewest unresolved asserted specific claims that may lose a cell's ground step, whatever their share: a cell of a
+#: few claims is not lost to one or two citations the grader could not repair.
+_UNRESOLVED_FLOOR: Final = 2
+
+#: The unresolved rule, by revision and in words: part of the identity, raised with any change to which ground answers
+#: are left unresolved or to the ceiling.
+_UNRESOLVED_RULE: Final = (
+    "unresolved-v1: a ground claim still failing its checks after its repair rounds, or left un-asked by the cell's "
+    "repair items (a ground round asks what the budget holds, in claim order), is unresolved: not grounded, with no "
+    "ground citation, and the step completes; a truth claim still failing fails the criterion; the ground step is "
+    "lost (unresolved_over_ceiling) when its unresolved asserted specific world claims, a restatement as its original "
+    "reads, exceed the larger of 1/10 of the asserted specific world claims or 2"
+)
 
 #: The ledger every verify call is billed to: it reads the candidate's output, as a judge does.
 _ROLE: Final = "judge"
@@ -580,7 +612,10 @@ class ClaimFinding:
         citation stands, or a conflict's, whatever it cited. A restatement's is its original's.
     :ivar ground_citations: Documents the candidate was given that support it, each checked; empty when not asked.
     :ivar grounded: Whether one supports it; None when the criterion names no ``grounded_in``, or the ground step was
-        lost.
+        lost. False where it is unresolved.
+    :ivar unresolved_failure: Where its ground answer still failed after its repairs, or was never repaired: the
+        check it failed, as a repair names it. None otherwise.
+    :ivar unresolved_reply: Beside it, the grader's last answer for it, as given. None otherwise.
     """
 
     truth_citations: tuple[ClaimCitation, ...]
@@ -588,6 +623,8 @@ class ClaimFinding:
     truth_call: int
     ground_citations: tuple[ClaimCitation, ...] = ()
     grounded: bool | None = None
+    unresolved_failure: str | None = None
+    unresolved_reply: str | None = None
 
 
 @dataclass(frozen=True)
@@ -599,7 +636,7 @@ class Verification:
     :ivar calls: Every call made, in order.
     :ivar findings: One per claim, in the claims' order: a :class:`ClaimFinding` for a world claim, None for a session
         claim.
-    :ivar ground_loss: Why the ground step was lost (``cut_short``, ``unreadable``, ``repair_budget_spent``,
+    :ivar ground_loss: Why the ground step was lost (``cut_short``, ``unreadable``, ``unresolved_over_ceiling``,
         ``cost_cap``, ``hold_exceeded``, ``provider_error``, ``protocol_defect`` or, never asked, ``documents_undeclared``), its
         own loss and never the criterion's: the truth findings stand, and every finding's ``grounded`` reads None.
         None when the step was not lost, or not asked.
@@ -788,6 +825,9 @@ def graded_claims(
                     "verdict": verdict.verdict,
                     "graded_against": verdict.graded_against,
                     "grounded": finding.grounded,
+                    "unresolved": finding.unresolved_failure is not None,
+                    "unresolved_failure": finding.unresolved_failure,
+                    "unresolved_reply": finding.unresolved_reply,
                     "evidence_conflict": verdict.evidence_conflict,
                     "web": "none"
                     if checked is None
@@ -1040,14 +1080,16 @@ def _unreadable(refused: ValueError) -> str:
 
 @dataclass
 class _Checked:
-    """One claim's answer under one step: the citations that passed, what is wrong with the rest, its call, and the
-    evidence it was checked against, which a repair of it is shown."""
+    """One claim's answer under one step: the citations that passed, what is wrong with the rest, its call, the
+    evidence it was checked against, which a repair of it is shown, and the grader's last answer for it as given (a
+    repair's whole reply, or its item of a batch's), which an unresolved claim stores."""
 
     answer: _Answer
     call: int
     citations: tuple[ClaimCitation, ...]
     fault: str | None
     shown: _Shown
+    reply: str
 
 
 @dataclass(frozen=True)
@@ -1146,7 +1188,7 @@ class ClaimVerifier:
     def definition(self) -> str:
         """A digest of everything but the model that shapes a verdict: the prompts (with the host's guidance), the
         reply schemas, the failures a repair is told, the sentence-break rule, the page budget and selection rule, the
-        batch rule, the re-ask rule, the repair budget, ``grounded_in``, the quote cap, the attempts and the verbatim fold's identity.
+        batch rule, the re-ask rule, the unresolved rule, the repair budget, ``grounded_in``, the quote cap, the attempts and the verbatim fold's identity.
         What a criterion's fingerprint reads, since which model checked the claims is recorded on each call."""
         return canonical_digest(
             {
@@ -1184,6 +1226,7 @@ class ClaimVerifier:
                 "selection": [_SELECTION_RULE, _ANCHOR_MIN_CHARS, _WORD.pattern],
                 "batches": _BATCH_RULE,
                 "reask": _REASK_RULE,
+                "unresolved": _UNRESOLVED_RULE,
                 "repairs": self.repairs.model_dump(mode="json"),
                 "grounded_in": None if self.grounded_in is None else sorted(set(self.grounded_in)),
                 "quote_chars": CLAIM_QUOTE_CHARS,
@@ -1380,9 +1423,9 @@ class ClaimVerifier:
         :raises ValueError: ``ledger`` is not the ``judge`` role's; a ``restates`` names no earlier original of its
             scope; or a document's override names no case document given, or overrides run in a cycle.
         :raises ClaimGradingFailed: A truth reply was cut short, a truth batch's reply did not parse in its attempts, or
-            a claim still failed its truth checks within the repair budget. The same in the ground step never raises:
-            it is :attr:`Verification.ground_loss`, as is a ground call the provider failed or whose completion breaks
-            the protocol.
+            a claim still failed its truth checks within the repair budget. In the ground step a claim still failing
+            is unresolved, and the rest never raises: it is :attr:`Verification.ground_loss`, as are more unresolved
+            claims than the ceiling, and a ground call the provider failed or whose completion breaks the protocol.
         :raises ApparatusError: The rig could not serve a call (a replay's miss), in either step.
         """
         if ledger.role != _ROLE:
@@ -1477,6 +1520,8 @@ class ClaimVerifier:
                 lost = ClaimGradingFailed(
                     f"a ground call failed: {type(failure).__name__}: {failure}", loss="provider_error"
                 )
+            else:
+                lost = _over_ceiling(cell, checked)
         if undeclared:
             return Verification(
                 evidence=_index(shown),
@@ -1510,12 +1555,13 @@ class ClaimVerifier:
         """Ask every batch under ``step``, check each answer, and repair what fails within the step's own budget.
 
         :return: How many of the step's ``max_items_per_cell`` the repairs spent.
-        :raises ClaimGradingFailed: A reply was cut short, a batch could not be used, or a claim still failed.
+        :raises ClaimGradingFailed: A reply was cut short, a batch could not be used, or a truth claim still failed. A
+            ground claim still failing is left with its fault standing in ``checked``: unresolved.
         """
         for batch in batches:
             answers, call = await self._ask_batch(step, batch, cell, shown[step], calls, ledger)
             for position, answer in answers.items():
-                checked[(step, position)] = self._check(answer, call, shown[step])
+                checked[(step, position)] = self._check(answer, call, shown[step], reply=_item_reply(step, answer))
         return await self._repair(step, checked, cell, calls, ledger)
 
     async def _reask(
@@ -1592,7 +1638,10 @@ class ClaimVerifier:
             calls=calls,
             ledger=ledger,
         )
-        reasked = {item: self._check(answers[item[1]], call, view) for item, view in views.items()}
+        reasked = {
+            item: self._check(answers[item[1]], call, view, reply=_item_reply("truth", answers[item[1]]))
+            for item, view in views.items()
+        }
         await self._repair("truth", reasked, cell, calls, ledger, asked=asked, written_as="reask")
         for item, found in reasked.items():
             if found.citations:
@@ -1602,7 +1651,12 @@ class ClaimVerifier:
                 # stay on record, both sides, and the call that cited nothing decided it, unverifiable.
                 before = checked[item]
                 checked[item] = _Checked(
-                    answer=before.answer, call=found.call, citations=before.citations, fault=None, shown=before.shown
+                    answer=before.answer,
+                    call=found.call,
+                    citations=before.citations,
+                    fault=None,
+                    shown=before.shown,
+                    reply=found.reply,
                 )
             # A doubted claim's re-ask that cites nothing changes nothing: the batch's answer stands, and the claim
             # goes on to the web.
@@ -1703,8 +1757,11 @@ class ClaimVerifier:
         ) from refused
 
     @staticmethod
-    def _check(answer: _Answer, call: int, shown: _Shown) -> _Checked:
-        """``answer``'s citations, checked: each that passes, resolved to stored offsets, and every failure named."""
+    def _check(answer: _Answer, call: int, shown: _Shown, *, reply: str) -> _Checked:
+        """``answer``'s citations, checked: each that passes, resolved to stored offsets, and every failure named.
+
+        :param reply: The answer as the grader gave it, kept beside the check.
+        """
         faults: list[str] = []
         citations: list[ClaimCitation] = []
         refs = [cited.ref.strip() for cited in answer.citations]
@@ -1724,7 +1781,12 @@ class ClaimVerifier:
             elif citation is not None:
                 citations.append(citation)
         return _Checked(
-            answer=answer, call=call, citations=tuple(citations), fault="; ".join(faults) or None, shown=shown
+            answer=answer,
+            call=call,
+            citations=tuple(citations),
+            fault="; ".join(faults) or None,
+            shown=shown,
+            reply=reply,
         )
 
     async def _repair(
@@ -1741,23 +1803,31 @@ class ClaimVerifier:
         """Ask every claim failing under ``step`` again alone, with its failure named, shown the evidence its answer
         was checked against, within that step's own repair budget; keep each answer that passes.
 
+        A truth claim still failing fails the criterion. A ground claim does not: a round asks what the budget has
+        left, in claim order, and a claim still failing after the rounds, or never asked, keeps its fault in
+        ``checked``, which leaves it unresolved.
+
         :param asked: How many of the step's ``max_items_per_cell`` were spent before.
         :param written_as: The step the sink records the repairs under; None records ``step``.
         :return: How many are spent after.
-        :raises ClaimGradingFailed: The next round would ask more items than the step's budget has left, a claim still
-            fails after the rounds, or a repair reply was cut short.
+        :raises ClaimGradingFailed: A truth round would ask more items than the step's budget has left, or a truth
+            claim still fails after the rounds; or a repair reply was cut short.
         """
         failing = sorted(item for item, found in checked.items() if item[0] == step and found.fault is not None)
         for _round in range(self.repairs.rounds):
-            if not failing:
-                return asked
-            if asked + len(failing) > self.repairs.max_items_per_cell:
+            room = self.repairs.max_items_per_cell - asked
+            if step == "truth" and len(failing) > room:
                 raise ClaimGradingFailed(
                     f"the claim verifier would ask {len(failing)} {step} claim(s) again with {asked} of the step's "
                     f"{self.repairs.max_items_per_cell} repairs spent: {_named(failing, checked)}",
                     loss="repair_budget_spent",
                 )
-            for item in failing:
+            # A ground round asks what the budget holds: a claim the budget cannot reach costs that claim alone,
+            # never the claims it can.
+            asking = failing[: max(room, 0)]
+            if not asking:
+                break
+            for item in asking:
                 position = item[1]
                 asked += 1
                 before = checked[item]
@@ -1787,17 +1857,50 @@ class ClaimVerifier:
                         citations=before.citations,
                         fault=_FAULTS["correction"].format(failure=before.fault, why=_unreadable(refused)),
                         shown=before.shown,
+                        reply=content,
                     )
                     continue
-                checked[item] = self._check(answer, call, before.shown)
+                checked[item] = self._check(answer, call, before.shown, reply=content)
             failing = [item for item in failing if checked[item].fault is not None]
-        if failing:
+        if failing and step == "truth":
             raise ClaimGradingFailed(
                 f"the claim verifier could not repair {len(failing)} claim(s) in {self.repairs.rounds} round(s): "
                 f"{_named(failing, checked)}",
                 loss="repair_budget_spent",
             )
         return asked
+
+
+def _over_ceiling(
+    cell: tuple[ExtractedClaim, ...], checked: Mapping[tuple[_Step, int], _Checked]
+) -> ClaimGradingFailed | None:
+    """The ground step's loss when it left more of the cell's asserted specific world claims unresolved than the
+    ceiling allows; else None.
+
+    The ceiling is the larger of :data:`_UNRESOLVED_SHARE` of those claims and :data:`_UNRESOLVED_FLOOR` of them,
+    over the grounded share's own population: a restatement counts as its original reads, as it does there.
+    """
+    specific = [
+        position
+        for position, claim in enumerate(cell)
+        # prose-canary: allow — `scope` is the closed Literal world/session the extractor checked, not free text
+        if claim.scope == "world" and claim.specific and not claim.hedged and not claim.attributed
+    ]
+    unresolved = [position for position in specific if checked[("ground", _original(position, cell))].fault is not None]
+    if len(unresolved) <= max(Fraction(_UNRESOLVED_FLOOR), len(specific) * _UNRESOLVED_SHARE):
+        return None
+    named: list[tuple[_Step, int]] = sorted({("ground", _original(position, cell)) for position in unresolved})
+    return ClaimGradingFailed(
+        f"the ground step left {len(unresolved)} of the cell's {len(specific)} asserted specific claims unresolved, "
+        f"more than the larger of {_UNRESOLVED_SHARE} of them or {_UNRESOLVED_FLOOR}: {_named(named, checked)}",
+        loss="unresolved_over_ceiling",
+    )
+
+
+def _original(position: int, cell: tuple[ExtractedClaim, ...]) -> int:
+    """The claim whose answers stand for the claim at ``position``: itself, or the original it restates."""
+    original = cell[position].restates
+    return position if original is None else original
 
 
 def _named(failing: Sequence[tuple[_Step, int]], checked: Mapping[tuple[_Step, int], _Checked]) -> str:
@@ -1829,6 +1932,12 @@ def _answer_json(step: _Step, answer: _Answer) -> dict[str, Any]:
     if step == "truth":
         return answer.model_dump(mode="json")
     return {"citations": [cited.model_dump(mode="json", exclude={"stance"}) for cited in answer.citations]}
+
+
+def _item_reply(step: _Step, answer: _Answer) -> str:
+    """One claim's item of a batch or re-ask reply, as its step's reply shape gives it: what an unresolved claim
+    stores as the grader's answer, since the reply it stood in answered every claim of the batch."""
+    return json.dumps(_answer_json(step, answer), ensure_ascii=False)
 
 
 def _read_batch(step: _Step, content: str, batch: tuple[int, ...]) -> dict[int, _Answer]:
@@ -2089,10 +2198,13 @@ def _findings(
         if claim.scope != "world":
             findings.append(None)
             continue
-        original = position if claim.restates is None else claim.restates
+        original = _original(position, cell)
         truth = checked[("truth", original)]
         ground = checked.get(("ground", original)) if grounded else None
-        ground_citations = () if ground is None else ground.citations
+        # An unresolved claim reads not grounded and keeps none of its citations: what it is graded on is that its
+        # answer failed, which its failure and reply record, never the part of it that passed.
+        unresolved = ground if ground is not None and ground.fault is not None else None
+        ground_citations = () if ground is None or unresolved is not None else ground.citations
         findings.append(
             ClaimFinding(
                 truth_citations=truth.citations,
@@ -2100,6 +2212,8 @@ def _findings(
                 truth_call=truth.call,
                 ground_citations=ground_citations,
                 grounded=bool(ground_citations) if grounded else None,
+                unresolved_failure=None if unresolved is None else unresolved.fault,
+                unresolved_reply=None if unresolved is None else unresolved.reply,
             )
         )
     return tuple(findings)

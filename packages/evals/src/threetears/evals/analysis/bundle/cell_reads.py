@@ -47,6 +47,7 @@ from threetears.evals.kernel.claims.readings import (
     CLAIM_SILENT_OUTCOME,
     CLAIM_UNREAD_OUTCOME,
     claim_instruments,
+    claim_reading_question,
     claim_reading_ranks,
     describe_judged_reading,
 )
@@ -339,11 +340,12 @@ def judged_measures(
 
 def _check_met(dimension: str, criterion: str, checks: Mapping[str, ClaimCheckReading]) -> bool:
     """Whether a claim reading's judge was checked against people and met the bar on the question the reading rests
-    on: its groundedness reading on ``grounded``, every other reading (truth, and a host's derived ones) on ``true``."""
+    on: its groundedness readings on ``grounded``, every other reading (truth, and a host's derived ones) on ``true``."""
     check = checks.get(criterion)
     if check is None:
         return False
-    question = "grounded" if dimension == f"{criterion}_grounded_share" else "true"
+    grounded = claim_reading_question(dimension, criterion=criterion) == f"{criterion}.grounded"
+    question = "grounded" if grounded else "true"
     return any(held.question == question and held.result == "met" for held in check.questions)
 
 

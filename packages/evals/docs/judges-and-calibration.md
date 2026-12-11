@@ -1193,7 +1193,14 @@ its own, and none enters a case's pass:
 |---|---|---|
 | False claims per answer (`answer.claims_false_per_unit`) | Claims the case's evidence contradicts, per answer | Lower |
 | Share of answers with a false claim (`answer.claims_false_unit_share`) | Answers holding at least one | Lower |
-| Grounded share of specific claims (`answer.claims_grounded_share`), with `grounded_in` | Specific claims the candidate's own documents support | Higher |
+| Grounded share of specific claims (`answer.claims_grounded_share`), with `grounded_in` | Specific claims the candidate's own documents support, an unresolved claim counted as not grounded | Higher |
+| Unresolved share of specific claims (`answer.claims_unresolved_share`), with `grounded_in` | Specific claims whose citation the grader could not repair | Lower |
+
+A claim is unresolved when the grader's citation for it still fails its checks after its repairs, or the repair budget
+runs out before it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking
+nothing, `_grounded_share_resolved` leaves unresolved claims out, the upper bound. An answer with more unresolved
+claims than the larger of 10% of its specific claims or 2 reads none of the three: its groundedness is lost
+(`unresolved_over_ceiling`), since that many failed citations say more about the grader than the answer.
 
 Beside them, and ranking nothing, each answer's asserted claims are counted true (`_true`), false (`_false`) and
 undetermined (`_undetermined`: no shared evidence settled them), which add up to its asserted claims, and the false

@@ -295,7 +295,12 @@ def test_a_lost_criterion_a_lost_ground_step_and_a_pending_tally_each_leave_only
     runs, results = _campaign()
     run = runs[1]
     base = results[run.id][0]
-    ranked = {f"{RULES}_false_per_unit", f"{RULES}_false_unit_share", f"{RULES}_grounded_share"}
+    ranked = {
+        f"{RULES}_false_per_unit",
+        f"{RULES}_false_unit_share",
+        f"{RULES}_grounded_share",
+        f"{RULES}_unresolved_share",
+    }
 
     sibling = results[run.id][1]
     lost = base.model_copy(
@@ -310,7 +315,10 @@ def test_a_lost_criterion_a_lost_ground_step_and_a_pending_tally_each_leave_only
         update={"claim_tallies": {**base.claim_tallies, RULES: _tally(false=1, ground_loss="unreadable")}}
     )
     held = [record for record in _rows(ground, run) if record.instrument == RULES]
-    assert {r.rubric_dim for r in held if r.outcome == CLAIM_LOST_OUTCOME} == {f"{RULES}_grounded_share"}
+    assert {r.rubric_dim for r in held if r.outcome == CLAIM_LOST_OUTCOME} == {
+        f"{RULES}_grounded_share",
+        f"{RULES}_unresolved_share",
+    }
     assert {r.rubric_dim: r.value for r in held}[f"{RULES}_false_per_unit"] == 1.0, "truth stands on a ground loss"
 
     pending = base.model_copy(update={"claim_tallies": {}, "claim_failures": {RULES: "trace_pending"}})
@@ -371,7 +379,7 @@ def test_a_claim_reading_never_enters_a_trial_s_pass_or_its_composite() -> None:
 # --- the bundle -----------------------------------------------------------------------------------------------------
 
 
-def test_the_three_ranked_readings_are_judged_measures_named_by_the_unit() -> None:
+def test_the_ranked_readings_are_judged_measures_named_by_the_unit() -> None:
     bundle = _ranked()
     measures = {measure.name: measure for measure in bundle.judged_measures}
 
@@ -379,9 +387,10 @@ def test_the_three_ranked_readings_are_judged_measures_named_by_the_unit() -> No
         f"{RULES}_false_per_unit",
         f"{RULES}_false_unit_share",
         f"{RULES}_grounded_share",
+        f"{RULES}_unresolved_share",
         f"{SCOUT}_false_per_unit",
         f"{SCOUT}_false_unit_share",
-    }, "diagnostics stay in the projection; the fiction rung has no grounded share"
+    }, "diagnostics stay in the projection; the fiction rung has no groundedness reading"
     false_rate = measures[f"{RULES}_false_per_unit"]
     assert (false_rate.instrument, false_rate.higher_is_better, false_rate.value_range) == (RULES, False, None)
     assert false_rate.reader_name == f"False claims per answer ({RULES})"
@@ -644,7 +653,8 @@ def test_undeclared_documents_on_one_arm_withhold_the_grounded_share_alone_as_a_
     built = report_input(campaign_bundle(bundle))
     assert built.caveat_list is not None
     lost = next(c for c in built.caveat_list if c.id == f"claims_lost:{RULES}")
-    assert lost.readings == [f"rules/{RULES}_grounded_share"] and len(lost.arms) == 1
+    assert set(lost.readings) == {f"rules/{RULES}_grounded_share", f"rules/{RULES}_unresolved_share"}
+    assert len(lost.arms) == 1
 
 
 def _all_on_one_arm(cases: int) -> bool:

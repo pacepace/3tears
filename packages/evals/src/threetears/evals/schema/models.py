@@ -6204,7 +6204,11 @@ class JudgeEvidence(CoreShapeModel):
 #: (``supports``, ``contradicts``) and a call's ``role`` (``extract``, ``truth``, ``ground``, ``repair``, ``web``).
 
 #: Why a cell lost a claim criterion's readings, which the cell keeps for every other reading: ``cut_short`` (a reply
-#: the provider cut off), ``unreadable`` (a reply that would not parse after its retries), ``repair_budget_spent``,
+#: the provider cut off), ``unreadable`` (a reply that would not parse after its retries), ``repair_budget_spent``
+#: (an item still failing its checks after its repairs, or past the repair budget; never a ground citation, which leaves
+#: its claim unresolved instead), ``unresolved_over_ceiling`` (more of a cell's asserted specific claims were left
+#: unresolved by the ground step than the larger of 10% of them or 2 claims: only the ground step is lost, as
+#: :attr:`ClaimTally.ground_loss`, so a grader whose citations mostly fail reads as lost and never as ungrounded claims),
 #: ``provider_error`` (the judge's provider failed a call, or a completion broke the protocol),
 #: ``protocol_defect`` (a ground call's completion broke the protocol: the host's client is at fault, and only the
 #: ground step is lost, as :attr:`ClaimTally.ground_loss`, since a defect in any other step fails the run),
@@ -6230,6 +6234,7 @@ KnownClaimLoss = Literal[
     "cut_short",
     "unreadable",
     "repair_budget_spent",
+    "unresolved_over_ceiling",
     "provider_error",
     "protocol_defect",
     "documents_undeclared",
@@ -6603,6 +6608,27 @@ class GradedClaim(CoreShapeModel):
         default=None,
         description="Whether a document the candidate itself was given supports it; None where no criterion asked.",
     )
+    unresolved: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Its ground answer still failed its checks after its repair rounds, or the cell's repair budget "
+        "left it un-asked: it reads not grounded, with no ground citation, and its ground step stands. False (left "
+        "out) otherwise, and on every grade stored before the field, when such a claim lost the cell its ground step.",
+    )
+    unresolved_failure: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Where it is unresolved: the check its last ground answer failed, as a repair names it to the "
+        "grader. None (left out) otherwise.",
+    )
+    unresolved_reply: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Where it is unresolved: the grader's last answer for it, as given: a repair's whole reply, or its "
+        "item of a batch's reply. None (left out) otherwise.",
+    )
     evidence_conflict: bool = Field(
         default=False,
         description="Case evidence both supports and contradicts it, and no document's override settles which stands. "
@@ -6625,7 +6651,8 @@ class GradedClaim(CoreShapeModel):
 
         :raises ValueError: The excerpt's offsets are not its length; a session claim carries a truth or web grade; a
             world claim has no verdict or no deciding call; the verdict and what decided it disagree; a web check
-            nobody nominated; or a ground citation that contradicts.
+            nobody nominated; a ground citation that contradicts; or an unresolved claim that is grounded, keeps a
+            ground citation, or lacks its failure or its reply, or a failure or a reply on a claim that is not.
         """
         if self.end - self.start != len(self.excerpt) or self.end <= self.start:
             raise ValueError(
@@ -6645,6 +6672,9 @@ class GradedClaim(CoreShapeModel):
                 self.evidence_conflict,
                 self.web != "none",
                 self.decided_by is not None,
+                self.unresolved,
+                self.unresolved_failure is not None,
+                self.unresolved_reply is not None,
             )
             if any(graded):
                 raise ValueError(f"session claim {self.claim!r} is graded by no truth, ground or web step")
@@ -6675,6 +6705,15 @@ class GradedClaim(CoreShapeModel):
             raise ValueError(f"claim {self.claim!r}: a ground citation only supports")
         if self.grounded and not self.ground_citations:
             raise ValueError(f"claim {self.claim!r} reads grounded, and cites no document that supports it")
+        if (self.unresolved_failure is not None, self.unresolved_reply is not None) != (self.unresolved,) * 2:
+            raise ValueError(
+                f"claim {self.claim!r}: an unresolved claim stores its failure and the grader's last reply, and only "
+                "an unresolved claim does"
+            )
+        if self.unresolved and (self.grounded is not False or self.ground_citations):
+            raise ValueError(
+                f"claim {self.claim!r} is unresolved, which reads not grounded and keeps no ground citation"
+            )
         return self
 
 
@@ -6787,7 +6826,7 @@ class ClaimGrade(CoreShapeModel):
         :raises ValueError: Two refs alike; a citation of no ref; a deciding call it did not make; a restatement of no
             earlier claim of its scope, or one whose web state is not its original's; a web check of no claim, of one
             twice, of a restatement, or for a claim not checked; a claim's verdict that is not the one its web check
-            gives; a claim grounded where the ground step was lost; or a grade that made no call and holds anything
+            gives; a claim grounded or unresolved where the ground step was lost; or a grade that made no call and holds anything
             but its identity (a silent cell's grade lists no claim, numbers no evidence and loses no step).
         """
         if not self.calls and (
@@ -6806,6 +6845,11 @@ class ClaimGrade(CoreShapeModel):
         if self.ground_loss is not None and any(claim.grounded for claim in self.claims):
             raise ValueError(
                 f"a claim grade grounds a claim, and its ground step was lost ({self.ground_loss!r}), which grounds none"
+            )
+        if self.ground_loss is not None and any(claim.unresolved for claim in self.claims):
+            raise ValueError(
+                f"a claim grade leaves a claim unresolved, and its ground step was lost ({self.ground_loss!r}), which "
+                "reads no claim's ground answer"
             )
         refs = [entry.ref for entry in self.evidence]
         if twice := sorted({ref for ref in refs if refs.count(ref) > 1}):
@@ -6880,6 +6924,14 @@ class ClaimJudgeCounts(CoreShapeModel):
     hedged_contradicted: int = Field(ge=0)
     attributed_contradicted: int = Field(ge=0)
     grounded_specific: int = Field(ge=0, description="Asserted specific claims a grounded_in document supports.")
+    unresolved_specific: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: value == 0,
+        description="Asserted specific claims the ground step left unresolved (GradedClaim.unresolved), none of them "
+        "grounded. 0 (left out) when none was, and on a tally stored before the count, which is true of it: then a "
+        "claim left unresolved lost the cell its ground step.",
+    )
     unverifiable: int = Field(ge=0)
     true_ungrounded: int = Field(ge=0)
     web_decided: int = Field(ge=0, description="Asserted claims whose verdict the web decided.")
@@ -6920,6 +6972,12 @@ class ClaimJudgeCounts(CoreShapeModel):
                 self.hedged_contradicted + self.attributed_contradicted,
             ),
             ("grounded_specific", self.grounded_specific, self.asserted_specific),
+            # An unresolved claim reads not grounded, so the two are apart among the asserted specific claims.
+            (
+                "grounded_specific + unresolved_specific",
+                self.grounded_specific + self.unresolved_specific,
+                self.asserted_specific,
+            ),
             ("contradicted + unverifiable + true_ungrounded", self.claims - supported, self.claims),
             # A conflict reads unverifiable, or supported in a grade stored before conflicts were asked again.
             ("evidence_conflicts", self.evidence_conflicts, supported + self.unverifiable),
@@ -7066,7 +7124,8 @@ class ClaimTally(CoreShapeModel):
 
         :raises ValueError: More units with a false claim than units, or than asserted contradicted claims (a unit
             holds a false claim only by holding one); derived readings beside a reader's defect; a grounded claim where no documents were declared, where the
-            ground step was lost, or where the criterion asks no groundedness; a lost ground step where it asks none;
+            ground step was lost, or where the criterion asks no groundedness; an unresolved claim anywhere but a ground
+            step that was asked and not lost; a lost ground step where it asks none;
             a ground step lost to undeclared documents where documents were declared; a silent cell counting a unit,
             a claim, a loss or a derived reading; or two entries for one judge.
         """
@@ -7119,6 +7178,12 @@ class ClaimTally(CoreShapeModel):
             raise ValueError(
                 f"a tally counts grounded claims, and the cell lost its ground step ({self.ground_loss!r}), which "
                 "grounds none"
+            )
+        if any(entry.unresolved_specific for entry in self.by_judge) and not (
+            self.grounded and self.documents_declared and self.ground_loss is None
+        ):
+            raise ValueError(
+                "a tally counts unresolved claims, which only a ground step that was asked and not lost leaves"
             )
         keys = [
             (

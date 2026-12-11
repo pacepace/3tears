@@ -1192,14 +1192,18 @@ async def _truth_only() -> Verification:
     )
 
 
-async def test_a_ground_step_past_its_own_repair_budget_loses_only_groundedness() -> None:
+async def test_a_ground_claim_the_cells_repair_budget_leaves_unasked_is_unresolved_and_the_step_stands() -> None:
+    """Two ground claims fail and the step has one repair item: the first is asked again and resolves, the second is
+    left unresolved, storing the failure a repair would name and its item of the batch's reply. The step stands, and
+    every truth verdict is as it was."""
     client = _FakeScriptedClient(
         [
             _batch(_answer(0, _BAD)),
             _batch(_answer(1, _WRITTEN_BY_IDA_VENN), _answer(2)),
             _repair(_CONTRADICTED_BY_THE_BOUND_VOLUME),
             _ground((0, [_BAD_GROUND])),
-            _ground((1, [_BAD_GROUND]), (2, [_BAD_GROUND])),
+            _ground((1, [_BAD_GROUND]), (2, [])),
+            _ground_repair(),
         ]
     )
 
@@ -1209,17 +1213,19 @@ async def test_a_ground_step_past_its_own_repair_budget_loses_only_groundedness(
         grounded_in=("run",),
         repairs=RepairBudget(rounds=2, max_items_per_cell=1),
     )
-    alone = await _truth_only()
-
-    assert verification.ground_loss == "repair_budget_spent"
-    assert verification.ground_failure is not None and "would ask 3 ground claim(s)" in verification.ground_failure
-    assert [f.truth_citations if f else None for f in verification.findings] == [
-        f.truth_citations if f else None for f in alone.findings
-    ]
-    assert all(f is not None and f.grounded is None and f.ground_citations == () for f in verification.findings)
     graded = _grade(_CLAIMS, verification).claims
-    assert [claim.verdict for claim in graded] == ["contradicted", "supported", "unverifiable"]
-    assert [call.role for call in verification.calls] == ["truth", "truth", "repair", "ground", "ground"]
+
+    assert verification.ground_loss is None
+    assert [call.role for call in verification.calls] == ["truth", "truth", "repair", "ground", "ground", "repair"]
+    assert [(claim.grounded, claim.unresolved) for claim in graded] == [(False, False), (False, True), (False, False)]
+    assert (
+        graded[1].unresolved_failure
+        == "it cites S7, which is no evidence shown here; cite the refs listed under Evidence"
+    )
+    assert graded[1].unresolved_reply == json.dumps({"citations": [_BAD_GROUND]})
+    assert [claim.verdict for claim in graded] == [
+        claim.verdict for claim in _grade(_CLAIMS, await _truth_only()).claims
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1230,11 +1236,10 @@ async def test_a_ground_step_past_its_own_repair_budget_loses_only_groundedness(
         (
             [
                 _ground((0, [_BAD_GROUND])),
-                _ground((1, []), (2, [])),
-                _ground_repair(_BAD_GROUND),
-                _ground_repair(_BAD_GROUND),
+                _ground((1, [_BAD_GROUND]), (2, [_BAD_GROUND])),
+                *[_ground_repair(_BAD_GROUND)] * 6,
             ],
-            "repair_budget_spent",
+            "unresolved_over_ceiling",
         ),
     ],
 )
@@ -1256,6 +1261,58 @@ async def test_a_lost_ground_step_leaves_every_truth_verdict_as_it_was(ground_re
         claim.verdict for claim in _grade(_CLAIMS, alone).claims
     ]
     assert all(f is not None and f.grounded is None for f in verification.findings)
+
+
+_LOTS = (Segment(text=" ".join(f"Lot {n} sold for {n} pounds." for n in range(1, 51)), unit=0),)
+
+
+def _lots(count: int) -> tuple[ExtractedClaim, ...]:
+    """``count`` asserted specific claims, all in one unit, so each step asks one batch."""
+    return tuple(
+        _claim(_LOTS, 0, f"Lot {n} sold for {n} pounds.", f"Lot {n} sold for {n} pounds") for n in range(1, count + 1)
+    )
+
+
+@pytest.mark.parametrize(
+    ("claims", "unresolved", "loss"),
+    [
+        pytest.param(6, 2, None, id="2-of-6-the-floor-keeps-it"),
+        pytest.param(6, 3, "unresolved_over_ceiling", id="3-of-6-loses-it"),
+        pytest.param(50, 5, None, id="5-of-50-a-tenth-keeps-it"),
+        pytest.param(50, 6, "unresolved_over_ceiling", id="6-of-50-loses-it"),
+    ],
+)
+async def test_unresolved_claims_past_the_larger_of_a_tenth_or_two_lose_the_ground_step(
+    claims: int, unresolved: int, loss: str | None
+) -> None:
+    cell = _lots(claims)
+    client = _FakeScriptedClient(
+        [
+            _batch(*(_answer(position) for position in range(claims))),
+            _ground(*((position, [_BAD_GROUND] if position < unresolved else []) for position in range(claims))),
+        ]
+    )
+
+    verification = await _verify(
+        client,
+        cell,
+        key=None,
+        documents=(_MESSY_PAGE,),
+        grounded_in=("run",),
+        repairs=RepairBudget(rounds=0, max_items_per_cell=0),
+    )
+    graded = _grade(cell, verification).claims
+
+    assert verification.ground_loss == loss
+    if loss is None:
+        assert sum(claim.unresolved for claim in graded) == unresolved
+        assert all(claim.grounded is False for claim in graded)
+    else:
+        assert verification.ground_failure is not None
+        assert f"left {unresolved} of the cell's {claims} asserted specific claims unresolved" in (
+            verification.ground_failure
+        )
+        assert all(claim.grounded is None and not claim.unresolved for claim in graded)
 
 
 # --- the code checks, each a repair item ----------------------------------------------------------------------------
@@ -2283,10 +2340,10 @@ async def test_the_price_ceiling_bounds_the_reask() -> None:
 
 
 #: The identity of :func:`_verifier` over a client of :data:`_MODEL`, with :data:`_WHOLE` and :data:`_REPAIRS`, from
-#: the shipped prompts, schemas, selection, batch and sentence-break rules, quote cap, attempts and fold. Produced by
+#: the shipped prompts, schemas, selection, batch, unresolved and sentence-break rules, quote cap, attempts and fold. Produced by
 #: ``ClaimVerifier.identity`` itself; it moves with any change to them, and with the fold's tables or Unicode
 #: version, which is a new definition: write the new value here deliberately.
-_PINNED_IDENTITY = "scripted/verify|claimverify:ccd45a1bd584"
+_PINNED_IDENTITY = "scripted/verify|claimverify:f1b373fd34af"
 
 
 def test_the_identity_names_the_model_and_moves_with_every_budget_and_setting() -> None:
