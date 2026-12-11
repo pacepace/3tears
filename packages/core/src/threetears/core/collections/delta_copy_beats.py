@@ -62,7 +62,7 @@ from typing import Final, Literal
 
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.collections.l2_degrade import degrade_l2
-from threetears.core.coordination.lease import KVLease, LeaseUnavailable
+from threetears.core.coordination.lease import RELEASED_MARKER_TTL, KVLease, LeaseUnavailable
 from threetears.nats.errors import KvError
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter, gauge
@@ -420,7 +420,9 @@ class CopyBeats(CopyPositionsReader):
         """
         try:
             bucket = await self._lease.bucket()
-            await bucket.delete(key=self._key(self._own()))
+            # a lapsing marker: the key names this copy, which is never written again once it stops, so a plain
+            # delete's marker was kept (and listed by every recovery pass) until the hub's next start swept it
+            await bucket.delete(key=self._key(self._own()), marker_ttl=RELEASED_MARKER_TTL)
         except KvError as exc:
             # a beat left behind goes stale and the recovery removes it as a gone copy's (recover_pass)
             degrade_l2(
@@ -503,7 +505,8 @@ class CopyBeats(CopyPositionsReader):
                 if (now - beat.beat_at).total_seconds() <= self._stale_seconds:
                     live += 1
                     continue
-                await bucket.delete(key=key, revision=revision)
+                # a lapsing marker, as the copy's own clean stop leaves (stop)
+                await bucket.delete(key=key, revision=revision, marker_ttl=RELEASED_MARKER_TTL)
                 removed.append(beat.copy)
                 _GONE.inc()
                 log.warning(
