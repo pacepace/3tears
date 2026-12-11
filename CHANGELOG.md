@@ -90,6 +90,30 @@ direct get of a key's last record (already granted for reads). The reports pod c
 `PodTenants` (a wildcard reader past the log's age is judged by age, as before). Roll every reader and writer of the
 log before any site turns kept records on.
 
+### core: a set's whole rewrite asked by hand, kept in the pod-state bucket
+
+**Added**. `threetears.core.collections.rewrite_requests`: one record a file set (`RewriteRequest`: `set_name`,
+`version`, `committed`, `why`, `when`, `asked`) under the caller's lease-stored `REWRITE_REQUEST_PREFIX`, key
+`rewrite_request_key(set_name, prefix=)`, in the pod-state bucket (no per-entry lifetime). `ask_rewrite(bucket,
+set_name, take=, why=, prefix=)` opens it at a number `take` hands out (`ScopeEpochs.fresh_version`), or answers the
+open one asked again (same number, `asked` raised by compare-and-set so every follow hears it; no second number);
+`read_rewrite` reads it by key; `clear_rewrite(bucket, request, prefix=)` deletes it at its own number alone, leaving a
+lapsing marker. `RewriteFollow(bucket, prefix, heard).run()` watches the prefix and calls back with every open request
+once caught up and after each change, resuming on the client's reconnect as the landed follow does.
+**Consumers**: none need a change; reports' hand rebuild of one report's files uses it (owner ruling 2026-12-11).
+
+### core: a fresh version number with no data change, and a claim that rewrites a current cut at it
+
+**Added**. `ScopeEpochs.fresh_version(conn=)` takes the next number from the lanes' counter (`WHOLE.issued`) in one
+keyed statement and moves nothing else: no scope, no data version, no write in progress, no row message, so no reader
+is woken. It answers `FreshVersion(version, committed)`: every later `begin` and commit epoch is above `version`, and
+`committed` is the data's version the take found (a caller labelling a copy's rows with the number reads a copy
+holding at least it). A table no write has taken the lanes' counter on refuses with `FreshVersionRefusedError`,
+changing nothing. `CutClaims.claim` and `CutClaims.advance_behind` take `rewrite_below=`: a listing reaching the
+asked position below that version is advanced, not answered current, so a cut can be rewritten whole at a fresh
+number once across replicas (the second finds the first's listing at it, current).
+**Consumers**: none need a change; reports' hand rebuild of one report's files uses both (owner ruling 2026-12-11).
+
 ### core, epoch, nats: a change-log record the log refuses for its size is refused typed and counted
 
 **Changed**. A record whose rows carry their values (an L2-first commit, `advance_continuing`) is stored whole and
