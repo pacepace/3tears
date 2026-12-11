@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: each writer holding has its own number; an older holding neither publishes a full nor sweeps one (expand)
+
+**Fixed** (cobalt dev replay: both reports pods folded at term 5557 after letting go of the lease. One's clean-up,
+496 files, deleted the parts the other had written but not yet published. The other then published them, 522
+deleted, so every later full named a part no longer on the volume and every fold round failed on it). The fold's term
+is the write's version, so two holdings with no write between share it. `HeldLease.holding` is the KV revision the
+lease's entry got when the holding began, a number every later holding's is above. `CoalescedRun.holding` (and
+`CoalescedOperation.holding` in agent-tools) gives the number of the run in progress. `DeltaFolds.start(holding=)` claims `(term, holding)` on the volume (`.fulls/holding.json`,
+`claim_holding`, `claimed_holding`) and hands it to every round. `publish_full_manifest(holding=)` refuses an older
+pair with `StaleHoldingError`, a `StaleTermError`, so each round's stale path keeps its files.
+`deletable_full_files(term=, holding=)` lists nothing for an older pair. Each manifest records its `holding`. A
+manifest without it reads as before, and old readers ignore it. Design decision 61. **Consumers:** reports must pass
+`holding=` to `DeltaFolds.start` (its refresh operation's `CoalescedOperation.holding`) for the fence to take effect.
+Without it, folds work as before. The contract step, which refuses a publish without a holding, comes later.
+
 ### core: a pool job's wait for a worker, and a writer's drops naming, timed
 
 **Added** (reports' dev replay 2026-12-11: a forecast update's naming of its drops waited 5-34 s for one of the pod's
