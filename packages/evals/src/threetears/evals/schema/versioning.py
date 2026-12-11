@@ -594,10 +594,12 @@ CORE_SCHEMA_VERSION: int = 15
 #:   False) records that the ground step made a call, which alone gives a cell an unresolved share; a tally stored
 #:   before it has none. An empty grader reply is stored as the empty string it was. The open vocabulary
 #:   ``ClaimLoss`` gains ``unresolved_over_ceiling``: a ground step lost alone because more of the cell's asserted
-#:   specific claims were left unresolved than the larger of 10% of them or 2. In no identity, key, label key or
-#:   digest. An older build reads an unresolved claim as not grounded, which it is, and keeps the fields and the loss
+#:   specific claims were left unresolved than the larger of 10% of them or 2; on such a grade each unresolved claim
+#:   keeps its failure and reply, ``grounded`` None, and its tally counts none unresolved. In no identity, key, label
+#:   key or digest. An older build reads an unresolved claim as not grounded, which it is, and keeps the fields and the loss
 #:   under its newer-minor tolerance. A claim citation, and a web check's record, cite by sentence or row ids:
-#:   ``ClaimCitation.ids`` and ``WebCheckRecord.ids`` (default empty, any number of one piece of evidence) with
+#:   ``ClaimCitation.ids`` and ``WebCheckRecord.ids`` (default empty, any number of one piece of evidence; a reply
+#:   naming several pieces in one citation is stored as a citation of each) with
 #:   ``spans`` (default empty: each id's code-point offsets into the stored text it is cut from, a passage's into its
 #:   document's whole text, None for a title) and ``text`` (default None), the cited sentences as the evidence holds
 #:   them; ``value_words`` and ``subject_words`` (default None) store the words the grader says it relied on, as it
@@ -611,15 +613,18 @@ CORE_SCHEMA_VERSION: int = 15
 #:   ``EvalResult.claim_regrades`` (default empty, left out while empty), each a ``ClaimRegrade`` (``criteria``,
 #:   ``fingerprints``, ``lost``, ``judge_model``, ``usage``, ``cost_usd``, ``rejudged_at``) whose ``prior`` keeps, per
 #:   criterion, a ``ClaimRegradePrior``: the fingerprint, and tally or loss, it replaced; the grade it replaced is kept
-#:   on the trace, ``EvalTrace.claim_grades_replaced`` (default empty, left out while empty, outside
-#:   ``CLAIM_TRACE_BYTES``: criterion -> the grades replaced, oldest first). Read for its spend and never as a reading:
+#:   on the trace, ``EvalTrace.claim_grades_replaced`` (default empty, left out while empty, counted in
+#:   ``CLAIM_TRACE_BYTES`` beside the live grades: criterion -> the grades replaced, oldest first). Read for its spend and never as a reading:
 #:   no reader pools a prior tally or a replaced grade. In no identity, key, label key or digest. Such a re-grade
 #:   searches nothing: a claim it nominates that no stored web check is of reads ``web`` ``skipped_cap`` with
 #:   ``GradedClaim.web_unstored`` (default False, left out while False) naming why, counted apart in
 #:   ``ClaimJudgeCounts.web_unstored`` (default 0, left out while 0); a check it re-read that was made of another
-#:   proposition names it, ``WebCheckRecord.searched_for`` (default None, left out while None). A build at core minor
+#:   proposition names it, ``WebCheckRecord.searched_for`` (default None, left out while None); and the grade and its
+#:   tally record that its web step read the cell's stored checks, ``ClaimGrade.web_stored`` and
+#:   ``ClaimTally.web_stored`` (default False, left out while False), which the claim definitions coordinate reads, so
+#:   such web readings pool apart from a live search's. A build at core minor
 #:   27 or below reads such a result's new tally, fingerprint and grade as it reads any, and keeps the record, the
-#:   replaced grades and the three fields under its newer-minor tolerance, leaving the re-grade's spend out of a
+#:   replaced grades and the new fields under its newer-minor tolerance, leaving the re-grade's spend out of a
 #:   budget and reading such a claim as ``skipped_cap``, which it is. The same-minor builds before them (below) refuse
 #:   each of the three as they refuse the record. The builds of this
 #:   line at this same minor 28 from before these two fields (the claims-unresolved chunk builds pushed before the

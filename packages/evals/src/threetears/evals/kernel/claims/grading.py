@@ -550,6 +550,7 @@ async def grade_criterion(
                 ground_loss=verification.ground_loss,
                 web_loss=loss,
                 web_replayed=web.replayed and bool(records),
+                web_stored=stored_web is not None,
             )
 
         grade, failure = within_the_trace(

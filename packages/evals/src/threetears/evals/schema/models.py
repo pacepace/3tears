@@ -7032,6 +7032,14 @@ class ClaimGrade(CoreShapeModel):
         description="Its web checks read results a recording served, never a live search: a check that needs a live "
         "search over this grade is not available (replayed). Left out while False.",
     )
+    web_stored: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Its web step searched nothing: it read again, under the grade's definition, the web checks its "
+        'cell stored when it was graded under an earlier one (a re-grade, `claims_definition="current"`). Its web '
+        "readings rest on the original run's searches and windows, a known input difference from a cell that searched "
+        "live, so it joins the criterion's definitions coordinate and the two never pool. Left out while False.",
+    )
 
     @model_validator(mode="after")
     def _references_resolve(self) -> Self:
@@ -7056,6 +7064,7 @@ class ClaimGrade(CoreShapeModel):
             or self.ground_loss is not None
             or self.web_loss is not None
             or self.web_replayed
+            or self.web_stored
         ):
             raise ValueError(
                 "a claim grade that made no call is a silent cell's: it lists no claim, numbers no evidence, checks "
@@ -7341,6 +7350,13 @@ class ClaimTally(CoreShapeModel):
         exclude_if=lambda value: not value,
         description="Its grade's `web_replayed`: the cell's web checks read results a recording served, never a live "
         "search, so a page says its web verdicts are a recording's. Left out while False.",
+    )
+    web_stored: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Its grade's `web_stored`: its web step read again the checks its cell stored, under a later "
+        "definition, and searched nothing; its readings pool apart from a cell that searched live under the same "
+        "definition (claim_definitions). Left out while False.",
     )
     asserted_true: int | None = Field(
         default=None,

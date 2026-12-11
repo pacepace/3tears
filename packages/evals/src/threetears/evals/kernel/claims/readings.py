@@ -828,7 +828,8 @@ def claim_tally(
       unverifiable, and the tally carries the grade's ``web_loss``, read off the stored grade so a tally recomputed
       from it keeps the loss.
     - **Replayed web checks**: the tally carries the grade's ``web_replayed``, so a page can say its web verdicts read
-      a recording, never a live search.
+      a recording, never a live search; and its ``web_stored``, so a re-grade's web readings over the checks its cell
+      stored pool apart from a live search's (:func:`~threetears.evals.kernel.scoring.claim_definitions`).
 
     :param grade: The criterion's grade of the cell.
     :param evidence: The claim evidence it graded.
@@ -926,6 +927,7 @@ def claim_tally(
         ground_loss=ground_loss,
         web_loss=grade.web_loss,
         web_replayed=grade.web_replayed,
+        web_stored=grade.web_stored,
         asserted_true=true,
         # A cell that declared no documents asked no ground step, whatever calls its grade holds.
         ground_asked=grounded_in is not None

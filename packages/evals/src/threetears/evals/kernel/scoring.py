@@ -43,7 +43,7 @@ import dataclasses
 import math
 from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.hashing import canonical_digest
@@ -901,6 +901,11 @@ def cut_unrecorded(cuts: ClaimCuts) -> bool:
 ClaimDefinitions = Mapping[str, Collection[str | None]]
 
 
+#: Joined to a claim criterion's fingerprint in its definitions coordinate where the cell's web step read again the
+#: checks it stored (``ClaimTally.web_stored``): the same definition, read over another run's searches.
+_STORED_WEB_MARK: Final = "+stored-web"
+
+
 def claim_definitions(results: Iterable[ResultView]) -> dict[str, frozenset[str | None]]:
     """The definitions a run's claim criteria were graded under, per criterion: part of the definition of every claim
     reading, and of every reading a host derives from a claim criterion (owner, 2026-12-11).
@@ -908,7 +913,10 @@ def claim_definitions(results: Iterable[ResultView]) -> dict[str, frozenset[str 
     Read off each cell that holds the criterion, tallied or lost: the fingerprint it records for it
     (``EvalResult.claim_fingerprints``), else its tally's. A cell graded again under a later definition
     (``EvalResult.claim_regrades``) records the later one, so a run re-graded whole reads today's definition alone,
-    and one re-graded in part reads two (:func:`claims_mixed`).
+    and one re-graded in part reads two (:func:`claims_mixed`). A tally whose web step read again the checks its cell
+    stored, searching nothing (``ClaimTally.web_stored``), reads its fingerprint with :data:`_STORED_WEB_MARK` after it:
+    its web readings rest on the original run's searches and windows, a known input difference from a cell that
+    searched live under the same definition, so the two never pool by assumption.
 
     :param results: The run's results (all of them, or every one its claims phase reached).
     :return: criterion -> its fingerprints, by criterion name; empty for a run none of whose cells held a criterion.
@@ -918,9 +926,12 @@ def claim_definitions(results: Iterable[ResultView]) -> dict[str, frozenset[str 
         for name in (*result.claim_tallies, *result.claim_failures):
             tally = result.claim_tallies.get(name)
             recorded = result.claim_fingerprints.get(name)
-            held.setdefault(name, set()).add(
+            fingerprint = (
                 recorded if recorded is not None else tally.criterion_fingerprint if tally is not None else None
             )
+            if fingerprint is not None and tally is not None and tally.web_stored:
+                fingerprint += _STORED_WEB_MARK
+            held.setdefault(name, set()).add(fingerprint)
     return {name: frozenset(fingerprints) for name, fingerprints in sorted(held.items())}
 
 
