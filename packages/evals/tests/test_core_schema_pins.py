@@ -98,12 +98,12 @@ CORE_SHAPE_DIGESTS: dict[str, str] = {
     "eval_judge_temperature_check": "3b786312a5f587b7ea125df97f91617c0f6439686da237ff48b5153aaae0e754",
     "eval_launch": "f15d3a93944165ee716864dc862e12add8d0adc743f35388ba4315968a343a3c",
     "eval_out_of_run_spend": "0776bd1a1bd1e79f984634dbb160e6c9aacf04a037fb7b1c00377845cfc7c187",
-    "eval_result": "a170d73cef2eca79272b23a61ca10027f4481a7ed354a98c08187a8e7fb1b03b",
+    "eval_result": "1550626653424c2e635c7cca899372025bee08e3f03e5fc53c22aa60cb21e4bf",
     "eval_run": "5cd7a673228fbb24cb50ccb07548cb99b7df5bf76bca1394e532fbce5f93289c",
     "eval_schedule_fire": "66239fb9423a953b8e54de80b4e00c1411f6447c24c04ba9987be606f03fc5ac",
     "eval_second_judge_pass": "246da36e09ef7cff358308857c9b5d1efd057f76e5f5b2af4852ab2e8392f116",
     "eval_sweep": "71bd71676a3820d66e11658a142af2547d93cc91ff403462006399af56ed16c3",
-    "eval_trace": "4b6be3b1824e3d1d72ac5d14ba7abfe178581a7ac22636ee298d80841e6de893",
+    "eval_trace": "9685c453de9fb62c55f433df827df40f56db57e56a78598eca4b1491d94e0a72",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

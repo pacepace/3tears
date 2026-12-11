@@ -144,6 +144,7 @@
 "threetears.evals.schema.DocLifecycle": "provisional",
 "threetears.evals.schema.DocOrigin": "provisional",
 "threetears.evals.schema.DocTypeFacts": "provisional",
+"threetears.evals.schema.DocumentDigest": "provisional",
 "threetears.evals.schema.DocumentStore": "host-contract",
 "threetears.evals.schema.DSLError": "provisional",
 "threetears.evals.schema.DURABLE_BASELINE_VERSION": "host-contract",
