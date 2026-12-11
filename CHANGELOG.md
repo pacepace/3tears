@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy's pass and apply lines say each step's seconds
+
+**Added** (dev replay, one reports pod: a forecast update's copy pass took 7.1-7.9 s whether its change was 34k or 72k
+rows, 1.25-1.52 s before its stage, 1.3-2.4 s staging, 3.9-4.3 s applying, and the lines could not say where). The
+`copy follower pass applied` line (and the line of a pass whose stamp moved) gains `before_stage`, the seconds of each
+step before the stage (`generations`, `settled`, `take_held_files`, `heard_scopes`, `deferred_scopes`,
+`cleared_prefixes`, `take`) with the held files read, their keys and the keys cleared prefixes reached, and
+`stage_sources`: rows and seconds staged from delta files as they are (`delta_as_is`, with its files), merged from
+files (`merged_from_files`) and read from L3 by key (`keyed_read`, with its keys). The `copy applied a change` line
+gains `pages_by_kind` (pages and rows of each kind: keys, rows, a full's part files) and `steps`: seconds and parts
+written of the change's own pages, the settle hooks, their derived pages and the let-go's publish. Timing only,
+nothing read more. **Consumers:** nothing to change.
 ### core: cut updates let their results go off the event loop
 
 **Fixed** (cobalt dev, two reports pods, 30 minutes of a replayed night: 228 of 283 loop stalls, 23.7 of 27.4 stalled
