@@ -3281,3 +3281,130 @@ def test_a_position_naming_every_cut_of_a_night_size_set_stays_far_under_the_kv_
     tables = {f"table_{n:02d}": f"incarnation-{n:04d}:{10**12 + n}@{10**9 + n}" for n in range(12)}
     value = encoded(tables, cuts)
     assert len(value) * 100 < limit, f"{len(value)} bytes against {limit}"
+
+
+# -- a definition changed under existing files (the owner's ruling, 2026-12-10: rebuilt whole, never patched) ----------
+
+
+def _narrower(cut: str) -> FileSetSpec:
+    """the cut as an older definition declared it: its results table without ``upload_timestamp`` (the definition then
+    gained the column)."""
+    spec = _spec(cut)
+    results = spec.tables[RESULTS_TABLE]
+    schema = pa.schema([field for field in results.schema if field.name != "upload_timestamp"])
+    return replace(spec, tables={**spec.tables, RESULTS_TABLE: replace(results, schema=schema)})
+
+
+async def test_a_cut_whose_files_were_written_under_an_older_definition_is_answered_whole_with_nothing_written(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a named cut whose full was written before its results table gained a column is written a delta of the
+    new columns onto that full (the 2026-12-10 dev pass), leaves a delta saved and unlisted, or lets the set's position
+    pass it before its whole rewrite lands: VA (written under the narrower definition) is answered
+    ``Wrote.REDEFINED`` with nothing under its deltas; S07 (written under the current one) writes its change; the set
+    stays where it was. Once VA's full is written whole under the new definition, the next pass moves the set."""
+    writer = volume.writer()
+    await _full(writer, _narrower("VA"), night_parts["VA"], volume.start)
+    await _full(writer, _spec("S07"), night_parts["S07"], volume.start)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    by_cut = _by_cut(done)
+    va, s07 = by_cut["VA"].write, by_cut["S07"].write
+    assert va is not None and s07 is not None
+    assert va.wrote.name == "REDEFINED", va.wrote
+    assert _files(volume, "VA", "d") == [] and _files(volume, "VA", "md") == [], "a delta was saved for VA"
+    assert by_cut["VA"].failed is None, "a definition change was recorded as a failed build"
+    assert s07.wrote is Wrote.WRITTEN and _deltas(volume, "S07") == [[("S07", _S07_GEO)]]
+    assert not done.advanced and await _stored(positions) == dict(volume.start), "the set passed VA before its full"
+    live = await volume.writer().live(_SET, "VA")
+    assert live is not None and [entry["name"] for entry in live["files"]] == ["full/0-0.arrow"], "VA's files went"
+    # the caller's whole rewrite, at a version above the live one, reaching where VA's keys were read to
+    assert va.reached is not None
+    spec = _spec("VA")
+    await volume.writer().write_full(
+        spec, 1, {RESULTS_TABLE: _cut_rows(spec, night_parts["VA"])}, data_time=_T0, reached=va.reached
+    )
+    after = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"))
+    assert {update.outcome.outcome for update in after.updates} <= {Outcome.CURRENT}
+    assert after.reached is not None and reaches(Recorded(reached=after.reached), _pin(volume))
+
+
+async def test_a_table_the_set_gained_after_its_cuts_were_written_gets_a_position_once_they_are_written_whole(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a set whose cuts were all written before it gained a source table (no listing records a position for
+    it) never gets a position again (the 2026-12-10 dev log), if the refusal says "a cut has no file yet" when every cut
+    has one, or if the cuts to write whole are not named: the settle and a pass name both cuts as unpositioned (no
+    position made, no range read), saying the true reason; once both are written whole reaching every table, the
+    settle makes the position."""
+    cuts = ("VA", "S07")
+    gained = LSF_TABLE
+    before = {table: at for table, at in volume.start.items() if table != gained}
+    for cut in cuts:
+        await _full_at(volume, night_parts, cut, before)
+    with caplog.at_level(logging.WARNING, logger=_cut_updates.__name__):
+        settled = await _settle(pool, lists, volume, copy, positions, cuts)
+    assert settled.position is None and not settled.created
+    assert settled.unfiled == (), "a cut with a file was said to have none"
+    assert getattr(settled, "unpositioned", None) == cuts, "the cuts to write whole were not named"
+    said = [record for record in caplog.records if "no set position created" in record.getMessage()]
+    assert said and all("has no file yet" not in line.getMessage() for line in said), [x.getMessage() for x in said]
+    assert all(line.getMessage().endswith("no listing records a position for every source table") for line in said)
+    assert all(getattr(line, "extra_data", {}).get("unplaced_tables") == [gained] for line in said), "the table named"
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", cuts)
+    assert done.start is None and done.unpositioned == cuts and done.updates == ()
+    assert await _stored(positions) is None
+    # the caller's whole rewrites, reaching every table of the set
+    for cut in cuts:
+        await _full_at(volume, night_parts, cut, _pin(volume), version=1)
+    settled = await _settle(pool, lists, volume, copy, positions, cuts)
+    assert settled.created and settled.unpositioned == ()
+    assert settled.position is not None and set(settled.position) == set(SOURCES)
+
+
+async def test_a_settle_that_makes_no_position_says_which_reason_holds_and_names_the_tables_no_listing_places(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a settle that makes no position says "a cut of the set has no file yet" when no cut's listing was read
+    at all (every cut left out by its failed record), or names no tables: a cut with no file says that; a set whose
+    only cut is left out says no listing was read; each line names the tables no listing places (here, all of them).
+    The third reason, a table no listing records, is the gained-table test's."""
+    record_failed = _failed("record_failed")
+    await record_failed(
+        cast(KvBucketLike, positions),
+        CutKey(_SET, "VA"),
+        version=1,
+        code=_CODE,
+        pinned=_pin(volume),
+        error="E",
+        prefix=FAILED_CUT_PREFIX,
+    )
+    lines = {}
+    for cut in ("S07", "VA"):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=_cut_updates.__name__):
+            settled = await _settle(pool, lists, volume, copy, positions, (cut,))
+        assert settled.position is None and not settled.created
+        (line,) = [record for record in caplog.records if "no set position created" in record.getMessage()]
+        lines[cut] = line
+    assert lines["S07"].getMessage().endswith("a cut of the set has no file yet"), lines["S07"].getMessage()
+    assert lines["VA"].getMessage().endswith("no cut's listing was read"), lines["VA"].getMessage()
+    for line in lines.values():
+        assert sorted(getattr(line, "extra_data", {}).get("unplaced_tables", ())) == sorted(SOURCES), line
