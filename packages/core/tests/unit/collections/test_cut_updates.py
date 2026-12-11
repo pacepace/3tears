@@ -2108,6 +2108,46 @@ async def test_a_set_pass_under_the_callers_claims_announces_each_cut_written_an
     assert not done.advanced and await _stored(positions) == dict(volume.start)
 
 
+async def test_a_set_pass_tells_each_cuts_choice_its_written_record_before_the_cuts_landed_note_is_raised(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a set's pass tells a cut's choice what it wrote (``VersionChoice.wrote``) after the cut's landed note
+    is raised, or not at all, or with another record than the one it answers: a replica following its own notes then
+    reads its own write back by name, the record not yet in its index (reports, plan 3 chunk 16). VA and S07, named by
+    one change and written at 1 under the caller's claims, are each told their own record once, while their notes are
+    still unraised; after the pass each note is 1."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0]), ("S07", _S07_GEO)]))
+    lease = volume.lease("pod-a")
+    notes = LandedCuts(lease)
+    claims = CutClaims(lease, listing=volume.writer(), landed=notes)
+    told: list[tuple[str, FileSetVersion, int | None]] = []
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        async def wrote(record: FileSetVersion) -> None:
+            told.append((cut.cut, record, await notes.read(cut)))
+
+        return VersionChoice(wrote=wrote)
+
+    done = await _set_pass(
+        pool, lists, volume, copy, positions, "unused", ("VA", "S07"), choices=choices, claims=claims
+    )
+    by_cut = _by_cut(done)
+    assert sorted((cut, note) for cut, _r, note in told) == [("S07", None), ("VA", None)], (
+        "a cut was told its write after its note was raised, or not exactly once"
+    )
+    for cut, record, _note in told:
+        assert record is _written(by_cut[cut]), f"{cut} was told another record than the one its write answers"
+        assert int(record.live["version"]) == 1, cut
+        assert await notes.read(CutKey(_SET, cut)) == 1, cut
+
+
 async def test_a_pass_takes_a_lease_or_the_callers_claims_never_both_nor_neither() -> None:
     """Flips if a pass given both a lease and the caller's claims (or neither, or a key prefix beside the claims, which
     carry their own) runs under either rather than refusing before it reads anything: which claims a pass runs under

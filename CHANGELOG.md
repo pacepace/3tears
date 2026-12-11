@@ -14,6 +14,15 @@ fallback: a read with no `execute_arrow` is refused (`AttributeError`), never an
 made Arrow. **Consumers**: reports drops its own `tableau.evaluate.read_arrow` (whose fallback served test doubles
 answering rows alone) and calls this; a double handed to a reader answers `execute_arrow` as the real read does.
 
+### core: a cut's choice is told what it wrote before the cut's landed note
+
+**Added**. `VersionChoice.wrote`: an async callback told the version's `FileSetVersion` once it is written, inside
+the pass, so on `update_set` under the caller's claims it runs before the claim announces the cut's landed note. A
+replica that follows its own set's notes (`LandedFollow`) heard what a set's pass wrote only once `update_set`
+returned, after every note, and read each of its own writes back by name: one `live.json` a written cut. Given
+`wrote`, its index names the version before the note and nothing is read back. None (the default) changes nothing.
+**Consumers**: hand the record to your index in `wrote` rather than after the pass returns.
+
 ### core, agent-tools: the enforcement suite's reds on the line cleared
 
 **Changed**. A pod-state bucket that cannot be opened (`KVLease.state_bucket`'s fallback to the leases bucket), a key
