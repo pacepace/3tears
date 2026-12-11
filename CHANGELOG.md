@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cleared failed-cut record leaves nothing in the leases bucket, and a night's landed notes have a proven size
+
+**Fixed**. A file set's failed-cut record (`failed_cuts`, `file_set_failed.<set>.<cut>`) sits in the shared, bounded
+`leases` bucket, and `clear_failed` deleted it plainly: the delete marker stayed as long as the bucket, one per cut
+that ever failed and was cleared (cobalt dev: 417 markers beside 11 live records, about 200 KB of the 1 MiB). The clear
+now leaves the lapsing marker a released lease leaves (`lease.RELEASED_MARKER_TTL`); a cut failing again meanwhile is
+recorded over it. Same KV call count.
+
+**Added**. `landed_cuts.NIGHT_SET_GROUP_BYTES` (248,832): what one night-size group of sets' landed notes and set
+positions hold in the leases bucket (21 sets, 1,075 cuts: 248,233 bytes, about 219 a note), so the bucket's cap is set
+as groups x this + the leases and beats. A unit test builds the group from the code's own keys and encoders and fails
+when a note or a position changes size.
+
 ### agent-tools, core: a background operation's shared record is at most 4 KiB, and a gone writer's or copy's beat leaves nothing in the leases bucket
 
 **Fixed**. The platform's `leases` bucket is bounded (1 MiB, `discard: new`), and a full bucket refuses every new key:

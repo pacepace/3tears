@@ -93,6 +93,7 @@ __all__ = [
     "Landed",
     "LandedCuts",
     "LandedFollow",
+    "NIGHT_SET_GROUP_BYTES",
     "Reclaim",
 ]
 
@@ -100,6 +101,25 @@ log = get_logger(__name__)
 
 #: the landed notes' keys' leading token, so a note is never a lease's key in the shared leases bucket it sits in
 _LANDED_PREFIX: Final = "file-set-landed"
+
+#: what one night-size group of sets' landed notes and set positions hold in the shared leases bucket, as the NATS
+#: server's memory store counts a message (subject + headers + value + 16 bytes), so the bucket's cap is set from a
+#: number the code proves: groups held at once x this + the leases and beats. A group is the sets one consumer run
+#: writes together: on cobalt dev, the reports product's report set, 21 sets (15 reports, 6 with their internal twin)
+#: of 1,075 cuts. The arithmetic, at that shape:
+#:
+#: - a note, 1,075 of them, 235,155 bytes (about 219 each): the subject ``$KV.aibots-leases.`` + the stored key
+#:   ``tool_pod-<32 hex>.file-set-landed.<category>.<set>.<report>[.internal].<state>`` (about 126), the version as
+#:   decimal text (an epoch, 17), the compare-and-set header its write carries (``Nats-Expected-Last-Subject-Sequence``
+#:   at a 10-digit revision, 61) and the store's 16;
+#: - a set's position, 21 of them, 13,078 bytes (about 623 each): six tables' ``<incarnation>:<count>@<place>`` and
+#:   the ``#named`` mark, with the same header and overhead;
+#: - 248,233 bytes in all, rounded up to the next KiB here.
+#:
+#: Neither is ever removed (a note lives as long as the bucket). ``test_landed_cuts``' size test builds the group from
+#: the code's own keys and encoders and asserts the sum sits in the KiB under this, so a note made one byte bigger
+#: (1,075 bytes a group) fails it, and so does a smaller one until this is lowered to match
+NIGHT_SET_GROUP_BYTES: Final = 248_832
 
 #: how many times an announcement writes again after a compare-and-set lost to another writer: each loss is another
 #: writer's note, read again, and one at or past this version ends it; a second try nearly always lands
