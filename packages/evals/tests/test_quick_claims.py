@@ -50,10 +50,10 @@ MEMORY = ":memory:"
 
 #: A sentence the grader lists as one claim, and the passages it checks one against.
 _SEGMENT = re.compile(r"Segment (\d+):\n(.*?)(?=\n\nSegment \d+:|\n\n# |\Z)", re.S)
-_PASSAGE = re.compile(r"^([SW]\d+)\. From [^\n]*:\n(.*?)(?=\n\n[SKW]\d+\. |\n\n# |\Z)", re.S | re.M)
+#: A shown passage's or window's sentence, under its id (a title's ``.0`` line left out).
+_LINE = re.compile(r"^\[([SW]\d+)\.([1-9]\d*)\] (.*)$", re.M)
 _CLAIM = re.compile(r"^Claim (\d+), [^:]*: (.*)$", re.M)
 _WEB_CLAIM = re.compile(r"^The claim: (.*)$", re.M)
-_SENTENCE = re.compile(r"[^.\s][^.]*\.")
 
 
 @dataclass(frozen=True)
@@ -72,21 +72,30 @@ class _Reply:
     temperature: float | None = None
 
 
-def _cited(claim: str, passages: list[tuple[str, str]], *, contradicts: bool) -> dict[str, Any] | None:
+def _shown(user: str) -> list[list[tuple[str, str]]]:
+    """Each shown passage or window, in order, as its sentences under their ids."""
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for ref, index, sentence in _LINE.findall(user):
+        groups.setdefault(ref, []).append((f"{ref}.{index}", sentence))
+    return list(groups.values())
+
+
+def _cited(claim: str, passages: list[list[tuple[str, str]]], *, contradicts: bool) -> dict[str, Any] | None:
     """The first shown sentence on the claim's subject (its first three words): a support where it says the same, a
-    contradiction (when asked for) where it says otherwise, quoting its subject and its last word as the value."""
+    contradiction (when asked for) where it says otherwise, citing its id, its subject and its last word as the
+    value."""
     subject = " ".join(claim.split()[:3])
-    for ref, text in passages:
-        for sentence in _SENTENCE.findall(text):
+    for sentences in passages:
+        for at, sentence in sentences:
             same = sentence.rstrip(".") == claim.rstrip(".")
             if sentence.startswith(subject) and (same or contradicts):
                 words = sentence.rstrip(".").split()
                 stance = "supports" if same else "contradicts"
-                return {"ref": ref, "stance": stance, "quote": sentence, "subject": subject, "value": words[-1]}
+                return {"ids": [at], "stance": stance, "subject": subject, "value": words[-1]}
     return None
 
 
-def _every_cited(claim: str, passages: list[tuple[str, str]]) -> list[dict[str, Any]]:
+def _every_cited(claim: str, passages: list[list[tuple[str, str]]]) -> list[dict[str, Any]]:
     """Every shown passage's first sentence on the claim's subject, each as :func:`_cited` cites one: what a call told
     that one document overrides another cites, both sides at once."""
     cited = [_cited(claim, [passage], contradicts=True) for passage in passages]
@@ -128,7 +137,7 @@ class _FakeClaimsGrader:
                 for index, text in _SEGMENT.findall(user)
             ]
             return _Reply(json.dumps({"claims": listed}))
-        passages = _PASSAGE.findall(user)
+        passages = _shown(user)
         if name == "claim_truth":
             truth = []
             for index, claim in _CLAIM.findall(user):
@@ -154,9 +163,7 @@ class _FakeClaimsGrader:
             (claim,) = _WEB_CLAIM.findall(user)
             cited = _cited(claim, passages, contradicts=True)
             if cited is None:
-                return _Reply(
-                    json.dumps({"outcome": "inconclusive", "ref": None, "quote": None, "subject": None, "value": None})
-                )
+                return _Reply(json.dumps({"outcome": "inconclusive", "ids": None, "subject": None, "value": None}))
             outcome = "true" if cited.pop("stance") == "supports" else "false"
             return _Reply(json.dumps({"outcome": outcome, **cited}))
         raise AssertionError(f"the scripted grader was asked {name!r}, which no test here scripts")

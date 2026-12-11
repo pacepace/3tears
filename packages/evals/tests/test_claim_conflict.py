@@ -97,8 +97,9 @@ class _FakeBytePricedClient(_FakeScriptedClient):
         return (len(system.encode()) + len(user.encode())) * 1e-6
 
 
-def _cite(ref: str, stance: str = "supports", *, quote: str, subject: str, value: str) -> dict[str, Any]:
-    return {"ref": ref, "stance": stance, "quote": quote, "subject": subject, "value": value}
+def _cite(ref: str, stance: str = "supports", *, subject: str, value: str, at: int = 1) -> dict[str, Any]:
+    """A citation of the ``at``-th sentence of ``ref`` (its first, unless said): every key fact here is one sentence."""
+    return {"ids": [f"{ref}.{at}"], "stance": stance, "subject": subject, "value": value}
 
 
 def _answer(claim: int, *citations: dict[str, Any], suspect: bool = False) -> dict[str, Any]:
@@ -252,8 +253,8 @@ async def test_a_case_conflict_from_the_broadcast_pass_is_asked_again_and_reads_
     claims = _claims(case.claim)
     key = _key((case.entity, case.against), (case.entity, case.beside), (case.entity, _UNCITED))
     at, by = _ref(key, case.against), _ref(key, case.beside)
-    against = _cite(at, "contradicts", quote=case.against, subject=case.entity, value=case.against_value)
-    beside = _cite(by, quote=case.beside, subject=case.entity, value=case.beside_value)
+    against = _cite(at, "contradicts", subject=case.entity, value=case.against_value)
+    beside = _cite(by, subject=case.entity, value=case.beside_value)
     client = _FakeScriptedClient([_batch(_answer(0, against, beside)), _reasked((0, [against]))])
 
     (claim,) = _grade(claims, await _verify(client, claims, key=key)).claims
@@ -262,8 +263,8 @@ async def test_a_case_conflict_from_the_broadcast_pass_is_asked_again_and_reads_
     assert claim.decided_by == 1, "the re-ask decided it"
     assert [_schema(call) for call in client.calls] == ["claim_truth", "claim_reask"]
     asked = client.calls[1]["user"]
-    assert f"{at}. A key fact about {case.entity}: {case.against}" in asked
-    assert f"{by}. A key fact about {case.entity}: {case.beside}" in asked
+    assert f"[{at}.1] A key fact about {case.entity}: {case.against}" in asked
+    assert f"[{by}.1] A key fact about {case.entity}: {case.beside}" in asked
     assert f"Its evidence: {', '.join(sorted((at, by)))}" in asked
     assert _UNCITED not in asked, "the re-ask is shown the evidence the claim cited, not its entity's other facts"
 
@@ -272,8 +273,8 @@ async def test_a_case_conflict_from_the_broadcast_pass_is_asked_again_and_reads_
 
 _LIVES = "Ann Lee lives in York."
 _BORN = "Ann Lee was born in Leeds."
-_LIVES_SUPPORT = _cite("K1", quote=_LIVES, subject="Ann Lee", value="York")
-_BORN_MISREAD = _cite("K2", "contradicts", quote=_BORN, subject="Ann Lee", value="Leeds")
+_LIVES_SUPPORT = _cite("K1", subject="Ann Lee", value="York")
+_BORN_MISREAD = _cite("K2", "contradicts", subject="Ann Lee", value="Leeds")
 _LEE_KEY = _key(("Ann Lee", _LIVES), ("Ann Lee", _BORN))
 
 
@@ -326,8 +327,8 @@ _UPDATE = EvidenceDocument(
     text="From March, a loan runs three weeks.",
     overrides=("policy",),
 )
-_TWO_WEEKS = _cite("S1", quote="A loan runs two weeks.", subject="A loan", value="two weeks")
-_THREE_WEEKS = _cite("S2", quote="From March, a loan runs three weeks.", subject="a loan", value="three weeks")
+_TWO_WEEKS = _cite("S1", subject="A loan", value="two weeks")
+_THREE_WEEKS = _cite("S2", subject="a loan", value="three weeks")
 
 
 def _stance(cited: dict[str, Any], stance: str) -> dict[str, Any]:
@@ -372,7 +373,7 @@ async def test_a_conflict_between_case_passages_is_shown_the_passages_it_cited_a
 
     assert _read(claim) == ("contradicted", "case", False, None, "none")
     asked = client.calls[1]["user"]
-    assert 'S1. From "Lending policy"' in asked and 'S2. From "Policy update"' in asked
+    assert "[S1.0] Lending policy" in asked and "[S2.0] Policy update" in asked
     assert "Its evidence: S1, S2" in asked
 
 
@@ -403,7 +404,7 @@ async def test_a_conflict_and_a_doubted_claim_each_take_the_reasks_citations() -
     claims = _claims(_LIVES, "Bo Finch lives in Ely.")
     hull = "Bo Finch lives in Hull."
     key = _key(("Ann Lee", _LIVES), ("Ann Lee", _BORN), ("Bo Finch", hull))
-    in_hull = _cite("K3", "contradicts", quote=hull, subject="Bo Finch", value="Hull")
+    in_hull = _cite("K3", "contradicts", subject="Bo Finch", value="Hull")
     client = _FakeScriptedClient(
         [
             _batch(_answer(0, _LIVES_SUPPORT, _BORN_MISREAD), _answer(1, suspect=True)),
@@ -426,7 +427,7 @@ async def test_a_reask_item_citing_evidence_shown_only_for_another_claim_fails_t
     claims = _claims(_LIVES, "Bo Finch lives in Ely.")
     hull = "Bo Finch lives in Hull."
     key = _key(("Ann Lee", _LIVES), ("Ann Lee", _BORN), ("Bo Finch", hull))
-    borrowed = _cite("K3", "contradicts", quote=hull, subject="Bo Finch", value="Hull")
+    borrowed = _cite("K3", "contradicts", subject="Bo Finch", value="Hull")
     client = _FakeScriptedClient(
         [
             _batch(_answer(0, _LIVES_SUPPORT, _BORN_MISREAD), _answer(1, suspect=True)),
@@ -438,7 +439,7 @@ async def test_a_reask_item_citing_evidence_shown_only_for_another_claim_fails_t
     grade = _grade(claims, await _verify(client, claims, key=key))
 
     repair = client.calls[2]["user"]
-    assert "it cites K3, which is no evidence shown here" in repair
+    assert "it cites K3.1, which is no sentence, row or title shown for this claim" in repair
     assert hull not in repair.split("# The claim")[0], "the repair is shown the conflict's own evidence"
     assert _BORN in repair.split("# The claim")[0]
     conflict = grade.claims[0]
@@ -532,8 +533,8 @@ async def test_the_price_ceiling_prices_the_reask_at_the_truth_steps_whole_evide
     priced = ClaimVerifier(client=cast(CompletionClient, _FakeBytePricedClient([])), pages=budget, repairs=repairs)
     ceiling = priced.price_ceiling(segments, key=key, documents=(ledger,))
     both = (
-        _cite("K1", quote="A loan runs two weeks.", subject="A loan", value="two weeks"),
-        _cite("S1", "contradicts", quote=sentence, subject="A loan", value="three weeks"),
+        _cite("K1", subject="A loan", value="two weeks"),
+        _cite("S1", "contradicts", subject="A loan", value="three weeks"),
     )
     unreadable = [_Reply(content="not json")] * 2
     client = _FakeScriptedClient([*unreadable, _batch(_answer(0, *both)), *unreadable, _reasked((0, list(both)))])
@@ -544,7 +545,8 @@ async def test_the_price_ceiling_prices_the_reask_at_the_truth_steps_whole_evide
     )
 
     assert [_schema(call) for call in client.calls] == ["claim_truth"] * 3 + ["claim_reask"] * 3
-    assert len(ledger.text) > 100_000 and all(filler in call["user"] for call in client.calls[3:])
+    last = "The reading room holds shelf 2399 of the loan collection."
+    assert len(ledger.text) > 100_000 and all(last in call["user"] for call in client.calls[3:])
     spent = sum((len(call["system"].encode()) + len(call["user"].encode())) * 1e-6 for call in client.calls)
     assert ceiling is not None and spent <= ceiling
 
@@ -560,7 +562,7 @@ async def test_the_every_value_rule_reaches_the_truth_its_repair_and_the_reask_p
     client = _FakeScriptedClient(
         [
             _batch(_answer(0, _LIVES_SUPPORT, _BORN_MISREAD), _answer(1, suspect=True)),
-            _reasked((0, [_cite("K3", quote="x", subject="x", value="x")]), (1, [])),
+            _reasked((0, [_cite("K3", subject="x", value="x")]), (1, [])),
             _repair(),
         ]
     )
@@ -584,8 +586,8 @@ def _pooled(key: ReferenceKey) -> list[dict[str, Any]]:
     """The two facts about other properties of Rook Vale, cited together as support, between them naming every value
     the claim states."""
     return [
-        _cite(_ref(key, _GUITAR), quote=_GUITAR, subject="Rook Vale", value="Fen Tribe"),
-        _cite(_ref(key, _LIVED), quote=_LIVED, subject="Rook Vale", value="Glasgow"),
+        _cite(_ref(key, _GUITAR), subject="Rook Vale", value="Fen Tribe"),
+        _cite(_ref(key, _LIVED), subject="Rook Vale", value="Glasgow"),
     ]
 
 
@@ -604,7 +606,7 @@ async def test_facts_about_other_properties_pooled_as_support_beside_a_contradic
     re-ask reads it, and whether it keeps them or drops them, the claim never reads supported."""
     claims = _claims(_BEGAN)
     key = _key(("Rook Vale", _GUITAR), ("Rook Vale", _LIVED), ("Rook Vale", _FIRST_BAND))
-    against = _cite(_ref(key, _FIRST_BAND), "contradicts", quote=_FIRST_BAND, subject="Rook Vale", value="Edinburgh")
+    against = _cite(_ref(key, _FIRST_BAND), "contradicts", subject="Rook Vale", value="Edinburgh")
     again = [against] if reask == "contradiction" else [*_pooled(key), against]
     client = _FakeScriptedClient([_batch(_answer(0, *_pooled(key), against)), _reasked((0, again))])
 
@@ -625,8 +627,8 @@ async def test_a_reply_obeying_the_rule_cites_no_pooled_support_and_reads_unveri
 
 
 async def test_pooled_support_with_nothing_against_it_passes_every_code_check_and_is_left_to_the_model() -> None:
-    """The known limit: code checks each support's quote against the fact shown and its subject and value spans inside
-    that quote, in one sentence, and both pass here. Which relation a fact states a value in, and whether the facts
+    """The known limit: code checks each support's ids against the facts shown and its subject and value words in the
+    sentence they cite, and both pass here. Which relation a fact states a value in, and whether the facts
     cover the claim, are readings of meaning: only the rule the prompt states stands between this reply and a false
     supported."""
     claims = _claims(_BEGAN)
@@ -647,22 +649,14 @@ _KEYBOARDS_AND_SANG = f"{_CONNOR} played keyboards and sang in Ironhall (Mind La
     ("replies", "expected"),
     [
         (
-            [
-                _batch(
-                    _answer(
-                        0, _cite("K1", "contradicts", quote=_KEYBOARDS_AND_SANG, subject=_CONNOR, value="keyboards")
-                    )
-                )
-            ],
+            [_batch(_answer(0, _cite("K1", "contradicts", subject=_CONNOR, value="keyboards")))],
             ("contradicted", "case", False, None, "none"),
         ),
         ([_batch(_answer(0))], ("unverifiable", None, False, None, "none")),
         (
             [
                 _batch(_answer(0, suspect=True)),
-                _reasked(
-                    (0, [_cite("K1", "contradicts", quote=_KEYBOARDS_AND_SANG, subject=_CONNOR, value="keyboards")])
-                ),
+                _reasked((0, [_cite("K1", "contradicts", subject=_CONNOR, value="keyboards")])),
             ],
             ("contradicted", "case", False, None, "none"),
         ),
@@ -685,9 +679,7 @@ async def test_a_compound_whose_true_half_a_fact_states_reads_anything_but_suppo
 async def test_a_compound_one_fact_states_whole_reads_supported() -> None:
     fact = f"{_CONNOR} played keyboards and sang in Ironhall."
     claims = _claims(fact)
-    client = _FakeScriptedClient(
-        [_batch(_answer(0, _cite("K1", quote=fact, subject=_CONNOR, value="keyboards and sang")))]
-    )
+    client = _FakeScriptedClient([_batch(_answer(0, _cite("K1", subject=_CONNOR, value="keyboards and sang")))])
 
     (claim,) = _grade(claims, await _verify(client, claims, key=_key((_CONNOR, fact)))).claims
 
@@ -702,8 +694,8 @@ async def test_a_compound_two_facts_state_one_value_each_reads_supported_with_no
             _batch(
                 _answer(
                     0,
-                    _cite("K1", quote=keyboards, subject=_CONNOR, value="keyboards"),
-                    _cite("K2", quote=sang, subject=_CONNOR, value="sang"),
+                    _cite("K1", subject=_CONNOR, value="keyboards"),
+                    _cite("K2", subject=_CONNOR, value="sang"),
                 )
             )
         ]
@@ -718,9 +710,7 @@ async def test_a_compound_two_facts_state_one_value_each_reads_supported_with_no
 async def test_a_joint_value_reads_supported_as_one_value() -> None:
     fact = "Low Tide was written by Ivo Marsh and Tess Holt."
     claims = _claims("Ivo Marsh and Tess Holt wrote Low Tide.")
-    client = _FakeScriptedClient(
-        [_batch(_answer(0, _cite("K1", quote=fact, subject="Low Tide", value="Ivo Marsh and Tess Holt")))]
-    )
+    client = _FakeScriptedClient([_batch(_answer(0, _cite("K1", subject="Low Tide", value="Ivo Marsh and Tess Holt")))])
 
     (claim,) = _grade(claims, await _verify(client, claims, key=_key(("Low Tide", fact)))).claims
 
@@ -730,10 +720,10 @@ async def test_a_joint_value_reads_supported_as_one_value() -> None:
 async def test_a_compound_with_one_value_contradicted_and_one_supported_is_a_conflict_and_takes_the_reask() -> None:
     keyboards, sang = f"{_CONNOR} played keyboards in Ironhall.", f"{_CONNOR} sang in Ironhall."
     claims = _claims(f"{_CONNOR} played drums and sang in Ironhall.")
-    against = _cite("K1", "contradicts", quote=keyboards, subject=_CONNOR, value="keyboards")
+    against = _cite("K1", "contradicts", subject=_CONNOR, value="keyboards")
     client = _FakeScriptedClient(
         [
-            _batch(_answer(0, against, _cite("K2", quote=sang, subject=_CONNOR, value="sang"))),
+            _batch(_answer(0, against, _cite("K2", subject=_CONNOR, value="sang"))),
             _reasked((0, [against])),
         ]
     )

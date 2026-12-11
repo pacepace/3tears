@@ -298,7 +298,7 @@ operator invokes the action by name; a host's code may also call the function.
 - `ops.scope_history`: One measure over time for each contestant in the scope, with its regressions flagged.
 - `ops.templates_list`: The scope's templates, each with its revision: a reset template's older revisions are archived, so the active listing shows each name once, at the revision a launch by name runs.
 
-## The action catalogue: 110 actions an agent calls
+## The action catalogue: 111 actions an agent calls
 
 `actions.eval_catalogue()` holds them; `transports.fastmcp.mount_fastmcp` serves them over MCP. An agent or
 an operator invokes each by its name, with no Python, and the action does the work.
@@ -370,13 +370,14 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `scope_export`: Export the scope's observations as flat rows, CSV or JSON, for analysis elsewhere.
 - `campaign_export`: Export a campaign's stored documents, its host's profile and a manifest: what a writer case is minted from.
 
-### Curate (33)
+### Curate (34)
 
 - `cases_rename`: Rename a stored case: the name the report calls it by, and nothing else about it.
 - `run_archive`: Archive a run (or restore it): out of every cohort, nothing destroyed.
 - `run_label`: Name a run with labels (or clear them): runs_list lists runs by one, no key moves.
 - `campaign_archive`: Archive a campaign (or restore it): out of listings, nothing destroyed.
 - `result_regrade`: Grade one stored result again from its trace: report every verdict that moves, store on apply.
+- `result_regrade_claims`: Grade one stored result's claim criteria again under today's definition, under a cap, as a job.
 - `run_remeasure`: Read one stored run's host measures again under the host's current definitions: report, or store.
 - `runs_attest`: State one coordinate of stored runs that they did not record: their measure definitions or served model.
 - `result_rate`: Rate one judged dimension of one result, as an agent — kept beside people's ratings, never pooled.
@@ -832,7 +833,7 @@ its line says. Issue #1199 adds the example.
 
 - `kernel.host.MemberActsOn`: A host marks a map field of its kind's overlay with it, so each entry is attributed to what it acts on.
 - `kernel.host.Ordinal`: A host marks a `Literal` or `Enum` knob of its kind's overlay with it, so the knob's values are ranked.
-- `ops.start_action_job`: A host's own action runs work that is not one paid call as a job through it (`start_paid_call` covers one paid call).
+- `ops.start_action_job`: Runs a host action's work as a job (one paid call: `start_paid_call`).
 
 ## Reading states: 18 reasons a reading is not counted, and what closes each
 

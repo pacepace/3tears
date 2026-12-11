@@ -959,7 +959,8 @@ class JudgedArm(EvalDocumentModel):
         exclude_if=lambda value: not value,
         description=(
             "On a claim reading: cells whose claim criterion lost the reading (a reply cut short, a budget spent, the "
-            "cost cap, the deadline; on the grounded share, its ground step alone), left out of `n` and the mean."
+            "cost cap, the deadline; on the grounded and unresolved shares, its ground step alone), left out of `n` "
+            "and the mean."
         ),
     )
     n_claim_pending: int = Field(
@@ -1002,6 +1003,17 @@ class JudgedArm(EvalDocumentModel):
             "unverifiable, never false, so a cell's truth readings count fewer claims checked than its suspicion asked."
         ),
     )
+    n_web_unstored: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim reading: cells a grade made again from what they stored (a re-grade under today's claim "
+            "definition) left a claim unchecked in, since no stored web check was of it; no budget skipped it, and "
+            "only a new run, which searches live, checks it. Each reads unverifiable, never false. Read off the "
+            "tally's `web_unstored`."
+        ),
+    )
     n_web_lost: int = Field(
         default=0,
         ge=0,
@@ -1022,6 +1034,19 @@ class JudgedArm(EvalDocumentModel):
         ),
     )
     mean: float | None = Field(default=None, description="Mean score on the dimension's own scale. None when n is 0.")
+    # Left out of the document while unset, so a bundle assembled before it existed, or with no claim unresolved,
+    # serializes, and is fingerprinted, as it did.
+    resolved_mean: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a grounded share (`<c>_grounded_share`) alone: the mean of `<c>_grounded_share_resolved` over the same "
+            "cells, the claims the grader's reply could not place (unresolved) left out rather than counted as not "
+            "grounded. The bracket's upper end, whose lower end is `mean`: detail beside it, never a figure in its own "
+            "right. None where it reads as `mean` does (no counted cell left a claim unresolved that moves it) and on "
+            "every other reading."
+        ),
+    )
     sem: float | None = Field(
         default=None,
         description=(

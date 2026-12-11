@@ -379,3 +379,103 @@ on `fix/pool-load-flakes`. Not granted: merging any PR.
 integration tag (`.12` plus `evals/main`), re-certify the statistics claims and send Discodon the SHA; and (2) to delete
 the merged local branch `worktree-agent-a7ccd82e3ccc129bd` and reap the two delegate worktrees whose commits
 `evals/report-takeaway` already carries, the owner said: "Yes to both".
+
+**2026-12-11 (claims ground step).** Discodon reported that one claim whose citation cannot be repaired loses the ground
+step, and so `<c>_grounded_share`, for the whole cell (prod career-arc run 01a26527: every graded cell lost it, 1 to 3
+of ~50 claims unresolved). Asked, the owner said "Yes to all": (1) a claim that exhausts its ground repairs no longer
+loses the step; it is carried as unresolved, and its failure text and the grader's last reply are stored on the grade.
+(2) The headline `<c>_grounded_share` counts unresolved claims as not grounded (in the denominator, not the numerator),
+the lower bound; a second share with unresolved claims left out is the upper bound, shown as detail beside the headline.
+(3) `<c>_unresolved_share` (unresolved over asserted specific claims) is its own ranked reading per arm, so grader noise
+is read apart from grounding. (4) The step is still lost, under a loss of its own, when a cell's unresolved claims exceed
+the larger of 10% of its asserted specific claims or 2 claims, so a broken grader stays visible. (5) Built on its own
+evals branch after `.13`, shipped to Discodon as `.14`.
+
+**2026-12-11 (claims citation format, relayed by Discodon).** On fixing the cause behind unresolved ground citations,
+the owner approved ("Yes that's a much better approach"): (1) cite by id, not by quote: evidence is rendered with each
+passage's sentences or table rows numbered, a citation names ids, and code extracts the text, so a quote that is not in
+the passage cannot occur; (2) the check that a value stands in the cited text is normalized deterministically in code
+(casefold, whitespace, quote and dash characters, numbers against number words); (3) a citation may span a short run of
+adjacent ids, so a subject named in one sentence and its value in the next can be cited together. No classifier or
+second model judges whether a claim is present: code checks the structure of LLM output, never its prose (ruling
+2026-09-22). The unresolved path of the ruling above stays as the backstop, and the stored failure texts and replies
+are how the fix is confirmed.
+
+**2026-12-11 (claims citations: code parses no language).** Asked whether checking subjects by pronoun lists and values
+by number words turns code into a language parser that breaks on a French document, the owner answered "Yes to both.
+We really need to get this right in a principled way" to: (1) a subject a value sentence names only by reference is
+cited by the id of the sentence that names it, earlier in the same passage (or the passage's title), with the grader
+quoting the linking words it relies on; code checks only that those words are present. (2) Before anything heavier (a
+model rewriting references, or Hearsay's disambiguated claims, kept for later behind an optional host-supplied
+evidence step), Discodon sorts its stored failure texts by kind and exports the ten prod cells for a local replay,
+priced before any spend. **The principle:** code checks only language-neutral structure: that cited ids exist and
+were shown for the claim, how they relate (adjacent, same passage, earlier), and that the exact words the grader names
+stand in the cited text under Unicode-level normalization (NFKC, casefold, Unicode whitespace, quote and dash
+categories). Every linguistic judgement (that words state the claim's value, that a reference means its subject) is
+the grader's, stated in its reply and stored. No pronoun list, number-word table or other language rule lives in code.
+
+**2026-12-11 (claims citations: word edges).** Asked whether `3tears-evals` takes `regex` as a direct dependency so
+the words a grader names (value, subject, linking, an extractor's excerpt) must start and end on Unicode word
+boundaries (UAX #29), tailored so an apostrophe between letters is an edge ("Ann Lee" in "Ann Lee's", "d'Ann Lee")
+and a separator inside a number is not ("3" not in "13", "5 million" not in "$1.5 million"), the owner said: "Yes".
+
+**2026-12-11 (claims citations: provenance only).** After working through subjects named by pronoun or description,
+nicknames and middle initials, dates in other formats and locales ("2026-02-01", "February 1 2026", "2/1/2026"), and
+values stated relatively ("that same year", "ten years later"), the owner agreed ("Yeah that's better") that no check on
+words has a sound basis: words present may be the wrong referent, and words absent may be a reference. **Code checks
+provenance only:** a citation names sentence ids, which must exist, have been shown for that claim, and belong to a
+document of a provenance the criterion allows (for the ground step, one the candidate was given). A citation may name
+any number of shown ids. **Whether the cited sentences support the claim is the grader's judgement**, stored for audit
+(its ids and the words it says it relied on, never checked) and measured by calibration with known answers (nicknames,
+initials, homonyms, references, relative values, date and number formats and locales, other languages), with the Bad
+arm reading below C as acceptance. This supersedes, in the entries above: the subject and value word checks, the
+adjacency limit, the subject id and linking words, and word-boundary matching for citations. It keeps: citing by id,
+the unresolved backstop (now for malformed replies), stored replies, and the extractor's excerpt match, which locates a
+claim in the candidate's own output.
+
+**2026-12-11 (claims pooling).** Asked whether run pooling (pass^k cells, comparisons) keys on claim-criterion
+fingerprints, so runs graded under different claim definitions never combine and an older run compares with nothing
+until it is graded again under today's definition or attested comparable, the owner said: "yes". Discodon agreed.
+
+**2026-12-11 (claims provenance coordinates; calibration).** After Hearsay's facts (claim shape, async reading with a
+daily cap, music-scoped vocabulary, wording as its largest error class, and its 2026-12-09 claims-flow plan: "Exact
+matches here, the rest to 3tears' engine"), asked (1) to keep sentence ids, not replace them with Hearsay statement
+ids, and record each evidence document's SHA-256 of its exact text and each sentence id's character span, so a Hearsay
+statement (exact spans in `doc_<sha256>`) joins a 3tears citation by code; and (2) to calibrate the claim grader after
+`.14` with a human claim read on the ten prod cells beside a synthetic known-answer set, each priced before spend, the
+Bad arm reading below C being a screen, not a calibration, the owner said: "Yes to both".
+
+**2026-12-11 (claims: output coordinates).** Asked whether `.14` also stores each candidate output segment's SHA-256
+(UTF-8 of the exact text, code-point spans as the claims' start and end already are), so a future Hearsay utterance
+join on the candidate's own claims is a lookup by code, the owner said: "Yes".
+
+**2026-12-11 (claims: Hearsay north star alignment).** After walking through a north star in which every fetched page
+is a Hearsay document and the candidate's output a Hearsay utterance, the owner approved: (1) asking Discodon to check
+that the text it hands 3tears as evidence is byte-for-byte what it tells Hearsay, and to settle one canonical text for
+JSON records with Hearsay, and also whether Hearsay returns a reference that is more convenient to pass than the full
+text; (2) the human claim read records each verdict against the claim, the document's hash and the span ("yes yes
+yes"), so the same human judgements can later score Hearsay's matches as well as the grader. Not built now: a matcher
+hook in the engine.
+
+**2026-12-11 (text references across the stack).** On the decision record `.prawduct/artifacts/decision-text-reference.md`
+(Discodon's and Hearsay's critiques folded in), the owner said "Yes to all": (1) documents are named by the SHA-256 of
+their exact UTF-8 text, positions are code points, a shown text is a verifiable text map onto its source (spans read
+through a named decoder, plus joiners from a versioned rule), and transforms belong to whoever applies them; (2) for a
+JSON source the raw body is canonical and a render maps onto it; (3) Discodon's host work comes first, 3tears accepts
+the map after `.14`, and the eval join waits on #3727.
+
+**2026-12-11 (typecheck: #1472 and #1283).** Relayed by the Discodon session. On the read-only investigation of the
+15-minute local typecheck (84 s cold on CI; the bind-mount cache explains about 22%, roughly 9x unexplained), the owner
+said "yes to both": (1) the findings go on #1472, retitled around the local gap and the cache placement, with the cheap
+fixes (`MYPY_CACHE_DIR` on container disk per worktree, a new worktree's cache seeded by copy, worktree `.venv` on
+ext4) and the correction that mypy 2.4's cache is sqlite; #1283 is "later, if wanted", only paired with a persistent
+incremental cache on the runners; (2) after `.14` ships, this line measures the same probe in the main checkout, in a
+worktree and on files copied to container disk, and the measurement decides #1283.
+
+**2026-12-11 (claims: .14 boundary).** After the cumulative review and its fixes (verify-resolutions clean, suite 68799
+passed), the owner said "yes" to merging `evals/claims-unresolved` into `evals/main` and cutting `.14`, and "yes to all
+three" on the fix round's design calls: (1) a re-graded cell's web readings, resting on stored searches, pool apart
+from live-searched cells (`web_stored`, fingerprint marked `+stored-web`); (2) a criterion lost during a re-grade under
+today's definition keeps today's fingerprint and is taken by the next re-grade, its ground or web step included, except
+`evidence_over_cap`, a pending trace, `documents_undeclared` and `unresolved_over_ceiling`; (3) replaced grades count
+against `CLAIM_TRACE_BYTES`, refused before any spend when they would not fit, never trimmed.

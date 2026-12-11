@@ -18,7 +18,11 @@ class Segment(EvalDocumentModel, CoreShapeModel):
 
     model_config = ConfigDict(frozen=True)
 
-    text: str = Field(pattern=r"\S", description="The text of this piece, as the candidate's output holds it.")
+    text: str = Field(
+        pattern=r"\S",
+        description="The text of this piece, as the candidate's output holds it, trimmed of leading and trailing "
+        "whitespace when the piece is built: the text each claim's offsets index, and its SHA-256 is of.",
+    )
     unit: int | None = Field(
         default=None,
         ge=0,

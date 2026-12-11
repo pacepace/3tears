@@ -87,6 +87,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "claims_unread": "The host's {name} claim reader could not read some cells",
     "claims_silent": "The candidate said nothing on some cells for {name}",
     "claims_web_skipped": "Some {name} claims went unchecked past the web budget",
+    "claims_web_unstored": "Some {name} claims had no stored web check to re-grade from",
     "claims_web_lost": "Some {name} web checks failed",
     "claims_web_replayed": "Some {name} web checks read a recording",
 }

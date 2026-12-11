@@ -7,6 +7,7 @@ The populations the bars, comparisons and decision surface share — results the
 
 from __future__ import annotations
 
+import math
 import random
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -47,6 +48,7 @@ from threetears.evals.kernel.claims.readings import (
     CLAIM_SILENT_OUTCOME,
     CLAIM_UNREAD_OUTCOME,
     claim_instruments,
+    claim_reading_question,
     claim_reading_ranks,
     describe_judged_reading,
 )
@@ -204,9 +206,12 @@ def judged_measures(
 
     **A claim reading** (a row carrying an ``instrument``) is described as its criterion's reading
     (:func:`~threetears.evals.kernel.claims.readings.describe_judged_reading`), a rate or a share and never a level on
-    a rubric scale. Only the three that rank are summarised here; the diagnostics stay in the projection. Each arm
+    a rubric scale. Only the ones that rank are summarised here; the diagnostics stay in the projection, but for the
+    grounded share's bracket: an arm's grounded share carries the mean of its grounded share of resolved claims over
+    the same cells (``resolved_mean``) where the two differ. Each arm
     counts the cells its criterion lost, the cells still pending and the cells its candidate said nothing in apart from
-    its mean, a pending or silent cell as no loss, and the cells whose web check skipped a claim past its budget. The
+    its mean, a pending or silent cell as no loss, the cells whose web check skipped a claim past its budget, and those
+    a re-grade from what was stored left a claim unchecked in, with no stored check to read. The
     reading is withheld (``trials_lost``) where the arms' shares of cells left unread (lost, silent, pending, or unread
     by the host's reader) differ beyond chance, by one test across every arm (:func:`_differential_claim_loss`).
 
@@ -295,9 +300,13 @@ def judged_measures(
                     n_claim_unread=len(unread),
                     n_claim_silent=len(silent),
                     n_web_skipped=(0 if criterion is None else _web_skipped_cells(results_by_cell[key], criterion)),
+                    n_web_unstored=(0 if criterion is None else _web_unstored_cells(results_by_cell[key], criterion)),
                     n_web_lost=0 if criterion is None else _web_lost_cells(results_by_cell[key], criterion),
                     n_web_replayed=(0 if criterion is None else _web_replayed_cells(results_by_cell[key], criterion)),
                     mean=sum(values) / len(values) if values else None,
+                    resolved_mean=(
+                        None if criterion is None else _resolved_mean(dimension, criterion, valued, scored, key, values)
+                    ),
                     sem=clustered_standard_error(values, value_cases) if values else None,
                     case_means=small_sample_case_means(values, value_cases),
                     evidence_tier=(
@@ -337,13 +346,40 @@ def judged_measures(
     return measures
 
 
+def _resolved_mean(
+    dimension: str,
+    criterion: str,
+    valued: Sequence[ScoreRecord],
+    scored: Mapping[str, Mapping[CellKey, list[ScoreRecord]]],
+    key: CellKey,
+    values: Sequence[float],
+) -> float | None:
+    """On a grounded share, the bracket's upper end: the mean of the criterion's grounded share of resolved claims
+    over the cells the arm's grounded share counted, each claim the grader's reply could not place left out rather than
+    counted as not grounded. None on any other reading, and where it reads as the grounded share does, so a campaign
+    with no claim left unresolved carries no bracket."""
+    if dimension != f"{criterion}_grounded_share" or not values:
+        return None
+    counted = {row.result_id for row in valued}
+    resolved = [
+        float(row.value)
+        for row in scored.get(f"{criterion}_grounded_share_resolved", {}).get(key, [])
+        if row.value is not None and row.result_id in counted
+    ]
+    if not resolved:
+        return None
+    upper = sum(resolved) / len(resolved)
+    return None if math.isclose(upper, sum(values) / len(values), abs_tol=1e-12) else upper
+
+
 def _check_met(dimension: str, criterion: str, checks: Mapping[str, ClaimCheckReading]) -> bool:
     """Whether a claim reading's judge was checked against people and met the bar on the question the reading rests
-    on: its groundedness reading on ``grounded``, every other reading (truth, and a host's derived ones) on ``true``."""
+    on: its groundedness readings on ``grounded``, every other reading (truth, and a host's derived ones) on ``true``."""
     check = checks.get(criterion)
     if check is None:
         return False
-    question = "grounded" if dimension == f"{criterion}_grounded_share" else "true"
+    grounded = claim_reading_question(dimension, criterion=criterion) == f"{criterion}.grounded"
+    question = "grounded" if grounded else "true"
     return any(held.question == question and held.result == "met" for held in check.questions)
 
 
@@ -370,15 +406,28 @@ def _judges_of(result: ResultView, dimension: str, criterion: str | None) -> lis
 
 
 def _web_skipped_cells(members: Sequence[ResultView], criterion: str) -> int:
-    """How many of a cell's results hold a claim the criterion's web check skipped past its budget.
+    """How many of a cell's results hold a claim the criterion's web check skipped past its budget (the cost cap or the
+    deadline included).
 
-    A web step that failed is a cause apart (:func:`_web_lost_cells`, its own caveat).
+    A web step that failed is a cause apart (:func:`_web_lost_cells`, its own caveat), and so is a claim a grade made
+    again from what the cell stored had no stored check for (:func:`_web_unstored_cells`), which no budget skipped.
     """
     return sum(
         1
         for result in members
         if (tally := result.claim_tallies.get(criterion)) is not None
-        and any(entry.web_skipped for entry in tally.by_judge)
+        and any(entry.web_skipped > entry.web_unstored for entry in tally.by_judge)
+    )
+
+
+def _web_unstored_cells(members: Sequence[ResultView], criterion: str) -> int:
+    """How many of a cell's results hold a claim a grade made again from what the cell stored nominated with no stored
+    web check to read (``web_unstored``): unchecked, and checkable only by a new run, which searches live."""
+    return sum(
+        1
+        for result in members
+        if (tally := result.claim_tallies.get(criterion)) is not None
+        and any(entry.web_unstored for entry in tally.by_judge)
     )
 
 

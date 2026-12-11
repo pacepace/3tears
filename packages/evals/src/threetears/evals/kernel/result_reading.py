@@ -41,6 +41,7 @@ if TYPE_CHECKING:
         GoalStateOutcome,
         JudgeCutShort,
         JudgeRepeat,
+        ClaimRegrade,
         ClaimRescore,
         JudgeRescore,
         JudgeTemperature,
@@ -221,6 +222,39 @@ class RescoreView(Protocol):
     def rejudged_at(self) -> str: ...
 
 
+class CarriesRejudges(Protocol):
+    """What carries a result's re-judge records: each kind of them, as :func:`rejudge_records` reads them."""
+
+    @property
+    def judge_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_rescores(self) -> Sequence[RescoreView]: ...
+    @property
+    def claim_regrades(self) -> Sequence[RescoreView]: ...
+
+
+def rejudge_record_kinds(result: CarriesRejudges) -> tuple[Sequence[RescoreView], ...]:
+    """Each kind of re-judge record a result carries, in one fixed order: its judged dims' re-judges
+    (``judge_rescores``), its claim criteria's (``claim_rescores``) and their re-grades under a later definition
+    (``claim_regrades``). The one place that lists the kinds, so every reader of them (the spend a re-judge adds, the
+    program budget, the looks a re-judge pass takes) reads the same ones, and a kind added here reaches them all.
+
+    :param result: A result, its reading or its spend view.
+    :return: One sequence per kind, each in the order its records were made.
+    """
+    return (result.judge_rescores, result.claim_rescores, result.claim_regrades)
+
+
+def rejudge_records(result: CarriesRejudges) -> tuple[RescoreView, ...]:
+    """Every re-judge record a result carries, of every kind (:func:`rejudge_record_kinds`): each a re-judge pass that
+    spent and changed what the result reads, so each is a look at its contrasts.
+
+    :param result: A result, its reading or its spend view.
+    :return: The records, kind by kind.
+    """
+    return tuple(record for kind in rejudge_record_kinds(result) for record in kind)
+
+
 class RepeatedScoreView(Protocol):
     """One score of a repeat of the judge, beside the first answer it repeats."""
 
@@ -367,6 +401,8 @@ class ResultView(Protocol):
     @property
     def claim_rescores(self) -> Sequence[RescoreView]: ...
     @property
+    def claim_regrades(self) -> Sequence[RescoreView]: ...
+    @property
     def judge_repeats(self) -> Sequence[RepeatView]: ...
     @property
     def judge_seconds(self) -> Sequence[SecondJudgingView]: ...
@@ -412,6 +448,8 @@ class ResultView(Protocol):
     def claim_failures(self) -> Mapping[str, str]: ...
     @property
     def claim_cut(self) -> ClaimCut | None: ...
+    @property
+    def claim_fingerprints(self) -> Mapping[str, str]: ...
     @property
     def candidate_error(self) -> str | None: ...
     @property
@@ -679,8 +717,9 @@ class RescoreReading:
     rejudged_at: str
 
     @classmethod
-    def of(cls, rescore: JudgeRescore | ClaimRescore) -> RescoreReading:
-        """The reading of a stored re-judge, of the dims or of the claim criteria."""
+    def of(cls, rescore: JudgeRescore | ClaimRescore | ClaimRegrade) -> RescoreReading:
+        """The reading of a stored re-judge, of the dims or of the claim criteria, or a re-grade of the claim criteria
+        under a later definition."""
         return cls(cost_usd=rescore.cost_usd, rejudged_at=rescore.rejudged_at)
 
 
@@ -840,7 +879,11 @@ class ResultReading:
     outcome_score: ScoreReading | None
     judge_config_ids: Mapping[str, str]
     judge_rescores: Sequence[RescoreReading]
+    #: Every re-judge of its claim criteria (``EvalResult.claim_rescores``), as spend and date.
     claim_rescores: Sequence[RescoreReading]
+    #: Every re-grade of its claim criteria under a later definition (``EvalResult.claim_regrades``), as spend and
+    #: date: the tallies it replaced no reader reads.
+    claim_regrades: Sequence[RescoreReading]
     judge_repeats: Sequence[RepeatReading]
     judge_seconds: Sequence[SecondJudgingReading]
     cost_usd: float | None
@@ -868,6 +911,8 @@ class ResultReading:
     claim_failures: Mapping[str, str]
     #: The cut the cell's tallies are counted under (a frozen stored model).
     claim_cut: ClaimCut | None
+    #: The definition each claim criterion the cell was due was graded under, tallied or lost: what pooling keys on.
+    claim_fingerprints: Mapping[str, str]
     candidate_error: str | None
     candidate_code_raised: bool | None
     infra_error: str | None
@@ -927,6 +972,7 @@ class ResultReading:
             judge_config_ids=held.names(result.judge_config_ids, texts),
             judge_rescores=tuple(RescoreReading.of(rescore) for rescore in result.judge_rescores),
             claim_rescores=tuple(RescoreReading.of(rescore) for rescore in result.claim_rescores),
+            claim_regrades=tuple(RescoreReading.of(regrade) for regrade in result.claim_regrades),
             judge_repeats=tuple(RepeatReading.of(repeat, held, texts) for repeat in result.judge_repeats),
             judge_seconds=tuple(SecondJudgingReading.of(judging, held, texts) for judging in result.judge_seconds),
             cost_usd=result.cost_usd,
@@ -950,6 +996,7 @@ class ResultReading:
             claim_tallies=held.mapping(result.claim_tallies, texts),
             claim_failures=held.mapping(result.claim_failures, texts),
             claim_cut=result.claim_cut,
+            claim_fingerprints=held.mapping(result.claim_fingerprints, texts),
             candidate_error=result.candidate_error,
             candidate_code_raised=result.candidate_code_raised,
             infra_error=result.infra_error,

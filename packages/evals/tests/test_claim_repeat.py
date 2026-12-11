@@ -63,14 +63,10 @@ def _truth(claim: int, doubted: bool) -> str:
 
 
 def _verdict(outcome: str) -> str:
-    answer: dict[str, Any] = {"outcome": outcome, "ref": None, "quote": None, "subject": None, "value": None}
+    answer: dict[str, Any] = {"outcome": outcome, "ids": None, "subject": None, "value": None}
     if outcome != "inconclusive":
-        answer.update(
-            ref="W1",
-            quote="The Lantern Almanac was first printed in 1921 by Harrow Press.",
-            subject="The Lantern Almanac",
-            value="1921",
-        )
+        # The first window's first sentence: "The Lantern Almanac was first printed in 1921 by Harrow Press."
+        answer.update(ids=["W1.1"], subject="The Lantern Almanac", value="1921")
     return json.dumps(answer)
 
 
@@ -180,7 +176,10 @@ async def test_the_same_judges_repeat_asks_the_web_verdict_again_over_the_stored
     assert search.queries == ["Lantern Almanac first printed"], "only the first grade searched"
     assert "claim_listing" not in judge.asked and "claim_web_queries" not in judge.asked
     assert judge.asked.count("claim_web_verdict") == 1
-    assert first.web[0].windows[0].text in judge.prompts[-1], "the verdict is asked over the stored window"
+    assert (
+        "[W1.1] The Lantern Almanac was first printed in 1921 by Harrow Press.\n[W1.2] It ran to forty pages."
+        in judge.prompts[-1]
+    ), "the verdict is asked over the stored window, sentence by sentence"
     assert repeat.reread == (0,) and repeat.unsearched == ()
     assert repeat.grade is not None and repeat.grade.web[0].windows == first.web[0].windows
     agreement = repeat_agreement(first, repeat)
@@ -213,6 +212,7 @@ async def test_a_claim_the_repeat_doubts_that_was_never_checked_reads_unchecked_
     assert repeat.unsearched == (1,)
     assert repeat.grade is not None
     assert repeat.grade.claims[1].web == "skipped_cap" and repeat.grade.claims[1].verdict == "unverifiable"
+    assert repeat.grade.claims[1].web_unstored, "unchecked for want of a stored window, never for the budget"
     assert judge.asked.count("claim_web_verdict") == 1 and search.queries == ["Lantern Almanac first printed"]
 
 

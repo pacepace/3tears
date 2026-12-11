@@ -5,7 +5,13 @@ it is sent, and a scripted search, so nothing is spent and each page is chosen. 
 itself nominated (no case evidence bears on it, and the judge doubts it); case evidence is never searched past; the
 candidate's own documents are never shown; a web verdict quotes a window it was shown; what was not checked reads
 ``skipped_cap`` and ``unverifiable``, never false; a port's failure loses the criterion once, never retried; and its
-searches are billed as the cell's judge spend in rows of their own. The text is invented: a reading room's almanac.
+searches are billed as the cell's judge spend in rows of their own. A stored cell graded again under today's claim
+definition searches nothing: its web step reads the windows the cell stored, through the spend action too, a claim it
+nominates with no stored check reads unchecked and is counted as skipped, and stored checks of other claim evidence
+refuse the criterion by name before any spend. Its pairing rules: a claim reads the stored check made at its place, of
+its own proposition first and else of another (which its record names), each check once, up to the cell's budget; a
+stored check that read no window stands, inconclusive, with no call; and a check a grade and the grade it replaced
+both hold is read once. The text is invented: a reading room's almanac.
 """
 
 from __future__ import annotations
@@ -38,6 +44,11 @@ from threetears.evals.kernel.claims.grading import (
     criterion_steps,
 )
 from threetears.evals.kernel.claims.readings import claim_readings
+from threetears.evals.kernel.claims.extraction import ExtractedClaim
+from threetears.evals.kernel.claims.verification import WebGraded
+from threetears.evals.kernel.claims.web import StoredCheck, WebChecker, stored_checks
+from threetears.evals.kernel.scoring import claim_cuts, claim_definitions, claims_mixed, pass_hat_k_cell
+from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.kernel.host import ReplayMiss
 from threetears.evals.kernel.identity import IDENTITY_VERSION, DerivedVariantIdentity, compute_variant_key
 from threetears.evals.kernel.provider import withhold_failure_detail
@@ -50,8 +61,8 @@ from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.actions import Caller, eval_catalogue, standard_tools
-from threetears.evals.ops import OpsHost
-from threetears.evals.run import regrade
+from threetears.evals.ops import JobsStarted, OpsHost, await_job
+from threetears.evals.run import Regrade, regrade
 from threetears.evals.run.runner import StoredCell, StoredCells, judge_witnessed_output
 from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_cell, stamp_witnessed_judge
 from threetears.evals.schema.completion import BoundCompletionClient, CompletionClient, CompletionProtocolDefect
@@ -127,14 +138,15 @@ def _truth(claim: int, *, suspect: bool = True, cited: list[dict[str, Any]] | No
 
 
 def _verdict(outcome: str = "true", **overrides: Any) -> str:
-    answer: dict[str, Any] = {"outcome": outcome, "ref": None, "quote": None, "subject": None, "value": None}
+    answer: dict[str, Any] = {
+        "outcome": outcome,
+        "ids": None,
+        "subject": None,
+        "value": None,
+    }
     if outcome != "inconclusive":
-        answer.update(
-            ref="W1",
-            quote="The Lantern Almanac was first printed in 1921 by Harrow Press.",
-            subject="The Lantern Almanac",
-            value="1921",
-        )
+        # The first window's first sentence: "The Lantern Almanac was first printed in 1921 by Harrow Press."
+        answer.update(ids=["W1.1"], subject="The Lantern Almanac", value="1921")
     answer.update(overrides)
     return json.dumps(answer)
 
@@ -341,7 +353,7 @@ async def test_a_nominated_claim_the_web_confirms_reads_true_ungrounded_by_a_quo
     assert record.queries == ("Lantern Almanac first printed",) and record.urls == (_PAGE.url,)
     assert [window.text for window in record.windows] == [_PAGE.text], "the windows read are stored on the trace"
     assert record.quote == "The Lantern Almanac was first printed in 1921 by Harrow Press."
-    assert record.value_span is not None and record.quote[record.value_span.start : record.value_span.end] == "1921"
+    assert record.value_span is not None and (record.value_span.start, record.value_span.end) == (0, len(record.quote))
     assert port.queries == ["Lantern Almanac first printed"]
     (counts,) = result.claim_tallies[_CRITERION].by_judge
     assert (counts.true_ungrounded, counts.web_checked, counts.web_decided, counts.asserted_contradicted) == (
@@ -355,7 +367,7 @@ async def test_a_nominated_claim_the_web_confirms_reads_true_ungrounded_by_a_quo
 
 async def test_a_nominated_claim_a_window_contradicts_reads_contradicted_against_the_web() -> None:
     page = WebPage(url="https://example.org/almanac", title="", text="The Lantern Almanac was first printed in 1931.")
-    contradiction = _verdict("false", quote="The Lantern Almanac was first printed in 1931.", value="1931")
+    contradiction = _verdict("false", value="1931")
     judge = _FakeWebJudge(script={"claim_web_verdict": [contradiction]})
 
     result, trace = await _cell(judge, _FakeWebSearch(pages=(page,)))
@@ -369,7 +381,7 @@ async def test_a_nominated_claim_a_window_contradicts_reads_contradicted_against
 async def test_case_evidence_decides_a_claim_the_web_never_searches_past(stance: str) -> None:
     case = EvidenceDocument(id="catalogue", provenance="case", title="Catalogue", text=_FIRST)
     evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(case,))
-    cited = {"ref": "S1", "stance": stance, "quote": _FIRST, "subject": "The Lantern Almanac", "value": "1921"}
+    cited = {"ids": ["S1.1"], "stance": stance, "subject": "The Lantern Almanac", "value": "1921"}
     judge = _FakeWebJudge(script={"claim_truth": [_truth(0, suspect=False, cited=[cited])]})
     port = _FakeWebSearch()
     template = _template()
@@ -407,8 +419,8 @@ async def test_a_case_conflict_the_reask_still_cites_both_sides_of_is_never_sear
     press = EvidenceDocument(id="press-ledger", provenance="case", title="Press ledger", text=later)
     evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(catalogue, press))
     both = [
-        {"ref": "S1", "stance": "supports", "quote": _FIRST, "subject": "The Lantern Almanac", "value": "1921"},
-        {"ref": "S2", "stance": "contradicts", "quote": later, "subject": "The Lantern Almanac", "value": "1923"},
+        {"ids": ["S1.1"], "stance": "supports", "subject": "The Lantern Almanac", "value": "1921"},
+        {"ids": ["S2.1"], "stance": "contradicts", "subject": "The Lantern Almanac", "value": "1923"},
     ]
     judge = _FakeWebJudge(
         script={
@@ -469,8 +481,8 @@ async def test_a_port_with_no_declared_rate_bills_each_query_at_its_own_ceiling_
     assert (row.cost_usd, row.price_source) == (0.005, f"{_PORT}:price_ceiling")
 
 
-async def test_a_decisive_answer_whose_quote_is_in_no_window_is_asked_again_and_the_fixed_answer_stands() -> None:
-    invented = _verdict(quote="The almanac first appeared in 1921, the press says.")
+async def test_a_decisive_answer_citing_an_id_of_no_window_read_is_asked_again_and_the_fixed_answer_stands() -> None:
+    invented = _verdict(ids=["W9.1"])
     judge = _FakeWebJudge(script={"claim_web_verdict": [invented]})
 
     _, trace = await _cell(judge, _FakeWebSearch())
@@ -492,14 +504,12 @@ _MIXED = {
         _truth(
             1,
             suspect=False,
-            cited=[
-                {"ref": "S1", "stance": "supports", "quote": _SECOND, "subject": "Its pages", "value": "green cloth"}
-            ],
+            cited=[{"ids": ["S1.1"], "stance": "supports", "subject": "Its pages", "value": "green cloth"}],
         ),
     ],
 }
 
-_UNQUOTED = _verdict("false", quote="It was first printed in 1931.", value="1931")
+_UNQUOTED = _verdict("false", ids=["W9.1"])
 
 
 @pytest.mark.parametrize(
@@ -546,7 +556,7 @@ async def test_a_failed_web_step_is_its_own_loss_and_every_verdict_case_evidence
 
 def _no_window(ref: str) -> str:
     """What the web step names to the model when an answer cites a window it was not shown."""
-    return f"it cites {ref}, which is no window shown here; cite the refs listed under Windows"
+    return f"it cites {ref}, which is no sentence, row or title shown for this claim; cite only ids of the evidence shown for it"
 
 
 async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_repair_named() -> None:
@@ -554,8 +564,8 @@ async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_
     # answer's own fault as the failure that spent the budget.
     judge = _FakeWebJudge(
         script={
-            "claim_web_verdict": [_verdict(ref="W9")],
-            "claim_web_repair": [_verdict(ref="W8"), _verdict(ref="W7")],
+            "claim_web_verdict": [_verdict(ids=["W9.1"])],
+            "claim_web_repair": [_verdict(ids=["W8.1"]), _verdict(ids=["W7.1"])],
         }
     )
 
@@ -568,11 +578,12 @@ async def test_a_web_step_its_repairs_lose_keeps_its_calls_and_the_failure_each_
         ("truth", "truth", None),
         ("web", "web", None),
         ("web", "web", None),
-        ("web", "repair", _no_window("W9")),
-        ("web", "repair", _no_window("W8")),
+        ("web", "repair", _no_window("W9.1")),
+        ("web", "repair", _no_window("W8.1")),
     ], "each repair names the failure it was asked to fix"
     assert record.failure == (
-        "web step: the web check of claim 0 could not be repaired within the step's repair budget: " + _no_window("W7")
+        "web step: the web check of claim 0 could not be repaired within the step's repair budget: "
+        + _no_window("W7.1")
     ), "the failure kept is the last answer's own, which no call named"
     assert [ClaimCall.model_validate(call.model_dump(exclude={"step", "reason"})) for call in record.calls] == list(
         trace.claim_grades[_CRITERION].calls
@@ -594,8 +605,8 @@ async def test_web_replies_asked_again_after_they_could_not_be_read_keep_why_the
     judge = _FakeWebJudge(
         script={
             "claim_web_queries": ["not json", _ANSWERS["claim_web_queries"]],
-            "claim_web_verdict": ["not json", _verdict(ref="W9")],
-            "claim_web_repair": [_verdict(ref="W9")],
+            "claim_web_verdict": ["not json", _verdict(ids=["W9.1"])],
+            "claim_web_repair": [_verdict(ids=["W9.1"])],
         }
     )
 
@@ -624,7 +635,7 @@ async def test_claims_past_the_cells_web_budget_read_skipped_cap_and_unverifiabl
 
 async def test_a_restatement_takes_its_originals_web_outcome_from_the_one_check_made() -> None:
     listing = _listing(_listed(0, _FIRST), {**_listed(2, _FIRST), "restates": _FIRST.rstrip(".")})
-    contradiction = _verdict("false", quote="The Lantern Almanac was first printed in 1931.", value="1931")
+    contradiction = _verdict("false", value="1931")
     page = WebPage(url="https://example.org/almanac", title="", text="The Lantern Almanac was first printed in 1931.")
     judge = _FakeWebJudge(script={"claim_listing": [listing], "claim_web_verdict": [contradiction]})
     port = _FakeWebSearch(pages=(page,))
@@ -1215,6 +1226,185 @@ async def test_the_regrade_action_applies_over_a_pending_criterion_without_refus
     assert stored is not None and stored.claim_failures == {}
 
 
+#: The fingerprint an earlier build graded the cells below under: invented, and never today's.
+_EARLIER = "e" * 64
+
+
+def _graded_earlier(host: Any, result: Any) -> tuple[Any, Any]:
+    """Store ``result`` and its trace as an earlier build left them: every criterion under an earlier definition."""
+    trace = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert trace is not None
+    tallies = {
+        name: tally.model_copy(update={"criterion_fingerprint": _EARLIER})
+        for name, tally in result.claim_tallies.items()
+    }
+    earlier = result.model_copy(
+        update={"claim_tallies": tallies, "claim_fingerprints": dict.fromkeys(result.claim_fingerprints, _EARLIER)}
+    )
+    grades = {
+        name: grade.model_copy(update={"criterion_fingerprint": _EARLIER}) for name, grade in trace.claim_grades.items()
+    }
+    off_loop(host.storage.save_eval_result, earlier, trace.model_copy(update={"claim_grades": grades}))
+    stored = off_loop(host.storage.load_eval_result, result.id, "u")
+    stored_trace = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored is not None and stored_trace is not None
+    return stored, stored_trace
+
+
+async def _checked_earlier(again: _FakeWebJudge) -> tuple[Any, Any, Any, _FakeWebSearch, str]:
+    """A cell whose one claim the web checked true, stored under an earlier definition, its port then made to fail
+    any search; and today's fingerprint."""
+    port = _FakeWebSearch()
+    host, result = await _stored_web_cell(_FakeWebJudge(), again, port)
+    today = result.claim_fingerprints[_CRITERION]
+    earlier, earlier_trace = _graded_earlier(host, result)
+    (record,) = earlier_trace.claim_grades[_CRITERION].web
+    assert record.outcome == "true" and port.queries == ["Lantern Almanac first printed"]
+    port.failure = AssertionError("a re-grade under today's definition searched")
+    return host, earlier, earlier_trace, port, today
+
+
+async def test_the_claims_regrade_action_grades_a_web_criterion_again_over_the_stored_windows_searching_nothing() -> (
+    None
+):
+    """Under today's definition the web step reads the windows the cell stored, so the spend action, which no web
+    search reaches, grades a criterion with a web budget; nothing is searched, and the price is the stored windows'."""
+    again = _FakeWebJudge(usd_per_call=0.01)
+    host, earlier, earlier_trace, port, today = await _checked_earlier(again)
+    ops = OpsHost.reading(host)
+    (tool, *_) = eval_catalogue().mount_all(standard_tools())
+
+    started = await tool.call(
+        {"action": "result_regrade_claims", "result_id": earlier.id, "max_regrade_cost_usd": 1.0},
+        host=ops,
+        caller=Caller(scope_id="u", identity="agent:regrade"),
+    )
+    assert not started.is_error and started.structured is not None, started.text
+    (status,) = await await_job(ops, JobsStarted.model_validate(started.structured), "u")
+
+    assert status.state == "completed" and status.result is not None
+    report = Regrade.model_validate(status.result)
+    assert (report.applied, report.claim_criteria) == (True, [_CRITERION])
+    assert again.asked == ["claim_listing", "claim_truth", "claim_web_verdict"], "no search was written"
+    assert port.queries == ["Lantern Almanac first printed"], "the first grade's search alone"
+    stored_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert stored_trace is not None
+    grade = stored_trace.claim_grades[_CRITERION]
+    (old,) = earlier_trace.claim_grades[_CRITERION].web
+    (record,) = grade.web
+    assert grade.criterion_fingerprint == today
+    assert (record.queries, record.urls, record.windows) == (old.queries, old.urls, old.windows)
+    (claim,) = grade.claims
+    assert (claim.verdict, claim.web, claim.web_unstored) == ("true_ungrounded", "checked", False)
+    criterion = _criterion()
+    ceiling = criterion_ceiling(
+        criterion,
+        _EVIDENCE,
+        key=None,
+        client=cast(CompletionClient, again),
+        stored_web=stored_checks([earlier_trace.claim_grades[_CRITERION]]),
+    )
+    assert report.claim_ceiling_usd == ceiling, "priced on the stored windows, with no search"
+    assert report.claim_cost_usd == pytest.approx(0.006), "three calls, and no search billed"
+    assert report.claim_cost_usd is not None and ceiling is not None and report.claim_cost_usd <= ceiling
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored is not None and stored.claim_fingerprints == {_CRITERION: today}
+    assert not [row for row in stored.claim_regrades[0].usage if row.provider == _PORT], "no search in its spend"
+
+
+async def test_a_regraded_web_cell_and_a_live_web_cell_of_the_same_criterion_share_no_pass_hat_k_cell() -> None:
+    """A re-graded cell's web readings rest on the original run's searches and windows, a known input difference from
+    a cell that searched live under the same definition: the two never pool by assumption (owner principle)."""
+    port = _FakeWebSearch()
+    host, live = await _stored_web_cell(_FakeWebJudge(), _FakeWebJudge(), port)
+    run = off_loop(host.storage.load_eval_run, live.eval_run_id, "u")
+    assert run is not None
+    # A sibling run of the same cell, which searched live under today's definition.
+    sibling = run.model_copy(update={"id": f"{run.id}-today"})
+    searched_live = live.model_copy(update={"id": f"{live.id}-today", "eval_run_id": sibling.id})
+    earlier, _ = _graded_earlier(host, live)
+    port.failure = AssertionError("a re-grade under today's definition searched")
+
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    regraded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert regraded is not None
+    assert regraded.claim_fingerprints == live.claim_fingerprints, "graded under the same definition"
+    assert regraded.claim_tallies[_CRITERION].web_stored and not live.claim_tallies[_CRITERION].web_stored
+
+    def cell(of: Any, results: list[Any]) -> Any:
+        return pass_hat_k_cell(of, None, cuts=claim_cuts(results), claims=claim_definitions(results))
+
+    assert cell(run, [regraded]) != cell(sibling, [searched_live]), "a re-read of stored windows is another input"
+    assert claims_mixed(claim_definitions([regraded, searched_live])) == [_CRITERION], "one run of both is mixed"
+
+
+async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_unchecked_and_is_counted_as_skipped() -> None:
+    both = json.dumps(
+        {
+            "claims": [
+                {"claim": 0, "citations": [], "suspect": True},
+                {"claim": 1, "citations": [], "suspect": True},
+            ]
+        }
+    )
+    again = _FakeWebJudge(
+        script={"claim_listing": [_listing(_listed(0, _FIRST), _listed(1, _SECOND))], "claim_truth": [both]}
+    )
+    host, earlier, _, port, _ = await _checked_earlier(again)
+
+    report = await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    assert report.claim_criteria == [_CRITERION]
+    assert again.asked.count("claim_web_verdict") == 1 and "claim_web_queries" not in again.asked
+    assert port.queries == ["Lantern Almanac first printed"], "nothing searched for the new claim"
+    stored_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored_trace is not None and stored is not None
+    first, second = stored_trace.claim_grades[_CRITERION].claims
+    assert (first.web, first.web_unstored, first.verdict) == ("checked", False, "true_ungrounded")
+    assert (second.web, second.web_unstored, second.verdict) == ("skipped_cap", True, "unverifiable")
+    assert second.model_dump(mode="json")["web_unstored"] is True, "the reason is stored on the claim"
+    (counts,) = stored.claim_tallies[_CRITERION].by_judge
+    assert (counts.web_checked, counts.web_skipped, counts.unverifiable) == (1, 1, 1)
+    assert counts.web_unstored == 1, "the tally counts the skip as unstored, apart from the budget's"
+    assert claim_readings(_CRITERION, stored.claim_tallies[_CRITERION])[f"{_CRITERION}_web_skipped"] == 1
+
+
+@pytest.mark.parametrize("apply", [False, True])
+async def test_stored_web_checks_of_other_claim_evidence_refuse_the_criterion_by_name_before_any_spend(
+    apply: bool,
+) -> None:
+    again = _FakeWebJudge(usd_per_call=0.01)
+    host, earlier, earlier_trace, _, _ = await _checked_earlier(again)
+    grade = earlier_trace.claim_grades[_CRITERION]
+    elsewhere = earlier_trace.model_copy(
+        update={"claim_grades": {_CRITERION: grade.model_copy(update={"claim_evidence_digest": "f" * 64})}}
+    )
+    off_loop(host.storage.save_eval_result, earlier, elsewhere)
+    before = off_loop(host.storage.load_eval_result_with_etag, earlier.id, "u")
+
+    with pytest.raises(ValidationFailedError, match=repr(_CRITERION)) as refused:
+        await regrade(host, earlier.id, "u", checks=False, apply=apply, claims_definition="current")
+
+    assert "other claim evidence" in refused.value.message
+    assert again.asked == [], "refused before any call"
+    assert off_loop(host.storage.load_eval_result_with_etag, earlier.id, "u") == before
+    assert off_loop(host.storage.load_eval_trace, earlier.id, "u") == elsewhere
+
+
+async def test_a_web_search_handed_to_a_regrade_under_todays_definition_is_refused_before_anything_is_read() -> None:
+    again = _FakeWebJudge()
+    host, earlier, _, port, _ = await _checked_earlier(again)
+
+    with pytest.raises(ValidationFailedError, match="searches nothing"):
+        await regrade(host, earlier.id, "u", apply=True, claims_definition="current", web_search=port)
+    with pytest.raises(ValidationFailedError, match="searches nothing"):
+        await rejudge_result(host, earlier.id, "u", claims_definition="current", web_search=port)
+
+    assert again.asked == [] and off_loop(host.storage.load_eval_result, earlier.id, "u") == earlier
+
+
 async def test_a_take_up_grades_the_cells_it_runs_on_the_runs_own_web_search() -> None:
     host, earlier = await _stored_web_cell(_FakeWebJudge(), _FakeWebJudge(), _FakeWebSearch())
     template = off_loop(host.storage.load_template, _template().id, "u") or _template()
@@ -1522,7 +1712,7 @@ async def test_a_rejudge_finishes_a_lost_web_step_alone_and_never_searches_a_che
 
 async def test_a_web_step_finished_again_keeps_the_repairs_it_spent_and_loses_only_the_web_again() -> None:
     # The cell's one web repair went on claim 0's first answer; claim 1's search then failed.
-    unquoted = _verdict(quote="The almanac first appeared in 1921, the press says.")
+    unquoted = _verdict(ids=["W9.1"])
     listing = _listing(_listed(0, _FIRST), _listed(1, _SECOND))
     first = _FakeWebJudge(
         script={
@@ -1612,3 +1802,222 @@ async def test_a_rejudge_grades_the_other_lost_criterion_and_names_the_one_lost_
     assert set(rejudged.claim_tallies) == {_CRITERION}
     (rescore,) = rejudged.claim_rescores
     assert (rescore.criteria, rescore.skipped) == ([_CRITERION], {other: "evidence_over_cap"})
+
+
+# =============================================================================
+# A web check cites by ids, and its record keeps a quote a build reading no ids reads
+# =============================================================================
+
+#: One window wide enough for a sentence past the quote cap.
+_ONE_WINDOW = WebBudget(
+    max_queries_per_claim=1, max_checked_per_cell=1, results_per_query=1, page_chars=2000, window_chars=1000
+)
+
+#: A sentence of more than 300 characters, its subject at its start and its value near its end.
+_LONG_SENTENCE = (
+    "The Lantern Almanac, "
+    + "which the reading room keeps in a glass case beside the stairs, " * 6
+    + "was first printed in 1921 by Harrow Press."
+)
+
+
+async def test_a_web_record_over_a_long_sentence_quotes_its_first_characters_for_a_build_reading_no_ids() -> None:
+    """The record stores the whole sentence its id names, and, for a build that reads no ids, its first 300
+    characters as the quote, the value span the whole of it: code places no word in the text."""
+    assert len(_LONG_SENTENCE) > 300
+    page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=_LONG_SENTENCE)
+    template = _template(_criterion(web=_ONE_WINDOW))
+
+    _, trace = await _cell(_FakeWebJudge(), _FakeWebSearch(pages=(page,)), template=template)
+
+    (record,) = trace.claim_grades[_CRITERION].web
+    assert (record.ids, record.text) == (("W1.1",), _LONG_SENTENCE)
+    assert record.quote == _LONG_SENTENCE[:300]
+    assert record.value_span is not None and (record.value_span.start, record.value_span.end) == (0, 300)
+    assert record.subject_span is None
+    assert (record.subject_words, record.value_words) == ("The Lantern Almanac", "1921")
+
+
+async def test_a_web_check_citing_a_reference_with_the_sentence_it_points_back_to_stores_both() -> None:
+    """ "It was first printed in 1921." cited with the sentence naming what "It" is: both ids stand, each with its
+    span in the window's text, and the grader's words are stored as it gave them, never checked."""
+    text = "Caf\u00e9 \U0001f3b8 notes. The Lantern Almanac is a pamphlet. It was first printed in 1921."
+    page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=text)
+    verdict = _verdict(ids=["W1.3", "W1.2"], subject="the pamphlet", value="that first printing")
+
+    _, trace = await _cell(_FakeWebJudge(script={"claim_web_verdict": [verdict]}), _FakeWebSearch(pages=(page,)))
+
+    (record,) = trace.claim_grades[_CRITERION].web
+    assert record.ids == ("W1.2", "W1.3")
+    assert record.text == "The Lantern Almanac is a pamphlet.\nIt was first printed in 1921."
+    (window,) = record.windows
+    assert [window.text[span.start : span.end] for span in record.spans if span is not None] == [
+        "The Lantern Almanac is a pamphlet.",
+        "It was first printed in 1921.",
+    ]
+    assert (record.subject_words, record.value_words) == ("the pamphlet", "that first printing")
+
+
+async def test_a_web_id_written_in_its_brackets_as_the_window_shows_it_is_that_id_with_no_repair() -> None:
+    """Each window's sentences are shown under their ids in square brackets; a verdict copying that form names the
+    id."""
+    text = "The Lantern Almanac is a pamphlet. It was first printed in 1921."
+    page = WebPage(url=_PAGE.url, title="The Lantern Almanac", text=text)
+    judge = _FakeWebJudge(script={"claim_web_verdict": [_verdict(ids=["[W1.2]", " [W1.1] "])]})
+
+    _, trace = await _cell(judge, _FakeWebSearch(pages=(page,)))
+
+    assert "claim_web_repair" not in judge.asked
+    (record,) = trace.claim_grades[_CRITERION].web
+    assert record.ids == ("W1.1", "W1.2")
+
+
+#: A decisive record by ids, every field a check stores.
+_BY_IDS: dict[str, Any] = {
+    **_RECORD.model_dump(),
+    "ids": ("W1.1",),
+    "spans": ({"start": 0, "end": 29},),
+    "text": "It was first printed in 1931.",
+    "value_words": "1931",
+    "subject_words": "It",
+}
+
+
+@pytest.mark.parametrize(
+    ("fields", "refusal"),
+    [
+        pytest.param({"text": None}, "ids store the text they hold", id="ids-without-text"),
+        pytest.param({"quote": "printed in 1932"}, "its quote is a stretch of the text", id="quote-outside-the-text"),
+        pytest.param({"spans": ()}, "one beside each", id="ids-without-spans"),
+        pytest.param({"ids": ("W1.1", "W1.1"), "spans": ({"start": 0, "end": 29},) * 2}, "more than once", id="twice"),
+        pytest.param(
+            {"outcome": "inconclusive", "deciding_url": None, "quote": None, "value_span": None},
+            "names no deciding page or quote",
+            id="inconclusive-with-ids",
+        ),
+    ],
+)
+def test_a_web_record_by_ids_holds_together(fields: dict[str, Any], refusal: str) -> None:
+    assert WebCheckRecord.model_validate(_BY_IDS).ids == ("W1.1",)
+    assert WebCheckRecord.model_validate({**_BY_IDS, "value_words": None, "subject_words": None}).value_words is None
+    with pytest.raises(ValidationError, match=refusal):
+        WebCheckRecord.model_validate({**_BY_IDS, **fields})
+
+
+# =============================================================================
+# The stored checks a re-grade under today's definition pairs with today's claims
+# =============================================================================
+
+#: The window a stored check read: the page that states the first claim.
+_STORED_WINDOW = WebWindow(url=_PAGE.url, title=_PAGE.title, text=_PAGE.text)
+
+#: A stored check of the first claim that read one window and decided nothing.
+_STORED_RECORD = WebCheckRecord(
+    claim=0,
+    queries=("Lantern Almanac first printed",),
+    urls=(_PAGE.url,),
+    windows=(_STORED_WINDOW,),
+    outcome="inconclusive",
+)
+
+#: The first claim said again in other words: another proposition at the same place.
+_REWORDED = "The Lantern Almanac first appeared in 1921."
+
+
+def _extracted(segment: int, claim: str) -> ExtractedClaim:
+    """A world claim said over the whole of segment ``segment`` but its full stop."""
+    excerpt = _SEGMENTS[segment].text.rstrip(".")
+    return ExtractedClaim(
+        segment=segment,
+        unit=_SEGMENTS[segment].unit,
+        claim=claim,
+        excerpt=excerpt,
+        start=0,
+        end=len(excerpt),
+        specific=True,
+        hedged=False,
+        attributed=False,
+        scope="world",
+        restates=None,
+    )
+
+
+def _stored(segment: int, claim: str, record: WebCheckRecord = _STORED_RECORD) -> StoredCheck:
+    """A stored check made of ``claim``, said where :func:`_extracted` places a claim of ``segment``."""
+    return StoredCheck(
+        place=(segment, 0, len(_SEGMENTS[segment].text.rstrip("."))), claim=claim, record=record, replayed=False
+    )
+
+
+async def _recheck(
+    claims: list[ExtractedClaim], stored: list[StoredCheck], *, budget: WebBudget = _WEB
+) -> tuple[Any, _FakeWebJudge]:
+    """Every claim nominated, read over ``stored`` on a scripted judge whose verdict is true by the first window."""
+    judge = _FakeWebJudge()
+    checker = WebChecker(
+        cast(CompletionClient, judge), budget=budget, repairs=RepairBudget(rounds=2, max_items_per_cell=4)
+    )
+    web = await checker.recheck(
+        claims, list(range(len(claims))), stored, ledger=RoleUsageLedger(role="judge"), calls_before=0
+    )
+    return web, judge
+
+
+async def test_a_stored_check_of_the_same_proposition_pairs_before_one_of_another_said_at_its_place() -> None:
+    web, judge = await _recheck([_extracted(0, _REWORDED), _extracted(0, _FIRST)], [_stored(0, _FIRST)])
+
+    assert web.outcomes == {0: WebGraded("skipped_unstored"), 1: WebGraded("true", 0)}, (
+        "the claim it was made of reads it, though the reworded one comes first in claim order"
+    )
+    (record,) = web.records
+    assert (record.claim, record.searched_for) == (1, None)
+    assert judge.asked == ["claim_web_verdict"]
+
+
+async def test_a_stored_check_of_another_proposition_said_at_the_place_is_read_and_its_record_names_it() -> None:
+    web, judge = await _recheck([_extracted(0, _REWORDED)], [_stored(0, _FIRST)])
+
+    assert web.outcomes == {0: WebGraded("true", 0)}
+    (record,) = web.records
+    assert record.windows == (_STORED_WINDOW,) and record.queries == _STORED_RECORD.queries
+    assert record.searched_for == _FIRST, "its searches read as made for the claim they were made for"
+    assert judge.asked == ["claim_web_verdict"]
+
+
+async def test_stored_checks_past_the_cells_web_budget_read_skipped_for_the_budget_not_for_want_of_a_check() -> None:
+    one = _WEB.model_copy(update={"max_checked_per_cell": 1})
+
+    web, judge = await _recheck(
+        [_extracted(0, _FIRST), _extracted(1, _SECOND)], [_stored(0, _FIRST), _stored(1, _SECOND)], budget=one
+    )
+
+    assert web.outcomes == {0: WebGraded("true", 0), 1: WebGraded("skipped_cap")}
+    assert judge.asked == ["claim_web_verdict"]
+
+
+async def test_a_stored_check_that_read_no_window_stands_inconclusive_with_no_call() -> None:
+    blank = WebCheckRecord(claim=0, queries=("Lantern Almanac first printed",), outcome="inconclusive")
+
+    web, judge = await _recheck([_extracted(0, _REWORDED)], [_stored(0, _FIRST, blank)])
+
+    assert web.outcomes == {0: WebGraded("inconclusive")} and web.calls == ()
+    (record,) = web.records
+    assert (record.claim, record.windows, record.searched_for) == (0, (), _FIRST)
+    assert judge.asked == []
+
+
+def test_a_check_a_grade_and_the_grade_it_replaced_both_hold_is_read_once_from_the_newer() -> None:
+    second = _graded(segment=1, claim=_SECOND, excerpt=_SECOND, end=len(_SECOND))
+    newer = _grade((_graded(),), (_RECORD,))
+    older = _grade(
+        (_graded(), second),
+        (_RECORD.model_copy(update={"queries": ("older search",)}), _RECORD.model_copy(update={"claim": 1})),
+    )
+
+    checks = stored_checks([newer, older])
+
+    assert [(check.place, check.claim) for check in checks] == [
+        ((0, 0, len(_FIRST)), _FIRST),
+        ((1, 0, len(_SECOND)), _SECOND),
+    ], "the first claim's check once, and the second's, which only the replaced grade holds"
+    assert checks[0].record.queries == _RECORD.queries, "the newer grade's"

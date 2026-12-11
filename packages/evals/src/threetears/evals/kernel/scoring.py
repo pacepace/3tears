@@ -43,7 +43,7 @@ import dataclasses
 import math
 from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema.hashing import canonical_digest
@@ -756,12 +756,14 @@ class PassHatKCell:
 
     A run that leaves part of its cell unrecorded (no context, no template digest, no measure definitions for the host
     measures its results hold, a candidate call whose response named no model), or whose re-measure began and did not
-    finish, or whose context cannot be re-derived is a cell of its own, keyed by its run id: a silence is never
-    evidence of a match. A run whose candidate made no model call recorded that, and pools on its other fields.
+    finish, or whose cells were graded under two definitions of a claim criterion (re-graded in part), or whose
+    context cannot be re-derived is a cell of its own, keyed by its run id: a silence is never evidence of a match. A
+    run whose candidate made no model call recorded that, and pools on its other fields.
 
     :ivar recorded: Whether the run recorded a measurement context. ``False`` is a cell of that one run.
-    :ivar unresolved: Why the run's context could not be re-derived at this build's identity version, on a cell of
-        that one run; ``None`` otherwise.
+    :ivar unresolved: Why the run's context could not be re-derived at this build's identity version, its re-measure
+        is unfinished or its claim criteria were graded under two definitions, on a cell of that one run; ``None``
+        otherwise.
     :ivar run_id: The run, on a cell of one run (:func:`pass_hat_k_cell_alone` says why); ``None`` otherwise.
     :ivar template_id: The run's template, ``None`` for an ad-hoc run.
     :ivar template_digest: What the template measured when the run launched (``EvalRun.template_digest``). ``None``
@@ -769,8 +771,9 @@ class PassHatKCell:
     :ivar measure_definitions: The digest of the definitions the run's values were read under
         (:func:`definitions_level`): its recorded measure definitions (``EvalRun.measure_definitions``: each host
         measure's definition when the run's values were read, a re-measure's or a host's attestation included),
-        composed with the cuts its cells were counted under. ``None`` where the run recorded none or an empty
-        map and none of its cells was cut, as the context key leaves both out. Its own
+        composed with the cuts its cells were counted under and the definitions its claim criteria were graded under.
+        ``None`` where the run recorded none or an empty map and none of its cells was cut or held a claim criterion,
+        as the context key leaves both out. Its own
         field beside the context key, which composes the same
         map: read without a host, a re-measured run's stamped key is the one its launch wrote, and this is what then
         keeps it out of the cell of the definitions it was launched under.
@@ -893,39 +896,127 @@ def cut_unrecorded(cuts: ClaimCuts) -> bool:
     return None in cuts
 
 
-def definitions_unrecorded(run: EvalRun, *, holds_host_measures: bool, cuts: ClaimCuts) -> bool:
+#: The definitions a run's claim criteria were graded under (:func:`claim_definitions`): criterion -> each fingerprint
+#: its cells record for it, ``None`` among them for a cell that lost the criterion and recorded none.
+ClaimDefinitions = Mapping[str, Collection[str | None]]
+
+
+#: Joined to a claim criterion's fingerprint in its definitions coordinate where the cell's web step read again the
+#: checks it stored (``ClaimTally.web_stored``): the same definition, read over another run's searches.
+_STORED_WEB_MARK: Final = "+stored-web"
+
+
+def claim_definitions(results: Iterable[ResultView]) -> dict[str, frozenset[str | None]]:
+    """The definitions a run's claim criteria were graded under, per criterion: part of the definition of every claim
+    reading, and of every reading a host derives from a claim criterion (owner, 2026-12-11).
+
+    Read off each cell that holds the criterion, tallied or lost: the fingerprint it records for it
+    (``EvalResult.claim_fingerprints``), else its tally's. A cell graded again under a later definition
+    (``EvalResult.claim_regrades``) records the later one, so a run re-graded whole reads today's definition alone,
+    and one re-graded in part reads two (:func:`claims_mixed`). A tally whose web step read again the checks its cell
+    stored, searching nothing (``ClaimTally.web_stored``), reads its fingerprint with :data:`_STORED_WEB_MARK` after it:
+    its web readings rest on the original run's searches and windows, a known input difference from a cell that
+    searched live under the same definition, so the two never pool by assumption.
+
+    :param results: The run's results (all of them, or every one its claims phase reached).
+    :return: criterion -> its fingerprints, by criterion name; empty for a run none of whose cells held a criterion.
+    """
+    held: dict[str, set[str | None]] = {}
+    for result in results:
+        for name in (*result.claim_tallies, *result.claim_failures):
+            tally = result.claim_tallies.get(name)
+            recorded = result.claim_fingerprints.get(name)
+            fingerprint = (
+                recorded if recorded is not None else tally.criterion_fingerprint if tally is not None else None
+            )
+            if fingerprint is not None and tally is not None and tally.web_stored:
+                fingerprint += _STORED_WEB_MARK
+            held.setdefault(name, set()).add(fingerprint)
+    return {name: frozenset(fingerprints) for name, fingerprints in sorted(held.items())}
+
+
+def claims_unrecorded(claims: ClaimDefinitions) -> bool:
+    """Whether one of a run's cells lost a claim criterion and recorded no definition for it: nothing says which
+    instrument its loss was the loss of, so the run pools with nothing.
+
+    :param claims: The run's claim definitions (:func:`claim_definitions`).
+    :return: True where one is unrecorded.
+    """
+    return any(None in fingerprints for fingerprints in claims.values())
+
+
+def claims_mixed(claims: ClaimDefinitions) -> list[str]:
+    """The claim criteria a run's cells were graded under more than one recorded definition of: a run re-graded in
+    part under today's definition (one of its cells refused by name, or not yet asked).
+
+    Its own pass^k would read trials graded by two instruments as repeats of one, so such a run is no cell's
+    (:func:`pass_hat_k_cell`) and reads as unrecorded on the rig (``measure_definition_levels``) until every cell
+    holding the criterion is graded under one definition.
+
+    :param claims: The run's claim definitions (:func:`claim_definitions`).
+    :return: Their names, sorted; empty where each criterion was graded under one definition.
+    """
+    return sorted(name for name, fingerprints in claims.items() if len(set(fingerprints) - {None}) > 1)
+
+
+def definitions_unrecorded(
+    run: EvalRun, *, holds_host_measures: bool, cuts: ClaimCuts, claims: ClaimDefinitions
+) -> bool:
     """Whether nothing says which definition of its measures a run's values were read under.
 
     The one rule every reader applies (pass^k's cell, a campaign's cells, a comparison set's disclosure): the run
     recorded no measure definitions (``None``; an empty map is a recording) and its results hold a host measure, or one
-    of its cells holds a claim tally whose cut was never recorded (:func:`cut_unrecorded`). A run that recorded none
-    and holds none has no value a definition could have moved.
+    of its cells holds a claim tally whose cut was never recorded (:func:`cut_unrecorded`), or lost a claim criterion
+    and recorded no definition for it (:func:`claims_unrecorded`). A run that recorded none and holds none has no
+    value a definition could have moved.
 
     :param run: The run.
     :param holds_host_measures: Whether any of the run's results holds a host measure
         (:func:`~threetears.evals.kernel.metrics.holds_host_measure`).
     :param cuts: The run's cuts (:func:`claim_cuts`).
+    :param claims: The run's claim definitions (:func:`claim_definitions`).
     :return: True where the run's definitions are unrecorded and matter.
     """
-    return (run.measure_definitions is None and holds_host_measures) or cut_unrecorded(cuts)
+    return (
+        (run.measure_definitions is None and holds_host_measures) or cut_unrecorded(cuts) or claims_unrecorded(claims)
+    )
 
 
-def definitions_level(run: EvalRun, cuts: ClaimCuts) -> str | None:
+def ordered_claim_definitions(claims: ClaimDefinitions) -> dict[str, list[str | None]]:
+    """A run's claim definitions in one order, as a digest and a shown coordinate both list them: by criterion, each
+    criterion's fingerprints sorted, the unrecorded one first.
+
+    :param claims: The run's claim definitions (:func:`claim_definitions`).
+    :return: criterion -> its fingerprints, ordered.
+    """
+    return {name: sorted(set(claims[name]), key=_cut_order) for name in sorted(claims)}
+
+
+def definitions_level(run: EvalRun, cuts: ClaimCuts, claims: ClaimDefinitions) -> str | None:
     """One digest of the definitions a run's values were read under: its recorded measure definitions
-    (``EvalRun.measure_definitions``) composed with the cuts its cells were counted under, in any order.
+    (``EvalRun.measure_definitions``) composed with the cuts its cells were counted under and the definitions its
+    claim criteria were graded under (owner, 2026-12-11: runs graded under two claim definitions never pool), in any
+    order.
 
-    Two runs pool on this coordinate only where it is equal. A run none of whose cells was cut reads exactly as its
-    recorded map alone always read, so nothing moves for it.
+    Two runs pool on this coordinate only where it is equal. A run none of whose cells was cut or held a claim
+    criterion reads exactly as its recorded map alone always read, and one cut and holding none reads as its map and
+    cuts did, so nothing moves for either.
 
     :param run: The run.
     :param cuts: The run's cuts (:func:`claim_cuts`).
-    :return: The digest; ``None`` where the run recorded no definitions (or an empty map) and none of its cells was cut.
+    :param claims: The run's claim definitions (:func:`claim_definitions`).
+    :return: The digest; ``None`` where the run recorded no definitions (or an empty map), none of its cells was cut
+        and none held a claim criterion.
     """
-    if not cuts:
+    if not cuts and not claims:
         return canonical_digest(run.measure_definitions) if run.measure_definitions else None
-    return canonical_digest(
-        {"measure_definitions": dict(run.measure_definitions or {}), "claim_cuts": ordered_cuts(cuts)}
-    )
+    composed: dict[str, Any] = {
+        "measure_definitions": dict(run.measure_definitions or {}),
+        "claim_cuts": ordered_cuts(cuts),
+    }
+    if claims:
+        composed["claim_definitions"] = ordered_claim_definitions(claims)
+    return canonical_digest(composed)
 
 
 def remeasure_unfinished(run: EvalRun) -> bool:
@@ -946,6 +1037,7 @@ def pass_hat_k_cell(
     served_unrecorded: bool = False,
     holds_host_measures: bool = False,
     cuts: ClaimCuts,
+    claims: ClaimDefinitions,
 ) -> PassHatKCell:
     """The cell a run's attempts pool in, for one contestant.
 
@@ -975,6 +1067,9 @@ def pass_hat_k_cell(
         true.
     :param cuts: The cuts the run's cells were counted under (:func:`claim_cuts` over its results): part of its
         definitions, and unrecorded where one of its cells holds a claim tally whose cut was never recorded.
+    :param claims: The definitions the run's claim criteria were graded under (:func:`claim_definitions` over its
+        results): part of its definitions, unrecorded where a cell lost a criterion and recorded none, and no cell's
+        where its cells were graded under two (:func:`claims_mixed`), until the rest are graded again.
     :return: The cell.
     """
     if run.context_key is None:
@@ -983,14 +1078,27 @@ def pass_hat_k_cell(
         "template_id": run.template_id,
         "template_digest": run.template_digest,
         # One digest of the recorded map, in any key order (a jsonb store hands the keys back in its own).
-        "measure_definitions": definitions_level(run, cuts),
+        "measure_definitions": definitions_level(run, cuts, claims),
         "apparatus_provenance": run.apparatus_provenance,
         "served": tuple(sorted(set(served))),
         "served_unrecorded": served_unrecorded,
     }
-    unrecorded = definitions_unrecorded(run, holds_host_measures=holds_host_measures, cuts=cuts)
+    unrecorded = definitions_unrecorded(run, holds_host_measures=holds_host_measures, cuts=cuts, claims=claims)
     shared["definitions_unrecorded"] = unrecorded
     alone = run.id if run.template_digest is None or unrecorded or served_unrecorded else None
+    if mixed := claims_mixed(claims):
+        # A run re-graded in part: some of its trials were graded by one instrument and some by another, which its
+        # own pass^k would read as repeats of one.
+        return PassHatKCell(
+            recorded=True,
+            run_id=run.id,
+            unresolved=(
+                f"its cells were graded under more than one definition of claim criteria {', '.join(mixed)}, so its "
+                "trials are not repeats of one measurement; grade the rest of them again under today's definition "
+                "(result_regrade_claims) to pool it"
+            ),
+            **shared,
+        )
     if remeasure_unfinished(run):
         # Results are rewritten before the run's record is: until the pass completes, some of its values are read
         # under one definition and some under another, and the run is no cell's.
@@ -1776,6 +1884,11 @@ __all__ = [
     "composite_basis",
     "compute_async_delivery_summary",
     "ClaimCuts",
+    "ClaimDefinitions",
+    "claim_definitions",
+    "claims_mixed",
+    "claims_unrecorded",
+    "ordered_claim_definitions",
     "cut_unrecorded",
     "ordered_cuts",
     "claim_cuts",

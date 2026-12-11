@@ -668,8 +668,8 @@ class Result:
 
     def _claim_lines(self) -> list[str]:
         """What qualifies the judged readings, as the pages say it, never quieted: each claim criterion's cells lost,
-        pending, unread by the host's reader, skipped past the web budget, lost to a failed web step or read from a
-        recorded web (:func:`~threetears.evals.analysis.report.verdict.claim_caveat_lines`), then each judge not yet
+        pending, unread by the host's reader, skipped past the web budget, left with no stored web check by a
+        re-grade, lost to a failed web step or read from a recorded web (:func:`~threetears.evals.analysis.report.verdict.claim_caveat_lines`), then each judge not yet
         calibrated, a rubric dimension's and a claim criterion's in the same words
         (:func:`~threetears.evals.analysis.report.campaign.provenance.calibration_sentences`), so no judge left unsaid
         reads as calibrated; none for an unjudged eval."""

@@ -10,8 +10,8 @@ listing or the searching:
   verify step, under the same definition (the criterion's fingerprint must be the grade's).
 - **The web verdict is asked again over the windows the grade stored, and nothing is searched**
   (:meth:`~threetears.evals.kernel.claims.web.WebChecker.reread`). A claim the repeat doubts that the first grade
-  never checked has no stored window to read, so it reads unchecked (``skipped_cap``) and unverifiable, never
-  searched; one the first grade checked and the repeat no longer doubts is decided by its truth step, as any claim
+  never checked has no stored window to read, so it reads unchecked (``skipped_cap``, with ``web_unstored``) and
+  unverifiable, never searched; one the first grade checked and the repeat no longer doubts is decided by its truth step, as any claim
   is. So the web step is measured wherever both readings reached it.
 
 **A replayed grade is not repeated** (:func:`replayed_state`): its web results came from a recording, so no live
@@ -42,7 +42,7 @@ from threetears.evals.kernel.claims.grading import (
     criterion_steps,
     web_checker,
 )
-from threetears.evals.kernel.claims.verification import WebGraded, graded_claims, truth_verdict
+from threetears.evals.kernel.claims.verification import WebGraded, graded_claims, text_sha256, truth_verdict
 from threetears.evals.kernel.claims.web import WebCheck
 from threetears.evals.kernel.usage_capture import RoleUsageLedger
 from threetears.evals.schema.completion import CompletionClient
@@ -201,13 +201,15 @@ async def repeat_grade(
         web = await checker.reread(
             claims, [stored[position] for position in reread], ledger=ledger, calls_before=len(verification.calls)
         )
-    outcomes: dict[int, WebGraded] = {position: WebGraded("skipped_cap") for position in unsearched}
+    outcomes: dict[int, WebGraded] = {position: WebGraded("skipped_unstored") for position in unsearched}
     outcomes.update(web.outcomes)
     again = ClaimGrade(
         criterion_fingerprint=grade.criterion_fingerprint,
         claim_evidence_digest=grade.claim_evidence_digest,
         calls=(*verification.calls, *web.calls),
         evidence=verification.evidence,
+        documents=verification.documents,
+        segment_sha256=tuple(text_sha256(segment.text) for segment in evidence.segments),
         documents_truncated=verification.documents_truncated,
         claims=graded_claims(claims, verification, calls_before=0, web=outcomes),
         web=web.records,

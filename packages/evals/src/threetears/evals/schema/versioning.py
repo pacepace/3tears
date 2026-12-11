@@ -584,7 +584,56 @@ CORE_SCHEMA_VERSION: int = 15
 #:   three. In no identity, key, label key or digest. An older build reads such a result under its newer-minor
 #:   tolerance and keeps the field.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 27
+#: - **v15.28** — a claim whose ground citation cannot be repaired is left unresolved, and its ground step stands:
+#:   ``GradedClaim.unresolved`` (default False), ``GradedClaim.unresolved_failure`` and
+#:   ``GradedClaim.unresolved_reply`` (default None: the check its last ground answer failed, and that answer as the
+#:   grader gave it), each left out while unset, so a grade stored before them is stored byte for byte as before. An
+#:   unresolved claim reads ``grounded`` False with no ground citation. ``ClaimJudgeCounts.unresolved_specific``
+#:   (default 0, left out while 0) counts the asserted specific ones; a tally stored before it reads 0, which is true,
+#:   since then such a claim lost the cell its ground step. ``ClaimTally.ground_asked`` (default False, left out while
+#:   False) records that the ground step made a call, which alone gives a cell an unresolved share; a tally stored
+#:   before it has none. An empty grader reply is stored as the empty string it was. The open vocabulary
+#:   ``ClaimLoss`` gains ``unresolved_over_ceiling``: a ground step lost alone because more of the cell's asserted
+#:   specific claims were left unresolved than the larger of 10% of them or 2; on such a grade each unresolved claim
+#:   keeps its failure and reply, ``grounded`` None, and its tally counts none unresolved. In no identity, key, label
+#:   key or digest. An older build reads an unresolved claim as not grounded, which it is, and keeps the fields and the loss
+#:   under its newer-minor tolerance. A claim citation, and a web check's record, cite by sentence or row ids:
+#:   ``ClaimCitation.ids`` and ``WebCheckRecord.ids`` (default empty, any number of one piece of evidence; a reply
+#:   naming several pieces in one citation is stored as a citation of each) with
+#:   ``spans`` (default empty: each id's code-point offsets into the stored text it is cut from, a passage's into its
+#:   document's whole text, None for a title) and ``text`` (default None), the cited sentences as the evidence holds
+#:   them; ``value_words`` and ``subject_words`` (default None) store the words the grader says it relied on, as it
+#:   gave them, never checked. ``ClaimGrade.documents`` (default empty, each a ``DocumentDigest``: a document id and
+#:   the SHA-256 of its exact text) and ``ClaimGrade.segment_sha256`` (default empty, one per output segment, of its
+#:   text as held: ``Segment.text``, trimmed of leading and trailing whitespace when built) name the texts those spans
+#:   and each claim's ``start`` and ``end`` index. Each is left out while unset. A citation by ids
+#:   stores no ``quote`` (optional before it); a web check still stores its ``quote``, the cited text's first
+#:   CLAIM_QUOTE_CHARS characters, and a ``value_span`` over the whole of it, so an older build reads what decided it.
+#:   A result graded again under a later claim definition than it was graded under records it:
+#:   ``EvalResult.claim_regrades`` (default empty, left out while empty), each a ``ClaimRegrade`` (``criteria``,
+#:   ``fingerprints``, ``lost``, ``judge_model``, ``usage``, ``cost_usd``, ``rejudged_at``) whose ``prior`` keeps, per
+#:   criterion, a ``ClaimRegradePrior``: the fingerprint, and tally or loss, it replaced; the grade it replaced is kept
+#:   on the trace, ``EvalTrace.claim_grades_replaced`` (default empty, left out while empty, counted in
+#:   ``CLAIM_TRACE_BYTES`` beside the live grades: criterion -> the grades replaced, oldest first). Read for its spend and never as a reading:
+#:   no reader pools a prior tally or a replaced grade. In no identity, key, label key or digest. Such a re-grade
+#:   searches nothing: a claim it nominates that no stored web check is of reads ``web`` ``skipped_cap`` with
+#:   ``GradedClaim.web_unstored`` (default False, left out while False) naming why, counted apart in
+#:   ``ClaimJudgeCounts.web_unstored`` (default 0, left out while 0); a check it re-read that was made of another
+#:   proposition names it, ``WebCheckRecord.searched_for`` (default None, left out while None); and the grade and its
+#:   tally record that its web step read the cell's stored checks, ``ClaimGrade.web_stored`` and
+#:   ``ClaimTally.web_stored`` (default False, left out while False), which the claim definitions coordinate reads, so
+#:   such web readings pool apart from a live search's. A build at core minor
+#:   27 or below reads such a result's new tally, fingerprint and grade as it reads any, and keeps the record, the
+#:   replaced grades and the new fields under its newer-minor tolerance, leaving the re-grade's spend out of a
+#:   budget and reading such a claim as ``skipped_cap``, which it is. The same-minor builds before them (below) refuse
+#:   each of the three as they refuse the record. The builds of this
+#:   line at this same minor 28 from before these two fields (the claims-unresolved chunk builds pushed before the
+#:   re-grade) do NOT: the tolerance reaches only a newer minor, so they refuse a result carrying ``claim_regrades`` and a
+#:   trace carrying ``claim_grades_replaced`` (``extra_forbidden``, naming each). A host that rolls back to such a pin
+#:   after applying a re-grade cannot read the re-graded cells; the line is deployed and rolled back as one, and rolled
+#:   back past only to minor 27 or below.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 28
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

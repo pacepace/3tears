@@ -16,7 +16,8 @@ class ClaimGradingFailed(Exception):
     only that criterion's readings, so the trial's pass, its rubric readings and every other criterion keep the cell.
 
     :ivar loss: Why, as the cell's ``claim_failures`` records it: ``cut_short``, ``unreadable`` or
-        ``repair_budget_spent`` from the steps that raise it here.
+        ``repair_budget_spent`` from the steps that raise it here; or, for the ground step alone, which records it
+        and never raises it, ``unresolved_over_ceiling``.
     """
 
     def __init__(self, message: str, *, loss: KnownClaimLoss) -> None:

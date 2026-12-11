@@ -17,13 +17,14 @@ matrix judges an edge only once its target is placed, so an import of a module s
 and it is still a module that arrives broken wherever the set is consumed alone.
 
 **Installability.** Every member imports in an interpreter whose importable world is the standard
-library, pydantic (with pydantic's own dependencies) and the staged package -- with this repository
+library, the set's declared third-party dependencies (each with its own: pydantic for the schema, pydantic and
+regex for the schema with the kernel) and the staged package -- with this repository
 off ``sys.path`` entirely. That is the claim an AST walk is structurally unable to check: a walk sees
 the imports a file *names*, never whether the thing they name can be loaded. A member whose module-level code reads host configuration, or whose
 pydantic model resolves an annotation only a host defines, names nothing and still fails to import.
 
 **Nothing is downloaded.** The isolated environment is built from what is already present:
-pydantic's requirement closure is resolved from installed distribution metadata and symlinked into
+the declared dependencies' requirement closure is resolved from installed distribution metadata and symlinked into
 one directory, the members are copied into another, and the probe runs with ``-S`` (no site-packages) and ``-P`` (no implicit
 ``cwd``) so those directories plus the standard library are the whole of ``sys.path``.
 """
@@ -53,6 +54,26 @@ SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
 #: The sets probed standalone: the schema alone, and the schema with the kernel.
 PACKAGE_SETS: tuple[tuple[str, ...], ...] = (("schema",), ("schema", "kernel"))
 
+#: Each probed package's third-party dependencies, by distribution name: the matrix's third-party column for it
+#: (``tests/test_package_matrix.py``). A set's environment holds the union of its packages' entries. The kernel
+#: adds regex: the claims kernel reads Unicode's default word boundaries (UAX #29, for the excerpt match) and its
+#: Sentence_Terminal and Quotation_Mark properties, which no stdlib module does (owner ruling 2026-12-11).
+DECLARED_DEPENDENCIES: dict[str, tuple[str, ...]] = {
+    "schema": ("pydantic",),
+    "kernel": ("pydantic", "regex"),
+}
+
+
+def _declared(packages: tuple[str, ...]) -> list[str]:
+    """A set's third-party dependencies: the union of its packages' declared ones, in declaration order.
+
+    :param packages: Package names as the placement rule spells them.
+    :ptype packages: tuple[str, ...]
+    :return: The distribution names, each once.
+    :rtype: list[str]
+    """
+    return list(dict.fromkeys(name for package in packages for name in DECLARED_DEPENDENCIES[package]))
+
 
 def _members(packages: tuple[str, ...]) -> list[str]:
     """A set of packages, as source-relative paths: every module its path places in one of them.
@@ -69,7 +90,7 @@ def _members(packages: tuple[str, ...]) -> list[str]:
     )
 
 
-#: Requirement names, for walking pydantic's dependency closure out of installed metadata.
+#: Requirement names, for walking a declared dependency's closure out of installed metadata.
 #: A requirement line is ``name[extras] specifier ; marker``; the name is everything up to the
 #: first character that cannot be in one.
 _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -220,20 +241,22 @@ def test_the_closure_assertion_names_the_pair_that_breaks_it() -> None:
     )
 
 
-def _pydantic_distributions() -> list[metadata.Distribution]:
-    """Pydantic and its own runtime dependencies, from installed metadata.
+def _distributions(roots: list[str]) -> list[metadata.Distribution]:
+    """The declared dependencies and their own runtime dependencies, from installed metadata.
 
-    Resolved rather than listed, so the probe's environment tracks the pinned pydantic instead
-    of a hand-kept copy of its 2.13 dependency list. Extras are skipped: a requirement guarded
-    by an ``extra ==`` marker is not installed by ``pip install pydantic`` and must not be in an
-    environment claiming to hold nothing but pydantic.
+    Resolved rather than listed, so the probe's environment tracks the pinned releases instead
+    of a hand-kept copy of, say, pydantic's 2.13 dependency list. Extras are skipped: a requirement
+    guarded by an ``extra ==`` marker is not installed by ``pip install pydantic`` and must not be in
+    an environment claiming to hold nothing but the declared dependencies.
 
-    :return: The distributions, pydantic first.
+    :param roots: The declared distributions.
+    :ptype roots: list[str]
+    :return: The distributions, the declared ones first in the order given.
     :rtype: list[metadata.Distribution]
     """
     seen: set[str] = set()
     order: list[metadata.Distribution] = []
-    queue = ["pydantic"]
+    queue = list(roots)
     while queue:
         name = queue.pop(0)
         key = name.lower().replace("_", "-")
@@ -270,8 +293,8 @@ def _stage_the_package(stage: Path, packages: tuple[str, ...]) -> None:
         shutil.copy2(SOURCE_ROOT / rel, destination)
 
 
-def _stage_pydantic(deps: Path) -> None:
-    """Symlink pydantic and its dependencies into ``deps`` as the only third party on the path.
+def _stage_dependencies(deps: Path, roots: list[str]) -> None:
+    """Symlink the declared dependencies and theirs into ``deps`` as the only third party on the path.
 
     Symlinked rather than copied because a compiled extension (``pydantic_core``) is the point:
     the probe must load the real wheel, not a reconstruction of it. Nothing is downloaded — every
@@ -279,8 +302,10 @@ def _stage_pydantic(deps: Path) -> None:
 
     :param deps: Directory to build the dependency path entry in.
     :ptype deps: Path
+    :param roots: The declared distributions.
+    :ptype roots: list[str]
     """
-    for dist in _pydantic_distributions():
+    for dist in _distributions(roots):
         site = Path(str(dist.locate_file("")))
         tops = {file.parts[0] for file in (dist.files or ()) if not file.parts[0].startswith("..")}
         for top in sorted(tops):
@@ -318,7 +343,7 @@ print(json.dumps({"failed": failed, "outside": outside, "path": sys.path}))
 def test_every_member_imports_with_nothing_but_its_declared_dependencies(
     tmp_path: Path, packages: tuple[str, ...]
 ) -> None:
-    """The set loads in an interpreter that has the standard library and pydantic.
+    """The set loads in an interpreter that has the standard library and the set's declared dependencies.
 
     The claim the AST canaries cannot reach. They see the imports a file *names*; this sees whether
     the named thing loads when nothing else is there. Those come apart in both directions:
@@ -341,7 +366,7 @@ def test_every_member_imports_with_nothing_but_its_declared_dependencies(
     stage.mkdir()
     deps.mkdir()
     _stage_the_package(stage, packages)
-    _stage_pydantic(deps)
+    _stage_dependencies(deps, _declared(packages))
 
     modules = sorted(_dotted(rel) for rel in _members(packages))
     proc = subprocess.run(

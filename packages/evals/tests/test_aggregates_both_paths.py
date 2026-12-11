@@ -223,14 +223,17 @@ class TestTheSpendLensesFoldTheFiguresAsTheResultsFoldThem:
                     "judge_rescores",
                     "cost_roles",
                     "claim_rescores",
+                    "claim_regrades",
                     "schema_version",
                     "schema_minor",
                 ),
             )
         ]
-        # A re-judge's prose is never shipped to a lens that reads its spend alone (#1058), nor a claims re-judge's
-        # usage rows.
-        assert storage.narrowings == [{"judge_rescores": ["cannot_tell", "errors"], "claim_rescores": ["usage"]}]
+        # A re-judge's prose is never shipped to a lens that reads its spend alone (#1058), nor a claims re-judge's or
+        # re-grade's usage rows.
+        assert storage.narrowings == [
+            {"judge_rescores": ["cannot_tell", "errors"], "claim_rescores": ["usage"], "claim_regrades": ["usage"]}
+        ]
 
 
 class TestComparisonSetsReadTheirWindowsAndBadgesOffReadings:

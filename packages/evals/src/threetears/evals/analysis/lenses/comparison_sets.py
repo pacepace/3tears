@@ -19,6 +19,9 @@ from threetears.evals.kernel.identity import case_set_fingerprint, resolve_conte
 from threetears.evals.kernel.metrics import holds_host_measure
 from threetears.evals.kernel.scoring import (
     claim_cuts,
+    claim_definitions,
+    claims_mixed,
+    claims_unrecorded,
     cut_unrecorded,
     definitions_unrecorded,
     ordered_cuts,
@@ -231,7 +234,9 @@ def measure_definition_disclosure(
     measure (:func:`~threetears.evals.kernel.metrics.holds_host_measure`), since a run with no host measure has no
     value a definition could have moved. A caller that supplies no results therefore hears of no silent run. The cuts
     a run's cells were counted under (``EvalResult.claim_cut``) are read off its results the same way: two cuts are two
-    definitions of every claim reading, and a cell holding a claim tally whose cut was never recorded is a silence.
+    definitions of every claim reading, and a cell holding a claim tally whose cut was never recorded is a silence. So
+    are the definitions its claim criteria were graded under (``EvalResult.claim_fingerprints``): two are two
+    instruments, a run graded under two is no cell's, and a lost criterion that recorded none is a silence.
 
     **What it says is kept apart is what is kept apart**: the frontier's pass^k cells, and a campaign's own cells,
     where a host measure's definition is a dimension of the rig
@@ -255,10 +260,23 @@ def measure_definition_disclosure(
             holds_host_measures=any(
                 holds_host_measure(result.host_measures) for result in results_by_run.get(run.id, ())
             ),
-            # The host-measure silence alone: a cut never recorded is its own sentence (``uncut``).
+            # The host-measure silence alone: a cut or claim definition never recorded is its own sentence.
             cuts=(),
+            claims={},
         )
     ]
+    claims = {run.id: claim_definitions(results_by_run.get(run.id, ())) for run in runs}
+    # Each run graded under one definition of each criterion, by what it says; one graded under two is named apart.
+    graded = {
+        run.id: tuple(
+            sorted((name, *sorted(f for f in held if f is not None)) for name, held in claims[run.id].items())
+        )
+        for run in runs
+        if claims[run.id] and not claims_mixed(claims[run.id]) and not claims_unrecorded(claims[run.id])
+    }
+    regraded = len(set(graded.values())) > 1
+    mixed = sorted(run.id for run in runs if claims_mixed(claims[run.id]))
+    unclaimed = sorted(run.id for run in runs if claims_unrecorded(claims[run.id]))
     uncut = sorted(run.id for run in runs if cut_unrecorded(cuts[run.id]))
     # A run's recorded cuts; one holding an unrecorded cut is named as a silence, never counted as another cut.
     known = {run.id: tuple(cut for cut in ordered_cuts(cuts[run.id]) if cut is not None) for run in runs}
@@ -308,6 +326,29 @@ def measure_definition_disclosure(
             "pass^k and in a campaign, where it is pooled and compared with nothing. A re-measure (run_remeasure) "
             "records each cell's cut from its trace."
         )
+    if regraded:
+        by_claims: dict[tuple[tuple[str, ...], ...], list[str]] = {}
+        for run_id, said in graded.items():
+            by_claims.setdefault(said, []).append(run_id)
+        groups = "; ".join(_listed(run_ids) for _held, run_ids in sorted(by_claims.items(), key=lambda kv: kv[1]))
+        sentences.append(
+            "The claims were graded under more than one definition of a claim criterion across these runs (runs "
+            f"graded under one definition together: {groups}), so their claim readings, and every reading a host "
+            "derives from a claim criterion, are not one quantity. They are kept apart as two definitions are: an "
+            "older run compares with none graded under today's definition until its cells are graded again under "
+            "it (result_regrade_claims)."
+        )
+    if mixed:
+        sentences.append(
+            f"The cells of {_listed(mixed)} were graded under more than one definition of a claim criterion (graded "
+            "again in part), so each is a cell of its own, in pass^k and in a campaign, until the rest of its cells "
+            "are graded again under today's definition (result_regrade_claims)."
+        )
+    if unclaimed:
+        sentences.append(
+            f"{_listed(unclaimed)} lost a claim criterion on a cell that recorded no definition for it, so nothing "
+            "says which instrument the loss was the loss of. Each is a cell of its own, in pass^k and in a campaign."
+        )
     if attested:
         sentences.append(
             f"The measure definitions of {_listed(attested)} were stated by the host after the run, not recorded at "
@@ -325,7 +366,9 @@ def measure_definition_disclosure(
             "re-measured again."
         )
     return MeasureDefinitionReading(
-        bool(moved or recut), bool(silent or uncut or unfinished), " ".join(sentences) or None
+        bool(moved or recut or regraded),
+        bool(silent or uncut or unfinished or mixed or unclaimed),
+        " ".join(sentences) or None,
     )
 
 
