@@ -114,6 +114,13 @@ class CopyReads(Protocol):
         one of ``keys`` (those columns as text, a row a key): ``out`` of them, each row once."""
         ...
 
+    async def searched_rows_of_keys(
+        self, table: FollowedTable, columns: Sequence[str], keys: Any, out: Sequence[str]
+    ) -> tuple[Any, tuple[str, ...]]:
+        """:meth:`rows_of_keys`, one worker job, and the parts of ``table`` that job searched, by name (none for a
+        table held whole)."""
+        ...
+
     async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
         """the entries of a table's record of recent deletes reaching any of ``keys`` (the table's key columns as
         text), and what the read cost; for ``spec`` None (a table the copy keeps no record of) nothing, nothing read."""
@@ -430,6 +437,26 @@ class QueriedReads:
         :return: the rows found
         :rtype: pa.Table
         """
+        found, _ = await self.searched_rows_of_keys(table, columns, keys, out)
+        return found
+
+    async def searched_rows_of_keys(
+        self, table: FollowedTable, columns: Sequence[str], keys: Any, out: Sequence[str]
+    ) -> tuple[Any, tuple[str, ...]]:
+        """:meth:`rows_of_keys` (one lookup, one query worker job), and the parts of ``table`` it searched
+        (``QueryAnswer.probed_parts``): what a pass's line says its reads of the copy cost.
+
+        :param table: the table
+        :ptype table: FollowedTable
+        :param columns: the key columns named, a leading part of its key or all of it
+        :ptype columns: Sequence[str]
+        :param keys: the keys, those columns as text, a row a key
+        :ptype keys: Any
+        :param out: the columns read
+        :ptype out: Sequence[str]
+        :return: the rows found, and the parts searched by name (empty for a table held whole)
+        :rtype: tuple[pa.Table, tuple[str, ...]]
+        """
         # a client waits on a pass's keys: given the next free worker ahead of a checkpoint's or a drift check's job.
         # Each key column compared as the copy holds it; a NUMERIC, a UUID or an instant held as text by value, spelled
         # one way on both sides in the worker (an instant's asked text in the copy's stored spelling)
@@ -447,8 +474,9 @@ class QueriedReads:
             casts=_key_casts(table, columns),
         )
         found = answer.table.select(list(out))
+        searched = answer.probed_parts
         await answer.aclose()
-        return found
+        return found, searched
 
     async def record_of_keys(self, spec: RecordSpec | None, keys: Any) -> tuple[Any, KeyedCounts]:
         """the entries of a table's record of recent deletes (``shared_copy.SharedCopyBackend(records=)``) reaching any

@@ -1907,6 +1907,64 @@ def _prefix_batches(
     ]
 
 
+@dataclass(frozen=True, slots=True)
+class _ClearedCount:
+    """what a pass's naming of its cleared prefixes did (:meth:`CopyFollower._keys_of_cleared_prefixes`), said on its
+    line's ``before_stage``.
+
+    :ivar keys: the keys the prefixes reached
+    :ivar reads: the query worker jobs that read the copy under them
+    :ivar parts: the parts of their tables those jobs searched
+    """
+
+    keys: int = 0
+    reads: int = 0
+    parts: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _ClearedRead:
+    """the copy's rows under one epoch's cleared prefixes of a table, and what reading them cost
+    (:func:`_cleared_rows`): said on the pass's line, beside the keys they reached.
+
+    :ivar rows: the copy's key and scope columns of the rows under the prefixes, in batches (one a worker job)
+    :ivar reads: the query worker jobs made
+    :ivar parts: the parts of the table those jobs searched, summed over the jobs
+    """
+
+    rows: tuple[Any, ...]
+    reads: int
+    parts: int
+
+
+async def _cleared_rows(
+    reads: CopyReads, table: FollowedTable, prefixes: Sequence[Mapping[str, str]], out: Sequence[str]
+) -> _ClearedRead:
+    """the copy's ``out`` columns of its rows under some cleared prefixes of ``table``, read by those prefixes of the
+    key in query workers (``CopyReads.searched_rows_of_keys``), never L3: a read per shape of
+    :func:`_prefix_batches`.
+
+    :param reads: the copy's reads
+    :ptype reads: CopyReads
+    :param table: the table
+    :ptype table: FollowedTable
+    :param prefixes: the prefixes cleared, each a leading part of the key and its values as text
+    :ptype prefixes: Sequence[Mapping[str, str]]
+    :param out: the columns read
+    :ptype out: Sequence[str]
+    :return: the rows, the jobs made and the parts searched
+    :rtype: _ClearedRead
+    """
+    found: list[Any] = []
+    parts = 0
+    for columns, lead, batch in _prefix_batches(table.key, prefixes):
+        keys = await asyncio.to_thread(_prefix_keys, columns, lead, batch)
+        rows, searched = await reads.searched_rows_of_keys(table, columns, keys, out)
+        found.append(rows)
+        parts += len(searched)
+    return _ClearedRead(tuple(found), len(found), parts)
+
+
 class FileRecreate(Protocol):
     """asks the writer to recreate one epoch's delta file, and answers how it went: the copy's side of
     :class:`~threetears.core.collections.delta_recreate.DeltaRecreateRequester` (a NATS request the lease holder alone
@@ -9127,9 +9185,12 @@ class CopyFollower:
             # the keys a cleared prefix reaches join the keys heard; none is left queued past the last drain, so the
             # marks below cover them too
             step = time.monotonic()
-            cleared_keys = 0
+            cleared = _ClearedCount()
             while True:
-                cleared_keys += await self._keys_of_cleared_prefixes()
+                named = await self._keys_of_cleared_prefixes()
+                cleared = _ClearedCount(
+                    cleared.keys + named.keys, cleared.reads + named.reads, cleared.parts + named.parts
+                )
                 await self._drained()
                 if not self._clears_queued():
                     break
@@ -9169,7 +9230,11 @@ class CopyFollower:
                 **{key: round(seconds, 3) for key, seconds in steps.items()},
                 "held_files_read": finished.files,
                 "held_file_keys": finished.keys,
-                "cleared_prefix_keys": cleared_keys,
+                "cleared_prefix_keys": cleared.keys,
+                # the query worker jobs that read the copy under the cleared prefixes, and the parts they searched
+                # (why: on the dev replay this step took 1.16-1.5 s a forecast pass whatever its keys, a job a state)
+                "cleared_prefix_reads": cleared.reads,
+                "cleared_prefix_parts": cleared.parts,
             }
             # each source the stage reads, counted from here (_StageSources)
             self._sources = _StageSources()
@@ -11584,7 +11649,7 @@ class CopyFollower:
         keys = await asyncio.to_thread(_prefix_keys, columns, lead, last)
         return await self._copy_rows_of_keys(table, columns, keys)
 
-    async def _keys_of_cleared_prefixes(self) -> int:
+    async def _keys_of_cleared_prefixes(self) -> _ClearedCount:
         """name, at its epoch, every key a cleared prefix reaches (:meth:`_clear_heard`): each key of it the copy
         holds (a local read by the prefix, never L3) and each key heard or staged and not yet applied that lies under
         it, as one new batch. Each is then staged from its epochs' files as any key heard (:meth:`_merge_from_files`),
@@ -11592,10 +11657,11 @@ class CopyFollower:
         queued (the owner's: nothing is heard meanwhile but into the inbox), so the caller's marks, taken after its
         last drain, cover every one heard.
 
-        :return: the keys the prefixes reached, counted (the pass's line says them)
-        :rtype: int
+        :return: the keys the prefixes reached, the worker jobs that read the copy under them and the parts those
+            searched, counted (the pass's line says them)
+        :rtype: _ClearedCount
         """
-        found = 0
+        found = reads = parts = 0
         waiting = self._waiting_tables()
         for name in [name for name, table in self._tables.items() if table.delta_files]:
             state = self._states[name]
@@ -11626,16 +11692,16 @@ class CopyFollower:
                 continue  # the whole read to come covers it
             table = self._tables[name]
             for epoch, prefixes in queued:
-                reached: list[Any] = []
-                for columns, lead, batch in _prefix_batches(table.key, prefixes):
-                    # the copy's keyed lookup (a query worker over a shared copy); its keys spelled in the worker below
-                    reached.append(await self._copy_rows_of_prefixes(table, columns, lead, batch))
+                # the copy's keyed lookup (a query worker over a shared copy); its keys spelled in the worker below
+                read = await _cleared_rows(self._copy, table, prefixes, self._copy_columns(table))
+                reads += read.reads
+                parts += read.parts
                 known = (*self._states[name].heard, *self._staged_heard.get(name, ()))
                 # a cleared prefix reaches a whole state's keys: matched, made distinct and spelled in the worker process
-                keys = await self._cleared_reach(table, reached, known, prefixes, epoch)
+                keys = await self._cleared_reach(table, read.rows, known, prefixes, epoch)
                 found += keys.num_rows
                 self._hear(name, keys, held=False, by_file=False)
-        return found
+        return _ClearedCount(found, reads, parts)
 
     def _split_cleared(
         self,
