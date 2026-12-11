@@ -37,7 +37,13 @@ pa = pytest.importorskip("pyarrow")
 from packages.core.tests.arrow_door_support import RecordingHub  # noqa: E402
 from threetears.core.backends.broker_generation import COMMIT_LISTED_FIELD, naming_listed_tables  # noqa: E402
 from threetears.core.collections.caller_transaction import CallerTransaction  # noqa: E402
-from threetears.core.collections.delta_files import DeltaRetention, TableDelta, versioned_write_id, write_delta_file  # noqa: E402
+from threetears.core.collections.delta_files import (  # noqa: E402
+    DeltaRetention,
+    TableDelta,
+    read_delta_table,
+    versioned_write_id,
+    write_delta_file,
+)
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.delta_list import DeltaListPosition, delta_file_ranges_at  # noqa: E402
 from threetears.core.collections.epoch_change import (  # noqa: E402
@@ -58,7 +64,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
 )
 from threetears.core.collections.volume_fulls import FullTable, publish_full_manifest  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
-from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
+from threetears.core.testing.delta_copies import NO_COPIES, SetCopies  # noqa: E402
 from threetears.core.testing.kv import FakeChangeLog, FakeNatsClient  # noqa: E402
 from threetears.core.testing.l1_tables import TEST_L1_TABLE  # noqa: E402
 from threetears.core.tenancy import PodTenants  # noqa: E402
@@ -166,14 +172,17 @@ async def _started(
     version: int,
     hub: _Hub | None = None,
     retention: DeltaRetention = "keep",
+    copies: SetCopies | None = None,
 ) -> DeltaFolds:
+    """a writer's fold started on a full published at ``at``; deleting, it holds a covered file for ``copies`` (none
+    given: no copy holds one)."""
     publish_full_manifest(root, term=version - 4, tables={name: FullTable(version=at) for name in tables})
     folds = DeltaFolds(
         root,
         [FoldedTable.of(_schema(name), scope=_SCOPE) for name in tables],
         retention=retention,
         workers=workers,
-        copies=NO_COPIES if retention == "delete" else None,
+        copies=(copies if copies is not None else NO_COPIES) if retention == "delete" else None,
     )
     folds.remove_listed_by(hub)
     await folds.start(_NoL3(), source, changes=reader, version=version)
@@ -451,6 +460,156 @@ async def test_a_pod_catching_up_with_covered_change_files_deleted_gets_every_ch
     _every_change_or_a_loud_gap(whole, [whole.records[0].token])
     assert (across.outcome, across.reason) == ("incomplete", "list_gap"), across
     assert (again.outcome, again.reason) == (across.outcome, across.reason), "the same answer every time it is asked"
+
+
+#: a commit's rows in the catch-up test: four upserts (each past the first commit updates a key an earlier one wrote)
+#: and, from the second commit on, one delete of a key an earlier one wrote: a five-row change
+_UPSERTS = 4
+
+
+def _night_commit(root: Path, table: str, name: str, step: int) -> tuple[str, dict[tuple[str, int], int | None]]:
+    """commit ``step``'s delta file of ``table``, saved before its commit, and what it changes: each key onto its new
+    votes, or None where it deletes the key."""
+    schema = _schema(table)
+    delta = TableDelta(
+        name=table, types=rail_arrow_types(schema.columns), key=tuple(schema.pk_columns), scope_column="state"
+    )
+    first = step * (_UPSERTS - 1)
+    geos = range(first, first + _UPSERTS)
+    delta.rows([{"state": "TX", "geo_id": geo, "votes": step * 1_000 + geo} for geo in geos], ["votes"])
+    changes: dict[tuple[str, int], int | None] = {("TX", geo): step * 1_000 + geo for geo in geos}
+    if step:
+        gone = first - (_UPSERTS - 1)
+        delta.deletes([["TX", gone]], scope="TX")
+        changes[("TX", gone)] = None
+    return write_delta_file(root, delta, versioned_write_id(5, name)), changes
+
+
+def _applied(root: Path, table: str, files: Sequence[str]) -> tuple[dict[tuple[str, int], int], int]:
+    """the state a reader holds once it applies ``files`` in order from nothing, and the rows it read doing so."""
+    state: dict[tuple[str, int], int] = {}
+    read = 0
+    for file in files:
+        delta = read_delta_table(root / file, table=table)
+        read += delta.rows.num_rows
+        rows = delta.rows.select(["state", "geo_id", "votes"]).to_pylist()
+        for row, deleted in zip(rows, delta.deleted.to_pylist(), strict=True):
+            key = (row["state"], row["geo_id"])
+            if deleted:
+                state.pop(key, None)
+            else:
+                state[key] = row["votes"]
+    return state, read
+
+
+@pytest.mark.parametrize("retention", ["delete", "keep"])
+async def test_a_pod_behind_while_its_tables_lines_left_the_log_catches_up_exactly_at_night_size(
+    tmp_path: Path, workers: ProcessWorkers, retention: DeltaRetention
+) -> None:
+    """Flips if a pod's copy that stood still while the log aged a night out from under it and the hub removed its 40
+    listed tables' lines does not catch up to exactly its writer's state: a table's range not complete (the fallback
+    would be a whole reload, and the only full load is a cold start with no data), a commit missing or given twice,
+    the files it names applying to any other state, or more rows read than were changed. Under both settings for the
+    stored change files (the owner's ruling 2026-12-11 07:20Z): only what current pages need (``"delete"``, the copy's
+    beat holding its files) and everything for history (``"keep"``).
+
+    The night: twice, two commits of every table listed while the writer runs, then 100,000 other records (the writer
+    listing inside the log's age, as its quiet pass does) that the log ages out, every record it does not keep, and
+    the hub's removal of the listed lines. Then the writer away while a commit of every table lands, kept on the log
+    past another night: the copy is told to wait, never a gap. The writer back, every table's next commit names what
+    came before it, and the copy reads every commit from the list."""
+    tables = tuple(f"t{n:02d}" for n in range(_NIGHT_TABLES))
+    bus, source, reader = await _kept_log(keyed=True)
+    state = await _state(bus)
+    begin = f"{state.incarnation}:{state.last_seq}"
+    # the pod's copy stands at the start, and its beat says so: a deleting fold holds every file it has not applied
+    copies = SetCopies({"pod": dict.fromkeys(tables, begin)})
+    hub = _Hub(source)
+    folds = await _started(
+        tmp_path, source, reader, workers, tables, at=begin, version=5, hub=hub, retention=retention, copies=copies
+    )
+    tokens: dict[str, list[str]] = {name: [] for name in tables}
+    want: dict[str, dict[tuple[str, int], int]] = {name: {} for name in tables}
+    changed = 0
+
+    async def commit_every_table(step: int, *, told: bool) -> None:
+        nonlocal changed
+        files, epochs = {}, {}
+        for name in tables:
+            file, changes = _night_commit(tmp_path, name, f"w{step:04d}", step)
+            rows = [ChangedRow(ids=[scope, str(geo)]) for scope, geo in changes]
+            epochs[name] = await source.advance_with_change(name, rows, delta_file=file, keep=True)
+            files[name] = file
+            tokens[name].append(epochs[name])
+            changed += len(changes)
+            for key, votes in changes.items():
+                if votes is None:
+                    want[name].pop(key, None)
+                else:
+                    want[name][key] = votes
+        if told:
+            folds.committed(files, epochs, version=5, in_flight_from=None)
+            await folds.wait()
+
+    async def a_night_ages_out(*, writer_runs: bool) -> None:
+        _log(bus).advance_head(_NIGHT_RECORDS)
+        await source.advance(_ELSEWHERE)
+        if writer_runs:
+            # a running writer's list rounds keep its reach inside the log's age (a round at least each quiet pass)
+            await _list_round(folds, tables[0])
+        _log(bus).age_out((await _state(bus)).last_seq)
+        await source.publish_aged_out_through()
+
+    for step in range(2):
+        await commit_every_table(2 * step, told=True)
+        await commit_every_table(2 * step + 1, told=True)
+        await a_night_ages_out(writer_runs=True)
+        await _list_round(folds, tables[0])
+    removed = [token for name in tables for token in tokens[name]]
+    assert not any(_log(bus).holds(_seq(token)) for token in removed), "every listed line left the log"
+    assert len(hub.asks) == 2 * _NIGHT_TABLES, "one ask a table a night"
+    await folds.close()
+    await commit_every_table(4, told=False)
+    await a_night_ages_out(writer_runs=False)
+    assert all(_log(bus).holds(_seq(tokens[name][-1])) for name in tables), "the unlisted lines are kept past the age"
+
+    async def caught_up() -> tuple[Any, ...]:
+        head = await _state(bus)
+        upto = f"{head.incarnation}:{head.last_seq}"
+        return await delta_file_ranges_at(
+            reader, tmp_path, {name: (DeltaListPosition(begin, 0), upto) for name in tables}, workers=workers
+        )
+
+    # the writer away past the log's age: the copy is told to wait for it, never given a short range or a gap
+    waits = {(answer.span.outcome, answer.span.reason) for answer in await caught_up()}
+    assert waits == {("incomplete", "list_behind_log")}, waits
+    head = await _state(bus)
+    folds = await _started(
+        tmp_path,
+        source,
+        reader,
+        workers,
+        tables,
+        at=f"{head.incarnation}:{head.last_seq}",
+        version=9,
+        hub=hub,
+        retention=retention,
+        copies=copies,
+    )
+    await commit_every_table(5, told=True)
+    caught = await caught_up()
+    await folds.close()
+    read = 0
+    for name, answer in zip(tables, caught, strict=True):
+        span = answer.span
+        assert span.outcome == "complete", span
+        assert [record.token for record in span.records] == tokens[name], "every commit, once, in order"
+        assert answer.blocks_read <= -(-len(tokens[name]) // 128) + 1, answer.blocks_read
+        held, rows = _applied(tmp_path, name, [record.file for record in span.records if record.file is not None])
+        assert held == want[name], name
+        read += rows
+    # six commits a table: their upserts, and a delete in each but the first
+    assert read == changed == _NIGHT_TABLES * (6 * _UPSERTS + 5), "rows read are the rows changed"
 
 
 async def test_the_hub_removes_nothing_younger_than_the_log_s_age_whatever_it_is_asked(tmp_path: Path) -> None:
