@@ -40,6 +40,7 @@ from threetears.core.collections.delta_list import (  # noqa: E402
     delta_list_position,
 )
 from threetears.core.collections.epoch_change import (  # noqa: E402
+    RESET_REASON,
     ChangedRow,
     EpochChange,
     EpochChangeReader,
@@ -697,12 +698,16 @@ async def test_a_quiet_table_whose_walk_the_log_s_retention_passed_is_still_list
 class _TailLog(_Log):
     """the log as 3tears' own walk answers it (``EpochGenerationReader.changes_after``): a walk that ends before the
     position asked is ``record_dropped`` when the log still holds its start, ``aged_out`` when not. ``hidden``: records
-    of the table the log's newest says are there that the walk does not find (a record really lost). Counts the
-    records each walk hands back (``handed``) and each newest read, by the tables it asked (``newest_reads``)."""
+    of the table the log's newest says are there that the walk does not find (a record really lost); as the real
+    walk's chain tells it (each record names its key's previous one), a walk that finds a record of the table after a
+    hidden one is not complete. ``other_resets``: resets of another database's table of the name, which the walk
+    skips but names in ``EpochWalk.resets``. Counts the records each walk hands back (``handed``) and each newest read,
+    by the tables it asked (``newest_reads``)."""
 
     def __init__(self) -> None:
         super().__init__()
         self.hidden: set[int] = set()
+        self.other_resets: set[int] = set()
         self.handed = 0
         self.newest_reads: list[tuple[str, ...]] = []
 
@@ -717,12 +722,15 @@ class _TailLog(_Log):
         )
         self.handed += len(found)
         last = int(found[-1].token.rpartition(":")[2]) if found else low
-        complete = held and last >= high
+        resets = tuple(sorted(seq for seq in self.other_resets if held and low < seq <= high))
+        named = any(low < seq < last and self.records[seq].table == table_name for seq in self.hidden)
+        complete = held and max(last, *resets, low) >= high and not named
         return EpochWalk(
             changes=found,
             complete=complete,
             first_missing=None if complete else f"{_INC}:{low + 1}",
             reason="record_dropped" if held else "aged_out",
+            resets=resets,
         )
 
     async def newest_epochs(self, tables: Sequence[str]) -> tuple[ChangeLogState | None, dict[str, int]]:
@@ -745,8 +753,9 @@ async def test_a_record_of_the_table_the_walk_did_not_find_or_one_past_the_mark_
     tmp_path: Path, workers: _Counted
 ) -> None:
     """Flips if a walk that missed a record of the table the log says it holds (its newest, not found: a record really
-    lost), or one whose table was written after the copy's mark (its newest past the mark: the walk cannot tell that
-    from a rollup), is answered complete: both stay ``list_behind_log``, final, as before. A mark at the table's own
+    lost), or one whose table was written after the copy's mark over such a lost record (its newest past the mark: the
+    second walk to it finds the later record naming the lost one), is answered complete: both stay
+    ``list_behind_log``, final, as before. A mark at the table's own
     newest record reads as before, with no read beyond the walk."""
     log = _TailLog()
     own, _reach = _quiet_list(tmp_path, log)
@@ -791,3 +800,138 @@ async def test_a_quiet_table_s_range_at_night_size_reads_no_record_of_the_log_an
     again = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
     assert (again.span.outcome, again.reached) == ("complete", DeltaListPosition(head, 1))
     assert log.handed == 0 and log.newest_reads == [(_QUIET,), ()], "the front read once more, after the newest"
+
+
+# --- a quiet mark, then a later write (cobalt dev replay 2026-12-12: 208 cuts refused in one move) -------------------
+
+
+def _count(token: str) -> int:
+    return int(token.rpartition(":")[2])
+
+
+async def test_a_quiet_table_marked_at_the_head_and_written_again_before_the_read_is_known_and_nothing_moved(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if a copy's mark of a QUIET table at the log's head (H, a record of another table), past the writer's
+    reach, is answered ``list_behind_log`` because the table was written again after H before the read (its newest
+    record past the mark): nothing of the table lies between the reach and H, so the range is complete, empty, and
+    reached at H. Fails on the code before it (dev replay 2026-12-12: reach 704241, mark 704263, the table's next
+    record 704269; 208 cuts refused in one move)."""
+    source, reader, own, reach = await _quiet_on_the_real_log(tmp_path, FakeNatsClient())
+    head = ""
+    for _ in range(3):
+        head = await source.advance(_BUSY)
+    for _ in range(5):
+        await source.advance(_BUSY)
+    later = await source.advance(_QUIET)
+    assert _count(later) == _count(head) + 6 and _count(reach) < _count(head)
+    quiet = await _range(reader, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert (quiet.span.outcome, quiet.span.reason) == ("complete", None), (quiet.span, quiet.detail)
+    assert quiet.span.records == () and quiet.reached == DeltaListPosition(head, 1)
+    at = await delta_list_position(reader, tmp_path, _QUIET, head, workers=workers)
+    assert (at.position, at.reason) == (DeltaListPosition(head, 1), None)
+
+
+async def test_a_record_of_the_table_lost_before_the_mark_and_named_by_its_later_write_stays_list_behind_log(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if a record of the table between the writer's reach and the copy's mark that the log no longer holds is
+    passed over because the table's newest record lies past the mark: the later record names it (the chain), so the
+    second walk is not complete and the range stays ``list_behind_log``, final."""
+    client = FakeNatsClient()
+    source, reader, own, _reach = await _quiet_on_the_real_log(tmp_path, client)
+    lost = await source.advance(_QUIET)
+    head = ""
+    for _ in range(3):
+        head = await source.advance(_BUSY)
+    await source.advance(_QUIET)
+    log = client.change_log(EPOCH_CHANGES_BUCKET)
+    entry = await log.at(_count(lost))
+    assert entry is not None
+    await log.remove_through(entry.key, _count(lost))
+    dropped = await _range(reader, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert (dropped.span.outcome, dropped.span.reason) == ("incomplete", "list_behind_log"), dropped.span
+    at = await delta_list_position(reader, tmp_path, _QUIET, head, workers=workers)
+    assert (at.position, at.reason) == (None, "list_behind_log")
+
+
+async def test_a_reset_of_the_table_after_the_mark_stays_list_behind_log(tmp_path: Path, workers: _Counted) -> None:
+    """Flips if the table's later record is a reset and the range is answered complete: the reset's rollup removed the
+    table's record between the reach and the mark, and nothing names it, so only the reset says it may be gone.
+    ``list_behind_log``, final."""
+    client = FakeNatsClient()
+    source, reader, own, _reach = await _quiet_on_the_real_log(tmp_path, client)
+    lost = await source.advance(_QUIET)
+    head = ""
+    for _ in range(3):
+        head = await source.advance(_BUSY)
+    log = client.change_log(EPOCH_CHANGES_BUCKET)
+    await log.raise_bound(1 << 30, rollups=True)
+    await source.advance_with_change(_QUIET, None, reason=RESET_REASON)
+    assert await log.at(_count(lost)) is None, "the reset's rollup removed the record before the mark"
+    reset = await _range(reader, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert (reset.span.outcome, reset.span.reason) == ("incomplete", "list_behind_log"), reset.span
+    at = await delta_list_position(reader, tmp_path, _QUIET, head, workers=workers)
+    assert (at.position, at.reason) == (None, "list_behind_log")
+
+
+async def test_another_database_s_reset_the_walk_skips_stays_list_behind_log(tmp_path: Path, workers: _Counted) -> None:
+    """Flips if a reset of another database's table of the name (skipped by the walk, its rollup removing this
+    database's records of the key all the same) between the mark and the table's later record is passed over: the
+    walk names it in ``EpochWalk.resets``, and the range stays ``list_behind_log``, final."""
+    log = _TailLog()
+    own, _reach = _quiet_list(tmp_path, log)
+    log.others(2)
+    mark = f"{_INC}:{log.seq}"
+    log.others(1)
+    log.other_resets.add(log.seq)
+    log.commit(_QUIET, f"{_QUIET}/v2-a2.arrow")
+    other = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), mark)
+    assert (other.span.outcome, other.span.reason) == ("incomplete", "list_behind_log")
+
+
+class _WrittenDuringTheWalk(_TailLog):
+    """the table written once more while the second walk reads (a reset past its end, say): appended as that walk
+    is answered."""
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        walk = await super().changes_after(table_name, after, upto)
+        if len(self.walks) == 2:
+            self.commit(_QUIET, f"{_QUIET}/v9-a9.arrow")
+        return walk
+
+
+async def test_a_write_of_the_table_while_the_second_walk_reads_stays_list_behind_log(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if a record of the table appended after the newest read (a reset's rollup among the possibilities) is not
+    seen by the read after the walk: the table's newest moved, so the walk vouches for nothing, ``list_behind_log``."""
+    log = _WrittenDuringTheWalk()
+    own, _reach = _quiet_list(tmp_path, log)
+    log.others(2)
+    mark = f"{_INC}:{log.seq}"
+    log.others(5)
+    log.commit(_QUIET, f"{_QUIET}/v2-a2.arrow")
+    moved = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), mark)
+    assert (moved.span.outcome, moved.span.reason) == ("incomplete", "list_behind_log")
+    assert log.newest_reads == [(_QUIET,), (_QUIET,)], "the table's newest read again after the walk"
+
+
+async def test_the_second_walk_at_night_size_reads_only_the_table_s_own_records_since_the_pin(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if the walk past a quiet mark to the table's later record reads more than change-sized work at night
+    size (100,000 records of other tables between the reach and the mark): the two walks hand back only the table's
+    own record past the mark, the table's newest is read twice by key (before the walk and after), and nothing
+    scales with the log."""
+    log = _TailLog()
+    own, reach = _quiet_list(tmp_path, log)
+    log.others(_NIGHT_RECORDS)
+    head = f"{_INC}:{log.seq}"
+    log.others(5)
+    later = log.commit(_QUIET, f"{_QUIET}/v2-a2.arrow")
+    quiet = await _range(log, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert (quiet.span.outcome, quiet.span.records, quiet.reached) == ("complete", (), DeltaListPosition(head, 1))
+    assert log.walks == [(_QUIET, reach, head), (_QUIET, reach, later)]
+    assert log.handed == 1, "only the table's own record past the mark"
+    assert log.newest_reads == [(_QUIET,), (_QUIET,)]

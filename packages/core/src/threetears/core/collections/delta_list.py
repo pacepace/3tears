@@ -154,9 +154,17 @@ record is at or before where the walk started: records leave this log only from 
 evicts nothing), or by a reset's rollup, which leaves a newer record of its key, so none of the table can be missing
 past the newest one held. When the log holds none of the table, the front read after must not have passed the walk's
 start, the writer's own rule for its reach (``DeltaFolds._heard``). Anything else stays as before: ``aged_out`` (the
-front past the walk's start), a newest record the walk did not find (a real drop), and a newest record past the
-reader's position (the table written after the copy marked it; its next position is the table's own record, and that
-walk finds it) are ``list_behind_log``, final.
+front past the walk's start) and a newest record the walk did not find (a real drop) are ``list_behind_log``, final.
+
+**A quiet mark, then a later write** (cobalt dev replay 2026-12-12: 208 cuts refused in one move). A newest record past
+the reader's position (the table written again after the copy marked it at the head) cannot alone be told from a
+record lost before the position. So the table's records are walked once more, by key, from the walk's start to that
+newest record, the table's own (``_quiet_before_a_later_write``): the range is complete, with nothing of the table in
+it, only when that walk is complete (each key's records link back to its start: a record lost between is named by the
+next record of its key), it found no record of the table between what the first walk found and the position, it met
+no reset of any database (a reset's rollup is the one way a record within the log's age leaves with nothing naming
+it), and the log read after it is unmoved for the table (same incarnation, front not past the start, the same newest
+record). Anything else is ``list_behind_log``, final, as before.
 
 **A place of a list begun again** (dev 2026-12-12). A reset empties the volume, each table's list with it, and the
 writer begins the list again from place 1; a consumer's position kept elsewhere (a set's, in NATS) still names a place
@@ -1021,8 +1029,9 @@ async def _table_walk(reader: EpochChangeReader, table: str, start: str, upto: s
 
     The walk (``changes_after``) takes ``upto`` for one of the table's records and calls a walk that ends before it
     ``record_dropped``. A copy's mark of a quiet table is a record of another table, so for it that answer is asked
-    again: complete when the walk found the table's newest record the log holds (:func:`_found_the_newest`), the same
-    records. Every other answer is the walk's own. No read beyond the walk unless the walk said ``record_dropped``.
+    again: complete when the walk found the table's newest record the log holds, or a second walk to a newest record
+    past ``upto`` vouches nothing of the table lay between (:func:`_found_the_newest`), the same records. Every other
+    answer is the walk's own. No read beyond the walk unless the walk said ``record_dropped``.
 
     :param reader: the epoch change log
     :ptype reader: EpochChangeReader
@@ -1051,7 +1060,8 @@ async def _found_the_newest(
     reader: EpochLogNewest, table: str, start: str, upto: str, changes: Sequence[EpochChange]
 ) -> bool:
     """whether a walk that stopped before ``upto`` found every record of ``table`` the log can hold up to it: the log's
-    newest record of the table is one the walk found, or at or before ``start``.
+    newest record of the table is one the walk found, or at or before ``start``; or, the table written again after
+    ``upto``, a second walk to that newest record vouches nothing of it lay between (:func:`quiet_past`).
 
     WHY this proves nothing is missing: records leave this log only from its front (retention; discard-new evicts
     nothing) or by a reset's rollup, which leaves a newer record of its key. So no record of the table can be missing
@@ -1061,8 +1071,9 @@ async def _found_the_newest(
 
     Reads, by key: one ``newest_epochs`` of the one table (the log's state, then the last record of each of the
     table's keys: one read a key, never a record of another table); one more read of the log's state only when it
-    holds none of the table. Nothing when the walk reached ``upto`` (the drop it saw is not at its end: never this
-    question).
+    holds none of the table; only when its newest is past ``upto``, one walk of its own records from ``start`` to that
+    newest and one more ``newest_epochs``. Nothing when the walk reached ``upto`` (the drop it saw is not at its end:
+    never this question).
 
     :param reader: the epoch log
     :ptype reader: EpochLogNewest
@@ -1079,64 +1090,145 @@ async def _found_the_newest(
     :raises GenerationUnavailableError: when the log cannot be read
     """
     low, high = split_generation_token(start), split_generation_token(upto)
-    if low is None or high is None or low[0] != high[0]:
-        return False
-    found = max([low[1], *(_seq(change.token) for change in changes)])
-    if found >= high[1]:
-        return False
-    return table in await quiet_past(reader, {table: (start, found)})
+    found = max([low[1], *(_seq(change.token) for change in changes)]) if low is not None else 0
+    asked = low is not None and high is not None and low[0] == high[0] and found < high[1]
+    return asked and high is not None and table in await quiet_past(reader, {table: (start, found, high[1])})
 
 
-async def quiet_past(reader: EpochLogNewest, marks: Mapping[str, tuple[str, int]]) -> frozenset[str]:
-    """the tables of ``marks`` the log can hold no record of past what their reader already has (module docstring, "A
-    quiet table marked past the reach"): the one rule, shared by the list's walk (:func:`_found_the_newest`) and a
-    full's check against a newer floor (``cut_updates.check_full``).
+async def quiet_past(reader: EpochLogNewest, marks: Mapping[str, tuple[str, int, int]]) -> frozenset[str]:
+    """the tables of ``marks`` the log can hold no record of between what their reader already has and how far it
+    reads (module docstring, "A quiet table marked past the reach"): the one rule, shared by the list's walk
+    (:func:`_found_the_newest`) and a full's check against a newer floor (``cut_updates.check_full``).
 
-    ``marks`` gives, per table, where its reading started (a token) and the count of the newest record of the table
-    already read (the start's own count when none). A table is quiet past it when the log's state is of the start's
-    incarnation and the table's newest record the log holds is at or before that count; when the log holds none of the
-    table, the log's front, read once more after, must not have passed the start (no record after it can have left the
-    log unheard: the writer's own rule for its reach, ``DeltaFolds._heard``).
+    ``marks`` gives, per table, where its reading started (a token), the count of the newest record of the table
+    already read (the start's own count when none), and the count it reads up to (the copy's mark, or the floor). A
+    table is quiet when the log's state is of the start's incarnation and either
+
+    - the table's newest record the log holds is at or before the count already read; when the log holds none of the
+      table, the log's front, read once more after, must not have passed the start (no record after it can have left
+      the log unheard: the writer's own rule for its reach, ``DeltaFolds._heard``); or
+    - the table's newest record is past the count read up to (the table written again after the reader's mark) and
+      the walk of its records from the start to that newest one (:func:`_quiet_before_a_later_write`) vouches none
+      lay between: only for a reader that walks (``EpochChangeReader``).
 
     WHY this proves nothing is missing: records leave this log only from its front (retention; discard-new evicts
     nothing) or by a reset's rollup, which leaves a newer record of its key. So no record of a table can be missing
     after its newest one held.
 
     Reads, by key: one ``newest_epochs`` of the named tables (the log's state, then the last record of each table's
-    keys: one read a key, never a record of another table, never a walk); one more read of the log's state only when
-    it holds none of some table. Nothing when ``marks`` names no table with a valid token.
+    keys: one read a key, never a record of another table); one more read of the log's state only when it holds none
+    of some table; and only for a table written again past its count read up to, one walk of its own records from the
+    start and one more ``newest_epochs`` of those tables. Nothing when ``marks`` names no table with a valid token.
 
     :param reader: the epoch log
     :ptype reader: EpochLogNewest
-    :param marks: per table, its reading's start token and the count of the newest of its records already read
-    :ptype marks: Mapping[str, tuple[str, int]]
-    :return: the tables nothing of which the log can hold past their mark
+    :param marks: per table, its reading's start token, the count of the newest of its records already read, and the
+        count it reads up to
+    :ptype marks: Mapping[str, tuple[str, int, int]]
+    :return: the tables nothing of which the log can hold between their count read and their count read up to
     :rtype: frozenset[str]
     :raises GenerationUnavailableError: when the log cannot be read
     """
     starts = {
-        table: (split, found) for table, (start, found) in marks.items() if (split := split_generation_token(start))
+        table: (split, found, upto)
+        for table, (start, found, upto) in marks.items()
+        if (split := split_generation_token(start))
     }
-    if not starts:
-        return frozenset()
+    quiet: set[str] = set()  # function-local
     # key: the tables' own keys in the log; the log's state, then each key's last record
-    state, newest = await reader.newest_epochs(tuple(starts))
-    if state is None:
-        return frozenset()
-    quiet = {
-        table
-        for table, ((incarnation, _), found) in starts.items()
-        if state.incarnation == incarnation and newest.get(table, 0) <= found
-    }
-    held_none = [table for table in quiet if newest.get(table, 0) == 0]
-    if held_none:
-        # the log holds none of these tables: its front, read after, must not have passed each one's start
-        later, _ = await reader.newest_epochs(())
-        for table in held_none:
-            incarnation, start = starts[table][0]
-            if later is None or later.incarnation != incarnation or later.held_from > start + 1:
-                quiet.discard(table)
+    state, newest = await reader.newest_epochs(tuple(starts)) if starts else (None, {})
+    if state is not None:
+        quiet = {
+            table
+            for table, ((incarnation, _), found, _upto) in starts.items()
+            if state.incarnation == incarnation and newest.get(table, 0) <= found
+        }
+        held_none = [table for table in quiet if newest.get(table, 0) == 0]
+        if held_none:
+            # the log holds none of these tables: its front, read after, must not have passed each one's start
+            later, _ = await reader.newest_epochs(())
+            for table in held_none:
+                incarnation, start = starts[table][0]
+                if later is None or later.incarnation != incarnation or later.held_from > start + 1:
+                    quiet.discard(table)
+        written_after = {
+            table: (starts[table][0], found, upto, newest[table])
+            for table, ((incarnation, _), found, upto) in starts.items()
+            if state.incarnation == incarnation and found < upto < newest.get(table, 0)
+        }
+        if written_after and isinstance(reader, EpochChangeReader):
+            quiet |= await _quiet_before_a_later_write(reader, written_after)
     return frozenset(quiet)
+
+
+async def _quiet_before_a_later_write(
+    reader: EpochChangeReader, written: Mapping[str, tuple[tuple[str, int], int, int, int]]
+) -> set[str]:
+    """the tables of ``written`` (each written again past the count its reader reads up to) whose own records, walked
+    from the reader's start to the table's newest record, hold none between the count read and the count read up to.
+
+    WHY (cobalt dev replay 2026-12-12: 208 cuts refused in one move). A copy moved two quiet LSF tables' marks to the
+    log's head (704263, another table's record); before its cut reads ran, a new load wrote them again (704269). The
+    cut read walks from the writer's reach (704241) to the mark, finds nothing of the table, and the newest record
+    (704269) is past the mark, so the 12-10 rule could not tell a write after the mark from a record lost before it,
+    and answered ``list_behind_log``, final, though nothing was lost. Moves take minutes on a busy night, so this
+    recurs. The table's own newest record is a walk target the log vouches for: walked to, the walk is complete only
+    when every key's records link back to the start (each record names its key's previous one, so a record lost
+    between is named by the next of its key) and it reaches that newest record.
+
+    A table is quiet only when all hold:
+
+    1. the walk is complete (the chain intact, the newest reached);
+    2. it found no record of the table after the count read and at or before the count read up to;
+    3. it met no reset, of any database (``EpochWalk.resets``, and a reset among its records): a reset's rollup is the
+       one way a record within the log's age leaves it with no later record of its key naming it;
+    4. read after the walk, the log is the same incarnation, its front has not passed the start (nothing of the walk
+       aged out under it), and the table's newest record is still the one walked to (a reset appended after the first
+       read, past the walk's end, rolled up nothing the walk then trusted).
+
+    Anything else is not quiet: the reader's answer stays ``list_behind_log``, final (refusing is never wrong).
+
+    Cost, only on this refusing path, by key: one walk of the table's own records since the start (the reader's pin
+    or the writer's reach: tonight 704241 to 704269, a handful of records), never another table's; one more
+    ``newest_epochs`` of the walked tables (the log's state, then one read a key).
+
+    :param reader: the epoch log, which walks a table's records and reads their newest
+    :ptype reader: EpochChangeReader
+    :param written: per table, its start (incarnation, count), the count read, the count read up to, and its newest
+    :ptype written: Mapping[str, tuple[tuple[str, int], int, int, int]]
+    :return: the tables vouched quiet
+    :rtype: set[str]
+    :raises GenerationUnavailableError: when the log cannot be read
+    """
+    names = tuple(written)
+    # key: each table's own keys in the log, from its start to its own newest record
+    walks = await asyncio.gather(
+        *(
+            reader.changes_after(table, f"{incarnation}:{start}", f"{incarnation}:{newest}")
+            for table, ((incarnation, start), _found, _upto, newest) in written.items()
+        )
+    )
+    walked = [
+        table
+        for table, walk in zip(names, walks, strict=True)
+        if walk.complete
+        and not walk.resets
+        and not any(change.whole_table and change.reason == RESET_REASON for change in walk.changes)
+        and not any(written[table][1] < _seq(change.token) <= written[table][2] for change in walk.changes)
+    ]
+    quiet: set[str] = set()  # function-local
+    if walked and isinstance(reader, EpochLogNewest):
+        # key: the walked tables' own keys; the log's state, then each key's last record, read after the walks
+        after, newest = await reader.newest_epochs(tuple(walked))
+        quiet = {
+            table
+            for table in walked
+            if after is not None
+            and after.incarnation == written[table][0][0]
+            and after.held_from <= written[table][0][1] + 1
+            and newest.get(table, 0) == written[table][3]
+        }
+    return quiet
 
 
 def _walk_detail(walk: EpochWalk, start: str, list_end: str, reach: str | None, upto: str) -> str:
