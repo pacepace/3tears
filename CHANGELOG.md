@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut offered the number its listing names, with no commit past it, writes nothing instead of failing
+
+**Fixed** (cobalt dev, a reports pod roll of 2026-12-12 13:29Z, no reset, no new data since 13:24Z: 116 ERROR lines
+`CutClaims._held_to` "the listing does not reach what the advance answered", each with a second from the caller). The
+restarted pods' writer moved the epoch log past the cuts' listings with no commit: it recovered `lsf_projections` from
+its leftover delta files (76,905 keys over 51 states) and moved the quiet tables' fulls to the log's head. Every
+manifest and both new copies stayed at data version 7736, the number those cuts already listed. A set's pass offered
+7736 again; the writer answers a listed number with the record it lists, nothing saved, and the claim failed the cut
+(`AdvanceNotListedError`) at every pass until a commit moved the number. New `VersionChoice.no_commit_past`: a caller
+that vouches its copy holds no commit past the number it gives, offered the number the cut's listing names already,
+gets `Wrote.NOTHING_MOVED` (claim `UNCHANGED`, `CutWrite.reached` None): nothing read of the copy or computed, nothing
+written, the set held where the pass read it. The cut's next version, at the next commit's number, is read from its
+own listing and carries every record since. Without the field nothing changes: that number still fails loudly, so a
+caller numbering a cut by its own scopes' epochs while another source moved it is never passed over in silence.
+**Consumers:** reports sets the field where its copy's newest data version is not above the cut's live one.
+
 ### core: a reader's place that a reset took away reads from the reset instead of failing at every move
 
 **Fixed** (cobalt dev replay 16, 2026-12-12: 48 cuts of two sets held back from 12:44Z on, their readers served the

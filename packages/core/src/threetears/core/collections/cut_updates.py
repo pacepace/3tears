@@ -365,7 +365,9 @@ class Wrote(StrEnum):
 
     #: the cut's next version, its delta (and any bundle or full the writer's tiering filled)
     WRITTEN = "written"
-    #: nothing moved for the cut in the commits read: no file, no version
+    #: nothing moved for the cut in the commits read: no file, no version. Also a cut offered the very number its
+    #: listing names already by a caller whose copy holds no commit past it (``VersionChoice.no_commit_past``):
+    #: nothing written, and the set held where the pass read it (:attr:`CutWrite.reached` None)
     NOTHING_MOVED = "nothing moved"
     #: a table cannot be advanced by its keys (:class:`CannotAdvance`): nothing written, no table's part either, and
     #: nothing written in its place
@@ -444,7 +446,8 @@ class CutWrite:
     :ivar start: the positions the file starts from (the listing's), for :attr:`Wrote.WRITTEN`
     :ivar reached: the positions it reaches, for :attr:`Wrote.WRITTEN`: what the next pass starts from; for
         :attr:`Wrote.NOTHING_MOVED`, the positions the keys read reached (where the cut stands in content, its listing
-        unmoved: what a set's pass, :func:`update_set`, advances the set's position by); None otherwise
+        unmoved: what a set's pass, :func:`update_set`, advances the set's position by), or None when the caller's
+        number is the one its listing names already (the set held); None otherwise
     :ivar cannot_advance: each table that cannot be advanced by its keys, for :attr:`Wrote.CANNOT_ADVANCE`
     :ivar own_read: on a set's pass, the cut read its own range (it stood past the set's position) instead of the
         set's one read; False otherwise
@@ -650,6 +653,41 @@ async def _write(
     return record, reached
 
 
+def _number_listed(cut: CutKey, live: Mapping[str, Any], number: int, standing: Recorded, moved: MovedKeys) -> bool:
+    """whether the caller's number for the cut's next version (:attr:`VersionChoice.version`) is the very number its
+    listing names already, said in the log when it is; asked only of a caller that vouches its copy holds no commit
+    past that number (:attr:`VersionChoice.no_commit_past`). Memory only: ``live`` is the record read under the claim.
+
+    WHY nothing is written then (cobalt dev, a reports pod roll of 2026-12-12 13:29Z-13:37Z, no reset, no new data
+    since 13:24Z: 116 ERROR lines ``CutClaims._held_to``, each with a second one from the caller): the caller's number
+    is its copy's newest data version, so a listing at that number holds every commit the caller's copy holds. The
+    restarted pods' writer moved the log past the cuts' listings with no commit (lsf_projections recovered
+    from its leftover delta files, 76,905 keys over 51 states, and the quiet tables' fulls moved to the log's head):
+    every manifest and both new copies stayed at 7736, the number the cuts already listed (County Comparison's 51
+    among them, listed at 720687 and 720778, read to 721013). Each pass offered 7736 again; the writer answers a listed
+    number with the record it lists (``file_set_files._already``), nothing saved, and the claim, reading the listing
+    again, failed the cut (``AdvanceNotListedError``), at every pass, until a commit moved the copy's number. Now the
+    pass writes nothing and holds the set where it read (the safe side, as that failure held it): the cut's next
+    version, at the next commit's number, is read from its own listing and carries every record since, so no move is
+    lost. A number below the listing's is the writer's refusal as ever (``VersionOvertakenError``)."""
+    listed = int(live["version"]) == number
+    if listed:
+        log.info(
+            "file-set cut: the version's number is the one its listing names already (nothing committed past what its "
+            "files hold); nothing is written at it",
+            extra={
+                "extra_data": {
+                    "set": cut.set_name,
+                    "cut": cut.cut,
+                    "version": number,
+                    "listed": dict(standing.reached),
+                    "read_to": {name: table.recorded for name, table in moved.tables.items()},
+                }
+            },
+        )
+    return listed
+
+
 def _unread(moved: MovedKeys) -> MovedKeys:
     """the set's one read as a cut's pass counts it: every table's verdict, waits and filed clears, and none of the
     read's own counts (the files, key rows and list blocks are the set's, counted once on
@@ -742,9 +780,20 @@ async def _read_and_write(
     counted = moved if owned else _unread(moved)
     chosen = VersionChoice() if choice is None else choice
     rows: MovedRows | None = None
+    # the caller's number is the one the cut's listing names already (:func:`_number_listed`): nothing written
+    listed = False
     try:
         answer = CutWrite(cut, Wrote.CANNOT_ADVANCE, _NO_COSTS, cannot_advance=_unknown(cut, moved))
-        if not answer.cannot_advance and chosen.whole_on_reset and _resets(moved):
+        vouched = chosen.version is not None and chosen.no_commit_past
+        if not answer.cannot_advance and vouched and not (chosen.whole_on_reset and _resets(moved)):
+            # read once here under the claim when the caller did not hand it, and handed on to the write
+            live = await _live_of(writer, spec.set_name, spec.cut) if live is None else live
+            listed = chosen.version is not None and _number_listed(cut, live, chosen.version, standing, moved)
+        if listed and chosen.computed is not None:
+            # the caller's computed tables would make any named cut a version: nothing of the copy is read for one
+            # that cannot be written
+            answer = CutWrite(cut, Wrote.NOTHING_MOVED, _NO_COSTS)
+        elif not answer.cannot_advance and chosen.whole_on_reset and _resets(moved):
             # decided before the copy is read: the reset's rows written back are the whole table of the cut, which
             # the caller's full reads once; a keyed read of them here would be that read twice
             answer = CutWrite(
@@ -757,8 +806,13 @@ async def _read_and_write(
         elif not answer.cannot_advance:
             rows = await moved_rows(made.pool, moved, _source_spec(spec, moved, chosen), at.copy, every=at.every)
             answer = _decided(cut, rows)
+        # a listed number writes nothing; it holds the set where the pass read it (reached None), as a failed advance
+        # did, never moving it past a listing the read went beyond
+        held = listed and (answer.wrote is Wrote.WRITTEN or chosen.computed is not None)
+        if held:
+            answer = CutWrite(cut, Wrote.NOTHING_MOVED, _NO_COSTS)
         computed: ComputedTables | None = None
-        if chosen.computed is not None and answer.wrote in (Wrote.WRITTEN, Wrote.NOTHING_MOVED):
+        if chosen.computed is not None and not held and answer.wrote in (Wrote.WRITTEN, Wrote.NOTHING_MOVED):
             # asked once the source rows are known and nothing stops the version: a caller's failure raises, and
             # nothing is written for the cut
             computed = await chosen.computed(moved)
@@ -805,7 +859,7 @@ async def _read_and_write(
                     # under the claim, before its landed note (:attr:`VersionChoice.wrote`)
                     await chosen.wrote(record)
         elif answer.wrote is not Wrote.RESET:
-            nothing_moved = answer.wrote is Wrote.NOTHING_MOVED
+            nothing_moved = answer.wrote is Wrote.NOTHING_MOVED and not held
             answer = CutWrite(
                 cut,
                 answer.wrote,
@@ -842,7 +896,9 @@ class VersionChoice:
     cut's full, once, on the move that carries it.
 
     :ivar version: the version's number; None for the listing's next (the default). The writer refuses a number at or
-        below the listing's (``VersionOvertakenError``, the pass's ``FailedBy.WRITER_REFUSAL``). A change to a source
+        below the listing's (``VersionOvertakenError``, the pass's ``FailedBy.WRITER_REFUSAL``; the listing's own
+        number is answered its listed record, and the claim fails the cut), unless :attr:`no_commit_past` says the
+        caller's copy holds nothing past it. A change to a source
         every cut reads (``MovedSource.every_cut``) names cuts none of whose own scopes moved: a caller numbering a
         cut by its own scopes' epochs must count that source's in too, or such a cut is offered the number it lists
     :ivar data_time: the version's time from its upserts as the writer is lent them (``table -> SegmentRows``), asked
@@ -860,6 +916,16 @@ class VersionChoice:
     source rows are read, when nothing stops the version (no table that cannot advance, no reset written whole). Its
     tables are the spec's tables that are not among the pass's sources: the copy is never read for them. A caller's
     error raises out of the pass, nothing written. None for none (the default)"""
+    no_commit_past: bool = False
+    """the caller vouches that its copy holds no commit past :attr:`version` (its newest data version is that number
+    or below): offered the very number the cut's listing names already, the pass then writes nothing, answers
+    :attr:`Wrote.NOTHING_MOVED` and holds the set where it read (:func:`_number_listed`). False (the default): that
+    number is the writer's answer as ever, the claim failing the cut, loudly, so a caller that numbers a cut by its own
+    scopes' epochs alone while another source moved it is never passed over in silence.
+
+    WHY the caller's word and not the number alone (cobalt dev, a reports pod roll of 2026-12-12 13:29Z): only the
+    caller knows its number is its copy's newest data version; the same listed number offered with a commit past it is a
+    caller's misnumbering, which must stay loud (``test_a_change_to_a_source_every_cut_reads_...``)."""
     wrote: Callable[[FileSetVersion], Awaitable[None]] | None = None
     """told the version's record (:class:`FileSetVersion`) as the writer answered it, once it is written and before
     the pass returns: on a set's pass under the cut's claim, so before the claim announces the cut's landed note
