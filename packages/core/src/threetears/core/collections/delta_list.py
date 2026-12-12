@@ -158,6 +158,17 @@ front past the walk's start), a newest record the walk did not find (a real drop
 reader's position (the table written after the copy marked it; its next position is the table's own record, and that
 walk finds it) are ``list_behind_log``, final.
 
+**A place of a list begun again** (dev 2026-12-12). A reset empties the volume, each table's list with it, and the
+writer begins the list again from place 1; a consumer's position kept elsewhere (a set's, in NATS) still names a place
+of the list removed. A read checked only the entry at exactly the reader's place, so while the new list was shorter
+than the place it read nothing to check, numbered the log's records on from the stale place, and the consumer wrote
+that back (699672@4 where the new list holds 699675 at 3). A reader's place is the place of its token's last record,
+so the read refuses (``DeltaListMismatchError``), from what it already reads and nothing more: an entry at or below the
+place whose token is past the reader's; a list starting at or after the reader's token while the reader holds a place
+past 0 (block 0, read when the place is below 127); and, where the list ends before the place, a recorded reach at or
+past the reader's token whose place is below the reader's (the list holds every record through the reach). What none
+of these can show (a place past a list with no reach yet, past block 0) is caught when the list grows to it.
+
 Rolling upgrade: a list with no point (an older writer's) reads exactly as before; an older reader never opens the
 point (it reads blocks by number and ``floor.json``), so the blocks it reads are byte for byte as before.
 """
@@ -737,13 +748,25 @@ def _read_list_job(
             if first and block == 0 and after_position == 0:
                 if start is None or mine < _seq(start):
                     return "before_list", (), opened, False, None, None
+            if block == 0 and after_position > 0 and start is not None and mine <= _seq(start):
+                # place 1 is the first record after the list's start, so a reader at a place past 0 holds a token past
+                # the start. One at or before it holds a place of a list since begun again (a reset emptied the volume,
+                # its list with it; the set's position in NATS was kept): refused before it is numbered on
+                raise DeltaListMismatchError(
+                    f"{table}: the reader's {after_token} at position {after_position} is at or before where the list "
+                    f"starts ({start}): a place of a list begun again"
+                )
             done = int(found[-1][0]) if found else after_position
             for entry in entries:
                 seen = max(seen, int(entry[0]))
-                if entry[0] == after_position and _seq(entry[1]) > mine:
+                if entry[0] <= after_position and _seq(entry[1]) > mine:
+                    # WHY every place at or below the reader's, not its own alone (dev 2026-12-12, a reset's list begun
+                    # again under a kept set position 699672@4): while the new list was shorter than 4 the reader's own
+                    # place was never read, the read numbered the log's records on from 4 and the set wrote that back.
+                    # The reader's place is its token's last record's, so no entry at or below it is past its token
                     raise DeltaListMismatchError(
-                        f"{table}: position {after_position} is the record at {entry[1]}, past the reader's "
-                        f"{after_token}"
+                        f"{table}: position {entry[0]} is the record at {entry[1]}, past the reader's "
+                        f"{after_token} at position {after_position}"
                     )
                 if entry[0] <= done:
                     continue
@@ -769,6 +792,15 @@ def _read_list_job(
         return ended
     # key: (table, incarnation); one small file, read only where the list ends before the reader's copy position
     reach = _read_reach(directory, incarnation)
+    if reach is not None and reach[1] < after_position and _seq(reach[0]) >= mine:
+        # the writer vouches the list holds every record through its reach, the newest at place reach[1]; a token at or
+        # before the reach is placed at or before it. A reader's place past it is a place of a list since begun again
+        # (dev 2026-12-12: 699672@4 over a new list vouched through its head with 3 entries), refused here, where the
+        # list ended before the reader's place: never numbered on from a place the list cannot have
+        raise DeltaListMismatchError(
+            f"{table}: the reader's {after_token} at position {after_position} is past the list's reach "
+            f"{reach[0]} at position {reach[1]}: a place of a list begun again"
+        )
     if reach is not None and reach[1] > seen:
         # WHY (replay 1209b, Cause B; owner's ruling): the writer writes a round's entries, then its point. A reader
         # whose blocks came before the round and whose point came after saw a point past its entries, distrusted it,

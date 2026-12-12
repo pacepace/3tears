@@ -110,10 +110,13 @@ lands below the set's position and that cut's next pass, served from the set's r
   ``files_gone``: it found no cut of the set with a file when its move began, and no settle since made one): the key
   is then settled as rule 1 settles an absent one, its failed names unread (a cut failed since has its record), and
   the position made replaces it at the key's revision, counted (``file_set_position_replaced_total``) and logged.
-  Kept instead when the key's position is past the one made on some table (another process replaced it first and
-  its passes moved it on). A set whose cuts kept their files never says it, so a listing naming a list begun again
-  under it still fails its pass loudly (``DeltaListMismatchError``). Reads: only on a settle the caller marks so, one
-  failed record and one ``live.json`` a cut, as for an absent key; none on any other move.
+  A table whose key's token is past the one made keeps that token (another process replaced it first and its passes
+  moved it on: a token is never lowered), and every table's token is placed again in its list as the list is now
+  (2026-12-12: a key kept whole kept a place of the list the reset removed, and its set failed at every move); a key
+  that already holds exactly that is not written. A set whose cuts kept their files never says it, so a listing naming
+  a list begun again under it still fails its pass loudly (``DeltaListMismatchError``). Reads: only on a settle the
+  caller marks so, one failed record and one ``live.json`` a cut, as for an absent key, and up to 3 list jobs a table
+  to place it (``delta_list_position``, by name); none on any other move.
 - *A table the set gained* (2026-12-10: a report gained a source table and its set never had a position again). A
   cut whose listing records no position for a table of the pass (``at.wanted``) neither makes the position nor is
   read from: rule 1 counts it apart from a cut with no file (:attr:`SetSettled.unpositioned`,
@@ -1710,6 +1713,42 @@ async def _placed(at: UpdatePass, position: CutPosition) -> tuple[CutPosition, i
     return frozen(placed), count
 
 
+async def _replaced(
+    at: UpdatePass, set_name: str, made: CutPosition, position: CutPosition | None
+) -> tuple[CutPosition, int]:
+    """a ``files_gone`` settle's value: per table the higher token of the one made and the key's (a position's token
+    is never lowered), every token placed again in the table's list as it is now (:func:`_placed`), never a place kept
+    from the key or a listing. How many were placed. Each table whose token was kept from the key, or whose place
+    changed, said once (INFO, the set, the table, the place it had and the one it has).
+
+    WHY (dev 2026-12-12): a reset emptied the volume and began every list again from place 1, and a set's pass wrote
+    back a place of the old list (699672@4, where the new list holds 699675 at place 3). Before this, a key past the
+    one made on any table was kept whole, its wrong places with it, and every later pass failed on it (255 cuts, five
+    sets, at every move). A kept token is a true "at least"; its place is the list's to say, so it is found again by the
+    token (``delta_list_position``, by name: up to 3 list jobs a table, only on a settle the caller marked, never a
+    pass). A listing's place is placed again too: a cut written from a pass that read the old place carries it. A token
+    the list cannot place stays bare (the first pass places it, as a bare one always was), never a guessed place."""
+    chosen = {
+        table: position[table] if position is not None and table in position and _past(position[table], text) else text
+        for table, text in made.items()
+    }
+    bare = frozen({table: RecordedPosition.parse(text).token for table, text in chosen.items()})
+    placed, count = await _placed(at, bare)
+    held = dict(position) if position is not None else {}
+    # each table whose token was kept from the key, or whose key's place is not the one the list gives now
+    said = {
+        table: {"was": held.get(table), "now": text, "kept": chosen[table] != made[table]}
+        for table, text in placed.items()
+        if chosen[table] != made[table] or held.get(table) not in (None, text)
+    }
+    if said:
+        log.info(
+            "file set: a settle after the files were gone placed the set's tokens again in the lists as they are",
+            extra={"extra_data": {"set": set_name, "tables": said}},
+        )
+    return placed, count
+
+
 def _unsettled(
     set_name: str, key: str, unfiled: list[str], unpositioned: list[str], read: int, unplaced: list[str]
 ) -> None:
@@ -1755,8 +1794,9 @@ async def _settle(
     (:func:`_read_position`); when it holds the position, nothing else is read, unless ``files_gone`` (the caller found
     no cut of the set with a file: the position outlived the files and lists it describes, "A position that outlived
     its files" in the module docstring). Then it is settled as if absent, the value's failed names unread (a cut failed
-    since has its record), and the position made replaces it at its revision, unless the key's is past the one made on
-    some table (another process's, made since from the same first files and moved on: kept). Otherwise one
+    since has its record), and the position made replaces it at its revision: per table the higher token of the made
+    and the key's (another process's, made since from the same first files and moved on, keeps its token), every token
+    placed again in its list (:func:`_replaced`); not written when the key holds exactly that. Otherwise one
     ``live.json`` a cut; with
     a cut that has no file nothing is created (counted, logged); else, per table, the lowest listing, capped at the
     settling replica's own copy position (``at.wanted``, clause i), placed when ``place``, and written create-only (at
@@ -1811,15 +1851,17 @@ async def _settle(
         return _Settle(None, revision, False, tuple(unfiled), filed, None, read, 0, tuple(unpositioned))
     made = frozen(_lowest([filed, at.wanted], tables, at.wanted))
     placed = 0
-    if place:
+    if files_gone:
+        made, placed = await _replaced(at, set_name, made, position)
+    elif place:
         made, placed = await _placed(at, made)
     # marked: every given cut is named in the value read or had its record read after it, and the write is at the
     # revision read (create-only when absent), so a name written meanwhile makes it lose rather than go unmarked
     value = _encoded(made, frozenset(left_out), named=True)
-    # a position past the one made on some table, found with ``files_gone``, is another process's made since from the
-    # same first files and moved on by its passes: a true "at least" past this one, kept (a position is never lowered)
     written: int | None
-    if position is not None and _below(made, position):
+    if position is not None and dict(made) == dict(position):
+        # the key already holds what this settle makes (another process's, made since and placed in the lists as they
+        # are): nothing written
         written = None
     elif revision is None:
         written = await positions.create(key=key, value=value)
