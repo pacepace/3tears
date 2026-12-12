@@ -884,6 +884,21 @@ async def test_a_table_within_its_cap_answers_every_row_of_its_recorded_columns(
         await backend.close()
 
 
+async def test_a_capped_read_answers_the_columns_asked_in_their_order(store: SharedArrowStore) -> None:
+    """Flips if a capped read asked some columns answers others, in another order or of another type, or takes a
+    column the table does not record."""
+    backend, version = await _published(store)
+    try:
+        with store.lease(version):
+            asked = capped_version_rows(store.root, version, "turnout", _TURNOUT_ROWS, columns=("votes", "state"))
+            with pytest.raises(KeyError):
+                capped_version_rows(store.root, version, "turnout", _TURNOUT_ROWS, columns=("absent",))
+        assert asked.rows.schema == pa.schema([SCHEMA.field("votes"), SCHEMA.field("state")])
+        assert asked.rows.num_rows == asked.counts.taken == _TURNOUT_ROWS
+    finally:
+        await backend.close()
+
+
 async def test_a_table_one_row_past_its_cap_is_refused_before_any_part_is_mapped(
     store: SharedArrowStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

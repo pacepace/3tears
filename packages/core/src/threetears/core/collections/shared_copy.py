@@ -2578,6 +2578,7 @@ def capped_version_rows(
     table: str,
     cap: int,
     *,
+    columns: Sequence[str] | None = None,
     files: Mapping[str, VersionFile] | None = None,
 ) -> KeyedRows:
     """every row of ``table`` in ``version``, for a table of a declared cap, refusing (:class:`CappedTableError`) when
@@ -2604,14 +2605,18 @@ def capped_version_rows(
     :ptype table: str
     :param cap: the most rows the table may hold, as it is declared (a positive count)
     :ptype cap: int
+    :param columns: the columns answered, in this order; None for every column the table records (a copy's own,
+        such as its stamp, among them)
+    :ptype columns: Sequence[str] | None
     :param files: the version's files when the caller has read them (``shared_arrow.version_files``); None reads them
     :ptype files: Mapping[str, VersionFile] | None
-    :return: ``rows``: every row, of the table's columns as its columns file records them (its metadata dropped), a
-        part's rows in its order, parts in name order; ``absent``: empty (no key is asked); what the read cost
+    :return: ``rows``: every row, of the columns asked as the table's columns file records them (its metadata
+        dropped), a part's rows in its order, parts in name order; ``absent``: empty (no key is asked); what the read cost
     :rtype: KeyedRows
     :raises ValueError: for a cap below 1
     :raises CappedTableError: when the table's parts hold more rows than ``cap``
     :raises LookupError: when the version holds no such table in parts
+    :raises KeyError: for a column asked the table does not record
     """
     if cap < 1:
         raise ValueError(f"{table}: a capped read is bounded by a positive row count; got {cap!r}")
@@ -2620,8 +2625,9 @@ def capped_version_rows(
     held = sum(_part_row_count(path) for path in parts)
     if held > cap:
         raise CappedTableError(table, cap, held)
-    mapped = [_map(path).cast(schema) for path in parts]
-    rows = pa.concat_tables(mapped) if mapped else schema.empty_table()
+    answered = schema if columns is None else pa.schema([schema.field(name) for name in columns])
+    mapped = [_map(path).select(answered.names).cast(answered) for path in parts]
+    rows = pa.concat_tables(mapped) if mapped else answered.empty_table()
     return KeyedRows(rows, pa.table({}), KeyedCounts(len(mapped), 0, rows.num_rows))
 
 

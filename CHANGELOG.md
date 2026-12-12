@@ -8,8 +8,8 @@ packages (bumped in lock-step).
 
 ### core: a small whole table read under its declared cap (`capped_version_rows`)
 
-**Added.** `shared_copy.capped_version_rows(root, version, table, cap, *, files=None) -> KeyedRows`: every row of a
-table of a declared cap. Its parts' row counts are read first, from each part file's footer and record batch headers
+**Added.** `shared_copy.capped_version_rows(root, version, table, cap, *, columns=None, files=None) -> KeyedRows`:
+every row of a table of a declared cap, of the columns asked (every column the table records for none). Its parts' row counts are read first, from each part file's footer and record batch headers
 (no column page touched); a total past `cap` raises `CappedTableError` (a `ValueError` naming the table, the cap and
 the rows found, crossing a worker whole) before any part is mapped. Within the cap it answers the rows with the
 table's recorded columns (its columns file's schema, metadata dropped) and the keyed reads' `KeyedCounts` (parts
