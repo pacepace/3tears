@@ -2234,6 +2234,59 @@ async def test_a_cut_whose_version_the_writer_refuses_says_why_on_its_result_and
     assert not done.advanced and await _stored(positions) == dict(volume.start), "a failed cut no longer holds the set"
 
 
+async def test_a_cut_offered_the_number_its_listing_names_after_a_restart_moved_the_log_writes_nothing_and_loses_no_move(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Flips if a cut whose choice offers the very number its listing names, its caller vouching no commit past it
+    (``VersionChoice.no_commit_past``: a restart's writer moved the log past the listing with no new data version), is
+    written, failed, or logged as an error, or if the set moves past it, or if its next version skips a record: VA is listed at 41; records naming VA
+    land in the log's tail (the restart's); the next pass offers 41 again and answers ``NOTHING_MOVED``, the claim
+    ``UNCHANGED``, VA's listing and files as they were, no "the listing does not reach" error, the set held where the
+    pass read it. The pass at the next commit's number (42) writes VA from its listing, the tail's keys and the commit's
+    in one delta. The old code offered 41 to the writer, which answered the listed record (nothing saved); the claim
+    failed ``AdvanceNotListedError``, logged twice as an error a cut, at every pass until a new commit (cobalt dev, a
+    pod roll of 2026-12-12 13:29Z: 116 such errors over 4 sets)."""
+    await _set_up(volume, night_parts, ("VA", "S07"))
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    numbers = {"VA": 41}
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        # the caller's copy holds no commit past its number (the restart moved the log, not the data)
+        return VersionChoice(version=numbers[cut.cut], no_commit_past=True)
+
+    first = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    assert _by_cut(first)["VA"].outcome.outcome is Outcome.ADVANCED
+    held = await _stored(positions)
+    listed = await volume.writer().live_positions(_SET, "VA")
+    # the restart's records: the log moves past VA's listing, the copy's data version (41) does not
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[1])]))
+    with caplog.at_level(logging.INFO, logger="threetears.core.collections"):
+        again = await _set_pass(pool, lists, volume, copy, positions, "pod-b", ("VA", "S07"), choices=choices)
+    va = _by_cut(again)["VA"]
+    assert va.outcome.outcome is Outcome.UNCHANGED, f"{va.outcome.outcome}: {va.error!r}"
+    assert va.error is None and va.write is not None and va.write.wrote is Wrote.NOTHING_MOVED
+    assert va.write.version is None and va.write.reached is None and va.write.costs.files_written == 0
+    assert await volume.writer().live_positions(_SET, "VA") == listed, "VA's listing moved"
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]], "a file was written at the listed number"
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], [r.getMessage() for r in caplog.records]
+    assert await _stored(positions) == held, "the set moved past a cut whose listing is behind the read"
+    # the next commit's number: VA written from its listing, the tail's record and the commit's in one delta
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[2])]))
+    numbers["VA"] = 42
+    last = await _set_pass(pool, lists, volume, copy, positions, "pod-a", ("VA", "S07"), choices=choices)
+    assert _by_cut(last)["VA"].outcome.outcome is Outcome.ADVANCED
+    assert int(_written(_by_cut(last)["VA"]).live["version"]) == 42
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])], sorted(("VA", geo) for geo in _MOVED_GEO[1:3])]
+    assert last.advanced
+
+
 # -- the set position's two rules (the owner, 2026-12-08) --------------------------------------------------------------
 #
 # The design: "The set position's two rules: design (not built)" in the reports repo's
