@@ -1354,6 +1354,34 @@ def test_a_template_whose_every_revision_is_archived_is_absent_to_the_seed_on_ev
     assert _cases_on(storage, retired) == [], "no revision of a retired template is written into"
 
 
+def test_a_case_set_over_a_retired_template_is_named_archived_not_failed_and_is_not_stored() -> None:
+    storage, _ = memory_storage()
+    _boot(storage, _own_corpus())
+    storage.save_template(_subject(storage).model_copy(update={"archived": True}))
+    corpus = _monitored("a", "b")
+
+    boot = _boot(storage, corpus)
+
+    assert boot.archived["case_set"] == ["persona_monitor"]
+    assert boot.failed["case_set"] == 0
+    assert not storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
+
+
+def test_a_case_set_over_a_template_name_the_store_holds_as_a_judge_is_named_conflicted_not_failed() -> None:
+    storage, _ = memory_storage()
+    storage.save_template(
+        EvalTemplate(
+            scope_id=TOYHOST_SCOPE, name=SUBJECT, intent="A judge that holds this name.", candidate_kind=JUDGE_KIND
+        )
+    )
+
+    boot = _boot(storage, _monitored("a", "b"))
+
+    assert boot.conflicted["case_set"] == ["persona_monitor"]
+    assert boot.failed["case_set"] == 0
+    assert not storage.query_case_sets(TOYHOST_SCOPE, name="persona_monitor")
+
+
 def test_a_template_with_one_live_revision_seeds_its_cases_though_an_older_revision_is_archived() -> None:
     storage, _ = memory_storage()
     _boot(storage, _own_corpus(_own("a")))
