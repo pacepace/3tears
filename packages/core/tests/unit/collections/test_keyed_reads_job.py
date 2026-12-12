@@ -10,6 +10,7 @@ row. Every contract here is counted (jobs, hand-offs, bytes handed, result slots
 from __future__ import annotations
 
 import math
+import pickle
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -20,26 +21,31 @@ import pytest
 
 from packages.core.tests.unit.collections import keyed_steps
 from threetears.core.arrow_keys import KeyPrefixError
+from threetears.core.collections import shared_copy
 from threetears.core.collections.copy_parts import PartRule, part_name
 from threetears.core.collections.keyed_parts import MisshapenTableError
 from threetears.core.collections.shared_copy import (
     KEYED_PREFIX_TABLES,
     KEYED_READ_TABLES,
     ROWS,
+    CappedTableError,
     ChangePage,
     KeyedRead,
     KeyedReads,
     KeyedStep,
     KeyedStepError,
     SharedCopyBackend,
+    capped_version_rows,
     keyed_prefix_rows_job,
     keyed_reads_job,
     keyed_rows_job,
     keyed_version_prefix_rows,
+    keyed_version_rows,
     keyed_version_scope_values,
     held_parts,
 )
 from threetears.core.shared_arrow import JobResult, SegmentGoneError, SharedArrowPool, SharedArrowStore
+from threetears.interfaces.errors import sendable_error
 
 _KEY = ("state", "county", "precinct")
 SCHEMA = pa.schema(
@@ -827,3 +833,106 @@ def test_a_scope_read_of_a_table_without_a_locator_or_as_a_range_or_locator_read
         KeyedRead("races", BY_RACE, "states", scoped=True, prefix=True)
     with pytest.raises(ValueError, match="scope read"):
         KeyedRead("races", BY_RACE, "states", scoped=True, located=True)
+
+
+# -- a small whole table under its declared cap -----------------------------------------------------------------------
+#
+# ``capped_version_rows`` (reports, owner ruling 2026-12-12, "a job reads the two small whole tables itself, under a
+# hard cap"): the newest model of each long table (6 rows on the night, cap 100) and the benchmarks' list (36 rows in
+# the capture's copy) are every row of their table, which no keyed read answers. A table past its cap is refused before any
+# part is mapped. Counted (parts mapped, rows taken), never timed. The copy is :func:`_published`'s: ``votes`` 3,200
+# rows in 8 parts, ``turnout`` 400 rows in one.
+
+_VOTE_ROWS = 400 * len(_STATES)
+_TURNOUT_ROWS = 50 * len(_STATES)
+
+
+def _counted_maps(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """every part file a read maps, in the order mapped."""
+    mapped: list[Path] = []
+    real = shared_copy._map  # noqa: SLF001 - the one function a part's rows are mapped through, counted
+
+    def counting(path: Path, schema: pa.Schema | None = None) -> pa.Table:
+        mapped.append(path)
+        return real(path, schema)
+
+    monkeypatch.setattr(shared_copy, "_map", counting)
+    return mapped
+
+
+async def test_a_table_within_its_cap_answers_every_row_of_its_recorded_columns(
+    store: SharedArrowStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a capped read answers a row short or over, another table's row, columns other than the recorded
+    ones, or maps a part more than once: a table of 8 parts at exactly its cap, and one of one part under it."""
+    backend, version = await _published(store)
+    mapped = _counted_maps(monkeypatch)
+    try:
+        with store.lease(version):
+            votes = capped_version_rows(store.root, version, "votes", _VOTE_ROWS)
+            turnout = capped_version_rows(store.root, version, "turnout", _TURNOUT_ROWS + 1)
+        written = pa.concat_tables([_state_rows(state, 400) for state in _STATES])
+        assert votes.rows.schema == SCHEMA
+        assert votes.rows.sort_by([(name, "ascending") for name in _KEY]).equals(
+            written.sort_by([(name, "ascending") for name in _KEY])
+        )
+        assert (votes.counts.parts_mapped, votes.counts.taken, votes.counts.compared) == (len(_STATES), _VOTE_ROWS, 0)
+        assert votes.absent.num_rows == 0
+        assert (turnout.counts.parts_mapped, turnout.counts.taken) == (1, _TURNOUT_ROWS)
+        assert len(mapped) == len(set(mapped)) == len(_STATES) + 1, "each part mapped once, of the table asked alone"
+    finally:
+        await backend.close()
+
+
+async def test_a_capped_read_answers_the_columns_asked_in_their_order(store: SharedArrowStore) -> None:
+    """Flips if a capped read asked some columns answers others, in another order or of another type, or takes a
+    column the table does not record."""
+    backend, version = await _published(store)
+    try:
+        with store.lease(version):
+            asked = capped_version_rows(store.root, version, "turnout", _TURNOUT_ROWS, columns=("votes", "state"))
+            with pytest.raises(KeyError):
+                capped_version_rows(store.root, version, "turnout", _TURNOUT_ROWS, columns=("absent",))
+        assert asked.rows.schema == pa.schema([SCHEMA.field("votes"), SCHEMA.field("state")])
+        assert asked.rows.num_rows == asked.counts.taken == _TURNOUT_ROWS
+    finally:
+        await backend.close()
+
+
+async def test_a_table_one_row_past_its_cap_is_refused_before_any_part_is_mapped(
+    store: SharedArrowStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a table past its cap is answered (whole or in part), or any of its parts is mapped before the
+    refusal, or the refusal does not name the table, the cap and the rows found, or cannot cross a worker pool."""
+    backend, version = await _published(store)
+    mapped = _counted_maps(monkeypatch)
+    try:
+        with store.lease(version), pytest.raises(CappedTableError) as refused:
+            capped_version_rows(store.root, version, "votes", _VOTE_ROWS - 1)
+        assert (refused.value.table, refused.value.cap, refused.value.rows) == ("votes", _VOTE_ROWS - 1, _VOTE_ROWS)
+        assert "votes" in str(refused.value)
+        assert str(_VOTE_ROWS - 1) in str(refused.value)
+        assert mapped == [], "no part mapped before the refusal"
+        crossed = pickle.loads(pickle.dumps(sendable_error(refused.value)))  # noqa: S301 - the test's own error
+        assert isinstance(crossed, CappedTableError)
+        assert (crossed.table, crossed.cap, crossed.rows) == ("votes", _VOTE_ROWS - 1, _VOTE_ROWS)
+    finally:
+        await backend.close()
+
+
+async def test_a_capped_read_of_a_table_the_version_lacks_raises_as_the_keyed_reads_do(
+    store: SharedArrowStore,
+) -> None:
+    """Flips if a capped read of a table the version does not hold answers nothing in place of raising as the keyed
+    reads raise, or a cap below one is taken."""
+    backend, version = await _published(store)
+    try:
+        with store.lease(version):
+            with pytest.raises(LookupError, match="holds no table 'absent' in parts"):
+                capped_version_rows(store.root, version, "absent", 10)
+            with pytest.raises(LookupError, match="holds no table 'absent' in parts"):
+                keyed_version_rows(store.root, version, PartRule("absent", _KEY), _TURNOUT_KEYS)
+            with pytest.raises(ValueError, match="positive row count"):
+                capped_version_rows(store.root, version, "turnout", 0)
+    finally:
+        await backend.close()

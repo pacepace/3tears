@@ -287,6 +287,7 @@ __all__ = [
     "ApplyPlan",
     "ApplyHooks",
     "ByCount",
+    "CappedTableError",
     "ChangePage",
     "ColumnHooks",
     "ComputedReach",
@@ -313,6 +314,7 @@ __all__ = [
     "StepCounts",
     "WholeHooks",
     "apply_job",
+    "capped_version_rows",
     "computed_reach",
     "file_name",
     "held_parts",
@@ -1787,10 +1789,21 @@ def _keyed_table(
 
     :raises LookupError: when the version holds no such table in parts
     """
+    return _table_columns(root, version, rule.table, files)
+
+
+def _table_columns(
+    root: Path | str, version: str, table: str, files: Mapping[str, VersionFile] | None = None
+) -> tuple[Mapping[str, VersionFile], pa.Schema]:
+    """a version's files (read here unless given) and ``table``'s columns (its columns file's schema, its metadata
+    dropped): :func:`_keyed_table` by the table's name, for a read that takes no rule (:func:`capped_version_rows`).
+
+    :raises LookupError: when the version holds no such table in parts
+    """
     files = version_files(root, version) if files is None else files
-    schema_file = files.get(file_name(rule.table, ""))
+    schema_file = files.get(file_name(table, ""))
     if schema_file is None:
-        raise LookupError(f"the copy's version {version} holds no table {rule.table!r} in parts")
+        raise LookupError(f"the copy's version {version} holds no table {table!r} in parts")
     with pa.memory_map(str(schema_file.path), "r") as source:
         schema = ipc.open_file(source).schema.remove_metadata()
     return files, schema
@@ -2537,6 +2550,93 @@ def keyed_version_scope_values(
     gone = pa.Table.from_arrays([asked.take(pa.array(absent, pa.int64()))], schema=pa.schema([scope_field]))
     counts = KeyedCounts(len(held), 0, rows.num_rows, entries=rows.num_rows)
     return KeyedRows(rows, gone, counts)
+
+
+class CappedTableError(PicklesWhole, ValueError):
+    """a capped read (:func:`capped_version_rows`) of a table holding more rows than its declared cap: refused before
+    any row is mapped, never answered in part. The cap is the table's own declaration; a table past it is a fault of
+    the writer or of the cap, to fix there.
+
+    :ivar table: the table
+    :ivar cap: its declared cap
+    :ivar rows: the rows its parts hold
+    """
+
+    def __init__(self, table: str, cap: int, rows: int) -> None:
+        super().__init__(
+            f"{table}: its parts hold {rows} rows, past its declared cap of {cap}; refused, never read whole or in "
+            "part: find why it grew, then fix the writer or raise the cap where the table declares it"
+        )
+        self.table = table
+        self.cap = cap
+        self.rows = rows
+
+
+def capped_version_rows(
+    root: Path | str,
+    version: str,
+    table: str,
+    cap: int,
+    *,
+    columns: Sequence[str] | None = None,
+    files: Mapping[str, VersionFile] | None = None,
+) -> KeyedRows:
+    """every row of ``table`` in ``version``, for a table of a declared cap, refusing (:class:`CappedTableError`) when
+    its parts hold more rows than ``cap``. Its parts' row counts are read first, from each part file's record batch
+    headers (the IPC file's footer and its batches' metadata; no column page touched), and only when their total is
+    within ``cap`` is any part mapped. Blocking and CPU: in a worker, the version leased by the caller; the rows
+    answered are slices of the version's part files, read while the lease is held.
+
+    **When it may be used** (owner ruling 2026-12-12, reports' "a job reads the two small whole tables itself, under a
+    hard cap"): only for a table that belongs to no key a reader asks by (a few rows describing the whole load, such as
+    the newest model of each long table, 6 rows on the night) and whose writer or reader declares a cap. Never as a
+    substitute for a keyed read (:func:`keyed_version_rows`, :func:`keyed_version_prefix_rows`): a table a reader asks
+    by key is read by that key, whatever its size. The cap is never TTL-like slack: a table past it refuses, loudly, so
+    a whole read cannot grow with the data unseen.
+
+    **Cost.** One footer read a part to count, then every part of the table mapped (:attr:`KeyedCounts.parts_mapped`)
+    and its rows taken (:attr:`KeyedCounts.taken`), at most ``cap``; nothing of another table. A refusal maps no part.
+
+    :param root: the store's directory
+    :ptype root: Path | str
+    :param version: the version, leased by the caller
+    :ptype version: str
+    :param table: the table
+    :ptype table: str
+    :param cap: the most rows the table may hold, as it is declared (a positive count)
+    :ptype cap: int
+    :param columns: the columns answered, in this order; None for every column the table records (a copy's own,
+        such as its stamp, among them)
+    :ptype columns: Sequence[str] | None
+    :param files: the version's files when the caller has read them (``shared_arrow.version_files``); None reads them
+    :ptype files: Mapping[str, VersionFile] | None
+    :return: ``rows``: every row, of the columns asked as the table's columns file records them (its metadata
+        dropped), a part's rows in its order, parts in name order; ``absent``: empty (no key is asked); what the read cost
+    :rtype: KeyedRows
+    :raises ValueError: for a cap below 1
+    :raises CappedTableError: when the table's parts hold more rows than ``cap``
+    :raises LookupError: when the version holds no such table in parts
+    :raises KeyError: for a column asked the table does not record
+    """
+    if cap < 1:
+        raise ValueError(f"{table}: a capped read is bounded by a positive row count; got {cap!r}")
+    files, schema = _table_columns(root, version, table, files)
+    parts = [path for _, path in sorted(_parts_of(files, table).items())]
+    held = sum(_part_row_count(path) for path in parts)
+    if held > cap:
+        raise CappedTableError(table, cap, held)
+    answered = schema if columns is None else pa.schema([schema.field(name) for name in columns])
+    mapped = [_map(path).select(answered.names).cast(answered) for path in parts]
+    rows = pa.concat_tables(mapped) if mapped else answered.empty_table()
+    return KeyedRows(rows, pa.table({}), KeyedCounts(len(mapped), 0, rows.num_rows))
+
+
+def _part_row_count(path: Path) -> int:
+    """the rows a part file holds, from its footer and its record batches' headers alone: each batch's length is in
+    its own metadata, read through the map without touching a column's pages."""
+    with pa.memory_map(str(path), "r") as source:
+        reader = ipc.open_file(source)
+        return sum(reader.get_batch(at).num_rows for at in range(reader.num_record_batches))
 
 
 def _stepped(step: KeyedStep, answer: object) -> Mapping[str, pa.Table]:

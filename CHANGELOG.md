@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a small whole table read under its declared cap (`capped_version_rows`)
+
+**Added.** `shared_copy.capped_version_rows(root, version, table, cap, *, columns=None, files=None) -> KeyedRows`:
+every row of a table of a declared cap, of the columns asked (every column the table records for none). Its parts' row counts are read first, from each part file's footer and record batch headers
+(no column page touched); a total past `cap` raises `CappedTableError` (a `ValueError` naming the table, the cap and
+the rows found, crossing a worker whole) before any part is mapped. Within the cap it answers the rows with the
+table's recorded columns (its columns file's schema, metadata dropped) and the keyed reads' `KeyedCounts` (parts
+mapped, rows taken); a version lacking the table raises `LookupError` as the keyed reads do. For a table that belongs
+to no key a reader asks by, never in place of a keyed read. Blocking, CPU: in the caller's worker, the version leased.
+No saved data is added. Why: the reports owner's ruling of 2026-12-12 ("a job reads the two small whole tables itself,
+under a hard cap"): the newest model of each long table (6 rows on the night) and the benchmarks' list (36 rows in
+the capture's copy) are every row of their table, which no keyed read answers.
+
+**Consumers (reports):** `pod/lsf_reads.py` `model_finish` (the newest model's table, cap `settle.MODEL_FINISH_ROWS`)
+and `benchmarks_list` (`lsf_benchmarks`, cap `settle.BENCHMARK_ROWS`) call it; the jobs reading them are wired in a
+later order. Nothing changes for an existing caller.
+
 ### core: a cut's live group of a table, from the newest listed file that holds it (`read_live_group`)
 
 **Added.** `file_set_files.read_live_group(root, set_name, cut, table, plans) -> LiveGroup`: the rows a cut holds now
