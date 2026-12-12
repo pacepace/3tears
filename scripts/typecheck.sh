@@ -40,9 +40,9 @@ source "$REPO_ROOT/scripts/_tool.sh"
 # Where mypy's cache lives: outside the checkout, on the machine's own disk. Every checkout here is on a
 # host bind mount, where mypy's sqlite cache is slow and a worktree's 230 MB cache lands on the host's disk.
 # With no ``--cache-dir`` in the arguments and ``MYPY_CACHE_DIR`` unset, the cache is
-# ``${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of sha1 of its absolute path>``: stable
+# ``${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<8 hex of sha1 of its resolved absolute path>``: stable
 # per checkout, distinct between checkouts. An explicit ``--cache-dir`` or ``MYPY_CACHE_DIR`` wins. When the
-# base directory cannot be created, MYPY_CACHE_DIR stays unset (mypy's own default) with a warning.
+# base directory cannot be created or written, MYPY_CACHE_DIR stays unset (mypy's own default) with a warning.
 # A checkout whose directory does not exist yet is seeded once with a COPY: a linked worktree from the main
 # worktree's directory, anything else (or when that is missing) from its own legacy ``.mypy_cache``. mypy checks
 # every entry by version, options, size, mtime and content hash, so a copied cache is sound. Never shared live:
