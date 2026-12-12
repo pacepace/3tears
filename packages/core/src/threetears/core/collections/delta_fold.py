@@ -246,6 +246,7 @@ from threetears.core.collections.keep_record import (
 )
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
+    OWED_CLEARED,
     RECORD_DROPPED,
     RESET_REASON,
     EpochChange,
@@ -1368,6 +1369,9 @@ class DeltaFolds:
         #: rebuilds or recoveries (the recheck before a round) failed in a row: tried again after a wait doubling with
         #: it, its own and never a round's (:meth:`_recheck_later`); a recheck that fails nothing sets it back to none
         self._failed_rechecks = 0
+        #: each table's recoveries failed in a row, said on each try's one ERROR line (one a wait, never one a commit);
+        #: a recovery that ends sets it back. A read-only snapshot replaced whole
+        self._recovery_failures: Mapping[str, int] = MappingProxyType({})
         #: the wait that tries a failed rebuild or recovery again (:meth:`_recheck_after`); None while none failed last
         self._recheck_task: asyncio.Task[None] | None = None
         #: whether a failed rebuild's or recovery's wait is running: no rebuild or recovery is tried until it ends,
@@ -3768,6 +3772,55 @@ class DeltaFolds:
             except Exception as error:  # prawduct:allow prawduct/broad-except -- thinning never fails a write: contained, tried at the next delete
                 contain(error, log=log, what="thinning a table's delta list after its files were deleted failed")
 
+    async def _owed_resets_past(self, name: str, token: str, files: Sequence[str]) -> tuple[str, ...]:
+        """among a recovery's leftover ``files``, the owed ``cleared`` files (a reset's clear alone, which its owner
+        writes from a restored or lost write's reset record) that the log's walk from the full's floor to the
+        generation the recovery read names: resets past every record the full holds. Empty when no file is of the
+        unversioned name (no read of the log), or the walk is not complete or not of the full's incarnation.
+
+        WHY (cobalt dev 2026-12-12): an owed file is named ``owed-<uuid7 hex>`` by whoever records it (the hub's lost
+        write or log restore), with no write version, so the recovery cannot place it among the versioned files by
+        name and refused its clear every try (seven lsf tables after a report set's reset, 390 ERROR lines in 15
+        minutes, never ending). The log places it: a record past the full's floor is a change the full does not hold,
+        so the reset came after every row the full holds, and every row L3 holds now was written by the reset or a
+        write after it, each with its file saved first (decision 11), uncovered, so a leftover here. An owed clear the
+        walk does not name is still refused (:func:`recovery_reach_job`): a stale clear is never applied.
+
+        Cost: one keyed read of the log for the records past the full, only for a recovery with a leftover file of the
+        unversioned name; none otherwise.
+
+        :param name: the table
+        :ptype name: str
+        :param token: the generation the recovery read
+        :ptype token: str
+        :param files: the leftover files the recovery reads
+        :ptype files: Sequence[str]
+        :return: the owed reset clears among ``files`` the log places past the full
+        :rtype: tuple[str, ...]
+        :raises GenerationUnavailableError: when the log cannot be read; the caller logs, counts and retries it
+        """
+        unversioned = frozenset(file for file in files if delta_file_version(file) is None)
+        changes = self._changes
+        found: tuple[str, ...] = ()
+        current = await acurrent_full_manifest(self.root) if unversioned and changes is not None else None
+        entry = current.tables.get(name) if current is not None else None
+        floor = entry.floor() if entry is not None else None
+        if changes is not None and floor is not None:
+            walk = await changes.changes_after(name, f"{floor[0]}:{floor[1]}", token)
+            if walk.complete:
+                found = tuple(
+                    sorted(
+                        {
+                            change.delta_file
+                            for change in walk.changes
+                            if change.delta_file_owed == OWED_CLEARED
+                            and change.delta_file is not None
+                            and change.delta_file in unversioned
+                        }
+                    )
+                )
+        return found
+
     async def _held_past(self, *, changes: EpochChangeReader | None, name: str, start: str, token: str) -> bool:
         """walk ``name``'s records from ``start`` to ``token`` once more, after a restored record's recovery read its
         generation: whether a record naming no file that no restore wrote is now inside the span it would vouch for
@@ -4906,11 +4959,19 @@ class DeltaFolds:
                     raise
                 failed = True
                 _RECOVERIES.labels(table=name, why=why, outcome="failed").inc()
+                in_a_row = self._recovery_failures.get(name, 0) + 1
+                self._recovery_failures = with_entry(self._recovery_failures, name, in_a_row)
+                # one line a try, so one a wait (test_a_failed_recovery_waits_its_backoff_..._logs_once_a_wait), with
+                # how many in a row: a stuck table reads as stuck (cobalt dev 2026-12-12: 10 in a row at the 60 s cap)
                 log.error(
                     "a recovery of a table's full by key failed; it is tried again after a wait",
-                    extra={"extra_data": {"table": name, "why": why, "error": repr(error)}},
+                    extra={
+                        "extra_data": {"table": name, "why": why, "failed_in_a_row": in_a_row, "error": repr(error)}
+                    },
                     exc_info=error,
                 )
+                continue
+            self._recovery_failures = without_entry(self._recovery_failures, name)
         return failed
 
     async def _recover_table(self, reader: _Reader, name: str, owed: _OwedRecovery, term: int) -> None:
@@ -4989,9 +5050,10 @@ class DeltaFolds:
         read = [left for left in leftovers if left not in lost and (reset is None or left != reset[1])]
         # the recovery's own files beside the fulls: the keys reached, the notes' keys, the rows read; never held whole
         work = f"{_REBUILD_DIR}/{name}/{uuid.uuid7().hex}"
+        resets_past = await self._owed_resets_past(name, token, read)
         try:
             file, rows, markers, named, replaced, keyed = await self._recovery_delta(
-                reader, table, work, read, lost, term, owed.parts_lost
+                reader, table, work, read, lost, term, owed.parts_lost, resets_past
             )
         finally:
             await asyncio.to_thread(_unlink_work, self.root, work)
@@ -5137,6 +5199,7 @@ class DeltaFolds:
         lost: Mapping[str, str],
         term: int,
         parts_lost: frozenset[str] = frozenset(),
+        resets_past: tuple[str, ...] = (),
     ) -> tuple[str, int, int, list[_LostReach], tuple[str, ...], tuple[int, int]]:
         """the recovery delta (decision 28) of ``table``: the keys and prefixes its leftover ``files`` name and the keys
         the lost files' notes name, gathered in a worker process into a file of Arrow (:func:`recovery_reach_job`);
@@ -5162,6 +5225,9 @@ class DeltaFolds:
             lost file's states are (decision 31). The read's key is the state: rows touched are that state's rows, the
             part's own size, never another state's or another table's
         :ptype parts_lost: frozenset[str]
+        :param resets_past: the owed reset clears among ``files`` the log places past the full
+            (:meth:`_owed_resets_past`)
+        :ptype resets_past: tuple[str, ...]
         :return: the recovery delta's file, its rows and markers, each lost file's reach, the states replaced whole, and
             the keys and prefixes read by key
         :rtype: tuple
@@ -5195,6 +5261,7 @@ class DeltaFolds:
             keys_file,
             reader.page_size,
             tuple(noted_from),
+            resets_past,
         )
         # a reset's clear, the empty prefix, is cleared in the recovery delta and never read (recovery_reach_job's WHY)
         held = [dict(prefix) for prefix in prefixes if prefix]
@@ -6861,6 +6928,7 @@ def recovery_reach_job(
     keys_file: str,
     page: int,
     noted_from: tuple[str, ...] = (),
+    resets_past: tuple[str, ...] = (),
 ) -> tuple[tuple[tuple[tuple[str, str], ...], ...], int]:
     """what a recovery reaches (decision 28), in a worker process, as Arrow end to end: the keys and prefixes the
     leftover ``files`` name (their key columns, and the state a table keyed without it carries, read alone; each
@@ -6903,11 +6971,15 @@ def recovery_reach_job(
     :param noted_from: beside ``noted_files``, the lost file each one's keys are of, placed among ``files`` by its
         name; empty: every noted key written after every leftover file
     :ptype noted_from: tuple[str, ...]
+    :param resets_past: among ``files``, the owed ``cleared`` files (no version in their name) the log's complete walk
+        past the full names as resets (:meth:`DeltaFolds._owed_resets_past`): each one's clear is placed before every
+        file, so every key a file names is read by key; empty: every reset's clear in an unversioned file is refused
+    :ptype resets_past: tuple[str, ...]
     :return: the prefixes the recovery delta clears (each its ``(column, text)`` pairs): a reset's clear first, the
         empty prefix, never read; then those read, in order first named; and how many keys are read by key
     :rtype: tuple
     :raises ValueError: when a file is not of the delta files' format, or holds a reset's clear under the older,
-        unversioned name
+        unversioned name that ``resets_past`` does not name
     """
     base = Path(root)
     table = Folding.of(plain)
@@ -6932,13 +7004,19 @@ def recovery_reach_job(
         place = order[file]
         for at, prefix in enumerate(named):
             into = drops if at in copy_only else cleared
-            if not prefix and into is cleared and delta_file_version(file) is None:
-                # a reset's clear in a file of the older, unversioned name: nothing says which files came after it,
-                # and a covered file after it would be cleared with no read to put its rows back (the whole-clear WHY
-                # below). Refused loudly, as before, never a full emptied
+            # a reset's owed clear the log's walk past the full names (owed-<uuid7 hex>, no version: cobalt dev
+            # 2026-12-12, seven lsf tables refused every try, 390 ERROR lines in 15 minutes) is placed before every
+            # file: the walk says the reset came after every record the full holds, so no covered file follows it, and
+            # every key a leftover file names is read by key (a key the reset removed reads as no row: gone)
+            first = not prefix and into is cleared and file in resets_past
+            if not prefix and into is cleared and delta_file_version(file) is None and not first:
+                # a reset's clear in a file of the older, unversioned name no walk placed: nothing says which files
+                # came after it, and a covered file after it would be cleared with no read to put its rows back (the
+                # whole-clear WHY below). Refused loudly, as before, never a full emptied
                 raise ValueError(f"{file}: a reset's clear in a delta file of the older, unversioned name")
+            here = -1 if first else place
             said = json.dumps(prefix, sort_keys=True)
-            into[said] = (dict(prefix), max(place, into[said][1]) if said in into else place)
+            into[said] = (dict(prefix), max(here, into[said][1]) if said in into else here)
         held.append(
             rows.select(read)
             .replace_schema_metadata(None)

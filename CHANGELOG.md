@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a lost log's recovery of a table with a reset's owed clear on the volume completes
+
+**Fixed** (cobalt dev 2026-12-12: after a report set's reset, seven lsf tables owed a `log_lost` recovery refused every
+try, `a reset's clear in a delta file of the older, unversioned name`, 390 ERROR lines in 15 minutes and never ending).
+An owed `cleared` file (`owed-<uuid7 hex>`, which its owner writes from a restored or lost write's reset record) carries
+no write version, so the recovery could not place its clear among the versioned files. The recovery now walks the
+log from the full's floor to the generation it read (one keyed read, only when a leftover file has no version): an
+owed clear the walk names as a reset is past every record the full holds, so its clear goes before every file and every
+key a leftover file names is read by key. An unversioned clear the walk does not place is still refused, so a stale
+clear never wipes newer rows. Each failed try's one ERROR line now says `failed_in_a_row`. **Consumers:** nothing.
+
 ### core: a small whole table read under its declared cap (`capped_version_rows`)
 
 **Added.** `shared_copy.capped_version_rows(root, version, table, cap, *, columns=None, files=None) -> KeyedRows`:
