@@ -6,6 +6,18 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a restart over a reset's owed clear the full already holds recovers instead of failing for good
+
+**Fixed** (cobalt dev 2026-12-12). After a hub reset, a cold start published lsf_projections' full AT the reset record
+(11:14:06.708Z at `:702921`, 12:21:52.945Z at `:711043`, 0 rows). 0.9 s later the list walk wrote the owed clear for
+that same record. The owed name carries no version, so the full never covers it and it stays on the volume. The walk
+past the floor is exclusive and never names it, so every later `log_lost` recovery of the table refused it. It failed
+once a minute, `failed_in_a_row` 20 and rising, through a pod roll and the next reset. Now, when that walk is complete
+and of the full's incarnation, an owed file it does not name is held by the full: an owed file is only written from
+its record, so the record is at or below the floor. The recovery leaves it out: nothing is read for it and its clear
+is not applied. An incomplete walk, or a log of another incarnation, still refuses the clear as before.
+`DeltaFolds._owed_resets_past` now answers `(past, held)`. **Consumers:** nothing.
+
 ### core: a quiet mark followed by a write of its table no longer refuses the cuts that read it
 
 **Fixed** (cobalt dev replay 2026-12-12: 208 cuts refused in one move, "cannot advance by its keys", nothing lost). A
