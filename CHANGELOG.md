@@ -16,8 +16,8 @@ table's recorded columns (its columns file's schema, metadata dropped) and the k
 mapped, rows taken); a version lacking the table raises `LookupError` as the keyed reads do. For a table that belongs
 to no key a reader asks by, never in place of a keyed read. Blocking, CPU: in the caller's worker, the version leased.
 No saved data is added. Why: the reports owner's ruling of 2026-12-12 ("a job reads the two small whole tables itself,
-under a hard cap"): the newest model of each long table (6 rows on the night) and the benchmarks' list (35 rows in
-the capture) are every row of their table, which no keyed read answers.
+under a hard cap"): the newest model of each long table (6 rows on the night) and the benchmarks' list (36 rows in
+the capture's copy) are every row of their table, which no keyed read answers.
 
 **Consumers (reports):** `pod/lsf_reads.py` `model_finish` (the newest model's table, cap `settle.MODEL_FINISH_ROWS`)
 and `benchmarks_list` (`lsf_benchmarks`, cap `settle.BENCHMARK_ROWS`) call it; the jobs reading them are wired in a

@@ -838,8 +838,8 @@ def test_a_scope_read_of_a_table_without_a_locator_or_as_a_range_or_locator_read
 # -- a small whole table under its declared cap -----------------------------------------------------------------------
 #
 # ``capped_version_rows`` (reports, owner ruling 2026-12-12, "a job reads the two small whole tables itself, under a
-# hard cap"): the newest model of each long table (6 rows on the night, cap 100) and the benchmarks' list (35 rows in
-# the capture) are every row of their table, which no keyed read answers. A table past its cap is refused before any
+# hard cap"): the newest model of each long table (6 rows on the night, cap 100) and the benchmarks' list (36 rows in
+# the capture's copy) are every row of their table, which no keyed read answers. A table past its cap is refused before any
 # part is mapped. Counted (parts mapped, rows taken), never timed. The copy is :func:`_published`'s: ``votes`` 3,200
 # rows in 8 parts, ``turnout`` 400 rows in one.
 
