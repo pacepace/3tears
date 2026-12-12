@@ -60,6 +60,7 @@ from threetears.core.collections.epoch_change import (  # noqa: E402
     EpochChange,
     EpochWalk,
     epoch_change_body,
+    owed_delta_file_name,
     quiet_pass_interval,
     walk_by_count,
 )
@@ -3050,6 +3051,116 @@ async def test_a_lost_log_with_a_reset_left_on_the_volume_is_recovered_by_key_un
     assert bound == {(row["state"], str(row["geo_id"])) for row in [*reset_rows, *later_rows]}, (
         "the keys written at or after the reset, by key; none only a file before it named (the clear holds them)"
     )
+    await folds.close()
+
+
+def _owed_clear(root: Path, schema: TableSchema) -> str:
+    """an owed ``cleared`` file of ``schema``'s table on the volume, as its owner writes one from a restored or lost
+    write's reset record: the clear alone, under the owed name (``owed-<uuid7 hex>``), which carries no version."""
+    name = owed_delta_file_name(schema.name)
+    delta = TableDelta(name=schema.name, types=rail_arrow_types(schema.columns), key=tuple(schema.pk_columns))
+    delta.clears_table()
+    written = write_delta_file(root, delta, Path(name).stem)
+    assert written == name and delta_files.delta_file_version(written) is None, "the owed name carries no version"
+    return written
+
+
+def _reset_record(table: str, token: str, owed: str) -> EpochChange:
+    return EpochChange(
+        table=table,
+        token=token,
+        whole_table=True,
+        reason=RESET_REASON,
+        delta_file=owed,
+        delta_file_unconfirmed=True,
+        delta_file_owed="cleared",
+    )
+
+
+async def test_a_lost_log_with_a_reset_s_owed_clear_past_the_full_is_recovered_with_the_clear_first(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a writer restarting with a table owed a recovery (decision 28: its log walk past the full names a
+    record naming no file) fails to recover it when its leftover files hold a reset's owed ``cleared`` file, named
+    ``owed-<uuid7 hex>`` and so carrying no version (cobalt dev 2026-12-12, seven lsf tables after a report set's
+    reset: ``a reset's clear in a delta file of the older, unversioned name`` every try, 390 ERROR lines in 15
+    minutes); or if it reads L3 whole, or leaves the full other than L3: the rows written after the reset, every row
+    the full held before it gone. The log's walk past the full names the reset, so its clear goes first and every
+    leftover key is read by key."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    await writer.commit(_votes("TX", range(5), 1))
+    await writer.commit(_votes("GA", range(3), 2))
+    # the reset, then a restored record naming no file, then a commit after it the writer died before telling
+    owed = _owed_clear(tmp_path, schema)
+    later_rows = _votes("NC", range(4), 8)
+    later = writer.save(later_rows)
+    await writer.folds.close()
+    log = _Log()
+    log.append("votes", "inc:2", writer.files[1])
+    log.records[("votes", "inc:3")] = _reset_record("votes", "inc:3", owed)
+    log.append("votes", "inc:4", None)
+    log.append("votes", "inc:5", later)
+
+    _no_whole_read(monkeypatch)
+    before, failed = _recoveries("log_lost"), _failed_recoveries()
+    reader = _KeyedL3(later_rows)
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    recovered = await folds.start(reader, _Generations({"votes": "inc:5"}), changes=log, version=6)
+
+    assert _failed_recoveries() == failed, "the recovery refused the reset's owed clear"
+    assert recovered == ("votes",)
+    assert _recoveries("log_lost") == before + 1
+    assert _held(tmp_path, "votes") == _sorted(later_rows), "the rows after the reset alone"
+    _no_whole_table_read(reader)
+    await folds.close()
+
+
+async def test_a_lost_log_s_recovery_refuses_an_owed_clear_the_log_does_not_place_past_the_full(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a recovery applies a reset's owed ``cleared`` file (no version in its name) that the log's complete walk
+    past the full does not name as a reset: nothing then says the reset came after every row the full holds, and a
+    stale whole clear would wipe them (the full is left as it was, the recovery refused, as before); or if each try's
+    one ERROR line stops saying how many tries failed in a row, so a stuck table reads as stuck."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    await writer.commit(_votes("TX", range(5), 1))
+    kept_rows = _votes("GA", range(3), 2)
+    await writer.commit(kept_rows)
+    held_before = _held(tmp_path, "votes")
+    _owed_clear(tmp_path, schema)
+    later = writer.save(_votes("NC", range(4), 8))
+    await writer.folds.close()
+    log = _Log()
+    log.append("votes", "inc:2", writer.files[1])
+    log.append("votes", "inc:3", None)
+    log.append("votes", "inc:4", later)
+
+    _no_whole_read(monkeypatch)
+    failed = _failed_recoveries()
+    reader = _KeyedL3(_votes("NC", range(4), 8))
+    folds = DeltaFolds(
+        tmp_path,
+        [FoldedTable.of(schema, scope=_SCOPE)],
+        retention="delete",
+        copies=NO_COPIES,
+        workers=workers,
+        retry_waits=(0.01, 0.01),
+    )
+    caplog.set_level(logging.ERROR, logger=delta_fold.__name__)
+    await folds.start(reader, _Generations({"votes": "inc:4"}), changes=log, version=6)
+    await _until(lambda: _failed_recoveries() >= failed + 3, "refused at each try, never applied")
+
+    assert _held(tmp_path, "votes") == held_before, "the full is left as it was: no stale clear applied"
+    said = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("a recovery of a table's full by key failed")
+    ]
+    assert [record.extra_data["failed_in_a_row"] for record in said[:3]] == [1, 2, 3]  # type: ignore[attr-defined]
     await folds.close()
 
 
