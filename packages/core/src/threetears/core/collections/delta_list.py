@@ -1050,15 +1050,13 @@ async def _table_walk(reader: EpochChangeReader, table: str, start: str, upto: s
         not walk.complete
         and walk.reason == RECORD_DROPPED
         and isinstance(reader, EpochLogNewest)
-        and await _found_the_newest(reader, table, start, upto, walk.changes)
+        and await _found_the_newest(reader, table, start, upto, walk)
     ):
         walk = EpochWalk(changes=walk.changes, complete=True)
     return walk
 
 
-async def _found_the_newest(
-    reader: EpochLogNewest, table: str, start: str, upto: str, changes: Sequence[EpochChange]
-) -> bool:
+async def _found_the_newest(reader: EpochLogNewest, table: str, start: str, upto: str, walk: EpochWalk) -> bool:
     """whether a walk that stopped before ``upto`` found every record of ``table`` the log can hold up to it: the log's
     newest record of the table is one the walk found, or at or before ``start``; or, the table written again after
     ``upto``, a second walk to that newest record vouches nothing of it lay between (:func:`quiet_past`).
@@ -1083,14 +1081,26 @@ async def _found_the_newest(
     :ptype start: str
     :param upto: where it was asked to reach
     :ptype upto: str
-    :param changes: the records it found, oldest first
-    :ptype changes: Sequence[EpochChange]
+    What the walk read counts its own records and, when it met no reset of any database, the newest record it skipped
+    as another database's table of the name (``EpochWalk.skipped_to``, said only where every key's chain it read is
+    intact). WHY (cobalt dev, a pod roll of 2026-12-12: the writer's reach 712000, the new copies' quiet marks 712148,
+    every report's cuts refused ``list_behind_log`` after it, County Comparison's 51 among them, with ``record_dropped
+    from 712000 ... first missing 712001``; dev carries a second set, 2026_12_12, with the same table names, and other
+    agents share the log): the log's newest record of the table's keys (``newest_epochs``) counts another database's
+    record, which the walk reads and skips and so never names among its changes. That record lay past what the walk
+    "found", short of the mark, and the range was refused though nothing of this database lay in it. Counted only with
+    no reset met: another database's reset rolls up this database's older records of the key too (its rollup removes
+    the key's records whoever wrote them), so past one nothing is vouched and the range stays ``list_behind_log``.
+
+    :param walk: the walk, which stopped before ``upto``
+    :ptype walk: EpochWalk
     :return: True when nothing of the table can lie between what the walk found and ``upto``
     :rtype: bool
     :raises GenerationUnavailableError: when the log cannot be read
     """
     low, high = split_generation_token(start), split_generation_token(upto)
-    found = max([low[1], *(_seq(change.token) for change in changes)]) if low is not None else 0
+    skipped = () if walk.resets else (walk.skipped_to,)
+    found = max([low[1], *(_seq(change.token) for change in walk.changes), *skipped]) if low is not None else 0
     asked = low is not None and high is not None and low[0] == high[0] and found < high[1]
     return asked and high is not None and table in await quiet_past(reader, {table: (start, found, high[1])})
 

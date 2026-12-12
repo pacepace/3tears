@@ -935,3 +935,88 @@ async def test_the_second_walk_at_night_size_reads_only_the_table_s_own_records_
     assert log.walks == [(_QUIET, reach, head), (_QUIET, reach, later)]
     assert log.handed == 1, "only the table's own record past the mark"
     assert log.newest_reads == [(_QUIET,), (_QUIET,)]
+
+
+# --- another database's record of the table's name past the writer's reach (cobalt dev pod roll, 2026-12-12) ---------
+
+
+async def _quiet_of_two_databases(
+    root: Path, client: FakeNatsClient
+) -> tuple[EpochGenerationSource, EpochGenerationSource, EpochGenerationReader, str, str]:
+    """a quiet table of this database ("ours") on 3tears' own epoch log, listed and reached as
+    :func:`_quiet_on_the_real_log` leaves it, beside another database ("theirs") writing a table of the same name.
+    Answers our source, theirs, our reader, our record and the reach."""
+    source, reader = EpochGenerationSource(client, database="ours"), EpochGenerationReader(client, database="ours")
+    theirs = EpochGenerationSource(client, database="theirs")
+    before = await source.current(_QUIET)
+    own = await source.advance(_QUIET)
+    change = await reader.change(_QUIET, own)
+    assert change is not None
+    incarnation = own.rpartition(":")[0]
+    as_the_pool(append_delta_list_job, str(root), _QUIET, incarnation, before, (delta_list_entry(1, change),))
+    reach = ""
+    for _ in range(3):
+        reach = await source.advance(_BUSY)
+    _reach_path(root, _QUIET, incarnation).write_text(json.dumps({"format": 1, "reached": reach, "position": 1}))
+    return source, theirs, reader, own, reach
+
+
+async def test_another_database_s_record_of_the_name_past_the_reach_is_read_and_the_quiet_range_is_known(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if another database's record of the quiet table's name between the writer's reach and the copy's mark
+    (the walk reads and skips it; the log's newest record of the table's keys is it) makes the range
+    ``list_behind_log``: nothing of this database lies there, so it is complete, empty, and reached at the mark. Fails
+    on the code before it (cobalt dev pod roll 2026-12-12: reach 712000, marks 712148, every report's cuts refused
+    "record_dropped ... first missing 712001", County Comparison's 51 among them)."""
+    source, theirs, reader, own, _reach = await _quiet_of_two_databases(tmp_path, FakeNatsClient())
+    await theirs.advance(_QUIET)
+    head = await source.advance(_BUSY)
+    quiet = await _range(reader, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert (quiet.span.outcome, quiet.span.reason) == ("complete", None), (quiet.span, quiet.detail)
+    assert quiet.span.records == () and quiet.reached == DeltaListPosition(head, 1)
+    at = await delta_list_position(reader, tmp_path, _QUIET, head, workers=workers)
+    assert (at.position, at.reason) == (DeltaListPosition(head, 1), None)
+
+
+async def test_another_database_s_reset_of_the_name_past_the_reach_stays_list_behind_log(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if another database's RESET of the table's name between the reach and the mark is counted as read: its
+    rollup removes this database's older records of the key too, so nothing is vouched past it and the range stays
+    ``list_behind_log``, final."""
+    client = FakeNatsClient()
+    source, theirs, reader, own, _reach = await _quiet_of_two_databases(tmp_path, client)
+    await client.change_log(EPOCH_CHANGES_BUCKET).raise_bound(1 << 30, rollups=True)
+    await theirs.advance_with_change(_QUIET, None, reason=RESET_REASON)
+    head = await source.advance(_BUSY)
+    reset = await _range(reader, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert (reset.span.outcome, reset.span.reason) == ("incomplete", "list_behind_log"), reset.span
+    at = await delta_list_position(reader, tmp_path, _QUIET, head, workers=workers)
+    assert (at.position, at.reason) == (None, "list_behind_log")
+
+
+async def test_a_record_of_ours_in_the_gap_is_never_vouched_by_another_database_s_later_record(
+    tmp_path: Path, workers: _Counted
+) -> None:
+    """Flips if another database's record of the name lets a record of THIS database in the gap pass unread: one the
+    walk finds is answered among the range's records (numbered on, never vouched empty); one the log no longer holds,
+    named by the other database's later record of the key (the chain), stays ``list_behind_log``, final. The fix
+    never calls a real miss of ours quiet."""
+    client = FakeNatsClient()
+    source, theirs, reader, own, _reach = await _quiet_of_two_databases(tmp_path, client)
+    ours = await source.advance(_QUIET)
+    await theirs.advance(_QUIET)
+    head = await source.advance(_BUSY)
+    held = await _range(reader, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert held.span.outcome == "complete", (held.span, held.detail)
+    assert [(r.token, r.position) for r in held.span.records] == [(ours, 2)]
+    assert held.reached == DeltaListPosition(head, 2)
+    log = client.change_log(EPOCH_CHANGES_BUCKET)
+    entry = await log.at(_count(ours))
+    assert entry is not None
+    await log.remove_through(entry.key, _count(ours))
+    lost = await _range(reader, tmp_path, workers, _QUIET, DeltaListPosition(own, 1), head)
+    assert (lost.span.outcome, lost.span.reason) == ("incomplete", "list_behind_log"), lost.span
+    at = await delta_list_position(reader, tmp_path, _QUIET, head, workers=workers)
+    assert (at.position, at.reason) == (None, "list_behind_log")

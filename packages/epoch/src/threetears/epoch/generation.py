@@ -924,6 +924,7 @@ class _ChangeLogReading:
             raise GenerationUnavailableError(f"the epochs of {table_name!r} could not be read: {exc}") from exc
         ordered = sorted((entry for entries in walked for entry in entries), key=lambda entry: entry.seq)
         resets: list[int] = []  # function-local
+        skipped = 0
         for entry in ordered:
             seq = entry.seq
             change = read_epoch_change_body(entry.value, table_name, _token(state.incarnation, seq))
@@ -934,6 +935,7 @@ class _ChangeLogReading:
                 # coordination_revocations); its keys, truncates and brackets are not this database's rows. Walked
                 # past, so the mark still reaches the head (its link in its key's chain is judged all the same)
                 _other_database_records().labels(table=table_name).inc()
+                skipped = seq
                 continue
             changes.append(change)
         # judged by each key's chain, not by the log's age alone (plan 2 T7b, option B): a walk past where the log aged
@@ -959,6 +961,9 @@ class _ChangeLogReading:
             first_missing=first_missing,
             reason=reason,
             resets=tuple(resets),
+            # read and skipped, said only where every chain read is intact: a skipped record past a broken link
+            # vouches nothing of what the break lost (EpochWalk.skipped_to)
+            skipped_to=skipped if broken is None else 0,
         )
 
     async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:

@@ -1360,6 +1360,11 @@ class EpochWalk:
     :ivar resets: the sequence of every reset the walk met, of any database: a reset's rollup removes its key's older
         records whoever wrote them, so a walk that skips another database's records (and so its reset) still says it
         met one. Empty from a reader that names none (every reset is then among :attr:`changes`)
+    :ivar skipped_to: the sequence of the newest record the walk read on the table's keys and skipped as another
+        database's table of the name, when every key's chain it read is intact (it missed none of what it read); ``0``
+        when it skipped none, or a chain it read is broken. What a judge of the walk's reach counts as read
+        (``delta_list._found_the_newest``): the log's newest record of the table's keys may be such a record, which
+        :attr:`changes` never holds
     """
 
     changes: tuple[EpochChange, ...]
@@ -1367,6 +1372,7 @@ class EpochWalk:
     first_missing: str | None = None
     reason: str = "record_missing"
     resets: tuple[int, ...] = ()
+    skipped_to: int = 0
 
 
 async def walk_by_count(reader: EpochChangeReader, table_name: str, after: str, upto: str) -> EpochWalk:
