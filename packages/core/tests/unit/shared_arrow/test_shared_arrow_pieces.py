@@ -32,10 +32,13 @@ from packages.core.tests.unit.shared_arrow import jobs
 from threetears.core.shared_arrow import (
     MappedSegment,
     Parts,
+    PiecedSlot,
     ResultFileTooBigError,
+    SegmentSlot,
     SharedArrowFullError,
     SharedArrowPool,
     SharedArrowStore,
+    in_pieces,
     read_version,
 )
 from threetears.core.testing.loop_lateness import turn_holds
@@ -478,3 +481,25 @@ class TestAForkedChild:
 def _piece_servers() -> list[threading.Thread]:
     """the piece servers' threads running in this process."""
     return [thread for thread in threading.enumerate() if thread.name == "shared-arrow-pieces"]
+
+
+def test_a_table_past_a_piece_is_given_in_parts_each_within_it_and_the_same_rows_in_order() -> None:
+    """Flips if a result table past its slot's piece is given whole (it then fails the job: dev replay 17's
+    17,314,809-byte cut against a 16 MiB piece), if a part passes the piece once its framing's share is left (an even
+    cut by bytes whose wide rows bunch together is cut again), if the parts are not the table's rows in its order, or
+    if a table that fits, or a slot that is one segment, is cut at all. Pure: no store, no worker."""
+    narrow = pa.table({"k": pa.array(["n"] * 3_000), "v": pa.array(range(3_000), pa.int64())})
+    wide = pa.table({"k": pa.array(["w" * 400] * 1_000), "v": pa.array(range(3_000, 4_000), pa.int64())})
+    # the wide rows bunched at the end: an even cut by the table's bytes leaves its last slice past the budget
+    rows = pa.concat_tables([narrow, wide]).combine_chunks()
+    piece = 64 << 10
+    slot = PiecedSlot(root="", slot_id="s", piece_bytes=piece, first_bytes=piece, address="", authkey=b"")
+    given = in_pieces(rows, slot)
+    assert isinstance(given, Parts) and given.schema.equals(rows.schema)
+    names = list(given.parts)
+    assert names == sorted(names) and len(names) > rows.nbytes // piece, "file-name order is row order, every part"
+    assert all(part.nbytes <= piece - piece // 8 for part in given.parts.values()), "each part within its share"
+    assert pa.concat_tables(given.parts.values()).equals(rows), "the parts are the table's rows, in order"
+    small = rows.slice(0, 100)
+    assert in_pieces(small, slot) is small, "a table that fits is given whole"
+    assert in_pieces(rows, SegmentSlot(root="", slot_id="s", max_bytes=piece)) is rows, "a segment is bound whole"
