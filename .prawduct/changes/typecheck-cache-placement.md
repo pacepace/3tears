@@ -5,7 +5,7 @@ scope: typecheck-cache-placement
 date: 2026-12-12
 title: typecheck.sh keeps mypy's cache on container disk, one per checkout, seeded from the main checkout
 closes:
-  - "1472"
+  - "pacepace/3tears#1472"
 ---
 
 `scripts/typecheck.sh` keeps mypy's cache outside the checkout, in `${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy/<checkout name>-<hash of its resolved path>`, so it no longer sits on a host bind mount.
