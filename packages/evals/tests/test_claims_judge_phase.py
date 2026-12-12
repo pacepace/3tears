@@ -1958,6 +1958,31 @@ async def test_a_regrade_whose_result_write_lost_keeps_the_old_grade_and_a_retry
     assert stored.claim_fingerprints == {_CRITERION: today}
 
 
+async def test_a_retried_regrade_counts_the_lost_writes_grade_once_against_the_traces_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a lost result write the trace holds that write's grade, which the retry replaces without keeping: a trace
+    with room for it once (as the live grade the new one is sized by) is graded again, not refused for counting it
+    twice."""
+    host, earlier, earlier_trace, today = await _ground_lost_earlier(
+        _FakeClaimsJudge(), storage=_ResultRacedOnceStorage(InMemoryDocumentStore())
+    )
+    old = earlier_trace.claim_grades[_CRITERION]
+    with pytest.raises(ConflictError, match="its trace holds the new grades and its result was not rewritten"):
+        await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    raced = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert raced is not None and raced.claim_evidence is not None
+    assert raced.claim_grades_replaced == {_CRITERION: [old]}
+    # The lost write's grade once, live, and the old grade it replaced, kept: exactly what the retry stores.
+    once = claim_payload_bytes(raced.claim_evidence, raced.claim_grades, raced.claim_grades_replaced)
+    monkeypatch.setattr(rejudge_module, "CLAIM_TRACE_BYTES", once)
+
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored is not None and stored.claim_fingerprints == {_CRITERION: today}
+
+
 async def test_a_capped_regrade_holds_its_criterion_to_its_ceiling_and_loses_it_rather_than_spend_past() -> None:
     # Each reply bills 0.002, twenty times what its call was priced at (30 calls' ceiling, 0.003, under every repair
     # budget): the hold runs out before the grade ends.

@@ -1342,6 +1342,34 @@ async def test_a_regraded_web_cell_and_a_live_web_cell_of_the_same_criterion_sha
     assert claims_mixed(claim_definitions([regraded, searched_live])) == [_CRITERION], "one run of both is mixed"
 
 
+async def test_a_cell_lost_beside_cells_regraded_over_stored_searches_does_not_split_the_runs_definition() -> None:
+    """A lost cell holds no web readings, so the stored-web mark cannot split it from its siblings: a run re-graded whole
+    over stored searches reads one definition even where the re-grade lost a cell no further re-grade takes."""
+    port = _FakeWebSearch()
+    host, live = await _stored_web_cell(_FakeWebJudge(), _FakeWebJudge(), port)
+    earlier, _ = _graded_earlier(host, live)
+    port.failure = AssertionError("a re-grade under today's definition searched")
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    regraded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert regraded is not None and regraded.claim_tallies[_CRITERION].web_stored
+    today = regraded.claim_fingerprints[_CRITERION]
+    # A sibling cell the same re-grade lost, which no re-grade takes again: today's definition, no tally.
+    lost = regraded.model_copy(
+        update={
+            "id": f"{regraded.id}-lost",
+            "claim_tallies": {},
+            "claim_failures": {_CRITERION: "unresolved_over_ceiling"},
+        }
+    )
+    searched_live = live.model_copy(update={"id": f"{live.id}-live"})
+
+    assert claim_definitions([regraded, lost]) == {_CRITERION: frozenset({f"{today}+stored-web"})}
+    assert claims_mixed(claim_definitions([regraded, lost])) == [], "the run pools under the marked definition"
+    assert claims_mixed(claim_definitions([searched_live, lost])) == [], "beside live cells it reads as they do"
+    assert claims_mixed(claim_definitions([regraded, searched_live, lost])) == [_CRITERION], "both inputs stay mixed"
+    assert claim_definitions([lost]) == {_CRITERION: frozenset({today})}, "alone it reads the definition it records"
+
+
 async def test_a_claim_todays_grade_nominates_with_no_stored_check_reads_unchecked_and_is_counted_as_skipped() -> None:
     both = json.dumps(
         {

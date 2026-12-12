@@ -80,6 +80,21 @@ recorded `failed` with "the page has no readable text". The two reasons stay dis
 
 **Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
 
+### evals: a claims re-grade counts a lost write's grade once, and a lost cell does not split a stored-web run
+
+**Fixed:** a claims re-grade under today's definition retried after its result write lost a race was refused, or its
+criterion lost as `evidence_over_cap` after its calls were paid, when the trace had room: the check before spending
+counted the grade the lost write left on the trace twice, once as the live grade and once as a replaced one, though the
+write keeps it only once. The check now counts the replaced grades by the rule the write keeps them by.
+
+**Fixed:** a run re-graded whole over its stored searches was held out of pooling when the re-grade lost a cell:
+the lost cell, holding no tally, read its definition without the `+stored-web` mark its siblings carry, so the run read
+as graded under two definitions (`claims_mixed`), and a loss no re-grade takes (`unresolved_over_ceiling`) kept it so
+for good. A cell that lost the criterion holds no web readings, so it now reads as a sibling under the same definition
+does (owner, 2026-12-12); a run that holds both stored-web and live-searched tallies stays mixed.
+
+**Hosts:** nothing to change. A run held out for that reason pools once read by this build.
+
 ### evals: the text map's names join the host contract (#1477)
 
 **Changed:** `threetears.evals.schema.TextMap`, `TextMapPiece`, `TEXT_DECODERS` (the decoders a span may name) and
