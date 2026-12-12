@@ -427,6 +427,56 @@ def test_the_block_says_its_variance_pools_claim_cuts_where_the_runs_it_read_wer
     )
 
 
+def test_a_lost_cell_read_first_never_hides_a_live_tally_from_the_planning_read() -> None:
+    """A lost cell reads beside its siblings (``claim_definitions``), so the planning read keeps it apart from a tallied
+    one: a run holding a stored-web tally, a live tally and a lost cell, the lost cell read first, reads as mixed beside
+    a sibling run graded over stored searches alone; with stored-web tallies only, it reads as that sibling does."""
+    graded = "c" * 64
+
+    def planned(*cells: str) -> DetectableEffects:
+        host = _host()
+        for name, run_cells in (("run-0", cells), ("run-1", ("stored",) * 4)):
+            run = make_eval_run(
+                id=name,
+                scope_id=SCOPE,
+                template_id=TEMPLATE,
+                candidate_model=f"model-{name}",
+                status="completed",
+                k_runs=2,
+                test_case_ids=["c1", "c2"],
+                measure_definitions={READING: "a" * 64},
+            )
+            host.storage.save_eval_run(run)
+            for index, cell in enumerate(run_cells):
+                tally = ClaimTally(
+                    criterion_fingerprint=graded,
+                    documents_declared=False,
+                    units=1,
+                    units_with_false=0,
+                    session_claims=0,
+                    web_stored=cell == "stored",
+                )
+                host.storage.save_eval_result(
+                    make_eval_result(
+                        id=f"{run.id}-{index}",
+                        eval_run_id=run.id,
+                        scope_id=SCOPE,
+                        model=run.candidate_model,
+                        test_case_id=f"c{index % 2 + 1}",
+                        k_iteration=index // 2 + 1,
+                        host_measures={READING: float(index)},
+                        claim_tallies={} if cell == "lost" else {"answer.claims": tally},
+                        claim_failures={"answer.claims": "unresolved_over_ceiling"} if cell == "lost" else {},
+                        claim_fingerprints={"answer.claims": graded},
+                        claim_cut=ClaimCut(segmentation="v1"),
+                    )
+                )
+        return detectable_effects(host, SCOPE, TEMPLATE, n_cases=10, k_runs=2, n_arms=2)
+
+    assert planned("lost", "stored", "live", "live").assumptions == DETECTABLE_EFFECT_ASSUMPTIONS + _DEFINITIONS_POOLED
+    assert planned("lost", "stored", "stored", "stored").assumptions == DETECTABLE_EFFECT_ASSUMPTIONS
+
+
 def test_the_launch_estimate_prints_one_line_per_reading() -> None:
     """Through the operation: earlier runs of the toy template give each reading its line."""
     fixture = ops_fixture()

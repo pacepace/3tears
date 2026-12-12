@@ -916,12 +916,18 @@ def claim_definitions(results: Iterable[ResultView]) -> dict[str, frozenset[str 
     and one re-graded in part reads two (:func:`claims_mixed`). A tally whose web step read again the checks its cell
     stored, searching nothing (``ClaimTally.web_stored``), reads its fingerprint with :data:`_STORED_WEB_MARK` after it:
     its web readings rest on the original run's searches and windows, a known input difference from a cell that
-    searched live under the same definition, so the two never pool by assumption.
+    searched live under the same definition, so the two never pool by assumption. A cell that lost the criterion holds
+    no web readings at all, so the mark cannot split it from its siblings: where a tallied cell reads its definition
+    with the mark, a lost cell under the same definition reads as that cell does (owner, 2026-12-12), so a run
+    re-graded whole over stored searches reads one definition even when the re-grade lost a cell, which a further
+    re-grade may never take (``unresolved_over_ceiling``). The reading is a run's, read whole: a slice of one (an arm's
+    or a contestant's results) holding only lost cells reads the unmarked definition its whole run reads marked.
 
     :param results: The run's results (all of them, or every one its claims phase reached).
     :return: criterion -> its fingerprints, by criterion name; empty for a run none of whose cells held a criterion.
     """
     held: dict[str, set[str | None]] = {}
+    lost: dict[str, set[str | None]] = {}
     for result in results:
         for name in (*result.claim_tallies, *result.claim_failures):
             tally = result.claim_tallies.get(name)
@@ -929,9 +935,19 @@ def claim_definitions(results: Iterable[ResultView]) -> dict[str, frozenset[str 
             fingerprint = (
                 recorded if recorded is not None else tally.criterion_fingerprint if tally is not None else None
             )
-            if fingerprint is not None and tally is not None and tally.web_stored:
+            if tally is None:
+                lost.setdefault(name, set()).add(fingerprint)
+                continue
+            if fingerprint is not None and tally.web_stored:
                 fingerprint += _STORED_WEB_MARK
             held.setdefault(name, set()).add(fingerprint)
+    for name, fingerprints in lost.items():
+        tallied = held.setdefault(name, set())
+        tallied.update(
+            fingerprint
+            for fingerprint in fingerprints
+            if fingerprint is None or fingerprint in tallied or f"{fingerprint}{_STORED_WEB_MARK}" not in tallied
+        )
     return {name: frozenset(fingerprints) for name, fingerprints in sorted(held.items())}
 
 
