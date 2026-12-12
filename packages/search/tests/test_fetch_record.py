@@ -13,6 +13,7 @@ receives: :attr:`Candidate.fetches` and :attr:`ContentSlot.fetch`.
 from __future__ import annotations
 
 import gzip
+import tracemalloc
 import zlib
 from collections.abc import Callable, Mapping
 from concurrent.futures.process import BrokenProcessPool
@@ -43,6 +44,7 @@ from threetears.search.contracts import (
     Spend,
     TextCoverage,
     TimedOut,
+    LocalCapExceeded,
     TransportFailed,
     TransportResponse,
     sha1_base32,
@@ -340,6 +342,130 @@ async def test_corrupt_gzip_is_recorded_as_received_with_why_and_no_body_is_inve
     _assert_received(record, wire, ("gzip",))
     assert (record.body_sha256, record.body_length, record.converter) == (None, None, None)
     assert record.reason is not None and record.reason.startswith("the page's bytes could not be decoded: the gzip")
+
+
+@pytest.mark.parametrize(
+    ("coding", "wire"),
+    [
+        ("gzip", gzip.compress(_HELLO[0] * 200)[:-12]),
+        ("deflate", zlib.compress(_HELLO[0] * 200)[:-6]),
+        ("deflate", _raw_deflate(_HELLO[0] * 200)[:-4]),
+    ],
+    ids=["gzip", "deflate-zlib", "deflate-raw"],
+)
+async def test_a_well_formed_body_cut_short_is_recorded_as_received_with_why(coding: str, wire: bytes) -> None:
+    """A coded body that stops before its coding ends is not the page: what arrived is recorded, and why."""
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain", "Content-Encoding": coding})
+    )
+
+    assert result.content is None
+    record = _only(result)
+    _assert_received(record, wire, (coding,))
+    assert (record.body_sha256, record.body_length, record.body_complete) == (None, None, None)
+    assert record.reason == f"the page's bytes could not be decoded: the {coding} stream ended before its end"
+
+
+async def test_every_member_of_a_gzip_body_is_decoded() -> None:
+    """RFC 1952: a gzip body may hold several members, read in turn; zero bytes after one are padding."""
+    wire = gzip.compress(b"hello, ") + b"\x00\x00" + gzip.compress(b"world\n")
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain; charset=utf-8", "Content-Encoding": "gzip"})
+    )
+
+    record = _only(result)
+    _assert_body(record, _HELLO[0])
+    _assert_received(record, wire, ("gzip",))
+
+
+async def test_bytes_after_a_deflate_stream_s_end_are_recorded_as_received_with_why() -> None:
+    wire = zlib.compress(_HELLO[0]) + b"trailing"
+    result = await _served_over_a_socket(
+        Reply(body=wire, headers={"Content-Type": "text/plain", "Content-Encoding": "deflate"})
+    )
+
+    assert result.content is None
+    assert _only(result).reason == "the page's bytes could not be decoded: the deflate stream has bytes after its end"
+
+
+@pytest.fixture(scope="module")
+def stacked_bomb() -> bytes:
+    """64 MiB of zero bytes, gzipped twice, built off the event loop and without ever holding the zeros."""
+    squeeze = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    block = bytes(1 << 20)
+    inner = b"".join(squeeze.compress(block) for _ in range(64)) + squeeze.flush()
+    return gzip.compress(inner, 9)
+
+
+async def test_stacked_codings_are_refused_at_the_cap_without_holding_what_they_expand_to(stacked_bomb: bytes) -> None:
+    """``gzip, gzip``: a few KiB received would expand to 64 MiB; the read stops at the cap, holding little more."""
+    wire = stacked_bomb
+    assert len(wire) < 64 << 10, "the bomb is small on the wire"
+    reply = Reply(body=wire, headers={"Content-Type": "text/plain", "Content-Encoding": "gzip, gzip"})
+    cap = 1 << 20
+    async with LocalHttpServer((reply,)) as server:
+        tracemalloc.start()
+        try:
+            with pytest.raises(LocalCapExceeded):
+                await _socket_transport().fetch("GET", f"{server.base_url}/bomb", max_bytes=cap)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+    assert peak < 8 * cap, f"the read held {peak} bytes refusing a body capped at {cap}"
+
+
+_WIRE_SHA1 = sha1_base32(b"x")
+
+
+@pytest.mark.parametrize(
+    ("facts", "refusal"),
+    [
+        ({"received_sha1_base32": _WIRE_SHA1}, "together"),
+        ({"received_sha1_base32": "not-base32", "received_length": 1, "content_encoding": ()}, "RFC 4648"),
+        ({"received_sha1_base32": _WIRE_SHA1, "received_length": -1, "content_encoding": ("gzip",)}, "not negative"),
+        ({"received_sha1_base32": _WIRE_SHA1, "received_length": 1, "content_encoding": ("GZIP",)}, "lower-cased"),
+        ({"received_sha1_base32": _WIRE_SHA1, "received_length": 1, "content_encoding": ("identity",)}, "identity"),
+        ({"body": b"x", "content_undecodable": "corrupt"}, "never invented"),
+        ({"body": b"xy", "received_sha1_base32": _WIRE_SHA1, "received_length": 1, "content_encoding": ()}, "agree"),
+    ],
+    ids=[
+        "partial",
+        "malformed-sha1",
+        "negative-length",
+        "upper-case-coding",
+        "identity",
+        "undecodable-body",
+        "lengths",
+    ],
+)
+def test_a_transport_response_refuses_received_facts_no_wire_could_produce(facts: dict[str, Any], refusal: str) -> None:
+    """Refused where the transport builds them, not later inside Extract, far from the transport that broke a rule."""
+    with pytest.raises(ValueError, match=refusal):
+        TransportResponse(
+            **{"status_code": 200, "body": b"", "final_url": _PAGE, "egress": EGRESS_DIRECT, "elapsed_seconds": 0.1}
+            | facts
+        )
+
+
+async def test_a_failed_status_with_an_undecodable_body_and_no_received_facts_is_recorded_without_a_record() -> None:
+    """A 503 whose bytes did not decode, from a transport that cannot say what it received: no fact to keep, no raise."""
+    reply = TransportResponse(
+        status_code=503,
+        body=b"",
+        final_url=_PAGE,
+        egress=EGRESS_DIRECT,
+        elapsed_seconds=0.1,
+        headers={"content-type": "text/html"},
+        content_undecodable="it is coded br, which this renderer does not decode",
+    )
+    transport = RecordedFetchTransport({_ROBOTS: _ALLOW})
+
+    result = await extract(_candidate(), transport=transport, heavy_fetcher=_Renderer(reply))
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert result.content is None
+    assert result.fetches == ()
 
 
 async def test_a_search_call_whose_body_does_not_decode_raises_rather_than_answers() -> None:

@@ -26,7 +26,11 @@ with `content_undecodable`: a transport that cannot see the wire leaves them Non
 archive key. `StandaloneTransport` states them: it reads the body raw (`aiter_raw`) and decodes gzip and deflate itself,
 asks for only those codings, and answers a body it cannot decode (an unknown coding, corrupt gzip) as what was
 received, with why, from `fetch` (`request` raises `TransportFailed`); its cap counts both the received and the decoded
-bytes. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
+bytes. Each coding decodes in pieces of at most 64 KiB, counted against the cap as they leave, so stacked codings
+(`gzip, gzip`) are refused at the cap without holding what they expand to; every member of a gzip body is decoded, and
+bytes after a deflate stream's end make the body undecodable. `TransportResponse` refuses, where it is built, received
+facts no wire could produce: stated apart, malformed, an undecodable body that is not empty, or a length that disagrees
+with a body that has no content coding. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
 `packages/search/tests/test_fetch_record.py`.
 The existing facets are unchanged.
 

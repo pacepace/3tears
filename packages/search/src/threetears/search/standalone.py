@@ -828,38 +828,82 @@ class _Undecodable(Exception):
     """The received bytes do not decode by the codings their header names."""
 
 
+#: The most bytes one coding step hands on at a time. A step never decodes a received chunk in one call: a few KiB
+#: of stacked codings (``gzip, gzip``) expand to gigabytes, so every step yields pieces of at most this size and the
+#: cap is counted after each piece that leaves the chain (SR-G5).
+_DECODE_PIECE: Final[int] = 64 * 1024
+
+
+def _wbits(coding: str) -> int:
+    """The zlib window setting that reads ``coding``'s wrapper: gzip's, or zlib's for ``deflate``.
+
+    :param coding: ``gzip`` or ``deflate``
+    :ptype coding: str
+    :return: the ``wbits`` argument
+    :rtype: int
+    """
+    return zlib.MAX_WBITS | 16 if coding == "gzip" else zlib.MAX_WBITS
+
+
 class _Inflater:
-    """One zlib-family coding: ``gzip``, or ``deflate`` (zlib-wrapped, or raw as some servers send it)."""
+    """One zlib-family coding: ``gzip`` (every member), or ``deflate`` (zlib-wrapped, or raw as some servers send it)."""
 
     def __init__(self, coding: str) -> None:
         self._coding = coding
         self._raw_fallback = coding == "deflate"
         self._started = False
-        self._inflate = zlib.decompressobj(zlib.MAX_WBITS | 16 if coding == "gzip" else zlib.MAX_WBITS)
+        self._inflate = zlib.decompressobj(_wbits(coding))
 
-    def decode(self, chunk: bytes) -> bytes:
-        """Decode one chunk of the stream.
+    def decode(self, chunk: bytes) -> Iterator[bytes]:
+        """Decode one chunk of the stream, in pieces of at most :data:`_DECODE_PIECE` bytes.
 
         :param chunk: the next coded bytes
         :ptype chunk: bytes
-        :return: the bytes they decode to so far
-        :rtype: bytes
+        :return: the bytes they decode to, piece by piece
+        :rtype: Iterator[bytes]
         :raises _Undecodable: when the bytes are not this coding
         """
-        try:
-            out = self._inflate.decompress(chunk)
-        except zlib.error as exc:
-            if self._raw_fallback and not self._started:
-                # a "deflate" body sent without its zlib wrapper, as some servers do: read it as raw deflate
-                self._raw_fallback = False
-                self._inflate = zlib.decompressobj(-zlib.MAX_WBITS)
-                return self.decode(chunk)
-            raise _Undecodable(f"the {self._coding} stream is corrupt ({exc})") from exc
-        self._started = True
-        return out
+        data = chunk
+        while data:
+            if self._inflate.eof:
+                data = self._next_member(data)
+                if not data:
+                    return
+            try:
+                out = self._inflate.decompress(data, _DECODE_PIECE)
+            except zlib.error as exc:
+                if self._raw_fallback and not self._started:
+                    # a "deflate" body sent without its zlib wrapper, as some servers do: read it as raw deflate
+                    self._raw_fallback = False
+                    self._inflate = zlib.decompressobj(-zlib.MAX_WBITS)
+                    continue
+                raise _Undecodable(f"the {self._coding} stream is corrupt ({exc})") from exc
+            self._started = True
+            data = self._inflate.unconsumed_tail or (self._inflate.unused_data if self._inflate.eof else b"")
+            if out:
+                yield out
+
+    def _next_member(self, data: bytes) -> bytes:
+        """What follows a finished stream: a gzip body's next member, or bytes that refuse the body.
+
+        :param data: the bytes after the finished stream
+        :ptype data: bytes
+        :return: the bytes left to decode with a fresh decompressor; empty for gzip's zero padding
+        :rtype: bytes
+        :raises _Undecodable: for bytes after a deflate stream's end
+        """
+        if self._coding != "gzip":
+            raise _Undecodable(f"the {self._coding} stream has bytes after its end")
+        # RFC 1952 lets a gzip file hold several members, each decoded in turn; zero bytes after one are padding
+        rest = data.lstrip(b"\x00")
+        if rest:
+            self._inflate = zlib.decompressobj(_wbits(self._coding))
+        return rest
 
     def flush(self) -> bytes:
         """The stream's last bytes, refusing one that ended before its coding did.
+
+        Every byte received has been decoded by :meth:`decode`, so what is left is at most zlib's own small buffer.
 
         :return: what was left
         :rtype: bytes
@@ -889,30 +933,45 @@ class _ContentDecoder:
             )
         self._chain = [_Inflater(coding) for coding in reversed(codings)]
 
-    def decode(self, chunk: bytes) -> bytes:
-        """Decode one received chunk through every coding.
+    def decode(self, chunk: bytes) -> Iterator[bytes]:
+        """Decode one received chunk through every coding, a bounded piece at a time.
 
         :param chunk: the received bytes
         :ptype chunk: bytes
-        :return: the decoded bytes so far
-        :rtype: bytes
+        :return: the decoded bytes, in pieces of at most :data:`_DECODE_PIECE` (the received chunk itself when the
+            response names no coding)
+        :rtype: Iterator[bytes]
         :raises _Undecodable: when a coding does not decode
         """
-        for step in self._chain:
-            chunk = step.decode(chunk)
-        return chunk
+        return self._through(0, chunk)
 
-    def flush(self) -> bytes:
+    def _through(self, step: int, data: bytes) -> Iterator[bytes]:
+        """``data`` decoded by the steps from ``step`` on, piece by piece, so no step holds more than one piece.
+
+        :param step: the first step to apply
+        :ptype step: int
+        :param data: that step's input
+        :ptype data: bytes
+        :return: the chain's output
+        :rtype: Iterator[bytes]
+        :raises _Undecodable: when a coding does not decode
+        """
+        if step == len(self._chain):
+            if data:
+                yield data
+            return
+        for piece in self._chain[step].decode(data):
+            yield from self._through(step + 1, piece)
+
+    def flush(self) -> Iterator[bytes]:
         """Drain every coding at the end of the stream, each step's remainder through the steps after it.
 
-        :return: the last decoded bytes
-        :rtype: bytes
+        :return: the last decoded bytes, piece by piece
+        :rtype: Iterator[bytes]
         :raises _Undecodable: when a coding stopped short of its end
         """
-        out = b""
-        for step in self._chain:
-            out = (step.decode(out) if out else b"") + step.flush()
-        return out
+        for step, inflater in enumerate(self._chain):
+            yield from self._through(step + 1, inflater.flush())
 
 
 @dataclass(frozen=True, slots=True)
@@ -2630,8 +2689,10 @@ class StandaloneTransport:
         The body is read as received (``aiter_raw``: transfer coding removed,
         content coding kept) so it can be fingerprinted before it is decoded,
         and decoded here (:class:`_ContentDecoder`). The cap counts both the
-        received bytes and the decoded ones, the ones held, which is what
-        bounds a decompression bomb. Bytes that do not decode are still read
+        received bytes and the decoded ones, the ones held, and every coding
+        hands on at most :data:`_DECODE_PIECE` bytes at a time, counted as each
+        piece leaves the chain: that is what bounds a decompression bomb, stacked
+        codings included. Bytes that do not decode are still read
         to their end, under the cap, and answered as what was received.
 
         :param response: the open streaming response
@@ -2675,12 +2736,15 @@ class StandaloneTransport:
             if decoder is None:
                 continue
             try:
-                keep(decoder.decode(chunk))
+                for piece in decoder.decode(chunk):
+                    keep(piece)
             except _Undecodable as exc:
                 decoder, undecodable = None, str(exc)
+                chunks.clear()
         if decoder is not None:
             try:
-                keep(decoder.flush())
+                for piece in decoder.flush():
+                    keep(piece)
             except _Undecodable as exc:
                 undecodable = str(exc)
         return _ReadBody(

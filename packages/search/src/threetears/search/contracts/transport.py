@@ -73,10 +73,11 @@ provider's tags) is the adapter's to parse (AR-F2).
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import Protocol, Self, runtime_checkable
+from typing import Final, Protocol, Self, runtime_checkable
 
 from pydantic import JsonValue
 
@@ -179,6 +180,34 @@ class TransportResponse:
     #: never invented, and the received facts above say what arrived. Only
     #: :meth:`FetchTransport.fetch` answers this way; ``request`` raises.
     content_undecodable: str | None = None
+
+    def __post_init__(self) -> None:
+        """Refuse received facts no wire could have produced, where the transport builds them.
+
+        The fetch record holds the same rules, but it is built inside Extract, far from the transport that broke one;
+        refused here, the failure names the transport's own call.
+
+        :raises ValueError: when the received facts are not stated together, are malformed, or contradict the body
+        """
+        received = (self.received_sha1_base32, self.received_length, self.content_encoding)
+        if any(fact is None for fact in received) and any(fact is not None for fact in received):
+            raise ValueError("a transport states the received bytes' SHA-1, length and codings together, or none")
+        if self.received_sha1_base32 is not None and not _RECEIVED_SHA1.fullmatch(self.received_sha1_base32):
+            raise ValueError("received_sha1_base32 is a SHA-1 in RFC 4648 base32, upper case, 32 characters")
+        if self.received_length is not None and self.received_length < 0:
+            raise ValueError("received_length counts bytes, so it is not negative")
+        if self.content_encoding is not None and any(
+            not coding or coding != coding.strip().lower() or coding == "identity" for coding in self.content_encoding
+        ):
+            raise ValueError("content codings are lower-cased and trimmed, with identity dropped")
+        if self.content_undecodable is not None and self.body:
+            raise ValueError("a body that could not be decoded is answered empty: a decoded body is never invented")
+        if self.content_encoding == () and self.content_undecodable is None and self.received_length != len(self.body):
+            raise ValueError("with no content coding the received bytes are the body, so their lengths agree")
+
+
+#: The form of :attr:`TransportResponse.received_sha1_base32`, the same as the fetch record's.
+_RECEIVED_SHA1: Final[re.Pattern[str]] = re.compile(r"[A-Z2-7]{32}")
 
 
 @runtime_checkable
