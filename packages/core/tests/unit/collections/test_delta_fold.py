@@ -3118,13 +3118,101 @@ async def test_a_lost_log_with_a_reset_s_owed_clear_past_the_full_is_recovered_w
     await folds.close()
 
 
-async def test_a_lost_log_s_recovery_refuses_an_owed_clear_the_log_does_not_place_past_the_full(
-    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+async def test_a_restart_over_a_reset_s_owed_clear_the_full_holds_recovers_and_clears_nothing(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flips if a recovery applies a reset's owed ``cleared`` file (no version in its name) that the log's complete walk
-    past the full does not name as a reset: nothing then says the reset came after every row the full holds, and a
-    stale whole clear would wipe them (the full is left as it was, the recovery refused, as before); or if each try's
-    one ERROR line stops saying how many tries failed in a row, so a stuck table reads as stuck."""
+    """Flips if a writer restarting with a table owed a recovery (decision 28) refuses, or applies, a reset's owed
+    ``cleared`` file whose record the full already holds: cobalt dev 2026-12-12, a cold start after a hub reset
+    published lsf_projections' full AT the reset record (11:14:06.708Z, ``:702921``; 12:21:52.945Z, ``:711043``), the
+    list walk wrote the owed clear for that same record 0.9 s later, and every later recovery refused it once a minute,
+    ``failed_in_a_row`` 20 and rising, through a pod roll. The log's complete walk past the full's floor does not name
+    it, so its record is at or below the floor: nothing is read for it and its clear wipes none of the rows the full
+    holds; the rows written after the floor are read by key."""
+    schema = _votes_schema()
+    # the cold start's full, at the reset record (inc:0, no rows), and the owed clear the list walk wrote for it
+    writer = _writer(tmp_path, schema, workers)
+    owed = _owed_clear(tmp_path, schema)
+    await writer.commit(_votes("TX", range(5), 1))
+    await writer.commit(_votes("GA", range(3), 2))
+    held_before = _held(tmp_path, "votes")
+    later_rows = _votes("NC", range(4), 8)
+    later = writer.save(later_rows)
+    await writer.folds.close()
+    log = _Log()
+    log.records[("votes", "inc:0")] = _reset_record("votes", "inc:0", owed)
+    log.append("votes", "inc:1", writer.files[0])
+    log.append("votes", "inc:2", writer.files[1])
+    # a record naming no file past the floor: the start owes the recovery (log_lost), as on dev
+    log.append("votes", "inc:3", None)
+    log.append("votes", "inc:4", later)
+
+    _no_whole_read(monkeypatch)
+    before, failed = _recoveries("log_lost"), _failed_recoveries()
+    reader = _KeyedL3([*held_before, *later_rows])
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    recovered = await folds.start(reader, _Generations({"votes": "inc:4"}), changes=log, version=6)
+
+    assert _failed_recoveries() == failed, "the recovery refused an owed clear the full holds"
+    assert recovered == ("votes",)
+    assert _recoveries("log_lost") == before + 1
+    assert _held(tmp_path, "votes") == _sorted([*held_before, *later_rows]), "nothing the full held was cleared"
+    _no_whole_table_read(reader)
+    await folds.close()
+
+
+async def test_a_lost_log_s_recovery_leaves_out_an_owed_clear_a_complete_walk_does_not_name(
+    tmp_path: Path, workers: ProcessWorkers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a recovery applies a reset's owed ``cleared`` file (no version in its name) that the log's complete
+    walk past the full, of the full's incarnation, does not name: its record is then at or below the floor (an owed
+    file is only written from its record), so the full holds it, and its whole clear would wipe the rows the full
+    holds; or if the recovery refuses it, which left the table's recovery failing for good (cobalt dev 2026-12-12).
+    The full keeps every row it held and gains the later commit's, read by key."""
+    schema = _votes_schema()
+    writer = _writer(tmp_path, schema, workers)
+    await writer.commit(_votes("TX", range(5), 1))
+    kept_rows = _votes("GA", range(3), 2)
+    await writer.commit(kept_rows)
+    held_before = _held(tmp_path, "votes")
+    _owed_clear(tmp_path, schema)
+    later_rows = _votes("NC", range(4), 8)
+    later = writer.save(later_rows)
+    await writer.folds.close()
+    log = _Log()
+    log.append("votes", "inc:2", writer.files[1])
+    log.append("votes", "inc:3", None)
+    log.append("votes", "inc:4", later)
+
+    _no_whole_read(monkeypatch)
+    failed = _failed_recoveries()
+    reader = _KeyedL3([*held_before, *later_rows])
+    folds = DeltaFolds(
+        tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
+    )
+    recovered = await folds.start(reader, _Generations({"votes": "inc:4"}), changes=log, version=6)
+
+    assert _failed_recoveries() == failed, "the recovery refused an owed clear the full holds"
+    assert recovered == ("votes",)
+    assert _held(tmp_path, "votes") == _sorted([*held_before, *later_rows]), "no stale clear applied"
+    _no_whole_table_read(reader)
+    await folds.close()
+
+
+@pytest.mark.parametrize("walk", ["incomplete", "other_incarnation"])
+async def test_a_lost_log_s_recovery_refuses_an_owed_clear_the_log_cannot_place(
+    tmp_path: Path,
+    workers: ProcessWorkers,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    walk: str,
+) -> None:
+    """Flips if a recovery applies, or leaves out as held, a reset's owed ``cleared`` file (no version in its name)
+    when the log cannot place it: the walk past the full is not complete (a record missing), or the log is of another
+    incarnation than the full's. Nothing then says the full holds the reset, and a stale whole clear would wipe its
+    rows (the full is left as it was, the recovery refused, as before); or if each try's one ERROR line stops saying
+    how many tries failed in a row, so a stuck table reads as stuck."""
     schema = _votes_schema()
     writer = _writer(tmp_path, schema, workers)
     await writer.commit(_votes("TX", range(5), 1))
@@ -3136,8 +3224,13 @@ async def test_a_lost_log_s_recovery_refuses_an_owed_clear_the_log_does_not_plac
     await writer.folds.close()
     log = _Log()
     log.append("votes", "inc:2", writer.files[1])
-    log.append("votes", "inc:3", None)
-    log.append("votes", "inc:4", later)
+    if walk == "incomplete":
+        # inc:3 is missing: the walk past the floor is not complete
+        log.append("votes", "inc:4", later)
+        generation = "inc:4"
+    else:
+        log.append("votes", "other:1", later)
+        generation = "other:1"
 
     _no_whole_read(monkeypatch)
     failed = _failed_recoveries()
@@ -3151,7 +3244,7 @@ async def test_a_lost_log_s_recovery_refuses_an_owed_clear_the_log_does_not_plac
         retry_waits=(0.01, 0.01),
     )
     caplog.set_level(logging.ERROR, logger=delta_fold.__name__)
-    await folds.start(reader, _Generations({"votes": "inc:4"}), changes=log, version=6)
+    await folds.start(reader, _Generations({"votes": generation}), changes=log, version=6)
     await _until(lambda: _failed_recoveries() >= failed + 3, "refused at each try, never applied")
 
     assert _held(tmp_path, "votes") == held_before, "the full is left as it was: no stale clear applied"
