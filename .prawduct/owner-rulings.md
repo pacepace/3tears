@@ -491,3 +491,8 @@ worktrees (the git-tidy list plus the text-reference branches and their worktree
 **2026-12-12 (fetch record: .16).** The owner said "yes, let's do now, discodon will need it soon": cut `.16`, the
 Discodon integration line plus `feat/search-fetch-record` (#1473, open into `develop`, which the maintainer still
 merges), ahead of the maintainer's review.
+
+**2026-12-12 (text map: host contract, #1477).** The owner said "yes to all recs": promote `TextMap`, `TextMapPiece`,
+`TEXT_MAP_PIECES` and `TEXT_DECODERS` to `host-contract` (a host is the only builder of a map, and the CHANGELOG
+already teaches hosts its shape), merge that into `evals/main`, and cut the next integration tag with it as soon as it
+is merged.
