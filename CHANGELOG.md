@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-tools: a run's shared outcome is written again when a figure it handed off is measured
+
+**Added.** `BackgroundOperation.republish(run_id)` and `SharedOutcome.republish(outcome)`: the replica that ran a run
+writes its outcome again, its result rendered as it stands now, to the same key at a later revision, so the status of
+every replica, and any watch of the key, gets the filled value. Only an entry holding that very run (the same
+`run_id`, written by this replica) is replaced, by compare-and-swap on the revision read: a newer run's record, of
+any replica, is never overwritten by an older one, and a run that is no longer this replica's last is never written
+again. The entry's form is unchanged, so a reader on older code parses it as before; no bucket, key, timer or TTL is
+added. Why: a load handing its answering measure to the service ended with the record holding null for it (owner's
+ruling 2026-12-11: the record is filled in when its measure finishes).
+
+**Consumers (reports):** `RefreshService` calls `operation.republish(run_id)` when a load's measure ends.
+
 ### enforcement: the whole-reads check reads a declared bound key relation as the keys its statement binds
 
 **Added.** `NoWholeReadsConfig.bound_relations`: `Class.member` onto `"relation"` or `"membership"`, a relation of keys

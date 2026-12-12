@@ -343,6 +343,43 @@ class SharedOutcome:
             )
         return written
 
+    async def republish(self, outcome: OperationOutcome[Any]) -> bool:
+        """write a run the record already holds again, rendered as it stands now: same key, a later revision.
+
+        For a run whose result fills in after it ended (a measure it handed off and that finished later): the replica
+        that ran it writes it again, and a reader of the key, or a watch of it, gets the filled record. The run is
+        named by its id and its replica, never its time: only an entry that holds this very run (the same ``run_id``,
+        written by this replica) is replaced, by compare-and-swap on the revision read, so a later run's record,
+        another replica's, or one written since by a newer run is never overwritten. A run with no id, or one the
+        record does not hold (its first write did not land, or a newer run replaced it), is refused: nothing is
+        written, and the status's own write of a newer run (:meth:`BackgroundOperation.status_across_replicas`) is
+        unchanged. The entry's form is :meth:`publish`'s, so a reader on older code reads it as before.
+
+        :param outcome: the run, as it ended; its result rendered again now
+        :ptype outcome: OperationOutcome[Any]
+        :return: True when the entry was written again; False when it does not hold this run, or every round lost
+            to another write
+        :rtype: bool
+        :raises TypeError: when the result does not encode as JSON
+        :raises ValueError: when the result does not encode as JSON, or a time is naive
+        """
+        written = False
+        if outcome.run_id is not None and self.records(outcome):
+            value = self._encoded(outcome)
+            bucket = await self._lease.bucket()
+            other = False
+            attempts = 0
+            while not written and not other and attempts < self._attempts:
+                attempts += 1
+                entry = await bucket.get_entry(key=self._key)
+                stored = None if entry is None else self._decoded(entry[0])
+                if entry is None or stored is None or not stored.own or stored.outcome.run_id != outcome.run_id:
+                    other = True
+                else:
+                    # only over the revision read: a run recorded since is another run, never replaced by this one
+                    written = await bucket.update(key=self._key, value=value, revision=entry[1]) is not None
+        return written
+
     async def read(self) -> RecordedOutcome | None:
         """the newest finished run recorded, by any replica.
 
@@ -816,6 +853,34 @@ class BackgroundOperation(Generic[ResultT]):
         if run_id is None:
             raise RuntimeError(f"{self._name}: a run was started or queued without an id")
         return started, run_id
+
+    async def republish(self, run_id: str) -> bool:
+        """write this replica's last run again to the shared record, its result rendered as it stands now.
+
+        For a result that fills in after its run ended (work the run handed off, which finishes later): the owner
+        calls this when it does, and the record every replica reports, and any watch of its key, gets the filled
+        value. Nothing is written unless ``run_id`` is this replica's last run, one the record holds
+        (:meth:`SharedOutcome.republish`): a run since ended here, or a newer run of any replica in the record, is
+        never replaced by an older one. A write that fails is logged, as a run's own write is.
+
+        :param run_id: the run's id (:attr:`run_id` while it ran)
+        :ptype run_id: str
+        :return: True when the record was written again
+        :rtype: bool
+        """
+        last = self._last
+        written = False
+        if self._shared is not None and last is not None and self._last_recordable and last.run_id == run_id:
+            try:
+                written = await self._shared.republish(last)
+            except Exception as exc:  # prawduct:allow prawduct/broad-except -- the run has ended and stays this replica's whatever the bucket's client or the caller's render_result raises; logged
+                contain(
+                    exc,
+                    log=log,
+                    what="the run's filled outcome could not be shared; its replica reports it",
+                    extra={"operation": self._name, "error": f"{type(exc).__name__}: {exc}"},
+                )
+        return written
 
     async def wait(self) -> None:
         """wait for the run in progress, if any, to end.
