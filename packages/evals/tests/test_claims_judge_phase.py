@@ -1855,6 +1855,25 @@ async def test_a_completed_criterion_lost_under_todays_definition_leaves_every_r
     assert stored_trace.claim_grades_replaced == {_CRITERION: [earlier_trace.claim_grades[_CRITERION]]}
 
 
+async def test_a_criterion_lost_under_todays_definition_is_reported_lost_with_its_loss_never_as_redefined() -> None:
+    """The next re-grade takes a criterion a re-grade lost again under the same definition: the report lists it apart,
+    naming what was lost and the loss, and keeps ``claims_redefined`` for criteria graded under another definition
+    (#1479)."""
+    again = _FakeClaimsJudge(script={"claim_listing": ["not json"]})
+    host, result, trace = await _stored_cell(_FakeClaimsJudge(), _template(), again)
+    today = result.claim_fingerprints[_CRITERION]
+    earlier, _ = _graded_earlier(host, result, trace)
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    report = await regrade(host, earlier.id, "u", checks=False, claims_definition="current")
+
+    assert report.claims_redefined == []
+    (line,) = report.claims_lost
+    assert (line.criterion, line.fingerprint, line.lost, line.loss) == (_CRITERION, today, "criterion", "unreadable")
+    assert report.claim_criteria == [_CRITERION], "graded again when applied, by the same route"
+    assert report.claim_ceiling_usd == line.ceiling_usd, "its ceiling is the re-grade's, priced as a redefined one's"
+
+
 async def test_a_default_regrade_leaves_a_cell_graded_under_an_earlier_definition_exactly_as_it_was() -> None:
     again = _FakeClaimsJudge()
     host, earlier, earlier_trace, _ = await _ground_lost_earlier(again)
@@ -2128,6 +2147,10 @@ async def test_a_criterion_a_claims_regrade_loses_is_graded_again_by_the_next_ca
     retried = await regrade_claims()
 
     assert retried.claim_criteria == [_CRITERION]
+    assert retried.claims_redefined == [], "lost under today's definition, never a redefinition"
+    assert [(line.criterion, line.lost, line.loss) for line in retried.claims_lost] == [
+        (_CRITERION, "criterion" if lost_whole else "ground", "provider_error")
+    ]
     stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
     assert stored is not None and stored.claim_failures == {}
     tally = stored.claim_tallies[_CRITERION]
