@@ -480,15 +480,29 @@ def _regrade_lost_under_today(result: EvalResult, today: Mapping[str, str]) -> f
         for name, fingerprint in record.fingerprints.items()
         if fingerprint == today.get(name)
     }
-    lost: set[str] = set()
-    for name in moved_by_a_regrade:
-        if recorded_claim_fingerprint(result, name) != today[name]:
-            continue
-        tally = result.claim_tallies.get(name)
-        losses = [result.claim_failures.get(name)] if tally is None else [tally.ground_loss, tally.web_loss]
-        if any(loss is not None and loss not in _REGRADE_LOSSES_KEPT for loss in losses):
-            lost.add(name)
-    return frozenset(lost)
+    return frozenset(
+        name
+        for name in moved_by_a_regrade
+        if recorded_claim_fingerprint(result, name) == today[name] and loss_graded_again(result, name) is not None
+    )
+
+
+def loss_graded_again(result: EvalResult, name: str) -> tuple[Literal["criterion", "ground", "web"], str] | None:
+    """What of claim criterion ``name`` the result lost that a re-grade takes again: the whole criterion, or its ground
+    or web step, with the loss, the first of them not in :data:`_REGRADE_LOSSES_KEPT`; None where it lost nothing a
+    re-grade takes.
+
+    :param result: The stored result.
+    :param name: The criterion.
+    :return: What was lost and the loss, or None.
+    """
+    tally = result.claim_tallies.get(name)
+    losses: list[tuple[Literal["criterion", "ground", "web"], str | None]] = (
+        [("criterion", result.claim_failures.get(name))]
+        if tally is None
+        else [("ground", tally.ground_loss), ("web", tally.web_loss)]
+    )
+    return next(((lost, loss) for lost, loss in losses if loss is not None and loss not in _REGRADE_LOSSES_KEPT), None)
 
 
 def _refuse_a_regrade_past_the_trace(result_id: str, inputs: ReproducibleClaimInputs) -> None:
@@ -1366,4 +1380,5 @@ __all__ = [
     "request_settings_drift",
     "settle_pending_claims",
     "settled_pending_claims",
+    "loss_graded_again",
 ]

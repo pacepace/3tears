@@ -4376,6 +4376,11 @@
       "signature": "load_seed_corpus(seed_dir: Path, scope_id: str) -> SeedCorpus",
       "tier": "host-contract"
     },
+    "threetears.evals.run.LostCriterion": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.run.metered_cell_tally": {
       "kind": "function",
       "signature": "metered_cell_tally(ledger: MeteredCallLedger | None, baseline: MeteredCallTally | None = None) -> MeteredCallTally | None",
@@ -4463,7 +4468,7 @@
     },
     "threetears.evals.run.Regrade": {
       "kind": "model",
-      "signature": "Regrade(result_id: str, run_id: str, applied: bool, claims_definition: ClaimsDefinition = 'recorded', changes: list[RegradedDim] = list(), checks_regraded: int = 0, kept_as_stored: dict[str, str] = dict(), checks_not_regraded: str | None = None, judge_dims: list[str] = list(), judge_errors: dict[str, str] = dict(), judges_not_regraded: str | None = None, claim_criteria: list[str] = list(), claims_redefined: list[RegradedCriterion] = list(), claim_ceiling_usd: float | None = None, claims_pending: list[str] = list(), claim_cost_usd: float | None = None, judge_cost_usd: float | None = None)",
+      "signature": "Regrade(result_id: str, run_id: str, applied: bool, claims_definition: ClaimsDefinition = 'recorded', changes: list[RegradedDim] = list(), checks_regraded: int = 0, kept_as_stored: dict[str, str] = dict(), checks_not_regraded: str | None = None, judge_dims: list[str] = list(), judge_errors: dict[str, str] = dict(), judges_not_regraded: str | None = None, claim_criteria: list[str] = list(), claims_redefined: list[RegradedCriterion] = list(), claims_lost: list[LostCriterion] = list(), claim_ceiling_usd: float | None = None, claims_pending: list[str] = list(), claim_cost_usd: float | None = None, judge_cost_usd: float | None = None)",
       "tier": "stable"
     },
     "threetears.evals.run.regrade": {

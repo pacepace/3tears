@@ -876,6 +876,7 @@
 "threetears.evals.run.list_rubric_dims": "provisional",
 "threetears.evals.run.list_runs": "stable",
 "threetears.evals.run.load_seed_corpus": "host-contract",
+"threetears.evals.run.LostCriterion": "provisional",
 "threetears.evals.run.metered_cell_tally": "host-contract",
 "threetears.evals.run.MeteredCallLedger": "stable",
 "threetears.evals.run.MeteredCallTally": "host-contract",

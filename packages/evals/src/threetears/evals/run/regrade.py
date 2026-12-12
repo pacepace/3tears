@@ -107,6 +107,7 @@ from threetears.evals.run.rejudge import (
     current_claim_inputs,
     failed_judge_dims,
     judged_template,
+    loss_graded_again,
     recorded_claim_fingerprint,
     recorded_judge_pins,
     refuse_unsearched_claims,
@@ -175,6 +176,24 @@ class RegradedCriterion(EvalBaseModel):
     )
 
 
+class LostCriterion(EvalBaseModel):
+    """One claim criterion a re-grade under today's definition grades again because the cell lost it under today's
+    definition: no redefinition, the same definition graded again."""
+
+    criterion: str = Field(description="The claim criterion's name.")
+    fingerprint: str = Field(description="Today's definition, which it was lost under and is graded again under.")
+    lost: Literal["criterion", "ground", "web"] = Field(
+        description="What was lost: the whole criterion (`criterion`), which then carries no reading, or else the "
+        "first of its ground and web steps lost to a loss a re-grade takes again (`ground` before `web`), whose "
+        "readings it then lacks; the criterion is graded again whole either way."
+    )
+    loss: str = Field(description="The loss, as the result records it (a ClaimLoss).")
+    ceiling_usd: float | None = Field(
+        description="The most grading it again can cost, priced as for `claims_redefined`; None when the judge's "
+        "client cannot price a call."
+    )
+
+
 class Regrade(EvalBaseModel):
     """What re-grading one stored result found, and whether it was written."""
 
@@ -214,13 +233,20 @@ class Regrade(EvalBaseModel):
     )
     claims_redefined: list[RegradedCriterion] = Field(
         default_factory=list,
-        description="Under `current`, each claim criterion graded again under today's definition, with its recorded "
-        "and today's fingerprints and its price ceiling; empty under `recorded`.",
+        description="Under `current`, each claim criterion graded under another definition than today's and graded "
+        "again under today's, with its recorded and today's fingerprints and its price ceiling; empty under "
+        "`recorded`. A criterion lost under today's definition is in `claims_lost`, never here.",
+    )
+    claims_lost: list[LostCriterion] = Field(
+        default_factory=list,
+        description="Under `current`, each claim criterion the cell lost under today's definition, with its loss and "
+        "its price ceiling: graded again under the same definition, by the same route as `claims_redefined`; empty "
+        "under `recorded`.",
     )
     claim_ceiling_usd: float | None = Field(
         default=None,
-        description="Under `current`, the most grading every criterion of `claims_redefined` again can cost, together; "
-        "None when there is none, or one cannot be priced.",
+        description="Under `current`, the most grading every criterion of `claims_redefined` and `claims_lost` again "
+        "can cost, together; None when there is none, or one cannot be priced.",
     )
     claims_pending: list[str] = Field(
         default_factory=list,
@@ -262,9 +288,11 @@ async def regrade(
 
     Under ``claims_definition="current"`` the claim criteria named are instead every one the result holds under
     another definition than today's, completed or lost, each with its recorded and today's fingerprints and its price
-    ceiling (``claims_redefined``, ``claim_ceiling_usd``); reading them needs the host's judge client, and calls
-    nothing. Applied, each is graded again whole under today's definition from what its cell stored, its web step
-    included, which searches nothing, and the grade it replaced is kept on a ``ClaimRegrade`` (the module docstring).
+    ceiling (``claims_redefined``, ``claim_ceiling_usd``), and every one the cell lost under today's definition, with
+    what it lost and the loss (``claims_lost``), since grading it again changes no definition; reading them needs the
+    host's judge client, and calls nothing. Applied, each is graded again whole under today's definition from what its
+    cell stored, its web step included, which searches nothing, and the grade it replaced is kept on a
+    ``ClaimRegrade`` (the module docstring).
 
     **A cap admits the re-grade on its price** (``max_cost_usd``, under ``"current"``), as the judge phase admits a
     criterion against a run's cap: the criteria's price ceilings together must fit it, every one priced, before
@@ -344,9 +372,11 @@ async def regrade(
     if judges and current:
         # Read before anything is written, so a criterion today's definition cannot grade from what was stored is
         # refused by name with nothing stored, whether reported or applied.
-        report.claims_redefined = await _claims_off_today(host, result, run, scope_id)
-        claims = [line.criterion for line in report.claims_redefined]
-        ceilings = [line.ceiling_usd for line in report.claims_redefined]
+        due = await _claims_off_today(host, result, run, scope_id)
+        report.claims_redefined = [line for line in due if isinstance(line, RegradedCriterion)]
+        report.claims_lost = [line for line in due if isinstance(line, LostCriterion)]
+        claims = [line.criterion for line in due]
+        ceilings = [line.ceiling_usd for line in due]
         if ceilings and None not in ceilings:
             report.claim_ceiling_usd = math.fsum(ceiling for ceiling in ceilings if ceiling is not None)
     holds: dict[str, float] | None = None
@@ -431,7 +461,8 @@ def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
 
     :raises ValidationFailedError: A criterion cannot be priced, or the ceilings together pass the cap.
     """
-    if unpriced := [line.criterion for line in report.claims_redefined if line.ceiling_usd is None]:
+    due = [*report.claims_redefined, *report.claims_lost]
+    if unpriced := [line.criterion for line in due if line.ceiling_usd is None]:
         raise ValidationFailedError(
             f"result '{report.result_id}''s claim criteria {', '.join(map(repr, unpriced))} cannot be priced: the "
             "judge's client or the web search names no price ceiling for a call, and a cap cannot hold what it cannot "
@@ -439,7 +470,7 @@ def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
             remedy="give the host's judge client a rate for the run's judge model, so it prices each call, then admit "
             "the re-grade again",
         )
-    holds = {line.criterion: line.ceiling_usd for line in report.claims_redefined if line.ceiling_usd is not None}
+    holds = {line.criterion: line.ceiling_usd for line in due if line.ceiling_usd is not None}
     ceiling = math.fsum(holds.values())
     if ceiling > max_cost_usd:
         raise ValidationFailedError(
@@ -450,9 +481,13 @@ def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
     return holds
 
 
-async def _claims_off_today(host: EvalHost, result: EvalResult, run: EvalRun, scope_id: str) -> list[RegradedCriterion]:
-    """Each claim criterion of ``result`` graded under another definition than today's, with both fingerprints and the
-    most grading it again can cost; no call is made.
+async def _claims_off_today(
+    host: EvalHost, result: EvalResult, run: EvalRun, scope_id: str
+) -> list[RegradedCriterion | LostCriterion]:
+    """Each claim criterion of ``result`` a re-grade under today's definition grades again, in the order it grades
+    them, with the most grading it again can cost; no call is made. One graded under another definition than today's
+    is a :class:`RegradedCriterion`, with both fingerprints; one the cell lost under today's definition is a
+    :class:`LostCriterion`, with its loss, since grading it again changes no definition.
 
     Today's fingerprints and the prices are read through the run's recorded judge, on the host's judge client, as the
     judge phase reads them before admitting a criterion: the client's prices brought up to date, and each criterion
@@ -468,7 +503,7 @@ async def _claims_off_today(host: EvalHost, result: EvalResult, run: EvalRun, sc
     service = JudgeService(
         client_factory=judge_clients_for_run(clients, judge_model), configs={}, failure_describer=host.failure_describer
     )
-    lines: list[RegradedCriterion] = []
+    lines: list[RegradedCriterion | LostCriterion] = []
     async with service:
         client = service.default_client()
         inputs = await run_blocking(
@@ -495,13 +530,23 @@ async def _claims_off_today(host: EvalHost, result: EvalResult, run: EvalRun, sc
                 # NOSILENT: the report says the criterion is unpriced, as the judge phase admits it unpriced.
                 contain(e, log=log, what=f"Claim criterion {name} of result {result.id} could not be priced")
                 ceiling = None
-            lines.append(
-                RegradedCriterion(
-                    criterion=name,
-                    recorded_fingerprint=recorded_claim_fingerprint(result, name),
-                    today_fingerprint=today[name],
-                    ceiling_usd=ceiling,
+            recorded = recorded_claim_fingerprint(result, name)
+            if recorded != today[name]:
+                lines.append(
+                    RegradedCriterion(
+                        criterion=name,
+                        recorded_fingerprint=recorded,
+                        today_fingerprint=today[name],
+                        ceiling_usd=ceiling,
+                    )
                 )
+                continue
+            # Under today's definition already: current_claim_inputs grades it again because a re-grade lost it.
+            graded_again = loss_graded_again(result, name)
+            assert graded_again is not None  # current_claim_inputs takes a criterion under today's for this alone
+            lost, loss = graded_again
+            lines.append(
+                LostCriterion(criterion=name, fingerprint=today[name], lost=lost, loss=loss, ceiling_usd=ceiling)
             )
     return lines
 
@@ -741,4 +786,4 @@ def _vocabulary_moved(
     return None
 
 
-__all__ = ["GRADED_TERMINATION", "Regrade", "RegradedCriterion", "RegradedDim", "regrade"]
+__all__ = ["GRADED_TERMINATION", "LostCriterion", "Regrade", "RegradedCriterion", "RegradedDim", "regrade"]

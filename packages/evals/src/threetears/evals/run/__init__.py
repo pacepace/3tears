@@ -134,7 +134,7 @@ from threetears.evals.run.job_work import (
     run_job_work,
 )
 from threetears.evals.run.rejudge import reproducible_judge_inputs
-from threetears.evals.run.regrade import Regrade, RegradedCriterion, RegradedDim, regrade
+from threetears.evals.run.regrade import LostCriterion, Regrade, RegradedCriterion, RegradedDim, regrade
 from threetears.evals.run.remeasure import (
     Attested,
     Remeasure,
@@ -286,6 +286,7 @@ __all__ = [
     "Attested",
     "Remeasure",
     "RegradedCriterion",
+    "LostCriterion",
     "RegradedDim",
     "ReproducibleJudgeInputs",
     "RequestSettingsPolicy",
