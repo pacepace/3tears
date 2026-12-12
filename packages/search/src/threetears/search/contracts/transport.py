@@ -149,6 +149,36 @@ class TransportResponse:
     #: response headers, case-insensitivity already normalised to lower-case
     #: keys by the implementation.
     headers: Mapping[str, str] = field(default_factory=dict)
+    #: whether ``body`` is the whole response body: False when the read
+    #: stopped before either stream ended, the received bytes or the decoded
+    #: ones. The fetch contracts refuse a body past the cap rather than cut
+    #: it, so a conformant fetch is always whole; an implementation that does
+    #: cut one (a renderer that stops at its limit) says so here, because a
+    #: fingerprint of part of a body matches nothing and text made from it is
+    #: not the whole carrier.
+    body_complete: bool = True
+    #: SHA-1, RFC 4648 base32 upper case, of the body **as received**:
+    #: transfer decoding (chunked) removed, content coding (``gzip``) kept.
+    #: The key a web archive indexes a capture by (WARC 1.1 §5.9). Optional:
+    #: only an implementation that sees the wire bytes can state it, and one
+    #: that cannot (a client that always decodes) leaves it, and the two
+    #: fields below, None, so nothing downstream claims an archive key it
+    #: does not have. ``body`` stays the content-decoded body either way.
+    received_sha1_base32: str | None = None
+    #: bytes as received, the ones :attr:`received_sha1_base32` is over;
+    #: None exactly when it is.
+    received_length: int | None = None
+    #: the response's ``Content-Encoding`` codings, in the header's order,
+    #: each lower-cased and trimmed, ``identity`` dropped: ``()`` for a
+    #: response with no content coding (the received bytes are the body);
+    #: None exactly when :attr:`received_sha1_base32` is.
+    content_encoding: tuple[str, ...] | None = None
+    #: why the received bytes could not be content-decoded (an unknown
+    #: coding, bytes that do not match the header), or None when they were.
+    #: When set, ``body`` is empty and stands for nothing: a decoded body is
+    #: never invented, and the received facts above say what arrived. Only
+    #: :meth:`FetchTransport.fetch` answers this way; ``request`` raises.
+    content_undecodable: str | None = None
 
 
 @runtime_checkable

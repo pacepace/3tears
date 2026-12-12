@@ -150,6 +150,14 @@ def _lazy_attributes_resolved_outside_any_freeze() -> None:
     _resolve_lazy_attributes()
 
 
+#: a page with a title, a heading and a short paragraph: enough for trafilatura's first read to take both of its paths
+#: (its extractor, and the baseline it falls back to on a short article), so neither is first paid in a test's loop
+_FIRST_PAGE = (
+    "<html><head><title>Example Domain</title></head><body><div><h1>Example Domain</h1>"
+    "<p>This domain is for use in illustrative examples in documents.</p></div></body></html>"
+)
+
+
 def pytest_collection_finish(session: pytest.Session) -> None:
     """pay the process's one-time costs before its first test, so no test's loop turn or time bound carries them.
 
@@ -167,7 +175,11 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     - ``PIL.Image.init()``: Pillow imports every image plugin on the first open or save that needs one, ~29 ms
       (2026-11-26; 17 ms on a laptop's second run, 575 ms cold off disk);
     - one in-memory DuckDB connection: its first open, ~5 ms, ~1 ms over a later one (2026-11-26, a laptop);
-    - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop).
+    - one pyarrow compute call: its kernel registry, 0.1-0.4 ms the first call, nothing after (2026-11-26, a laptop);
+    - one ``trafilatura.extract`` of a small page, in a process that imported trafilatura (a search or agent-tools
+      test module did): its first read loads justext's stoplists and lxml's text path, 0.334 s on a pool runner
+      (2026-11-26) and 1.07 s in a devcontainer whose venv is on the host's bind mount (2026-12-11), past the
+      guard's limit for whichever test read a page first. A process that never imported it pays nothing.
 
     Nothing is paid on a collect-only run, which runs no test.
 
@@ -191,6 +203,9 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         duckdb.connect(":memory:").close()
     if pyarrow is not None:
         pyarrow.compute.sum(pyarrow.array([1]))
+    trafilatura = sys.modules.get("trafilatura")
+    if trafilatura is not None:
+        trafilatura.extract(_FIRST_PAGE)
 
 
 @pytest.fixture(autouse=True)

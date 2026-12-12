@@ -72,6 +72,11 @@ Rulings taken in this module, recorded here per the Gate A precedent:
   the extractor found no text in is recorded ``failed`` with "the page has
   no readable text". The two reasons stay distinct, so a host's telemetry
   tells a lost worker from a page that could not be read.
+- **Every response received leaves a record** (#1469,
+  :class:`~threetears.search.contracts.FetchRecord`), made when its facts are
+  known: the body's fingerprints when it arrives, the converter, decoding and
+  coverage when the converter returns. A fetch that got no response (a
+  timeout, a refusal before the body, robots) has none; its facets say why.
 """
 
 from __future__ import annotations
@@ -82,13 +87,13 @@ import socket
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass, field, replace
-from datetime import datetime
+from dataclasses import KW_ONLY, dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any, Final, Literal, Protocol
 from urllib.parse import quote, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from threetears.interfaces.media import (
     EXTRACTION_STATUS_COMPLETE,
@@ -99,6 +104,14 @@ from threetears.interfaces.media import (
 from threetears.observe import contain, get_logger
 from threetears.search.contracts.candidate import Candidate, ContentSlot
 from threetears.search.contracts.errors import LocalCapExceeded, SearchFailure, TimedOut
+from threetears.search.contracts.fetch_record import (
+    Converter,
+    Decoding,
+    FetchRecord,
+    ReachedBy,
+    TextCoverage,
+    sha256_hex,
+)
 from threetears.search.contracts.fidelity import FIDELITY_CONTENT
 from threetears.search.contracts.spend import Spend
 from threetears.search.contracts.transport import (
@@ -108,8 +121,12 @@ from threetears.search.contracts.transport import (
     media_type_accepted,
 )
 from threetears.search.page_read import (
+    ARTICLE_OPTIONS,
+    JSON_INDENT,
     POINTER_UNREADABLE,
+    SEARCH_VERSION,
     TRAFILATURA_INSTALLED,
+    TRAFILATURA_VERSION,
     WEB_SCHEMES,
     page_article,
     page_pointer,
@@ -255,6 +272,10 @@ _METHOD_TRAFILATURA: Final[str] = "trafilatura"
 #: Method name recorded when a caller's heavy fetcher produced the carrier.
 _METHOD_HEAVY: Final[str] = "trafilatura+rendered"
 
+#: The converter :func:`~threetears.search.page_read.page_written` is recorded as: what reads a textual carrier, or a
+#: page's markup, as written. Read off the function, so a move renames the record with it.
+_PAGE_WRITTEN: Final[str] = f"{page_written.__module__}.{page_written.__qualname__}"
+
 #: The note on a page's source fetched as served, and on one a heavy fetcher rendered first.
 _SOURCE_FETCHED_NOTE: Final[str] = (
     "This is the page's HTML as fetched, not its article; scripts that run later are not run."
@@ -332,18 +353,49 @@ async def _cpu(workers: PageWorkers | None, job: Callable[..., Any], *args: Any)
 
 @dataclass(frozen=True, slots=True)
 class CarrierText:
-    """What a :class:`CarrierReader` made of one carrier.
+    """What a :class:`CarrierReader` made of one carrier, and how much of it.
+
+    Only the reader knows whether it read all of its carrier, so it says so: there is no default. A paged carrier
+    gives its page counts too, and a short read of one is not whole (:class:`~threetears.search.contracts.TextCoverage`).
 
     :ivar text: the readable text
     :ivar title: the carrier's own title, when it states one
     :ivar published_at: when it says it was made, timezone-aware, when it says
     :ivar notes: what the reader should know about how the text was got, one sentence each
+    :ivar whole: whether the text covers the whole carrier: False when the reader stopped short (a page limit)
+    :ivar pages_read: pages read, for a paged carrier
+    :ivar pages_total: the carrier's pages, for a paged carrier
     """
 
     text: str
     title: str | None = None
     published_at: datetime | None = None
     notes: tuple[str, ...] = ()
+    _: KW_ONLY
+    whole: bool
+    pages_read: int | None = None
+    pages_total: int | None = None
+
+    def __post_init__(self) -> None:
+        """Refuse an answer whose coverage contradicts itself, where the reader makes it.
+
+        Checked by :class:`~threetears.search.contracts.TextCoverage`'s own rules, so the reader's answer and the
+        record it becomes are held to one rule, not two copies of it.
+
+        :raises ValueError: when the page counts and ``whole`` disagree (whole, with fewer pages read than the carrier
+            has; one count without the other; more pages read than it has)
+        """
+        try:
+            TextCoverage(
+                characters=len(self.text), whole=self.whole, pages_read=self.pages_read, pages_total=self.pages_total
+            )
+        except ValidationError as exc:
+            detail = "; ".join(str(error.get("ctx", {}).get("error", error["msg"])) for error in exc.errors())
+            raise _ContradictoryCoverage(detail) from exc
+
+
+class _ContradictoryCoverage(ValueError):
+    """A :class:`CarrierText` whose coverage contradicts itself: the reader's defect, failing its own carrier only."""
 
 
 class CarrierUnreadable(Exception):
@@ -370,18 +422,29 @@ class CarrierReader:
     """A reader for a carrier the web path does not read itself -- a PDF, say.
 
     The caller owns the library that reads it; this package owns the fetch,
-    robots, the caps and the record.
+    robots, the caps and the record. The reader names itself (:attr:`converter`),
+    so the record of every text it makes says what made it.
 
     :ivar kind: what the carrier is called in a sentence ("PDF")
     :ivar media_types: the declared media types it reads, as prefixes
     :ivar max_bytes: the most of one such carrier the fetch reads
+    :ivar converter: the reader's name, version and every setting that changes its output; a version is required
     :ivar read: the reader itself; raises :class:`CarrierUnreadable` when it cannot
     """
 
     kind: str
     media_types: tuple[str, ...]
     max_bytes: int
+    converter: Converter
     read: Callable[[bytes], Awaitable[CarrierText]] = field(compare=False)
+
+    def __post_init__(self) -> None:
+        """Refuse a reader that does not say which version of it made the text.
+
+        :raises ValueError: when :attr:`converter` names no version
+        """
+        if self.converter.version is None:
+            raise ValueError(f"the {self.kind} reader's converter {self.converter.name!r} must name its version")
 
     def reads(self, media_type: str | None) -> bool:
         """Whether this reader takes a carrier declared as ``media_type``."""
@@ -399,7 +462,11 @@ class _Read:
     charset: str | None
     notes: tuple[str, ...]
     method: str
+    #: the record of the carrier this text came from
+    record: FetchRecord
     frame: str | None = None
+    #: records of carriers received before this one whose text was not kept: the thin page a frame was read for
+    earlier: tuple[FetchRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +478,91 @@ class _Unread:
     next_step: str | None = None
     #: the response, when one came back -- a page that turned out thin still has a body
     response: TransportResponse | None = None
+    #: the record of every carrier whose response arrived, in order; empty when none did
+    records: tuple[FetchRecord, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Arrival:
+    """A carrier's response, the moment it arrived, and how it was asked for: what every record of it starts from."""
+
+    response: TransportResponse
+    url: str
+    acquisition: Literal["served", "rendered"]
+    at: datetime
+    reached_by: ReachedBy
+    reached_from: str | None
+
+    def record(
+        self,
+        *,
+        converter: Converter | None = None,
+        decoding: Decoding | None = None,
+        coverage: TextCoverage | None = None,
+        reason: str | None = None,
+    ) -> FetchRecord:
+        """The record of this carrier: its body's facts, and what (if anything) made text of it.
+
+        :param converter: what turned the bytes into text, when something did
+        :ptype converter: Converter | None
+        :param decoding: the charset the text was decoded with, when the converter decodes by charset
+        :ptype decoding: Decoding | None
+        :param coverage: how much of the carrier the text covers, when text was made
+        :ptype coverage: TextCoverage | None
+        :param reason: why the bytes made no text that is kept, when they did not
+        :ptype reason: str | None
+        :return: the record
+        :rtype: FetchRecord
+        """
+        response = self.response
+        # the body facts are of a decoded body: none when the transport could not decode one
+        decoded = response.content_undecodable is None
+        body = response.body
+        # the received facts are the transport's, never re-derived here, and only for bytes that crossed the wire
+        wire = self.acquisition == "served"
+        return FetchRecord(
+            url=self.url,
+            reached_by=self.reached_by,
+            reached_from=self.reached_from,
+            acquisition=self.acquisition,
+            fetched_at=self.at,
+            status_code=self.response.status_code,
+            final_url=self.response.final_url or self.url,
+            media_type=_declared_type(self.response),
+            body_sha256=sha256_hex(body) if decoded else None,
+            body_length=len(body) if decoded else None,
+            body_complete=response.body_complete if decoded else None,
+            received_sha1_base32=response.received_sha1_base32 if wire else None,
+            received_length=response.received_length if wire else None,
+            content_encoding=response.content_encoding if wire else None,
+            converter=converter,
+            decoding=decoding,
+            coverage=coverage,
+            reason=reason,
+        )
+
+    def coverage(
+        self, text: str, *, read_all: bool, pages_read: int | None = None, pages_total: int | None = None
+    ) -> TextCoverage:
+        """How much of this carrier ``text`` covers: whole only when the converter read all of a body that was whole.
+
+        :param text: the text made
+        :ptype text: str
+        :param read_all: whether the converter read all of what it was given
+        :ptype read_all: bool
+        :param pages_read: pages read, for a paged carrier
+        :ptype pages_read: int | None
+        :param pages_total: the carrier's pages, for a paged carrier
+        :ptype pages_total: int | None
+        :return: the coverage
+        :rtype: TextCoverage
+        """
+        return TextCoverage(
+            characters=len(text),
+            whole=read_all and self.response.body_complete,
+            pages_read=pages_read,
+            pages_total=pages_total,
+        )
 
 
 async def extract(
@@ -483,7 +635,9 @@ async def extract(
         "try again", with a reason of its own (module docstring)
     :ptype workers: PageWorkers | None
     :return: the candidate with content, fidelity and extraction facets recorded; on a
-        per-candidate failure, the candidate with its status, reason and next step and no content
+        per-candidate failure, the candidate with its status, reason and next step and no new
+        content. Either way :attr:`Candidate.fetches` holds a record of every carrier whose
+        response arrived, and new content carries its own as :attr:`ContentSlot.fetch`
     :rtype: Candidate
     :raises threetears.search.contracts.errors.LocalCapExceeded: when the ``[extract]`` extra is
         not installed
@@ -495,7 +649,11 @@ async def extract(
     if candidate.content is not None and not conditional:
         return candidate
 
-    url = _carrier_url(candidate)
+    # A held text's validators belong to the carrier it came from: text a thin page's frame (or its
+    # citation_pdf_url) supplied is revalidated at that carrier, never with its ETag sent to the page.
+    held = candidate.content.fetch if conditional and candidate.content is not None else None
+    followed = held is not None and held.reached_by != "address"
+    url = held.url if held is not None and followed else _carrier_url(candidate)
     if url is None:
         return _marked(candidate, EXTRACTION_STATUS_FAILED, "it has no address to fetch")
 
@@ -521,22 +679,48 @@ async def extract(
         readers=readers,
         timeout_seconds=timeout_seconds,
         headers=conditional or None,
+        reused=held,
         source=source,
+        reached_by=held.reached_by if held is not None and followed else "address",
+        reached_from=held.reached_from if held is not None and followed else None,
     )
 
-    if isinstance(read, _Unread) and read.response is not None and conditional:
-        if read.response.status_code == _STATUS_NOT_MODIFIED:
-            return candidate.model_copy(
-                update={
-                    "content": candidate.content.model_copy(update={"origin": "revalidated"})
-                    if candidate.content is not None
-                    else None,
-                    "facets": {**candidate.facets, EXTRACTION_STATUS_FACET: EXTRACTION_STATUS_UNCHANGED},
-                }
-            )
+    # The followed carrier answered neither 304 nor with text (moved, dropped, a stub): the page may now point at
+    # another frame, or hold the article itself, so it is read afresh, as a first read is, with no validators.
+    attempted: tuple[FetchRecord, ...] = ()
+    if followed and isinstance(read, _Unread) and read.status != EXTRACTION_STATUS_UNCHANGED:
+        attempted, followed = read.records, False
+        url = _carrier_url(candidate)
+        if url is None:
+            return _marked(candidate, read.status, read.reason, read.next_step, fetches=attempted)
+        refusal = await rules.permission(url, robots_notes)
+        if refusal is not None:
+            return _marked(candidate, refusal.status, refusal.reason, refusal.next_step, fetches=attempted)
+        read = await _read_carrier(
+            url,
+            transport=transport,
+            heavy_fetcher=heavy_fetcher,
+            workers=workers,
+            max_bytes=max_bytes,
+            readers=readers,
+            timeout_seconds=timeout_seconds,
+            source=source,
+        )
 
-    # text read as written, and a page's source, are never followed: only an extracted article is thin
-    if thin_page_chars is not None and heavy_fetcher is None:
+    if isinstance(read, _Unread) and read.status == EXTRACTION_STATUS_UNCHANGED and candidate.content is not None:
+        revalidation = read.records[-1]
+        return candidate.model_copy(
+            update={
+                "content": candidate.content.model_copy(update={"origin": "revalidated", "fetch": revalidation}),
+                "facets": {**candidate.facets, EXTRACTION_STATUS_FACET: EXTRACTION_STATUS_UNCHANGED},
+                "fetches": read.records,
+            }
+        )
+
+    # text read as written, and a page's source, are never followed: only an extracted article is thin;
+    # nor is a followed carrier read again at its own address (one that no longer answers sent the read
+    # back to the page, above)
+    if thin_page_chars is not None and heavy_fetcher is None and not followed:
         read = await _follow_a_thin_page(
             read,
             page_url=url,
@@ -556,7 +740,9 @@ async def extract(
         kept: dict[str, JsonValue] = {}
         if isinstance(read, _UnreadWithText) and read.thin_text:
             kept[EXTRACTION_THIN_TEXT_FACET] = read.thin_text
-        return _marked(candidate, read.status, read.reason, read.next_step, kept=kept)
+        return _marked(
+            candidate, read.status, read.reason, read.next_step, kept=kept, fetches=(*attempted, *read.records)
+        )
 
     final_url = read.response.final_url or url
     facets: dict[str, JsonValue] = {
@@ -578,9 +764,11 @@ async def extract(
             size_bytes=len(read.response.body),
             etag=_validator_header(read.response, "etag"),
             last_modified=_validator_header(read.response, "last-modified"),
+            fetch=read.record,
         ),
         "fidelity_achieved": FIDELITY_CONTENT,
         "facets": facets,
+        "fetches": (*attempted, *read.earlier, read.record),
     }
     if read.title and not candidate.title:
         update["title"] = read.title
@@ -720,9 +908,15 @@ async def _read_carrier(
     readers: Sequence[CarrierReader],
     timeout_seconds: float | None,
     headers: Mapping[str, str] | None = None,
+    reused: FetchRecord | None = None,
     source: bool = False,
+    reached_by: ReachedBy = "address",
+    reached_from: str | None = None,
 ) -> _Read | _Unread:
     """Fetch one carrier and read it: a page through the extractor, text as written, anything else through its reader.
+
+    Every response that arrives leaves a record (:class:`~threetears.search.contracts.FetchRecord`), made at the
+    moment its facts are known: the body's when it arrives, the converter's when it returns.
 
     :param url: the carrier's address
     :ptype url: str
@@ -740,8 +934,14 @@ async def _read_carrier(
     :ptype timeout_seconds: float | None
     :param headers: conditional validators, or None
     :ptype headers: Mapping[str, str] | None
+    :param reused: the record of the fetch whose text a 304 would let the caller keep, when it holds one
+    :ptype reused: FetchRecord | None
     :param source: hand a page back as its markup rather than its article
     :ptype source: bool
+    :param reached_by: how this carrier came to be fetched
+    :ptype reached_by: ReachedBy
+    :param reached_from: for a followed carrier, the URL that answered for the page that pointed here
+    :ptype reached_from: str | None
     :return: what was read, or why nothing was
     :rtype: _Read | _Unread
     """
@@ -770,65 +970,87 @@ async def _read_carrier(
             f"the address could not be reached ({exc.message})",
             "check the address, or try again later",
         )
+    arrival = _Arrival(
+        response=response,
+        url=url,
+        acquisition="rendered" if heavy_fetcher is not None else "served",
+        at=datetime.now(UTC),
+        reached_by=reached_by,
+        reached_from=reached_from,
+    )
 
     if headers and response.status_code == _STATUS_NOT_MODIFIED:
-        return _Unread(EXTRACTION_STATUS_UNCHANGED, "", response=response)
+        return _Unread(
+            EXTRACTION_STATUS_UNCHANGED, "", response=response, records=(_revalidation(arrival, reused=reused),)
+        )
     if not 200 <= response.status_code < 300:
         reason, next_step = _status_reason(response)
-        return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response)
+        return _Unread(
+            EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=(arrival.record(reason=reason),)
+        )
+    if response.content_undecodable is not None:
+        return _undecodable(arrival)
 
     declared = _declared_type(response)
     reader = next((each for each in readers if each.reads(declared)), None)
     if reader is not None:
-        return await _read_with(reader, response)
+        return await _read_with(reader, arrival)
 
     if len(response.body) > max_bytes:
+        reason = f"the page is {_size(len(response.body))}, past the {_size(max_bytes)} a page may be"
         return _Unread(
             EXTRACTION_STATUS_REFUSED,
-            f"the page is {_size(len(response.body))}, past the {_size(max_bytes)} a page may be",
+            reason,
             "find a shorter copy of it, or the same facts elsewhere",
+            response=response,
+            records=(arrival.record(reason=reason),),
         )
     content_type = response.headers.get("content-type", "")
     is_page = media_type_accepted(declared, HTML_CONTENT_TYPES)
     if (source and is_page) or (not is_page and media_type_accepted(declared, _TEXT_CONTENT_TYPES)):
+        as_json = media_type_accepted(declared, ("application/json", "application/*+json"))
         try:
-            written, charset, unparsed = await _cpu(
-                workers,
-                page_written,
-                response.body,
-                content_type,
-                media_type_accepted(declared, ("application/json", "application/*+json")),
+            written, charset, charset_source, unparsed = await _cpu(
+                workers, page_written, response.body, content_type, as_json
             )
         except BrokenProcessPool as exc:
-            return _reader_died(exc, response)
+            return _reader_died(exc, arrival)
         return _as_written(
             written,
             unparsed_json=unparsed,
-            response=response,
-            charset=charset,
+            arrival=arrival,
+            converter=Converter(
+                name=_PAGE_WRITTEN, version=SEARCH_VERSION, settings={"json_indent": JSON_INDENT} if as_json else {}
+            ),
+            decoding=Decoding(charset=charset, source=charset_source),
             declared=declared,
             source=source and is_page,
             rendered=heavy_fetcher is not None,
         )
     try:
-        text, charset, title, day, unread_facts, absorbed, read_in = await _cpu(
+        text, charset, charset_source, title, day, unread_facts, absorbed, read_in = await _cpu(
             workers, page_article, response.body, content_type, response.final_url or url
         )
     except BrokenProcessPool as exc:
-        return _reader_died(exc, response)
+        return _reader_died(exc, arrival)
     _record_from_elsewhere(absorbed, read_in)
+    converter = Converter(name=_METHOD_TRAFILATURA, version=TRAFILATURA_VERSION, settings=dict(ARTICLE_OPTIONS))
+    decoding = Decoding(charset=charset, source=charset_source)
     published_at: datetime | None = None if day is None else datetime.fromisoformat(day)
     notes: tuple[str, ...] = ()
     if unread_facts is not None:
         # the failure's type name, never its message: a message can quote the page, and this sentence reaches the reader
         notes = (f"The page's own title and date could not be read ({unread_facts}); it was read without them.",)
     method = _METHOD_HEAVY if heavy_fetcher is not None else _METHOD_TRAFILATURA
+    coverage = arrival.coverage(text, read_all=True)
     if not text:
+        reason = "the page has no readable text"
         return _Unread(
             EXTRACTION_STATUS_FAILED,
-            "the page has no readable text",
+            reason,
             "it may be built by JavaScript, which the fetch does not run; find the same facts elsewhere",
             response=response,
+            records=(arrival.record(converter=converter, decoding=decoding, coverage=coverage, reason=reason),),
         )
     return _Read(
         text=text,
@@ -838,6 +1060,7 @@ async def _read_carrier(
         charset=charset,
         notes=notes,
         method=method,
+        record=arrival.record(converter=converter, decoding=decoding, coverage=coverage),
     )
 
 
@@ -893,26 +1116,97 @@ def _rebuilt(module: str, name: str, message: str) -> Exception:
     return RuntimeError(f"{module}.{name}: {message}")
 
 
-def _reader_died(exc: BrokenProcessPool, response: TransportResponse) -> _Unread:
+def _revalidation(arrival: _Arrival, *, reused: FetchRecord | None) -> FetchRecord:
+    """The record of a 304: its own time, status and URL, and the reused fetch's facts carried forward.
+
+    :param arrival: the 304 as it arrived
+    :ptype arrival: _Arrival
+    :param reused: the record of the fetch whose text is kept, when the caller held one; without it, nothing is
+        carried forward and nothing is invented
+    :ptype reused: FetchRecord | None
+    :return: the revalidation's record
+    :rtype: FetchRecord
+    """
+    carried: dict[str, object] = {}
+    if reused is not None:
+        carried = {
+            "fetched_at": reused.fetched_at,
+            "reused_acquisition": reused.reused_acquisition
+            if reused.acquisition == "revalidated"
+            else reused.acquisition,
+            "media_type": reused.media_type,
+            "body_sha256": reused.body_sha256,
+            "body_length": reused.body_length,
+            "body_complete": reused.body_complete,
+            "received_sha1_base32": reused.received_sha1_base32,
+            "received_length": reused.received_length,
+            "content_encoding": reused.content_encoding,
+            "converter": reused.converter,
+            "decoding": reused.decoding,
+            "coverage": reused.coverage,
+        }
+    return FetchRecord.model_validate(
+        {
+            "url": arrival.url,
+            "reached_by": arrival.reached_by,
+            "reached_from": arrival.reached_from,
+            "acquisition": "revalidated",
+            "fetched_at": None,
+            "revalidated_at": arrival.at,
+            "status_code": arrival.response.status_code,
+            "final_url": arrival.response.final_url or arrival.url,
+            **carried,
+        }
+    )
+
+
+def _undecodable(arrival: _Arrival) -> _Unread:
+    """The record for bytes the transport could not content-decode: what was received, and why, with no body.
+
+    :param arrival: the carrier as it arrived
+    :ptype arrival: _Arrival
+    :return: the failure, with the received facts when the transport stated them
+    :rtype: _Unread
+    """
+    response = arrival.response
+    reason = f"the page's bytes could not be decoded: {response.content_undecodable}"
+    next_step = "try again later, or find the same facts elsewhere"
+    if response.received_sha1_base32 is None:
+        # a transport that names an undecodable body owes what it received; one that does not leaves no fact to keep
+        reason = f"{reason} (the transport did not say what it received)"
+        return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response)
+    return _Unread(
+        EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=(arrival.record(reason=reason),)
+    )
+
+
+def _reader_died(exc: BrokenProcessPool, arrival: _Arrival) -> _Unread:
     """The record for a carrier whose worker process died reading it: failed, "try again" (the pool is replaced).
 
     :param exc: the pool's error
     :ptype exc: BrokenProcessPool
-    :param response: the fetched carrier
-    :ptype response: TransportResponse
+    :param arrival: the fetched carrier
+    :ptype arrival: _Arrival
     :return: the failure
     :rtype: _Unread
     """
     contain(exc, log=_logger, what="a fetched page's reading process died; the read is recorded failed")
-    return _Unread(EXTRACTION_STATUS_FAILED, _READER_DIED_REASON, _READER_DIED_NEXT_STEP, response=response)
+    return _Unread(
+        EXTRACTION_STATUS_FAILED,
+        _READER_DIED_REASON,
+        _READER_DIED_NEXT_STEP,
+        response=arrival.response,
+        records=(arrival.record(reason=_READER_DIED_REASON),),
+    )
 
 
 def _as_written(
     text: str,
     *,
     unparsed_json: bool,
-    response: TransportResponse,
-    charset: str,
+    arrival: _Arrival,
+    converter: Converter,
+    decoding: Decoding,
     declared: str | None,
     source: bool,
     rendered: bool,
@@ -926,10 +1220,12 @@ def _as_written(
     :ptype text: str
     :param unparsed_json: whether it says it is JSON but does not parse
     :ptype unparsed_json: bool
-    :param response: the fetched carrier
-    :ptype response: TransportResponse
-    :param charset: the character set it was decoded with
-    :ptype charset: str
+    :param arrival: the fetched carrier
+    :ptype arrival: _Arrival
+    :param converter: the converter that made the text, with its settings
+    :ptype converter: Converter
+    :param decoding: the charset it was decoded with, and where that came from
+    :ptype decoding: Decoding
     :param declared: its declared media type
     :ptype declared: str | None
     :param source: whether a page's markup was asked for in place of its article
@@ -944,51 +1240,83 @@ def _as_written(
         notes = ("It says it is JSON but does not parse as JSON; it is shown as sent.",)
     if source:
         notes = (*notes, _SOURCE_RENDERED_NOTE if rendered else _SOURCE_FETCHED_NOTE)
+    coverage = arrival.coverage(text, read_all=True)
     if not text.strip():
+        reason = f"the address answered with nothing ({declared or 'no content type'}, empty)"
         return _Unread(
             EXTRACTION_STATUS_FAILED,
-            f"the address answered with nothing ({declared or 'no content type'}, empty)",
+            reason,
             "check the address",
-            response=response,
+            response=arrival.response,
+            records=(arrival.record(converter=converter, decoding=decoding, coverage=coverage, reason=reason),),
         )
     return _Read(
         text=text,
-        response=response,
+        response=arrival.response,
         title=None,
         published_at=None,
-        charset=charset,
+        charset=decoding.charset,
         notes=notes,
         method=EXTRACTION_METHOD_SOURCE if source else EXTRACTION_METHOD_TEXT,
+        record=arrival.record(converter=converter, decoding=decoding, coverage=coverage),
     )
 
 
-async def _read_with(reader: CarrierReader, response: TransportResponse) -> _Read | _Unread:
+async def _read_with(reader: CarrierReader, arrival: _Arrival) -> _Read | _Unread:
     """A carrier read by the caller's reader, inside the reader's own cap.
 
     :param reader: the reader whose media types the carrier declared
     :ptype reader: CarrierReader
-    :param response: the fetched carrier
-    :ptype response: TransportResponse
+    :param arrival: the fetched carrier
+    :ptype arrival: _Arrival
     :return: what was read, or why nothing was
     :rtype: _Read | _Unread
     """
+    response = arrival.response
     if len(response.body) > reader.max_bytes:
+        reason = (
+            f"the {reader.kind} is {_size(len(response.body))}, past the {_size(reader.max_bytes)} "
+            f"a {reader.kind} may be"
+        )
         return _Unread(
             EXTRACTION_STATUS_REFUSED,
-            f"the {reader.kind} is {_size(len(response.body))}, past the {_size(reader.max_bytes)} "
-            f"a {reader.kind} may be",
+            reason,
             f"find a smaller copy of the {reader.kind}, or the same facts on a page",
+            response=response,
+            records=(arrival.record(reason=reason),),
         )
     try:
         read = await reader.read(response.body)
     except CarrierUnreadable as exc:
         status = EXTRACTION_STATUS_REFUSED if exc.refused else EXTRACTION_STATUS_FAILED
-        return _Unread(status, exc.reason, exc.next_step)
-    if not read.text.strip():
+        return _Unread(
+            status, exc.reason, exc.next_step, response=response, records=(arrival.record(reason=exc.reason),)
+        )
+    except _ContradictoryCoverage as exc:
+        # the reader's own defect: its carrier fails, said in the record and the log, and every other carrier reads
+        reason = (
+            f"the {reader.kind} reader ({reader.converter.name} {reader.converter.version}) answered with coverage "
+            f"that contradicts itself: {exc}"
+        )
+        _logger.warning("a carrier reader's answer was refused: %s", reason)
         return _Unread(
             EXTRACTION_STATUS_FAILED,
-            f"the {reader.kind} has no readable text",
+            reason,
+            "the reader needs fixing; find the same facts elsewhere",
+            response=response,
+            records=(arrival.record(reason=reason),),
+        )
+    coverage = arrival.coverage(
+        read.text, read_all=read.whole, pages_read=read.pages_read, pages_total=read.pages_total
+    )
+    if not read.text.strip():
+        reason = f"the {reader.kind} has no readable text"
+        return _Unread(
+            EXTRACTION_STATUS_FAILED,
+            reason,
             "it may be scanned images, which are not read; find the same facts elsewhere",
+            response=response,
+            records=(arrival.record(converter=reader.converter, coverage=coverage, reason=reason),),
         )
     return _Read(
         text=read.text,
@@ -998,6 +1326,7 @@ async def _read_with(reader: CarrierReader, response: TransportResponse) -> _Rea
         charset=None,
         notes=read.notes,
         method=reader.kind.lower(),
+        record=arrival.record(converter=reader.converter, coverage=coverage),
     )
 
 
@@ -1325,12 +1654,12 @@ async def _follow_a_thin_page(
     if isinstance(read, _Read):
         if read.method not in (_METHOD_TRAFILATURA,) or len(read.text) >= thin_page_chars:
             return read
-        response, thin_text = read.response, read.text
+        response, thin_text, page_record = read.response, read.text, read.record
     else:
         no_text = read.status == EXTRACTION_STATUS_FAILED and read.reason == "the page has no readable text"
         if read.response is None or not no_text:
             return read
-        response, thin_text = read.response, ""
+        response, thin_text, page_record = read.response, "", read.records[-1]
 
     page = response.final_url or page_url
     try:
@@ -1342,14 +1671,14 @@ async def _follow_a_thin_page(
         unparsed = "its frames could not be looked for (the process reading them stopped)"
         if isinstance(read, _Read):
             return replace(read, notes=(*read.notes, f"The page is thin, and {unparsed}; this may be only its menu."))
-        return replace(read, reason=f"{read.reason}, and {unparsed}")
+        return _with_reason(read, f"{read.reason}, and {unparsed}")
     except POINTER_UNREADABLE as exc:  # the page's own read stands, and says its frames were not looked for
         contain(exc, log=_logger, what="a thin page's frames and pointers could not be parsed")
         # the exception's type, not its message: a message can quote the page
         unparsed = f"its frames could not be looked for (the HTML parser raised {type(exc).__name__})"
         if isinstance(read, _Read):
             return replace(read, notes=(*read.notes, f"The page is thin, and {unparsed}; this may be only its menu."))
-        return replace(read, reason=f"{read.reason}, and {unparsed}")
+        return _with_reason(read, f"{read.reason}, and {unparsed}")
     if pointed is None:
         return read
     # The address comes from the page's own markup, so it is made a plain URL before a sentence
@@ -1358,13 +1687,18 @@ async def _follow_a_thin_page(
     if target is None:
         return read
 
-    def menu_only(why: str) -> _Unread:
+    # the page's text is not kept from here on, whatever becomes of the frame: its record says so
+    menu = f"only the page's menu was readable; the article is at {target}"
+    page_record = page_record.model_copy(update={"reason": menu})
+
+    def menu_only(why: str, *, followed: tuple[FetchRecord, ...] = ()) -> _Unread:
         return _UnreadWithText(
-            EXTRACTION_STATUS_FAILED,
-            f"only the page's menu was readable; the article is at {target}",
-            f"{why}; fetch {target} directly, or find the same facts elsewhere",
-            response,
-            thin_text,
+            status=EXTRACTION_STATUS_FAILED,
+            reason=menu,
+            next_step=f"{why}; fetch {target} directly, or find the same facts elsewhere",
+            response=response,
+            records=(page_record, *followed),
+            thin_text=thin_text,
         )
 
     if frames > 1 and not outright:
@@ -1372,11 +1706,7 @@ async def _follow_a_thin_page(
     if not same_site(page, target):
         return menu_only("it is on another site, and a frame is followed only on the page's own site")
     used = len(response.body)
-    frame_readers = [
-        CarrierReader(kind=r.kind, media_types=r.media_types, max_bytes=r.max_bytes - used, read=r.read)
-        for r in readers
-        if r.max_bytes - used > 0
-    ]
+    frame_readers = [replace(r, max_bytes=r.max_bytes - used) for r in readers if r.max_bytes - used > 0]
     if max_bytes - used <= 0 and not frame_readers:
         return menu_only("the page used the whole size limit")
     left_seconds = budget.left()
@@ -1393,11 +1723,14 @@ async def _follow_a_thin_page(
         max_bytes=max(max_bytes - used, 1),
         readers=frame_readers,
         timeout_seconds=budget.left(),
+        reached_by="citation_pdf_url" if outright else "frame",
+        reached_from=page,
     )
     if isinstance(framed, _Unread):
-        return menu_only(framed.reason)
+        return menu_only(framed.reason, followed=framed.records)
     if len(framed.text) <= len(thin_text):
-        return menu_only("it held no more text than the page")
+        held_less = "it held no more text than the page"
+        return menu_only(held_less, followed=(framed.record.model_copy(update={"reason": held_less}),))
     return _Read(
         text=framed.text,
         response=framed.response,
@@ -1410,8 +1743,26 @@ async def _follow_a_thin_page(
             f"from {framed.response.final_url or target}.",
         ),
         method=framed.method,
+        record=framed.record,
         frame=target,
+        earlier=(page_record, *framed.earlier),
     )
+
+
+def _with_reason(read: _Unread, reason: str) -> _Unread:
+    """The same unread carrier, its reason and its record's reason both now ``reason``.
+
+    :param read: the carrier that was not read
+    :ptype read: _Unread
+    :param reason: why, as it now reads
+    :ptype reason: str
+    :return: the carrier with the one reason in both places
+    :rtype: _Unread
+    """
+    records = read.records
+    if records:
+        records = (*records[:-1], records[-1].model_copy(update={"reason": reason}))
+    return replace(read, reason=reason, records=records)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1428,8 +1779,11 @@ def _marked(
     next_step: str | None = None,
     *,
     kept: Mapping[str, JsonValue] | None = None,
+    fetches: tuple[FetchRecord, ...] = (),
 ) -> Candidate:
-    """The candidate with its extraction status, the reason and the next step recorded, and no content.
+    """The candidate with its extraction status, the reason and the next step recorded, and no new content.
+
+    A content the candidate already held stays, with its own record; :attr:`Candidate.fetches` becomes this read's.
 
     :param candidate: the candidate whose extraction did not produce text
     :ptype candidate: Candidate
@@ -1441,7 +1795,9 @@ def _marked(
     :ptype next_step: str | None
     :param kept: further facets to record, such as the text a thin page held
     :ptype kept: Mapping[str, JsonValue] | None
-    :return: a copy carrying the status, reason and next-step facets
+    :param fetches: the record of every carrier this read received a response from; empty when none answered
+    :ptype fetches: tuple[FetchRecord, ...]
+    :return: a copy carrying the status, reason and next-step facets, and this read's records
     :rtype: Candidate
     """
     facets: dict[str, JsonValue] = {
@@ -1452,4 +1808,4 @@ def _marked(
     if next_step:
         facets[EXTRACTION_NEXT_STEP_FACET] = next_step
     facets.update(kept or {})
-    return candidate.model_copy(update={"facets": facets})
+    return candidate.model_copy(update={"facets": facets, "fetches": fetches})

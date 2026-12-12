@@ -15,12 +15,13 @@ An empty ``candidates`` tuple is a *success* (SR-J2).
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import AwareDatetime, Field, JsonValue
+from pydantic import AwareDatetime, Field, JsonValue, model_validator
 
 from threetears.search.contracts._base import ContractModel
 from threetears.search.contracts.criteria import CriterionDisposition
+from threetears.search.contracts.fetch_record import Acquisition, FetchRecord
 from threetears.search.contracts.provenance import Provenance
 from threetears.search.contracts.scores import ScoreEntry
 from threetears.search.contracts.spend import Spend
@@ -69,7 +70,8 @@ class ContentSlot(ContractModel):
     origin: Literal["provider-response", "later-fetch", "revalidated"]
     #: MIME type of the source the text was extracted from, when known.
     mime_type: str | None = None
-    #: size of the fetched source in bytes, when a fetch happened.
+    #: size of the fetched source in bytes, when a fetch happened: the same bytes
+    #: :attr:`FetchRecord.body_length` counts, after content decoding.
     size_bytes: int | None = None
     #: the ``ETag`` the content arrived with, when upstream gave one, to be
     #: echoed back in ``If-None-Match`` on a later conditional read (D30 /
@@ -85,6 +87,33 @@ class ContentSlot(ContractModel):
     #: they only return it. This is the one place a date stays a string, and
     #: the reason is that it is not being read as a date.
     last_modified: str | None = None
+    #: the record of the carrier this text was made from (#1469): what arrived, how it was got, and what turned it
+    #: into this text. It travels with the text, so whoever keeps the text keeps its source. None when whoever made
+    #: the slot recorded none (a caller holding only its validators, a host's own slot).
+    fetch: FetchRecord | None = None
+
+    @model_validator(mode="after")
+    def _origin_agrees_with_the_fetch(self) -> Self:
+        """``origin`` and the record's acquisition answer one question, so they must give one answer.
+
+        :return: this slot
+        :rtype: Self
+        :raises ValueError: when the record says the text was got some other way than ``origin`` does
+        """
+        if self.fetch is not None and _ORIGIN_OF[self.fetch.acquisition] != self.origin:
+            raise ValueError(
+                f"origin {self.origin!r} contradicts its fetch record's acquisition {self.fetch.acquisition!r}"
+            )
+        return self
+
+
+#: the :attr:`ContentSlot.origin` each :attr:`FetchRecord.acquisition` means.
+_ORIGIN_OF: dict[Acquisition, str] = {
+    "served": "later-fetch",
+    "rendered": "later-fetch",
+    "provider-supplied": "provider-response",
+    "revalidated": "revalidated",
+}
 
 
 class Candidate(ContractModel):
@@ -125,6 +154,12 @@ class Candidate(ContractModel):
     #: pixel dimensions, rights status, ...). Unrecognised facets are
     #: ignorable by contract (SR-C2); never a closed carrier union.
     facets: dict[str, JsonValue] = Field(default_factory=dict)
+    #: a record of every carrier whose response the latest read of this candidate received, in the order received:
+    #: its page, then a frame or ``citation_pdf_url`` the page pointed at (#1469). A carrier whose bytes made no text
+    #: is here too, with the reason. The record whose text is the content is also :attr:`ContentSlot.fetch`; a read
+    #: that failed leaves an earlier content, with its own record, in place. Empty when nothing was received: no read
+    #: yet, or none that got a response.
+    fetches: tuple[FetchRecord, ...] = ()
 
 
 class CandidateSet(ContractModel):

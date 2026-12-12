@@ -31,6 +31,7 @@ from threetears.search.contracts import (
     Spend,
     TransportResponse,
     media_type_accepted,
+    sha1_base32,
 )
 
 __all__ = ["RecordedFetchTransport", "RecordedPage"]
@@ -157,6 +158,9 @@ class RecordedFetchTransport(FetchTransport):  # parity-with: threetears.search.
         response_headers = {key.lower(): value for key, value in page.headers.items()}
         if page.content_type is not None:
             response_headers["content-type"] = page.content_type
+        # A recording holds the decoded body. With no content coding that body is the bytes received, so the received
+        # facts are stated; a page recorded with a coding kept no wire bytes, so they are not: the seam's None.
+        identity = "content-encoding" not in response_headers
         return TransportResponse(
             status_code=page.status_code,
             body=page.body,
@@ -164,4 +168,7 @@ class RecordedFetchTransport(FetchTransport):  # parity-with: threetears.search.
             egress=self._egress_name,
             elapsed_seconds=0.01,
             headers=response_headers,
+            received_sha1_base32=sha1_base32(page.body) if identity else None,
+            received_length=len(page.body) if identity else None,
+            content_encoding=() if identity else None,
         )
