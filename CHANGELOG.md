@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a reader's place that a reset took away reads from the reset instead of failing at every move
+
+**Fixed** (cobalt dev replay 16, 2026-12-12: 48 cuts of two sets held back from 12:44Z on, their readers served the
+files from before the night's reset). A reader past a list's end numbers the log's records on from the list's last
+place: 90 records of `lsf_projections` after the writer's reach 712000, so the cuts stood at 712148, place 338. The
+reset at 713413 rolled those records up before the writer listed them, so the list went on 711906 at 248, the reset at
+249, and place 338 is one the list never holds. Every read refused it with `DeltaListMismatchError`: first "past the
+list's reach 713438 at position 249", then, once the list passed 256, "position 256 is the record at 713833". Now,
+where a read refuses a place so, `delta_list._read_list_job` finds the list's own place of the reader's token by name
+(the halving, about `log2(blocks)` blocks, only on that refusing path). When the list's first entry past the token is
+a reset, it reads the range from there. The range begins with the reset, so a cut takes the reset path
+(`Wrote.RESET`): it is written whole once, as every other cut of that reset was, and its full stands on the list's
+places. Anything else the list disagrees with still refuses, as before. **Consumers:** nothing; a cut held on this
+error is written whole at its next try.
+
 ### core: a restart over a reset's owed clear the full already holds recovers instead of failing for good
 
 **Fixed** (cobalt dev 2026-12-12). After a hub reset, a cold start published lsf_projections' full AT the reset record
