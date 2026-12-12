@@ -463,7 +463,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 287 values a reader is handed
+## Shapes: 291 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -710,7 +710,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (18)
+### Other (20)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
@@ -720,6 +720,8 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.GradedClaim`: One claim a criterion listed in a cell's output, with its tags and what grading it found.
 - `schema.ReferenceKey`: The entities a case's answer is graded against, a required core and the others that also count, and the context entities a reply may state facts about that are never part of the answer.
 - `schema.Segment`: One piece of a candidate's text, in the order the host cut it: a unit with its index, or any other piece.
+- `schema.TextMap`: How an evidence document's text was made from its sources: the host's map from the text a candidate was shown onto the documents it was cut, excerpted or rendered from (`EvidenceDocument.source`).
+- `schema.TextMapPiece`: One piece of a text map: the stretch of the evidence document's text at `at`, and where it came from.
 - `kernel.Disposition`: What a person or a model decided about one arm of a campaign.
 - `kernel.NamedEntity`: One entity an output named: what it was called, and any fields that came with it (a host tool's pick).
 - `kernel.host.ClaimView`: What a claim reader is handed of one cell under one criterion: a frozen copy, never the stored grade or evidence, so nothing a reader does reaches what the engine stores, and the stored shapes may move under it.
@@ -731,7 +733,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.ScheduleOutcome`: One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
 - `ops.ScheduleTick`: What one tick did: each slot record it wrote or moved, and each schedule it suspended.
 
-### Constants (63)
+### Constants (65)
 
 - `__version__`: The installed distribution's version, as its metadata states it (`importlib.metadata`): the build a host records beside what it stores, since no stored document or analysis bundle carries it.
 - `PUBLIC_ROOTS`: The public roots, as absolute module names.
@@ -759,6 +761,8 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `schema.REFUSAL_KINDS`: The refusal kinds this build knows, one per public engine error class, in the order its readers list them.
 - `schema.REGENERABLE_SCHEMA_VERSION`: The version every regenerable document is written under, the cassette apart (`CASSETTE_SCHEMA_VERSION`), and the only one a read of one accepts.
 - `schema.RESERVED_DIM_IDS`: The reserved dim ids, which are deliberately NOT namespaced: they identify the two dual-score axes rather than a rubric dimension scored in some context, so there is no context to name. `require_namespaced_dim_name` exempts them — a judge service is built for these ids on every run.
+- `schema.TEXT_DECODERS`: The text decoders this build knows, in the order its readers list them.
+- `schema.TEXT_MAP_PIECES`: The most pieces one text map holds.
 - `schema.USAGE_ROLES`: The values of `UsageRole` this build knows, in the order its readers list them.
 - `kernel.CONFUSION_CELL_MEASURE`: The core measure a classification's confusion-matrix cell is reported under.
 - `kernel.EXTRACTED_SET_FAMILY`: The family a set grade's measures carry when a model step listed the entities: the numbers are code's, over names a judge read off prose, so they are a judge's in the sense that decides ranking (`graded_by`).
@@ -874,9 +878,9 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `bound` | 112 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 110 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 287 | a value someone is handed and reads |
+| `received` | 291 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 560 | |
+| all | 564 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

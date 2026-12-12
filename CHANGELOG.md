@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: the text map's names join the host contract (#1477)
+
+**Changed:** `threetears.evals.schema.TextMap`, `TextMapPiece`, `TEXT_DECODERS` (the decoders a span may name) and
+`TEXT_MAP_PIECES` (the cap on a map's pieces) are `host-contract`, no longer `provisional`: a host is the only builder
+of a map, so they move only with a `MIGRATIONS.toml` record naming their replacement.
+
+**Hosts:** nothing to change. A public-API gate that refuses provisional names in production now admits these.
+
 ### evals: an evidence document carries the host's text map onto its sources
 
 **Added:** an evidence document may carry `source`, the host's map from the text a candidate was shown onto the
