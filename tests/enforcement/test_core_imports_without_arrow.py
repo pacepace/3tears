@@ -60,6 +60,10 @@ _ARROW_MODULES: dict[str, str] = {
         "the fourth file-set stage: the moved keys and rows written as a cut's file; built on moved_keys and "
         "moved_rows, its segments Arrow tables"
     ),
+    "threetears.core.collections.cut_fulls": (
+        "a cut's full read from the copy's Arrow parts of its scope (pyarrow, NumPy), in a worker as shared Arrow; "
+        "file_sets imports it only where the arrow extra is installed, as it does arrow_keys"
+    ),
     "threetears.core.collections.cut_update_costs": (
         "a files update's cost meter: runs moved_keys' and shared_copy's Arrow jobs on its pool"
     ),

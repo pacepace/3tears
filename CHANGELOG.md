@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's full written from the copy's own parts (`FileSetWriter.write_cut_full`)
+
+**Added.** `FileSetWriter.write_cut_full(spec, version, copy, tables, *, scope, time_columns=(), group_column=None,
+produce=None, last_time=None, reached=None)`: the whole write of one cut of a file set (its true no-data cold start,
+or the rewrite after a reset's clear) in one call. A worker reads the cut's rows of each copy table from the copy's
+parts of `scope` (`cut_fulls.cut_full_rows_job`: a table split by the scope, as its version recorded its rule, maps
+that scope's parts and its parts of many alone; a table given no scope column ships whole) into a result slot, a
+table at a time; the caller's own tables are made for the distinct `group_column` values those rows name
+(`produce`); then `write_full` writes them all, the copy rows lent where the read left them. The data time is the
+rows' newest instant among `time_columns`, never before `last_time`. It answers `cut_fulls.CutFull`: the record, what
+the read mapped, read and held (`CutFullRead`), its cost, and the data time. What is written, the live chain's move
+and the record are `write_full`'s, unchanged: the full's bytes equal those `write_full` writes of the same rows. A
+call that fails before `write_full` lists nothing (the cut's old version stays live); the next call completes the
+version. Memory: the read's worker holds one table's rows of the cut at a time. Why: the reports owner's ruling of
+2026-12-11 ("3tears owns the whole full write of a file set"): the pod read a full's parts itself and kept a whole read
+and a write of its own.
+
+**Consumers (reports):** `pod/browser_files.py` `BrowserFiles._write` calls `write_cut_full` in place of
+`browser_changes_job` and its `_land` write (a follow-on order, once `browser_files.py` is free); `browser_changes_job`,
+`_full_rows`, `_read`'s full use and `_sliced` go.
+
 ### agent-tools: a run's shared outcome is written again when a figure it handed off is measured
 
 **Added.** `BackgroundOperation.republish(run_id)` and `SharedOutcome.republish(outcome)`: the replica that ran a run
