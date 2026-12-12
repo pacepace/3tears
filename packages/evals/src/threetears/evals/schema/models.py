@@ -31,7 +31,6 @@ import math
 from fractions import Fraction
 import re
 import uuid
-from contextvars import ContextVar
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -50,6 +49,7 @@ from pydantic import (
     StrictInt,
     StrictStr,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -60,6 +60,7 @@ from threetears.evals.schema.base import (
     CoreShapeModel,
     DurableDocumentModel,
     known_unless_newer_minor,
+    stored_read,
     EvalBaseModel,
     EvalDocumentModel,
     VerbatimJsonObject,
@@ -6283,10 +6284,6 @@ CLAIM_UNRESOLVED_FLOOR: Final[int] = 2
 
 _CLAIM_RECORD = ConfigDict(extra="forbid", frozen=True)
 
-#: Set while :meth:`EvalTrace.from_dict` reads a stored trace, so its claims cap reads what any build would have
-#: stored and never refuses a stored trace for its maps (:meth:`EvalTrace._claim_grades_read_their_evidence`).
-_TRACE_STORED_READ: ContextVar[bool] = ContextVar("threetears.evals.trace_stored_read", default=False)
-
 #: The most of a claim reader's defect a tally records (:attr:`ClaimTally.derived_unread`): enough to name the reader,
 #: the exception and its message; the full traceback is the operator's log line.
 CLAIM_READER_DEFECT_CHARS: Final = 500
@@ -7976,9 +7973,11 @@ class EvalTrace(CoreDocumentModel):
         return self
 
     @model_validator(mode="after")
-    def _claim_grades_read_their_evidence(self) -> Self:
+    def _claim_grades_read_their_evidence(self, info: ValidationInfo) -> Self:
         """Refuse a claim grade with no claim evidence to have graded, a claim that is no slice of its segment, or a
         claims payload (the evidence, the grades and the grades a re-grade replaced) over :data:`CLAIM_TRACE_BYTES`.
+        A stored read (told by the validation's context, :func:`~threetears.evals.schema.base.stored_read`) is held to
+        what any build stored and never refused for its maps; a trace built here is measured as every decision is.
 
         :raises ValueError: One of those.
         """
@@ -7998,7 +7997,8 @@ class EvalTrace(CoreDocumentModel):
                     raise ValueError(f"{criterion} claim {place}'s excerpt is not its segment's text at its offsets")
         if self.claim_evidence is None and not self.claim_grades and not self.claim_grades_replaced:
             return self
-        if _TRACE_STORED_READ.get():
+        read = stored_read(info)
+        if read:
             # A stored trace is held to what every build stored it under: without its provenance, which a build before
             # the maps measured without too (it kept them unread). Never refused for its maps: the read drops them
             # where they would not fit (from_dict).
@@ -8012,7 +8012,7 @@ class EvalTrace(CoreDocumentModel):
                 f"a trace's claim evidence and grades, those a re-grade replaced included, take {held} bytes, and "
                 f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}"
             )
-        if not _TRACE_STORED_READ.get() and (mapped := self.stored_claims_bytes()) > CLAIM_TRACE_BYTES:
+        if not read and (mapped := self.stored_claims_bytes()) > CLAIM_TRACE_BYTES:
             raise ValueError(
                 f"a trace's claims payload takes {mapped} bytes with its documents' text maps, and CLAIM_TRACE_BYTES "
                 f"allows {CLAIM_TRACE_BYTES}: the engine stores such evidence without its maps "
@@ -8054,11 +8054,7 @@ class EvalTrace(CoreDocumentModel):
         :raises ValidationError: As the core's stored read refuses (its version, its shape, a payload over
             :data:`CLAIM_TRACE_BYTES` without its maps).
         """
-        token = _TRACE_STORED_READ.set(True)
-        try:
-            read = super().from_dict(data)
-        finally:
-            _TRACE_STORED_READ.reset(token)
+        read = super().from_dict(data)
         evidence = read.claim_evidence
         if evidence is None or evidence.without_maps() is evidence or read.stored_claims_bytes() <= CLAIM_TRACE_BYTES:
             return read
