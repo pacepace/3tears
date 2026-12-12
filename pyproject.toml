@@ -833,6 +833,7 @@ module = [
     "packages.core.tests.unit.collections.test_file_set_positions",
     "packages.core.tests.unit.collections.test_file_set_clears",
     "packages.core.tests.unit.collections.test_file_set_import",
+    "packages.core.tests.unit.collections.test_file_set_live_group",
     "packages.core.tests.unit.collections.landed_world",
     "packages.core.tests.unit.collections.test_load_file_keys_known",
     "packages.core.tests.integration.test_landed_cuts_live",

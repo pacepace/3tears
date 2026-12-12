@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's live group of a table, from the newest listed file that holds it (`read_live_group`)
+
+**Added.** `file_set_files.read_live_group(root, set_name, cut, table, plans) -> LiveGroup`: the rows a cut holds now
+of a table each write holds whole as the cut's one group (key the group's column first; a full, or a delta clearing
+the empty prefix or the group's one value before its rows). It reads `live.json`, walks the live chain's singles
+newest first back to its full, passes each whose entry records other tables without opening it, and reads the
+table's one stream of the first file that holds it (every other table's stream passed by its headers). Bounded by the
+singles listed since the last full; no other cut, no bundle, no record and no version above the live one is opened.
+`LiveGroup` carries the rows (declared schema, by key), the live version, the version and name of the file read, the
+files opened and the bytes decoded. Refusals by name, never rows: `LiveGroupMissingError` (a `LookupError`: the cut
+has no live chain, or no listed file holds the table) and `LiveGroupUnfitError` (a sequence table, a full holding
+more than one group, a newest file that changed the table in part, or one written under another definition). Both
+cross a worker whole. Blocking, CPU: called in the caller's worker process. No saved data is added. Why: the reports
+owner's ruling of 2026-12-12 02:29Z ("3tears gains a read of a cut's newest saved group"): the opening table's step
+updates a cut's group from the last one on a keyed delta, and after a restart or on a second replica nothing it held
+is there; recomputing the cut from every race is a fallback re-read.
+
+**Consumers (reports):** `pod/opening_table.py` (design-opening-table.md order O6) calls `read_live_group` for the
+cut's last `opening` group on a keyed delta, and handles both refusals by name. Nothing changes for an existing
+caller.
+
 ### core: a cut's full written from the copy's own parts (`FileSetWriter.write_cut_full`)
 
 **Added.** `FileSetWriter.write_cut_full(spec, version, copy, tables, *, scope, time_columns=(), group_column=None,
