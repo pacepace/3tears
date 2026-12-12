@@ -59,11 +59,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
+
 
 from threetears.core.collections.file_set_files import (
     ALREADY_EXISTED_KEY,
@@ -90,12 +91,17 @@ from threetears.core.collections.file_set_files import (
     written_totals,
 )
 from threetears.core.process_workers import JobCost, ProcessWorkers
-from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArrowStore
+from threetears.core.shared_arrow import HandedTables, MappedSegment, SharedArrowStore, atables_bytes
+
+if TYPE_CHECKING:
+    # the copy's type only: ``moved_rows`` imports this module, so this names it for the checker alone
+    from threetears.core.collections.moved_rows import CopyAt
 
 try:
     import pyarrow as pa
 
     from threetears.core.arrow_keys import PREFIX_WIDTH, KeyPrefixError, prefix_widths
+    from threetears.core.collections.cut_fulls import CutFull, CutFullRead, cut_full_rows_job, read_columns
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
@@ -125,6 +131,11 @@ _RESERVED: Final = frozenset({DELETED_COLUMN, "most_recent_ind"})
 #: ``{incarnation}:{N}`` about 60 characters, far inside both. A caller past them is passing data, not positions.
 _POSITIONS_MAX: Final = 64
 _POSITION_TEXT_MAX: Final = 128
+#: room a full's read result takes beyond the bytes of the part files it may read (its IPC framing, a table of no
+#: part): the reports pod's own spare for the same slot (``browser_files._SLOT_SPARE_BYTES``), lifted with it
+_SLOT_SPARE_BYTES: Final = 1 << 20
+#: the epoch, aware, that a read's newest instant in microseconds counts from
+_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,6 +509,115 @@ class FileSetWriter:
             after=(reached_pairs,),
         )
 
+    async def write_cut_full(
+        self,
+        spec: FileSetSpec,
+        version: int,
+        copy: CopyAt,
+        tables: Sequence[tuple[str, str | None]],
+        *,
+        scope: str | None,
+        time_columns: Sequence[str] = (),
+        group_column: str | None = None,
+        produce: Callable[[tuple[str, ...]], Awaitable[Mapping[str, Any]]] | None = None,
+        last_time: datetime | None = None,
+        reached: Mapping[str, str] | None = None,
+    ) -> CutFull:
+        """write a cut's full from the copy's own parts (a true cold start, or the rewrite after a reset's clear): the
+        cut's rows of each copy table read by its scope in a worker (:func:`~threetears.core.collections.cut_fulls.
+        cut_full_rows_job`), the caller's own tables made for the groups those rows name (``produce``), then
+        :meth:`write_full` of them all, its rows lent where the read left them. The live chain moves to the full
+        alone, as :meth:`write_full` moves it; the caller tells its readers from the record, as after any write.
+
+        **Why one call** (the reports owner's ruling, 2026-12-11 22:33Z): a full is the one whole write of a cut, and
+        its read is the store's layout; a consumer that read the parts itself kept a whole read and a write of its
+        own. Here it says which tables, by which scope column, and what its own derived tables are.
+
+        **Memory.** The read's worker holds one table's rows of the cut at a time (each written into the result slot
+        before the next is read; :attr:`~threetears.core.collections.cut_fulls.CutFullRead.most_rows_held`), never
+        another scope's part of a table split by the scope; the write's worker maps the result where it is and writes
+        the cut's full as :meth:`write_full` does. So a call holds the cut's rows, bounded by its largest scope; calls
+        at once are the caller's (one a worker). Nothing is spilled: the only file written is the full on the volume.
+
+        **A crash part way.** Nothing is listed until :meth:`write_full`'s job renames ``live.json``: a call that
+        fails or dies before leaves the cut's old version live and served (its result slot discarded or swept, a full
+        file written once under its own name stands unlisted), and the next call for the version completes it (the
+        version's full or record already there is taken as written, ``file_set_files``' write-once names).
+
+        :param spec: the set's cut
+        :ptype spec: FileSetSpec
+        :param version: the version the full is at, after the cut's live one
+        :ptype version: int
+        :param copy: the copy at the version the rows are read at, leased by the caller (``moved_rows.CopyAt``: its
+            store's root, its version, each table's columns); its store is this writer's hand-off store
+        :ptype copy: CopyAt
+        :param tables: each copy table the cut holds (a table of ``spec``, its columns the spec's) and the column the
+            cut slices it by, or None for a table shipped whole in every cut (a shared lookup)
+        :ptype tables: Sequence[tuple[str, str | None]]
+        :param scope: the cut's scope value (a state's code); None for a cut of every scope
+        :ptype scope: str | None
+        :param time_columns: the columns whose newest instant among the cut's rows is the version's data time
+        :ptype time_columns: Sequence[str]
+        :param group_column: the column whose distinct values in the cut's rows ``produce`` is given
+        :ptype group_column: str | None
+        :param produce: the caller's own tables of the cut (``spec``'s tables not in ``tables``: a pyarrow.Table or
+            :class:`SegmentRows` each, kept open by the caller until this call returns), made for the groups the
+            cut's rows name; None for none
+        :ptype produce: Callable[[tuple[str, ...]], Awaitable[Mapping[str, Any]]] | None
+        :param last_time: the cut's live data time, None before its first full: a version's data time is never before
+            it
+        :ptype last_time: datetime | None
+        :param reached: source -> the position the rows are at (:meth:`write_full`'s)
+        :ptype reached: Mapping[str, str] | None
+        :return: the record, what the read answered and cost, and the data time written
+        :rtype: CutFull
+        :raises VersionOvertakenError: when the version is not after the live one (:meth:`write_full`)
+        :raises ValueError: when a table is not the spec's, or ``produce`` answers a copy table
+        """
+        plain = []
+        for name, scope_column in tables:
+            declared = spec.tables.get(name)
+            if declared is None:
+                raise ValueError(f"file set {spec.set_name}/{spec.cut}: {name!r} is not a table of its cut")
+            columns = tuple(declared.schema.names)
+            plain.append(
+                (name, read_columns(columns, copy.schemas[name], scope_column, time_columns), columns, scope_column)
+            )
+        store = self._handoff
+        nbytes = await atables_bytes(copy.root, copy.version, [name for name, _scope in tables]) + _SLOT_SPARE_BYTES
+        slot = await store.areserve(nbytes)
+        try:
+            answer, read_cost = await self._workers.run_costed(
+                cut_full_rows_job,
+                copy.root,
+                copy.version,
+                tuple(plain),
+                scope,
+                tuple(time_columns),
+                group_column,
+                (slot.root, slot.slot_id, slot.max_bytes),
+            )
+        except BaseException:
+            await store.adiscard(slot)
+            raise
+        read = CutFullRead.of(answer)
+        segment = await store.aclaim(slot)
+        try:
+            rows: dict[str, Any] = {}
+            if segment is not None:
+                rows.update((table, SegmentRows(segment, name)) for table, name in read.entries)
+            own = {} if produce is None else dict(await produce(read.groups))
+            copied = sorted(set(own) & {name for name, _scope in tables})
+            if copied:
+                raise ValueError(f"file set {spec.set_name}/{spec.cut}: {copied} are copy tables, read here, not made")
+            rows.update(own)
+            data_time = _full_time(read.newest_micros, last_time)
+            record = await self.write_full(spec, version, rows, data_time=data_time, reached=reached)
+        finally:
+            if segment is not None:
+                await segment.aclose()
+        return CutFull(record=record, read=read, read_cost=read_cost, data_time=data_time)
+
     async def write_version(
         self,
         spec: FileSetSpec,
@@ -707,6 +827,14 @@ class FileSetWriter:
         file_set_time(at)
         body = await asyncio.to_thread(read_record_at, self._root, set_name, cut, at)
         return None if body is None else FileSetVersion.decode(json.dumps(body))
+
+
+def _full_time(newest_micros: int | None, last: datetime | None) -> datetime:
+    """a full's data time: its rows' newest instant, never before the cut's last; the last with none; this moment with
+    neither (the reports pod's ``browser_files._data_time``, lifted with the full)."""
+    found = None if newest_micros is None else _EPOCH + timedelta(microseconds=newest_micros)
+    moments = [moment for moment in (found, last) if moment is not None]
+    return max(moments) if moments else datetime.now(UTC)
 
 
 def _check_known(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:
