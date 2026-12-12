@@ -628,6 +628,119 @@ async def test_of_two_replicas_writing_at_once_the_later_finish_stands(later_fir
     assert recorded is not None and recorded.outcome.result == "later"
 
 
+@dataclass
+class _Measured:
+    """a run's result with a figure that fills in after the run ended (a measure it handed off)."""
+
+    rows: int
+    seconds: float | None = None
+
+
+def _render_measured(result: _Measured) -> dict[str, Any]:
+    return {"rows": result.rows, "seconds": result.seconds}
+
+
+async def _measured_run(
+    client: FakeNatsClient, pod_id: str
+) -> tuple[BackgroundOperation[Any], SharedOutcome, _Measured]:
+    """a replica whose run ended with its figure still unmeasured, recorded so."""
+    measured = _Measured(rows=3)
+
+    async def body() -> _Measured:
+        return measured
+
+    operation, _, shared = _replica(client, pod_id, body, render_result=_render_measured)
+    operation.start()
+    await operation.wait()
+    return operation, shared, measured
+
+
+async def test_a_run_republished_once_its_figure_is_measured_fills_the_same_record_for_every_reader() -> None:
+    client = FakeNatsClient()
+    operation, shared, measured = await _measured_run(client, "replica-a")
+    _, other_status, _ = _replica(client, "replica-b", _gate(), render_result=_render_measured)
+    bucket = await _bucket(client)
+    first = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert first is not None and json.loads(first[0])["result"] == {"rows": 3, "seconds": None}
+    assert operation.last is not None and operation.last.run_id is not None
+    watch = bucket.watch_key(key=_OUTCOME_KEY)
+    assert json.loads((await anext(watch)).value or b"")["result"]["seconds"] is None
+
+    measured.seconds = 1.25
+    assert await operation.republish(operation.last.run_id)
+
+    # the same key at a later revision, and the watch hears it: nobody asks again on a timer
+    pushed = await asyncio.wait_for(anext(watch), timeout=1)
+    await watch.aclose()
+    again = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert again is not None and again[1] > first[1] and pushed.revision == again[1]
+    assert json.loads(again[0])["result"] == {"rows": 3, "seconds": 1.25}
+    elsewhere = await other_status.run()
+    assert elsewhere.metadata is not None
+    assert elsewhere.metadata["last"]["result"] == {"rows": 3, "seconds": 1.25}
+    assert elsewhere.metadata["last"]["run_id"] == operation.last.run_id
+    # the run is the one it was: its times and id unchanged
+    recorded = await shared.read()
+    assert recorded is not None and recorded.outcome.finished_at == operation.last.finished_at
+
+
+async def test_a_late_republish_never_replaces_a_newer_runs_record() -> None:
+    client = FakeNatsClient()
+    older, older_shared, measured = await _measured_run(client, "replica-a")
+    assert older.last is not None and older.last.run_id is not None
+    older_run = older.last.run_id
+    await asyncio.sleep(0.002)
+    # a newer run, on another replica, takes the record
+    newer, _, newer_measured = await _measured_run(client, "replica-b")
+    assert newer.last is not None
+    bucket = await _bucket(client)
+    held = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert held is not None
+
+    measured.seconds = 9.0
+    assert not await older.republish(older_run)
+    assert not await older_shared.republish(older.last)
+
+    after = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert after == held
+    recorded = await older_shared.read()
+    assert recorded is not None and recorded.replica == "replica-b" and recorded.outcome.run_id == newer.last.run_id
+    assert recorded.outcome.result == {"rows": 3, "seconds": None}
+
+    # a newer run of the same replica: the older run is no longer its last, and is never written again
+    first_newer = newer.last.run_id
+    assert first_newer is not None
+    await asyncio.sleep(0.002)
+    newer.start()
+    await newer.wait()
+    assert newer.last.run_id != first_newer
+    newest = await bucket.get_entry(key=_OUTCOME_KEY)
+    newer_measured.seconds = 0.5
+    assert not await newer.republish(first_newer)
+    assert await bucket.get_entry(key=_OUTCOME_KEY) == newest
+
+
+async def test_a_republished_record_is_read_by_a_reader_of_the_first_form() -> None:
+    client = FakeNatsClient()
+    operation, _, measured = await _measured_run(client, "replica-a")
+    bucket = await _bucket(client)
+    first = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert first is not None and operation.last is not None and operation.last.run_id is not None
+
+    measured.seconds = 2.0
+    assert await operation.republish(operation.last.run_id)
+
+    again = await bucket.get_entry(key=_OUTCOME_KEY)
+    assert again is not None
+    # the fields and their forms are the first write's: an older reader parses it as it parsed that one
+    assert set(json.loads(again[0])) == set(json.loads(first[0]))
+    # a reader that predates run ids reads the fields it always read, and the filled figure
+    old_reader = json.loads(again[0])
+    assert datetime.fromisoformat(old_reader["finished_at"]) == operation.last.finished_at
+    assert old_reader["replica"] == "replica-a" and old_reader["error"] is None
+    assert old_reader["result"] == {"rows": 3, "seconds": 2.0}
+
+
 async def test_a_replica_whose_own_run_is_newer_than_the_record_reports_its_own(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
