@@ -54,7 +54,10 @@ adding one, whatever its default, moves no stored fingerprint. A named field tha
 or map) is left out, so naming a new field whose default is one of those moves nothing either while it is unset: the
 engine reads a stored null and a field never written as one value (both hydrate to ``None``), so they are one here.
 A field whose default is anything else (``False``, ``0``, a word) is named only together with the stored-shape step
-that says what earlier documents hold. Inside a free-form map a host or a kind writes (an overlay, a kind's spec, a
+that says what earlier documents hold. The claim tally and its counts are the exception by construction: their shapes
+are read off the records' declarations (:func:`_derived`), so a field either gains is evidence the day it lands,
+and a field added after the shapes were fixed is left out while it holds its declared default, so it moves no stored
+fingerprint until it is set. Inside a free-form map a host or a kind writes (an overlay, a kind's spec, a
 world seed, a host measure) every key is taken as stored, a null kept: there whether a key was written can carry
 meaning, and no package change adds a key to it. The declaration is the one record taken as its
 stored document: it is rendered without any field that holds its declared default, which is the same guarantee by
@@ -184,6 +187,43 @@ class _Keyed:
 #: under this shape is refused (:func:`_stored_value`), so no nested record is taken whole.
 _AS_STORED: Final = None
 
+
+@dataclass(frozen=True)
+class _UnlessDefault:
+    """A field held as stored, and left out while it holds its declared ``default``: a field a shape derived from a
+    record's declarations names on the day the record gains it, so a field added later, whatever its default, moves no
+    stored fingerprint while it holds that default (:func:`_derived`)."""
+
+    default: Any
+
+
+def _derived(
+    record: type[BaseModel], *, fixed: frozenset[str], nested: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """A shape naming every field ``record`` declares, read off its declarations so a field it gains is evidence the
+    day it lands: each of ``fixed`` (the fields the shape held before this rule, closed) as stored, as every stored
+    fingerprint holds it; each of ``nested`` by its own shape; and any other field left out while it holds its
+    declared default, so a ``False`` or a ``0`` default added later moves no fingerprint until it is set.
+
+    :param record: The stored record.
+    :param fixed: The fields rendered as stored whatever they hold. Never grows: a field added later is not one.
+    :param nested: The fields read by a shape of their own.
+    :return: The shape.
+    :raises RuntimeError: A field of ``fixed`` or ``nested`` is no field of ``record``.
+    """
+    nested = nested or {}
+    if unknown := (fixed | set(nested)) - set(record.model_fields):
+        raise RuntimeError(f"{record.__name__} declares no fields {sorted(unknown)}, which its evidence shape names")
+    return {
+        name: nested[name]
+        if name in nested
+        else _AS_STORED
+        if name in fixed
+        else _UnlessDefault(field.get_default(call_default_factory=True))
+        for name, field in record.model_fields.items()
+    }
+
+
 #: A request's settings as sent or asked.
 _SETTINGS: Final[Mapping[str, Any]] = dict.fromkeys(
     ("max_tokens", "reasoning_max_tokens", "reasoning_effort", "strict_output", "unsent_reasoning_max_tokens"),
@@ -312,17 +352,64 @@ _CUT_SHORT: Final[Mapping[str, Any]] = {
 }
 
 #: One judge key's counts of a cell's world claims under a claim criterion: every count is evidence, since each moves a
-#: reading, read off the stored shape so a count it gains is evidence the day it lands.
-_CLAIM_COUNTS: Final[Mapping[str, Any]] = {
-    **dict.fromkeys((name for name in ClaimJudgeCounts.model_fields if name != "judge_sent_settings"), _AS_STORED),
-    "judge_sent_settings": _SETTINGS,
-}
+#: reading, read off the stored shape so a count it gains is evidence the day it lands, and left out while at its
+#: default (:func:`_derived`). The counts rendered as stored whatever they hold, as every stored fingerprint holds
+#: them: closed, so a count added later is not one.
+_CLAIM_COUNTS_FIXED: Final = frozenset(
+    {
+        "served_model",
+        "judge_temperature",
+        "judge_sent_settings",
+        "claims",
+        "asserted",
+        "hedged",
+        "attributed",
+        "asserted_specific",
+        "grounded_specific",
+        "contradicted",
+        "asserted_contradicted",
+        "hedged_contradicted",
+        "attributed_contradicted",
+        "unverifiable",
+        "true_ungrounded",
+        "web_decided",
+        "evidence_conflicts",
+        "web_checked",
+        "web_skipped",
+        "unresolved_specific",
+        "web_unstored",
+    }
+)
+_CLAIM_COUNTS: Final[Mapping[str, Any]] = _derived(
+    ClaimJudgeCounts, fixed=_CLAIM_COUNTS_FIXED, nested={"judge_sent_settings": _SETTINGS}
+)
 
-#: A cell's tally under one claim criterion, which every claim reading is computed from.
-_CLAIM_TALLY: Final[Mapping[str, Any]] = {
-    **dict.fromkeys((name for name in ClaimTally.model_fields if name != "by_judge"), _AS_STORED),
-    "by_judge": _Each(_CLAIM_COUNTS),
-}
+#: A cell's tally under one claim criterion, which every claim reading is computed from; derived as the counts are.
+#: The fields rendered as stored whatever they hold, as every stored fingerprint holds them: closed. A field the tally
+#: gains later (``maps_dropped``, the first) is left out while at its default.
+_CLAIM_TALLY_FIXED: Final = frozenset(
+    {
+        "criterion_fingerprint",
+        "documents_declared",
+        "grounded",
+        "units",
+        "units_with_false",
+        "session_claims",
+        "by_judge",
+        "silent",
+        "ground_loss",
+        "web_loss",
+        "web_replayed",
+        "web_stored",
+        "asserted_true",
+        "derived",
+        "derived_unread",
+        "ground_asked",
+    }
+)
+_CLAIM_TALLY: Final[Mapping[str, Any]] = _derived(
+    ClaimTally, fixed=_CLAIM_TALLY_FIXED, nested={"by_judge": _Each(_CLAIM_COUNTS)}
+)
 
 #: The cut a cell's claim tallies are counted under: part of the definitions its claim readings are read under.
 _CLAIM_CUT: Final[Mapping[str, Any]] = {
@@ -813,6 +900,8 @@ def _take(value: Any, shape: Any) -> Any:
     or map), a list or map of records each so, anything else as stored. A record is read by attribute or, where it is a stored document, by key."""
     if value is None:
         return None
+    if isinstance(shape, _UnlessDefault):
+        return None if value == shape.default else _stored_value(value)
     if shape is _AS_STORED:
         return _stored_value(value)
     if isinstance(shape, _Each):

@@ -10,7 +10,7 @@ the evidence through :func:`counted_evidence`, so none of them counts a re-cut c
 
 from __future__ import annotations
 
-from threetears.evals.schema.models import ClaimCut, ClaimEvidence, CutSegment, EvidenceDocument
+from threetears.evals.schema.models import ClaimCut, ClaimEvidence, CutSegment
 
 __all__ = ["counted_evidence", "cut_of", "recorded_cut"]
 
@@ -53,7 +53,7 @@ def recorded_cut(stored: ClaimEvidence, recut: ClaimEvidence) -> ClaimCut:
             f"the host's re-cut into {recut.segmentation!r} changed the text of segment(s) {moved}: a re-cut moves "
             "units and tags, never the segments the grade's claims sit in"
         )
-    if (_unmapped(recut), recut.session) != (_unmapped(stored), stored.session):
+    if (recut.without_maps().documents, recut.session) != (stored.without_maps().documents, stored.session):
         raise ValueError(
             f"the host's re-cut into {recut.segmentation!r} changed the cell's documents or session record: a re-cut "
             "moves units and tags alone"
@@ -62,13 +62,6 @@ def recorded_cut(stored: ClaimEvidence, recut: ClaimEvidence) -> ClaimCut:
         segmentation=recut.segmentation,
         segments=tuple(CutSegment(unit=segment.unit, tags=dict(segment.tags)) for segment in recut.segments),
     )
-
-
-def _unmapped(evidence: ClaimEvidence) -> tuple[EvidenceDocument, ...] | None:
-    """``evidence``'s documents without their text maps, as a re-cut's are compared with the stored ones."""
-    if evidence.documents is None:
-        return None
-    return tuple(document.model_copy(update={"source": None}) for document in evidence.documents)
 
 
 def counted_evidence(cut: ClaimCut | None, evidence: ClaimEvidence) -> ClaimEvidence:

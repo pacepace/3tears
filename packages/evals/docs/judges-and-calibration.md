@@ -1245,7 +1245,8 @@ text can be followed to the source by code:
   piece. Whoever holds a source checks each span against it.
 
 The map decides nothing: no grade, fingerprint, digest or pooling key reads it, so a cell graded with one grades as
-it does without. It also yields at the byte caps: every cap is decided without the maps, and where the trace would
+it does without. It also yields at the byte caps: every cap is decided without the maps, reserving the few bytes a drop's record
+takes, and where the trace would
 not also hold them, the cell's maps are dropped before it is stored and the drop is recorded
 (`ClaimEvidence.maps_dropped`), which a report names in its method section.
 

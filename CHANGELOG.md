@@ -12,7 +12,8 @@ packages (bumped in lock-step).
 documents that text was cut, excerpted or rendered from. 3tears checks it when the document is built, stores it with
 the evidence and returns it as sent. The map decides nothing: no grade, fingerprint, identity, pooling key or digest
 reads it, the claim evidence digest a grade names included, so a cell graded with a map grades as it does without one,
-and a host can add or fix a map without moving any of them. A host that sends no map sees no change.
+and a host can add or fix a map without moving any of them. A host that sends no map sees one change: the 20
+bytes the claims cap now reserves for every cell (below).
 
 **Hosts:** to send a map, set `EvidenceDocument.source` to a `TextMap` (core minor 15.29, optional, left out while
 unset): `document`, the default source, and `pieces`, in order. A source document is named `doc_` and the SHA-256, in
@@ -37,8 +38,12 @@ and the trace against `CLAIM_TRACE_BYTES`, without their maps for every decision
 runner's evidence-alone check, the web checks a grade keeps and a re-grade's room. Where the trace would not also
 hold the maps, every map in the cell is dropped before it is stored, and the drop is recorded on the evidence
 (`ClaimEvidence.maps_dropped`) and on each tally (`ClaimTally.maps_dropped`), both left out while False. A report
-names such cells in its method section (`claims_maps_dropped`); no reading reads the drop. A re-cut whose
-documents differ from the stored ones in their maps alone changes no document.
+names such cells in its method section (`claims_maps_dropped`); no reading reads the drop. Every decision reserves
+the 20 bytes the drop's record takes, whether or not the cell carries a map, so a cell is decided alike with a map
+or without one and a stored trace never passes the cap; for every cell the claims cap is so 20 bytes tighter than
+before. A stored trace is never refused for its maps: one whose maps would not fit (a 15.28 build can write one
+back) is read with them dropped and the drop recorded. A re-cut whose documents differ from the stored ones in
+their maps alone changes no document.
 
 ### evals: a citation the grader cannot repair leaves its claim unresolved, not the cell's groundedness lost
 

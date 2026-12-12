@@ -31,12 +31,13 @@ import math
 from fractions import Fraction
 import re
 import uuid
+from contextvars import ContextVar
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, NamedTuple, Self, get_args
+from typing import Annotated, Any, ClassVar, Final, Literal, NamedTuple, Self, get_args
 
 from pydantic import (
     AfterValidator,
@@ -1757,7 +1758,8 @@ EvidenceProvenance = Literal["case", "run"]
 #: The most bytes the claims payload of one trace may hold, serialized as UTF-8 JSON: its claim evidence, every
 #: criterion's grade and every grade a re-grade replaced and the trace keeps (``EvalTrace.claim_grades_replaced``),
 #: documents and web windows included. Every cap decision measures it without the documents' text maps, which yield
-#: to everything else: where the trace would not also hold them, they are dropped before it is stored
+#: to everything else, and with the bytes of a drop's record reserved (:meth:`ClaimEvidence.measured`), mapped or
+#: not: where the trace would not also hold the maps, they are dropped before it is stored
 #: (:attr:`ClaimEvidence.maps_dropped`), so a stored payload, maps included, is within it too. Under the row limit a
 #: host's store must provide for a trace.
 #: It may rise in a later build and never fall, since a stored trace over a lower cap would no longer read.
@@ -6281,9 +6283,9 @@ CLAIM_UNRESOLVED_FLOOR: Final[int] = 2
 
 _CLAIM_RECORD = ConfigDict(extra="forbid", frozen=True)
 
-#: What a trace's claims payload is measured without at every cap: each document's text map, and the record of their
-#: drop, which yield to everything else (:attr:`ClaimEvidence.maps_dropped`).
-_CLAIM_MAPS: Final[dict[str, Any]] = {"claim_evidence": {"documents": {"__all__": {"source"}}, "maps_dropped": True}}
+#: Set while :meth:`EvalTrace.from_dict` reads a stored trace, so its claims cap reads what any build would have
+#: stored and never refuses a stored trace for its maps (:meth:`EvalTrace._claim_grades_read_their_evidence`).
+_TRACE_STORED_READ: ContextVar[bool] = ContextVar("threetears.evals.trace_stored_read", default=False)
 
 #: The most of a claim reader's defect a tally records (:attr:`ClaimTally.derived_unread`): enough to name the reader,
 #: the exception and its message; the full traceback is the operator's log line.
@@ -6358,7 +6360,11 @@ TEXT_MAP_PIECES: Final[int] = 16_384
 #: lowercase hex.
 _SOURCE_DOCUMENT_ID = re.compile(r"doc_[0-9a-f]{64}")
 
-#: A rule piece's label: a lowercase name, ``@`` and a version, a whole number from 1 (``excerpt@1``).
+#: A rule piece's label: a lowercase name, ``@`` and a version, a whole number from 1 (``excerpt@1``). Forward
+#: compatibility: widening it is not additive. Every build checks a stored label against its own grammar, with no
+#: newer-minor tolerance (only the decoder has one), so an older build refuses a newer trace carrying a label its
+#: grammar does not admit. Widen it only with a major, or by first giving the label a newer-minor tolerance in a minor
+#: of its own; narrowing it refuses labels hosts already store.
 _RULE_LABEL = re.compile(r"[a-z][a-z0-9_.-]*@[1-9][0-9]*")
 
 
@@ -6376,6 +6382,10 @@ class TextMapPiece(CoreShapeModel):
     not), so no minor can add one.
     """
 
+    #: A typed caller builds a span by keyword, ``TextMapPiece(at=..., from_=...)``: ``from`` is a Python keyword, and
+    #: type checkers name the constructor's parameters by a field's ``alias``, so the field declares only a
+    #: ``validation_alias``. Pydantic reads a constructor's keywords as it reads a sent piece, so reading by the
+    #: field's name lets ``from_`` in from the wire too, where it is read as ``from`` and written back as ``from``.
     model_config = ConfigDict(extra="forbid", frozen=True, validate_by_name=True, validate_by_alias=True)
 
     at: tuple[int, int] = Field(
@@ -6384,10 +6394,11 @@ class TextMapPiece(CoreShapeModel):
     )
     from_: tuple[int, int] | None = Field(
         default=None,
-        alias="from",
+        validation_alias="from",
         exclude_if=lambda value: value is None,
         description="A span's stretch of its source document: [start, end), in code points of the source's text, as "
-        "its decoder counts them. Left out of any other piece.",
+        "its decoder counts them; written as `from`, read as `from` (or `from_`), and built by keyword as `from_`. Left "
+        "out of any other piece.",
     )
     decoder: StoredTextDecoder | None = Field(
         default=None,
@@ -6602,9 +6613,10 @@ class EvidenceDocument(CoreShapeModel):
         "rule's text is the text at its place. Provenance only, stored and returned as sent: no grade, fingerprint, "
         "digest, identity or pooling key reads it, so adding or fixing one moves none. It yields at the byte caps: "
         "documents are measured against CLAIM_DOCUMENT_BYTES, and the trace against CLAIM_TRACE_BYTES, without their "
-        "maps for every decision, and where the trace would not also hold its maps, every map in the cell is dropped "
-        "before it is stored and the drop recorded (`ClaimEvidence.maps_dropped`). None (left out): the host sent "
-        "none, or its map was dropped.",
+        "maps for every decision (the trace's with the bytes of a drop's record reserved, mapped or not), and where "
+        "the trace would not also hold its maps, every map in the cell is dropped before it is stored and the drop "
+        "recorded (`ClaimEvidence.maps_dropped`); a stored trace whose maps would not fit is read with them dropped. "
+        "None (left out): the host sent none, or its map was dropped.",
     )
 
     @field_validator("text", mode="after")
@@ -6705,9 +6717,19 @@ class ClaimEvidence(CoreShapeModel):
 
     Stored on the cell's trace (:attr:`EvalTrace.claim_evidence`), beside its judge evidence and never in it, so no
     rubric label key reads it. The case's key facts are not here: the engine reads them off the case.
+
+    **What is provenance here, in one place.** A document's text map, and the record of the maps' drop, are a host's
+    provenance and decide nothing: :attr:`DOCUMENT_PROVENANCE` names a document's provenance fields,
+    :meth:`provenance_free` is the evidence as every digest reads it, :meth:`measured` as every cap decision measures
+    it, and :meth:`without_maps` as it is stored where its maps would not fit. Every reader that sets provenance aside
+    (the evidence digest, the claims payload's size and the trace's cap, the documents' cap, a re-cut's comparison)
+    reads it through these, so a provenance field added later is set aside everywhere at once.
     """
 
     model_config = _CLAIM_RECORD
+
+    #: The fields of an evidence document that are a host's provenance, never evidence: its text map.
+    DOCUMENT_PROVENANCE: ClassVar[frozenset[str]] = frozenset({"source"})
 
     segmentation: str = Field(
         min_length=1,
@@ -6762,7 +6784,9 @@ class ClaimEvidence(CoreShapeModel):
             raise ValueError(f"evidence documents {', '.join(map(repr, twice))} each appear more than once")
         document_precedence(documents)
         # Measured without the maps, which yield at every cap: a map never costs a document its place.
-        held = _serialized_bytes([document.model_dump(mode="json", exclude={"source"}) for document in documents])
+        held = _serialized_bytes(
+            [document.model_dump(mode="json", exclude=set(self.DOCUMENT_PROVENANCE)) for document in documents]
+        )
         if held > CLAIM_DOCUMENT_BYTES:
             raise ValueError(
                 f"a cell's evidence documents take {held} bytes, and CLAIM_DOCUMENT_BYTES allows {CLAIM_DOCUMENT_BYTES}; "
@@ -6779,12 +6803,36 @@ class ClaimEvidence(CoreShapeModel):
         documents = self.documents or ()
         if not any(document.source is not None for document in documents):
             return self
+        cleared = dict.fromkeys(self.DOCUMENT_PROVENANCE)
         return self.model_copy(
             update={
-                "documents": tuple(document.model_copy(update={"source": None}) for document in documents),
+                "documents": tuple(document.model_copy(update=cleared) for document in documents),
                 "maps_dropped": True,
             }
         )
+
+    def provenance_free(self) -> dict[str, Any]:
+        """This evidence as every digest reads it: its JSON dump without its documents' provenance
+        (:attr:`DOCUMENT_PROVENANCE`) and without the record of the maps' drop, so a map added, fixed or dropped moves
+        no digest.
+
+        :return: The dump.
+        """
+        return self.model_dump(mode="json", exclude_none=False, exclude=self._provenance())
+
+    def measured(self) -> dict[str, Any]:
+        """This evidence as every cap decision measures it: as it would be stored with its maps dropped, its documents
+        without their provenance and the record of a drop counted as written, whether or not one is. A decision so
+        reserves the record's bytes, and a stored payload (maps dropped, the drop recorded) is never larger than the
+        size it was decided at; evidence with maps and without them is decided alike.
+
+        :return: The dump the decision measures.
+        """
+        return {**self.provenance_free(), "maps_dropped": True}
+
+    def _provenance(self) -> dict[str, Any]:
+        """The dump's exclusion of every provenance field: each document's, and the record of the maps' drop."""
+        return {"documents": {"__all__": set(self.DOCUMENT_PROVENANCE)}, "maps_dropped": True}
 
 
 def _spans_beside_ids(ids: tuple[str, ...], spans: tuple[TextSpan | None, ...]) -> None:
@@ -7948,25 +7996,73 @@ class EvalTrace(CoreDocumentModel):
                     )
                 if segment.text[claim.start : claim.end] != claim.excerpt:
                     raise ValueError(f"{criterion} claim {place}'s excerpt is not its segment's text at its offsets")
-        if self.claim_evidence is not None or self.claim_grades or self.claim_grades_replaced:
-            payload = {"claim_evidence", "claim_grades", "claim_grades_replaced"}
-            # Measured without the maps first, which yield at every cap: a payload too large without them is refused.
-            held = _serialized_bytes(
-                self.model_dump(mode="json", include=payload, exclude=_CLAIM_MAPS, exclude_none=False)
+        if self.claim_evidence is None and not self.claim_grades and not self.claim_grades_replaced:
+            return self
+        if _TRACE_STORED_READ.get():
+            # A stored trace is held to what every build stored it under: without its provenance, which a build before
+            # the maps measured without too (it kept them unread). Never refused for its maps: the read drops them
+            # where they would not fit (from_dict).
+            held = self._claims_bytes(None if self.claim_evidence is None else self.claim_evidence.provenance_free())
+        else:
+            # Built here: measured as every cap decision measures it (ClaimEvidence.measured), the record of a drop
+            # reserved, so evidence with maps and without is decided alike.
+            held = self._claims_bytes(None if self.claim_evidence is None else self.claim_evidence.measured())
+        if held > CLAIM_TRACE_BYTES:
+            raise ValueError(
+                f"a trace's claim evidence and grades, those a re-grade replaced included, take {held} bytes, and "
+                f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}"
             )
-            if held > CLAIM_TRACE_BYTES:
-                raise ValueError(
-                    f"a trace's claim evidence and grades, those a re-grade replaced included, take {held} bytes, and "
-                    f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}"
-                )
-            mapped = _serialized_bytes(self.model_dump(mode="json", include=payload, exclude_none=False))
-            if mapped > CLAIM_TRACE_BYTES:
-                raise ValueError(
-                    f"a trace's claims payload takes {mapped} bytes with its documents' text maps, and "
-                    f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}: the engine stores such evidence without its maps "
-                    "(ClaimEvidence.without_maps), recording the drop"
-                )
+        if not _TRACE_STORED_READ.get() and (mapped := self.stored_claims_bytes()) > CLAIM_TRACE_BYTES:
+            raise ValueError(
+                f"a trace's claims payload takes {mapped} bytes with its documents' text maps, and CLAIM_TRACE_BYTES "
+                f"allows {CLAIM_TRACE_BYTES}: the engine stores such evidence without its maps "
+                "(ClaimEvidence.without_maps), recording the drop"
+            )
         return self
+
+    def stored_claims_bytes(self) -> int:
+        """How many bytes the trace's claims payload takes as it is stored: its evidence whole, maps and the record of
+        their drop included, its grades and the grades a re-grade replaced.
+
+        :return: The bytes, as UTF-8 JSON.
+        """
+        evidence = self.claim_evidence
+        return self._claims_bytes(None if evidence is None else evidence.model_dump(mode="json", exclude_none=False))
+
+    def _claims_bytes(self, evidence: dict[str, Any] | None) -> int:
+        """The claims payload's bytes as the trace's own dump holds it, the evidence dumped as ``evidence``: a key the
+        dump leaves out (no grade replaced) is not counted, so a stored trace is measured as every build measured it.
+        """
+        dumped = self.model_dump(
+            mode="json", include={"claim_evidence", "claim_grades", "claim_grades_replaced"}, exclude_none=False
+        )
+        if "claim_evidence" in dumped:
+            dumped["claim_evidence"] = evidence
+        return _serialized_bytes(dumped)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Self:
+        """Read a stored trace, as every core document is read, never refusing it for its documents' text maps.
+
+        A build before the maps keeps them unread under its newer-minor tolerance and measures its cap without them,
+        so it can store a trace whose maps would not fit beside what it added. Such a trace is read with its maps
+        dropped and the drop recorded (``ClaimEvidence.maps_dropped``), as this build would have stored it; the stored
+        document is left as it is until the trace is next written.
+
+        :param data: The stored document.
+        :return: The trace.
+        :raises ValidationError: As the core's stored read refuses (its version, its shape, a payload over
+            :data:`CLAIM_TRACE_BYTES` without its maps).
+        """
+        token = _TRACE_STORED_READ.set(True)
+        try:
+            read = super().from_dict(data)
+        finally:
+            _TRACE_STORED_READ.reset(token)
+        evidence = read.claim_evidence
+        if evidence is None or evidence.without_maps() is evidence or read.stored_claims_bytes() <= CLAIM_TRACE_BYTES:
+            return read
+        return read.model_copy(update={"claim_evidence": evidence.without_maps()})
 
 
 class CutReread(EvalDocumentModel, CoreShapeModel):

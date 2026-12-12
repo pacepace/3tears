@@ -452,9 +452,9 @@ def test_a_traces_claim_evidence_is_exported_with_its_hosts_text_map_byte_for_by
         source=TextMap(
             document="doc_" + "a" * 64,
             pieces=(
-                TextMapPiece.model_validate({"at": (0, 30), "from": (40, 70), "decoder": "identity@1"}),
+                TextMapPiece(at=(0, 30), from_=(40, 70), decoder="identity@1"),
                 TextMapPiece(at=(30, 33), rule="excerpt@1", text=" … "),
-                TextMapPiece.model_validate({"at": (33, 46), "from": (90, 103), "decoder": "identity@1"}),
+                TextMapPiece(at=(33, 46), from_=(90, 103), decoder="identity@1"),
             ),
         ),
     )

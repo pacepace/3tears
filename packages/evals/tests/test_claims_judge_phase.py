@@ -2354,3 +2354,73 @@ async def test_a_map_yields_at_the_regrade_room_check_and_is_dropped_where_the_t
     assert regraded.claim_tallies == {
         name: tally.model_copy(update={"maps_dropped": True}) for name, tally in kept.claim_tallies.items()
     }
+
+
+async def _regraded_at(
+    monkeypatch: pytest.MonkeyPatch, cap: int | None, *, flagged: bool
+) -> tuple[str | None, Any, Any]:
+    """A completed cell, its ground step lost under an earlier definition and stored with its maps already dropped
+    (``flagged``) or never mapped, graded again under today's with every claims cap at ``cap`` (None: as shipped).
+
+    :return: The re-grade's refusal (None when it was not refused), the stored trace and the stored result.
+    """
+    host, earlier, earlier_trace, _ = await _ground_lost_earlier(_FakeClaimsJudge())
+    if flagged:
+        trace = earlier_trace.model_copy(update={"claim_evidence": _EVIDENCE.model_copy(update={"maps_dropped": True})})
+        tallies = {
+            name: tally.model_copy(update={"maps_dropped": True}) for name, tally in earlier.claim_tallies.items()
+        }
+        off_loop(host.storage.save_eval_result, earlier.model_copy(update={"claim_tallies": tallies}), trace)
+    if cap is not None:
+        for module in (models_module, grading_module, rejudge_module):
+            monkeypatch.setattr(module, "CLAIM_TRACE_BYTES", cap)
+    refused: str | None = None
+    try:
+        await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    except ValidationFailedError as refusal:
+        refused = str(refusal)
+    finally:
+        monkeypatch.undo()
+    return (
+        refused,
+        off_loop(host.storage.load_eval_trace, earlier.id, "u"),
+        off_loop(host.storage.load_eval_result, earlier.id, "u"),
+    )
+
+
+@pytest.mark.parametrize("cap_at", ["its-map-free-payload", "its-decided-payload"])
+async def test_a_regrade_of_a_trace_stored_with_its_maps_dropped_at_exactly_the_cap_ends_as_one_never_mapped(
+    monkeypatch: pytest.MonkeyPatch, cap_at: str
+) -> None:
+    """A trace stored with its maps dropped carries the record of the drop; every decision of its re-grade reserves
+    those bytes, so a re-grade at the cap equal to its payload without the record, or with it, ends exactly as the
+    re-grade of the same cell never mapped (refused before any call, or graded and stored), never refused after the
+    grade was paid for."""
+    _, reference, _ = await _regraded_at(monkeypatch, None, flagged=False)
+    assert reference is not None and reference.claim_evidence is not None
+    stored = claim_payload_bytes(reference.claim_evidence, reference.claim_grades, reference.claim_grades_replaced)
+    (old,) = reference.claim_grades_replaced[_CRITERION]
+    room = claim_payload_bytes(reference.claim_evidence, {_CRITERION: old}, {_CRITERION: [old]})
+    # The binding decision: the room check sizes the new grade as the old, the store holds it as it is.
+    decided = max(room, stored)
+    cap = decided if cap_at == "its-decided-payload" else decided - len(',"maps_dropped":true')
+
+    plain = await _regraded_at(monkeypatch, cap, flagged=False)
+    flagged = await _regraded_at(monkeypatch, cap, flagged=True)
+
+    (plain_refused, plain_trace, plain_result), (refused, trace, result) = plain, flagged
+    assert (refused is None) == (plain_refused is None)
+    if refused is not None and plain_refused is not None:
+        assert refused.split("''s ", 1)[1] == plain_refused.split("''s ", 1)[1], "refused alike, before any call"
+    else:
+        assert trace.claim_grades[_CRITERION] != old, "graded again, and stored"
+    assert (refused is None) == (cap_at == "its-decided-payload"), "the decided payload fits exactly; less refuses"
+    assert trace is not None and plain_trace is not None and result is not None and plain_result is not None
+    assert trace.claim_grades == plain_trace.claim_grades
+    assert trace.claim_grades_replaced == plain_trace.claim_grades_replaced
+    assert result.claim_failures == plain_result.claim_failures
+    assert result.claim_tallies == {
+        name: tally.model_copy(update={"maps_dropped": True}) for name, tally in plain_result.claim_tallies.items()
+    }
+    assert trace.claim_evidence is not None and trace.claim_evidence.maps_dropped
+    assert trace.stored_claims_bytes() <= cap

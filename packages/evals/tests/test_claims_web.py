@@ -55,7 +55,10 @@ from threetears.evals.kernel.provider import withhold_failure_detail
 from threetears.evals.kernel.usage_capture import ExternalRateTable
 from threetears.evals.run.budget import BudgetStoppedError, EvalRunCostCap
 from threetears.evals.run.judge_service import JudgeService
+from threetears.evals.run import runner as runner_module
 from threetears.evals.run.runner import RunnerOptions, execute_run, run_one_result
+from threetears.evals.kernel.claims import grading as grading_module
+from threetears.evals.schema import models as models_module
 from threetears.evals.kernel.claims.readings import claim_tally
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
@@ -1698,6 +1701,37 @@ async def test_a_map_that_fits_beside_the_grades_is_stored_as_sent() -> None:
 
     assert trace.claim_evidence == evidence
     assert not trace.claim_evidence.maps_dropped and not result.claim_tallies[_CRITERION].maps_dropped
+
+
+@pytest.mark.parametrize("cap_at", ["its-map-free-payload", "its-decided-payload"])
+async def test_a_cell_at_exactly_the_trace_cap_grades_as_without_its_map_and_is_stored_with_it_dropped(
+    monkeypatch: pytest.MonkeyPatch, cap_at: str
+) -> None:
+    """Every decision reserves the bytes of a drop's record, so a cell whose maps are dropped is stored within the
+    cap it was decided at and graded as the same cell with no map. Run at the cap equal to the cell's payload without
+    that record, and at the cap equal to the payload a decision measures, record and all."""
+    plain = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(_BINDING, _READ))
+    mapped = plain.model_copy(update={"documents": (_BINDING, _READ_MAPPED)})
+    _, reference = await _cell(_FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_PAGE,)), evidence=plain)
+    decided = claim_payload_bytes(plain, reference.claim_grades)
+    cap = decided if cap_at == "its-decided-payload" else decided - len(',"maps_dropped":true')
+    for module in (models_module, grading_module, runner_module):
+        monkeypatch.setattr(module, "CLAIM_TRACE_BYTES", cap)
+
+    kept, kept_trace = await _cell(_FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_PAGE,)), evidence=plain)
+    result, trace = await _cell(_FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_PAGE,)), evidence=mapped)
+
+    assert trace.claim_grades == kept_trace.claim_grades, "graded as the cell with no map"
+    assert result.claim_failures == kept.claim_failures == {}
+    assert result.claim_tallies == {
+        name: tally.model_copy(update={"maps_dropped": True}) for name, tally in kept.claim_tallies.items()
+    }
+    assert trace.claim_evidence == plain.model_copy(update={"maps_dropped": True})
+    assert trace.stored_claims_bytes() <= cap
+    if cap_at == "its-decided-payload":
+        assert trace.claim_grades == reference.claim_grades, "nothing trimmed: the decided payload fits exactly"
+    else:
+        assert trace.claim_grades[_CRITERION].web_loss == "evidence_over_cap", "the reserved bytes trim it alike"
 
 
 # =============================================================================

@@ -992,7 +992,10 @@ def test_cells_stored_without_their_text_maps_are_a_method_caveat_and_no_reading
             held["claim_tallies"][RULES] = _tally(grounded=3).model_copy(update={"maps_dropped": True})
         return held
 
-    built = report_input(campaign_bundle(_bundle(lookup=lookup)))
+    marked_bundle = _bundle(lookup=lookup)
+    assert '"n_maps_dropped":1' in marked_bundle.model_dump_json()
+    assert "n_maps_dropped" not in _bundle().model_dump_json(), "left out of every bundle, and its digests, while 0"
+    built = report_input(campaign_bundle(marked_bundle))
     assert built.caveat_list is not None
     caveats = {caveat.id: caveat for caveat in built.caveat_list}
     dropped = caveats[f"claims_maps_dropped:{RULES}"]

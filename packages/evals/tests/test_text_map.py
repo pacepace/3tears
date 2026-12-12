@@ -469,8 +469,19 @@ def test_a_map_round_trips_through_json_as_sent() -> None:
     assert EvidenceDocument.model_validate(sent).model_dump(mode="json") == sent
     assert TextMap.model_validate(sent["source"]).model_dump(mode="json") == sent["source"]
     assert "from" in sent["source"]["pieces"][0] and "from_" not in sent["source"]["pieces"][0]
-    by_name = TextMapPiece.model_validate({"at": (0, 3), "from_": (10, 13), "decoder": "identity@1"})
-    assert by_name.model_dump(mode="json") == _PIECES[0], "built by its field's name, written under `from`"
+
+
+def test_a_span_piece_is_built_by_keyword_and_its_stretch_is_written_with_one_spelling() -> None:
+    """A typed caller writes ``from_`` (``from`` is a Python keyword); what is written is ``from`` alone, and a piece
+    sent with ``from_`` is read as one sent with ``from``."""
+    piece = TextMapPiece(at=(0, 3), from_=(10, 13), decoder="identity@1")
+
+    assert piece.from_ == (10, 13)
+    assert piece.model_dump(mode="json") == _PIECES[0] == piece.model_dump(mode="json", by_alias=True)
+    assert TextMapPiece.model_validate(_PIECES[0]) == piece
+    named = TextMapPiece.model_validate({"at": [0, 3], "from_": [10, 13], "decoder": "identity@1"})
+    assert named == piece and named.model_dump(mode="json") == _PIECES[0]
+    assert TextMapPiece(at=(3, 4), rule="join@1", text=" ").model_dump(mode="json") == _PIECES[1]
 
 
 def test_a_map_round_trips_through_the_trace_store_the_claim_evidence_uses() -> None:
@@ -635,7 +646,7 @@ def test_a_map_moves_no_claim_evidence_digest_and_no_cap_measure() -> None:
     source = {"source": mapped.model_dump(mode="json")["source"]}
     added = len(json.dumps(source, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
     with_maps = claim_payload_bytes(_evidence(mapped), {}, maps=True)
-    assert with_maps - claim_payload_bytes(_evidence(bare), {}) == added - 1, (
+    assert with_maps - claim_payload_bytes(_evidence(bare), {}, maps=True) == added - 1, (
         "asked for, the map's key and value are counted, less the brace the document already had"
     )
 
@@ -766,3 +777,71 @@ def test_a_count_under_a_cut_keeps_a_stored_map_whose_decoder_only_a_newer_minor
     assert counted.documents == read.claim_evidence.documents
     assert counted.documents is not None and counted.documents[0].source is not None
     assert counted.documents[0].source.pieces[0].decoder == "json_literal@1"
+
+
+# --- one owner of what is provenance, and the cap's reserved bytes -----------------------------------------------------
+
+
+def test_what_is_provenance_is_said_once_on_the_evidence_and_every_reader_reads_it() -> None:
+    mapped = _evidence(_excerpted())
+    dropped = mapped.without_maps()
+
+    assert ClaimEvidence.DOCUMENT_PROVENANCE == frozenset({"source"})
+    assert mapped.provenance_free() == dropped.provenance_free(), "a map, and the record of its drop, are provenance"
+    assert "maps_dropped" not in mapped.provenance_free()
+    documents = mapped.model_dump(mode="json")["documents"]
+    assert mapped.provenance_free()["documents"][0].keys() == documents[0].keys() - {"source"}
+    assert mapped.measured() == {**mapped.provenance_free(), "maps_dropped": True}, "a decision reserves the record"
+    assert claim_evidence_digest(mapped) == canonical_digest(mapped.provenance_free())
+    decided = {"claim_evidence": mapped.measured(), "claim_grades": {}, "claim_grades_replaced": {}}
+    assert claim_payload_bytes(mapped, {}) == len(
+        json.dumps(decided, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+
+
+def test_evidence_stored_with_its_maps_dropped_at_exactly_the_cap_is_stored(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every decision reserves the record of a drop, so a payload decided at exactly the cap is stored within it with
+    its maps dropped; the same evidence over it by the record's bytes is refused when built, as every decision refuses
+    it, mapped or not."""
+    mapped = _evidence(_excerpted())
+    kept = stored_claim_evidence(mapped, {})
+    decided = claim_payload_bytes(mapped, {})
+    monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", decided)
+    monkeypatch.setattr(grading_module, "CLAIM_TRACE_BYTES", decided)
+
+    dropped = stored_claim_evidence(mapped, {})
+    trace = make_eval_trace(trace=[], claim_evidence=dropped)
+
+    assert kept is mapped and dropped == mapped.without_maps()
+    assert trace.stored_claims_bytes() <= decided
+    # Below what the dropped evidence is stored at, the same evidence with no map and no drop is refused alike: the
+    # record's bytes are reserved for every cell, mapped or not.
+    monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", trace.stored_claims_bytes() - 1)
+    unmapped = mapped.model_copy(update={"documents": dropped.documents})
+    assert unmapped.measured() == dropped.measured()
+    for evidence in (dropped, unmapped):
+        with pytest.raises(ValidationError, match="CLAIM_TRACE_BYTES allows"):
+            make_eval_trace(trace=[], claim_evidence=evidence)
+
+
+def test_a_stored_trace_whose_maps_do_not_fit_is_read_with_them_dropped_never_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A build before the maps keeps them unread and measures its cap without them, so it can store a trace whose maps
+    no longer fit beside what it added, stamped at the newest minor it read. This build reads it, its maps dropped and
+    the drop recorded, rather than refusing the cell; building such a trace is still refused."""
+    mapped = _evidence(_excerpted())
+    stored = make_eval_trace(trace=[], result_id="res-1", claim_evidence=mapped).to_dict()
+    bare = len(
+        json.dumps({"claim_evidence": mapped.provenance_free()}, ensure_ascii=False, separators=(",", ":")).encode()
+    )
+    monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", bare + 8)
+
+    read = EvalTrace.from_dict(stored)
+
+    assert read.claim_evidence == mapped.without_maps(), "its maps dropped, and the drop recorded"
+    assert read.to_dict()["claim_evidence"]["maps_dropped"] is True
+    with pytest.raises(ValidationError, match="CLAIM_TRACE_BYTES allows"):
+        make_eval_trace(trace=[], result_id="res-1", claim_evidence=mapped)
+    monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", bare + 10_000)
+    assert EvalTrace.from_dict(stored).claim_evidence == mapped, "maps that fit are read as stored"
