@@ -78,6 +78,7 @@ from threetears.core.collections.file_set_files import (
     WRITTEN_BYTES_KEY,
     WRITTEN_GZIP_BYTES_KEY,
     TablePlan,
+    VersionOvertakenError,
     file_set_dir,
     file_set_gzip_path,
     file_set_time,
@@ -101,7 +102,13 @@ try:
     import pyarrow as pa
 
     from threetears.core.arrow_keys import PREFIX_WIDTH, KeyPrefixError, prefix_widths
-    from threetears.core.collections.cut_fulls import CutFull, CutFullRead, cut_full_rows_job, read_columns
+    from threetears.core.collections.cut_fulls import (
+        CutFull,
+        CutFullRead,
+        CutFullSpent,
+        cut_full_rows_job,
+        read_columns,
+    )
 
     _PYARROW = True
 except ImportError:  # NOSILENT: the arrow extra is optional; a file set refuses without it, saying so
@@ -511,7 +518,7 @@ class FileSetWriter:
 
     async def write_cut_full(
         self,
-        spec: FileSetSpec,
+        spec: FileSetSpec | Callable[[], FileSetSpec],
         version: int,
         copy: CopyAt,
         tables: Sequence[tuple[str, str | None]],
@@ -539,13 +546,20 @@ class FileSetWriter:
         the cut's full as :meth:`write_full` does. So a call holds the cut's rows, bounded by its largest scope; calls
         at once are the caller's (one a worker). Nothing is spilled: the only file written is the full on the volume.
 
+        **A spec learnt from ``produce``.** A caller may know its own tables' columns only once it has made them (the
+        reports pod learns a derived table's schema from its first recompute): ``spec`` may then be a callable,
+        evaluated before the read (the copy tables' columns, which it must not change) and again once ``produce`` has
+        returned (the spec the full is written under). WHY a callable on the same parameter, not ``produce`` answering
+        a spec too: the spec is the caller's state, so asking for it after ``produce`` adds no new answer shape to the
+        call, and a caller holding a fixed spec passes it as before.
+
         **A crash part way.** Nothing is listed until :meth:`write_full`'s job renames ``live.json``: a call that
         fails or dies before leaves the cut's old version live and served (its result slot discarded or swept, a full
         file written once under its own name stands unlisted), and the next call for the version completes it (the
         version's full or record already there is taken as written, ``file_set_files``' write-once names).
 
-        :param spec: the set's cut
-        :ptype spec: FileSetSpec
+        :param spec: the set's cut, or a callable answering it (evaluated before the read and after ``produce``)
+        :ptype spec: FileSetSpec | Callable[[], FileSetSpec]
         :param version: the version the full is at, after the cut's live one
         :ptype version: int
         :param copy: the copy at the version the rows are read at, leased by the caller (``moved_rows.CopyAt``: its
@@ -571,14 +585,17 @@ class FileSetWriter:
         :ptype reached: Mapping[str, str] | None
         :return: the record, what the read answered and cost, and the data time written
         :rtype: CutFull
-        :raises VersionOvertakenError: when the version is not after the live one (:meth:`write_full`)
-        :raises ValueError: when a table is not the spec's, or ``produce`` answers a copy table
+        :raises VersionOvertakenError: when the version is not after the live one (:meth:`write_full`); it and a
+            ``VersionListedOtherwiseError`` carry the read's answer and cost (``cut_fulls.CutFullSpent.on``)
+        :raises ValueError: when a table is not the spec's, ``produce`` answers a copy table or a table the spec
+            (as evaluated after it) declares no table for, or the spec changed a copy table's columns meanwhile
         """
+        before = spec() if callable(spec) else spec
         plain = []
         for name, scope_column in tables:
-            declared = spec.tables.get(name)
+            declared = before.tables.get(name)
             if declared is None:
-                raise ValueError(f"file set {spec.set_name}/{spec.cut}: {name!r} is not a table of its cut")
+                raise ValueError(f"file set {before.set_name}/{before.cut}: {name!r} is not a table of its cut")
             columns = tuple(declared.schema.names)
             plain.append(
                 (name, read_columns(columns, copy.schemas[name], scope_column, time_columns), columns, scope_column)
@@ -609,10 +626,19 @@ class FileSetWriter:
             own = {} if produce is None else dict(await produce(read.groups))
             copied = sorted(set(own) & {name for name, _scope in tables})
             if copied:
-                raise ValueError(f"file set {spec.set_name}/{spec.cut}: {copied} are copy tables, read here, not made")
+                raise ValueError(
+                    f"file set {before.set_name}/{before.cut}: {copied} are copy tables, read here, not made"
+                )
             rows.update(own)
+            after = spec() if callable(spec) else spec
+            _check_same_copy_tables(before, after, plain)
             data_time = _full_time(read.newest_micros, last_time)
-            record = await self.write_full(spec, version, rows, data_time=data_time, reached=reached)
+            try:
+                record = await self.write_full(after, version, rows, data_time=data_time, reached=reached)
+            except VersionOvertakenError as refused:
+                # the refusal is the write's own, caught by its type as before; the read it follows still ran
+                CutFullSpent(read, read_cost).onto(refused)
+                raise
         finally:
             if segment is not None:
                 await segment.aclose()
@@ -835,6 +861,18 @@ def _full_time(newest_micros: int | None, last: datetime | None) -> datetime:
     found = None if newest_micros is None else _EPOCH + timedelta(microseconds=newest_micros)
     moments = [moment for moment in (found, last) if moment is not None]
     return max(moments) if moments else datetime.now(UTC)
+
+
+def _check_same_copy_tables(before: FileSetSpec, after: FileSetSpec, plain: Sequence[tuple[Any, ...]]) -> None:
+    """refuse a spec evaluated after ``produce`` that changed a copy table's columns from those the read wrote (its
+    rows were read in the first spec's columns): a caller's spec may learn its own tables, never move the copy's."""
+    moved = sorted(
+        name
+        for name, _read, columns, _scope in plain
+        if name not in after.tables or tuple(after.tables[name].schema.names) != columns
+    )
+    if moved:
+        raise ValueError(f"file set {after.set_name}/{after.cut}: the spec changed copy tables {moved} during the full")
 
 
 def _check_known(spec: FileSetSpec, tables: Mapping[str, Any]) -> None:

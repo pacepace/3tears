@@ -17,7 +17,8 @@ the cut are written into the result slot before the next table is read, so the w
 cut at a time (:attr:`CutFullRead.most_rows_held`); the parts are mapped (their pages the store's) and only the cut's
 rows are copied.
 
-**What it answers.** The rows' names in the slot, the rows the mapped parts held (read), the newest instant among the
+**What it answers.** The rows' names in the slot, the rows the mapped parts held (read), the cut's rows written
+into the slot (what a consumer counts as written), the newest instant among the
 declared time columns of the cut's rows (as seconds, rounded to the microsecond half to even, so a version's data time
 is the same whichever writer made it), and the distinct values of a declared group column the cut's rows name (a
 consumer's derived tables are recomputed for them): plain data, a few hundred names at most.
@@ -28,7 +29,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 import numpy as np
 import pyarrow as pa
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
     # the record's type only: ``file_sets`` imports this module, so this names it for the checker alone
     from threetears.core.collections.file_sets import FileSetVersion
 
-__all__ = ["CutFull", "CutFullRead", "cut_full_rows_job", "read_columns"]
+__all__ = ["CutFull", "CutFullRead", "CutFullSpent", "cut_full_rows_job", "read_columns"]
 
 #: a cut table as it crosses to the worker: its name, the columns read (the copy's order), the columns written (the
 #: file set's order), and the column the cut slices it by (None: shipped whole in every cut)
@@ -64,6 +65,8 @@ class CutFullRead:
 
     :ivar entries: each table that holds a row of the cut and its rows' name in the result slot
     :ivar rows_read: the rows the parts it mapped held (before the cut's filter)
+    :ivar rows_written: the cut's rows it wrote into the result slot, every table's (after the cut's filter): the
+        copy rows the full holds
     :ivar newest_micros: the newest instant among the declared time columns of the cut's rows, in microseconds since
         the epoch; None when no row names one
     :ivar groups: the distinct values of the declared group column the cut's rows name, as text, sorted
@@ -73,6 +76,7 @@ class CutFullRead:
 
     entries: tuple[tuple[str, str], ...]
     rows_read: int
+    rows_written: int
     newest_micros: int | None
     groups: tuple[str, ...]
     parts_mapped: int
@@ -87,10 +91,11 @@ class CutFullRead:
         :return: it, read
         :rtype: CutFullRead
         """
-        entries, rows_read, newest, groups, mapped, most = answer
+        entries, rows_read, rows_written, newest, groups, mapped, most = answer
         return cls(
             tuple((str(t), str(n)) for t, n in entries),
             int(rows_read),
+            int(rows_written),
             None if newest is None else int(newest),
             tuple(groups),
             int(mapped),
@@ -114,6 +119,46 @@ class CutFull:
     read: CutFullRead
     read_cost: JobCost
     data_time: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CutFullSpent:
+    """the read a refused full had done, carried on the refusal: when
+    :meth:`~threetears.core.collections.file_sets.FileSetWriter.write_cut_full`'s write is refused because the version
+    is listed already or overtaken (``file_set_files.VersionOvertakenError``, ``VersionListedOtherwiseError``), the
+    error raised is the write's own, and this rides on it (:meth:`on`), so its caller still counts the work the read
+    did. WHY on the error, not an answer: the refusal is the write's outcome, caught by its type as before; a second
+    return path for the same outcome would make every caller handle both.
+
+    :ivar read: what the read of the cut's rows answered
+    :ivar read_cost: what the read job cost, measured in its worker
+    """
+
+    read: CutFullRead
+    read_cost: JobCost
+
+    #: the attribute it rides on the refusal under
+    ATTRIBUTE: ClassVar[str] = "cut_full_spent"
+
+    def onto(self, error: BaseException) -> None:
+        """carry this on a refusal (its attributes, so it crosses a pickle whole, ``errors.PicklesWhole``).
+
+        :param error: the refusal raised
+        :ptype error: BaseException
+        """
+        vars(error)[self.ATTRIBUTE] = self
+
+    @classmethod
+    def on(cls, error: BaseException) -> CutFullSpent | None:
+        """the read a refused full had done, as its refusal carries it; None for an error that carries none.
+
+        :param error: the refusal caught
+        :ptype error: BaseException
+        :return: what the read answered and cost, or None
+        :rtype: CutFullSpent | None
+        """
+        held = getattr(error, cls.ATTRIBUTE, None)
+        return held if isinstance(held, cls) else None
 
 
 def _split_by(files: TablePartFiles, scope_column: str | None) -> bool:
@@ -214,15 +259,15 @@ def cut_full_rows_job(
     :ptype group_column: str | None
     :param slot: the result's slot: the store's root, its id, its bytes
     :ptype slot: tuple[str, str, int]
-    :return: :class:`CutFullRead`'s fields as a plain tuple: the rows' names, the rows read, the newest instant, the
-        groups, and what it mapped and held
+    :return: :class:`CutFullRead`'s fields as a plain tuple: the rows' names, the rows read, the rows written, the
+        newest instant, the groups, and what it mapped and held
     :rtype: tuple
     """
     parts = version_parts(store_root, version)
     entries: list[tuple[str, str]] = []
     seconds: list[pa.Array] = []
     groups: list[pa.Array] = []
-    read = mapped = most = 0
+    read = written_rows = mapped = most = 0
     root, slot_id, max_bytes = slot
     with SegmentSlot(root=root, slot_id=slot_id, max_bytes=max_bytes).writing() as step:
         for index, (name, columns, written, scope_column) in enumerate(tables):
@@ -243,11 +288,12 @@ def cut_full_rows_job(
                 rows_name = f"{_ROWS}{index}"
                 step({rows_name: rows.select(list(written))})
                 entries.append((name, rows_name))
+                written_rows += rows.num_rows
             # the table's rows are in the slot now: let go before the next table is read
             del rows
     # the groups cross back as the few hundred names they are, made distinct in Arrow by the shared helper
     named = distinct_scopes(pc.drop_null(pa.concat_arrays(groups)), "") if groups else ()
-    return (tuple(entries), read, _newest_micros(seconds), tuple(named), mapped, most)
+    return (tuple(entries), read, written_rows, _newest_micros(seconds), tuple(named), mapped, most)
 
 
 def read_columns(

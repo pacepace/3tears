@@ -16,7 +16,12 @@ that scope's parts and its parts of many alone; a table given no scope column sh
 table at a time; the caller's own tables are made for the distinct `group_column` values those rows name
 (`produce`); then `write_full` writes them all, the copy rows lent where the read left them. The data time is the
 rows' newest instant among `time_columns`, never before `last_time`. It answers `cut_fulls.CutFull`: the record, what
-the read mapped, read and held (`CutFullRead`), its cost, and the data time. What is written, the live chain's move
+the read mapped, read, wrote (`CutFullRead.rows_written`: the cut's copy rows the full holds, after its filter) and
+held (`CutFullRead`), its cost, and the data time. `spec` may be a callable, evaluated before the read and again after
+`produce` returns, for a caller that learns its own tables' columns only from making them; a spec that still declares
+no table `produce` made refuses naming it before anything is written, and one that changed a copy table's columns
+refuses too. A write refused as overtaken or listed otherwise (`VersionOvertakenError`, `VersionListedOtherwiseError`)
+is raised as before and carries the read's answer and cost (`cut_fulls.CutFullSpent.on(error)`). What is written, the live chain's move
 and the record are `write_full`'s, unchanged: the full's bytes equal those `write_full` writes of the same rows. A
 call that fails before `write_full` lists nothing (the cut's old version stays live); the next call completes the
 version. Memory: the read's worker holds one table's rows of the cut at a time. Why: the reports owner's ruling of
@@ -24,8 +29,9 @@ version. Memory: the read's worker holds one table's rows of the cut at a time. 
 and a write of its own.
 
 **Consumers (reports):** `pod/browser_files.py` `BrowserFiles._write` calls `write_cut_full` in place of
-`browser_changes_job` and its `_land` write (a follow-on order, once `browser_files.py` is free); `browser_changes_job`,
-`_full_rows`, `_read`'s full use and `_sliced` go.
+`browser_changes_job` and its `_land` write, its spec given as `lambda: self._spec(...)` (its derived tables' columns
+learnt in `produce`), its rows written counted from `rows_written`, and a refused write's read counted from
+`CutFullSpent.on`; `browser_changes_job` and `_sliced` go.
 
 ### agent-tools: a run's shared outcome is written again when a figure it handed off is measured
 

@@ -5,7 +5,9 @@ The contract, counted, never timed, at night size (1,000,000 rows over 51 scope 
 a scope's full maps that scope's parts alone and holds one table's rows of the cut at once; its file is byte for byte
 the full :meth:`~threetears.core.collections.file_sets.FileSetWriter.write_full` writes of the same rows; the
 caller's own tables are made for the groups the cut's rows name; a call that fails part way leaves the old version
-live and the next call completes it; a cut of every scope reads every part.
+live and the next call completes it; a cut of every scope reads every part; a spec may be learnt from the caller's
+own tables (evaluated after ``produce``); the copy rows written are counted; a refused write still carries what its
+read did.
 """
 
 from __future__ import annotations
@@ -20,9 +22,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
-from threetears.core.collections.file_set_files import file_set_dir, read_file_set_full
+from threetears.core.collections.cut_fulls import CutFullSpent
+from threetears.core.collections.file_set_files import (
+    VersionListedOtherwiseError,
+    VersionOvertakenError,
+    file_set_dir,
+    read_file_set_full,
+)
 from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, FileSetWriter
-from threetears.core.process_workers import ProcessWorkers
+from threetears.core.process_workers import JobCost, ProcessWorkers
 from threetears.core.shared_arrow import SharedArrowStore, version_parts
 
 from packages.core.tests.unit.collections.moved_keys_world import (
@@ -59,15 +67,16 @@ _TIMES: Final = ("upload_timestamp",)
 _RESULTS_TIME: Final = datetime(2026, 11, 3, 23, 0, tzinfo=UTC)
 
 
-def _spec(cut: str) -> FileSetSpec:
-    """a cut of the set: each copy table's columns as the copy types them, and the caller's own table."""
+def _spec(cut: str, *, made: bool = True) -> FileSetSpec:
+    """a cut of the set: each copy table's columns as the copy types them, and (``made``) the caller's own table."""
     tables = {
         table: FileSetTable(
             schema=pa.schema([SCHEMAS[table].field(column) for column in columns]), key=key, kind="newest"
         )
         for table, (columns, key) in SET_TABLES.items()
     }
-    tables[_MADE] = FileSetTable(schema=_MADE_SCHEMA, key=("item_key",), kind="newest")
+    if made:
+        tables[_MADE] = FileSetTable(schema=_MADE_SCHEMA, key=("item_key",), kind="newest")
     return FileSetSpec(set_name="items", cut=cut, tables=tables)
 
 
@@ -152,6 +161,9 @@ async def test_a_scopes_full_at_night_size_maps_that_scopes_parts_alone_and_hold
     assert written[RESULTS_TABLE].num_rows == va
     assert pc.all(pc.equal(written[RESULTS_TABLE][SCOPE_COLUMN], "VA")).as_py()
     assert written[BINS_TABLE].num_rows == 3
+    # the copy rows written are the copy tables' rows the full holds, counted after the cut's filter
+    assert done.read.rows_written == sum(written[table].num_rows for table, _scope in _TABLES if table in written)
+    assert done.read.rows_written == va + 4 + 3 + 2
     assert _live_version(tmp_path / "files", "VA") == 1
 
 
@@ -263,3 +275,85 @@ async def test_a_cut_of_every_scope_reads_every_part(
     assert done.read.parts_mapped == 52 + 2 + 1 + 2
     assert done.read.rows_read == NIGHT_ROWS + 10 + 8 + 3 + 4
     assert done.read.most_rows_held == NIGHT_ROWS + 10
+
+
+class _Learnt:
+    """a caller that learns its own table's columns from its first recompute (the reports pod's derived tables): its
+    spec names the table only once ``produce`` has run; with ``learns`` off it never does."""
+
+    def __init__(self, *, learns: bool = True) -> None:
+        self.learns = learns
+        self.known = False
+        self.made = _Made()
+
+    def spec(self) -> FileSetSpec:
+        return _spec("VA", made=self.known)
+
+    async def produce(self, groups: tuple[str, ...]) -> Mapping[str, Any]:
+        self.known = self.learns
+        return await self.made(groups)
+
+
+async def test_a_spec_learnt_from_produce_is_taken_after_it_and_one_still_missing_a_made_table_refuses_by_name(
+    workers: ProcessWorkers, store: SharedArrowStore, copy: NightCopy, tmp_path: Path
+) -> None:
+    """Flips if a spec given as a callable is read only before ``produce`` (a fresh caller's spec names its own table
+    only once it has made it: the full is refused, "declares no table"), or if a spec that still omits a made table
+    writes or lists anything: it refuses naming the table, before any file is written."""
+    root = tmp_path / "files"
+    writer = FileSetWriter(root, workers=workers, handoff=store)
+    learnt = _Learnt()
+    with copy.store.lease(copy.version):
+        done = await writer.write_cut_full(
+            learnt.spec,
+            1,
+            copy.at(),
+            _TABLES,
+            scope="VA",
+            time_columns=_TIMES,
+            group_column="item_key",
+            produce=learnt.produce,
+        )
+    written = read_file_set_full(root, "items", "VA", done.record.live["files"][0]["name"])
+    assert written[_MADE].num_rows == 3
+    assert _live_version(root, "VA") == 1
+
+    never = _Learnt(learns=False)
+    other = tmp_path / "never"
+    with pytest.raises(ValueError, match=r"declares no table \['made'\]"), copy.store.lease(copy.version):
+        await FileSetWriter(other, workers=workers, handoff=store).write_cut_full(
+            never.spec,
+            1,
+            copy.at(),
+            _TABLES,
+            scope="VA",
+            time_columns=_TIMES,
+            group_column="item_key",
+            produce=never.produce,
+        )
+    assert never.made.given == [("VA-G", "VA-H", "VA-S")]
+    assert not file_set_dir(other, "items", "VA").exists() or not any(file_set_dir(other, "items", "VA").rglob("*"))
+
+
+async def test_a_refused_write_carries_what_its_read_did(
+    workers: ProcessWorkers, store: SharedArrowStore, copy: NightCopy, night_parts: dict[str, pa.Table], tmp_path: Path
+) -> None:
+    """Flips if a full refused because another write listed a later version (``VersionOvertakenError``) or listed this
+    version under another definition (``VersionListedOtherwiseError``) loses its read's rows and cost: each refusal
+    carries them (``CutFullSpent.on``), the rows read those of VA's four parts."""
+    writer = FileSetWriter(tmp_path / "files", workers=workers, handoff=store)
+    read = night_parts["VA"].num_rows + 4 + 3 + 2
+    await _full(writer, copy, "VA", 2, _Made())
+    with pytest.raises(VersionOvertakenError) as overtaken:
+        await _full(writer, copy, "VA", 1, _Made())
+    spent = CutFullSpent.on(overtaken.value)
+    assert spent is not None and spent.read.rows_read == read and isinstance(spent.read_cost, JobCost)
+
+    # version 3 listed by a full of another definition (no made table): a full of version 3 under this one is refused
+    with copy.store.lease(copy.version):
+        await writer.write_cut_full(_spec("VA", made=False), 3, copy.at(), _TABLES, scope="VA", time_columns=_TIMES)
+    with pytest.raises(VersionListedOtherwiseError) as listed:
+        await _full(writer, copy, "VA", 3, _Made())
+    spent = CutFullSpent.on(listed.value)
+    assert spent is not None and spent.read.rows_read == read and spent.read.rows_written == read
+    assert CutFullSpent.on(ValueError("any other")) is None
