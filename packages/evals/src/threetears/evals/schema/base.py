@@ -296,6 +296,22 @@ def without_computed_field_echo(model: type[BaseModel], data: Any) -> Any:
 _NEWER_MINOR_READ = "threetears.evals.newer_minor_read"
 
 
+#: The validation-context key :meth:`CoreDocumentModel.from_dict` sets on every stored read, and nothing else does.
+_STORED_READ = "threetears.evals.stored_read"
+
+
+def stored_read(info: ValidationInfo) -> bool:
+    """Whether this validation is a stored read (:meth:`CoreDocumentModel.from_dict`), never a construction or a
+    payload: told by the validation's context, so no state outside it is read and two hosts in one process never share
+    it.
+
+    :param info: The validation's info, as a validator is handed it.
+    :return: Whether it is a stored read.
+    """
+    context = info.context
+    return isinstance(context, Mapping) and context.get(_STORED_READ) is True
+
+
 def _newer_minor_read(info: ValidationInfo) -> int | None:
     """The newer minor a stored read is reading at, or ``None`` when this validation is not one."""
     context = info.context
@@ -652,8 +668,8 @@ class CoreDocumentModel(EvalDocumentModel, CoreShapeModel):
         if declared is None:
             upgraded.pop("doc_type", None)
         if newer:
-            return cls.model_validate(upgraded, context={_NEWER_MINOR_READ: stored_minor})
-        return cls.model_validate(upgraded)
+            return cls.model_validate(upgraded, context={_STORED_READ: True, _NEWER_MINOR_READ: stored_minor})
+        return cls.model_validate(upgraded, context={_STORED_READ: True})
 
     @classmethod
     def _refused(cls, field: str, value: Any, refused: CoreVersionRefused) -> ValidationError:
@@ -757,5 +773,6 @@ __all__ = [
     "VerbatimObject",
     "VerbatimText",
     "known_unless_newer_minor",
+    "stored_read",
     "without_computed_field_echo",
 ]

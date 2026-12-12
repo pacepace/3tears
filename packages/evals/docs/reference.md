@@ -205,13 +205,13 @@ The engine's stored shapes and the ports a host implements: what is written down
 
 - **`CASSETTE_SCHEMA_VERSION`** · *host contract* · constant (int) · The version every cassette is written under, and the only one a read of one accepts.
   <br>`= 1`
-- **`CLAIM_DOCUMENT_BYTES`** · constant (int) · The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized.
+- **`CLAIM_DOCUMENT_BYTES`** · constant (int) · The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized without their text maps.
   <br>`= 1048576`
 - **`CORE_BASELINE_VERSION`** · *host contract* · constant (int) · The oldest core major this build reads: always `CORE_SCHEMA_VERSION`, since the core ships no upgrader and a core major is a baseline reset that moves both.
   <br>`= 15`
 - **`CORE_RESET_DOC_TYPES`** · constant (frozenset) · Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - **`CORE_SCHEMA_MINOR`** · *host contract* · constant (int) · The core minor this build writes within `CORE_SCHEMA_VERSION`.
-  <br>`= 28`
+  <br>`= 29`
 - **`CORE_SCHEMA_VERSION`** · *host contract* · constant (int) · The core version this build writes. Every bump is a baseline reset, appends one line here and moves `CORE_BASELINE_VERSION` with it.
   <br>`= 15`
 - **`COST_CAP_ORIGINS`** · *host contract* · constant (tuple) · The values of `CostCapOrigin` this build knows, in the order its readers list them.

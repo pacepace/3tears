@@ -50,6 +50,8 @@ from threetears.evals.kernel.claims.grading import (
     criterion_fingerprints,
     grade_tally,
     refuse_web_without_search,
+    stored_claim_evidence,
+    stored_claim_tallies,
 )
 from threetears.evals.kernel.claims.web import StoredCheck, stored_checks
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, StorageError, ValidationFailedError
@@ -714,8 +716,17 @@ def apply_claim_regrade(
     # A stored record described the grade a criterion graded again replaces, so it goes with it.
     records = {name: record for name, record in inputs.trace.claim_losses.items() if name not in regraded}
     records.update(losses or {})
+    # Its room was checked without the documents' text maps; where the trace would not also hold them, they are
+    # dropped as a whole and the drop recorded on the evidence and every tally.
+    evidence = stored_claim_evidence(inputs.claim_evidence, grades, replaced)
+    tallies = stored_claim_tallies(tallies, evidence)
     trace = inputs.trace.model_copy(
-        update={"claim_grades": grades, "claim_losses": records, "claim_grades_replaced": replaced}
+        update={
+            "claim_evidence": evidence,
+            "claim_grades": grades,
+            "claim_losses": records,
+            "claim_grades_replaced": replaced,
+        }
     )
     record = ClaimRegrade(
         criteria=list(inputs.regrade),
@@ -796,7 +807,13 @@ def apply_claim_rejudge(
     records.update(losses or {})
     if grades or set(regraded) & set(inputs.trace.claim_grades) or records != inputs.trace.claim_losses:
         kept = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in regraded}
-        trace = inputs.trace.model_copy(update={"claim_grades": {**kept, **grades}, "claim_losses": records})
+        held = {**kept, **grades}
+        # As a re-grade's: the maps yield where the trace would not also hold them, the drop recorded.
+        evidence = stored_claim_evidence(inputs.claim_evidence, held, inputs.trace.claim_grades_replaced)
+        tallies = stored_claim_tallies(tallies, evidence)
+        trace = inputs.trace.model_copy(
+            update={"claim_evidence": evidence, "claim_grades": held, "claim_losses": records}
+        )
     order = [name for name in (criterion.name for criterion in inputs.template.claim_criteria) if name in regraded]
     prior: dict[str, ClaimLoss] = {}
     for name in order:

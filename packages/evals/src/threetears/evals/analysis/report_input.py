@@ -681,6 +681,12 @@ class Judged(_Part):
         exclude_if=lambda value: not value,
         description="On a claim reading: the cells whose web checks read a recording, never a live search, by arm.",
     )
+    maps_dropped: dict[str, int] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="On a claim reading: the cells whose hosts' text maps were dropped before the trace was stored, "
+        "since they would not fit beside its grades, by arm. Provenance only: every count and reading stands.",
+    )
 
 
 class Contrast(_Part):

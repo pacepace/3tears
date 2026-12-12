@@ -22,8 +22,9 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   the web budget (``claims_lost:<criterion>``, ``claims_pending:<criterion>``, ``claims_unread:<criterion>``,
   ``claims_silent:<criterion>``, ``claims_web_skipped:<criterion>``, ``claims_web_unstored:<criterion>`` for claims
   a re-grade from what was stored had no web check for, ``claims_web_lost:<criterion>`` for a web step
-  that failed, and ``claims_web_replayed:<criterion>`` for web checks that read a recording, naming the arms), and
-  looks past their plan.
+  that failed, and ``claims_web_replayed:<criterion>`` for web checks that read a recording, naming the arms; and
+  ``claims_maps_dropped:<criterion>``, in the method section, for cells whose hosts' text maps were dropped at the
+  trace's cap), and looks past their plan.
 - *The bundle's* (:func:`from_bundle`): results with no ordered time, and request settings not confirmed as sent.
 
 **Ids are unique by construction**, and :func:`raise_caveats` refuses two different entries under one id rather than
@@ -199,6 +200,8 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         # Method reach, never first-screen.
         "latency": None,
         "unreported": None,
+        # Some cells' text maps were dropped at the trace's cap: provenance, which no reading reads.
+        "claims_maps_dropped": None,
         # A figure that cannot be computed is stated in its table cell, one step down.
         "not_available": None,
     }
@@ -1103,6 +1106,7 @@ _CLAIM_KINDS: Final[tuple[tuple[str, str], ...]] = (
     ("claims_web_unstored", "web_unstored"),
     ("claims_web_lost", "web_lost"),
     ("claims_web_replayed", "web_replayed"),
+    ("claims_maps_dropped", "maps_dropped"),
 )
 
 
@@ -1133,7 +1137,8 @@ def _claims(report_input: ReportInput) -> Iterator[CaveatEntry]:
             report_input,
             f"{kind}:{criterion}",
             kind,
-            "report" if not asked or lead in asked else "scoped",
+            # A kind of no class (dropped text maps) qualifies no reading: it lands in the method section.
+            "method" if CLASS_OF_KIND[kind] is None else "report" if not asked or lead in asked else "scoped",
             arms=[arm.id for arm in report_input.arms if arm.id in arms] or sorted(arms),
             readings=readings,
         )

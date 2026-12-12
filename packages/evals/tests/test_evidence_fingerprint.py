@@ -62,6 +62,8 @@ from threetears.evals.kernel.storage import EvalStorage
 from threetears.evals.schema.hashing import UnhashableContentError, input_digest, input_json, round_figures
 from threetears.evals.run.ratings import rate_result
 from threetears.evals.schema.models import (
+    ClaimJudgeCounts,
+    ClaimTally,
     EvalResult,
     EvalRun,
     EvalTestCase,
@@ -70,6 +72,8 @@ from threetears.evals.schema.models import (
     RunCompleteness,
 )
 from threetears.evals.storage import InMemoryDocumentStore
+from packages.evals.tests.clock_support import FIXED_AT
+from packages.evals.tests.factories import make_eval_result
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_campaign
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
@@ -1296,3 +1300,61 @@ def test_every_member_attested_moves_the_fingerprint_and_only_the_runs() -> None
     assert _moved(before, one) == {"runs"}
     assert _moved(one, other) == {"runs"}
     assert len({before.fingerprint(), one.fingerprint(), other.fingerprint()}) == 3
+
+
+# --- a field a claim tally gains at its default moves no stored fingerprint -------------------------------------------
+
+#: A cell's claim tally with no text map: four asserted specific claims, one contradicted, three grounded.
+_CLAIM_COUNTS = ClaimJudgeCounts(
+    served_model="judge-m",
+    judge_temperature=0.0,
+    judge_sent_settings=None,
+    claims=4,
+    asserted=4,
+    hedged=0,
+    attributed=0,
+    asserted_specific=4,
+    grounded_specific=3,
+    contradicted=1,
+    asserted_contradicted=1,
+    hedged_contradicted=0,
+    attributed_contradicted=0,
+    unverifiable=0,
+    true_ungrounded=0,
+    web_decided=0,
+    evidence_conflicts=0,
+    web_checked=0,
+    web_skipped=0,
+)
+_CLAIM_TALLY = ClaimTally(
+    criterion_fingerprint="a" * 64,
+    documents_declared=True,
+    grounded=True,
+    units=2,
+    units_with_false=1,
+    session_claims=1,
+    by_judge=(_CLAIM_COUNTS,),
+    asserted_true=3,
+)
+
+#: The results digest of that tally's result, read as the stored result and as its reading, taken at ``ca5c42dcd``
+#: (``evals/main`` before the text map): each route renders a default as it always did.
+_CLAIM_RESULT_BEFORE_MAPS: Final = {
+    "result": "43df259ac6f3a39eabde221c9c5e8db0b9d6cdd4a7ee5c6e626c902b7a85ee2e",
+    "reading": "48c2fd54b96006067eefe663ab0ddb669333e59df639c03f04ddb0722d98d859",
+}
+
+
+def _claim_result_digests(tally: ClaimTally) -> dict[str, str]:
+    result = make_eval_result(id="res-claims", scored_at=FIXED_AT, claim_tallies={"rules.claims": tally})
+    return {"result": result_evidence(result), "reading": result_evidence(ResultReading.of(result))}
+
+
+def test_a_field_a_claim_tally_gained_at_its_default_moves_no_stored_fingerprint() -> None:
+    """The claim tally's evidence shape is read off its declarations, so a field it gains is evidence the day it
+    lands; a field added later (``maps_dropped``, False) is left out while it holds its default, by either route a
+    result reaches the digest, and once set it moves the fingerprint, as evidence does."""
+    assert _claim_result_digests(_CLAIM_TALLY) == _CLAIM_RESULT_BEFORE_MAPS
+    moved = _claim_result_digests(_CLAIM_TALLY.model_copy(update={"maps_dropped": True}))
+    assert moved["result"] != _CLAIM_RESULT_BEFORE_MAPS["result"]
+    assert moved["reading"] != _CLAIM_RESULT_BEFORE_MAPS["reading"]

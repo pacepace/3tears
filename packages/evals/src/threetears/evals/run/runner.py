@@ -94,6 +94,8 @@ from threetears.evals.kernel.claims.grading import (
     grade_criterion,
     grade_or_loss,
     refuse_web_without_search,
+    stored_claim_evidence,
+    stored_claim_tallies,
 )
 from threetears.evals.kernel.claims.web import SearchBill, query_price, search_bill, send_search
 from threetears.evals.kernel.covariates import (
@@ -776,9 +778,14 @@ class _ClaimsPhase:
         failures = {**self.failures, **dict.fromkeys(cut, unfinished)} if cut else dict(self.failures)
         lost = {name: loss for name, loss in failures.items() if loss is not None}
         grades = {**self.grades, **{name: graded.grade for name, graded in kept.items()}}
+        # Every cap was decided without the documents' text maps; where the trace would not also hold them, they are
+        # dropped as a whole and the drop recorded on the evidence and every tally, never silently.
+        evidence = stored_claim_evidence(self.evidence, grades)
         return _ClaimsRecord(
-            evidence=self.evidence if self.stored else None,
-            tallies={**self.tallies, **{name: graded.tally for name, graded in kept.items()}},
+            evidence=evidence if self.stored else None,
+            tallies=stored_claim_tallies(
+                {**self.tallies, **{name: graded.tally for name, graded in kept.items()}}, evidence
+            ),
             failures=lost,
             grades=grades,
             fingerprints=dict(self.fingerprints),

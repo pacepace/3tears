@@ -6,6 +6,46 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: an evidence document carries the host's text map onto its sources
+
+**Added:** an evidence document may carry `source`, the host's map from the text a candidate was shown onto the
+documents that text was cut, excerpted or rendered from. 3tears checks it when the document is built, stores it with
+the evidence and returns it as sent. The map decides nothing: no grade, fingerprint, identity, pooling key or digest
+reads it, the claim evidence digest a grade names included, so a cell graded with a map grades as it does without one,
+and a host can add or fix a map without moving any of them. A host that sends no map sees one change: the 20
+bytes the claims cap now reserves for every cell (below).
+
+**Hosts:** to send a map, set `EvidenceDocument.source` to a `TextMap` (core minor 15.29, optional, left out while
+unset): `document`, the default source, and `pieces`, in order. A source document is named `doc_` and the SHA-256, in
+lowercase hex, of its exact UTF-8 text, with no normalization, trimming or line-ending change; for a UTF-8 response body
+with no byte-order mark, kept as decoded, that is the search fetch record's `body_sha256`, so a map joins its fetch by
+id. Each piece (`TextMapPiece`) sits at `at`, a [start, end) in code points of the document's text, and is one of:
+
+- a span: `from`, a [start, end) in its source, `decoder` (`identity@1`, the text itself, or `json_string@1`, a JSON
+  string's content with its escapes as written), and `document` where it is not the default;
+- a literal: `literal`, text the host wrote;
+- a rule: `rule`, a label `<name>@<version>` such as `excerpt@1`, and `text`, the text that rule wrote.
+
+A map is refused when built, naming the piece and the rule it broke, when its pieces do not cover the text exactly and
+in order from 0, a piece is empty, a literal's or rule's text is not the text at its place, a rule label is malformed,
+an `identity@1` span's `from` and `at` differ in length, a `json_string@1` span's `from` is shorter than its `at`, a
+decoder is one this build does not know (`TEXT_DECODERS`), a range or document id is malformed, or it holds more than
+`TEXT_MAP_PIECES` (16,384) pieces. Spans are not checked against their sources here; whoever holds a source does
+that.
+
+A map yields at the byte caps, so it never costs a grade. Documents are measured against `CLAIM_DOCUMENT_BYTES`,
+and the trace against `CLAIM_TRACE_BYTES`, without their maps for every decision: the evidence's check, the
+runner's evidence-alone check, the web checks a grade keeps and a re-grade's room. Where the trace would not also
+hold the maps, every map in the cell is dropped before it is stored, and the drop is recorded on the evidence
+(`ClaimEvidence.maps_dropped`) and on each tally (`ClaimTally.maps_dropped`), both left out while False. A report
+names such cells in its method section (`claims_maps_dropped`); no reading reads the drop. Every decision reserves
+the 20 bytes the drop's record takes, whether or not the cell carries a map, so a cell is decided alike with a map
+or without one and a stored trace never passes the cap; for every cell the claims cap is so 20 bytes tighter than
+before. A stored trace is read as stored, maps and all, and never refused for them, even one whose maps would not
+fit (a 15.28 build can write one back); only a write decides a drop, so such a trace's maps are dropped, and the
+drop recorded, when it is next written. A re-cut whose documents differ from the stored ones in their maps alone
+changes no document.
+
 ### evals: a citation the grader cannot repair leaves its claim unresolved, not the cell's groundedness lost
 
 **Changed:** a claim whose ground citation still fails its checks after its repair rounds, or that the cell's repair
