@@ -20,7 +20,11 @@ import json
 import re
 from datetime import UTC, datetime
 from html.parser import HTMLParser
-from typing import Final
+from importlib.metadata import version
+from typing import TYPE_CHECKING, Any, Final
+
+if TYPE_CHECKING:
+    from threetears.search.contracts.fetch_record import CharsetSource
 from urllib.parse import urljoin, urlsplit
 
 try:
@@ -31,6 +35,10 @@ try:
 except ImportError:  # NOSILENT: the extract extra is optional; extract() refuses with its name
     TRAFILATURA_INSTALLED = False
 
+#: the installed trafilatura's version, for the record of what made a page's text; read apart from the import, so
+#: missing package metadata raises as itself rather than reading as the extra not being installed.
+TRAFILATURA_VERSION: Final[str | None] = version("trafilatura") if TRAFILATURA_INSTALLED else None
+
 try:
     import charset_normalizer
 
@@ -39,8 +47,12 @@ except ImportError:  # NOSILENT: no detector; UTF-8 with replacement is the stat
     _CHARSET_DETECTOR = False
 
 __all__ = [
+    "ARTICLE_OPTIONS",
+    "JSON_INDENT",
     "POINTER_UNREADABLE",
+    "SEARCH_VERSION",
     "TRAFILATURA_INSTALLED",
+    "TRAFILATURA_VERSION",
     "WEB_SCHEMES",
     "page_article",
     "page_facts",
@@ -63,8 +75,18 @@ _META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?([A-Za-z0-9._:-]+)",
 #: How far into a page a ``<meta>`` charset is looked for (the HTML standard's prescan reads 1,024).
 _PRESCAN_BYTES: Final[int] = 4096
 
+#: The options :func:`page_article` passes trafilatura: none, so its defaults at :data:`TRAFILATURA_VERSION`. The
+#: record of what made a page's text names these, read from this one constant, so the two cannot drift.
+ARTICLE_OPTIONS: Final[dict[str, Any]] = {}
 
-def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, str, bool]:
+#: The indent :func:`page_written` shows JSON that parses with, recorded as that converter's setting.
+JSON_INDENT: Final[int] = 2
+
+#: This package's installed version: what versions :func:`page_written`, the one converter 3tears-search owns.
+SEARCH_VERSION: Final[str] = version("3tears-search")
+
+
+def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, str, CharsetSource, bool]:
     """A textual carrier, or a page's markup, as it came: decoded, and JSON that parses shown indented.
 
     :param body: the carrier's bytes
@@ -73,31 +95,33 @@ def page_written(body: bytes, content_type: str, as_json: bool) -> tuple[str, st
     :ptype content_type: str
     :param as_json: whether it says it is JSON, so it is shown indented when it parses
     :ptype as_json: bool
-    :return: the text, the charset it was decoded with, and whether it is JSON that does not parse
-    :rtype: tuple[str, str, bool]
+    :return: the text, the charset it was decoded with, where that charset came from (a ``CharsetSource``), and
+        whether it is JSON that does not parse
+    :rtype: tuple[str, str, CharsetSource, bool]
     """
-    decoded, charset = _decode(body, content_type)
+    decoded, charset, source = _decode(body, content_type)
     if not as_json:
-        return decoded, charset, False
+        return decoded, charset, source, False
     try:
-        return json.dumps(json.loads(decoded), indent=2, ensure_ascii=False), charset, False
+        return json.dumps(json.loads(decoded), indent=JSON_INDENT, ensure_ascii=False), charset, source, False
     except ValueError:
         # NOSILENT: JSON that does not parse is still the text the site sent, and is shown as sent (the caller notes it)
-        return decoded, charset, True
+        return decoded, charset, source, True
 
 
-def page_article(body: bytes, content_type: str) -> tuple[str, str]:
+def page_article(body: bytes, content_type: str) -> tuple[str, str, CharsetSource]:
     """A page's article, as trafilatura reads it from the decoded markup.
 
     :param body: the page's bytes
     :ptype body: bytes
     :param content_type: the response's ``Content-Type`` header
     :ptype content_type: str
-    :return: the article's text (``""`` when the extractor found none) and the charset the page was decoded with
-    :rtype: tuple[str, str]
+    :return: the article's text (``""`` when the extractor found none), the charset the page was decoded with, and
+        where that charset came from (a ``CharsetSource``)
+    :rtype: tuple[str, str, CharsetSource]
     """
-    markup, charset = _decode(body, content_type)
-    return trafilatura.extract(markup) or "", charset
+    markup, charset, source = _decode(body, content_type)
+    return trafilatura.extract(markup, **ARTICLE_OPTIONS) or "", charset, source
 
 
 def page_facts(body: bytes, content_type: str) -> tuple[str | None, str | None]:
@@ -112,7 +136,7 @@ def page_facts(body: bytes, content_type: str) -> tuple[str | None, str | None]:
     :raises Exception: whatever trafilatura raised reading the page's header; the caller reads
         the page without them and says so, since "the page does not say" is a different answer
     """
-    markup, _ = _decode(body, content_type)
+    markup, _, _ = _decode(body, content_type)
     found = trafilatura.metadata.extract_metadata(markup)
     if found is None:
         return None, None
@@ -149,7 +173,7 @@ def page_pointer(body: bytes, content_type: str, base: str) -> tuple[str | None,
     :raises ValueError: from ``urljoin``, on a ``citation_pdf_url`` that will not split, or when
         no frame address on the page splits (``http://[::1``)
     """
-    markup, _ = _decode(body, content_type)
+    markup, _, _ = _decode(body, content_type)
     parser = _FramesAndPointers()
     parser.feed(markup)
     parser.close()
@@ -192,7 +216,7 @@ def _day(value: object) -> datetime | None:
         return None
 
 
-def _decode(body: bytes, content_type: str) -> tuple[str, str]:
+def _decode(body: bytes, content_type: str) -> tuple[str, str, CharsetSource]:
     """Decode a page by what it says it is, then what it looks like.
 
     The header's ``charset`` first, then a byte-order mark, then a ``<meta>``
@@ -204,51 +228,52 @@ def _decode(body: bytes, content_type: str) -> tuple[str, str]:
     :ptype body: bytes
     :param content_type: the response's ``Content-Type`` header
     :ptype content_type: str
-    :return: the text and the charset it was decoded with
-    :rtype: tuple[str, str]
+    :return: the text, the charset it was decoded with, and where that charset came from (a ``CharsetSource``:
+        ``header``, ``byte-order-mark``, ``meta``, ``utf-8-valid``, ``detected``, ``utf-8-replacement``)
+    :rtype: tuple[str, str, CharsetSource]
     """
-    for name in _declared_charsets(body, content_type):
+    for name, source in _declared_charsets(body, content_type):
         try:
-            return body.decode(name), codecs.lookup(name).name
+            return body.decode(name), codecs.lookup(name).name, source
         except LookupError, UnicodeDecodeError:
             # NOSILENT: a charset the page names wrongly or that Python lacks; the next candidate is tried
             continue
     try:
-        return body.decode("utf-8"), "utf-8"
+        return body.decode("utf-8"), "utf-8", "utf-8-valid"
     except UnicodeDecodeError:
         # NOSILENT: not UTF-8, so the detector below decides
         pass
     if _CHARSET_DETECTOR:
         best = charset_normalizer.from_bytes(body).best()
         if best is not None and best.encoding:
-            return str(best), codecs.lookup(best.encoding).name
-    return body.decode("utf-8", errors="replace"), "utf-8"
+            return str(best), codecs.lookup(best.encoding).name, "detected"
+    return body.decode("utf-8", errors="replace"), "utf-8", "utf-8-replacement"
 
 
-def _declared_charsets(body: bytes, content_type: str) -> list[str]:
-    """The charsets a page declares, most authoritative first.
+def _declared_charsets(body: bytes, content_type: str) -> list[tuple[str, CharsetSource]]:
+    """The charsets a page declares, most authoritative first, each with where it was declared.
 
     :param body: the page's bytes
     :ptype body: bytes
     :param content_type: the response's ``Content-Type`` header
     :ptype content_type: str
-    :return: candidate charset names
-    :rtype: list[str]
+    :return: candidate charset names, each with its ``CharsetSource`` (``header``, ``byte-order-mark``, ``meta``)
+    :rtype: list[tuple[str, CharsetSource]]
     """
-    names: list[str] = []
+    names: list[tuple[str, CharsetSource]] = []
     header = _HEADER_CHARSET.search(content_type or "")
     if header:
-        names.append(header.group(1))
+        names.append((header.group(1), "header"))
     for mark, name in (
         (codecs.BOM_UTF8, "utf-8-sig"),
         (codecs.BOM_UTF16_LE, "utf-16"),
         (codecs.BOM_UTF16_BE, "utf-16"),
     ):
         if body.startswith(mark):
-            names.insert(0, name)
+            names.insert(0, (name, "byte-order-mark"))
     meta = _META_CHARSET.search(body[:_PRESCAN_BYTES])
     if meta:
-        names.append(meta.group(1).decode("ascii", errors="ignore"))
+        names.append((meta.group(1).decode("ascii", errors="ignore"), "meta"))
     return names
 
 

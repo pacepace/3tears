@@ -1,0 +1,2 @@
+# Fixture bodies are fingerprinted byte for byte: never normalise their line endings or whitespace.
+* -text

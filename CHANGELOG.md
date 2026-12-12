@@ -6,6 +6,46 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### search, agent-tools: each fetch records what it received, and what made it text (#1469)
+
+**Added:** `threetears.search.contracts.FetchRecord`, one per carrier whose response Extract received: when it
+arrived, its status, the URL that answered, how the bytes were got (`served`, `rendered`, `provider-supplied`,
+`revalidated`), the decoded body's `body_sha256` (hex), `body_length` and `body_complete` (taken after content decoding,
+before charset decoding: the body's identity), the bytes as received with content coding kept, as `received_sha1_base32`
+(RFC 4648 base32: the key a web archive indexes a capture by, WARC 1.1 §5.9), `received_length` and `content_encoding`
+(the header's codings, in order, `identity` dropped), and what made the text: a `Converter` (name, version, every output-changing setting), a `Decoding` (the charset, and
+whether the carrier declared it or it was detected) and a `TextCoverage` (characters, and pages for a paged carrier).
+`ContentSlot.fetch` is the record of the slot's own text; `Candidate.fetches` holds every carrier the latest read
+received, a followed frame or `citation_pdf_url` linked to its page, and a carrier whose bytes made no text, with why.
+A revalidation carries the reused fetch's facts forward beside its own time, and text a frame or `citation_pdf_url`
+supplied is revalidated at that carrier with its own validators (it was sent to the page); when that carrier answers
+neither 304 nor with text, the page is read afresh and followed again. The Tavily adapter records
+its text as provider-supplied. `TransportResponse` gains `body_complete` (default True; False when a read stopped before
+either stream ended) and the optional received facts (`received_sha1_base32`, `received_length`, `content_encoding`)
+with `content_undecodable`: a transport that cannot see the wire leaves them None, and the record then carries no
+archive key. `StandaloneTransport` states them: it reads the body raw (`aiter_raw`) and decodes gzip and deflate itself,
+asks for only those codings, and answers a body it cannot decode (an unknown coding, corrupt gzip) as what was
+received, with why, from `fetch` (`request` raises `TransportFailed`); its cap counts both the received and the decoded
+bytes. Each coding decodes in pieces of at most 64 KiB, counted against the cap as they leave, so stacked codings
+(`gzip, gzip`) are refused at the cap without holding what they expand to; every member of a gzip body is decoded, and
+bytes after a deflate stream's end make the body undecodable. `TransportResponse` refuses, where it is built, received
+facts no wire could produce: stated apart, malformed, an undecodable body that is not empty, or a length that disagrees
+with a body that has no content coding. `sha256_hex` and `sha1_base32` compute the two digest forms; the test vectors are in
+`packages/search/tests/test_fetch_record.py`.
+The existing facets are unchanged.
+
+**Changed:** `CarrierReader` takes a required `converter` with a version, and `CarrierText` a required keyword
+`whole` (plus `pages_read`/`pages_total` for a paged carrier): only the reader knows whether it read all of its carrier.
+A `CarrierText` whose counts contradict `whole` raises `ValueError` where it is made; through Extract, that carrier is
+recorded failed, naming the reader, and no other carrier is affected.
+`threetears.search.page_read`'s `page_article` and `page_written` also answer where the charset came from.
+
+**Consumers:** a host that builds a `CarrierReader` passes `converter=Converter(name=..., version=...)`, and its reader
+returns `CarrierText(..., whole=...)`; agent-tools' PDF reader already does. A host that calls `page_article` or
+`page_written` directly unpacks one more value. A host reading a page's source reads `candidate.content.fetch`, and
+every carrier received in `candidate.fetches`. A reader on 0.96 rejects a candidate carrying the new fields, as with
+any additive contract field (the skew stance in `search/contracts/_base.py`).
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
