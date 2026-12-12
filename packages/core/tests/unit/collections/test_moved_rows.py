@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import numpy as np
 import pyarrow as pa
@@ -32,6 +32,8 @@ from threetears.core.collections.shared_copy import ROWS, ChangePage, KeyedRefus
 from threetears.core.process_workers import ProcessWorkers
 from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore
 
+from threetears.core.collections import moved_keys as _moved_keys
+from threetears.core.collections import moved_rows as _moved_rows
 from threetears.core.collections.moved_keys import KeysVerdict, MovedKeys, UnknownReason, moved_keys
 from threetears.core.collections.moved_rows import CopyAt, MovedRows, RowsVerdict, TableCounts, moved_rows
 from threetears.core.collections.cut_update_costs import MeasuringPool
@@ -580,6 +582,55 @@ async def test_a_cuts_tables_are_read_in_one_job_their_keys_lent_and_nothing_han
         print(f"one job, 0 bytes handed; one job a table handed {handed} bytes in 4 jobs")  # noqa: T201
     finally:
         _close(rows, moved)
+
+
+#: the pieces both jobs' results are written in, shrunk for the split read below: a cut's 6,000 moved keys (about
+#: 130 KB) and their rows pass it many times over, as dev replay 17's 26-minute range's one state's keys (17,314,809
+#: bytes) passed the 16 MiB piece
+_SMALL_PIECE: Final = 32 << 10
+
+
+async def test_a_cuts_keys_and_rows_past_one_piece_are_written_in_parts_and_read_back_as_the_same_rows(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a cut's moved keys or found rows that pass one piece of their job's result fail the set's read (dev
+    replay 17: ``ResultFileTooBigError: table 't1k42' needs 17314809 bytes, more than one piece of 16777216 bytes``
+    failed every cut of 11 report sets at every move for the rest of the night, each later range longer), or if the
+    parts read back are not exactly the rows one file held: 6,000 keys moved in VA, read once with the jobs' pieces
+    as they are (each table one file) and once with the pieces shrunk to 32 KiB, give the same keys and the same
+    upserts in the same order, the shrunk read's tables each in several parts, every part within a piece."""
+    va = SCOPES.index("VA")
+    moves.commit(RESULTS_TABLE, results_delta([("VA", va + len(SCOPES) * n) for n in range(6_000)]))
+    whole_keys = await moves.keys(pool)
+    whole = await _rows(pool, whole_keys, "VA", copy)
+    monkeypatch.setattr(_moved_keys, "_RESULT_PIECE_BYTES", _SMALL_PIECE)
+    monkeypatch.setattr(_moved_rows, "_RESULT_PIECE_BYTES", _SMALL_PIECE)
+    split_keys = await moves.keys(pool)
+    split = await _rows(pool, split_keys, "VA", copy)
+    try:
+        keys_whole, keys_split = whole_keys.tables[RESULTS_TABLE], split_keys.tables[RESULTS_TABLE]
+        assert keys_whole.verdict is keys_split.verdict is KeysVerdict.KNOWN
+        cut_whole, cut_split = keys_whole.of_cut("VA"), keys_split.of_cut("VA")
+        assert cut_whole is not None and cut_split is not None and cut_whole.num_rows == 6_000
+        assert cut_split.equals(cut_whole), "the keys read back from parts are the one file's, in its order"
+        assert keys_split.cut_names == keys_whole.cut_names
+        upserts_whole = whole.tables[RESULTS_TABLE].upserts
+        upserts_split = split.tables[RESULTS_TABLE].upserts
+        assert upserts_whole is not None and upserts_split is not None
+        assert upserts_whole.rows.num_rows == 6_000
+        assert upserts_split.rows.equals(upserts_whole.rows), "the rows read back from parts are the one file's"
+        assert whole.tables[RESULTS_TABLE].counts == split.tables[RESULTS_TABLE].counts
+        # the whole read's tables are one file each; the shrunk read's in parts, each part's file within a piece
+        assert split_keys.segment is not None and whole_keys.segment is not None
+        (keys_name,) = keys_split.names_of_cut("VA")
+        assert keys_name not in whole_keys.segment.parts and upserts_whole.table not in upserts_whole.segment.parts
+        for segment, name in ((split_keys.segment, keys_name), (upserts_split.segment, upserts_split.table)):
+            held = segment.parts[name]
+            assert len(held.names) > 1, f"{name} is written in parts"
+            sizes = [(segment.files[f"{name}@{part}"]).stat().st_size for part in held.names]
+            assert max(sizes) <= _SMALL_PIECE, f"{name}'s parts each within a piece: {sizes}"
+    finally:
+        _close(whole, whole_keys, split, split_keys)
 
 
 #: the newest-rows table re-ruled by the backend: each scope's runs in tiers, where the copy cut it a part a scope

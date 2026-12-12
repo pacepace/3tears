@@ -259,6 +259,7 @@ from threetears.core.shared_arrow import (
     SharedArrowStore,
     VersionFile,
     WriteStep,
+    in_pieces,
     plain_name,
     stamped,
     version_files,
@@ -2659,11 +2660,13 @@ def _stepped(step: KeyedStep, answer: object) -> Mapping[str, pa.Table]:
 
 
 def _write_result(slot: SegmentSlot | PiecedSlot, tables: Mapping[str, pa.Table]) -> None:
-    """a job's answer written into its result slot, each table one batch; nothing for none."""
+    """a job's answer written into its result slot, each table one batch, or for a slot in pieces one batch a part
+    when it passes a piece (``shared_arrow.in_pieces``: why, dev replay 17; a set pass's cut rows over a long range
+    are the copy's whole rows of keys that already passed a piece); nothing for none."""
     if not tables:
         return
     with slot.writing() as step:
-        step({name: table.combine_chunks() for name, table in tables.items()})
+        step({name: in_pieces(table.combine_chunks(), slot) for name, table in tables.items()})
 
 
 def _parts_of(files: Mapping[str, Any], table: str) -> Mapping[str, Path]:

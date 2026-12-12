@@ -205,6 +205,7 @@ __all__ = [
     "epochs_version",
     "serving_fallback_counted",
     "file_tokens",
+    "in_pieces",
     "job_kind",
     "merge_parts",
     "merged_rows",
@@ -3170,6 +3171,58 @@ class _Pieces(_Place):
         descriptor, self._descriptor = self._descriptor, None
         if descriptor is not None:
             os.close(descriptor)
+
+
+#: the share of a piece a part of :func:`in_pieces` leaves to its file's framing, which ``Table.nbytes`` does not
+#: count: the IPC schema message, each batch's message, each buffer's padding to 8 bytes and the footer. A few KiB for
+#: the few-column keys and rows these results hold; an eighth of a 16 MiB piece is 2 MiB, far past it
+_PART_FRAMING_DIVISOR: Final = 8
+
+
+def in_pieces(rows: Any, slot: SegmentSlot | PiecedSlot) -> Any:
+    """a result table as a job writes it into ``slot`` (in the worker): whole when it fits one of the slot's pieces,
+    else as :class:`Parts` of its rows in order, each within a piece, so the table takes more pieces and never a bigger
+    one. Readers see one table either way (:class:`MappedTables`: its parts' rows end to end, in part-name order, no
+    row copied), the same rows in the same order; a lender lends it by its name (:meth:`MappedSegment.lend`).
+
+    **Why** (reports' dev replay 17, 2026-12-12). A set pass's moved keys are a table a cut (``moved_keys_job``), each
+    one file, and a file may not pass its piece. Files moves of 300 to 1,700 s made one pass cover about 26 minutes of
+    the night, and one state's keys were one file of 17,314,809 bytes against a 16,777,216-byte piece: every cut of
+    11 report sets failed at every move from then on (1,100 errors in nine minutes), each later range longer. In parts,
+    a range of any length is more pieces: the result's bytes are the range's distinct keys, as before, and no one file
+    grows with the range.
+
+    A slot that is one segment (:class:`SegmentSlot`) is bound as a whole: the table is given back as it is. Rows are
+    never cut below one a part (a single row past a piece is refused by the slot, as ever).
+
+    :param rows: the table
+    :ptype rows: pyarrow.Table
+    :param slot: the job's result slot (``JobContext.result``)
+    :ptype slot: SegmentSlot | PiecedSlot
+    :return: the table, or its parts
+    :rtype: pyarrow.Table | Parts
+    """
+    _require_arrow()
+    fitted = rows
+    if isinstance(slot, PiecedSlot):
+        cut = _within(rows, slot.piece_bytes - slot.piece_bytes // _PART_FRAMING_DIVISOR)
+        if len(cut) > 1:
+            # zero-padded to one width, so file-name order is row order
+            width = len(str(len(cut) - 1))
+            fitted = Parts(rows.schema, {f"{at:0{width}d}": part for at, part in enumerate(cut)})
+    return fitted
+
+
+def _within(rows: Any, budget: int) -> list[Any]:
+    """``rows`` as slices in order, each's ``nbytes`` (which counts a slice's own range of its buffers) at most
+    ``budget`` or one row: an even cut by the bytes, a slice still past it (its rows wider than the rest) cut again.
+    Slices only, no row copied."""
+    count = -(-rows.nbytes // budget)
+    held = [rows]
+    if count > 1 and rows.num_rows > 1:
+        size = -(-rows.num_rows // count)
+        held = [part for start in range(0, rows.num_rows, size) for part in _within(rows.slice(start, size), budget)]
+    return held
 
 
 @dataclass(frozen=True)
