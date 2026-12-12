@@ -165,9 +165,11 @@ async def _moved(
     *,
     fold: bool = True,
     asks: NamedAsks | None = None,
+    whole_on_reset: bool = False,
 ) -> MovedKeys:
     """the moves from ``start`` to the log's head; the writer's fold run first (``fold``), as it runs after each
-    commit. No file is asked for unless ``asks`` is given (the default refuses any ask)."""
+    commit. No file is asked for unless ``asks`` is given (the default refuses any ask); ``whole_on_reset`` as
+    ``moved_keys`` takes it."""
     if fold:
         log.fold(root)
     head = log.head()
@@ -180,6 +182,7 @@ async def _moved(
         root,
         list_workers=lists,
         asks=NamedAsks() if asks is None else asks,
+        whole_on_reset=whole_on_reset,
     )
 
 
@@ -1009,6 +1012,112 @@ async def test_a_range_or_record_that_cannot_name_its_keys_makes_that_tables_key
         assert races_moved.reached_at is not None and races_moved.reached_at.token == log.head()
     finally:
         _close(moved)
+
+
+def _reset_file(root: Path, rows: Sequence[tuple[str, int]], name: str) -> str:
+    """a reset's file as a writer from 0.97 writes it: the empty prefix (every row of the table), then the rows the
+    reset's transaction wrote after it."""
+    reset = results_commit(rows)
+    reset.prefixes = ({},)
+    return written_file(root, reset, name)
+
+
+#: keyed commits of the results on each side of a reset (each one key)
+_AROUND_RESET: Final = 6
+
+
+async def test_a_reset_written_whole_is_read_without_a_key_and_says_what_a_read_of_every_key_says(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a range whose list names a reset, read for a caller writing resets whole, decodes a key of the reset
+    table, or says anything else than a read of every key: the verdict, the reach and its list place, the prefixes
+    and the cuts they name. The other table's keys are read as ever. WHY (dev replay, 2026-12-12): each set's read
+    after a reset decoded 15 to 17 million key rows of the range, then every cut was answered the reset."""
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start_results = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    start_races = log.add(_RACES, rows=[ChangedRow(ids=["x"])])
+    for at in range(_AROUND_RESET):
+        log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 100 + at)]), f"v{at}-before"))
+    log.add(
+        RESULTS_TABLE,
+        whole_table=True,
+        reason=RESET_REASON,
+        delta_file=_reset_file(root, [("VA", 1), ("IL", 2), ("VA", 3)], "v-reset"),
+    )
+    for at in range(_AROUND_RESET):
+        log.commit(RESULTS_TABLE, written_file(root, results_commit([("IL", 200 + at)]), f"v{at}-after"))
+    located = TableDelta(
+        name=_RACES, types=rail_arrow_types(_RACE_COLUMNS), key=("item_key",), scope_column=SCOPE_COLUMN
+    )
+    located.arrow(
+        pa.table({"item_key": ["G1"], SCOPE_COLUMN: ["VA"], "amount": pa.array([1], pa.int64())}), ["item_key"]
+    )
+    log.commit(_RACES, written_file(root, located, "v1-located"))
+    start = {RESULTS_TABLE: start_results, _RACES: start_races}
+    every = await _moved(pool, lists, log, root, [RESULTS, RACES], start)
+    whole = await _moved(pool, lists, log, root, [RESULTS, RACES], start, fold=False, whole_on_reset=True)
+    try:
+        read, unread = every.tables[RESULTS_TABLE], whole.tables[RESULTS_TABLE]
+        assert read.key_rows_read == 2 * _AROUND_RESET + 3 and not read.keys_unread
+        assert unread.key_rows_read == 0 and unread.rows is None and unread.keys_unread, "a reset's key was decoded"
+        assert whole.keys_unread and not every.keys_unread
+        assert unread.files_read == read.files_read, "each record's file is judged, by its words"
+        assert (unread.verdict, unread.reached, unread.recorded, unread.stopped_by, unread.stopped_why) == (
+            read.verdict,
+            read.reached,
+            read.recorded,
+            read.stopped_by,
+            read.stopped_why,
+        )
+        assert unread.prefixes is not None and read.prefixes is not None
+        assert unread.prefixes.equals(read.prefixes)
+        assert unread.clears is not None and read.clears is not None
+        assert unread.clears.column(CUT_COLUMN).to_pylist() == read.clears.column(CUT_COLUMN).to_pylist() == [EVERY_CUT]
+        races_every, races_whole = every.tables[_RACES], whole.tables[_RACES]
+        assert races_whole.key_rows_read == races_every.key_rows_read == 1 and not races_whole.keys_unread
+        assert _keys(whole, _RACES, "VA") == _keys(every, _RACES, "VA") == [("G1",)]
+    finally:
+        _close(every)
+        _close(whole)
+
+
+async def test_a_range_naming_a_reset_that_stops_before_it_is_read_for_its_keys_as_ever(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a range whose list names a reset, but whose walk stops before it (an unconfirmed record first), is
+    left without its keys for a caller writing resets whole: the keys before the stop are the change, read as a read
+    of every key reads them."""
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    landed = log.commit(RESULTS_TABLE, written_file(root, results_commit([("VA", 1), ("IL", 2)]), "v1-landed"))
+    # a load whose request failed: its file named unconfirmed, on its whole-table record of the load's prefixes
+    prefixes = [{SCOPE_COLUMN: "IL"}]
+    stop = log.add(
+        RESULTS_TABLE,
+        whole_table=True,
+        prefixes=prefixes,
+        delta_file=written_file(root, results_commit([("IL", 9)], clears=prefixes), "v2-unconfirmed"),
+        delta_file_unconfirmed=True,
+    )
+    log.add(
+        RESULTS_TABLE,
+        whole_table=True,
+        reason=RESET_REASON,
+        delta_file=_reset_file(root, [("VA", 3)], "v3-reset"),
+    )
+    every = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start})
+    whole = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, fold=False, whole_on_reset=True)
+    try:
+        read, again = every.tables[RESULTS_TABLE], whole.tables[RESULTS_TABLE]
+        assert again.reached == read.reached == landed and again.stopped_by == read.stopped_by == stop
+        assert not again.keys_unread and again.key_rows_read == read.key_rows_read
+        assert _keys(whole, RESULTS_TABLE, "VA") == _keys(every, RESULTS_TABLE, "VA") == [("VA", 1)]
+        assert _keys(whole, RESULTS_TABLE, "IL") == _keys(every, RESULTS_TABLE, "IL") == [("IL", 2)]
+    finally:
+        _close(every)
+        _close(whole)
 
 
 async def test_a_file_the_writer_recreated_is_taken_as_the_original(

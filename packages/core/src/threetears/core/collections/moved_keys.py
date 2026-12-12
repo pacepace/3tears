@@ -76,7 +76,12 @@ import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as pc
 from threetears.core.arrow_keys import PREFIX_SCOPE, PREFIX_WIDTH, distinct_keys
-from threetears.core.collections.delta_files import DeltaFileUnreadableError, DeltaKeyRows, read_delta_key_rows
+from threetears.core.collections.delta_files import (
+    DeltaFileUnreadableError,
+    DeltaKeyRows,
+    read_delta_file_facts,
+    read_delta_key_rows,
+)
 from threetears.core.collections.delta_list import (
     DeltaListPosition,
     RecordedPosition,
@@ -432,6 +437,8 @@ class TableRead:
     :ivar waits: the passing reason (:data:`PASSING_REASONS`) the range was cut short at the list's last position for:
         once its records are walked the range stops there, at :attr:`waits_at`; None when the range is the copy's
     :ivar waits_at: the first record the list did not hold (the reason's ``first_missing``); None with :attr:`waits`
+    :ivar whole_on_reset: the caller writes a reset whole and the list names a reset in the range: the files are read
+        for their words first (:func:`_walk_table`), and the keys only when the range taken clears no whole table
     """
 
     source: MovedSource
@@ -441,6 +448,7 @@ class TableRead:
     blocks_read: int = 0
     waits: WaitReason | None = None
     waits_at: str | None = None
+    whole_on_reset: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,6 +484,8 @@ class TableWalk:
         or when the range itself decided it
     :ivar detail: the list's read as text for the log, where it decided the range unknown with one (3tears
         ``DeltaListRange.detail`` / ``DeltaListAt.detail``: the log's walk, from where to where); None otherwise
+    :ivar keys_unread: the range taken clears the whole table and the caller writes a reset whole: no key was read
+        (:attr:`MovedTable.keys_unread`)
     """
 
     reached: str
@@ -495,6 +505,7 @@ class TableWalk:
     word: str | None = None
     decided_by: str | None = None
     detail: str | None = None
+    keys_unread: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -570,6 +581,12 @@ class MovedTable:
         ``record_dropped``, where it started, where the list ended, the writer's reach it trusted and where it was asked
         to reach); None otherwise. Never read for the reason (:attr:`reason`). Why (dev round 2, 2026-12-10): 612 cuts
         logged ``list_behind_log`` and nothing said which walk decided it
+    :ivar keys_unread: the range read clears the whole table (a reset, its empty prefix filed under every cut the
+        table's keys could name) and the read was asked for a caller writing a reset whole (``moved_keys(
+        whole_on_reset=True)``): its files were read for their words and prefixes alone, no key (:attr:`rows` None,
+        :attr:`key_rows_read` 0). Its verdict, reach, prefixes and the cuts its clears name are those of a read of
+        every key; a prefix naming a locator value is filed with no key to place it (:attr:`clears_unplaced`). A cut
+        writing the reset as a delta needs the keys: read the range again without ``whole_on_reset``
     :raises ValueError: when :attr:`reason` is set for known keys, or missing for unknown ones
     """
 
@@ -598,6 +615,7 @@ class MovedTable:
     answered: RecreateAnswer | None = None
     decided_by: str | None = None
     detail: str | None = None
+    keys_unread: bool = False
 
     def __post_init__(self) -> None:
         """refuse a reason that does not match the verdict: an unknown table always carries its typed reason.
@@ -941,6 +959,15 @@ class MovedKeys:
         """
         return sum(table.list_blocks_read for table in self.tables.values())
 
+    @property
+    def keys_unread(self) -> bool:
+        """whether a table's keys were left unread for its reset (:attr:`MovedTable.keys_unread`).
+
+        :return: whether any was
+        :rtype: bool
+        """
+        return any(table.keys_unread for table in self.tables.values())
+
 
 class JobPool(Protocol):
     """what submits a job to the pod's worker processes: 3tears ``SharedArrowPool`` (``ComputeWorkers``' pool)."""
@@ -1058,6 +1085,7 @@ async def plan_reads(
     root: Path | str,
     *,
     workers: ProcessWorkers,
+    whole_on_reset: bool = False,
 ) -> tuple[dict[str, TableRead | TableWalk], tuple[JobCost, ...]]:
     """each table's range read from its durable delta list once, by the cut's list position (3tears
     ``delta_file_ranges_at``: the list's blocks by name, then the log by key for what the list has not reached): the
@@ -1083,6 +1111,9 @@ async def plan_reads(
     :ptype root: Path | str
     :param workers: the process workers the list's blocks are read in
     :ptype workers: ProcessWorkers
+    :param whole_on_reset: the caller writes a reset whole: a range whose list names a reset is walked for its
+        files' words first (:attr:`TableRead.whole_on_reset`, read off the records the list's blocks already gave)
+    :ptype whole_on_reset: bool
     :return: table -> its range to walk, or its walk; and what each worker job reading the lists cost, as 3tears
         measured it (each place found, then each range read: ``DeltaListAt.costs``, ``DeltaListRange.costs``; a range's
         ``held`` part carries none, its job counted on the range)
@@ -1138,21 +1169,37 @@ async def plan_reads(
                     blocks_read=listed.blocks_read + held.blocks_read,
                     waits=WaitReason(reason),
                     waits_at=missing,
+                    whole_on_reset=whole_on_reset and _names_a_reset(held.span),
                 )
         elif span.outcome != "complete":
             # the list can never give the range as things stand: its typed reason, never an age
             planned[span.table] = _decided(span.upto, reason, blocks=listed.blocks_read, detail=listed.detail)
         else:
-            planned[span.table] = _planned(by_source[span.table], listed, asked[span.table][0])
+            planned[span.table] = _planned(by_source[span.table], listed, asked[span.table][0], whole_on_reset)
     return planned, tuple(costs)
 
 
-def _planned(source: MovedSource, listed: DeltaListRange, after: DeltaListPosition) -> TableRead | TableWalk:
+def _planned(
+    source: MovedSource, listed: DeltaListRange, after: DeltaListPosition, whole_on_reset: bool
+) -> TableRead | TableWalk:
     """a complete range: the worker's to walk, or decided when it holds no record."""
     span = listed.span
     if not span.records or listed.reached is None:
         return _decided(span.upto, None, listed.reached, listed.blocks_read)
-    return TableRead(source=source, span=span, start_at=after, upto_at=listed.reached, blocks_read=listed.blocks_read)
+    return TableRead(
+        source=source,
+        span=span,
+        start_at=after,
+        upto_at=listed.reached,
+        blocks_read=listed.blocks_read,
+        whole_on_reset=whole_on_reset and _names_a_reset(span),
+    )
+
+
+def _names_a_reset(span: DeltaFileRange) -> bool:
+    """whether the list names a reset among the range's records (the entry's ``reset``, written at the fold from
+    the record: ``delta_list.delta_list_entry``): read off the records the range read already holds, no file."""
+    return any(record.reset for record in span.records)
 
 
 def _apart(start: Mapping[str, str], upto: Mapping[str, str], table: str) -> bool:
@@ -1167,16 +1214,19 @@ def _apart(start: Mapping[str, str], upto: Mapping[str, str], table: str) -> boo
 # -- the worker's walk: each record's file read for its keys, each record judged by 3tears' rule ----------------------
 
 
-def _read_file(root: Path, file: str, source: MovedSource) -> DeltaKeyRows | None:
-    """one delta file's keys, scopes and delete flags; None when it is gone or unreadable (3tears' rule then answers
-    ``file_unread`` for its record: the range stops there and the file is asked for by name).
+def _read_file(
+    root: Path, file: str, source: MovedSource, read: Callable[..., DeltaKeyRows] = read_delta_key_rows
+) -> DeltaKeyRows | None:
+    """one delta file's keys, scopes and delete flags (``read``: :func:`read_delta_key_rows`; or its words and prefixes
+    alone, ``read_delta_file_facts``, which refuses the same files); None when it is gone or unreadable (3tears' rule
+    then answers ``file_unread`` for its record: the range stops there and the file is asked for by name).
 
     :raises DeltaKeyMismatchError: (a ``ValueError``) when the file's key is not the table's declared key (a
         definition that does not match the writer: raised, never answered as unknown keys)
     """
     found: DeltaKeyRows | None = None
     try:
-        found = read_delta_key_rows(root / file, state_column=source.scope_column, table=source.table)
+        found = read(root / file, state_column=source.scope_column, table=source.table)
     except (FileNotFoundError, DeltaFileUnreadableError) as exc:
         log.warning(
             "moved keys: a delta file in range could not be read; it is asked for, and read on the next pass",
@@ -1235,30 +1285,39 @@ def _distinct(rows: pa.Table, source: MovedSource) -> pa.Table:
     return cut.sort_by([(CUT_COLUMN, "ascending"), *((column, "ascending") for column in source.key)])
 
 
-def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]:
-    """one table's range walked oldest first: each record's file read for its keys alone (once, however many records
-    name it), then the record judged by 3tears' rule (``delta_range_keys`` over that record alone: the rule's answer
-    for a record depends on that record and its file's read, nothing before it), the first not known deciding. Known:
-    the record's file is taken and the position reached is its. Wait: the range stops there (the design's partial
-    progress, which the rule over the whole range cannot express). Unknown: the table's keys are unknown. A range the
-    list cut short by a passing reason (:attr:`TableRead.waits`) that no record stopped stops at its end, the same way.
+@dataclass(frozen=True, slots=True)
+class _Judged:
+    """one table's range judged record by record (:func:`_judged`): what each file read said, the files taken, and
+    where and why the walk stopped. Worker-local, never crossing a boundary."""
 
-    :param root: the delta files' root
-    :ptype root: Path
-    :param read: the table and its range
-    :ptype read: TableRead
-    :return: its moved keys (None when unknown or none were taken), its walk, and its cleared prefixes' tables by
-        their names in the walk (:attr:`TableWalk.clears`)
-    :rtype: tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]]
-    :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
-    """
+    reads: Mapping[str, DeltaKeyRows]
+    taken: tuple[str, ...]
+    key_rows: int
+    reached: str
+    reached_at: DeltaListPosition | None
+    stopped_by: str | None
+    stopped_why: WaitReason | None
+    unread: str | None
+    why: str | None
+    decided_by: str | None
+
+
+def _judged(root: Path, read: TableRead, reader: Callable[..., DeltaKeyRows]) -> _Judged:
+    """the range walked oldest first: each record's file read once by ``reader`` (however many records name it),
+    then the record judged by 3tears' rule (``delta_range_keys`` over that record alone: the rule's answer for a record
+    depends on that record and its file's read, nothing before it), the first not known deciding. Known: the record's
+    file is taken and the position reached is its. Wait: the range stops there (the design's partial progress, which
+    the rule over the whole range cannot express). Unknown: the table's keys are unknown. A range the list cut short by
+    a passing reason (:attr:`TableRead.waits`) that no record stopped stops at its end, the same way. The rule reads a
+    file's words alone (confirmed, recreated, partial, its prefixes, a load's word and form), so a read of the words
+    (``read_delta_file_facts``) judges every record as a read of the keys does."""
     source, span = read.source, read.span
     reads: dict[str, DeltaKeyRows] = {}
     tried: set[str] = set()
     taken: dict[str, None] = {}
     key_rows = 0
     reached = span.after
-    reached_at = read.start_at
+    reached_at: DeltaListPosition | None = read.start_at
     stopped_by: str | None = None
     stopped_why: WaitReason | None = None
     unread: str | None = None
@@ -1268,7 +1327,7 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
         skipped = record.superseded or record.cleanup
         if record.file is not None and not skipped and record.file not in tried:
             tried.add(record.file)
-            found = _read_file(root, record.file, source)
+            found = _read_file(root, record.file, source, reader)
             if found is not None:
                 reads[record.file] = found
                 key_rows += found.rows.num_rows
@@ -1296,35 +1355,107 @@ def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk
             # the range was cut short at the list's last position by a passing reason: the cut reaches that far and
             # the next pass reads on from it
             stopped_by, stopped_why = read.waits_at, read.waits
-    pieces: list[pa.Table] = []
-    cleared: list[pa.Table] = []
-    if why is None:
-        for file in taken:
-            pieces.append(_with_unknown(reads[file]))
-            if reads[file].prefixes.num_rows:
-                cleared.append(reads[file].prefixes)
+    return _Judged(
+        reads=reads,
+        taken=tuple(taken),
+        key_rows=key_rows,
+        reached=reached,
+        reached_at=reached_at,
+        stopped_by=stopped_by,
+        stopped_why=stopped_why,
+        unread=unread,
+        why=why,
+        decided_by=decided_by,
+    )
+
+
+def _taken_prefixes(judged: _Judged) -> pa.Table | None:
+    """the prefixes the files taken clear, each once (:func:`_distinct_prefixes`); None for none, or when the keys
+    are unknown."""
+    cleared = (
+        []
+        if judged.why is not None
+        else [judged.reads[file].prefixes for file in judged.taken if judged.reads[file].prefixes.num_rows]
+    )
+    return _distinct_prefixes(cleared)
+
+
+def _clears_whole(prefixes: pa.Table | None, source: MovedSource) -> bool:
+    """whether ``prefixes`` hold the empty prefix filed under every cut the table's keys can name: a shared table's
+    under the shared cut, a table of no scope's under the unscoped cut, every other under :data:`EVERY_CUT` (every cut
+    but the shared one, which holds no row of a table filed by scope). Such a clear names every cut a key of the table
+    would (:func:`_with_cuts`: a key's own scope, the unscoped cut, :data:`EVERY_SCOPE_CUT`), so the keys name no cut
+    more. An empty prefix its writer cleared in one scope (``arrow_keys.PREFIX_SCOPE``) is filed under that scope's cut
+    alone and is not one. Arrow compute over the prefixes, a few a commit."""
+    whole = False
+    if prefixes is not None and prefixes.num_rows:
+        cuts, _unplaced = _prefix_cuts(prefixes, source, None)
+        if source.shared:
+            every = source.cuts.shared
+        elif source.scope_column is None and not source.every_cut:
+            every = source.cuts.unscoped
+        else:
+            every = EVERY_CUT
+        empty = pc.equal(prefixes[PREFIX_WIDTH], pa.scalar(0, pa.int32()))
+        whole = bool(pc.any(pc.and_(empty, pc.equal(cuts, pa.scalar(every, pa.string())))).as_py())
+    return whole
+
+
+def _walk_table(root: Path, read: TableRead) -> tuple[pa.Table | None, TableWalk, dict[str, pa.Table]]:
+    """one table's range walked (:func:`_judged`), each record's file read for its keys alone, and the keys taken
+    made distinct and filed by cut.
+
+    **A reset written whole** (:attr:`TableRead.whole_on_reset`: the caller writes a reset whole and the list names a
+    reset in the range). The files are read for their words alone first (``read_delta_file_facts``: the checksum,
+    the metadata, no key column). When the files taken clear the whole table (:func:`_clears_whole`), no key is read:
+    every cut the table's keys could name is named by the clear, and each is answered the reset or a table that
+    cannot advance, neither of which reads a key (``cut_updates._read_and_write``). Otherwise (the walk stopped before
+    the reset, or its clear is one scope's) the range is walked again reading the keys, as for any range: the answer
+    a read of every key gives, at the cost of reading each file taken twice, in a range that names a reset alone.
+    WHY (dev replay, 2026-12-12): after a data reset each report set's one read decoded 15 to 17 million key rows of
+    the range, about 45 s a pod a reset for each of 21 sets, and every cut was answered the reset.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param read: the table and its range
+    :ptype read: TableRead
+    :return: its moved keys (None when unknown, unread or none were taken), its walk, and its cleared prefixes'
+        tables by their names in the walk (:attr:`TableWalk.clears`)
+    :rtype: tuple[pyarrow.Table | None, TableWalk, dict[str, pyarrow.Table]]
+    :raises DeltaKeyMismatchError: (a ``ValueError``) when a file's key is not the table's declared key
+    """
+    source = read.source
+    judged = _judged(root, read, read_delta_file_facts if read.whole_on_reset else read_delta_key_rows)
+    prefixes = _taken_prefixes(judged)
+    unread_keys = read.whole_on_reset and judged.why is None and _clears_whole(prefixes, source)
+    if read.whole_on_reset and judged.why is None and not unread_keys:
+        judged = _judged(root, read, read_delta_key_rows)
+        prefixes = _taken_prefixes(judged)
+    pieces = (
+        [] if judged.why is not None or unread_keys else [_with_unknown(judged.reads[file]) for file in judged.taken]
+    )
     distinct = None
     if pieces:
         distinct = _distinct(pa.concat_tables(pieces, promote_options="default"), source)
-    prefixes = _distinct_prefixes(cleared)
     filed = _filed_clears(prefixes, source, distinct)
     walk = TableWalk(
-        reached=reached,
-        stopped_by=stopped_by,
-        files_read=len(reads),
-        key_rows_read=key_rows,
+        reached=judged.reached,
+        stopped_by=judged.stopped_by,
+        files_read=len(judged.reads),
+        key_rows_read=judged.key_rows,
         prefixes=prefixes,
-        why=None if why is None else _unknown_reason(why),
+        why=None if judged.why is None else _unknown_reason(judged.why),
         cuts=None if distinct is None else _cut_counts(distinct),
-        reached_at=reached_at if why is None else None,
+        reached_at=judged.reached_at if judged.why is None else None,
         list_blocks_read=read.blocks_read,
-        stopped_why=stopped_why,
-        unread=unread,
+        stopped_why=judged.stopped_why,
+        unread=judged.unread,
         clears=filed.clears,
         prefix_cuts=filed.cuts,
         clears_unplaced=filed.unplaced,
-        word=why,
-        decided_by=decided_by,
+        word=judged.why,
+        decided_by=judged.decided_by,
+        keys_unread=unread_keys,
     )
     return distinct, walk, filed.tables
 
@@ -1419,6 +1550,7 @@ async def moved_keys(
     *,
     list_workers: ProcessWorkers,
     asks: FileAsk,
+    whole_on_reset: bool = False,
 ) -> MovedKeys:
     """what moved for a cut from ``start`` to ``upto``, per source table: the range read from the durable delta list by
     the cut's list position (:func:`plan_reads`), the ranges walked in one worker job (:func:`moved_keys_job`), the
@@ -1441,6 +1573,10 @@ async def moved_keys(
     :ptype list_workers: ProcessWorkers
     :param asks: what asks the writer for a file that could not be read (3tears ``DeltaRecreateRequester``)
     :ptype asks: FileAsk
+    :param whole_on_reset: the caller writes a reset whole (``cut_updates.VersionChoice.whole_on_reset``): a table
+        whose range clears the whole table is read for its files' words alone, no key
+        (:attr:`MovedTable.keys_unread`); False reads every key, as before
+    :ptype whole_on_reset: bool
     :return: each table's moves, the result segment (the caller's to close), and what reading the lists cost
     :rtype: MovedKeys
     :raises GenerationUnavailableError: when the log cannot be read
@@ -1449,7 +1585,9 @@ async def moved_keys(
     :raises BrokenProcessPool: when the worker died
     :raises Exception: what the job raised (a file whose key is not the table's)
     """
-    planned, list_costs = await plan_reads(reader, sources, start, upto, root, workers=list_workers)
+    planned, list_costs = await plan_reads(
+        reader, sources, start, upto, root, workers=list_workers, whole_on_reset=whole_on_reset
+    )
     reads = tuple(read for source in sources if isinstance(read := planned[source.table], TableRead))
     walks: tuple[TableWalk, ...] = ()
     segment: MappedSegment | None = None
@@ -1504,6 +1642,7 @@ async def moved_keys(
             clears_unplaced=walk.clears_unplaced if reason is None else 0,
             decided_by=decided_by if reason is not None else None,
             detail=walk.detail if reason is not None else None,
+            keys_unread=walk.keys_unread and reason is None,
         )
     return MovedKeys(tables=moved, segment=segment, list_costs=list_costs)
 
