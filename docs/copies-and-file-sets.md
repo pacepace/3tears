@@ -172,6 +172,15 @@ read. It is asked once for each cut the pass writes; a cut the changes do not na
 with nothing written: write its full at `CutWrite.reached` after the pass. The set's position stays where the pass
 read it until that full is listed.
 
+A source whose rows every cut's data reads (a national table feeding each region's derived table) is declared
+`MovedSource(..., every_cut=True)`. A change to it then names every cut but the shared one, whatever scope its rows
+are held under. Each cut takes the table's own moved keys (`MovedTable.of_cut`: upserts and deletes alike, beside the
+cut's own changes, each key once) and the copy's rows of them whatever their scope; its cleared prefixes go to the same
+cuts. The set's read is the change's key rows and one cut row; nothing of the cuts is read to name them. Each named
+cut is a new version like any other: with no choice it is the listing's next number; a number you choose must be past
+the cut's listing, so a version made from your own scopes' epochs must count this source's epoch too. A shared source
+cannot also be `every_cut` (`ValueError`).
+
 The claims' lease must write its keys with a per-key TTL (`expire_entries=True`; `CutClaims` refuses one without it),
 so a dead holder's key leaves NATS and a replica watching the set's claims hears it go.
 

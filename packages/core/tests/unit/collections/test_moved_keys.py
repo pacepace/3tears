@@ -20,10 +20,11 @@ import asyncio
 import pickle
 import time
 
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import numpy as np
 import pyarrow as pa
@@ -82,8 +83,11 @@ from packages.core.tests.unit.collections.moved_keys_world import (
     written_file,
 )
 
+from threetears.core.collections import cut_updates as _cut_updates
+from threetears.core.collections.file_sets import FileSetSpec
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
+    DELETED_COLUMN,
     EVERY_CUT,
     EVERY_SCOPE_CUT,
     STOPPED_FILE_UNREAD,
@@ -1526,3 +1530,120 @@ async def test_a_log_being_restored_is_a_wait_and_the_next_pass_reads_on_from_th
         assert _keys(again, RESULTS_TABLE, "VA") == [("VA", 5)]
     finally:
         _close(again)
+
+
+# -- a source every cut reads (``MovedSource.every_cut``) ---------------------------------------------------------------
+
+#: the results table as a source every cut reads: what a consumer's national table feeding every state's derived data
+#: declares
+EVERYWHERE = replace(RESULTS, every_cut=True)
+
+
+def _deleted(moved: MovedKeys, table: str, cut: str) -> list[bool]:
+    rows = moved.tables[table].of_cut(cut)
+    assert rows is not None
+    return [bool(flag) for flag in rows[DELETED_COLUMN].to_pylist()]
+
+
+async def test_a_five_row_upsert_to_a_source_every_cut_reads_names_every_cut_reading_its_five_keys_and_one_cut_row(
+    pool: SharedArrowPool, lists: ProcessWorkers, night: tuple[MovedLog, Path]
+) -> None:
+    """Flips if a change to a source every cut reads names only its own scope's cut (a state's derived data would miss
+    it), names the shared cut, gives a cut anything but its real moved keys, or reads more than the change: at night
+    size (a million rows over 51 scopes before the cut's position), a five-row upsert under ``US`` reads one file of 5
+    key rows and one list block, files them under one cut row (``EVERY_CUT``), and the set's naming, read off that row
+    alone, names all 51 scope cuts and the unscoped one, never the shared one; each takes the same 5 keys, their last
+    word an upsert. The same change to the table unflagged names ``US`` alone."""
+    log, root = night
+    log.fold(root)
+    start = log.at(log.head())
+    upserted = [(UNSCOPED, 10 + n) for n in range(5)]
+    log.commit(RESULTS_TABLE, written_file(root, results_commit(upserted), "v2-national"))
+    # the set's cuts as the naming reads them: by name alone
+    cuts = cast(Mapping[str, FileSetSpec], dict.fromkeys([*SCOPES, UNSCOPED, SHARED]))
+    moved = await _moved(pool, lists, log, root, [EVERYWHERE], {RESULTS_TABLE: start})
+    plain = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, fold=False)
+    try:
+        table = moved.tables[RESULTS_TABLE]
+        assert table.verdict is KeysVerdict.KNOWN
+        print(  # noqa: T201
+            f"five rows to a source every cut reads: {moved.files_read} file(s), {moved.key_rows_read} key row(s), "
+            f"{moved.list_blocks_read} list block(s), {table.cut_counts.num_rows if table.cut_counts else 0} cut row(s)"
+        )
+        assert moved.files_read == 1 and moved.key_rows_read == 5 and moved.list_blocks_read == 1
+        assert table.cut_counts is not None and table.cut_counts.num_rows == 1, "the cut list is one row"
+        assert table.cuts().to_pylist() == [EVERY_CUT]
+        named = _cut_updates._named(moved, cuts, CUT_RULE, False)  # noqa: SLF001
+        assert named == (*SCOPES, UNSCOPED), "every cut but the shared one is named"
+        for cut in ("VA", "S07", UNSCOPED):
+            assert _keys(moved, RESULTS_TABLE, cut) == upserted, cut
+            assert _deleted(moved, RESULTS_TABLE, cut) == [False] * 5, cut
+        assert _keys(moved, RESULTS_TABLE, SHARED) == []
+        assert _cut_updates._named(plain, cuts, CUT_RULE, False) == (UNSCOPED,)  # noqa: SLF001
+        assert _keys(plain, RESULTS_TABLE, "VA") == []
+    finally:
+        _close(moved)
+        _close(plain)
+
+
+async def test_a_change_to_a_source_every_cut_reads_beside_a_cuts_own_change_gives_that_cut_both_once(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a cut taking a source every cut reads loses its own change beside it, takes a key twice, or the
+    flagged source's delete is told apart from its upsert by anything but its own key rows: one range carries an upsert
+    and a delete to the flagged results table (under ``US`` and ``VA``, a key twice across two commits) and a change of
+    VA's own to an unflagged table. VA takes the results keys once each and its own key; IL the results keys alone,
+    a key's last word as the files said it; the unflagged table stays in VA's cut."""
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start_results = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    start_races = log.add(_RACES, rows=[ChangedRow(ids=["x"])])
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("US", 1), ("VA", 2)]), "v1-a"))
+    log.commit(RESULTS_TABLE, written_file(root, results_commit([("US", 1)], deletes=[("US", 9)]), "v2-b"))
+    log.commit(_RACES, written_file(root, _races_commit([("G1", "VA")], []), "v3-races"))
+    moved = await _moved(
+        pool, lists, log, root, [EVERYWHERE, RACES], {RESULTS_TABLE: start_results, _RACES: start_races}
+    )
+    try:
+        results = [("US", 1), ("US", 9), ("VA", 2)]
+        assert _keys(moved, RESULTS_TABLE, "VA") == results
+        assert _deleted(moved, RESULTS_TABLE, "VA") == [False, True, False]
+        assert _keys(moved, _RACES, "VA") == [("G1",)]
+        assert _keys(moved, RESULTS_TABLE, "IL") == results and _keys(moved, _RACES, "IL") == []
+        rows = moved.tables[RESULTS_TABLE].rows
+        assert rows is not None and rows.num_rows == 3, "each key once, whatever cuts take it"
+    finally:
+        _close(moved)
+
+
+async def test_a_clear_of_a_source_every_cut_reads_is_filed_under_every_cut(
+    pool: SharedArrowPool, lists: ProcessWorkers, tmp_path: Path
+) -> None:
+    """Flips if a prefix a flagged source's change cleared reaches only the scope it names: every cut reading the
+    table's rows takes the clear with its keys (every cut but the shared one)."""
+    root = tmp_path / "delta"
+    log = MovedLog()
+    start = log.add(RESULTS_TABLE, rows=[ChangedRow(ids=["x"])])
+    cleared = results_commit([("US", 100)], clears=[{SCOPE_COLUMN: "US"}])
+    log.add(
+        RESULTS_TABLE,
+        whole_table=True,
+        prefixes=[{SCOPE_COLUMN: "US"}],
+        delta_file=written_file(root, cleared, "v1-clear"),
+    )
+    moved = await _moved(pool, lists, log, root, [EVERYWHERE], {RESULTS_TABLE: start})
+    try:
+        table = moved.tables[RESULTS_TABLE]
+        assert table.clears is not None and table.clears[CUT_COLUMN].to_pylist() == [EVERY_CUT]
+        for cut in ("VA", UNSCOPED):
+            assert len(clears_of_cut(table.clears, cut, CUT_RULE)) == 1, cut
+        assert len(clears_of_cut(table.clears, SHARED, CUT_RULE)) == 0
+    finally:
+        _close(moved)
+
+
+def test_a_source_both_shared_and_read_by_every_cut_is_refused() -> None:
+    """Flips if a source is accepted with both rules: they file its keys apart (the shared cut alone, every cut but
+    the shared one), and either answer would be a guess."""
+    with pytest.raises(ValueError, match="shared or filed under every cut"):
+        replace(BINS, every_cut=True)

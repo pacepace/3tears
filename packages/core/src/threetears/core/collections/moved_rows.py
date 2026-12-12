@@ -169,12 +169,15 @@ class _Declared:
     :ivar key: the file-set table's key
     :ivar scope_column: the column naming a row's scope; None for a table of no scope
     :ivar shared: a shared table
+    :ivar every_cut: a table every cut reads whatever its rows' scope (``MovedSource.every_cut``): a cut keeps every
+        row of it the copy holds, never trimmed by scope
     """
 
     table: str
     key: tuple[str, ...]
     scope_column: str | None
     shared: bool
+    every_cut: bool = False
 
 
 class RowsVerdict(StrEnum):
@@ -444,7 +447,8 @@ class _TablePlan:
     :ivar keys: the moved keys' tables the cut takes (``MovedTable.names_of_cut``)
     :ivar key: the file-set table's key
     :ivar scope_column: the column a found row's scope is read from, to keep a row the copy holds in another cut out
-        of this one; None when every row found is the cut's (a cut taking every key, a shared table)
+        of this one; None when every row found is the cut's (a cut taking every key, a shared table, a table every cut
+        reads)
     :ivar unscoped: the cut a row of no scope is the cut of (``CutRule.unscoped``)
     :ivar schema: the file-set table's schema: the columns asked of the copy, in order, and their types
     :ivar keys_schema: the moved keys' schema
@@ -784,7 +788,9 @@ def _plan(
         reads=tuple(f"{named}k{piece}" for piece in range(len(filed))),
         keys=filed,
         key=tuple(definition.key),
-        scope_column=None if every or definition.shared else definition.scope_column,
+        # a row of a table every cut reads (``MovedSource.every_cut``) is the cut's whatever its scope: trimmed by scope,
+        # a ``US`` row asked by a state's cut would be written there as a delete
+        scope_column=None if every or definition.shared or definition.every_cut else definition.scope_column,
         unscoped=moved.source.cuts.unscoped,
         schema=schema,
         keys_schema=moved.rows.schema,
@@ -910,6 +916,7 @@ async def moved_rows(
             key=tuple(table.key),
             scope_column=moved.tables[name].source.scope_column,
             shared=moved.tables[name].source.shared,
+            every_cut=moved.tables[name].source.every_cut,
         )
         for name, table in spec.tables.items()
     )
