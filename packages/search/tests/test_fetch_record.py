@@ -441,11 +441,9 @@ _WIRE_SHA1 = sha1_base32(b"x")
 )
 def test_a_transport_response_refuses_received_facts_no_wire_could_produce(facts: dict[str, Any], refusal: str) -> None:
     """Refused where the transport builds them, not later inside Extract, far from the transport that broke a rule."""
+    stated: dict[str, Any] = {"body": b""} | facts
     with pytest.raises(ValueError, match=refusal):
-        TransportResponse(
-            **{"status_code": 200, "body": b"", "final_url": _PAGE, "egress": EGRESS_DIRECT, "elapsed_seconds": 0.1}
-            | facts
-        )
+        TransportResponse(status_code=200, final_url=_PAGE, egress=EGRESS_DIRECT, elapsed_seconds=0.1, **stated)
 
 
 async def test_a_failed_status_with_an_undecodable_body_and_no_received_facts_is_recorded_without_a_record() -> None:
