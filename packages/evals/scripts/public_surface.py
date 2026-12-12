@@ -1139,11 +1139,6 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.ops.RegressionWatch",
         # What ScheduleTicker.tick returns: a host's trigger reads it, and is handed it through no port of its own.
         "threetears.evals.ops.ScheduleTick",
-        # The launcher a ScheduleTicker takes: run_launch's shape, which the testing kit's recording launcher satisfies.
-        "threetears.evals.ops.RunLauncher",
-        # The history's verdict on a step, which a RegressionAlert carries whole: a host's tests of its regressions sink
-        # build one.
-        "threetears.evals.analysis.RegressionFlag",
         "threetears.evals.transports.fastmcp.CallTimedOut",
         "threetears.evals.transports.fastmcp.CallerResolver",
         "threetears.evals.transports.fastmcp.HostResolution",

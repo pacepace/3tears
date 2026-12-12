@@ -35,9 +35,9 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 
 - `Answer`: What a candidate returns to report its own spend beside its answer. Taught in [cost-and-budgets](cost-and-budgets.md).
 
-## The host's contract: 106 names a host implements or hands the engine
+## The host's contract: 105 names a host implements or hands the engine
 
-### Ports a host implements (21)
+### Ports a host implements (20)
 
 - `schema.AsyncDocumentStore`: `DocumentStore`, every method awaited: the port for a host whose database driver is async.
 - `schema.AsyncStoreClock`: `StoreClock` for an `AsyncDocumentStore`: the store's own time, awaited.
@@ -58,7 +58,6 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `kernel.host.ModelListingReader`: A completion-client factory that also reads its providers' lists of the models they serve: the optional half of `CompletionClients`.
 - `run.CellExecutor`: Runs a run's cells, at most `width` at once, starting them in the order given.
 - `run.KindFactory`: Builds the candidate kind for one cell.
-- `ops.RunLauncher`: What starts a launch from its arguments: `run_launch`, which a `ScheduleTicker` calls unless it is built with another (a host's test hands it the kit's `RecordingLauncher`, which launches nothing).
 - `providers.Pricer`: What a call is billed at, as the host knows it: the port a `Model` is handed (`pricer=`), or `AnthropicPublishedRates` by default (the module docstring says when).
 
 ### What a host builds and hands the engine (85)
@@ -463,7 +462,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `actions.ConformanceSample`: One launch a host can run end to end, which the engine's spend actions' happy paths build on.
 - `actions.ConformanceStage`: What a `HappyPath` is handed: the host the kit built, the caller, and the host's sample launch.
 
-## Shapes: 291 values a reader is handed
+## Shapes: 290 values a reader is handed
 
 ### Protocols the engine implements and hands a host (10)
 
@@ -710,7 +709,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `transports.fastmcp.CallTimedOut`: A call outlived the call timeout and was stopped before its action finished.
 - `providers.ProviderError`: A request the provider refused or failed: who, the HTTP status, and the provider's own message.
 
-### Other (20)
+### Other (19)
 
 - `RootExtra`: What one optional public root needs installed before it imports: the extra, and the modules it brings.
 - `schema.ClaimCriterion`: One claim-grading instrument a template declares: which claims its judge lists, and what it grades them against.
@@ -728,7 +727,6 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `kernel.host.PersonOperation`: The operations a host's person check is asked about: each is the catalogue action the caller called, by its name.
 - `run.Regrade`: What re-grading one stored result found, and whether it was written.
 - `analysis.DeclarableAxes`: What a campaign may declare it sweeps on this host — the vocabulary the authoring gate reads.
-- `analysis.RegressionFlag`: A descriptive verdict on the change from the previous point in the series.
 - `ops.RegressionAlert`: One regression the watch found on the step into a completed run: who, which measure, which step, and why.
 - `ops.ScheduleOutcome`: One outcome of a schedule a host hears about: which schedule and slot, what happened, and why.
 - `ops.ScheduleTick`: What one tick did: each slot record it wrote or moved, and each schedule it suspended.
@@ -875,12 +873,12 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | Kind | Names | Who meets it |
 |---|---|---|
 | `typed` | 12 | a newcomer writes it in an eval file |
-| `bound` | 112 | a host implements it or hands it to the engine |
+| `bound` | 111 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
 | `invoked` | 110 | a function a host's own code calls, to make the engine act or do one step its way |
-| `received` | 291 | a value someone is handed and reads |
+| `received` | 290 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 564 | |
+| all | 562 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.
@@ -897,7 +895,7 @@ lists every declared name the tree alone does not hold; `tests/test_declared_hol
 
 | Reason | What holds the name | Names |
 |---|---|---|
-| `port-host-implements` | A protocol a host implements and hands the engine | 21 |
+| `port-host-implements` | A protocol a host implements and hands the engine | 20 |
 | `protocol-engine-provides` | A protocol the engine implements and hands a host, or its storage satisfies | 10 |
 | `unreached` | Nothing | 0 |
 

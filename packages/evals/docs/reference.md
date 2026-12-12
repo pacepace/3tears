@@ -662,7 +662,6 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 - **`EvalSummary`** · *host contract* · model · One run, summarised.
 - **`GateResult`** · dataclass · What a gate read and what it came to.
 - **`OpenAxisFamily`** · model · An open family of axes: a container whose members are declarable, though not enumerable.
-- **`RegressionFlag`** · model · A descriptive verdict on the change from the previous point in the series.
 - **`Report`** · *host contract* · model · A campaign's report: one page, the bundle it was computed from, and the typed verdicts it states.
 - **`RequestSettingsReading`** · *host contract* · model · What one role asked for and what its calls were actually sent with, across the results read.
 - **`SentSettingsShare`** · *host contract* · model · One value a role's calls were sent with, and how many of the role's units carried it.
@@ -912,7 +911,6 @@ Typed operations over a host: what every surface — a CLI, an MCP tool, a REST 
 - **`RegressionAlert`** · *host contract* · model · One regression the watch found on the step into a completed run: who, which measure, which step, and why.
 - **`RegressionWatch`** · dataclass · Checks a completed run's measures against its contestant's history, and delivers each regression.
 - **`ReportBudget`** · class · The host's cap for one report, shared by every session that writes it: dollars, or tokens, and either with turns.
-- **`RunLauncher`** · protocol · What starts a launch from its arguments: `run_launch`, which a `ScheduleTicker` calls unless it is built with another (a host's test hands it the kit's `RecordingLauncher`, which launches nothing).
 - **`RunLine`** · model · One run, as a listing shows it.
 - **`RunListing`** · model · One page of a scope's runs, newest first by created_at and id.
 - **`ScheduleBarVerdict`** · *host contract* · model · One registered bar read on one arm of a schedule's window: the bar, the reading, and what it came to.

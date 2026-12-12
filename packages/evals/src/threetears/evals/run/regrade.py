@@ -461,7 +461,7 @@ def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
 
     :raises ValidationFailedError: A criterion cannot be priced, or the ceilings together pass the cap.
     """
-    due = [*report.claims_redefined, *report.claims_lost]
+    due: list[RegradedCriterion | LostCriterion] = [*report.claims_redefined, *report.claims_lost]
     if unpriced := [line.criterion for line in due if line.ceiling_usd is None]:
         raise ValidationFailedError(
             f"result '{report.result_id}''s claim criteria {', '.join(map(repr, unpriced))} cannot be priced: the "

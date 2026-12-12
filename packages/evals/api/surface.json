@@ -6083,8 +6083,8 @@
     },
     "threetears.evals.analysis.RegressionFlag": {
       "kind": "model",
-      "signature": "RegressionFlag(label: ChangeLabel, delta: float | None = None, relative_delta: float | None = None, significant: bool | None = None, exceeds_threshold: bool | None = None, hedges_g: float | None = None, p: float | None = None, equivalence_p: float | None = None, equivalence_margin: float | None = None, equivalence_untested_reason: str | None = None, not_separated_reason: str | None = None, n_pairs: int = 0, crosses_epoch: bool = False, crosses_cassette_mode: bool = False, attribution_withheld: bool = False, test: str, min_absolute_change: float, min_relative_change: float)",
-      "tier": "stable"
+      "signature": "",
+      "tier": "provisional"
     },
     "threetears.evals.analysis.RemainderState": {
       "kind": "literal",
@@ -7613,8 +7613,8 @@
     },
     "threetears.evals.ops.RunLauncher": {
       "kind": "protocol",
-      "signature": "RunLauncher{__call__(self, host: OpsHost, arguments: LaunchArguments, scope_id: str, *, schedule: ScheduleStamp | None = None, launch_id: str | None = None) -> JobsStarted}",
-      "tier": "stable"
+      "signature": "",
+      "tier": "provisional"
     },
     "threetears.evals.ops.RunLine": {
       "kind": "model",
