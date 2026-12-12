@@ -599,6 +599,12 @@ HOST_CONTRACT: frozenset[str] = frozenset(
         "threetears.evals.kernel.host.ModelListingReader",
         # What it answers: a host-contract port answers only with declared types (tests/test_host_contract_ports.py).
         "threetears.evals.schema.ModelListing",
+        # The text map a host sets on EvidenceDocument.source: only a host builds one, so its shape, the decoders a
+        # span may name and the cap on its pieces are what a host writes against (#1477, owner 2026-12-12).
+        "threetears.evals.schema.TextMap",
+        "threetears.evals.schema.TextMapPiece",
+        "threetears.evals.schema.TEXT_DECODERS",
+        "threetears.evals.schema.TEXT_MAP_PIECES",
         # What a page calls each goal check, and the cap on a declared name: a host declares each check a reader name
         # within the cap.
         "threetears.evals.analysis.GOAL_CHECK",
