@@ -41,9 +41,10 @@ hold the maps, every map in the cell is dropped before it is stored, and the dro
 names such cells in its method section (`claims_maps_dropped`); no reading reads the drop. Every decision reserves
 the 20 bytes the drop's record takes, whether or not the cell carries a map, so a cell is decided alike with a map
 or without one and a stored trace never passes the cap; for every cell the claims cap is so 20 bytes tighter than
-before. A stored trace is never refused for its maps: one whose maps would not fit (a 15.28 build can write one
-back) is read with them dropped and the drop recorded. A re-cut whose documents differ from the stored ones in
-their maps alone changes no document.
+before. A stored trace is read as stored, maps and all, and never refused for them, even one whose maps would not
+fit (a 15.28 build can write one back); only a write decides a drop, so such a trace's maps are dropped, and the
+drop recorded, when it is next written. A re-cut whose documents differ from the stored ones in their maps alone
+changes no document.
 
 ### evals: a citation the grader cannot repair leaves its claim unresolved, not the cell's groundedness lost
 

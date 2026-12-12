@@ -655,8 +655,9 @@ CORE_SCHEMA_VERSION: int = 15
 #:   report names as a method caveat (``claims_maps_dropped``) and no reading reads (a tally's evidence fingerprint
 #:   leaves it out while False). Every decision reserves the 20 bytes the drop's record takes, mapped or not, so a
 #:   cell is decided alike with a map or without and a stored trace never passes the cap: the claims cap is so 20
-#:   bytes tighter for every cell. A stored trace is never refused for its maps: one whose maps would not fit (a
-#:   15.28 build can write one back) is read with them dropped and the drop recorded. A re-cut whose documents differ
+#:   bytes tighter for every cell. A stored trace is read as stored, maps and all, never refused for them and never
+#:   changed, even one whose maps would not fit (a 15.28 build can write one back); only a write decides a drop,
+#:   with the reservation, so its next write drops them and records it. A re-cut whose documents differ
 #:   from the stored ones in their maps alone changes no document. An older build reads a trace carrying a map, or a
 #:   drop, under its newer-minor tolerance, keeps each where it was read and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.

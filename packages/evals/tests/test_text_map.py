@@ -824,12 +824,39 @@ def test_evidence_stored_with_its_maps_dropped_at_exactly_the_cap_is_stored(monk
             make_eval_trace(trace=[], claim_evidence=evidence)
 
 
-def test_a_stored_trace_whose_maps_do_not_fit_is_read_with_them_dropped_never_refused(
+def test_a_stored_trace_whose_maps_do_not_fit_is_read_as_stored_and_its_next_write_drops_them(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A build before the maps keeps them unread and measures its cap without them, so it can store a trace whose maps
-    no longer fit beside what it added, stamped at the newest minor it read. This build reads it, its maps dropped and
-    the drop recorded, rather than refusing the cell; building such a trace is still refused."""
+    no longer fit beside what it added, stamped at the newest minor it read. This build reads it exactly as stored,
+    maps and all, never refused and never changed, so a re-measure of it records no drop; its next write decides the
+    drop, with the record's bytes reserved, and stays within the cap. Building such a trace with its maps is refused."""
+    mapped = _evidence(_excerpted())
+    stored = make_eval_trace(trace=[], result_id="res-1", claim_evidence=mapped).to_dict()
+    decided = claim_payload_bytes(mapped, {})
+    for module in (models_module, grading_module):
+        monkeypatch.setattr(module, "CLAIM_TRACE_BYTES", decided)
+    assert claim_payload_bytes(mapped, {}, maps=True) > decided, "its maps no longer fit"
+
+    read = EvalTrace.from_dict(stored)
+
+    assert read.claim_evidence == mapped and read.to_dict() == stored, "read as stored, and never changed"
+    assert not _tally_of(mapped).maps_dropped, "a re-measure of it records no drop: none was made"
+    written = stored_claim_evidence(mapped, read.claim_grades, read.claim_grades_replaced)
+    assert written == mapped.without_maps(), "its next write drops them, and records it"
+    rewritten = read.model_copy(update={"claim_evidence": written})
+    assert rewritten.stored_claims_bytes() <= decided
+    assert EvalTrace.model_validate(rewritten.model_dump()) == rewritten, "a write within the cap, reservation and all"
+    with pytest.raises(ValidationError, match="CLAIM_TRACE_BYTES allows"):
+        make_eval_trace(trace=[], result_id="res-1", claim_evidence=mapped)
+
+
+def test_a_stored_trace_within_the_drop_records_bytes_of_the_cap_is_read_as_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stored trace whose payload without its maps sits within the record's bytes of the cap is read as stored: the
+    read adds nothing, so it never reads back over the cap. A write of it is decided with the reservation, which
+    refuses it before anything is stored over the cap."""
     mapped = _evidence(_excerpted())
     stored = make_eval_trace(trace=[], result_id="res-1", claim_evidence=mapped).to_dict()
     bare = len(
@@ -839,9 +866,8 @@ def test_a_stored_trace_whose_maps_do_not_fit_is_read_with_them_dropped_never_re
 
     read = EvalTrace.from_dict(stored)
 
-    assert read.claim_evidence == mapped.without_maps(), "its maps dropped, and the drop recorded"
-    assert read.to_dict()["claim_evidence"]["maps_dropped"] is True
+    assert read.claim_evidence == mapped and read.to_dict() == stored
     with pytest.raises(ValidationError, match="CLAIM_TRACE_BYTES allows"):
-        make_eval_trace(trace=[], result_id="res-1", claim_evidence=mapped)
+        EvalTrace.model_validate(read.model_copy(update={"claim_evidence": mapped.without_maps()}).model_dump())
     monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", bare + 10_000)
-    assert EvalTrace.from_dict(stored).claim_evidence == mapped, "maps that fit are read as stored"
+    assert EvalTrace.from_dict(stored).claim_evidence == mapped, "maps that fit are read as stored too"

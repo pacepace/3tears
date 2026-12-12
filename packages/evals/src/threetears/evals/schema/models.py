@@ -6612,7 +6612,7 @@ class EvidenceDocument(CoreShapeModel):
         "documents are measured against CLAIM_DOCUMENT_BYTES, and the trace against CLAIM_TRACE_BYTES, without their "
         "maps for every decision (the trace's with the bytes of a drop's record reserved, mapped or not), and where "
         "the trace would not also hold its maps, every map in the cell is dropped before it is stored and the drop "
-        "recorded (`ClaimEvidence.maps_dropped`); a stored trace whose maps would not fit is read with them dropped. "
+        "recorded (`ClaimEvidence.maps_dropped`); a stored trace is read as stored, maps and all, until it is next written. "
         "None (left out): the host sent none, or its map was dropped.",
     )
 
@@ -6767,7 +6767,7 @@ class ClaimEvidence(CoreShapeModel):
 
         :raises ValueError: One of those.
         """
-        if self.maps_dropped and any(document.source is not None for document in self.documents or ()):
+        if self.maps_dropped and self._carries_provenance():
             raise ValueError("claim evidence records its text maps dropped, and a document still carries one")
         units = sorted({segment.unit for segment in self.segments if segment.unit is not None})
         if units != list(range(len(units))):
@@ -6798,7 +6798,7 @@ class ClaimEvidence(CoreShapeModel):
         :return: The evidence.
         """
         documents = self.documents or ()
-        if not any(document.source is not None for document in documents):
+        if not self._carries_provenance():
             return self
         cleared = dict.fromkeys(self.DOCUMENT_PROVENANCE)
         return self.model_copy(
@@ -6826,6 +6826,14 @@ class ClaimEvidence(CoreShapeModel):
         :return: The dump the decision measures.
         """
         return {**self.provenance_free(), "maps_dropped": True}
+
+    def _carries_provenance(self) -> bool:
+        """Whether any document holds a provenance field (:attr:`DOCUMENT_PROVENANCE`) set."""
+        return any(
+            getattr(document, name) is not None
+            for document in self.documents or ()
+            for name in self.DOCUMENT_PROVENANCE
+        )
 
     def _provenance(self) -> dict[str, Any]:
         """The dump's exclusion of every provenance field: each document's, and the record of the maps' drop."""
@@ -8000,8 +8008,8 @@ class EvalTrace(CoreDocumentModel):
         read = stored_read(info)
         if read:
             # A stored trace is held to what every build stored it under: without its provenance, which a build before
-            # the maps measured without too (it kept them unread). Never refused for its maps: the read drops them
-            # where they would not fit (from_dict).
+            # the maps measured without too (it kept them unread). It is read as stored, maps and all, never refused
+            # for them and never changed: only a write decides a drop (stored_claim_evidence), with the reservation.
             held = self._claims_bytes(None if self.claim_evidence is None else self.claim_evidence.provenance_free())
         else:
             # Built here: measured as every cap decision measures it (ClaimEvidence.measured), the record of a drop
@@ -8039,26 +8047,6 @@ class EvalTrace(CoreDocumentModel):
         if "claim_evidence" in dumped:
             dumped["claim_evidence"] = evidence
         return _serialized_bytes(dumped)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> Self:
-        """Read a stored trace, as every core document is read, never refusing it for its documents' text maps.
-
-        A build before the maps keeps them unread under its newer-minor tolerance and measures its cap without them,
-        so it can store a trace whose maps would not fit beside what it added. Such a trace is read with its maps
-        dropped and the drop recorded (``ClaimEvidence.maps_dropped``), as this build would have stored it; the stored
-        document is left as it is until the trace is next written.
-
-        :param data: The stored document.
-        :return: The trace.
-        :raises ValidationError: As the core's stored read refuses (its version, its shape, a payload over
-            :data:`CLAIM_TRACE_BYTES` without its maps).
-        """
-        read = super().from_dict(data)
-        evidence = read.claim_evidence
-        if evidence is None or evidence.without_maps() is evidence or read.stored_claims_bytes() <= CLAIM_TRACE_BYTES:
-            return read
-        return read.model_copy(update={"claim_evidence": evidence.without_maps()})
 
 
 class CutReread(EvalDocumentModel, CoreShapeModel):
