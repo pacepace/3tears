@@ -109,7 +109,10 @@ view only at the chain's version, so it ignores a carried one.
 **A cut brought from elsewhere, read, or removed.** :func:`import_file_set_part` brings a cut's files built elsewhere
 onto the volume piece by piece under the writer's own names, each written once (staged by digest, checked, linked as
 a writer links), a record or ``live.json`` only once every file it names is there, and never over a name taken.
-:func:`read_file_set_full` reads one full by its name, :func:`read_file_set_first` one first view by its. :func:`remove_cut` is the one deletion: an operator's step that
+:func:`read_file_set_full` reads one full by its name, :func:`read_file_set_first` one first view by its.
+:func:`read_live_group` reads a cut's live group of a table each write holds whole, from the newest listed file that
+holds it, one stream: what a step that updates a cut's derived group from the last one reads after a restart or on
+another replica, where nothing it held is there. :func:`remove_cut` is the one deletion: an operator's step that
 removes a cut whose listing records no source position, renamed aside whole and then deleted, and refuses one whose
 listing records positions.
 
@@ -233,6 +236,9 @@ __all__ = [
     "FileSetPositions",
     "LentRows",
     "ListedDefinitions",
+    "LiveGroup",
+    "LiveGroupMissingError",
+    "LiveGroupUnfitError",
     "MergeKind",
     "PositionPairs",
     "TablePlan",
@@ -246,6 +252,7 @@ __all__ = [
     "read_file_set_full",
     "read_live_positions",
     "read_live_record",
+    "read_live_group",
     "read_live_merged",
     "read_record_at",
     "read_version_record",
@@ -921,31 +928,56 @@ def _streams_in(path: Path) -> Iterator[tuple[str, int | None, Any]]:
         whole = source.read_buffer()
     reader = pa.BufferReader(whole)
     while reader.tell() < whole.size:
-        try:
+        with _unreadable(path):
             rows = pa_ipc.open_stream(reader).read_all()
-        except pa.ArrowInvalid as error:
-            # Why typed (2026-12-05): a reader of the merged rows tells a file that is there but not this format
-            # apart from one that is missing (FileNotFoundError) and from a chain that does not connect (ValueError)
-            raise DeltaFileUnreadableError(f"{path}: not a file set file's IPC streams: {error}") from error
-        except OSError as error:
-            if error.errno is not None:
-                raise  # the volume's own error, not the file's bytes: raised as it is
-            raise DeltaFileUnreadableError(f"{path}: a stream cut short: {error}") from error
-        metadata = rows.schema.metadata or {}
-        named = metadata.get(_TABLE_METADATA.encode())
-        if named is None:
-            raise DeltaFileUnreadableError(f"{path}: a stream names no table ({_TABLE_METADATA!r} in its schema)")
-        word = metadata.get(_CLEARS_METADATA.encode())
-        if word is None:
-            yield named.decode(), None, rows
-        elif word == _CLEARS_VALUE.encode() and rows.num_columns:
-            yield named.decode(), rows.num_columns, rows
-        elif word == _CLEARS_ALL.encode() and not rows.num_rows:
-            yield named.decode(), 0, rows
-        else:
-            raise DeltaFileUnreadableError(
-                f"{path}: a stream of {named.decode()!r} clears as {word!r}, which no writer writes"
-            )
+        named = _stream_table(path, rows.schema)
+        yield named, _stream_width(path, named, rows), rows
+
+
+@contextlib.contextmanager
+def _unreadable(path: Path) -> Iterator[None]:
+    """a stream's read, its failures typed: bytes that are not IPC streams, or a stream cut short, as
+    :class:`DeltaFileUnreadableError`; the volume's own error (an ``errno``) as it is.
+
+    Why typed (2026-12-05): a reader of the merged rows tells a file that is there but not this format apart from one
+    that is missing (FileNotFoundError) and from a chain that does not connect (ValueError)."""
+    try:
+        yield
+    except pa.ArrowInvalid as error:
+        raise DeltaFileUnreadableError(f"{path}: not a file set file's IPC streams: {error}") from error
+    except OSError as error:
+        if error.errno is not None:
+            raise  # the volume's own error, not the file's bytes: raised as it is
+        raise DeltaFileUnreadableError(f"{path}: a stream cut short: {error}") from error
+
+
+def _stream_table(path: Path, schema: Any) -> str:
+    """the table a stream's schema names (:data:`_TABLE_METADATA`).
+
+    :raises DeltaFileUnreadableError: when it names none
+    """
+    named = (schema.metadata or {}).get(_TABLE_METADATA.encode())
+    if named is None:
+        raise DeltaFileUnreadableError(f"{path}: a stream names no table ({_TABLE_METADATA!r} in its schema)")
+    return str(named.decode())
+
+
+def _stream_width(path: Path, named: str, rows: Any) -> int | None:
+    """the width of the prefixes a stream clears: None for a rows stream, 0 for the empty prefix, else its columns.
+
+    :raises DeltaFileUnreadableError: when it says it clears in a word this module does not write
+    """
+    word = (rows.schema.metadata or {}).get(_CLEARS_METADATA.encode())
+    width: int | None = None
+    if word is None:
+        width = None
+    elif word == _CLEARS_VALUE.encode() and rows.num_columns:
+        width = rows.num_columns
+    elif word == _CLEARS_ALL.encode() and not rows.num_rows:
+        width = 0
+    else:
+        raise DeltaFileUnreadableError(f"{path}: a stream of {named!r} clears as {word!r}, which no writer writes")
+    return width
 
 
 def _read_file(path: Path) -> dict[str, Any]:
@@ -1993,6 +2025,193 @@ def read_live_merged(root: Path, set_name: str, cut: str, plans: Sequence[TableP
     return version, _merged_full(directory, full, steps, _rules(plans))
 
 
+def _singles_back(files: Sequence[Mapping[str, Any]], version: int, where: str) -> list[Mapping[str, Any]]:
+    """the live chain's singles (each one version's delta, marked or not), newest first, from ``version`` back to its
+    full, then the full: the walk :func:`read_live_group` takes. Bundles are left out: each folds singles the chain
+    lists too, and a single is the smaller read. Memory only (``live.json``'s entries).
+
+    :raises ValueError: when the chain does not start with a full, or its singles do not connect the full to
+        ``version``
+    """
+    if not files or files[0]["kind"] != "full":
+        raise ValueError(f"file set {where}: the live chain does not start with a full")
+    full = files[0]
+    begins = int(full["to"])
+    by_end = {int(entry["to"]): entry for entry in files[1:] if _LEVELS.get(entry["kind"]) == 0}
+    walk: list[Mapping[str, Any]] = []
+    at = version
+    while at != begins:
+        step = by_end.get(at)
+        if step is None or not begins <= int(step["from"]) < at:
+            raise ValueError(f"file set {where}: the live chain's deltas do not connect version {begins} to {version}")
+        walk.append(step)
+        at = int(step["from"])
+    walk.append(full)
+    return walk
+
+
+def _table_streams(path: Path, table: str) -> tuple[list[tuple[int | None, Any]], int]:
+    """one table's streams in a file, each its cleared width (:func:`_stream_width`) and rows, and the bytes they
+    take; every other table's stream passed by its messages' headers, its body never decoded. Blocking: the file
+    memory-mapped (uncompressed IPC: a passed stream's pages are not read past its headers).
+
+    :raises DeltaFileUnreadableError: when the bytes are not this format, or a stream names no table
+    """
+    with pa.memory_map(str(path)) as source:
+        whole = source.read_buffer()
+    reader = pa.BufferReader(whole)
+    found: list[tuple[int | None, Any]] = []
+    streamed = 0
+    while reader.tell() < whole.size:
+        begins = reader.tell()
+        with _unreadable(path):
+            messages = pa_ipc.MessageReader.open_stream(reader)
+            named = _stream_table(path, pa_ipc.read_schema(messages.read_next_message()))
+            if named == table:
+                reader.seek(begins)
+                rows = pa_ipc.open_stream(reader).read_all()
+                found.append((_stream_width(path, named, rows), rows))
+                streamed += reader.tell() - begins
+            else:
+                for _message in messages:
+                    pass  # another table's stream: its messages passed, to its end
+    return found, streamed
+
+
+def _group_of(
+    entry: Mapping[str, Any], streams: Sequence[tuple[int | None, Any]], rule: Any, asked: tuple[str, str]
+) -> Any:
+    """the group a file holds of a table, from that table's streams in it: a full's rows, which hold at most one value
+    of the key's first column; or a delta's rows after a clear of the whole group (the empty prefix, or one value of
+    the key's first column with every row under it), its delete markers dropped (a key deleted after the clear holds
+    no row). Cast to the declared schema, in the order a file holds it. Blocking, CPU: one group's rows.
+
+    :param asked: the set and the cut, for a refusal's words
+    :ptype asked: tuple[str, str]
+    :raises LiveGroupUnfitError: when the file holds more than one group, or changed the table in part
+    :raises DeltaFileUnreadableError: when the table has no single rows stream there, or a full holds a cleared prefix
+    """
+    set_name, cut = asked
+    rows = [held for width, held in streams if width is None]
+    clears = {width: held for width, held in streams if width is not None}
+    if len(rows) != 1 or (entry["kind"] == "full" and clears):
+        raise DeltaFileUnreadableError(
+            f"file set {set_name}/{cut} {entry['name']}: {len(rows)} rows streams of {rule.name!r} and "
+            f"{len(clears)} widths cleared, which no writer writes there"
+        )
+    group = rows[0]
+    first = rule.key[:1]
+    if entry["kind"] == "full":
+        # a full holds every row of the cut: one group only when the rows hold one value of the group column
+        whole = len(pc.unique(group.column(first[0]))) <= 1
+    else:
+        # a delta holds the whole group only when its change cleared it first, and wrote nothing outside it
+        whole = 0 in clears or (
+            set(clears) == {1}
+            and clears[1].num_rows == 1
+            and len(rows_named(group, clears[1], first)) == group.num_rows
+        )
+        group = group.filter(pc.invert(_deleted(group))).drop_columns([DELETED_COLUMN])
+    if not whole:
+        raise LiveGroupUnfitError(
+            set_name, cut, rule.name, f"{entry['name']} holds more than one group of it, or changed it in part"
+        )
+    return _ordered(group.cast(rule.full_schema), rule)
+
+
+def _holds(entry: Mapping[str, Any], rule: Any) -> bool | None:
+    """whether a listed file holds a table, by its recorded definitions alone: True or False, or None when its entry
+    records none (a file written before they were), which only its streams can answer. Memory only."""
+    defined = entry.get(_DEFINED_KEY)
+    return None if defined is None else rule.name in defined
+
+
+def read_live_group(root: Path, set_name: str, cut: str, table: str, plans: Sequence[TablePlan]) -> LiveGroup:
+    """a cut's live group of one table: the rows of the table the cut holds now, read from the newest file of the
+    live chain that holds the table, its one stream (a delta's: with its cleared prefix). For a table each write
+    holds as the cut's whole group: key the group's column first, every write replacing the group whole (a full; a
+    delta clearing the empty prefix, or the group's one value of the key's first column, before its rows), as a by-scope
+    derived table is in its scope's cut. Blocking, CPU: run it in a worker process (a
+    :class:`~threetears.core.process_workers.ProcessWorkers` job, the caller's own compute job), never in a serving
+    process. It holds no state, starts no thread and answers rows only, so it is safe to call there.
+
+    **Key:** (set, cut, table). It reads ``live.json`` by the set and cut (one JSON read), then walks the live chain's
+    singles newest first, back to its full, and opens the first that holds the table.
+
+    **What it reads.** When the newest single (or, with none since it, the full) holds the table: ``live.json`` and
+    that one file, one stream of it decoded (the group's rows, at most the group); every other table's stream in the
+    file is passed by its message headers. When the newest N singles do not hold it: those N are passed by their
+    entries in ``live.json`` alone (each records the tables it holds), and the N + 1th file is read as above. The walk
+    is bounded by the listing since the last full: at most the singles the chain lists after it (a new full is written
+    once the deltas since reach ``full_share`` of its bytes), then the full. A single whose entry records no
+    definitions (written before they were) is opened and its streams' headers read to learn whether it holds the
+    table; :attr:`LiveGroup.files_opened` counts it. Nothing else is opened: no other cut's file, no bundle, no record,
+    no directory listed, no version above the live one. Nothing about it grows with the set's other cuts.
+
+    **What it answers when there is none.** A cut with no live chain, or a live chain no file of which holds the
+    table, is refused by name (:class:`LiveGroupMissingError`), never answered as a group of no rows. A group written
+    empty (a full or whole-group delta holding the table with no row) is answered as that: no row.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param table: the table
+    :ptype table: str
+    :param plans: the set's declarations, as the writer is given them
+        (:meth:`~threetears.core.collections.file_sets.FileSetSpec.plans`); ``table`` among them
+    :ptype plans: Sequence[TablePlan]
+    :return: the group, where it was read from and what the read took
+    :rtype: LiveGroup
+    :raises LiveGroupMissingError: (a ``LookupError``) when the cut has no live chain, or no listed file holds the table
+    :raises LiveGroupUnfitError: when the table is a sequence, the file holding it holds more than one group or
+        changed it in part, or was written under another definition than ``plans`` gives it
+    :raises FileNotFoundError: when the file the chain names is not there
+    :raises ~threetears.core.collections.delta_files.DeltaFileUnreadableError: when that file is not its listed size,
+        or its bytes are not this format's
+    :raises ValueError: when ``plans`` does not declare the table, the chain does not connect, or the set's name or
+        the cut is not well formed
+    """
+    _require_arrow()
+    directory = file_set_dir(root, set_name, cut)
+    rule = _rules(plans).get(table)
+    if rule is None:
+        raise ValueError(f"file set {set_name}/{cut}: {table!r} is not among the tables declared")
+    if rule.kind != "newest":
+        raise LiveGroupUnfitError(set_name, cut, table, f"it merges as {rule.kind!r}, not replaced whole by its key")
+    body = _read_json(directory / _LIVE)
+    if body is None:
+        raise LiveGroupMissingError(set_name, cut, table, "the cut has no live chain: no full is written yet")
+    live = body["live"]
+    version = int(live["version"])
+    opened = 0
+    found: LiveGroup | None = None
+    for entry in _singles_back(live["files"], version, f"{set_name}/{cut}"):
+        holds = _holds(entry, rule)
+        if holds is False:
+            continue
+        path = directory / entry["name"]
+        _checked_size(path, entry)
+        streams, streamed = _table_streams(path, table)
+        opened += 1
+        if not streams:
+            continue
+        recorded = entry.get(_DEFINED_KEY, {}).get(table)
+        # no rows stream: the declared columns stand in, and the group's read refuses the file as unreadable
+        rows_schema = next((held.schema for width, held in streams if width is None), rule.full_schema)
+        fits = _fits(recorded, rule) if recorded is not None else _columns_digest(rows_schema) == rule.columns_digest
+        if not fits:
+            raise LiveGroupUnfitError(set_name, cut, table, f"{entry['name']} was written under another definition")
+        rows = _group_of(entry, streams, rule, (set_name, cut))
+        found = LiveGroup(version, int(entry["to"]), str(entry["name"]), rows, opened, streamed)
+        break
+    if found is None:
+        raise LiveGroupMissingError(set_name, cut, table, "no file of its live chain holds the table")
+    return found
+
+
 def read_live_positions(root: Path, set_name: str, cut: str) -> FileSetPositions | None:
     """where the cut's live chain stands, per source: the newest version's ``reached`` (and, for a delta version, its
     ``start``), as ``live.json`` lists them, and that version (:attr:`FileSetPositions.version`), or None when the cut
@@ -2201,6 +2420,76 @@ class VersionListedOtherwiseError(VersionOvertakenError):
         self.listed = None if listed is None else dict(listed)
         self.offered = None if offered is None else dict(offered)
         self.why = why
+
+
+class LiveGroupMissingError(PicklesWhole, LookupError):
+    """:func:`read_live_group` refused: the cut has no live group of the table to answer. Either the cut has no live
+    chain (no full written yet), or no file the live chain lists holds the table (the cut was written under a set that
+    did not declare it). Never answered as a table of no rows, which would read as "the group is empty": a caller
+    handles it, as the group not there (late is survivable, wrong is not). Crosses a worker whole
+    (:class:`~threetears.interfaces.errors.PicklesWhole`).
+
+    :ivar set_name: the set
+    :ivar cut: the cut
+    :ivar table: the table asked
+    :ivar why: what is missing, in words
+    """
+
+    def __init__(self, set_name: str, cut: str, table: str, why: str) -> None:
+        super().__init__(f"file set {set_name}/{cut}: no live group of {table!r}: {why}")
+        self.set_name = set_name
+        self.cut = cut
+        self.table = table
+        self.why = why
+
+
+class LiveGroupUnfitError(PicklesWhole, RuntimeError):
+    """:func:`read_live_group` refused: the table is not one each write holds whole as the cut's one group, so no one
+    file says what the cut holds of it. A sequence table; a full holding rows of more than one group (more than one
+    value of the key's first column); the newest file holding the table changed it in part (rows or deletes with no
+    cleared prefix, a prefix narrower than the group, or rows outside the prefix it cleared); or that file was written
+    under another definition than the one given. Nothing is answered: an answer would be a part of the cut's rows
+    shown as all of them.
+
+    WHY not a ``ValueError``: as :class:`FileSetRedefinedError`, a caller catching ``ValueError`` for a malformed
+    name must not take this for one; the files are fine, the read does not fit them. Crosses a worker whole.
+
+    :ivar set_name: the set
+    :ivar cut: the cut
+    :ivar table: the table asked
+    :ivar why: what does not fit, in words, naming the file
+    """
+
+    def __init__(self, set_name: str, cut: str, table: str, why: str) -> None:
+        super().__init__(f"file set {set_name}/{cut}: {table!r} is not read as one live group: {why}")
+        self.set_name = set_name
+        self.cut = cut
+        self.table = table
+        self.why = why
+
+
+@dataclass(frozen=True, slots=True)
+class LiveGroup:
+    """a cut's live group of one table (:func:`read_live_group`).
+
+    :ivar live_version: the cut's live version, as ``live.json`` named it at the read
+    :ivar version: the version of the file the group was read from (its ``to``), at or before :attr:`live_version`;
+        no file after it in the live chain changes the table
+    :ivar name: that file's name under the cut (``full/<v>-<v>.arrow`` or ``d/<a>-<b>.arrow``, ``md/...``)
+    :ivar rows: the group's rows, the table's declared schema (metadata naming the table), in the order a file holds
+        them (by key); no row when the group was written empty
+    :ivar files_opened: files opened to find it: the file read, and each one the walk had to open because its entry
+        records no definitions (a file whose entry records them and not the table is passed unopened)
+    :ivar streamed_bytes: bytes of the table's own streams decoded (its rows stream, and its cleared prefixes'
+        streams in a delta); the file's other tables' streams are passed by their message headers, never decoded
+    """
+
+    live_version: int
+    version: int
+    name: str
+    rows: Any
+    files_opened: int
+    streamed_bytes: int
 
 
 class FileSetImportDigestError(ValueError):
