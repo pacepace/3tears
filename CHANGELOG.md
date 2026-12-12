@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: another database's record of a quiet table's name no longer refuses the cuts that read it
+
+**Fixed** (cobalt dev pod roll 2026-12-12: the writer's reach 712000, the new copies' quiet marks 712148, every
+report's cuts refused `list_behind_log`, "record_dropped from 712000 ... first missing 712001", County Comparison's 51
+among them; dev carries a second set with the same table names on the shared log). The log's newest record of a
+table's keys (`newest_epochs`) counts another database's record of the name, which the walk reads and skips, so it
+lay past what the walk "found" and short of the mark, and `delta_list._found_the_newest` refused the range though
+nothing of this database lay in it. `EpochWalk` gains `skipped_to` (default 0): the newest record the walk skipped as
+another database's, said by `EpochGenerationReader.changes_after` only when every key's chain it read is intact.
+`_found_the_newest` counts it as read only when the walk met no reset of any database (another database's reset rolls
+up this database's older records of the key too); otherwise the range stays `list_behind_log`. A record of this
+database the walk finds is answered among the range's records; one the log lost, named by a later record of its key,
+still refuses. No new read: the walk and the newest read are the ones the rule already made. **Consumers:** nothing.
+
 ### core: a quiet mark followed by a write of its table no longer refuses the cuts that read it
 
 **Fixed** (cobalt dev replay 2026-12-12: 208 cuts refused in one move, "cannot advance by its keys", nothing lost). A
