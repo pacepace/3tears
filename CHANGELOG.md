@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a reader's place of a list begun again is answered at its first read, never a mismatch first
+
+**Fixed** (cobalt dev replay 17, 2026-12-12 14:12:53Z: 210 cuts failed one move with `DeltaListMismatchError`, an
+ERROR each, and were written a move late). The volume was cleared under sets' positions kept in NATS (720687 at places
+1, 41, 89, 107 and 204). The writer began each list again after the log's front, below those tokens, and the results
+tables' first entry was their cold-start reset (721513 at place 1). The first read refused the kept place ("position 1
+is the record at 721513, past the reader's 720687 at position 107"). The reset path did not apply, because it never
+re-read from place 0. Only the next try, from the token placed again, answered. Now `delta_list._read_list_job`, on a
+refused place: the list's block 0 says where it starts, so a token between that start and the first entry stands at
+place 0. When the first entry is a reset, the range is read from place 0 and the cut takes the reset path at that
+read. When the list starts after the token, or holds no entry at or before it and no reset follows, the read answers
+`before_list` at once (a place past 0 of one list always holds a token past its first entry). A list holding an entry
+at or before the token, or whose block 0 was thinned, still refuses as before. No new read on any path that agrees
+with the reader. **Consumers:** nothing new; reports' `before_list` path (mark the set, place its tokens again at the
+move's settle) now runs at the first try.
+
 ### core: a cut offered the number its listing names, with no commit past it, writes nothing instead of failing
 
 **Fixed** (cobalt dev, a reports pod roll of 2026-12-12 13:29Z, no reset, no new data since 13:24Z: 116 ERROR lines
