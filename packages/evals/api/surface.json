@@ -1659,12 +1659,12 @@
     "threetears.evals.schema.TEXT_DECODERS": {
       "kind": "constant (tuple)",
       "signature": "",
-      "tier": "provisional"
+      "tier": "host-contract"
     },
     "threetears.evals.schema.TEXT_MAP_PIECES": {
       "kind": "constant (int)",
       "signature": "",
-      "tier": "provisional"
+      "tier": "host-contract"
     },
     "threetears.evals.schema.TextDecoder": {
       "kind": "type alias",
@@ -1673,13 +1673,13 @@
     },
     "threetears.evals.schema.TextMap": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "TextMap(document: str, pieces: tuple[TextMapPiece, ...])",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.TextMapPiece": {
       "kind": "model",
-      "signature": "",
-      "tier": "provisional"
+      "signature": "TextMapPiece(at: tuple[int, int], from_: tuple[int, int] | None = None, decoder: StoredTextDecoder | None = None, document: str | None = None, literal: str | None = None, rule: str | None = None, text: str | None = None)",
+      "tier": "host-contract"
     },
     "threetears.evals.schema.TextSpan": {
       "kind": "model",

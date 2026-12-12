@@ -159,6 +159,8 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`StoreConflict`** · *host contract* · exception · A conditional write lost its race: the stored document no longer carries `if_match`.
 - **`SubjectSnapshot`** · *host contract* · model · The subject a set of observations was taken against, frozen at capture.
 - **`SweepableValue`** · *host contract* · model · One level of one swept input: what it *is*, what to call it, and what kind of axis it is on.
+- **`TextMap`** · *host contract* · model · How an evidence document's text was made from its sources: the host's map from the text a candidate was shown onto the documents it was cut, excerpted or rendered from (`EvidenceDocument.source`).
+- **`TextMapPiece`** · *host contract* · model · One piece of a text map: the stretch of the evidence document's text at `at`, and where it came from.
 - **`ThinkingBinding`** · dataclass · The provider checking that a replayed thinking block's conversation is unchanged: the Messages API's `thinking.block_binding`, under the `thinking-binding-controls-2026-08-01` beta.
 - **`ToolResultClearing`** · dataclass · The provider clearing old tool results from a long conversation itself: server-side context editing.
 - **`ToolTurnClient`** · protocol · The client a tool-calling loop is handed: one turn at a time, priced before it is sent.
@@ -240,6 +242,9 @@ The engine's stored shapes and the ports a host implements: what is written down
 - **`REGENERABLE_SCHEMA_VERSION`** · *host contract* · constant (int) · The version every regenerable document is written under, the cassette apart (`CASSETTE_SCHEMA_VERSION`), and the only one a read of one accepts.
   <br>`= 13`
 - **`RESERVED_DIM_IDS`** · *host contract* · constant (frozenset) · The reserved dim ids, which are deliberately NOT namespaced: they identify the two dual-score axes rather than a rubric dimension scored in some context, so there is no context to name. `require_namespaced_dim_name` exempts them — a judge service is built for these ids on every run.
+- **`TEXT_DECODERS`** · *host contract* · constant (tuple) · The text decoders this build knows, in the order its readers list them.
+- **`TEXT_MAP_PIECES`** · *host contract* · constant (int) · The most pieces one text map holds.
+  <br>`= 16384`
 - **`USAGE_ROLES`** · *host contract* · constant (tuple) · The values of `UsageRole` this build knows, in the order its readers list them.
 
 <a id="api-kernel"></a>
