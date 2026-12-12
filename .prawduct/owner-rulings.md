@@ -496,3 +496,10 @@ merges), ahead of the maintainer's review.
 `TEXT_MAP_PIECES` and `TEXT_DECODERS` to `host-contract` (a host is the only builder of a map, and the CHANGELOG
 already teaches hosts its shape), merge that into `evals/main`, and cut the next integration tag with it as soon as it
 is merged.
+
+**2026-12-12 (claims re-grade: two fixes, then .18).** The owner said "yes to all recs" on two defects in the claims
+re-grade found by review (in since `.14`): fix both on their own evals branch, merge into `evals/main` and cut `.18`
+before Discodon re-grades the prod cells. (1) A re-grade's cap check counts the replaced grades as
+`apply_claim_regrade` keeps them, so a grade a lost result write left on the trace is not counted twice. (2) A cell
+that lost a criterion holds no web readings, so its definition is not a second one beside siblings that differ from it
+only by the stored-web mark: a run re-graded whole over stored searches pools under the marked definition.
