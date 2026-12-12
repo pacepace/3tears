@@ -96,6 +96,15 @@ Whoever holds a source checks each span through its decoder. That is not 3tears'
   re-grade's room check. Where the maps would not also fit, every map in the cell is dropped before storing, and the
   drop is recorded (a disclosed flag on the evidence, read by the report as a caveat), never silently. The alternative,
   qualifying the prose to "a map can cost web checks near a cap", lets a provenance field change readings.
+- Rule labels `[a-z][a-z0-9_.-]*@[1-9][0-9]*`, why: the grammar covers every label a host writes today
+  (`excerpt@1`, and `excerpt-gap@1` from the decision record), and a label is a name, not prose. Widening it later is
+  not additive: every older build would refuse a stored trace carrying a wider label. So widening needs a major, or
+  newer-minor tolerance added first.
+- After the boundary review: fields an evidence fingerprint derives automatically are left out at their declared
+  default, so a field added with a False or 0 default moves no stored fingerprint. One public owner on `ClaimEvidence`
+  states what counts as map provenance, and every cap decision, the trace check, the digest and the re-cut comparison
+  read it. A stored read never refuses a trace over the cap because of its maps (an older build can write one): it
+  drops them and records the drop.
 - After the Chunk 01 review: a re-cut whose documents differ from the stored ones only in `source` is not a change of
   documents. The stored map stays as it was, since ClaimCut stores no documents.
 
@@ -138,7 +147,7 @@ Whoever holds a source checks each span through its decoder. That is not 3tears'
     dropped as a whole, and the drop disclosed, when they don't fit; tests that a near-cap cell grades identically with
     and without a map, at the document cap, at the trace cap with web checks, and at the re-grade room check. The
     CHANGELOG, MIGRATIONS 15.29, versioning ledger and field description say exactly that.
-  - `kernel/claims/cuts.py`: compare re-cut documents without `source`, with a test.
+  - `packages/evals/src/threetears/evals/kernel/claims/cuts.py`: compare re-cut documents without `source`, with a test.
   - Forward-compatibility notes beside the model and `TEXT_MAP_PIECES`: a new piece kind is a major, and raising the
     cap makes older builds refuse newer traces. Check whether `counted_evidence` re-validates without the newer-minor
     context, and fix it if it refuses a newer decoder on a stored map.

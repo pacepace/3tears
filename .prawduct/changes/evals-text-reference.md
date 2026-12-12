@@ -10,4 +10,4 @@ An evidence document may carry `source`, a text map from the text the candidate 
 
 ## Consumer note
 
-A host that cuts, excerpts or renders evidence may send `EvidenceDocument.source`. A host that sends none sees no change. A map that fails a check is refused, naming the piece. Core schema minor 15.29, additive.
+A host that cuts, excerpts or renders evidence may send `EvidenceDocument.source`. A host that sends none sees no change. A map that fails a check is refused, naming the piece. A map never costs a grade: every size cap is measured without maps. When a cell's maps would not also fit in the stored trace, all of them are dropped and the drop is reported as a caveat (`claims_maps_dropped`). Core schema minor 15.29, additive.
