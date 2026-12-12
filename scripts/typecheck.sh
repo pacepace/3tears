@@ -91,6 +91,11 @@ prune_mypy_caches() {
     done
 }
 
+# Create cache directory $1 and mark it as checkout $2's, so a later prune knows whose it is.
+mark_mypy_cache() {
+    { mkdir -p "$1" && printf '%s\n' "$2" >"$1/.checkout-path"; } 2>/dev/null || true
+}
+
 # Copy mypy cache $1 to $2 for checkout $3: each sqlite file by the backup API (its -wal/-shm/-journal skipped),
 # the rest plainly, into a sibling temporary directory that is renamed into place when whole. Returns 0 when it
 # seeded, 3 when $2 appeared meanwhile (a racing first run; the existing one is used), 1 on failure.
@@ -134,37 +139,42 @@ PY
 
 # Point mypy at the per-checkout cache (see the header), seeding it when new.
 setup_mypy_cache() {
-    local arg base dir main src="" rc=0
+    local arg base dir main checkout src="" rc=0
     [ -n "${MYPY_CACHE_DIR:-}" ] && return 0
     for arg in "$@"; do
         case "$arg" in --cache-dir | --cache-dir=*) return 0 ;; esac
     done
     [ -z "${XDG_CACHE_HOME:-}${HOME:-}" ] && return 0
     base="${XDG_CACHE_HOME:-$HOME/.cache}/3tears/mypy"
-    if ! mkdir -p "$base" 2>/dev/null; then
-        echo "typecheck.sh: warning: cannot create $base; mypy keeps its default cache location" >&2
+    if ! mkdir -p "$base" 2>/dev/null || [ ! -w "$base" ] || [ ! -x "$base" ]; then
+        echo "typecheck.sh: warning: cannot create or write $base; mypy keeps its default cache location" >&2
         return 0
     fi
-    dir="$base/$(mypy_cache_key "$REPO_ROOT")"
+    # Resolved paths throughout: the main worktree is printed resolved, so the key and marker must agree.
+    checkout=$(cd "$REPO_ROOT" && pwd -P)
+    dir="$base/$(mypy_cache_key "$checkout")"
     export MYPY_CACHE_DIR="$dir"
     [ -e "$dir" ] && return 0
     prune_mypy_caches "$base"
     main=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p' || true)
-    if [ -n "$main" ] && [ "$main" != "$REPO_ROOT" ] && [ -d "$base/$(mypy_cache_key "$main")" ]; then
+    if [ -n "$main" ] && [ "$main" != "$checkout" ] && [ -d "$base/$(mypy_cache_key "$main")" ]; then
         src="$base/$(mypy_cache_key "$main")"
-    elif [ -d "$REPO_ROOT/.mypy_cache" ]; then
-        src="$REPO_ROOT/.mypy_cache"
+    elif [ -d "$checkout/.mypy_cache" ]; then
+        src="$checkout/.mypy_cache"
     fi
     if [ -z "$src" ]; then
         # Nothing to seed from: still mark the directory so a later prune knows whose it is.
-        { mkdir -p "$dir" && printf '%s\n' "$REPO_ROOT" >"$dir/.checkout-path"; } 2>/dev/null || true
+        mark_mypy_cache "$dir" "$checkout"
         return 0
     fi
-    seed_mypy_cache "$src" "$dir" "$REPO_ROOT" || rc=$?
+    seed_mypy_cache "$src" "$dir" "$checkout" || rc=$?
     case "$rc" in
         0) echo "typecheck.sh: seeded the mypy cache $dir from $src" >&2 ;;
         3) ;;
-        *) echo "typecheck.sh: warning: could not seed the mypy cache from $src; running cold" >&2 ;;
+        *)
+            echo "typecheck.sh: warning: could not seed the mypy cache from $src; running cold" >&2
+            mark_mypy_cache "$dir" "$checkout"
+            ;;
     esac
 }
 setup_mypy_cache "$@" || echo "typecheck.sh: warning: mypy cache setup failed; running with mypy's default" >&2

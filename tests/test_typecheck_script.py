@@ -409,3 +409,72 @@ def test_pruning_happens_only_when_seeding(tmp_path: Path) -> None:
     again = _run(root, home)
     assert again.cache_dirs == first.cache_dirs
     assert gone.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write a read-only directory, so there is nothing to refuse")
+def test_an_existing_unwritable_base_leaves_mypys_default_and_warns(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    base = _base(home)
+    base.mkdir(parents=True)
+    base.chmod(0o555)
+    try:
+        run = _run(_stage(tmp_path / "c"), home)
+    finally:
+        base.chmod(0o755)
+    assert run.returncode == 0
+    assert run.cache_dirs and set(run.cache_dirs) == {""}, "MYPY_CACHE_DIR stays unset"
+    assert "cannot create or write" in run.stderr
+
+
+def _add_worktree(main: Path, linked: Path) -> None:
+    """Add a linked worktree of ``main`` at ``linked`` and give it the stand-in mypy.
+
+    :param main: the main worktree
+    :ptype main: Path
+    :param linked: where the linked worktree goes
+    :ptype linked: Path
+    """
+    subprocess.run(["git", "worktree", "add", "-q", "-b", "wt", str(linked)], cwd=main, check=True, capture_output=True)
+    _standin(linked)
+
+
+def test_a_checkout_reached_through_a_symlink_is_keyed_by_its_resolved_path(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    real = _stage((tmp_path / "real-main").resolve())
+    link = tmp_path / "link-main"
+    link.symlink_to(real)
+    _write_cache(real / ".mypy_cache", "from-main")
+    via_link = _run(link, home)
+    main_cache = Path(via_link.cache_dirs[0])
+    assert main_cache.name.startswith("real-main-"), "the key follows the resolved path, not the symlink's"
+    assert (main_cache / ".checkout-path").read_text().strip() == str(real)
+    assert _run(real, home).cache_dirs[0] == str(main_cache), "the same checkout, the same directory"
+    linked = (tmp_path / "linked").resolve()
+    _add_worktree(real, linked)
+    run = _run(linked, home)
+    assert f"from {main_cache}" in run.stderr
+    assert _rows(Path(run.cache_dirs[0]) / "3.14" / "cache.0.db") == ["from-main"]
+
+
+def test_a_worktree_run_through_a_symlink_still_seeds_from_main(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    main = _stage((tmp_path / "main").resolve())
+    _write_cache(main / ".mypy_cache", "from-main")
+    main_cache = Path(_run(main, home).cache_dirs[0])
+    linked = (tmp_path / "linked").resolve()
+    _add_worktree(main, linked)
+    link = tmp_path / "linked-link"
+    link.symlink_to(linked)
+    run = _run(link, home)
+    assert f"from {main_cache}" in run.stderr
+    assert Path(run.cache_dirs[0]).name.startswith("linked-")
+
+
+def test_a_failed_seed_still_marks_the_directory_so_it_can_be_pruned(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    root = _stage(tmp_path / "c")
+    (root / ".mypy_cache" / "3.14").mkdir(parents=True)
+    (root / ".mypy_cache" / "3.14" / "cache.0.db").write_text("this is not a sqlite database" * 100)
+    run = _run(root, home)
+    assert "could not seed the mypy cache" in run.stderr
+    assert (Path(run.cache_dirs[0]) / ".checkout-path").read_text().strip() == str(root)
