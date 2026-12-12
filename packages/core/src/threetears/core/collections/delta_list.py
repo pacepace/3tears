@@ -177,6 +177,14 @@ past 0 (block 0, read when the place is below 127); and, where the list ends bef
 past the reader's token whose place is below the reader's (the list holds every record through the reach). What none
 of these can show (a place past a list with no reach yet, past block 0) is caught when the list grows to it.
 
+**A place a reset took away** (dev replay 16, 2026-12-12). A reader past the list's end numbers the log's records on
+from the list's last place; a reset that rolls those records up before the writer lists them leaves the list going on
+from its last place with the reset, so the reader's place is past every place the list will give its token. Where a
+read refuses a place so (an entry at or below it past the reader's token, or the writer's reach at or past the token
+at a place below it), the list's own place of the token is found by name (the halving, ``_search_job``) and, when the
+list's first entry past the token is a reset, the range is read from there: it begins with the reset, which is the
+whole table, so the reader takes the reset's path. Anything else still refuses.
+
 Rolling upgrade: a list with no point (an older writer's) reads exactly as before; an older reader never opens the
 point (it reads blocks by number and ``floor.json``), so the blocks it reads are byte for byte as before.
 """
@@ -701,15 +709,108 @@ def _starts_after(base: Path, table: str, incarnation: str, floor: int) -> str |
     return None if held is None else held[1]
 
 
+class _PlaceNotHeld(DeltaListMismatchError):
+    """the list holds no place the reader's: an entry at or below it past the reader's token, or the writer's reach
+    at or past the token at a place below it. Never leaves :func:`_read_list_job`, which answers it from the reset
+    after the reader's token (:func:`_reset_anchor`) or raises it as a plain :class:`DeltaListMismatchError`.
+
+    :ivar opened: the list blocks the refused read opened (counted on the read that follows it)
+    """
+
+    def __init__(self, message: str, opened: int) -> None:
+        super().__init__(message)
+        self.opened = opened
+
+
+def _reset_anchor(base: Path, table: str, incarnation: str, mine: int) -> tuple[int | None, int]:
+    """the list place of the table's last entry at or before ``mine`` (a reader's token's sequence), when the list's
+    next entry is a reset whose token is past ``mine``; None otherwise. With the list blocks opened. Blocking.
+
+    By name: the head's existence checks and its block, the floor, the halving on block numbers
+    (:func:`_search_job`, about ``log2(blocks)`` blocks), then the one block holding the next place. Asked only where a
+    read refused the reader's place (:func:`_read_list_job`), never on a read that agrees with it."""
+    head = delta_list_head_job(str(base), table, incarnation)
+    floor = _floor(_list_dir(base, table, incarnation))
+    anchor: int | None = None
+    opened = 1
+    if head is not None and _seq(head[1]) > mine:
+        status, place, searched = _search_job(str(base), table, incarnation, mine, floor, head[3])
+        opened += searched
+        # a place of an entry the list holds at or before ``mine``: the halving answers the place before the floor's
+        # first entry when every entry kept is past ``mine``, and that place is no entry the list vouches for
+        if status == "ok" and place >= max(1, floor * _BLOCK):
+            block = (place + 1) // _BLOCK
+            held = _read_block(_block_path(base, table, incarnation, block), block)
+            opened += 1
+            entries = () if held is None else held[0]
+            offset = place + 1 - _block_first(block)
+            following = entries[offset] if 0 <= offset < len(entries) else None
+            if following is not None and following[6] and following[11] is None and _seq(following[1]) > mine:
+                anchor = place
+    return anchor, opened
+
+
 def _read_list_job(
     root: str, table: str, incarnation: str, after_token: str, after_position: int, upto: str
 ) -> tuple[str, tuple[_Entry, ...], int, bool, str | None, str | None]:
     """the table's entries after ``after_position`` up to the first whose token is past ``upto``; the worker's job
-    (blocking). Opens block ``(after_position + 1) // 128``, and the next while the one read was full; where the list
-    ends before ``upto``, also reads how far the writer's walk reached (:func:`_read_reach`, one small file by name).
+    (blocking): :func:`_list_read`, and where it refuses the reader's place as one the list cannot hold, read once more
+    from the list's place of the reader's token when the list's first entry past that token is a reset.
+
+    WHY (cobalt dev replay 16, 2026-12-12: 48 cuts of two sets held back at every move, their readers served the files
+    from before the night's reset). A reader past the list's end numbers the log's records on from the list's last
+    place (module docstring, "What the list has not reached"): 90 records of ``lsf_projections`` after the writer's
+    reach 712000, so the cuts stood at 712148, place 338. The reset at 713413 rolled those records up before the writer
+    listed them, so the list went on 711906 at 248, the reset at 249: place 338 is one the list can never hold, and
+    each read refused it (``DeltaListMismatchError``: first the reach 713438 at 249, then the entry at 256). A reset is
+    the whole table, so for a reader whose token is before it nothing before it matters: the range read from the
+    list's own place of the token begins with the reset, and the reader takes the reset's path (``cut_updates``
+    ``Wrote.RESET``: the cut written whole once, as every other cut of the reset was). Anything else the list
+    disagrees with still refuses, as before: never a place guessed.
 
     :param root: the delta files' root
     :ptype root: str
+    :param table: the table
+    :ptype table: str
+    :param incarnation: the log's incarnation
+    :ptype incarnation: str
+    :param after_token: the reader's token
+    :ptype after_token: str
+    :param after_position: the reader's position
+    :ptype after_position: int
+    :param upto: the reader's copy position, a token
+    :ptype upto: str
+    :return: as :func:`_list_read`, the blocks opened counting every read and search the answer took
+    :rtype: tuple[str, tuple, int, bool, str | None, str | None]
+    :raises DeltaListMismatchError: when the list's entries disagree with the reader's position and no reset after
+        its token explains it
+    """
+    base = Path(root)
+    try:
+        answer = _list_read(base, table, incarnation, after_token, after_position, upto)
+    except _PlaceNotHeld as refused:
+        anchor, searched = _reset_anchor(base, table, incarnation, _seq(after_token))
+        if anchor is None:
+            raise DeltaListMismatchError(str(refused)) from None
+        try:
+            status, entries, opened, ended, gap_after, reached = _list_read(
+                base, table, incarnation, after_token, anchor, upto
+            )
+        except _PlaceNotHeld as again:
+            raise DeltaListMismatchError(str(again)) from None
+        answer = (status, entries, refused.opened + searched + opened, ended, gap_after, reached)
+    return answer
+
+
+def _list_read(
+    base: Path, table: str, incarnation: str, after_token: str, after_position: int, upto: str
+) -> tuple[str, tuple[_Entry, ...], int, bool, str | None, str | None]:
+    """the table's entries after ``after_position`` up to the first whose token is past ``upto`` (blocking). Opens
+    block ``(after_position + 1) // 128``, and the next while the one read was full; where the list ends before
+    ``upto``, also reads how far the writer's walk reached (:func:`_read_reach`, one small file by name).
+
+    :param base: the delta files' root
+    :ptype base: Path
     :param table: the table
     :ptype table: str
     :param incarnation: the log's incarnation
@@ -725,9 +826,9 @@ def _read_list_job(
         None). Status ``ok``, ``no_list``, ``list_not_started`` (:func:`_no_list`), ``before_list``, ``thinned`` or
         ``list_gap``
     :rtype: tuple[str, tuple, int, bool, str | None, str | None]
-    :raises DeltaListMismatchError: when the list's entries disagree with the reader's position
+    :raises DeltaListMismatchError: when the list's entries disagree with the reader's position; :class:`_PlaceNotHeld`
+        where they show a place the list cannot hold
     """
-    base = Path(root)
     directory = _list_dir(base, table, incarnation)
     high, mine = _seq(upto), _seq(after_token)
     found: list[_Entry] = []
@@ -772,9 +873,10 @@ def _read_list_job(
                     # again under a kept set position 699672@4): while the new list was shorter than 4 the reader's own
                     # place was never read, the read numbered the log's records on from 4 and the set wrote that back.
                     # The reader's place is its token's last record's, so no entry at or below it is past its token
-                    raise DeltaListMismatchError(
+                    raise _PlaceNotHeld(
                         f"{table}: position {entry[0]} is the record at {entry[1]}, past the reader's "
-                        f"{after_token} at position {after_position}"
+                        f"{after_token} at position {after_position}",
+                        opened,
                     )
                 if entry[0] <= done:
                     continue
@@ -805,9 +907,10 @@ def _read_list_job(
         # before the reach is placed at or before it. A reader's place past it is a place of a list since begun again
         # (dev 2026-12-12: 699672@4 over a new list vouched through its head with 3 entries), refused here, where the
         # list ended before the reader's place: never numbered on from a place the list cannot have
-        raise DeltaListMismatchError(
+        raise _PlaceNotHeld(
             f"{table}: the reader's {after_token} at position {after_position} is past the list's reach "
-            f"{reach[0]} at position {reach[1]}: a place of a list begun again"
+            f"{reach[0]} at position {reach[1]}: a place of a list begun again",
+            opened,
         )
     if reach is not None and reach[1] > seen:
         # WHY (replay 1209b, Cause B; owner's ruling): the writer writes a round's entries, then its point. A reader

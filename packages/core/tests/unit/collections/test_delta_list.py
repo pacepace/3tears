@@ -352,6 +352,102 @@ async def test_a_place_of_a_list_begun_again_is_refused_at_the_first_read_while_
         await _at(log, tmp_path, workers, stale, tokens[4])
 
 
+def _seq_of(token: str) -> int:
+    return int(token.rpartition(":")[2])
+
+
+async def _numbered_past_the_list(log: _Log, root: Path, workers: ProcessWorkers) -> DeltaListPosition:
+    """dev replay 16's order up to the reset, by its numbers: the writer listed the table to place 248 and vouched its
+    reach past it; the log then held 90 more records of the table the writer had not listed, and a reader numbered
+    them on from the list (place 338 at the copy's quiet mark, another table's record). Its place, as it was kept."""
+    listed = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 249)]
+    _write(root, _listed(log))
+    reach = log.commit(_OTHER, f"{_OTHER}/v1-r.arrow")
+    _reach(root, reach, 248)
+    for n in range(1, 91):
+        log.commit(_T, f"{_T}/v1-b{n}.arrow")
+    mark = log.commit(_OTHER, f"{_OTHER}/v1-m.arrow")
+    numbered = await _at(log, root, workers, DeltaListPosition(listed[-1], 248), mark)
+    kept: DeltaListPosition = numbered.reached
+    assert kept == DeltaListPosition(mark, 338), "the reader numbered the log's tail on from the list"
+    return kept
+
+
+def _taken_by_a_reset(log: _Log, after: int, upto: int) -> None:
+    """a reset's rollup: the table's records strictly between, taken out of the log before the writer listed them."""
+    for seq in [seq for seq, record in log.records.items() if after < seq < upto and record.table == _T]:
+        del log.records[seq]
+
+
+def _listed_on(log: _Log, root: Path, place: int, tokens: Sequence[str]) -> int:
+    """the writer lists ``tokens`` from ``place`` on and vouches its reach through the last; the next place."""
+    _write(root, [delta_list_entry(place + n, log.records[_seq_of(token)]) for n, token in enumerate(tokens)])
+    _reach(root, tokens[-1], place + len(tokens) - 1)
+    return place + len(tokens)
+
+
+async def test_a_place_a_reset_rolled_up_before_the_list_reached_it_reads_from_the_reset_whatever_the_list_s_length(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Holds a reader's place that a reset took away (cobalt dev replay 16, 2026-12-12: 48 cuts of two sets stood at
+    712148, place 338 of ``lsf_projections``, numbered on from the list's 248; the reset at 713413 rolled those records
+    up before the writer listed them, the list went on with the reset at 249, and every try failed
+    ``DeltaListMismatchError``: first on the reach 713438 at 249, then, the list past 256, on the entry there; the cuts
+    were held back for good, their readers served the files from before the reset). Flips if a read from that place
+    answers anything but the range from the list's own place of the reader's token, the reset first, at the list's
+    numbers: while the list ends at the reset (below the reader's place), once it passes a block below the place, and
+    once it passes the place; or if the reader, standing where that range leaves it, does not read on in the list as
+    any reader does; or if a list whose first entry past the token is not a reset reads anything but the refusal."""
+    log = _Log()
+    stale = await _numbered_past_the_list(log, tmp_path, workers)
+    mine = _seq_of(stale.token)
+    reset = log.add(_T, whole_table=True, reason=RESET_REASON, delta_file=f"{_T}/v2-reset.arrow")
+    _taken_by_a_reset(log, mine - 91, mine)  # the 90 records the reader numbered, gone before the writer listed them
+    place = _listed_on(log, tmp_path, 249, [reset])
+
+    def from_the_reset(answer: Any, upto: str, last: int) -> None:
+        assert answer.span.outcome == "complete", answer.span
+        records = answer.span.records
+        assert records[0].token == reset and records[0].reset and records[0].position == 249, records[0]
+        assert [r.position for r in records] == list(range(249, last + 1))
+        assert all(_seq_of(r.token) > mine for r in records), "a record at or before the reader's token was answered"
+        assert answer.reached == DeltaListPosition(upto, last)
+
+    # the first try after the reset: the list ends at the reset, at 249, below the reader's 338
+    from_the_reset(await _at(log, tmp_path, workers, stale, reset), reset, 249)
+
+    # the list passes 256 (its third block), still below 338: the entry at 256 is past the reader's token
+    grown = [log.commit(_T, f"{_T}/v2-c{n}.arrow") for n in range(1, 8)]
+    place = _listed_on(log, tmp_path, place, grown)
+    assert place == 257
+    from_the_reset(await _at(log, tmp_path, workers, stale, grown[-1]), grown[-1], 256)
+
+    # and past the reader's 338
+    grown = [log.commit(_T, f"{_T}/v2-d{n}.arrow") for n in range(1, 91)]
+    place = _listed_on(log, tmp_path, place, grown)
+    assert place == 347
+    taken = await _at(log, tmp_path, workers, stale, grown[-1])
+    from_the_reset(taken, grown[-1], 346)
+
+    # standing where the range left it, the reader is on the list: it reads on as any reader does
+    later = log.commit(_T, f"{_T}/v2-e.arrow")
+    _listed_on(log, tmp_path, place, [later])
+    on = await _at(log, tmp_path, workers, taken.reached, later)
+    assert [(r.token, r.position) for r in on.span.records] == [(later, 347)]
+    assert on.reached == DeltaListPosition(later, 347)
+
+    # the same place, but the first entry past the reader's token is no reset: refused, as before
+    other = tmp_path / "other"
+    other.mkdir()
+    log = _Log()
+    stale = await _numbered_past_the_list(log, other, workers)
+    load = log.commit(_T, f"{_T}/v2-load.arrow")
+    _taken_by_a_reset(log, _seq_of(stale.token) - 91, _seq_of(stale.token))
+    _listed_on(log, other, 249, [load])
+    with pytest.raises(DeltaListMismatchError, match="reach"):
+        await _at(log, other, workers, stale, load)
+
+
 # --- the list alone, to where it vouches (an aged-out copy's catch-up, owner's ruling 2026-12-04) --------------------
 
 
