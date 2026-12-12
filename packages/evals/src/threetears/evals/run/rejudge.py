@@ -264,6 +264,10 @@ class ReproducibleClaimInputs(NamedTuple):
     #: Today's fingerprint of each criterion of ``regrade``, when they are graded again under today's definition
     #: (:func:`current_claim_inputs`); None when they are graded under the one the cell recorded.
     today: Mapping[str, str] | None = None
+    #: The definition the result records each criterion of ``regrade`` under (:func:`recorded_claim_fingerprint`), read
+    #: with ``today``: a grade the trace holds under today's fingerprint while the result records another is a lost
+    #: result write's, which a re-grade replaces without keeping (:func:`_kept_when_regraded`). None with ``today``.
+    recorded: Mapping[str, str | None] | None = None
     #: Under today's definition, each criterion of ``regrade`` with a web budget -> the web checks its cell's trace
     #: stores, which its web step reads instead of searching (empty where none was stored); None under the recorded
     #: definition, whose web step searches live.
@@ -618,6 +622,7 @@ def current_claim_inputs(
         regrade=moved,
         cut=result.claim_cut,
         today={name: today[name] for name in moved},
+        recorded={name: recorded_claim_fingerprint(result, name) for name in moved},
         stored_web=stored_web,
     )
     _refuse_a_regrade_past_the_trace(result.id, inputs)
@@ -634,10 +639,28 @@ def kept_after_regrade(inputs: ReproducibleClaimInputs) -> dict[str, list[ClaimG
     """
     kept = {name: list(grades) for name, grades in inputs.trace.claim_grades_replaced.items()}
     if inputs.today is not None:
+        recorded = inputs.recorded or {}
         for name in inputs.regrade:
-            if (old := inputs.trace.claim_grades.get(name)) is not None:
+            old = inputs.trace.claim_grades.get(name)
+            if old is not None and _kept_when_regraded(old, inputs.today[name], recorded.get(name)):
                 kept.setdefault(name, []).append(old)
     return kept
+
+
+def _kept_when_regraded(old: ClaimGrade, today: str, recorded: str | None) -> bool:
+    """Whether a re-grade under today's definition keeps the grade the trace holds as one it replaced.
+
+    It does, unless the grade is under today's fingerprint while the result records another: then a result write lost
+    after its trace's landed, the grade that write replaced is already kept, and this one replaced nothing the result
+    ever read (:func:`apply_claim_regrade`). The cap check counts the kept grades by the same rule, so it neither
+    counts that grade twice nor refuses a cell that fits.
+
+    :param old: The grade the trace holds for the criterion.
+    :param today: The criterion's fingerprint today.
+    :param recorded: The fingerprint the result records for it.
+    :return: True where the grade is kept.
+    """
+    return not (old.criterion_fingerprint == today != recorded)
 
 
 def apply_claim_regrade(
@@ -696,8 +719,7 @@ def apply_claim_regrade(
             fingerprint=recorded, tally=result.claim_tallies.get(name), loss=result.claim_failures.get(name)
         )
         old = inputs.trace.claim_grades.get(name)
-        if old is not None and not (old.criterion_fingerprint == today[name] != recorded):
-            # A grade under today's fingerprint the result does not record is a lost result write's (the docstring).
+        if old is not None and _kept_when_regraded(old, today[name], recorded):
             replaced.setdefault(name, []).append(old)
         fingerprints[name] = today[name]
         outcome = regraded[name]
