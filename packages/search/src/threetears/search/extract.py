@@ -985,9 +985,10 @@ async def _read_carrier(
         )
     if not 200 <= response.status_code < 300:
         reason, next_step = _status_reason(response)
-        return _Unread(
-            EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=(arrival.record(reason=reason),)
-        )
+        # an undecodable body the transport did not say it received leaves no fact to keep, as for a 2xx (_undecodable)
+        unrecordable = response.content_undecodable is not None and response.received_sha1_base32 is None
+        records = () if unrecordable else (arrival.record(reason=reason),)
+        return _Unread(EXTRACTION_STATUS_FAILED, reason, next_step, response=response, records=records)
     if response.content_undecodable is not None:
         return _undecodable(arrival)
 
