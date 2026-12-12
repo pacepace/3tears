@@ -1033,6 +1033,17 @@ class JudgedArm(EvalDocumentModel):
             "there is what the recorded pages said. Read off the tally's `web_replayed`."
         ),
     )
+    n_maps_dropped: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a claim reading: cells whose hosts' text maps were dropped before the trace was stored, since with "
+            "them its claims payload would have passed CLAIM_TRACE_BYTES. Provenance only: every count and reading "
+            "stands, and those cells' citations cannot be followed to their sources by the map. Read off the tally's "
+            "`maps_dropped`."
+        ),
+    )
     mean: float | None = Field(default=None, description="Mean score on the dimension's own scale. None when n is 0.")
     # Left out of the document while unset, so a bundle assembled before it existed, or with no claim unresolved,
     # serializes, and is fingerprinted, as it did.

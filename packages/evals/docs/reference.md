@@ -205,7 +205,7 @@ The engine's stored shapes and the ports a host implements: what is written down
 
 - **`CASSETTE_SCHEMA_VERSION`** · *host contract* · constant (int) · The version every cassette is written under, and the only one a read of one accepts.
   <br>`= 1`
-- **`CLAIM_DOCUMENT_BYTES`** · constant (int) · The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized.
+- **`CLAIM_DOCUMENT_BYTES`** · constant (int) · The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized without their text maps.
   <br>`= 1048576`
 - **`CORE_BASELINE_VERSION`** · *host contract* · constant (int) · The oldest core major this build reads: always `CORE_SCHEMA_VERSION`, since the core ships no upgrader and a core major is a baseline reset that moves both.
   <br>`= 15`

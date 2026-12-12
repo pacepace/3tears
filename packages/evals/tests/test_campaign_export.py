@@ -37,7 +37,8 @@ from threetears.evals.harness.writer_cases import WriterCaseFile
 from threetears.evals.kernel import EvalInsight, NotFoundError, UnreadableRecordError, ValidationFailedError
 from threetears.evals.ops import CampaignExport, OpsHost, UnresolvedLink, campaign_export
 from threetears.evals.schema import DOC_TYPE_FACTS, CatalogRubricDim, JudgeConfig, JudgeConfigTombstone, RubricDim
-from threetears.evals.schema.models import judge_config_of
+from threetears.evals.schema import ClaimEvidence, EvalTrace, EvidenceDocument, Segment, TextMap, TextMapPiece
+from threetears.evals.schema.models import eval_trace_doc_id, judge_config_of
 from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.fixtures.writer_cases.export_held_out_cases import held_out_path
@@ -437,6 +438,44 @@ def test_judged_results_reach_their_judge_configs_and_dims_and_name_the_builtin_
 
 #: The name the module's closure is bound to wherever it reads the store; the scan below reads its calls.
 _CLOSURE = "closure"
+
+
+def test_a_traces_claim_evidence_is_exported_with_its_hosts_text_map_byte_for_byte() -> None:
+    toy = Toy()
+    result = _first_result(toy)
+    text = "Harrow Tales appeared in 1931. … It sold well."
+    page = EvidenceDocument(
+        id="page",
+        provenance="run",
+        title="A page",
+        text=text,
+        source=TextMap(
+            document="doc_" + "a" * 64,
+            pieces=(
+                TextMapPiece.model_validate({"at": (0, 30), "from": (40, 70), "decoder": "identity@1"}),
+                TextMapPiece(at=(30, 33), rule="excerpt@1", text=" … "),
+                TextMapPiece.model_validate({"at": (33, 46), "from": (90, 103), "decoder": "identity@1"}),
+            ),
+        ),
+    )
+    trace = EvalTrace(
+        id=eval_trace_doc_id(result["id"]),
+        scope_id=SCOPE,
+        result_id=result["id"],
+        eval_run_id=result["eval_run_id"],
+        claim_evidence=ClaimEvidence(
+            segmentation="answer-v1",
+            segments=(Segment(text="Harrow Tales appeared in 1931.", unit=0),),
+            documents=(page,),
+        ),
+    )
+    toy.store.upsert(trace.to_dict())
+
+    (exported,) = [document for document in toy.export().documents if document["id"] == trace.id]
+
+    assert exported == trace.to_dict()
+    assert exported["claim_evidence"]["documents"][0]["source"] == page.model_dump(mode="json")["source"]
+    assert EvalTrace.from_dict(exported) == trace
 
 
 def test_a_scheduled_run_reaches_the_schedule_and_the_fire_its_stamp_names_and_no_other() -> None:

@@ -737,7 +737,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `PUBLIC_ROOTS`: The public roots, as absolute module names.
 - `ROOT_EXTRAS`: Each public root that fails to import without an extra installed, mapped to what it needs (`RootExtra`): the extra's name, and the modules that extra provides which the root imports.
 - `schema.CASSETTE_SCHEMA_VERSION`: The version every cassette is written under, and the only one a read of one accepts.
-- `schema.CLAIM_DOCUMENT_BYTES`: The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized.
+- `schema.CLAIM_DOCUMENT_BYTES`: The most bytes of `CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized without their text maps.
 - `schema.CORE_BASELINE_VERSION`: The oldest core major this build reads: always `CORE_SCHEMA_VERSION`, since the core ships no upgrader and a core major is a baseline reset that moves both.
 - `schema.CORE_RESET_DOC_TYPES`: Every `doc_type` a core baseline reset deletes: the core and every regenerable type, and never a durable one.
 - `schema.CORE_SCHEMA_MINOR`: The core minor this build writes within `CORE_SCHEMA_VERSION`.

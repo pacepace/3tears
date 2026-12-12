@@ -928,6 +928,8 @@ def claim_tally(
         web_loss=grade.web_loss,
         web_replayed=grade.web_replayed,
         web_stored=grade.web_stored,
+        # Provenance: whether the engine dropped the cell's text maps at the trace's cap. No count reads it.
+        maps_dropped=evidence.maps_dropped,
         asserted_true=true,
         # A cell that declared no documents asked no ground step, whatever calls its grade holds.
         ground_asked=grounded_in is not None

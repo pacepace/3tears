@@ -88,20 +88,21 @@ PINNED_CORE_SCHEMA_MINOR = 29
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under core 15.29: every core type's ``schema_minor`` default moved, and a trace's evidence document
-    # gained ``source``, the host's text map onto its sources.
+    # Re-taken under core 15.29: every core type's ``schema_minor`` default moved, a trace's evidence document
+    # gained ``source``, the host's text map onto its sources, and a trace's claim evidence and a result's claim
+    # tally gained ``maps_dropped``, the record of the maps dropped at the trace's cap.
     "eval_action_job": "618cf18c05e8ad3264f7dd86c6dea939a1cca1a24c60ef6a271a1b84fb6484e2",
     "eval_analysis_attempt": "8db8dcbc57996c4eebb3c17ad91837a972e75ea3bf69b57ce2aa47f6017250a7",
     "eval_generation_slot": "8779882d3623802f7cd9340137bb3cc2b7449112cf34705a9132a7469e09bda5",
     "eval_judge_temperature_check": "80e7b2e38c51da6da9e56cb98007a5c20cfece77ab6819b1181d54c9235fa51a",
     "eval_launch": "4d7b43c7b2d35326cde55d5cc9840605234cc7eb4a1aef7a6305bbdeffc101a7",
     "eval_out_of_run_spend": "77da6881553338bd12857c1eba39121599ed2812cb4b9a784b76e22c1efdcc7d",
-    "eval_result": "54514c0427afc04d63f8ee0b3bb83bf2805b58c7089cebf1685bc93a0062fd86",
+    "eval_result": "f5f4ea0a7842a6ee1112c32d239c79c75920bde47d2556d76d6dd1f7f49ddda3",
     "eval_run": "a2c3f0d15fb3f15ff25f1f73008ae05b86fe34202f49c2bf1e6a22f2551c0f9b",
     "eval_schedule_fire": "0ae712d8b1ff19eafb12720a6970f8a87733b772a4039f6f2e1789d84a72ab7b",
     "eval_second_judge_pass": "2d461a3317bb879a06d508e0103a5c5d7412b9ef50249a20918d9ee32c632803",
     "eval_sweep": "4d6d6bb80670bce9f02075b95aa517c9be070211438d9bc6254a9026b6e952dd",
-    "eval_trace": "33b1d893d83e5b3db7afa24f5f7d73ef8db327cbb150d8cfbec7a77d8479c874",
+    "eval_trace": "76aee42c73a6ad7e0afd9eaf38e06f0fba04c2754a081b96d784da366890512a",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

@@ -12,7 +12,12 @@
   on a map and on the document beside it, the tolerance a 15.28 build reads ``source`` under.
 - **The map decides nothing**: a document with and without one gives the same document digest, the same numbered
   evidence, the same prompts and graded claims, and the same claim evidence digest, which is the one a grade stored
-  before the map existed names; it counts toward the trace's bytes.
+  before the map existed names.
+- **The map yields at the byte caps**: documents and the trace are held to their caps without their maps; where the
+  trace would not also hold them, the cell's maps are dropped as a whole before it is stored, the drop recorded on the
+  evidence and its tallies and read by no reading.
+- **A re-cut that differs in its maps alone changes no document**, and a count under a cut keeps a stored map whose
+  decoder only a newer minor knows.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -29,12 +34,26 @@ from packages.evals.tests.clock_support import FIXED_AT
 from packages.evals.tests.factories import make_eval_result, make_eval_trace, memory_storage
 from threetears.evals.kernel import RoleUsageLedger
 from threetears.evals.kernel.claims.extraction import ExtractedClaim
-from threetears.evals.kernel.claims.grading import claim_evidence_digest, claim_payload_bytes
+from threetears.evals.kernel.claims import grading as grading_module
+from threetears.evals.kernel.claims.cuts import counted_evidence, recorded_cut
+from threetears.evals.kernel.claims.grading import (
+    claim_evidence_digest,
+    claim_payload_bytes,
+    grade_tally,
+    stored_claim_evidence,
+    stored_claim_tallies,
+)
+from threetears.evals.kernel.claims.readings import claim_readings
 from threetears.evals.kernel.claims.verification import ClaimVerifier, graded_claims
 from threetears.evals.schema import (
     TEXT_DECODERS,
     TEXT_MAP_PIECES,
+    ClaimCriterion,
+    ClaimCut,
     ClaimEvidence,
+    ClaimGrade,
+    ClaimTally,
+    CutSegment,
     EvalTrace,
     EvidenceDocument,
     PageBudget,
@@ -43,6 +62,8 @@ from threetears.evals.schema import (
     TextMap,
     TextMapPiece,
 )
+from threetears.evals.schema import models as models_module
+from threetears.evals.schema.completion import CompletionClient
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.versioning import CORE_SCHEMA_MINOR
 
@@ -76,13 +97,15 @@ def _rule(at: tuple[int, int], text: str, rule: str = "join@1") -> dict[str, Any
 
 
 def _document(text: str, pieces: list[dict[str, Any]], *, source: str = _PAGE_ID, **more: Any) -> EvidenceDocument:
-    return EvidenceDocument(
-        id="page",
-        provenance="run",
-        title="A page",
-        text=text,
-        source={"document": source, "pieces": pieces},
-        **more,
+    return EvidenceDocument.model_validate(
+        {
+            "id": "page",
+            "provenance": "run",
+            "title": "A page",
+            "text": text,
+            "source": {"document": source, "pieces": pieces},
+            **more,
+        }
     )
 
 
@@ -446,7 +469,8 @@ def test_a_map_round_trips_through_json_as_sent() -> None:
     assert EvidenceDocument.model_validate(sent).model_dump(mode="json") == sent
     assert TextMap.model_validate(sent["source"]).model_dump(mode="json") == sent["source"]
     assert "from" in sent["source"]["pieces"][0] and "from_" not in sent["source"]["pieces"][0]
-    assert TextMapPiece(at=(0, 3), from_=(10, 13), decoder="identity@1").model_dump(mode="json") == _PIECES[0]
+    by_name = TextMapPiece.model_validate({"at": (0, 3), "from_": (10, 13), "decoder": "identity@1"})
+    assert by_name.model_dump(mode="json") == _PIECES[0], "built by its field's name, written under `from`"
 
 
 def test_a_map_round_trips_through_the_trace_store_the_claim_evidence_uses() -> None:
@@ -571,7 +595,7 @@ async def _verified(document: EvidenceDocument) -> tuple[Any, _FakeScriptedClien
     }
     client = _FakeScriptedClient([_Reply(content=json.dumps(reply))])
     verifier = ClaimVerifier(
-        client=client,
+        client=cast(CompletionClient, client),
         pages=PageBudget(per_document_chars=4000, total_chars=8000, window_chars=2000),
         repairs=RepairBudget(rounds=2, max_items_per_cell=10),
     )
@@ -597,7 +621,9 @@ async def test_a_map_moves_no_document_digest_evidence_prompt_or_graded_claim() 
     assert graded_claims((claim,), with_map, calls_before=0) == graded_claims((claim,), without, calls_before=0)
 
 
-def test_a_map_moves_no_claim_evidence_digest_and_counts_toward_the_trace_s_bytes() -> None:
+def test_a_map_moves_no_claim_evidence_digest_and_no_cap_measure() -> None:
+    """The digest a grade names, and the payload every cap decision reads, are the same with or without a map; only a
+    count that asks for the maps reads them, to tell whether they fit too."""
     mapped = _excerpted()
     bare = mapped.model_copy(update={"source": None})
 
@@ -605,8 +631,138 @@ def test_a_map_moves_no_claim_evidence_digest_and_counts_toward_the_trace_s_byte
     assert claim_evidence_digest(_evidence(bare)) == canonical_digest(_evidence(bare).model_dump(mode="json")), (
         "the digest a grade stored before the map existed names: every field of the evidence"
     )
+    assert claim_payload_bytes(_evidence(mapped), {}) == claim_payload_bytes(_evidence(bare), {})
     source = {"source": mapped.model_dump(mode="json")["source"]}
     added = len(json.dumps(source, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    assert claim_payload_bytes(_evidence(mapped), {}) - claim_payload_bytes(_evidence(bare), {}) == added - 1, (
-        "the map's key and value, less the brace the document already had, count toward CLAIM_TRACE_BYTES"
+    with_maps = claim_payload_bytes(_evidence(mapped), {}, maps=True)
+    assert with_maps - claim_payload_bytes(_evidence(bare), {}) == added - 1, (
+        "asked for, the map's key and value are counted, less the brace the document already had"
     )
+
+
+# --- the map yields at the byte caps ---------------------------------------------------------------------------------
+
+
+def test_documents_are_held_to_their_cap_without_their_maps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A map never costs a document its place: documents that fit their cap without their maps are taken whatever
+    their maps weigh, and documents that do not fit are refused, maps or none."""
+    mapped = _excerpted()
+    bare_bytes = len(json.dumps([mapped.model_dump(mode="json", exclude={"source"})], ensure_ascii=False).encode())
+    monkeypatch.setattr(models_module, "CLAIM_DOCUMENT_BYTES", bare_bytes + 8)
+
+    taken = _evidence(mapped)
+    assert taken.documents is not None and taken.documents[0].source is not None, "taken with its map, as sent"
+    longer = mapped.model_copy(update={"source": None, "text": mapped.text + " And more." * 2})
+    with pytest.raises(ValidationError, match="CLAIM_DOCUMENT_BYTES allows"):
+        _evidence(longer)
+
+
+def test_a_drop_is_recorded_only_where_no_map_is_left() -> None:
+    mapped = _evidence(_excerpted())
+    dropped = mapped.without_maps()
+
+    assert dropped.maps_dropped and dropped.documents is not None and dropped.documents[0].source is None
+    assert dropped.model_dump(mode="json")["maps_dropped"] is True
+    assert "maps_dropped" not in mapped.model_dump(mode="json"), "left out while False"
+    assert (
+        dropped.without_maps() is dropped and _evidence(_excerpted().model_copy(update={"source": None})).without_maps()
+    )
+    with pytest.raises(ValidationError, match="records its text maps dropped, and a document still carries one"):
+        ClaimEvidence.model_validate({**mapped.model_dump(mode="json"), "maps_dropped": True})
+
+
+def _near_the_cap(monkeypatch: pytest.MonkeyPatch, evidence: ClaimEvidence) -> int:
+    """Set the trace's cap to hold ``evidence`` without its maps and not with them; the cap set."""
+    bare, mapped = claim_payload_bytes(evidence, {}), claim_payload_bytes(evidence, {}, maps=True)
+    assert bare < mapped
+    cap = (bare + mapped) // 2
+    monkeypatch.setattr(models_module, "CLAIM_TRACE_BYTES", cap)
+    monkeypatch.setattr(grading_module, "CLAIM_TRACE_BYTES", cap)
+    return cap
+
+
+def test_a_trace_is_held_to_its_cap_without_its_maps_and_never_stores_maps_past_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = _evidence(_excerpted())
+    _near_the_cap(monkeypatch, evidence)
+
+    with pytest.raises(ValidationError, match="with its documents' text maps, and CLAIM_TRACE_BYTES allows"):
+        make_eval_trace(trace=[], claim_evidence=evidence)
+    stored = stored_claim_evidence(evidence, {})
+    assert stored == evidence.without_maps()
+    trace = make_eval_trace(trace=[], claim_evidence=stored)
+    assert trace.claim_evidence is not None and trace.claim_evidence.maps_dropped
+    assert claim_evidence_digest(stored) == claim_evidence_digest(evidence), "a grade of it still names it"
+
+
+def test_maps_that_fit_are_stored_and_the_tallies_say_whether_they_were_dropped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evidence = _evidence(_excerpted())
+    tally = _tally_of(evidence)
+
+    assert stored_claim_evidence(evidence, {}) is evidence, "where they fit, the maps are stored as sent"
+    assert stored_claim_tallies({"rules.claims": tally}, evidence) == {"rules.claims": tally} and not tally.maps_dropped
+    _near_the_cap(monkeypatch, evidence)
+    dropped = stored_claim_evidence(evidence, {})
+    (marked,) = stored_claim_tallies({"rules.claims": tally}, dropped).values()
+    assert marked == tally.model_copy(update={"maps_dropped": True})
+    assert _tally_of(dropped) == marked, "a tally made again from the stored evidence reads the drop off it"
+    assert claim_readings("rules.claims", marked) == claim_readings("rules.claims", tally), "no reading reads the drop"
+
+
+def _tally_of(evidence: ClaimEvidence) -> ClaimTally:
+    """The tally of a grade listing no claim, made from ``evidence`` as every tally is."""
+    criterion = ClaimCriterion(
+        name="rules.claims",
+        guidance="A date is a specific claim.",
+        judge="builtin",
+        pages=PageBudget(per_document_chars=4000, total_chars=8000, window_chars=2000),
+        repairs=RepairBudget(rounds=2, max_items_per_cell=10),
+    )
+    grade = ClaimGrade(criterion_fingerprint="0" * 64, claim_evidence_digest=claim_evidence_digest(evidence), calls=())
+    return grade_tally(grade, evidence, criterion, derivation=None, cut=None)
+
+
+# --- a re-cut, and a count under a cut --------------------------------------------------------------------------------
+
+
+def test_a_recut_whose_documents_differ_only_in_their_maps_changes_no_document() -> None:
+    stored = _evidence(_excerpted())
+    recut = stored.model_copy(
+        update={
+            "segmentation": "answer-v2",
+            "documents": tuple(document.model_copy(update={"source": None}) for document in stored.documents or ()),
+        }
+    )
+
+    cut = recorded_cut(stored, recut)
+
+    assert cut.segmentation == "answer-v2", "the cut is recorded; the trace keeps the map it stores"
+    assert recorded_cut(stored.without_maps(), stored).segmentation == "answer-v1", "a stored drop is no change either"
+    changed = recut.model_copy(
+        update={"documents": tuple(d.model_copy(update={"title": "Another"}) for d in recut.documents or ())}
+    )
+    with pytest.raises(ValueError, match="changed the cell's documents or session record"):
+        recorded_cut(stored, changed)
+
+
+def test_a_count_under_a_cut_keeps_a_stored_map_whose_decoder_only_a_newer_minor_knows() -> None:
+    """A trace a newer build wrote, holding a decoder this build does not know, is counted under a recorded cut as any
+    stored cell is: the evidence is read once, by the stored read, and never read again outside it."""
+    trace = make_eval_trace(trace=[], result_id="res-1", claim_evidence=_evidence(_excerpted()))
+    stored = json.loads(json.dumps(trace.to_dict()))
+    stored["claim_evidence"]["documents"][0]["source"]["pieces"][0]["decoder"] = "json_literal@1"
+    read = EvalTrace.from_dict({**stored, "schema_minor": CORE_SCHEMA_MINOR + 1})
+    assert read.claim_evidence is not None
+
+    counted = counted_evidence(
+        ClaimCut(segmentation="answer-v2", segments=(CutSegment(unit=0, tags={"entity": "almanac"}),)),
+        read.claim_evidence,
+    )
+
+    assert counted.segmentation == "answer-v2" and counted.segments[0].tags == {"entity": "almanac"}
+    assert counted.documents == read.claim_evidence.documents
+    assert counted.documents is not None and counted.documents[0].source is not None
+    assert counted.documents[0].source.pieces[0].decoder == "json_literal@1"

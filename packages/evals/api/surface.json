@@ -403,7 +403,7 @@
     },
     "threetears.evals.schema.ClaimEvidence": {
       "kind": "model",
-      "signature": "ClaimEvidence(segmentation: str, segments: tuple[Segment, ...], documents: tuple[EvidenceDocument, ...] | None = None, session: VerbatimJsonObject | None = None)",
+      "signature": "ClaimEvidence(segmentation: str, segments: tuple[Segment, ...], documents: tuple[EvidenceDocument, ...] | None = None, session: VerbatimJsonObject | None = None, maps_dropped: bool = False)",
       "tier": "stable"
     },
     "threetears.evals.schema.ClaimExclusion": {

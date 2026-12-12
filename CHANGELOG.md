@@ -29,8 +29,16 @@ A map is refused when built, naming the piece and the rule it broke, when its pi
 in order from 0, a piece is empty, a literal's or rule's text is not the text at its place, a rule label is malformed,
 an `identity@1` span's `from` and `at` differ in length, a `json_string@1` span's `from` is shorter than its `at`, a
 decoder is one this build does not know (`TEXT_DECODERS`), a range or document id is malformed, or it holds more than
-`TEXT_MAP_PIECES` (16,384) pieces. A map counts toward `CLAIM_DOCUMENT_BYTES` and `CLAIM_TRACE_BYTES` as the text does.
-Spans are not checked against their sources here; whoever holds a source does that.
+`TEXT_MAP_PIECES` (16,384) pieces. Spans are not checked against their sources here; whoever holds a source does
+that.
+
+A map yields at the byte caps, so it never costs a grade. Documents are measured against `CLAIM_DOCUMENT_BYTES`,
+and the trace against `CLAIM_TRACE_BYTES`, without their maps for every decision: the evidence's check, the
+runner's evidence-alone check, the web checks a grade keeps and a re-grade's room. Where the trace would not also
+hold the maps, every map in the cell is dropped before it is stored, and the drop is recorded on the evidence
+(`ClaimEvidence.maps_dropped`) and on each tally (`ClaimTally.maps_dropped`), both left out while False. A report
+names such cells in its method section (`claims_maps_dropped`); no reading reads the drop. A re-cut whose
+documents differ from the stored ones in their maps alone changes no document.
 
 ### evals: a citation the grader cannot repair leaves its claim unresolved, not the cell's groundedness lost
 

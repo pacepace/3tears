@@ -646,9 +646,15 @@ CORE_SCHEMA_VERSION: int = 15
 #:   text exactly and in order, an empty piece, a literal or rule text that is not the text at its place, a rule label
 #:   not ``<name>@<version>``, a span's lengths its decoder cannot give, a malformed range or document id, or more than
 #:   ``TEXT_MAP_PIECES`` (16,384) pieces. Provenance only: in no identity, key, label key or digest, the claim evidence
-#:   digest a grade names included, which leaves each document's map out of its pre-image. It counts toward
-#:   ``CLAIM_DOCUMENT_BYTES`` and ``CLAIM_TRACE_BYTES`` as the document's text does. An older build reads a trace
-#:   carrying a map under its newer-minor tolerance, keeps the map on the document it was read on and writes it back.
+#:   digest a grade names included, which leaves each document's map and the record of their drop out of its
+#:   pre-image. A map yields at the byte caps, so it never costs a grade: documents are measured against
+#:   ``CLAIM_DOCUMENT_BYTES``, and the trace against ``CLAIM_TRACE_BYTES``, without their maps for every decision (the
+#:   evidence's check, the runner's evidence-alone check, the web checks a grade keeps, a re-grade's room). Where the
+#:   trace would not also hold the maps, every map in the cell is dropped before it is stored, and the drop recorded:
+#:   ``ClaimEvidence.maps_dropped`` and ``ClaimTally.maps_dropped`` (default False, left out while False), which a
+#:   report names as a method caveat (``claims_maps_dropped``) and no reading reads. A re-cut whose documents differ
+#:   from the stored ones in their maps alone changes no document. An older build reads a trace carrying a map, or a
+#:   drop, under its newer-minor tolerance, keeps each where it was read and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 CORE_SCHEMA_MINOR: int = 29
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""

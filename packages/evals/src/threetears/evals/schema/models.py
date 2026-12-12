@@ -1756,12 +1756,15 @@ EvidenceProvenance = Literal["case", "run"]
 
 #: The most bytes the claims payload of one trace may hold, serialized as UTF-8 JSON: its claim evidence, every
 #: criterion's grade and every grade a re-grade replaced and the trace keeps (``EvalTrace.claim_grades_replaced``),
-#: documents and web windows included. Under the row limit a host's store must provide for a trace.
+#: documents and web windows included. Every cap decision measures it without the documents' text maps, which yield
+#: to everything else: where the trace would not also hold them, they are dropped before it is stored
+#: (:attr:`ClaimEvidence.maps_dropped`), so a stored payload, maps included, is within it too. Under the row limit a
+#: host's store must provide for a trace.
 #: It may rise in a later build and never fall, since a stored trace over a lower cap would no longer read.
 CLAIM_TRACE_BYTES: Final[int] = 3 * 1024 * 1024
 
-#: The most bytes of :data:`CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized. A kind truncates its
-#: documents to fit and says so in each title; the engine never truncates.
+#: The most bytes of :data:`CLAIM_TRACE_BYTES` a cell's evidence documents may hold, serialized without their text
+#: maps. A kind truncates its documents to fit and says so in each title; the engine never truncates.
 CLAIM_DOCUMENT_BYTES: Final[int] = 1024 * 1024
 
 #: The most bytes of :data:`CLAIM_TRACE_BYTES` the web windows a criterion may read in one cell may hold, a character
@@ -6278,6 +6281,10 @@ CLAIM_UNRESOLVED_FLOOR: Final[int] = 2
 
 _CLAIM_RECORD = ConfigDict(extra="forbid", frozen=True)
 
+#: What a trace's claims payload is measured without at every cap: each document's text map, and the record of their
+#: drop, which yield to everything else (:attr:`ClaimEvidence.maps_dropped`).
+_CLAIM_MAPS: Final[dict[str, Any]] = {"claim_evidence": {"documents": {"__all__": {"source"}}, "maps_dropped": True}}
+
 #: The most of a claim reader's defect a tally records (:attr:`ClaimTally.derived_unread`): enough to name the reader,
 #: the exception and its message; the full traceback is the operator's log line.
 CLAIM_READER_DEFECT_CHARS: Final = 500
@@ -6341,7 +6348,10 @@ TEXT_DECODERS: Final[tuple[str, ...]] = get_args(KnownTextDecoder)
 StoredTextDecoder = Annotated[TextDecoder, known_unless_newer_minor("text decoder", TEXT_DECODERS)]
 
 #: The most pieces one text map holds. A host's largest maps run to a few thousand pieces; past this, a map is
-#: refused rather than stored.
+#: refused rather than stored. Forward compatibility: raising it is not additive for the trace. A build reads a stored
+#: map under its own cap, its newer-minor tolerance included, so an older build refuses a newer trace whose map holds
+#: more pieces than the older cap: raise it only with a major, or with the rollback note that older builds cannot read
+#: such traces.
 TEXT_MAP_PIECES: Final[int] = 16_384
 
 #: A source document's id in a text map: ``doc_`` and the SHA-256 of the document's exact text, encoded as UTF-8, in
@@ -6359,6 +6369,11 @@ class TextMapPiece(CoreShapeModel):
     where it is not the map's default), a **literal** the host wrote (:attr:`literal`), or the text a **rule** of the
     host's wrote (:attr:`rule` and :attr:`text`). The text map checks each piece (:class:`TextMap`), naming it by its
     place in the map, and the evidence document checks the pieces against its text.
+
+    Forward compatibility: a new decoder is an additive minor (:data:`TextDecoder` is an open vocabulary), and so is a
+    new optional field on a piece, which an older build keeps under its newer-minor tolerance. A new piece KIND is a
+    major: an older build refuses a piece that is none of the three it knows (or reads its fields as a kind they are
+    not), so no minor can add one.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True, validate_by_name=True, validate_by_alias=True)
@@ -6397,8 +6412,9 @@ class TextMapPiece(CoreShapeModel):
         default=None,
         exclude_if=lambda value: value is None,
         description="A rule piece's label, `<name>@<version>` (`excerpt@1`): the host's rule that wrote `text`, such "
-        "as the joiner between excerpts. A name only: one rule writes several texts, which 3tears does not hold. Left "
-        "out of any other piece.",
+        "as the joiner between excerpts. Its grammar is `[a-z][a-z0-9_.-]*@[1-9][0-9]*`: a lowercase letter, then "
+        "lowercase letters, digits, `_`, `.` or `-`, then `@` and a version, a whole number from 1. A name only: one "
+        "rule writes several texts, which 3tears does not hold. Left out of any other piece.",
     )
     text: str | None = Field(
         default=None,
@@ -6584,8 +6600,11 @@ class EvidenceDocument(CoreShapeModel):
         "source read through a decoder, a literal the host wrote, or the text a rule of the host's wrote, piece by "
         "piece. Checked against `text` when built: the pieces cover it exactly, in order, and every literal's and "
         "rule's text is the text at its place. Provenance only, stored and returned as sent: no grade, fingerprint, "
-        "digest, identity or pooling key reads it, so adding or fixing one moves none. It counts toward the trace's "
-        "bytes like the text does (CLAIM_DOCUMENT_BYTES, CLAIM_TRACE_BYTES). None (left out): the host sent none.",
+        "digest, identity or pooling key reads it, so adding or fixing one moves none. It yields at the byte caps: "
+        "documents are measured against CLAIM_DOCUMENT_BYTES, and the trace against CLAIM_TRACE_BYTES, without their "
+        "maps for every decision, and where the trace would not also hold its maps, every map in the cell is dropped "
+        "before it is stored and the drop recorded (`ClaimEvidence.maps_dropped`). None (left out): the host sent "
+        "none, or its map was dropped.",
     )
 
     @field_validator("text", mode="after")
@@ -6703,22 +6722,34 @@ class ClaimEvidence(CoreShapeModel):
     documents: tuple[EvidenceDocument, ...] | None = Field(
         default=None,
         description="The documents claims may be checked against. Empty: the candidate was given or fetched none, "
-        f"which is recorded. None: not declared. At most CLAIM_DOCUMENT_BYTES ({CLAIM_DOCUMENT_BYTES}) serialized.",
+        f"which is recorded. None: not declared. At most CLAIM_DOCUMENT_BYTES ({CLAIM_DOCUMENT_BYTES}) serialized, "
+        "measured without their text maps.",
     )
     session: VerbatimJsonObject | None = Field(
         default=None,
         description="The run's own record (a play order, a game state), host-shaped, for a host's reading of session "
         "claims against it: stored as written, read by no prompt and by nothing in the engine.",
     )
+    maps_dropped: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the engine dropped every document's text map (`EvidenceDocument.source`) before storing "
+        "the cell's trace, because with them its claims payload would have passed CLAIM_TRACE_BYTES. A map yields to "
+        "everything else at the caps, so its drop costs no grade, web check or reading, and is recorded here and on "
+        "each tally (`ClaimTally.maps_dropped`), which a report names as a caveat. Left out while False.",
+    )
 
     @model_validator(mode="after")
     def _units_numbered_and_documents_capped(self) -> Self:
         """Refuse units not numbered 0..n-1 with no gap (the extractor's own rule; a unit may span several segments),
         two documents of one id, an override of a document it does not hold or of a `run` document, overrides that
-        run in a cycle, or documents over their share of the trace.
+        run in a cycle, documents over their share of the trace, measured without their maps, or a drop of the maps
+        recorded beside a document that still carries one.
 
         :raises ValueError: One of those.
         """
+        if self.maps_dropped and any(document.source is not None for document in self.documents or ()):
+            raise ValueError("claim evidence records its text maps dropped, and a document still carries one")
         units = sorted({segment.unit for segment in self.segments if segment.unit is not None})
         if units != list(range(len(units))):
             raise ValueError(
@@ -6730,13 +6761,30 @@ class ClaimEvidence(CoreShapeModel):
         if twice := sorted({doc_id for doc_id in ids if ids.count(doc_id) > 1}):
             raise ValueError(f"evidence documents {', '.join(map(repr, twice))} each appear more than once")
         document_precedence(documents)
-        held = _serialized_bytes([document.model_dump(mode="json") for document in documents])
+        # Measured without the maps, which yield at every cap: a map never costs a document its place.
+        held = _serialized_bytes([document.model_dump(mode="json", exclude={"source"}) for document in documents])
         if held > CLAIM_DOCUMENT_BYTES:
             raise ValueError(
                 f"a cell's evidence documents take {held} bytes, and CLAIM_DOCUMENT_BYTES allows {CLAIM_DOCUMENT_BYTES}; "
                 "the kind truncates them to fit and says so in each title"
             )
         return self
+
+    def without_maps(self) -> ClaimEvidence:
+        """This evidence with every document's text map dropped and the drop recorded (:attr:`maps_dropped`), as the
+        engine stores it where the maps would not fit the trace; itself where it carries no map.
+
+        :return: The evidence.
+        """
+        documents = self.documents or ()
+        if not any(document.source is not None for document in documents):
+            return self
+        return self.model_copy(
+            update={
+                "documents": tuple(document.model_copy(update={"source": None}) for document in documents),
+                "maps_dropped": True,
+            }
+        )
 
 
 def _spans_beside_ids(ids: tuple[str, ...], spans: tuple[TextSpan | None, ...]) -> None:
@@ -7630,6 +7678,13 @@ class ClaimTally(CoreShapeModel):
         "definition, and searched nothing; its readings pool apart from a cell that searched live under the same "
         "definition (claim_definitions). Left out while False.",
     )
+    maps_dropped: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Its evidence's `maps_dropped`: the hosts' text maps on the cell's documents would not fit the "
+        "trace beside its grades, so none was stored. Provenance only: no count or reading reads it, and a page names "
+        "the cells it marks. Left out while False.",
+    )
     asserted_true: int | None = Field(
         default=None,
         ge=0,
@@ -7894,15 +7949,22 @@ class EvalTrace(CoreDocumentModel):
                 if segment.text[claim.start : claim.end] != claim.excerpt:
                     raise ValueError(f"{criterion} claim {place}'s excerpt is not its segment's text at its offsets")
         if self.claim_evidence is not None or self.claim_grades or self.claim_grades_replaced:
+            payload = {"claim_evidence", "claim_grades", "claim_grades_replaced"}
+            # Measured without the maps first, which yield at every cap: a payload too large without them is refused.
             held = _serialized_bytes(
-                self.model_dump(
-                    mode="json", include={"claim_evidence", "claim_grades", "claim_grades_replaced"}, exclude_none=False
-                )
+                self.model_dump(mode="json", include=payload, exclude=_CLAIM_MAPS, exclude_none=False)
             )
             if held > CLAIM_TRACE_BYTES:
                 raise ValueError(
                     f"a trace's claim evidence and grades, those a re-grade replaced included, take {held} bytes, and "
                     f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}"
+                )
+            mapped = _serialized_bytes(self.model_dump(mode="json", include=payload, exclude_none=False))
+            if mapped > CLAIM_TRACE_BYTES:
+                raise ValueError(
+                    f"a trace's claims payload takes {mapped} bytes with its documents' text maps, and "
+                    f"CLAIM_TRACE_BYTES allows {CLAIM_TRACE_BYTES}: the engine stores such evidence without its maps "
+                    "(ClaimEvidence.without_maps), recording the drop"
                 )
         return self
 

@@ -982,6 +982,35 @@ def test_a_claim_a_regrade_had_no_stored_web_check_for_is_its_own_caveat_and_lin
         assert line["arm"]
 
 
+def test_cells_stored_without_their_text_maps_are_a_method_caveat_and_no_reading_moves() -> None:
+    """A cell whose hosts' text maps did not fit the trace is stored without them: the report names those cells in its
+    method section, its step no action, and every reading of the cell is the reading of the same cell with its maps."""
+
+    def lookup(case: int, k: int) -> dict[str, Any]:
+        held: dict[str, Any] = _lookup_cell(case, k)
+        if case == 2 and k == 1:
+            held["claim_tallies"][RULES] = _tally(grounded=3).model_copy(update={"maps_dropped": True})
+        return held
+
+    built = report_input(campaign_bundle(_bundle(lookup=lookup)))
+    assert built.caveat_list is not None
+    caveats = {caveat.id: caveat for caveat in built.caveat_list}
+    dropped = caveats[f"claims_maps_dropped:{RULES}"]
+    assert (dropped.kind, dropped.cls, dropped.reach) == ("claims_maps_dropped", None, "method")
+    assert caveat_step(dropped).remedy == "no_action", "nothing a run or a re-grade does brings the maps back"
+    assert sum(built.judged[f"{RULES}_false_per_unit"].maps_dropped.values()) == 1
+
+    runs, results = _campaign()
+    run, result = runs[1], results[runs[1].id][0]
+    marked = result.model_copy(
+        update={"claim_tallies": {RULES: _tally(grounded=3).model_copy(update={"maps_dropped": True})}}
+    )
+    kept = result.model_copy(update={"claim_tallies": {RULES: _tally(grounded=3)}})
+    assert [(row.rubric_dim, row.value) for row in _rows(marked, run)] == [
+        (row.rubric_dim, row.value) for row in _rows(kept, run)
+    ]
+
+
 def test_a_claim_the_web_never_checked_is_never_a_false_claim() -> None:
     """A claim skipped past the web budget, or left undecided by a web step that failed, reads unverifiable: the truth
     readings of a cell with one are those of the same cell with it unflagged."""

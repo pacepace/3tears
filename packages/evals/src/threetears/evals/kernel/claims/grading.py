@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Any, Final
 
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.cuts import counted_evidence
@@ -257,21 +257,29 @@ def grade_tally(
     return tally.model_copy(update={"derived": derived})
 
 
+#: What every cap decision and the evidence digest read claim evidence without: each document's text map and the
+#: record of their drop, which yield to everything else.
+_MAPS: Final[dict[str, Any]] = {"documents": {"__all__": {"source"}}, "maps_dropped": True}
+
+
 def claim_evidence_digest(evidence: ClaimEvidence) -> str:
     """The digest a grade names the evidence it graded by.
 
     :param evidence: The cell's claim evidence.
     :return: A sha256 hex digest of every field of it but each document's text map
-        (:attr:`~threetears.evals.schema.models.EvidenceDocument.source`), which is provenance and decides nothing, so
-        a host adding or fixing one moves no grade's digest.
+        (:attr:`~threetears.evals.schema.models.EvidenceDocument.source`) and the record of their drop
+        (:attr:`~threetears.evals.schema.models.ClaimEvidence.maps_dropped`), which are provenance and decide nothing,
+        so a host adding or fixing a map, or the engine dropping the maps at the trace's cap, moves no grade's digest.
     """
-    return canonical_digest(evidence.model_dump(mode="json", exclude={"documents": {"__all__": {"source"}}}))
+    return canonical_digest(evidence.model_dump(mode="json", exclude=_MAPS))
 
 
 def claim_payload_bytes(
     evidence: ClaimEvidence,
     grades: Mapping[str, ClaimGrade],
     replaced: Mapping[str, Sequence[ClaimGrade]] | None = None,
+    *,
+    maps: bool = False,
 ) -> int:
     """How many bytes a trace's claims payload takes, serialized as the trace's own cap counts it.
 
@@ -279,10 +287,13 @@ def claim_payload_bytes(
     :param grades: Every criterion's grade the trace would hold.
     :param replaced: Every grade a re-grade replaced that the trace would keep (``EvalTrace.claim_grades_replaced``),
         which the cap counts too; None keeps none.
+    :param maps: Whether the documents' text maps are counted. Every cap decision counts without them (the default),
+        so a map never costs a grade, a web check or a re-grade its room; :func:`stored_claim_evidence` counts with
+        them, to tell whether the maps fit too.
     :return: The bytes, as UTF-8 JSON.
     """
     payload = {
-        "claim_evidence": evidence.model_dump(mode="json", exclude_none=False),
+        "claim_evidence": evidence.model_dump(mode="json", exclude_none=False, exclude=None if maps else _MAPS),
         "claim_grades": {name: grade.model_dump(mode="json", exclude_none=False) for name, grade in grades.items()},
         "claim_grades_replaced": {
             name: [grade.model_dump(mode="json", exclude_none=False) for grade in kept]
@@ -290,6 +301,42 @@ def claim_payload_bytes(
         },
     }
     return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def stored_claim_evidence(
+    evidence: ClaimEvidence,
+    grades: Mapping[str, ClaimGrade],
+    replaced: Mapping[str, Sequence[ClaimGrade]] | None = None,
+) -> ClaimEvidence:
+    """The claim evidence a trace stores beside ``grades``: as given where its documents' text maps fit within
+    :data:`~threetears.evals.schema.models.CLAIM_TRACE_BYTES` too, or else with every map in the cell dropped and the
+    drop recorded (:meth:`~threetears.evals.schema.models.ClaimEvidence.without_maps`). Every cap decision was made
+    without the maps, so dropping them changes nothing that was graded; the cell's tallies carry the drop with it
+    (:func:`stored_claim_tallies`).
+
+    :param evidence: The cell's claim evidence, as graded.
+    :param grades: Every criterion's grade the trace will hold.
+    :param replaced: Every grade a re-grade replaced that the trace will keep; None keeps none.
+    :return: The evidence to store.
+    """
+    if claim_payload_bytes(evidence, grades, replaced, maps=True) <= CLAIM_TRACE_BYTES:
+        return evidence
+    return evidence.without_maps()
+
+
+def stored_claim_tallies(tallies: Mapping[str, ClaimTally], evidence: ClaimEvidence) -> dict[str, ClaimTally]:
+    """A cell's tallies as stored beside ``evidence``: each carrying whether its maps were dropped
+    (``ClaimTally.maps_dropped``), as :func:`grade_tally` reads it off the evidence.
+
+    :param tallies: criterion -> its tally, as graded.
+    :param evidence: The evidence the trace stores (:func:`stored_claim_evidence`).
+    :return: criterion -> its tally.
+    """
+    dropped = evidence.maps_dropped
+    return {
+        name: tally if tally.maps_dropped == dropped else tally.model_copy(update={"maps_dropped": dropped})
+        for name, tally in tallies.items()
+    }
 
 
 def refuse_web_without_search(

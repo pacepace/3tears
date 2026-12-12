@@ -303,6 +303,7 @@ def judged_measures(
                     n_web_unstored=(0 if criterion is None else _web_unstored_cells(results_by_cell[key], criterion)),
                     n_web_lost=0 if criterion is None else _web_lost_cells(results_by_cell[key], criterion),
                     n_web_replayed=(0 if criterion is None else _web_replayed_cells(results_by_cell[key], criterion)),
+                    n_maps_dropped=(0 if criterion is None else _maps_dropped_cells(results_by_cell[key], criterion)),
                     mean=sum(values) / len(values) if values else None,
                     resolved_mean=(
                         None if criterion is None else _resolved_mean(dimension, criterion, valued, scored, key, values)
@@ -458,6 +459,14 @@ def _web_replayed_cells(members: Sequence[ResultView], criterion: str) -> int:
     """How many of a cell's results read the criterion's web checks from a recording, never a live search."""
     return sum(
         1 for result in members if (tally := result.claim_tallies.get(criterion)) is not None and tally.web_replayed
+    )
+
+
+def _maps_dropped_cells(members: Sequence[ResultView], criterion: str) -> int:
+    """How many of a cell's results stored their claim evidence without the hosts' text maps, which would not fit the
+    trace beside its grades: provenance, counted for a caveat and read by no figure."""
+    return sum(
+        1 for result in members if (tally := result.claim_tallies.get(criterion)) is not None and tally.maps_dropped
     )
 
 
