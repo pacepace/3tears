@@ -540,7 +540,11 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again with the claims re-grade's boundary fixes: result_regrade_claims's detail says a second
 #: call grades again what the first lost, and that re-graded web readings pool apart from a live search's. Diffed
 #: against the text served before: nothing else moved.
-_EVALS_BYTES = "3504cc427cfd936a2963a43a9d5d286ef08d37dee01167678e0f1e44715fb68f"
+#: The evals tool moved again when a re-grade report came to list a criterion lost under today's definition apart from
+#: the redefined ones (#1479): result_regrade's ``claims_definition`` detail names ``claims_lost`` (in the input schema
+#: and its help page), result_regrade's and result_regrade_claims's details name the lost criteria beside the redefined
+#: ones, and its Regrade's fields gain ``claims_lost``. Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "48e3a1dd890f52f5db11dab6333bcf55c7ea2d3691efefc1d45283cb3f86eb0f"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

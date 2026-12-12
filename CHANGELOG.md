@@ -80,6 +80,19 @@ recorded `failed` with "the page has no readable text". The two reasons stay dis
 
 **Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
 
+### evals: a criterion a re-grade lost is reported as lost, not as redefined (#1479)
+
+**Changed:** under `claims_definition="current"`, a re-grade report (`Regrade`, and the `result_regrade` action's
+result) lists a claim criterion the cell lost under today's definition in a new `claims_lost`, not in
+`claims_redefined`: each a `LostCriterion` (`threetears.evals.run`) with its criterion, today's `fingerprint`, what was
+`lost` (`criterion`, which then carries no reading, or its `ground` or `web` step) and the `loss`, and its price
+ceiling. Before, it was listed under `claims_redefined` with its recorded and today's fingerprints equal, which read as
+a definition mismatch. It is still graded again by the same route, under the same definition, and `claim_criteria`,
+`claim_ceiling_usd` and the `result_regrade_claims` cap count it as before. `claims_redefined` now holds only criteria
+graded under another definition than today's.
+
+**Hosts:** a host that reads `claims_redefined` to find what a re-grade will take reads `claims_lost` beside it.
+
 ### evals: a claims re-grade counts a lost write's grade once, and a lost cell does not split a stored-web run
 
 **Fixed:** a claims re-grade under today's definition retried after its result write lost a race was refused, or its

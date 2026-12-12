@@ -1093,8 +1093,10 @@ class ResultRegradeParams(EvalBaseModel):
             description="Which definition its claim criteria are graded again under: `recorded` (the default), the one "
             "the cell recorded, naming only the criteria it lost; or `current`, today's, naming every criterion "
             "graded under another definition than today's, completed or lost, with its recorded and today's "
-            "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), its web step priced on the web "
-            "checks the cell stored, since it searches nothing. Reading today's fingerprints and prices makes no model "
+            "fingerprints and its price ceiling (claims_redefined, claim_ceiling_usd), and every criterion the cell "
+            "lost under today's definition, with what it lost and the loss (claims_lost), graded again under the same "
+            "definition; each with its web step priced on the web checks the cell stored, since it searches nothing. "
+            "Reading today's fingerprints and prices makes no model "
             "call; grading them again spends, and is applied through result_regrade_claims under a "
             "max_regrade_cost_usd cap."
         ),
@@ -3713,7 +3715,9 @@ def _engine_actions() -> tuple[Action, ...]:
                 "definition than today's (completed, a step lost, or lost whole), with its recorded and today's "
                 "fingerprints and its price ceiling: the most grading it again can cost, priced per step under its "
                 "repair budget as the judge phase prices a criterion, the web step on the windows the cell stored, "
-                "since a re-grade under today's definition searches nothing. It reads the run's recorded judge and "
+                "since a re-grade under today's definition searches nothing (claims_redefined); and apart, each the "
+                "cell lost under today's definition, with what it lost and the loss (claims_lost), graded again under "
+                "the same definition, priced the same way. It reads the run's recorded judge and "
                 "spends nothing; a criterion whose stored evidence or documents today's definition cannot grade from "
                 "is refused by name. Applying it is result_regrade_claims, under a max_regrade_cost_usd cap."
             ),
@@ -3732,7 +3736,8 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Price it first with result_regrade (claims_definition=current): each criterion the cell was graded "
                 "under another definition than today's, its two fingerprints and its price ceiling, the most grading "
-                "it again can cost, with nothing spent. This admits the re-grade on that price: refused in the call, "
+                "it again can cost, and each it lost under today's definition, with its loss and its ceiling, with "
+                "nothing spent. This admits the re-grade on that price, both lists together: refused in the call, "
                 "with nothing spent or written, when max_regrade_cost_usd is above the host's run cost ceiling, the "
                 "ceilings together pass it or one cannot be priced, there is nothing to grade again, or a criterion "
                 "cannot be graded from what its cell stored. It touches the claim criteria alone: the result's check "
