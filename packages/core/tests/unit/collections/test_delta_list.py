@@ -286,7 +286,8 @@ async def test_a_range_the_list_cannot_give_is_a_typed_reason_and_a_wrong_positi
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
     """Flips if a table with no list, a range before the list's start, a range into a gap or across incarnations is
-    answered as anything but its own reason (never ``aged_out``), or a position the list disagrees with is read past."""
+    answered as anything but its own reason (never ``aged_out``), or a position the list disagrees with is read past
+    (or, its token before every entry, answered other than ``before_list``: a list begun again under it)."""
     log = _Log()
     tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 5)]
     none = await _at(log, tmp_path, workers, DeltaListPosition(tokens[0], 0), tokens[3])
@@ -298,8 +299,10 @@ async def test_a_range_the_list_cannot_give_is_a_typed_reason_and_a_wrong_positi
     assert other.span.reason == "incarnation"
     with pytest.raises(DeltaListMismatchError):
         await _at(log, tmp_path, workers, DeltaListPosition(tokens[3], 1), f"{_INC}:9")
-    with pytest.raises(DeltaListMismatchError):
-        await _at(log, tmp_path, workers, DeltaListPosition(tokens[1], 1), tokens[3])
+    # the list's start token at place 1: no entry at or before it, so a list begun again under the reader (dev replay
+    # 17), answered as one before it at the first read
+    begun = await _at(log, tmp_path, workers, DeltaListPosition(tokens[1], 1), tokens[3])
+    assert (begun.span.outcome, begun.span.reason) == ("incomplete", "before_list")
     gap_after = tokens[3]
     later = [log.commit(_T, f"{_T}/v1-b{n}.arrow") for n in range(3)]
     _write(tmp_path, [delta_list_gap(3, gap_after, later[1]), delta_list_entry(4, log.records[7])])
@@ -322,9 +325,10 @@ async def test_a_place_of_a_list_begun_again_is_refused_at_the_first_read_while_
     """Holds a reader's place against a list begun again under it (dev 2026-12-12: a reset began the lists again, the
     set's position 699672@4 was kept in NATS, and while the new list was shorter than 4 the read numbered the log's
     records on from 4 and the set wrote that back; it failed only once the list grew to 4, for ever). Flips if a read
-    from a place the list cannot have answers anything but ``DeltaListMismatchError`` before the list reaches the place:
-    an entry at or below the place past the reader's token; the writer's reach at or past the token with a place below
-    the reader's; or a list that starts at or after the reader's token while the reader holds a place past 0."""
+    from a place the list cannot have answers anything but ``DeltaListMismatchError`` before the list reaches the place
+    (an entry at or below the place past the reader's token; the writer's reach at or past the token with a place below
+    the reader's), or anything but ``before_list`` where the list starts at or after the reader's token while the
+    reader holds a place past 0 (dev replay 17: never a mismatch first)."""
     log = _Log()
     tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 6)]
     _write(tmp_path, _listed(log))
@@ -345,11 +349,91 @@ async def test_a_place_of_a_list_begun_again_is_refused_at_the_first_read_while_
     with pytest.raises(DeltaListMismatchError, match="past the reader's"):
         await _at(log, tmp_path, workers, stale, tokens[4])
 
-    # begun again after the reader's token: no place past 0 can be the reader's
+    # begun again at the reader's token: no place past 0 can be the reader's, and the list holds nothing at or before
+    # it: answered as one before the list at this first read (dev replay 17), never a mismatch first
     _begun_again(tmp_path)
     _write(tmp_path, [], starts_after=tokens[3])
-    with pytest.raises(DeltaListMismatchError, match="where the list starts"):
-        await _at(log, tmp_path, workers, stale, tokens[4])
+    begun = await _at(log, tmp_path, workers, stale, tokens[4])
+    assert (begun.span.outcome, begun.span.reason) == ("incomplete", "before_list")
+
+
+async def test_a_place_of_a_list_begun_again_after_the_reader_s_token_is_before_the_list_at_the_first_read(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Holds the first read of a place a cleared volume took away (cobalt dev replay 17, 2026-12-12: sets' positions
+    kept in NATS at places 1, 41, 89, 107 and 204 of lists the clear removed; 210 cuts failed one move with
+    ``DeltaListMismatchError``, an ERROR each, and only the next try, from the token placed again, answered
+    ``before_list``). Flips if a reader whose token is before the start of a list begun again after it is answered
+    anything but ``before_list`` at its first read, whatever place it carries (block 0's places and a place in block 1,
+    the list longer and shorter than the place), or a reader at place 0 of that list anything else either."""
+    log = _Log()
+    old = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 211)]
+    _write(tmp_path, _listed(log))
+    for place in (1, 41, 107, 204):
+        assert (await _at(log, tmp_path, workers, DeltaListPosition(old[place - 1], place), old[-1])).reached == (
+            DeltaListPosition(old[-1], 210)
+        )
+    held = old[106]  # the kept position's token, as dev's 720687 was
+
+    # the clear: the list begun again after the log's head then, past every kept token; its records from 1
+    _begun_again(tmp_path)
+    head = log.commit(_OTHER, f"{_OTHER}/v1-head.arrow")
+    fresh = [log.commit(_T, f"{_T}/v2-a{n}.arrow") for n in range(1, 131)]
+    _write(tmp_path, [delta_list_entry(k, log.records[_seq_of(t)]) for k, t in enumerate(fresh, 1)], starts_after=head)
+    for place in (0, 1, 41, 107, 204):
+        token = held if place else old[0]
+        answer = await _at(log, tmp_path, workers, DeltaListPosition(token, place), fresh[-1])
+        assert (answer.span.outcome, answer.span.reason) == ("incomplete", "before_list"), (place, answer.span)
+        assert answer.reached is None, (place, answer.reached)
+
+    # the list shorter than the kept place: block 0 alone, past the reader's token
+    _begun_again(tmp_path)
+    _write(tmp_path, [delta_list_entry(1, log.records[_seq_of(fresh[0])])], starts_after=head)
+    for place in (41, 107):
+        answer = await _at(log, tmp_path, workers, DeltaListPosition(held, place), fresh[0])
+        assert answer.span.reason == "before_list", (place, answer.span)
+
+
+async def test_a_place_of_a_list_begun_again_below_the_reader_s_token_reads_from_the_list_s_first_entry_a_reset(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Holds dev replay 17's own shape (cobalt dev 2026-12-12: the volume cleared under a set's kept position 720687 at
+    107; the writer began the list again after the log's front, below that token, and its first entry was the table's
+    cold-start reset, 721513 at place 1, every record between rolled up). Flips if a read from the kept place (block
+    0's 1, 41 and 107, or block 1's 204) answers anything but the range from place 0, the reset first, at the list's
+    numbers; or if the same list with a load first, no reset, is answered anything but ``before_list`` at that first
+    read (the list holds nothing at or before the token: begun again under it; never a place guessed)."""
+    log = _Log()
+    front = log.commit(_OTHER, f"{_OTHER}/v1-front.arrow")
+    old = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 211)]
+    _write(tmp_path, _listed(log), starts_after=front)
+    reset = log.add(_T, whole_table=True, reason=RESET_REASON, delta_file=f"{_T}/v2-reset.arrow")
+    _taken_by_a_reset(log, _seq_of(front), _seq_of(reset))
+    after = [log.commit(_T, f"{_T}/v2-a{n}.arrow") for n in range(1, 130)]
+    _begun_again(tmp_path)
+    fresh = [reset, *after]
+    _write(tmp_path, [delta_list_entry(k, log.records[_seq_of(t)]) for k, t in enumerate(fresh, 1)], starts_after=front)
+    for place in (1, 41, 107, 204):
+        answer = await _at(log, tmp_path, workers, DeltaListPosition(old[place - 1], place), fresh[-1])
+        assert answer.span.outcome == "complete", (place, answer.span)
+        records = answer.span.records
+        assert records[0].token == reset and records[0].reset and records[0].position == 1, (place, records[0])
+        assert [r.position for r in records] == list(range(1, 131)), place
+        assert answer.reached == DeltaListPosition(fresh[-1], 130), (place, answer.reached)
+
+    # the same list begun again, its first entry a load and no reset: before the list, at the first read
+    other = tmp_path / "other"
+    other.mkdir()
+    log = _Log()
+    front = log.commit(_OTHER, f"{_OTHER}/v1-front.arrow")
+    old = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 108)]
+    _write(other, _listed(log), starts_after=front)
+    load = log.commit(_T, f"{_T}/v2-load.arrow")
+    _taken_by_a_reset(log, _seq_of(front), _seq_of(load))
+    _begun_again(other)
+    _write(other, [delta_list_entry(1, log.records[_seq_of(load)])], starts_after=front)
+    begun = await _at(log, other, workers, DeltaListPosition(old[106], 107), load)
+    assert (begun.span.outcome, begun.span.reason) == ("incomplete", "before_list"), begun.span
 
 
 def _seq_of(token: str) -> int:
@@ -492,7 +576,8 @@ async def test_the_list_alone_answers_its_own_typed_reasons_never_a_partial_rang
     tmp_path: Path, workers: ProcessWorkers
 ) -> None:
     """Flips if the list-only read answers a table with no list, a position before the list's start, or a range into a
-    gap as complete or as anything but its own reason, or reads past a position the list disagrees with."""
+    gap as complete or as anything but its own reason, or reads past a position the list disagrees with (a position
+    past 0 whose token is before every entry is a list begun again under it: ``before_list``)."""
     log = _Log()
     tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 5)]
     none = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[0], 0), workers=workers)
@@ -500,8 +585,9 @@ async def test_the_list_alone_answers_its_own_typed_reasons_never_a_partial_rang
     _write(tmp_path, [delta_list_entry(1, log.records[3]), delta_list_entry(2, log.records[4])], starts_after=tokens[1])
     before = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[0], 0), workers=workers)
     assert (before.span.outcome, before.span.reason) == ("incomplete", "before_list")
-    with pytest.raises(DeltaListMismatchError):
-        await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[1], 1), workers=workers)
+    # the list's start token at place 1: begun again under the reader (dev replay 17), before the list at once
+    begun = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[1], 1), workers=workers)
+    assert (begun.span.outcome, begun.span.reason, begun.reached) == ("incomplete", "before_list", None)
     later = [log.commit(_T, f"{_T}/v1-b{n}.arrow") for n in range(3)]
     _write(tmp_path, [delta_list_gap(3, tokens[3], later[1]), delta_list_entry(4, log.records[7])])
     gap = await delta_list_listed(tmp_path, _T, DeltaListPosition(tokens[3], 2), workers=workers)
