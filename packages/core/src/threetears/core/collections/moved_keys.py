@@ -97,7 +97,7 @@ from threetears.core.collections.epoch_change import (
 )
 from threetears.core.collections.recreate_answers import RecreateAnswer, RecreateOutcome, recreate_answer
 from threetears.core.process_workers import JobCost, ProcessWorkers
-from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment
+from threetears.core.shared_arrow import JobContext, JobResult, MappedSegment, in_pieces
 from threetears.interfaces.errors import PicklesWhole
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter
@@ -1386,7 +1386,9 @@ def moved_keys_job(context: JobContext, root: str, reads: tuple[TableRead, ...])
             written.update(_cut_tables(f"t{index}", rows, walk.cuts))
         written.update((f"t{index}{name}", prefixes) for name, prefixes in clears.items())
     if written:
-        result.write(written)
+        # each table within a piece (``shared_arrow.in_pieces``: why, dev replay 17's 17,314,809-byte cut): a long
+        # range is more pieces, never a file past one; read back, each is the one table it was
+        result.write({name: in_pieces(rows, result) for name, rows in written.items()})
     return tuple(walk for _rows, walk, _clears in made)
 
 

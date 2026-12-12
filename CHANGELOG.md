@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a set pass's moved keys and cut rows past one result piece are written in parts, never refused
+
+**Fixed** (cobalt dev replay 17, 2026-12-12 from 15:03:39Z: 1,100 ERRORs in nine minutes, 100 for each of 11 report
+sets, every cut at once: `ResultFileTooBigError: table 't1k42' needs 17314809 bytes, more than one piece of 16777216
+bytes`). Files moves of 300 to 1,700 s made one set pass cover about 26 minutes of the night (versions about 7793 to
+7837). `moved_keys_job` writes a table a cut (`t<i>k<n>`: the read's place, the cut's), each one file, and one state's
+keys over that range passed the 16 MiB piece. Every later pass covered a longer range, so the sets never advanced
+again: late for the rest of the night, never healing. The piece's own why-comment says a long range "is more
+pieces, not a bigger one"; one cut's table could not be. Now `shared_arrow.in_pieces` gives a result table that passes
+its slot's piece as `Parts` (its rows in order, each part within seven eighths of a piece, the rest left to the IPC
+framing), and whole when it fits or the slot is one segment. `moved_keys_job` writes each cut's keys and cleared
+prefixes through it, and `keyed_reads_job` writes its answer through it (`moved_rows`' cut rows: the copy's whole
+rows of those keys, the next to pass). Readers see one table: the same rows in the same order, lent by the same name.
+A five-row change writes one file as before. Tonight's cut writes two parts of about 8.7 MB, the same bytes, nothing
+read again. **Consumers:** a job writing a result in pieces may give a table through `in_pieces` (reports'
+`settled_rows_job` does).
+
 ### core: a reader's place of a list begun again is answered at its first read, never a mismatch first
 
 **Fixed** (cobalt dev replay 17, 2026-12-12 14:12:53Z: 210 cuts failed one move with `DeltaListMismatchError`, an
