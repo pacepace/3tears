@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: one single's whole-group changes read by its name (`read_file_set_groups`)
+
+**Added** (cobalt dev replay 17, 2026-12-12 14:59Z on: 20 of 60 reports first views refused in four minutes, "the
+view needs every group of the cut; no view at hand held them"). With two writers taking turns, one landed a version and
+gave it no first view (another version was listed past it first); the next writer found its chain carrying an older
+view and could not tell what moved between. New `file_set_files.read_file_set_groups(root, set, cut, name, plans)`:
+one single (`d/<a>-<b>.arrow` or `md/...`), read by its set, cut and name, answers for each table of `plans` it changes
+the groups it replaced (the key's first column, as its clears name them) and their rows after it, declared schema, in
+file order; only the asked tables' streams are decoded (`_tables_streams`, which `_table_streams` now calls). A table
+changed other than by whole groups (no clear, a clear of another width, rows outside the cleared groups) or under
+another definition raises `LiveGroupUnfitError`. No existing reader or writer changes. **Consumers:** reports carries a
+first view over such versions from the older view plus each single since.
+
 ### core: a reader's place of a list begun again is answered at its first read, never a mismatch first
 
 **Fixed** (cobalt dev replay 17, 2026-12-12 14:12:53Z: 210 cuts failed one move with `DeltaListMismatchError`, an

@@ -5,7 +5,9 @@ What it answers equals what was last written for the cut across a full, deltas t
 not, with bundles in the chain; it opens one file when the chain's entries record their tables, and walks back an
 exact count of files when they do not; a cut never written and a table never written are refused by name, never
 answered as no rows; a table changed in part is refused; a version written above the live one is not read; and what
-it opens and decodes does not grow as the set's other cuts grow (51 cuts, the night's state count).
+it opens and decodes does not grow as the set's other cuts grow (51 cuts, the night's state count). One single read by
+its name (:func:`read_file_set_groups`) answers each asked table's groups it replaced and their rows, and refuses a
+table it changed in part.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from threetears.core.collections.file_set_files import (
     LiveGroupMissingError,
     LiveGroupUnfitError,
     file_set_dir,
+    read_file_set_groups,
     read_live_group,
 )
 from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, FileSetWriter
@@ -266,3 +269,27 @@ async def test_what_it_reads_stays_flat_as_other_cuts_grow(
     assert len(opened) == 1 and opened[0].startswith(str(file_set_dir(root, _SET, "TX")))
     assert (night.files_opened, night.streamed_bytes) == (small.files_opened, small.streamed_bytes)
     assert night.rows.equals(small.rows)
+
+
+async def test_a_singles_groups_are_read_by_its_name(writer: FileSetWriter, root: Path) -> None:
+    """one single by its name: each asked table's groups it replaced (a group cleared to no row among them) and their
+    rows after it, the declared columns; a single not changing the table answers none of it; a table it changed other
+    than by whole groups is refused, never answered as the groups it holds; a name not a single's is refused"""
+    spec = _spec("TX")
+    grouped = [plan for plan in spec.plans() if plan[0] == _GROUP]
+    both = pa.concat_tables([_group("AK", 1, 3), _group("TX", 1, 5), _group("WY", 1, 2)])
+    await writer.write_full(spec, 1, {_GROUP: both, _OTHER: _other(1)}, data_time=_at(1))
+    cleared = pa.table({"state": pa.array(["TX", "WY"], pa.string())})
+    await writer.write_version(spec, 2, {_GROUP: _group("TX", 2, 2)}, {}, data_time=_at(2), cleared={_GROUP: [cleared]})
+    await writer.write_version(spec, 3, {_OTHER: _other(3)}, {}, data_time=_at(3))
+    live = json.loads((file_set_dir(root, _SET, "TX") / "live.json").read_bytes())["live"]
+    singles = {int(entry["to"]): str(entry["name"]) for entry in live["files"] if entry["kind"] in ("d", "md")}
+    ((table, (groups, rows)),) = read_file_set_groups(root, _SET, "TX", singles[2], grouped).items()
+    assert table == _GROUP
+    assert groups.equals(pa.array(["TX", "WY"], pa.string())), "both groups replaced, WY's to no row"
+    assert rows.replace_schema_metadata(None).equals(_group("TX", 2, 2))
+    assert read_file_set_groups(root, _SET, "TX", singles[3], grouped) == {}, "the single does not change the table"
+    with pytest.raises(LiveGroupUnfitError, match="other than by whole groups"):
+        read_file_set_groups(root, _SET, "TX", singles[3], spec.plans())
+    with pytest.raises(ValueError, match="no single's name"):
+        read_file_set_groups(root, _SET, "TX", "full/1-1.arrow", grouped)

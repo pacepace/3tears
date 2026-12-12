@@ -250,6 +250,7 @@ __all__ = [
     "listing_unfit",
     "read_file_set_first",
     "read_file_set_full",
+    "read_file_set_groups",
     "read_live_positions",
     "read_live_record",
     "read_live_group",
@@ -2052,25 +2053,35 @@ def _singles_back(files: Sequence[Mapping[str, Any]], version: int, where: str) 
 
 def _table_streams(path: Path, table: str) -> tuple[list[tuple[int | None, Any]], int]:
     """one table's streams in a file, each its cleared width (:func:`_stream_width`) and rows, and the bytes they
-    take; every other table's stream passed by its messages' headers, its body never decoded. Blocking: the file
-    memory-mapped (uncompressed IPC: a passed stream's pages are not read past its headers).
+    take (:func:`_tables_streams` asked for one table). Blocking.
+
+    :raises DeltaFileUnreadableError: when the bytes are not this format, or a stream names no table
+    """
+    found, streamed = _tables_streams(path, frozenset({table}))
+    return found.get(table, []), streamed
+
+
+def _tables_streams(path: Path, tables: frozenset[str]) -> tuple[dict[str, list[tuple[int | None, Any]]], int]:
+    """the named tables' streams in a file, by table, each its cleared width (:func:`_stream_width`) and rows, and the
+    bytes they take; every other table's stream passed by its messages' headers, its body never decoded. Blocking: the
+    file memory-mapped (uncompressed IPC: a passed stream's pages are not read past its headers).
 
     :raises DeltaFileUnreadableError: when the bytes are not this format, or a stream names no table
     """
     with pa.memory_map(str(path)) as source:
         whole = source.read_buffer()
     reader = pa.BufferReader(whole)
-    found: list[tuple[int | None, Any]] = []
+    found: dict[str, list[tuple[int | None, Any]]] = {}
     streamed = 0
     while reader.tell() < whole.size:
         begins = reader.tell()
         with _unreadable(path):
             messages = pa_ipc.MessageReader.open_stream(reader)
             named = _stream_table(path, pa_ipc.read_schema(messages.read_next_message()))
-            if named == table:
+            if named in tables:
                 reader.seek(begins)
                 rows = pa_ipc.open_stream(reader).read_all()
-                found.append((_stream_width(path, named, rows), rows))
+                found.setdefault(named, []).append((_stream_width(path, named, rows), rows))
                 streamed += reader.tell() - begins
             else:
                 for _message in messages:
@@ -2324,6 +2335,8 @@ _IMPORT_FIRST: Final = re.compile(rf"{_FIRSTS}/{_IMPORT_VERSION}{re.escape(_JSON
 _FULL_NAME: Final = re.compile(rf"full/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_SUFFIX)}")
 #: a first view as :func:`read_file_set_first` takes its name: ``first/<v>-<v>.arrow``
 _FIRST_NAME: Final = re.compile(rf"first/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_SUFFIX)}")
+#: a single as :func:`read_file_set_groups` takes its name: ``d/<a>-<b>.arrow``, or ``md/<a>-<b>.arrow`` marked
+_SINGLE_NAME: Final = re.compile(rf"{_MARKED}?d/{_IMPORT_VERSION}-{_IMPORT_VERSION}{re.escape(_SUFFIX)}")
 #: a whole file's sha256 as an import names it: 64 lower-case hex digits. Checked before it becomes part of a name
 _SHA256: Final = re.compile(r"[0-9a-f]{64}")
 #: the suffix of an imported file's staging name beside it, ``.<name>.<sha256>.staged``: a dot name, which no reader
@@ -2838,6 +2851,84 @@ def read_file_set_first(root: Path, set_name: str, cut: str, name: str) -> dict[
     if found is None or found[1] != found[2]:
         raise ValueError(f"{name!r} is no first view's name: a first view is first/<v>-<v>{_SUFFIX}")
     return _read_file(directory / name)
+
+
+def read_file_set_groups(
+    root: Path, set_name: str, cut: str, name: str, plans: Sequence[TablePlan]
+) -> dict[str, tuple[Any, Any]]:
+    """one single's change to each table of ``plans`` it holds, read by its set, cut and name (as a listing names it,
+    ``d/<a>-<b>.arrow`` or ``md/...``), for a table each write changes by whole groups (key the group's column first;
+    each write clears its groups' one value of that column, then writes their rows, as a by-race or by-scope derived
+    table is written): the groups it replaced, and their rows after it. Blocking, CPU: the named tables' streams alone
+    decoded (every other table's passed by its headers, :func:`_tables_streams`); for a worker process, never per
+    change in a serving process.
+
+    Why (2026-12-12, cobalt dev replay 17): a writer carrying a first view's computed rows forward from an older first
+    view, over versions another replica landed and gave no view (each listed past before its view was made), takes
+    those versions' groups from their singles, as a reader of the chain takes them, rather than copying this module's
+    file format into the product. Key: (set, cut, name); rows: the single's rows of the named tables, one version's
+    change.
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param set_name: the set
+    :ptype set_name: str
+    :param cut: the cut
+    :ptype cut: str
+    :param name: the single's name under the cut (its entry's ``name``)
+    :ptype name: str
+    :param plans: the tables asked, as the writer is given them (``FileSetSpec.plans``)
+    :ptype plans: Sequence[TablePlan]
+    :return: table -> (the groups replaced, the key's first column in its declared type; their rows after it, the
+        declared schema, metadata naming the table, in the order a file holds them, no row for a group written empty),
+        for each table asked that the single changes; a table it does not change is absent
+    :rtype: dict[str, tuple[pyarrow.Array, pyarrow.Table]]
+    :raises ValueError: when the name is not a single's, or the set's name or the cut is not well formed
+    :raises FileNotFoundError: when the single is not there
+    :raises LiveGroupUnfitError: when it changed a table asked other than by whole groups (no clear, a clear of
+        another width, or rows outside the groups it cleared), or under another definition than ``plans`` gives it
+    :raises ~threetears.core.collections.delta_files.DeltaFileUnreadableError: (a ``ValueError``) when its bytes are
+        not this format, or a table asked has no single rows stream there
+    """
+    _require_arrow()
+    directory = file_set_dir(root, set_name, cut)
+    found = _SINGLE_NAME.fullmatch(name) if isinstance(name, str) else None
+    if found is None or int(found[1]) >= int(found[2]):
+        raise ValueError(f"{name!r} is no single's name: a single is d/<a>-<b>{_SUFFIX} or md/..., a before b")
+    rules = _rules(plans)
+    streams, _streamed = _tables_streams(directory / name, frozenset(rules))
+    return {table: _groups_of(name, held, rules[table], (set_name, cut)) for table, held in sorted(streams.items())}
+
+
+def _groups_of(
+    name: str, streams: Sequence[tuple[int | None, Any]], rule: Any, asked: tuple[str, str]
+) -> tuple[Any, Any]:
+    """the groups a single replaced of a table and their rows after it (:func:`read_file_set_groups`), from that
+    table's streams in it: its clears must be of the key's first column alone, and its rows under them. Blocking, CPU:
+    one version's change to the table.
+
+    :raises LiveGroupUnfitError: when the change is not by whole groups, or its columns are not the declared ones
+    :raises DeltaFileUnreadableError: when the table has no single rows stream there
+    """
+    set_name, cut = asked
+    rows = [held for width, held in streams if width is None]
+    clears = {width: held for width, held in streams if width is not None}
+    if len(rows) != 1:
+        raise DeltaFileUnreadableError(
+            f"file set {set_name}/{cut} {name}: {len(rows)} rows streams of {rule.name!r}, which no writer writes"
+        )
+    written = rows[0]
+    first = rule.key[:1]
+    whole = set(clears) == {1} and len(rows_named(written, clears[1], first)) == written.num_rows
+    if not whole:
+        raise LiveGroupUnfitError(
+            set_name, cut, rule.name, f"{name} changed it other than by whole groups (cleared widths {sorted(clears)})"
+        )
+    if _columns_digest(written.schema) != rule.columns_digest:
+        raise LiveGroupUnfitError(set_name, cut, rule.name, f"{name} was written under another definition")
+    kept = written.filter(pc.invert(_deleted(written))).drop_columns([DELETED_COLUMN])
+    groups = clears[1].column(0).combine_chunks().cast(rule.full_schema.field(first[0]).type)
+    return groups, _ordered(kept.cast(rule.full_schema), rule)
 
 
 def remove_cut(root: Path, set_name: str, cut: str) -> CutRemoval:
