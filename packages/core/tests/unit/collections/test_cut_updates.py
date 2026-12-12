@@ -83,7 +83,7 @@ from threetears.nats.kv import KvBucketLike
 
 from threetears.core.collections.shared_copy import KeyedRefusal, ruled_schema
 from threetears.core.collections import cut_updates as _cut_updates
-from threetears.core.collections.delta_list import RecordedPosition
+from threetears.core.collections.delta_list import RecordedPosition, delta_list_position
 from threetears.core.collections.cut_updates import (
     SET_POSITION_PREFIX,
     CannotAdvanceKind,
@@ -2491,6 +2491,43 @@ async def test_a_set_position_that_outlived_its_files_is_replaced_by_the_first_f
     assert moved_on is not None
     again = await _settle(pool, lists, volume, copy, positions, _SET_CUTS, files_gone=True)
     assert not again.created and await _stored(positions) == moved_on
+
+
+async def test_a_files_gone_settle_places_a_kept_token_again_in_the_list_never_keeping_its_old_place(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Holds "A position that outlived its files" for a key past the first files (dev 2026-12-12: a reset began the
+    lists again and a set's pass wrote back a place of the old list, 699672@4 where the new list holds 699675 at 3).
+    The key's token on the results table is past the cuts' first files, its place one the list cannot have. Flips if
+    the marked settle keeps the key whole (its wrong place with it: every later pass of the set failed on it), lowers
+    the token, places it anywhere but where the list places it, does not say so once, or if the next change is not
+    then read and written by its keys."""
+    await _set_up(volume, night_parts)
+    moved_on = volume.commit(RESULTS_TABLE, results_delta([("S07", _S07_GEO)]))
+    await _hold_at(positions, {**volume.start, RESULTS_TABLE: f"{moved_on}@999"})
+    with caplog.at_level(logging.INFO, logger=_cut_updates.__name__):
+        await _settle(pool, lists, volume, copy, positions, _SET_CUTS, files_gone=True)
+    stored = await _stored(positions)
+    assert stored is not None
+    kept = RecordedPosition.parse(stored[RESULTS_TABLE])
+    assert kept.token == moved_on, "the key's token past the first files was lowered"
+    placed = await delta_list_position(volume.log, volume.root, RESULTS_TABLE, moved_on, workers=lists)
+    assert placed.position is not None and kept.place == placed.position.position, (
+        f"the kept token's place is not the list's: {stored[RESULTS_TABLE]}"
+    )
+    said = [r for r in caplog.records if "placed the set's tokens again" in r.getMessage()]
+    assert len(said) == 1, "the kept token's new place was not said once"
+
+    volume.commit(RESULTS_TABLE, results_delta([("VA", _MOVED_GEO[0])]))
+    done = await _set_pass(pool, lists, volume, copy, positions, "pod-a", _SET_CUTS)
+    assert not done.rederived and done.named == ("VA",)
+    assert _deltas(volume, "VA") == [[("VA", _MOVED_GEO[0])]]
 
 
 async def test_a_set_pass_after_the_fulls_reads_only_the_named_cuts_listings_and_runs_no_placing_job(

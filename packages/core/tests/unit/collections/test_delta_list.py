@@ -310,6 +310,48 @@ async def test_a_range_the_list_cannot_give_is_a_typed_reason_and_a_wrong_positi
     assert [r.token for r in past.span.records] == [later[2]]
 
 
+def _begun_again(root: Path) -> None:
+    """a reset emptied the volume: the table's list is gone, and the writer begins it again."""
+    for path in sorted((root / _T / "records" / _INC).iterdir()):
+        path.unlink()
+
+
+async def test_a_place_of_a_list_begun_again_is_refused_at_the_first_read_while_the_list_is_shorter_than_it(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Holds a reader's place against a list begun again under it (dev 2026-12-12: a reset began the lists again, the
+    set's position 699672@4 was kept in NATS, and while the new list was shorter than 4 the read numbered the log's
+    records on from 4 and the set wrote that back; it failed only once the list grew to 4, for ever). Flips if a read
+    from a place the list cannot have answers anything but ``DeltaListMismatchError`` before the list reaches the place:
+    an entry at or below the place past the reader's token; the writer's reach at or past the token with a place below
+    the reader's; or a list that starts at or after the reader's token while the reader holds a place past 0."""
+    log = _Log()
+    tokens = [log.commit(_T, f"{_T}/v1-a{n}.arrow") for n in range(1, 6)]
+    _write(tmp_path, _listed(log))
+    stale = DeltaListPosition(tokens[3], 4)  # right in the old list: tokens[3] is its fourth record
+    assert (await _at(log, tmp_path, workers, stale, tokens[4])).reached == DeltaListPosition(tokens[4], 5)
+
+    # begun again after tokens[1] (the log's front then): tokens[2] is place 1, tokens[3] place 2
+    _begun_again(tmp_path)
+    _write(tmp_path, [delta_list_entry(1, log.records[3]), delta_list_entry(2, log.records[4])], starts_after=tokens[1])
+    _reach(tmp_path, tokens[4], 2)  # the writer vouches every record through tokens[4]: none is at place 4
+    with pytest.raises(DeltaListMismatchError, match="reach"):
+        await _at(log, tmp_path, workers, stale, tokens[4])
+
+    # no reach yet, and the list's third entry, at or below the reader's place, is past its token
+    _begun_again(tmp_path)
+    entries = [delta_list_entry(k, log.records[seq]) for k, seq in ((1, 3), (2, 4), (3, 5))]
+    _write(tmp_path, entries, starts_after=tokens[1])
+    with pytest.raises(DeltaListMismatchError, match="past the reader's"):
+        await _at(log, tmp_path, workers, stale, tokens[4])
+
+    # begun again after the reader's token: no place past 0 can be the reader's
+    _begun_again(tmp_path)
+    _write(tmp_path, [], starts_after=tokens[3])
+    with pytest.raises(DeltaListMismatchError, match="where the list starts"):
+        await _at(log, tmp_path, workers, stale, tokens[4])
+
+
 # --- the list alone, to where it vouches (an aged-out copy's catch-up, owner's ruling 2026-12-04) --------------------
 
 
