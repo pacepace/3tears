@@ -34,6 +34,10 @@ and filed by cut and width in the worker (:attr:`MovedTable.clears`): a prefix n
 naming a located value under the scope the range's own keys give it, one naming none under :data:`EVERY_CUT`. Each
 group's prefixes are written beside the keys in the job's result, so the writer is lent them as Arrow where they are.
 
+**A source every cut reads** (:attr:`MovedSource.every_cut`): its keys and prefixes are all filed under
+:data:`EVERY_CUT`, whatever their scope, so its change names every cut but the shared one and each takes the same
+moved keys, as a slice of one table (:func:`keys_of_cut`); the cut list read is the one row :data:`EVERY_CUT`.
+
 **A reason that is passing is a wait, never unknown** (:data:`PASSING_REASONS`). The range stops at the last position
 the list holds, exactly as at an unconfirmed record: the keys before it are taken, the cut advances that far, and the
 next pass reads on from there (:attr:`MovedTable.stopped_why`). A cut that cannot yet be placed in the list for such a
@@ -137,7 +141,8 @@ EVERY_SCOPE_CUT: Final = "_every_scope"
 #: cut take it, never the shared cut, which holds no row of a table filed by scope (:func:`clears_of_cut`). Not :data:`EVERY_SCOPE_CUT`: a delete marker of unknown scope names one
 #: row that was some scope's, but a prefix the change cleared removed every row under it from the copy whatever its
 #: scope, the unscoped rows (the unscoped cut's own value or no scope) among them, so a unscoped cut left without it would keep rows the
-#: copy no longer holds. A cut holding no row under it is left as it was by it
+#: copy no longer holds. A cut holding no row under it is left as it was by it. Every key and prefix of a source filed
+#: under every cut (:attr:`MovedSource.every_cut`) is filed here too, and taken by the same cuts (:func:`keys_of_cut`)
 EVERY_CUT: Final = "_every_cut"
 #: the column of a moved-keys table naming the cut each key is filed under
 CUT_COLUMN: Final = "_cut"
@@ -379,6 +384,19 @@ class MovedSource:
     :ivar locator: for a table keyed without its scope, the key column naming one scope (a locator value: the copy's
         ``PartRule.locator``); a cleared prefix naming it is filed under that
         scope's cut when the range's own keys say the scope (:func:`_prefix_cuts`). None for every other table
+    :ivar every_cut: a table whose rows every cut's derived data reads, whatever scope they are held under: every key
+        and every cleared prefix of it is filed under :data:`EVERY_CUT`, so a change to it names every cut but the
+        shared one (``cut_updates._named``), each taking the table's real moved keys (:func:`keys_of_cut`), and a cut
+        keeps the copy's rows of it whatever their scope (``moved_rows``). False (the default) files by scope as
+        always. Never with :attr:`shared` (a shared table's keys go to the shared cut alone)
+    :raises ValueError: when :attr:`every_cut` and :attr:`shared` are both set
+
+    WHY :attr:`every_cut` (reports, 2026-12-11, the owner's ruling): County Comparison's four national tables are held
+    under one scope (``US``) and feed a per-state derived table; a change to one of them must reach every state cut's
+    next version. Filed by scope, an upsert under ``US`` named the ``US`` cut alone, and only a delete of no scope
+    (:data:`EVERY_SCOPE_CUT`) or a prefix of no scope (:data:`EVERY_CUT`) named the others. :data:`EVERY_CUT`, not
+    :data:`EVERY_SCOPE_CUT`: the latter is not the unscoped cut's, and the unscoped cut (``US``) is where such a
+    table's rows were filed before the flag, so it keeps them.
     """
 
     table: str
@@ -388,6 +406,17 @@ class MovedSource:
     locator: str | None = None
     cuts: CutRule = CutRule()
     """how its keys are filed under cuts"""
+    every_cut: bool = False
+
+    def __post_init__(self) -> None:
+        """refuse a source both shared and filed under every cut: the two file its keys apart.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when :attr:`every_cut` and :attr:`shared` are both set
+        """
+        if self.every_cut and self.shared:
+            raise ValueError(f"{self.table}: a source is shared or filed under every cut, not both")
 
 
 @dataclass(frozen=True, slots=True)
@@ -582,8 +611,8 @@ class MovedTable:
 
     def names_of_cut(self, cut: str, *, every: bool = False) -> tuple[str, ...]:
         """the tables of :attr:`MovedKeys.segment` holding the keys a cut takes (:attr:`cut_names`), as
-        :func:`keys_of_cut` takes them: the cut's own and, for a scope's cut, :data:`EVERY_SCOPE_CUT`'s; every one for
-        a cut taking every key. Arrow compute over :attr:`cut_counts` (a row a cut), never a key.
+        :func:`keys_of_cut` takes them: the cut's own, for a scope's cut :data:`EVERY_SCOPE_CUT`'s, and for every cut
+        but the shared one :data:`EVERY_CUT`'s; every one for a cut taking every key. Arrow compute over :attr:`cut_counts` (a row a cut), never a key.
 
         :param cut: a scope's value, or the source's unscoped or shared cut (:class:`CutRule`)
         :ptype cut: str
@@ -636,7 +665,8 @@ class MovedTable:
 def keys_of_cut(rows: pa.Table, counts: pa.Table, cut: str, rule: CutRule) -> pa.Table:
     """the moved keys a cut takes (``rows`` as :attr:`MovedTable.rows` holds them, sorted by cut, and their
     :attr:`MovedTable.cut_counts`): those filed under it and, for a scope's cut, those filed under
-    :data:`EVERY_SCOPE_CUT` (a delete marker that named no scope); the unscoped and shared cuts take their own alone.
+    :data:`EVERY_SCOPE_CUT` (a delete marker that named no scope); for every cut but the shared one, those filed under
+    :data:`EVERY_CUT` (a source filed under every cut, :attr:`MovedSource.every_cut`); the shared cut takes its own alone.
     Zero-copy slices of the moved keys: the work is over ``counts`` (a row a cut, at most the scopes, the unscoped and
     shared cuts and :data:`EVERY_SCOPE_CUT`), never a row of the keys, so it may run where the caller is.
 
@@ -661,11 +691,14 @@ def keys_of_cut(rows: pa.Table, counts: pa.Table, cut: str, rule: CutRule) -> pa
 
 def _cuts_taken(counts: pa.Table, cut: str, rule: CutRule) -> npt.NDArray[np.int64]:
     """the places among a table's cut counts (:attr:`MovedTable.cut_counts`) of the cuts whose keys ``cut`` takes: its
-    own and, for a scope's cut, :data:`EVERY_SCOPE_CUT`'s. Arrow compute over the counts, a row a cut."""
+    own; for a scope's cut, :data:`EVERY_SCOPE_CUT`'s; for every cut but the shared one, :data:`EVERY_CUT`'s (only a
+    source filed under every cut files keys there). Arrow compute over the counts, a row a cut."""
     filed = counts.column(CUT_COLUMN)
     mine = pc.equal(filed, pa.scalar(cut, pa.string()))
     if cut not in (rule.unscoped, rule.shared):
         mine = pc.or_(mine, pc.equal(filed, pa.scalar(EVERY_SCOPE_CUT, pa.string())))
+    if cut != rule.shared:
+        mine = pc.or_(mine, pc.equal(filed, pa.scalar(EVERY_CUT, pa.string())))
     return np.flatnonzero(np.asarray(mine.to_numpy(zero_copy_only=False), dtype=bool)).astype(np.int64)
 
 
@@ -699,7 +732,8 @@ def clears_of_cut(clears: pa.Table, cut: str, rule: CutRule, *, every: bool = Fa
 
 def _prefix_cuts(prefixes: pa.Table, source: MovedSource, keys: pa.Table | None) -> tuple[pa.Array, pa.Array]:
     """the cut each cleared prefix is filed under, as :func:`_with_cuts` files a key: a shared table's under
-    the shared cut; a table of no scope's under the unscoped cut; a prefix naming the scope under that scope
+    the shared cut; a source every cut reads' under :data:`EVERY_CUT` (:attr:`MovedSource.every_cut`); a table of no
+    scope's under the unscoped cut; a prefix naming the scope under that scope
     (the unscoped cut's own value is the unscoped cut); for a table keyed without its scope, one its writer cleared in
     a scope under that scope (the file's word, ``arrow_keys.PREFIX_SCOPE``: :func:`_cleared_in`); one naming a locator
     value (:attr:`MovedSource.locator`) and no scope under the locator value's
@@ -716,8 +750,11 @@ def _prefix_cuts(prefixes: pa.Table, source: MovedSource, keys: pa.Table | None)
     """
     count = prefixes.num_rows
     nowhere = pa.repeat(pa.scalar(False, pa.bool_()), count)
-    if source.shared:
-        return pa.repeat(pa.scalar(source.cuts.shared, pa.string()), count), nowhere
+    if source.shared or source.every_cut:
+        # a shared table's clears go to the shared cut; a source every cut reads files its clears where its keys go,
+        # every cut but the shared one (:attr:`MovedSource.every_cut`)
+        whole = source.cuts.shared if source.shared else EVERY_CUT
+        return pa.repeat(pa.scalar(whole, pa.string()), count), nowhere
     if source.scope_column is None:
         return pa.repeat(pa.scalar(source.cuts.unscoped, pa.string()), count), nowhere
     # a scope named the unscoped cut's own value is the unscoped cut's by its name (the unscoped cut); a table keyed
@@ -1163,10 +1200,13 @@ def _with_unknown(read: DeltaKeyRows) -> pa.Table:
 def _with_cuts(rows: pa.Table, source: MovedSource) -> pa.Table:
     """each moved key's cut, as a column: a shared table's every key under the shared cut; a row with no scope or
     one held under the unscoped cut's own value under the unscoped cut, except a delete marker whose scope the file does not hold
-    (3tears' ``state_unknown``, :data:`_SCOPE_UNKNOWN`) under :data:`EVERY_SCOPE_CUT`; every other under its scope.
-    Arrow compute, no row visited."""
+    (3tears' ``state_unknown``, :data:`_SCOPE_UNKNOWN`) under :data:`EVERY_SCOPE_CUT`; every other under its scope. A
+    source filed under every cut (:attr:`MovedSource.every_cut`): every key under :data:`EVERY_CUT`, upserts and
+    deletes alike. Arrow compute, no row visited."""
     if source.shared:
         cut = pa.repeat(pa.scalar(source.cuts.shared, pa.string()), rows.num_rows)
+    elif source.every_cut:
+        cut = pa.repeat(pa.scalar(EVERY_CUT, pa.string()), rows.num_rows)
     elif source.scope_column is None:
         cut = pa.repeat(pa.scalar(source.cuts.unscoped, pa.string()), rows.num_rows)
     else:

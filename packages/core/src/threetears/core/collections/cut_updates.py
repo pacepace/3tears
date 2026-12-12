@@ -61,7 +61,8 @@ position for the set, meaning "every cut is at least this far", in a NATS key ch
 (:func:`set_position_key`). It reads the set's position by key (one KV read), reads the new changes' keys ONCE for the
 set from there (one ``moved_keys`` read, its costs :attr:`SetUpdate.read_costs`), names the cuts those keys and
 cleared prefixes are filed under through the sources' ``CutRule`` (a delete of no scope every scope cut, a prefix of no
-scope every cut but the shared one), and claims and writes those cuts alone, each under its lease as above. A cut the
+scope every cut but the shared one, and so any change to a source every cut reads, ``MovedSource.every_cut``), and
+claims and writes those cuts alone, each under its lease as above. A cut the
 changes did not name is not claimed, its listing not read: nothing of the range is its, so it holds nothing back.
 
 *Each named cut's version is the caller's* (``update_set(choices=)``): the :class:`VersionChoice` a caller gives
@@ -838,7 +839,9 @@ class VersionChoice:
     cut's full, once, on the move that carries it.
 
     :ivar version: the version's number; None for the listing's next (the default). The writer refuses a number at or
-        below the listing's
+        below the listing's (``VersionOvertakenError``, the pass's ``FailedBy.WRITER_REFUSAL``). A change to a source
+        every cut reads (``MovedSource.every_cut``) names cuts none of whose own scopes moved: a caller numbering a
+        cut by its own scopes' epochs must count that source's in too, or such a cut is offered the number it lists
     :ivar data_time: the version's time from its upserts as the writer is lent them (``table -> SegmentRows``), asked
         once the rows are read and before the write; None for the pass's :attr:`UpdatePass.data_time`
     :ivar whole_on_reset: a range that reset a table (its file clears the empty prefix) writes nothing and answers
@@ -1990,8 +1993,9 @@ async def check_full(
 
 def _named(moved: MovedKeys, specs: Mapping[str, FileSetSpec], rule: CutRule, every: bool) -> tuple[str, ...]:
     """the set's cuts the read's keys and cleared prefixes are filed under, in the set's order: a key's own cut, every
-    scope cut for a delete of no scope (``EVERY_SCOPE_CUT``), every cut but the shared one for a prefix of no scope
-    (``EVERY_CUT``); every cut for a set cut whole. Read off each table's cut counts and filed clears (a row a cut,
+    scope cut for a delete of no scope (``EVERY_SCOPE_CUT``), every cut but the shared one for a prefix of no scope or
+    any key or prefix of a source every cut reads (``EVERY_CUT``, ``MovedSource.every_cut``); every cut for a set cut
+    whole. Read off each table's cut counts and filed clears (a row a cut,
     never a key). A table whose keys are unknown names none: its position stays where it was."""
     names: set[str] = set()
     for table in moved.tables.values():

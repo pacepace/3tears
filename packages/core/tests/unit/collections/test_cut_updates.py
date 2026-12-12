@@ -36,6 +36,7 @@ import pyarrow.ipc as pa_ipc
 import pytest
 from prometheus_client import REGISTRY
 from threetears.core.collections.cut_claims import (
+    AdvanceNotListedError,
     CutClaims,
     CutKey,
     CutOutcome,
@@ -3737,3 +3738,67 @@ async def test_a_cut_whose_listing_records_another_key_reads_no_key_when_the_cop
     with copy.store.lease(at.copy.version):
         same = await write_cut_update(_at(pool, lists, volume, copy), writer, old, standing)
     assert same.wrote is Wrote.WRITTEN, same.wrote
+
+
+# -- a source every cut reads (``MovedSource.every_cut``) ---------------------------------------------------------------
+
+
+async def test_a_change_to_a_source_every_cut_reads_writes_every_cut_at_a_fresh_number_or_is_refused_at_a_listed_one(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+) -> None:
+    """Flips if a change to a source every cut reads is written to its own scope's cut alone, if a cut with its own
+    change beside it loses either or takes one twice, if the set's one read is read again per cut, or if the version
+    rule differs from any other change's: an upsert under ``US`` to the flagged results table and a VA change of the
+    unflagged newest-rows table, one pass over VA, S07 and ``US``. All three are named; VA's file holds the ``US`` row
+    once and its own row, ``US``'s and S07's the ``US`` row alone. A cut given no number is written at its listing's
+    next (1, after the full's 0); S07 offered the number it lists (0, as a caller numbering a cut by its own scopes'
+    epochs alone would, none of S07's having moved) fails, nothing of it written: the flag names a cut, the caller's
+    number must still be past the cut's listing."""
+    cuts = ("VA", "S07", UNSCOPED)
+    await _set_up(volume, night_parts, cuts)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([(UNSCOPED, 3)]))
+    volume.commit(LSF_TABLE, lsf_delta([("VA", 2, "VA-S")]))
+    sources = tuple(replace(source, every_cut=source.table == RESULTS_TABLE) for source in SOURCES.values())
+    at = replace(_at(pool, lists, volume, copy), sources=sources)
+
+    async def choices(cut: CutKey, live: Mapping[str, Any]) -> VersionChoice:
+        return VersionChoice(version=int(live["version"])) if cut.cut == "S07" else VersionChoice()
+
+    with copy.store.lease(at.copy.version):
+        done = await update_set(
+            cast(KvBucketLike, positions),
+            volume.lease("pod-a"),
+            volume.writer(),
+            at,
+            [_spec(cut) for cut in cuts],
+            concurrency=2,
+            position_prefix=SET_POSITION_PREFIX,
+            choices=choices,
+            failed_prefix=FAILED_CUT_PREFIX,
+        )
+    assert done.named == cuts, "a change to a source every cut reads named its own scope's cut alone"
+    assert done.read_costs.delta_files_read == 2, "the set's one read is the two commits' files"
+    by_cut = _by_cut(done)
+    national = [(UNSCOPED, 3)]
+    for cut in ("VA", UNSCOPED):
+        update = by_cut[cut]
+        assert update.outcome.outcome is Outcome.ADVANCED and update.write is not None, cut
+        assert update.write.costs.delta_files_read == 0, f"{cut} read the changes again"
+        assert int(_written(update).live["version"]) == 1, cut
+        assert _deltas(volume, cut) == [national], cut
+    (va_file,) = _files(volume, "VA", "d")
+    lsf = _tables_in(va_file)[LSF_TABLE]
+    assert list(zip(lsf[SCOPE_COLUMN].to_pylist(), lsf["item_key"].to_pylist(), strict=True)) == [("VA", "VA-S")]
+    s07 = by_cut["S07"]
+    # the writer answers the number's record as it stands (the full's), not this change: the claim finds the listing
+    # short of the advance's positions and fails it, nothing of the change written (a number below the listing's is
+    # refused outright, ``VersionOvertakenError``: test_a_cut_whose_version_the_writer_refuses_...)
+    assert s07.outcome.outcome is Outcome.FAILED and isinstance(s07.error, AdvanceNotListedError), s07.error
+    assert _files(volume, "S07", "d") == [], "the refused version was written"
+    assert not done.advanced, "a refused cut holds the set where it was"

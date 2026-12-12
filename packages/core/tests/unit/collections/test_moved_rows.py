@@ -14,6 +14,7 @@ moved keys' result (0 bytes handed) and the cut's trim its step.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -711,3 +712,59 @@ async def test_the_moved_keys_result_is_lent_never_closed_and_one_closed_too_soo
     with copy.store.lease(at.version), pytest.raises(ValueError, match="is closed"):
         await moved_rows(measured, moved, _spec("VA"), at)
     assert measured.jobs == (), "a job ran with its lender closed"
+
+
+# -- a source every cut reads (``MovedSource.every_cut``) ---------------------------------------------------------------
+
+
+async def _keys_read_as(pool: SharedArrowPool, moves: _Moves, flagged: frozenset[str]) -> MovedKeys:
+    """the moves read with the ``flagged`` tables declared as sources every cut reads."""
+    moves.log.fold(moves.root)
+    head = moves.log.head()
+    sources = [replace(source, every_cut=table in flagged) for table, source in SOURCES.items()]
+    return await moved_keys(
+        pool,
+        moves.log,
+        sources,
+        moves.start,
+        dict.fromkeys(SOURCES, head),
+        moves.root,
+        list_workers=moves.lists,
+        asks=NamedAsks(),
+    )
+
+
+async def test_a_source_every_cut_reads_gives_each_cut_the_copys_rows_whatever_their_scope(
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
+) -> None:
+    """Flips if a cut taking a source every cut reads trims its rows by scope (a ``US`` or IL row asked by VA's cut
+    would be written there as a delete, and VA's derived data would lose it), reads more than the moved keys' own
+    parts, or the copy's word stops deciding upsert or delete: an upsert under ``US`` and a key the copy does not hold
+    (results, keyed with its scope), and an upsert of IL's on the locator-keyed table, both flagged. VA's cut and the
+    unscoped cut each take the ``US`` row and the IL row as upserts and the absent key as a delete, reading the ``US``
+    and IL parts alone; the shared cut reads nothing. Unflagged, VA's cut reads none of them."""
+    moves.commit(RESULTS_TABLE, results_delta([(UNSCOPED, 3), (UNSCOPED, 1_000_000_009)]))
+    moves.commit(RACES_TABLE, races_delta([("IL-G", "IL")]))
+    moved = await _keys_read_as(pool, moves, frozenset({RESULTS_TABLE, RACES_TABLE}))
+    plain = await _keys_read_as(pool, moves, frozenset())
+    virginia = await _rows(pool, moved, "VA", copy)
+    unscoped = await _rows(pool, moved, UNSCOPED, copy)
+    shared = await _rows(pool, moved, SHARED, copy)
+    alone = await _rows(pool, plain, "VA", copy)
+    try:
+        for cut, rows in (("VA", virginia), (UNSCOPED, unscoped)):
+            results = rows.tables[RESULTS_TABLE]
+            assert results.counts.keys_asked == 2 and results.counts.parts_mapped == 1, cut
+            assert results.upserts is not None and results.deletes is not None, cut
+            assert results.upserts.rows[SCOPE_COLUMN].to_pylist() == [UNSCOPED], cut
+            assert results.upserts.rows["geo_id"].to_pylist() == [3], cut
+            assert results.deletes.rows["geo_id"].to_pylist() == [1_000_000_009], cut
+            races = rows.tables[RACES_TABLE]
+            assert races.counts.keys_asked == 1 and races.deletes is None, cut
+            assert races.upserts is not None and races.upserts.rows["item_key"].to_pylist() == ["IL-G"], cut
+            assert races.upserts.rows[SCOPE_COLUMN].to_pylist() == ["IL"], cut
+        assert shared.tables[RESULTS_TABLE].counts.keys_asked == 0
+        assert shared.tables[RACES_TABLE].counts.keys_asked == 0
+        assert alone.tables[RESULTS_TABLE].counts.keys_asked == 0 and alone.tables[RACES_TABLE].counts.keys_asked == 0
+    finally:
+        _close(virginia, unscoped, shared, alone, moved, plain)
