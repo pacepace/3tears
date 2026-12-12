@@ -35,7 +35,10 @@ def recorded_cut(stored: ClaimEvidence, recut: ClaimEvidence) -> ClaimCut:
         units numbered 0..n-1 with no gap).
     :return: The cut to record on the result.
     :raises ValueError: The re-cut added, dropped or reordered a segment, changed a segment's text (each named), or
-        changed the documents or the session record: the host's defect.
+        changed the documents or the session record: the host's defect. A document's text map
+        (``EvidenceDocument.source``) is no part of the comparison: it is provenance, a re-cut that differs from the
+        stored evidence in its maps alone changes no document, and the trace keeps the map it stores, since a cut
+        stores no documents.
     """
     if len(recut.segments) != len(stored.segments):
         raise ValueError(
@@ -50,7 +53,7 @@ def recorded_cut(stored: ClaimEvidence, recut: ClaimEvidence) -> ClaimCut:
             f"the host's re-cut into {recut.segmentation!r} changed the text of segment(s) {moved}: a re-cut moves "
             "units and tags, never the segments the grade's claims sit in"
         )
-    if (recut.documents, recut.session) != (stored.documents, stored.session):
+    if (recut.without_maps().documents, recut.session) != (stored.without_maps().documents, stored.session):
         raise ValueError(
             f"the host's re-cut into {recut.segmentation!r} changed the cell's documents or session record: a re-cut "
             "moves units and tags alone"
@@ -88,9 +91,13 @@ def counted_evidence(cut: ClaimCut | None, evidence: ClaimEvidence) -> ClaimEvid
             f"holds {len(evidence.segments)}"
         )
     # Validated whole, as evidence: the units a cut places are held to 0..n-1 with no gap, as a kind's are.
+    # The documents are handed over as the instances the stored read gave, never dumped and read again: read again
+    # outside that read, a value only a newer minor knows (a text map's decoder) would be refused, and a field it kept
+    # would be lost.
     return ClaimEvidence.model_validate(
         {
-            **evidence.model_dump(mode="python"),
+            **evidence.model_dump(mode="python", exclude={"documents"}),
+            "documents": evidence.documents,
             "segmentation": cut.segmentation,
             "segments": [
                 {**segment.model_dump(mode="python"), "unit": placed.unit, "tags": dict(placed.tags)}

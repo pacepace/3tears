@@ -55,7 +55,10 @@ from threetears.evals.kernel.provider import withhold_failure_detail
 from threetears.evals.kernel.usage_capture import ExternalRateTable
 from threetears.evals.run.budget import BudgetStoppedError, EvalRunCostCap
 from threetears.evals.run.judge_service import JudgeService
+from threetears.evals.run import runner as runner_module
 from threetears.evals.run.runner import RunnerOptions, execute_run, run_one_result
+from threetears.evals.kernel.claims import grading as grading_module
+from threetears.evals.schema import models as models_module
 from threetears.evals.kernel.claims.readings import claim_tally
 from threetears.evals.kernel.errors import ValidationFailedError
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
@@ -67,7 +70,7 @@ from threetears.evals.run.runner import StoredCell, StoredCells, judge_witnessed
 from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_cell, stamp_witnessed_judge
 from threetears.evals.schema.completion import BoundCompletionClient, CompletionClient, CompletionProtocolDefect
 from threetears.evals.schema.job_lease import JobLease
-from threetears.evals.schema import Segment, WebPage, WebSearchResult
+from threetears.evals.schema import TEXT_MAP_PIECES, Segment, TextMap, TextMapPiece, WebPage, WebSearchResult
 from threetears.evals.schema.models import (
     CLAIM_TRACE_BYTES,
     ClaimCall,
@@ -1641,6 +1644,94 @@ async def test_web_windows_that_would_outgrow_the_trace_are_the_web_steps_loss_a
     assert (doubted.web, doubted.verdict, doubted.graded_against) == ("lost", "unverifiable", None)
     assert (supported.verdict, supported.graded_against) == ("supported", "case"), "case evidence's verdict stands"
     assert claim_payload_bytes(evidence, trace.claim_grades) <= CLAIM_TRACE_BYTES
+
+
+#: A page the candidate read, its text as long as a map's cap allows pieces, and its host's map of it, a literal per
+#: character: the heaviest map a host may send for it, about 600 KB, and no part of what any step shows.
+_READ_TEXT = "Shelf. " * (TEXT_MAP_PIECES // 7)
+_READ = EvidenceDocument(id="read-page", provenance="run", title="A page it read", text=_READ_TEXT)
+_READ_MAPPED = _READ.model_copy(
+    update={
+        "source": TextMap(
+            document="doc_" + "e" * 64,
+            pieces=tuple(
+                TextMapPiece(at=(place, place + 1), literal=_READ_TEXT[place]) for place in range(len(_READ_TEXT))
+            ),
+        )
+    }
+)
+
+
+def _near_the_cap(document: EvidenceDocument) -> ClaimEvidence:
+    """``_filled``'s evidence beside ``document``: about 100,000 bytes short of the trace's cap without its map."""
+    filler = Segment(text="Shelf mark. " * ((CLAIM_TRACE_BYTES - 100_000 - len(_READ_TEXT)) // 12), unit=3)
+    return ClaimEvidence(segmentation="sentences-v1", segments=(*_SEGMENTS, filler), documents=(_BINDING, document))
+
+
+async def test_a_map_yields_at_the_trace_cap_so_a_near_cap_cell_grades_as_it_does_without_one() -> None:
+    """Without its map the evidence fits the trace; with it, the evidence alone would not. The cell is graded as the
+    same cell with no map (the evidence-alone check and the web checks kept both read without maps), and the trace
+    stores it with its maps dropped, the drop recorded on the evidence and the tally and read by nothing else."""
+    template = _template(_criterion(web=_WIDE))
+    plain, mapped = _near_the_cap(_READ), _near_the_cap(_READ_MAPPED)
+    assert claim_payload_bytes(mapped, {}, maps=True) > CLAIM_TRACE_BYTES >= claim_payload_bytes(mapped, {})
+
+    kept, kept_trace = await _cell(
+        _FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_LONG_PAGE,)), template=template, evidence=plain
+    )
+    result, trace = await _cell(
+        _FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_LONG_PAGE,)), template=template, evidence=mapped
+    )
+
+    assert trace.claim_grades == kept_trace.claim_grades, "graded as the cell with no map, web checks and all"
+    assert trace.claim_grades[_CRITERION].web_loss == "evidence_over_cap", "the web checks kept were cut alike"
+    assert result.claim_failures == kept.claim_failures == {}
+    assert result.claim_fingerprints == kept.claim_fingerprints and result.claim_cut == kept.claim_cut
+    assert result.claim_tallies == {
+        name: tally.model_copy(update={"maps_dropped": True}) for name, tally in kept.claim_tallies.items()
+    }
+    assert trace.claim_evidence == plain.model_copy(update={"maps_dropped": True}), "every map dropped, and said so"
+    assert kept_trace.claim_evidence == plain and not kept.claim_tallies[_CRITERION].maps_dropped
+
+
+async def test_a_map_that_fits_beside_the_grades_is_stored_as_sent() -> None:
+    evidence = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(_BINDING, _READ_MAPPED))
+
+    result, trace = await _cell(_FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_PAGE,)), evidence=evidence)
+
+    assert trace.claim_evidence == evidence
+    assert not trace.claim_evidence.maps_dropped and not result.claim_tallies[_CRITERION].maps_dropped
+
+
+@pytest.mark.parametrize("cap_at", ["its-map-free-payload", "its-decided-payload"])
+async def test_a_cell_at_exactly_the_trace_cap_grades_as_without_its_map_and_is_stored_with_it_dropped(
+    monkeypatch: pytest.MonkeyPatch, cap_at: str
+) -> None:
+    """Every decision reserves the bytes of a drop's record, so a cell whose maps are dropped is stored within the
+    cap it was decided at and graded as the same cell with no map. Run at the cap equal to the cell's payload without
+    that record, and at the cap equal to the payload a decision measures, record and all."""
+    plain = ClaimEvidence(segmentation="sentences-v1", segments=_SEGMENTS, documents=(_BINDING, _READ))
+    mapped = plain.model_copy(update={"documents": (_BINDING, _READ_MAPPED)})
+    _, reference = await _cell(_FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_PAGE,)), evidence=plain)
+    decided = claim_payload_bytes(plain, reference.claim_grades)
+    cap = decided if cap_at == "its-decided-payload" else decided - len(',"maps_dropped":true')
+    for module in (models_module, grading_module, runner_module):
+        monkeypatch.setattr(module, "CLAIM_TRACE_BYTES", cap)
+
+    kept, kept_trace = await _cell(_FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_PAGE,)), evidence=plain)
+    result, trace = await _cell(_FakeWebJudge(script=_MIXED), _FakeWebSearch(pages=(_PAGE,)), evidence=mapped)
+
+    assert trace.claim_grades == kept_trace.claim_grades, "graded as the cell with no map"
+    assert result.claim_failures == kept.claim_failures == {}
+    assert result.claim_tallies == {
+        name: tally.model_copy(update={"maps_dropped": True}) for name, tally in kept.claim_tallies.items()
+    }
+    assert trace.claim_evidence == plain.model_copy(update={"maps_dropped": True})
+    assert trace.stored_claims_bytes() <= cap
+    if cap_at == "its-decided-payload":
+        assert trace.claim_grades == reference.claim_grades, "nothing trimmed: the decided payload fits exactly"
+    else:
+        assert trace.claim_grades[_CRITERION].web_loss == "evidence_over_cap", "the reserved bytes trim it alike"
 
 
 # =============================================================================

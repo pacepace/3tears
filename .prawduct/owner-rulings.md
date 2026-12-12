@@ -479,3 +479,11 @@ from live-searched cells (`web_stored`, fingerprint marked `+stored-web`); (2) a
 today's definition keeps today's fingerprint and is taken by the next re-grade, its ground or web step included, except
 `evidence_over_cap`, a pending trace, `documents_undeclared` and `unresolved_over_ceiling`; (3) replaced grades count
 against `CLAIM_TRACE_BYTES`, refused before any spend when they would not fit, never trimmed.
+
+**2026-12-12 (text reference: merge).** After the boundary review's fixes (verify-resolutions clean at `31e0495be`,
+suite 68869 passed, statistics claims re-certified 223 of 223 over the text map), the owner said "yes" to merging
+`evals/text-reference` into `evals/main`.
+
+**2026-12-12 (text reference: .15 and tidy).** The owner said "yes to both": cut `.15` (the integration line plus
+`evals/main`, statistics claims re-certified, tagged, the SHA sent to Discodon), and remove the merged branches and
+worktrees (the git-tidy list plus the text-reference branches and their worktrees, all contained in `evals/main`).

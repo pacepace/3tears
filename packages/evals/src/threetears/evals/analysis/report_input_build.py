@@ -1248,6 +1248,7 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
         "web_unstored": by_arm(lambda held: held.n_web_unstored),
         "web_lost": by_arm(lambda held: held.n_web_lost),
         "web_replayed": by_arm(lambda held: held.n_web_replayed),
+        "maps_dropped": by_arm(lambda held: held.n_maps_dropped),
     }
 
 

@@ -90,6 +90,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "claims_web_unstored": "Some {name} claims had no stored web check to re-grade from",
     "claims_web_lost": "Some {name} web checks failed",
     "claims_web_replayed": "Some {name} web checks read a recording",
+    "claims_maps_dropped": "Some {name} cells were stored without their text maps, which did not fit",
 }
 
 #: A late criterion's ``{name}`` where its page holds more than one aspect, or another late criterion of its kind:

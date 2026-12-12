@@ -56,6 +56,7 @@ from threetears.evals.kernel.candidate_kind import (
 )
 from threetears.evals.kernel.cassettes import CellCassettes
 from threetears.evals.kernel.claims.readings import claim_judge_config_id, claim_readings
+from threetears.evals.kernel.claims import grading as grading_module
 from threetears.evals.kernel.claims.grading import (
     claim_payload_bytes,
     criterion_ceiling,
@@ -87,7 +88,7 @@ from threetears.evals.run.runner import (
     run_one_result,
 )
 from threetears.evals.run.witnessed import WitnessedJudging, record_witnessed_cell, stamp_witnessed_judge
-from threetears.evals.schema import Segment
+from threetears.evals.schema import Segment, TextMap, TextMapPiece
 from threetears.evals.schema.call_inputs import current_call_inputs
 from threetears.evals.schema.completion import (
     BoundCompletionClient,
@@ -2242,3 +2243,184 @@ async def test_a_segment_given_outer_whitespace_is_held_trimmed_and_its_digest_i
         hashlib.sha256(text.encode("utf-8")).hexdigest() for text in ("Welcome back to the reading room.", _SENTENCE)
     ), "each segment's digest is of its text as held, trimmed of its outer whitespace"
     assert hashlib.sha256(f"  {_SENTENCE}  ".encode()).hexdigest() not in grade.segment_sha256
+
+
+# --- the hosts' text maps: carried, kept and deciding nothing --------------------------------------------------------
+
+#: The shelf notes as a host that rendered them sends them: with its map, a literal per character.
+_NOTES_MAPPED = _NOTES.model_copy(
+    update={
+        "source": TextMap(
+            document="doc_" + "f" * 64,
+            pieces=tuple(
+                TextMapPiece(at=(place, place + 1), literal=_NOTES.text[place]) for place in range(len(_NOTES.text))
+            ),
+        )
+    }
+)
+
+_EVIDENCE_MAPPED = _EVIDENCE.model_copy(update={"documents": (_NOTES_MAPPED,)})
+
+
+def _mapped(host: EvalHost, result: Any, trace: Any) -> Any:
+    """``trace`` stored again with its documents' maps, as a host sending them would have stored it: no grade's evidence
+    digest moves, so every stored grade still grades it."""
+    assert trace.claim_evidence == _EVIDENCE
+    mapped = trace.model_copy(update={"claim_evidence": _EVIDENCE_MAPPED})
+    off_loop(host.storage.save_eval_result, result, mapped)
+    stored = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored is not None and stored.claim_evidence == _EVIDENCE_MAPPED
+    return stored
+
+
+async def test_a_cell_graded_with_and_without_a_map_has_the_same_grades_fingerprints_and_pooling() -> None:
+    plain, plain_trace = await _cell(_FakeClaimsJudge(), _template(), _FakeClaimsKind(_output()))
+    result, trace = await _cell(_FakeClaimsJudge(), _template(), _FakeClaimsKind(_output(evidence=_EVIDENCE_MAPPED)))
+
+    assert trace.claim_evidence == _EVIDENCE_MAPPED, "the trace keeps the map as sent"
+    assert trace.claim_grades == plain_trace.claim_grades, "every grade, its evidence digest and its calls"
+    assert result.claim_tallies == plain.claim_tallies and result.claim_failures == plain.claim_failures
+    assert result.claim_fingerprints == plain.claim_fingerprints, "the definition, the verifier's identity in it"
+    assert result.claim_cut == plain.claim_cut
+    assert claim_definitions([result]) == claim_definitions([plain]) and claim_cuts([result]) == claim_cuts([plain])
+    run = make_eval_run(scope_id="u", template_id="t", candidate_kind=_KIND, test_case_ids=["c"])
+    assert pass_hat_k_cell(run, None, cuts=claim_cuts([result]), claims=claim_definitions([result])) == (
+        pass_hat_k_cell(run, None, cuts=claim_cuts([plain]), claims=claim_definitions([plain]))
+    ), "the same pass^k cell: the two pool"
+
+
+async def test_a_regrade_under_todays_definition_keeps_the_stored_map() -> None:
+    host, earlier, earlier_trace, today = await _ground_lost_earlier(_FakeClaimsJudge())
+    _mapped(host, earlier, earlier_trace)
+
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    stored_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored_trace is not None and stored is not None
+    assert stored_trace.claim_evidence == _EVIDENCE_MAPPED, "byte for byte"
+    assert stored.claim_tallies[_CRITERION].criterion_fingerprint == today
+    assert not stored.claim_tallies[_CRITERION].maps_dropped
+
+
+async def test_a_rejudge_under_the_recorded_definition_keeps_the_stored_map() -> None:
+    template = _template(_ONE_REPAIR)
+    host, result, trace = await _stored_cell(_spends_its_truth_repairs(), template, _FakeClaimsJudge())
+    _mapped(host, result, trace)
+
+    rejudged = await rejudge_result(host, result.id, "u")
+
+    stored_trace = off_loop(host.storage.load_eval_trace, result.id, "u")
+    assert stored_trace is not None and _CRITERION in stored_trace.claim_grades
+    assert rejudged.claim_failures == {} and not rejudged.claim_tallies[_CRITERION].maps_dropped
+    assert stored_trace.claim_evidence == _EVIDENCE_MAPPED, "byte for byte"
+
+
+async def test_a_map_yields_at_the_regrade_room_check_and_is_dropped_where_the_trace_would_not_hold_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-grade's room is checked without the maps, so a map never costs a cell its re-grade; where the re-graded
+    trace would not also hold the maps, they are dropped and the drop recorded, and the grade is the same."""
+    host, earlier, earlier_trace, _ = await _ground_lost_earlier(_FakeClaimsJudge())
+    _mapped(host, earlier, earlier_trace)
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    kept_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    kept = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert kept_trace is not None and kept is not None and kept_trace.claim_evidence is not None
+    old = earlier_trace.claim_grades[_CRITERION]
+    room = claim_payload_bytes(_EVIDENCE_MAPPED, {_CRITERION: old}, {_CRITERION: [old]})
+    stored = claim_payload_bytes(kept_trace.claim_evidence, kept_trace.claim_grades, kept_trace.claim_grades_replaced)
+    assert claim_payload_bytes(_EVIDENCE_MAPPED, {_CRITERION: old}, {_CRITERION: [old]}, maps=True) > room + 1
+    assert (
+        claim_payload_bytes(
+            kept_trace.claim_evidence, kept_trace.claim_grades, kept_trace.claim_grades_replaced, maps=True
+        )
+        > stored + 1
+    )
+
+    host, earlier, earlier_trace, _ = await _ground_lost_earlier(_FakeClaimsJudge())
+    _mapped(host, earlier, earlier_trace)
+    # The room check's cap holds the re-grade without the maps and not with them; the trace's then does the same.
+    monkeypatch.setattr(rejudge_module, "CLAIM_TRACE_BYTES", room + 1)
+    monkeypatch.setattr(grading_module, "CLAIM_TRACE_BYTES", stored + 1)
+    await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    regraded_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    regraded = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert regraded_trace is not None and regraded is not None
+    assert regraded_trace.claim_grades == kept_trace.claim_grades, "graded again as the cell whose map fit"
+    assert regraded_trace.claim_grades_replaced == kept_trace.claim_grades_replaced
+    assert regraded_trace.claim_evidence == _EVIDENCE.model_copy(update={"maps_dropped": True})
+    assert regraded.claim_tallies == {
+        name: tally.model_copy(update={"maps_dropped": True}) for name, tally in kept.claim_tallies.items()
+    }
+
+
+async def _regraded_at(
+    monkeypatch: pytest.MonkeyPatch, cap: int | None, *, flagged: bool
+) -> tuple[str | None, Any, Any]:
+    """A completed cell, its ground step lost under an earlier definition and stored with its maps already dropped
+    (``flagged``) or never mapped, graded again under today's with every claims cap at ``cap`` (None: as shipped).
+
+    :return: The re-grade's refusal (None when it was not refused), the stored trace and the stored result.
+    """
+    host, earlier, earlier_trace, _ = await _ground_lost_earlier(_FakeClaimsJudge())
+    if flagged:
+        trace = earlier_trace.model_copy(update={"claim_evidence": _EVIDENCE.model_copy(update={"maps_dropped": True})})
+        tallies = {
+            name: tally.model_copy(update={"maps_dropped": True}) for name, tally in earlier.claim_tallies.items()
+        }
+        off_loop(host.storage.save_eval_result, earlier.model_copy(update={"claim_tallies": tallies}), trace)
+    if cap is not None:
+        for module in (models_module, grading_module, rejudge_module):
+            monkeypatch.setattr(module, "CLAIM_TRACE_BYTES", cap)
+    refused: str | None = None
+    try:
+        await regrade(host, earlier.id, "u", checks=False, apply=True, claims_definition="current")
+    except ValidationFailedError as refusal:
+        refused = str(refusal)
+    finally:
+        monkeypatch.undo()
+    return (
+        refused,
+        off_loop(host.storage.load_eval_trace, earlier.id, "u"),
+        off_loop(host.storage.load_eval_result, earlier.id, "u"),
+    )
+
+
+@pytest.mark.parametrize("cap_at", ["its-map-free-payload", "its-decided-payload"])
+async def test_a_regrade_of_a_trace_stored_with_its_maps_dropped_at_exactly_the_cap_ends_as_one_never_mapped(
+    monkeypatch: pytest.MonkeyPatch, cap_at: str
+) -> None:
+    """A trace stored with its maps dropped carries the record of the drop; every decision of its re-grade reserves
+    those bytes, so a re-grade at the cap equal to its payload without the record, or with it, ends exactly as the
+    re-grade of the same cell never mapped (refused before any call, or graded and stored), never refused after the
+    grade was paid for."""
+    _, reference, _ = await _regraded_at(monkeypatch, None, flagged=False)
+    assert reference is not None and reference.claim_evidence is not None
+    stored = claim_payload_bytes(reference.claim_evidence, reference.claim_grades, reference.claim_grades_replaced)
+    (old,) = reference.claim_grades_replaced[_CRITERION]
+    room = claim_payload_bytes(reference.claim_evidence, {_CRITERION: old}, {_CRITERION: [old]})
+    # The binding decision: the room check sizes the new grade as the old, the store holds it as it is.
+    decided = max(room, stored)
+    cap = decided if cap_at == "its-decided-payload" else decided - len(',"maps_dropped":true')
+
+    plain = await _regraded_at(monkeypatch, cap, flagged=False)
+    flagged = await _regraded_at(monkeypatch, cap, flagged=True)
+
+    (plain_refused, plain_trace, plain_result), (refused, trace, result) = plain, flagged
+    assert (refused is None) == (plain_refused is None)
+    if refused is not None and plain_refused is not None:
+        assert refused.split("''s ", 1)[1] == plain_refused.split("''s ", 1)[1], "refused alike, before any call"
+    else:
+        assert trace.claim_grades[_CRITERION] != old, "graded again, and stored"
+    assert (refused is None) == (cap_at == "its-decided-payload"), "the decided payload fits exactly; less refuses"
+    assert trace is not None and plain_trace is not None and result is not None and plain_result is not None
+    assert trace.claim_grades == plain_trace.claim_grades
+    assert trace.claim_grades_replaced == plain_trace.claim_grades_replaced
+    assert result.claim_failures == plain_result.claim_failures
+    assert result.claim_tallies == {
+        name: tally.model_copy(update={"maps_dropped": True}) for name, tally in plain_result.claim_tallies.items()
+    }
+    assert trace.claim_evidence is not None and trace.claim_evidence.maps_dropped
+    assert trace.stored_claims_bytes() <= cap

@@ -1215,6 +1215,41 @@ and `end` are code-point offsets into it. A record kept elsewhere that names a t
 spans in it joins a citation by code, given that same text: to join on a segment, hand the other side the trimmed
 text. A text extracted or decoded otherwise digests differently, and does not join.
 
+**Mapping a shown text onto its source.** A candidate is often shown a text that is not the document a source holds:
+a cut of a page, sentence excerpts joined by a marker, or a render of a raw JSON response. A host that cuts, excerpts
+or renders a document can send its map with it (`EvidenceDocument.source`, a `TextMap`), so a citation in the shown
+text can be followed to the source by code:
+
+```json
+{
+  "source": {
+    "document": "doc_<sha256 of the default source's exact UTF-8>",
+    "pieces": [
+      {"at": [0, 7], "literal": "Title: "},
+      {"at": [7, 21], "from": [11, 27], "decoder": "json_string@1"},
+      {"at": [21, 24], "rule": "excerpt@1", "text": " … "},
+      {"at": [24, 56], "from": [88, 120], "decoder": "identity@1", "document": "doc_<sha256 of a second page>"}
+    ]
+  }
+}
+```
+
+- A source document is named `doc_` and the SHA-256, in lowercase hex, of its exact UTF-8 text. For a UTF-8 response
+  body with no byte-order mark, kept as decoded, that is the search fetch record's `body_sha256`.
+- Each piece sits at `at`, code points `[start, end)` of the shown text, and the pieces cover it in order, from 0 to
+  its end. A piece is a span of a source (`from`, read through a `decoder`, in `document` where it is not the
+  default), a `literal` you wrote, or the `text` a `rule` of yours wrote (`<name>@<version>`, such as `excerpt@1`).
+- `identity@1` reads the source as it is, character for character. `json_string@1` reads a JSON string's content,
+  its escapes counted as written, so its `from` is at least as long as its `at`.
+- 3tears checks what it can without the sources when the document is built, and refuses a map that fails, naming the
+  piece. Whoever holds a source checks each span against it.
+
+The map decides nothing: no grade, fingerprint, digest or pooling key reads it, so a cell graded with one grades as
+it does without. It also yields at the byte caps: every cap is decided without the maps, reserving the few bytes a drop's record
+takes, and where the trace would
+not also hold them, the cell's maps are dropped before it is stored and the drop is recorded
+(`ClaimEvidence.maps_dropped`), which a report names in its method section.
+
 A claim is unresolved when the grader's reply could not place it: its ground answer is still malformed after its
 repairs (an id unknown or not shown for the claim, the claim missing or doubled), or the repair budget runs out before
 it is asked again. The grounded share counts it as not grounded, a lower bound; beside it, and ranking nothing,
