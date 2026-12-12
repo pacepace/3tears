@@ -1357,12 +1357,16 @@ class EpochWalk:
         :data:`threetears.core.collections.registry.BEHIND_REASONS`. The epoch log's own walk answers ``aged_out``
         (retention passed the mark), :data:`RECORD_DROPPED` (a record gone for good) or ``record_missing`` (the log
         moved under the walk: another incarnation, or gone mid-walk), the default
+    :ivar resets: the sequence of every reset the walk met, of any database: a reset's rollup removes its key's older
+        records whoever wrote them, so a walk that skips another database's records (and so its reset) still says it
+        met one. Empty from a reader that names none (every reset is then among :attr:`changes`)
     """
 
     changes: tuple[EpochChange, ...]
     complete: bool
     first_missing: str | None = None
     reason: str = "record_missing"
+    resets: tuple[int, ...] = ()
 
 
 async def walk_by_count(reader: EpochChangeReader, table_name: str, after: str, upto: str) -> EpochWalk:

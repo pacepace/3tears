@@ -49,7 +49,7 @@ from threetears.core.collections.cut_claims import (
     standing_of,
 )
 from threetears.core.collections.landed_cuts import LandedCuts
-from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow
+from threetears.core.collections.epoch_change import RESET_REASON, ChangedRow, EpochChange, EpochWalk
 from threetears.core.collections.file_set_files import (
     VersionOvertakenError,
     file_set_dir,
@@ -2938,6 +2938,93 @@ async def test_a_refusal_over_quiet_and_moved_tables_names_only_the_table_with_a
     _refusal(refused, "VA")
     assert isinstance(refused, FullBelowSetError)
     assert dict(refused.floor) == {RESULTS_TABLE: floor[RESULTS_TABLE]}, refused.floor
+
+
+class _WalkedLog(_NewestLog):
+    """the epoch log's keyed reads with its walk of one table's records too (``EpochChangeReader``), each walk recorded
+    with the records it handed back: a walk is complete when it reaches the record asked, as 3tears' own walk is."""
+
+    def __init__(self, log: MovedLog) -> None:
+        super().__init__(log)
+        self.walks: list[tuple[str, str, str]] = []
+        self.handed = 0
+
+    async def change(self, table_name: str, token: str) -> EpochChange | None:
+        record = self.log.records.get(int(token.rpartition(":")[2]))
+        return record if record is not None and record.table == table_name else None
+
+    async def changes_of(self, table_name: str, tokens: Sequence[str]) -> tuple[EpochChange | None, ...]:
+        return tuple([await self.change(table_name, token) for token in tokens])
+
+    async def changes_after(self, table_name: str, after: str, upto: str) -> EpochWalk:
+        self.walks.append((table_name, after, upto))
+        low, high = int(after.rpartition(":")[2]), int(upto.rpartition(":")[2])
+        found = tuple(
+            record
+            for seq, record in sorted(self.log.records.items())
+            if low < seq <= high and record.table == table_name
+        )
+        self.handed += len(found)
+        complete = bool(found) and int(found[-1].token.rpartition(":")[2]) >= high
+        return EpochWalk(changes=found, complete=complete, reason="record_dropped")
+
+
+def _written_after_the_floor(log: MovedLog, table: str, *, reset: bool = False) -> str:
+    """the set's position at the log's head now (a quiet mark), then ``table`` written again past it, six records on
+    (dev replay 2026-12-12: mark 704263, the table's next record 704269); answers the position."""
+    floor = log.head()
+    for _ in range(5):
+        log.add(_ELSEWHERE, rows=[ChangedRow(ids=["x"])])
+    if reset:
+        log.add(table, whole_table=True, reason=RESET_REASON)
+    else:
+        log.add(table, rows=[ChangedRow(ids=["x"])])
+    return floor
+
+
+async def test_a_full_pinned_below_a_quiet_mark_whose_table_was_written_after_it_is_accepted(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if a full pinned below the set's position only by a quiet mark is refused because its table was written
+    again after the mark (its newest record past the floor): no record of the table lies between the pin and the
+    floor, so the full reaches the same rows. One walk of the table's own records since the pin, its newest read by
+    key before and after. Fails on the code before it (dev replay 2026-12-12)."""
+    log, pin, _ = _quiet_set()
+    lsf_pin = {LSF_TABLE: pin[LSF_TABLE]}
+    floor = {LSF_TABLE: _written_after_the_floor(log, LSF_TABLE)}
+    await _hold_at(positions, floor)
+    reader = _WalkedLog(log)
+    assert await _checked_by_log(positions, lsf_pin, reader) is None, "a full reaching the same rows was refused"
+    assert reader.walks == [(LSF_TABLE, pin[LSF_TABLE], log.head())] and reader.handed == 1
+    assert reader.reads == [(LSF_TABLE,), (LSF_TABLE,)]
+
+
+async def test_a_full_pinned_below_a_record_of_its_table_and_written_after_the_floor_is_still_refused(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if a record of the table between the pin and the floor is passed over because the table was also written
+    after the floor: the walk finds it, and the full is refused as before, its floor named."""
+    log, pin, _ = _quiet_set()
+    lsf_pin = {LSF_TABLE: pin[LSF_TABLE]}
+    log.add(LSF_TABLE, rows=[ChangedRow(ids=["x"])])
+    floor = {LSF_TABLE: _written_after_the_floor(log, LSF_TABLE)}
+    await _hold_at(positions, floor)
+    refused = await _checked_by_log(positions, lsf_pin, _WalkedLog(log))
+    _refusal(refused, "VA")
+    assert isinstance(refused, FullBelowSetError) and dict(refused.floor) == floor
+
+
+async def test_a_full_pinned_below_a_quiet_mark_whose_table_was_reset_after_it_is_still_refused(
+    positions: FakeKvBucket,
+) -> None:
+    """Flips if a reset of the table after the floor is taken for a later write: its rollup may have removed a record
+    between the pin and the floor that nothing names, so the full is refused as before."""
+    log, pin, _ = _quiet_set()
+    lsf_pin = {LSF_TABLE: pin[LSF_TABLE]}
+    floor = {LSF_TABLE: _written_after_the_floor(log, LSF_TABLE, reset=True)}
+    await _hold_at(positions, floor)
+    refused = await _checked_by_log(positions, lsf_pin, _WalkedLog(log))
+    _refusal(refused, "VA")
 
 
 # -- a failed cut's record (the owner, 2026-12-09) ---------------------------------------------------------------------

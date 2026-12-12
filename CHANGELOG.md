@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a quiet mark followed by a write of its table no longer refuses the cuts that read it
+
+**Fixed** (cobalt dev replay 2026-12-12: 208 cuts refused in one move, "cannot advance by its keys", nothing lost). A
+copy moved two quiet lsf tables' marks to the log's head (704263, another table's record); a new load wrote them again
+(704269) before the copy's cut reads ran. The read walks from the writer's reach (704241) to the mark, finds nothing,
+and the table's newest record lay past the mark, so the 12-10 rule (`delta_list.quiet_past`) answered
+`list_behind_log`, final. Now, only on that refusing path, the table's own records are walked once more by key from
+the walk's start to that newest record: the range is complete and empty only when that walk is complete (each key's
+chain intact), finds no record of the table up to the mark, meets no reset of any database, and the log read after it
+is unmoved for the table (same incarnation, front not past the start, the same newest record). Anything else stays
+`list_behind_log`. `cut_updates.check_full` uses the same rule through the same function (a floor that is only a quiet
+mark, its table written again after it, no longer refuses the full). `EpochWalk` gains `resets` (every reset the walk
+met, of any database; default empty), which `EpochGenerationReader.changes_after` fills. `quiet_past` now takes, per
+table, `(start token, count read, count read up to)`. **Consumers:** nothing.
+
 ### core: a lost log's recovery of a table with a reset's owed clear on the volume completes
 
 **Fixed** (cobalt dev 2026-12-12: after a report set's reset, seven lsf tables owed a `log_lost` recovery refused every

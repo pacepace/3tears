@@ -953,7 +953,13 @@ class _ChangeLogReading:
             # the generation read is past the newest record the walk found: that record is gone, for good
             complete = False
         first_missing = None if complete else _token(state.incarnation, low[1] + 1)
-        return EpochWalk(changes=tuple(changes), complete=complete, first_missing=first_missing, reason=reason)
+        return EpochWalk(
+            changes=tuple(changes),
+            complete=complete,
+            first_missing=first_missing,
+            reason=reason,
+            resets=tuple(resets),
+        )
 
     async def continues(self, incarnation: str) -> tuple[str, int | None] | LogRestoring | None:
         """the lost log's incarnation the log ``incarnation`` continues, and the sequence its notes cover it from.

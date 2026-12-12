@@ -1981,8 +1981,11 @@ async def check_full(
     Given ``reader``, a table whose floor is past the pin counts only when the log may hold a record of the table's own
     past the pin (:func:`~threetears.core.collections.delta_list.quiet_past`, the rule the list's walk uses for a quiet
     table marked past the reach): when its newest record is at or before the pin, the pin reaches the same rows as the
-    floor and the table does not refuse the full. A newest record past the pin refuses as before, whether or not it lies
-    before the floor (the read names only the newest, never a walk). Without ``reader`` every table counts, as before.
+    floor and the table does not refuse the full. A newest record past the floor (the table written again after the
+    floor's mark) is judged by the same rule's one walk of the table's own records from the pin to that newest, given
+    a ``reader`` that walks: no record of the table between the pin and the floor, and nothing the walk cannot vouch
+    for (a broken chain, a reset), and the table does not refuse. A newest record between the pin and the floor, or a
+    walk that cannot vouch, refuses as before. Without ``reader`` every table counts, as before.
 
     :param positions: the bucket the sets' positions are kept in
     :ptype positions: KvBucketLike
@@ -2018,10 +2021,17 @@ async def check_full(
         # writer advanced their marks past them with no record of their own (594419); the other replica's cuts lifted
         # the sets to 594419, and 251 fulls were refused on the first though no row differed. Read only on this
         # refusing path, by key: one ``newest_epochs`` of the floor's tables (the log's state, then the last record of
-        # each table's keys; one more state read only when the log holds none of one), no walk, no record of another
-        # table. Rows touched: none
+        # each table's keys; one more state read only when the log holds none of one), no record of another table.
+        # Rows touched: none.
+        # A table written again past the floor (cobalt dev replay 2026-12-12: marks moved to the head 704263, the
+        # tables written at 704269 before the read) is judged by the same rule's walk of its own records from the pin
+        # to its newest, only there (quiet_past, "a later write"): the pin and the floor reach the same rows when no
+        # record of the table lies between them. That walk reads only the table's own records since the pin
         pins = {table: RecordedPosition.parse(reached[table]) for table in floor}
-        quiet = await quiet_past(reader, {table: (pin.token, pin.count) for table, pin in pins.items()})
+        quiet = await quiet_past(
+            reader,
+            {table: (pin.token, pin.count, RecordedPosition.parse(floor[table]).count) for table, pin in pins.items()},
+        )
         floor = {table: above for table, above in floor.items() if table not in quiet}
     if floor:
         cut = CutKey(spec.set_name, spec.cut)
