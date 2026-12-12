@@ -503,3 +503,7 @@ before Discodon re-grades the prod cells. (1) A re-grade's cap check counts the 
 `apply_claim_regrade` keeps them, so a grade a lost result write left on the trace is not counted twice. (2) A cell
 that lost a criterion holds no web readings, so its definition is not a second one beside siblings that differ from it
 only by the stored-web mark: a run re-graded whole over stored searches pools under the marked definition.
+
+**2026-12-12 (#1479: a lost cell is not a redefinition).** The owner said "yes": a re-grade report lists a criterion
+the result lost under today's definition apart from `claims_redefined`, naming its loss and that it carries no
+reading, since the next re-grade takes it again under the same definition; ships in `.19`.
