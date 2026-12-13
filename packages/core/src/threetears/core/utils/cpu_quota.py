@@ -22,6 +22,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import Final
 
@@ -153,6 +154,19 @@ def _env_quota(value: str) -> float:
     return float(cpus)
 
 
+@cache
+def _say_named(value: str) -> None:
+    """log, once per process and value, that ``THREETEARS_CPUS`` names the CPUs in place of the cgroup quota.
+
+    :param value: the variable's value
+    :ptype value: str
+    """
+    log.info(
+        f"this process sizes its pools to the {value.strip()} CPUs {_CPUS_ENV} names, in place of its cgroup quota",
+        extra={"extra_data": {"variable": _CPUS_ENV, "value": value}},
+    )
+
+
 def effective_cpu_count(root: Path | None = None, *, cpu_count: Callable[[], int | None] = _process_cores) -> int:
     """the CPUs this process may use: its quota rounded up, else the cores it may run on (its affinity).
 
@@ -169,7 +183,11 @@ def effective_cpu_count(root: Path | None = None, *, cpu_count: Callable[[], int
     """
     cores = max(1, cpu_count() or 1)
     named = os.environ.get(_CPUS_ENV) if root is None else None
-    quota = _env_quota(named) if named is not None else _quota(_CGROUP_ROOT if root is None else root)
+    if named is not None:
+        quota: float | None = _env_quota(named)
+        _say_named(named)
+    else:
+        quota = _quota(_CGROUP_ROOT if root is None else root)
     return cores if quota is None else max(1, min(cores, math.ceil(quota)))
 
 

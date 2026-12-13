@@ -104,6 +104,20 @@ class TestOverride:
         monkeypatch.setenv("THREETEARS_CPUS", "3")
         assert effective_cpu_count(cpu_count=_cores(32)) == 3
 
+    def test_the_process_says_where_its_count_came_from(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Flips if the variable overrides the quota with nothing in the log saying so (an operator reading a pod's
+        pool sizes would take them for the cgroup's)."""
+        monkeypatch.setenv("THREETEARS_CPUS", "5")
+        with caplog.at_level("INFO", logger="threetears.core.utils.cpu_quota"):
+            effective_cpu_count(cpu_count=_cores(32))
+            effective_cpu_count(cpu_count=_cores(32))
+        said = [record.getMessage() for record in caplog.records if "THREETEARS_CPUS" in record.getMessage()]
+        assert said == [
+            "this process sizes its pools to the 5 CPUs THREETEARS_CPUS names, in place of its cgroup quota"
+        ]
+
     def test_the_cores_still_bound_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("THREETEARS_CPUS", "64")
         assert effective_cpu_count(cpu_count=_cores(8)) == 8

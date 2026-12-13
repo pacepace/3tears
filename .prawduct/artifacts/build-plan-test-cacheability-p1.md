@@ -251,6 +251,24 @@ the same tree without `--no-cache` (`report.cache`: share served); closure bread
 of results' closures (`tier2` *files in the most closures*, `testament cacheability --since <run start> --limit 200
 --json`). A difference inside run-to-run spread (the pool's runners differ ~3x in speed) is called noise.
 
+### Results
+
+One run each. Commands are the Measurement paragraph's.
+
+| | B (8fe39f798) | A (22da8b9f5) | A' (a7641793a, `THREETEARS_CPUS`) |
+|---|---|---|---|
+| default items cacheable (A1 `--no-cache`, then `cacheability --offline`) | 37,871 of 64,575 (58.6%) | 51,573 of 64,579 (79.9%) | 52,108 of 64,587 (80.7%) |
+| served when the same tree runs again (A2, `report.cache.fates.served`) | 35,956 of 64,594 (55.7%) | 48,922 of 64,598 (75.7%) | 45,151 of 64,606 (69.9%) |
+| default wall (`report.suites.default.timing.client.total_s`) | 302 s | 304 s | 328 s |
+| reds | the 3 `release_tags` tests of #1410's base | the same 3 (+1 host flake) | the same 3 |
+
+- A' served fewer than A: 4,870 of its items were a `first_run` (no earlier result on those inputs), and 8 more
+  failed only on brooks-14th-mbp, overloaded (300 s stalls, test processes killed); A1 of the same tree passed them.
+  The cacheable share, which no rerun's batching moves, is the figure this plan's goal reads.
+- `cpu_quota` is no longer a cause in A' (it was in A).
+- Evidence for A' recorded by `prawduct-hook test-evidence record`: 64,540 passed in default, the 3 base reds in
+  release (owner ruling 2026-12-13, fd01cd342 on evals/main: the gates go past them).
+
 ## Governance Checkpoints
 
 Chunk reviews after 03 and 04 (medium); 01, 02 and 07 ride the cumulative review; the evals branch's chunk 05 has its

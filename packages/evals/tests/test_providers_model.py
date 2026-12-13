@@ -1202,6 +1202,10 @@ async def test_a_recording_is_made_live_once_then_replayed_with_no_key_and_no_ne
         Model("vendor/other", recording=path)  # a recording holds one model's calls
 
 
+@pytest.mark.testament_pin(
+    clock="live",
+    why="compares a file's mtime, stamped on the real clock, with the process's cached run start: both must be real",
+)
 async def test_record_starts_a_stale_recording_afresh_and_adds_to_one_written_this_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1231,6 +1235,10 @@ def test_importing_the_model_module_reads_no_clock() -> None:
     assert done.returncode == 0, done.stderr
 
 
+@pytest.mark.testament_pin(
+    clock="live",
+    why="compares a file's mtime, stamped on the real clock, with the process's cached run start: both must be real",
+)
 async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "triage.jsonl"
     monkeypatch.delenv("RECORD", raising=False)
