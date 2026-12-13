@@ -12,6 +12,30 @@ A delta file holds every state its commit wrote (decision 6), so each file's byt
 rows. Once a state's bytes since its last fold reach half its part's size on the volume, the state folds; a state with
 no part yet folds at its first delta.
 
+**A share folds only once its write committed the state** (a fold made ``commit_gated``; the owner's ruling of
+2026-12-13, design A of ``design-dead-write-rows-stay-out``: "a row counts for a state only once that state has
+committed at the row's own write, and every reader obeys it"). A writer tells :meth:`DeltaFolds.committed` each data
+transaction's file as it lands, while its write is still open, so the file may hold rows of a write that never commits
+its state: one that dies part way, a write begun withheld whose state stays withheld, or a commit that withholds a
+failed state (``ScopeEpochs``' "A commit may withhold scopes"). A state's share of a file written by version ``v``
+(the version in its name, :func:`~threetears.core.collections.delta_files.delta_file_version`) folds only once the
+state's committed epoch is at least ``v``; the state's later shares wait behind it, in commit order, since a part
+folds its shares in order. A share waiting is unfolded, so every full lists its file ``open`` and never claims it
+(decision 53). The epochs come from the writer: :meth:`DeltaFolds.settled` after each commit (the scopes it moved and
+its commit epoch; an abandon tells nothing, so a dead write's shares wait), and, at :meth:`DeltaFolds.start`, its record
+of the scopes held pending, read by key (``ScopeEpochs.held``): every scope no write holds was committed by every write
+below the start's version, and a held scope's bound is the newest write that finished it
+(:func:`~threetears.core.collections.complete_copy.committed_bounds`). A file of the older, unversioned name, and a
+table with no scope, fold as before. Each table the fold publishes says whether every part was built so
+(:attr:`~threetears.core.collections.volume_fulls.FullTable.commit_gated`): a table's parts an ungated writer built count
+once the start's read found none of its scopes held, or once each held one was settled since; a rebuild or recovery
+from L3 does not apply the rule yet, so a table it publishes is not gated until the next start finds its scopes clear.
+WHY (reports' dev, 2026-12-13): an LSF update died part way, its state stayed withheld, and the fold had already folded
+its part-way rows into the state's part; a copy started from the volume served them, labelled with the state's last
+committed epoch. Rests on one lane writing a scope at a time (reports moved each family of scopes to one lane, the
+owner's ruling of 2026-12-11): another lane's commit of the same scope while a write runs would move its epoch past
+the running write's version.
+
 **How a state folds** (decisions 9 and 19). The old part's rows, then each delta's rows of the state in commit order,
 merged as L3 merged them (:func:`~threetears.core.testing.delta_files.apply_delta_row`: a column the write left out
 keeps its value, ``date_created`` keeps the held row's, a delete marker deletes), the newest per key. A delta that
@@ -209,7 +233,7 @@ from threetears.core.collections.delta_files import (
     sweep_orphan_delta_files,
     write_table_file,
 )
-from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE
+from threetears.core.collections.complete_copy import DEFAULT_PAGE_SIZE, Unsettled, committed_bounds
 from threetears.core.collections.delta_copy_beats import CopyPositionsReader
 from threetears.core.collections.copy_follower import typed_text
 from threetears.core.collections.retry_waits import RETRY_WAITS
@@ -256,9 +280,10 @@ from threetears.core.collections.epoch_change import (
     complete_scopes,
     quiet_pass_interval,
 )
-from threetears.core.frozen_state import EMPTY, frozen, with_entry, without_entry
+from threetears.core.frozen_state import EMPTY, frozen, with_entries, with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
+from threetears.core.collections.scope_epochs import EpochSnapshot
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
@@ -573,6 +598,16 @@ _UNFOLDED_FILES = gauge(
     "while every delta is folded",
     label_names=("table",),
 )
+#: the shares a commit-gated fold holds back because their write has not committed their state (:meth:`DeltaFolds.
+#: settled`, "A share folds only once its write committed the state"), by table: a write in progress, or a dead one whose
+#: scopes stay withheld. Zero once every write told committed what it wrote; one that stays up names a withhold no write
+#: released (a metric, never an alert: alerting is the dashboards')
+_WAITING_SHARES = gauge(
+    "delta_fold_shares_waiting_for_commit",
+    description="(delta file, state) shares a commit-gated writer fold holds unfolded because their write has not "
+    "committed the state (in progress, or dead and withheld), by table",
+    label_names=("table",),
+)
 _UNFOLDED_BYTES = gauge(
     "delta_fold_unfolded_bytes",
     description="bytes of the delta files the writer's fold holds unfolded, as its rounds measured each state's share, "
@@ -741,7 +776,8 @@ class _Told:
 @dataclass(frozen=True, slots=True)
 class _Started:
     """the writer's start (:meth:`DeltaFolds.start`): how L3 and the log are read, its term, and the answer it awaits:
-    the tables published before the rounds it started end."""
+    the tables published before the rounds it started end. ``held``: the writer's record of the scopes held pending,
+    read at the start by key, for a commit-gated fold (None for one not gated)."""
 
     reader: _Reader
     changes: EpochChangeReader
@@ -749,6 +785,20 @@ class _Started:
     version: int
     answer: asyncio.Future[tuple[str, ...]]
     holding: int | None = None
+    held: EpochSnapshot | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Settled:
+    """a commit's moved scopes and their commit epoch (:meth:`DeltaFolds.settled`), copied when told."""
+
+    epochs: Mapping[str, int]
+
+
+class _HeldScopes(Protocol):
+    """the writer's record of the scopes held pending, read by key (``ScopeEpochs.held``)."""
+
+    async def held(self) -> EpochSnapshot: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -840,7 +890,7 @@ _SKIPPED: Final = frozenset({_SKIPPED_REBUILD_OWED, _SKIPPED_NOT_FOLDED, _SKIPPE
 #: every answer of an ask that is no fold of a state (kept out of ``delta_fold_states_total``)
 _ASK_ANSWERS: Final = frozenset({_UNRANGED, _CUT_ALREADY, *_SKIPPED})
 
-_Command = _Told | _Started | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow | _RangeNow
+_Command = _Told | _Started | _Settled | _Fresh | _LostFile | _Confirmed | _Recheck | _Quiet | _FoldNow | _RangeNow
 
 
 def _with_asks(
@@ -1286,6 +1336,11 @@ class DeltaFolds:
         has_records`) is then rebuilt from only its kept runs' rows, read by key, and a state with rows whose record
         cannot be trusted refuses the rebuild, naming the fill. None: every table is read as before
     :ptype kept_record: KeepRecord | None
+    :param commit_gated: fold a state's share of a write only once that write committed the state (module docstring,
+        "A share folds only once its write committed the state"): the writer then tells :meth:`settled` after each
+        commit and hands :meth:`start` its record of the held scopes (``scopes=``). False folds every share told, as
+        before, and publishes no table gated
+    :ptype commit_gated: bool
     :raises ValueError: when ``retention`` is neither, ``"delete"`` comes with no ``copies``, or a table read by its
         record has no state scope to read it by
     """
@@ -1302,6 +1357,7 @@ class DeltaFolds:
         retry_waits: tuple[float, float] = _ROUND_RETRY_WAITS,
         retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         kept_record: KeepRecord | None = None,
+        commit_gated: bool = False,
     ) -> None:
         if retention not in DELTA_RETENTIONS:
             raise ValueError(f"a fold's retention is one of {DELTA_RETENTIONS}, not {retention!r}")
@@ -1512,6 +1568,24 @@ class DeltaFolds:
         self._ranging: frozenset[tuple[str, str]] = frozenset()
         self._ranging_taken: frozenset[tuple[str, str]] = frozenset()
         self._unrangeable: frozenset[tuple[str, str]] = frozenset()
+        #: whether a share folds only once its write committed its state (module docstring, "A share folds only once
+        #: its write committed the state")
+        self._commit_gated: Final = commit_gated
+        #: each scope's committed bound as the writer last told it (:meth:`settled`) or its start's read of the held
+        #: scopes found it: a share of the scope written by a version at or below it folds. One entry a scope held at
+        #: the start or moved since, never a row: a read-only snapshot replaced whole by the owner
+        self._settled: Mapping[str, int] = MappingProxyType({})
+        #: the bound of a scope :attr:`_settled` does not name: every write below the start's version committed each
+        #: scope its read found no write holding (0 before a start: nothing counts until told)
+        self._settled_floor = 0
+        #: each scoped table's scopes the start's read found held and no commit told has moved since: its parts, which
+        #: an ungated writer may have built, count under the rule once it is empty. None: not known (no start yet, or
+        #: rebuilt or recovered from L3 since, whose reads do not apply the rule): never gated until a start finds it
+        #: clear. A read-only snapshot replaced whole by the owner
+        self._unvouched: Mapping[str, frozenset[str] | None] = MappingProxyType(dict.fromkeys(self.tables))
+        #: whether a commit told settled a scope a share waits on since the last round began: the next round runs for
+        #: it, so a share released folds without waiting for the next commit
+        self._released = False
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -1601,7 +1675,13 @@ class DeltaFolds:
         for table, _, file, _, size in self._pending:
             files.setdefault(table, set()).add(file)
             sizes[table] = sizes.get(table, 0) + size
+        gate = self._gate()
+        waiting: Counter[str] = Counter()
+        if gate is not None:
+            waiting.update(share[0] for share in _waiting_shares(self._pending, gate[0], dict(gate[1])))
         for table in self.tables:
+            if gate is not None:
+                _WAITING_SHARES.labels(table=table).set(waiting[table])
             _UNFOLDED_FILES.labels(table=table).set(len(files[table]))
             _UNFOLDED_BYTES.labels(table=table).set(sizes[table])
             full = self._full_bytes.get(table)
@@ -1707,6 +1787,54 @@ class DeltaFolds:
         self._term = told.version if self._term is None else max(self._term, told.version)
         self._in_flight_from = told.in_flight_from
 
+    def settled(self, epochs: Mapping[str, int]) -> None:
+        """note a commit's moved scopes and their commit epoch: a commit-gated fold then folds each share of those
+        scopes written at or below it (module docstring, "A share folds only once its write committed the state").
+        Never waits, never raises; call it on the event loop after each ``ScopeEpochs.commit`` returns, every lane's,
+        with the scopes that commit moved (never those it withheld). An abandon tells nothing: a dead write's shares
+        wait until a later write's commit moves their state. A fold not gated ignores it.
+
+        :param epochs: each scope the commit moved -> the commit epoch ``ScopeEpochs.commit`` answered
+        :ptype epochs: Mapping[str, int]
+        :return: nothing
+        :rtype: None
+        """
+        if self._commit_gated and epochs:
+            self._post(_Settled(epochs=MappingProxyType(dict(epochs))))
+
+    def _apply_settled(self, settled: _Settled) -> None:
+        """the owner's part of :meth:`settled`: raise each moved scope's bound, count it toward its tables' parts
+        (:attr:`_unvouched`), and run a round when a share waits on one of them.
+
+        :param settled: the commit's moved scopes
+        :ptype settled: _Settled
+        :return: nothing
+        :rtype: None
+        """
+        floor = self._settled_floor
+        self._settled = with_entries(
+            self._settled,
+            {scope: max(self._settled.get(scope, floor), epoch) for scope, epoch in settled.epochs.items()},
+        )
+        moved = frozenset(settled.epochs)
+        self._unvouched = MappingProxyType(
+            {table: None if held is None else held - moved for table, held in self._unvouched.items()}
+        )
+        if any(share[1] in moved for share in self._pending):
+            self._released = True
+
+    def _gate(self) -> tuple[int, tuple[tuple[str, int], ...], tuple[str, ...]] | None:
+        """what a round judges shares by (:func:`_waiting_shares`) and which tables it may call gated, as plain data
+        for the worker: the floor, each scope's bound, the tables whose parts count; None for a fold not gated.
+
+        :return: the gate, or None
+        :rtype: tuple | None
+        """
+        if not self._commit_gated:
+            return None
+        vouched = tuple(sorted(table for table, held in self._unvouched.items() if held is not None and not held))
+        return self._settled_floor, tuple(sorted(self._settled.items())), vouched
+
     async def start(
         self,
         l3: Any,
@@ -1717,6 +1845,7 @@ class DeltaFolds:
         page_size: int = DEFAULT_PAGE_SIZE,
         notes: NotedKeysReader | None = None,
         holding: int | None = None,
+        scopes: _HeldScopes | None = None,
     ) -> tuple[str, ...]:
         """the writer's start: re-learn from the epoch log the delta files not yet folded (module docstring, "A
         restarted writer re-learns"), then rebuild from L3, once, each folded table the current full on the volume
@@ -1749,6 +1878,11 @@ class DeltaFolds:
             round, so a round of an older holding still running (in this process or another pod) at the same term
             publishes nothing and deletes nothing. None fences by term alone, as before (the expand step)
         :ptype holding: int | None
+        :param scopes: the writer's epochs (``ScopeEpochs``), required by a commit-gated fold: its record of the scopes
+            held pending is read here, by key (``ScopeEpochs.held``: the pending rows and each held scope's own row,
+            never a scope no write holds), and each held scope's shares wait above the newest write that finished it
+            (module docstring, "A share folds only once its write committed the state"); ignored by a fold not gated
+        :ptype scopes: _HeldScopes | None
         :return: the tables rebuilt or recovered and published, in order; empty when the full held every one and every
             log was whole (or this writer's term is no longer the highest, or a read failed: logged and counted,
             retried after the recheck's own doubling wait)
@@ -1758,9 +1892,16 @@ class DeltaFolds:
             not know of would publish parts lacking their rows, so the writer's start fails and is tried again
         :raises OSError: when the volume fails the holding's claim: an unclaimed holding cannot fence an older one's
             rounds, so the start fails and is tried again
+        :raises ValueError: also when a commit-gated fold is started with no ``scopes``: it could not tell which
+            re-learned shares a dead write left
         """
         if page_size < 1:
             raise ValueError("page_size must be at least one")
+        if self._commit_gated and scopes is None:
+            raise ValueError(
+                "a commit-gated fold's start needs the writer's epochs (scopes=ScopeEpochs): without its record of the "
+                "held scopes it cannot tell a dead write's shares from a committed one's"
+            )
         if holding is not None:
             # before anything of this holding is posted: from here on a round of an older holding at this term is
             # refused its publish and its clean-up. Why (decision 61): in a cobalt dev replay two pods' rounds at term
@@ -1773,6 +1914,9 @@ class DeltaFolds:
             # this process's own round of an older holding: a newer writer wrote since, so it is stale (its publish
             # is refused or never read); a session's start never waits on it. Its files go back to the queue
             await self._cut("new_term")
+        # read before the start is posted, so the round's walk of the log judges every re-learned share by it. IO, by
+        # key: the pending rows and each held scope's own row (dev 2026-12-13: 372 withheld marks among every state's)
+        held = await scopes.held() if self._commit_gated and scopes is not None else None
         answer: asyncio.Future[tuple[str, ...]] = asyncio.get_running_loop().create_future()
         self._post(
             _Started(
@@ -1782,6 +1926,7 @@ class DeltaFolds:
                 version=version,
                 answer=answer,
                 holding=holding,
+                held=held,
             )
         )
         return await answer
@@ -1818,6 +1963,8 @@ class DeltaFolds:
         self._in_flight_from = (
             started.version if self._in_flight_from is None else min(self._in_flight_from, started.version)
         )
+        if started.held is not None:
+            self._learn_held(started.held, started.version)
         self._recheck = True
         if self._starting is None:
             self._starting = ()
@@ -1827,6 +1974,64 @@ class DeltaFolds:
         if isinstance(started.changes, EpochLogNewest) and (self._quiet_task is None or self._quiet_task.done()):
             self._quiet_task = asyncio.get_running_loop().create_task(
                 self._quiet_passes(started.changes), name="delta folds quiet passes"
+            )
+
+    def _learn_held(self, held: EpochSnapshot, version: int) -> None:
+        """a start's read of the held scopes, as the bounds the rounds judge shares by: every write below ``version``
+        committed each scope no write holds (the floor), and each held scope's bound is the newest write that finished
+        it (:func:`~threetears.core.collections.complete_copy.committed_bounds`, the copy's own rule under a write in
+        progress; a scope it cannot bound waits for a commit told). Each scoped table's held scopes are what its parts
+        wait on to count under the rule (:attr:`_unvouched`). Replaces what an earlier start of this process learned.
+
+        :param held: the writer's record of the held scopes (``ScopeEpochs.held``)
+        :ptype held: EpochSnapshot
+        :param version: the start's version: the write it began
+        :ptype version: int
+        :return: nothing
+        :rtype: None
+        """
+        stamp = Unsettled(
+            reason="a writer's fold start",
+            epochs=held.epochs,
+            pending=held.pending,
+            version=held.version,
+            holders=held.holders,
+            lane_epochs=held.lane_epochs,
+            writes=held.writes,
+            laned=bool(held.lanes),
+            withheld=held.withheld,
+        )
+        bounds = committed_bounds(stamp)
+        # one entry a held scope (372 on dev, 2026-12-13), as the read-only map the rounds are handed
+        self._settled = MappingProxyType(
+            {
+                str(scope): 0 if bound is None else int(bound)
+                for scope, bound in zip(
+                    bounds.column("scope").to_pylist(), bounds.column("bound").to_pylist(), strict=True
+                )
+            }
+        )
+        self._settled_floor = version - 1
+        self._unvouched = MappingProxyType(
+            {
+                name: None
+                if table.scope is None
+                else frozenset(scope for scope in held.pending if scope.startswith(table.scope[1]))
+                for name, table in self.tables.items()
+            }
+        )
+        if held.pending:
+            log.info(
+                "a commit-gated fold started with scopes held: their shares above the newest write that finished each "
+                "wait for a commit to move them",
+                extra={
+                    "extra_data": {
+                        "version": version,
+                        "held": len(held.pending),
+                        "withheld": len(held.withheld),
+                        "first": sorted(held.pending)[:10],
+                    }
+                },
             )
 
     async def _relearn(self, generations: GenerationSource, changes: EpochChangeReader) -> None:
@@ -2602,6 +2807,8 @@ class DeltaFolds:
                 self._apply_told(command)
             elif isinstance(command, _Started):
                 self._apply_started(command)
+            elif isinstance(command, _Settled):
+                self._apply_settled(command)
             elif isinstance(command, _Confirmed):
                 self._apply_confirmed(command)
             elif isinstance(command, _Fresh):
@@ -2836,6 +3043,10 @@ class DeltaFolds:
         self.published += 1
         if self._starting is not None:
             self._starting = (*self._starting, table)
+        if table in self._unvouched:
+            # read from L3, which holds the rows of a write that never committed its state (the reads' rule is a later
+            # change): its parts count again only once a start finds none of its scopes held
+            self._unvouched = with_entry(self._unvouched, table, None)
 
     async def wait(self) -> None:
         """wait for the round in progress, and any it starts, to end; then raise the first reset naming no file a
@@ -3015,7 +3226,11 @@ class DeltaFolds:
             # for the recovery the loop's next recheck runs. Only what may fold starts a round, so held work never
             # loops it; the recovery left waiting starts one (_reset_round), once
             behind = self._behind_resets()
-            ready = self._reset_round or any(not _waits_behind(behind, name, token) for name, _, token in self._queued)
+            ready = (
+                self._reset_round
+                or self._released
+                or any(not _waits_behind(behind, name, token) for name, _, token in self._queued)
+            )
             asked_now = any(name not in behind for name in self._forced) or any(
                 name not in behind for name, _ in self._ranging
             )
@@ -3043,6 +3258,7 @@ class DeltaFolds:
             # _unmet_asks), and published at 03:28:22. Asks posted during an asked round join the ordinary round after
             # it (it starts first, and its publish is the sooner of the two)
             self._reset_round = False
+            self._released = False
             held_asks = MappingProxyType({name: asks for name, asks in self._forced.items() if name in behind})
             held_ranging = frozenset(item for item in self._ranging if item[0] in behind)
             asked_round = any(name not in behind for name in self._forced) and not self._due_left
@@ -3100,6 +3316,7 @@ class DeltaFolds:
                     # positional: a worker job takes its arguments by position
                     asked_round,
                     self._holding,
+                    self._gate(),
                 )
             except BaseException as error:  # prawduct:allow prawduct/broad-except -- a fold never fails a write: logged, counted, retried after its wait
                 self._queued = (*taken, *self._queued)
@@ -8124,6 +8341,7 @@ def fold_round(
     asked_at: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (),
     only_asked: bool = False,
     holding: int | None = None,
+    gate: tuple[int, tuple[tuple[str, int], ...], tuple[str, ...]] | None = None,
     *,
     fold_step: Callable[[Path, Folding, str | None, FullPart | None, Sequence[_Share]], tuple[FullPart, str]]
     | None = None,
@@ -8186,6 +8404,12 @@ def fold_round(
     :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
         later holding claimed the volume, at this term or past it; None fences by term alone, as before
     :ptype holding: int | None
+    :param gate: a commit-gated fold's ``(floor, each scope's bound, the tables whose parts count)``
+        (:meth:`DeltaFolds._gate`): a state's share above its scope's bound, and every later share of the state, is
+        left unfolded and listed open (:func:`_waiting_shares`), and each table published says whether its parts were
+        built under the rule (``FullTable.commit_gated``); None folds every share, as before, and publishes no table
+        gated it folded
+    :ptype gate: tuple | None
     :param fold_step: folds one due state into its new part (``root, table, scope, part, shares``) and says how
         (``"written"`` or ``"reused"``); None, as every caller in this package passes, is the round's own fold. It
         exists so a test can fold a state of a hand-built full whose files are not on the volume, and see what the
@@ -8290,9 +8514,12 @@ def fold_round(
         if deletes
         else ()
     )
+    # a share whose write has not committed its state waits, and every later share of the state behind it (module
+    # docstring, "A share folds only once its write committed the state"): unfolded, so listed open below
+    waiting = _waiting_shares(shares, gate[0], dict(gate[1])) if gate is not None else frozenset()
     by_state: dict[tuple[str, str | None], list[_Share]] = {}
     for share in shares:
-        if share[0] in current.tables and share[0] not in fresh and share[0] not in renewed:
+        if share[0] in current.tables and share[0] not in fresh and share[0] not in renewed and share not in waiting:
             by_state.setdefault((share[0], share[1]), []).append(share)
     # each state's part bytes (decision 10's measure), taken before any state folds, so a part gone leaves its whole
     # table out of the round (its shares kept, unfolded) before any of its states moved: never half a table folded
@@ -8391,7 +8618,8 @@ def fold_round(
         if files and table in forced_of and table in config and table in current.tables
     }
     moved = _current_parts(tables_now, forced_of, shares, unfolded, reach, skip=owed)
-    if not folded and not moved:
+    anchored = _anchor_partless(base, config, tables_now, unfolded, owed)
+    if not folded and not moved and not anchored:
         # an orphan is no file a share, a part or the full names: swept by name, as after a publish
         unnamed = {share[2] for share in shares} | set(reused) | set(doomed) | current.files()
         return answer(
@@ -8403,11 +8631,20 @@ def fold_round(
     # each table's coverage (decision 53): every file below ``below`` folded but the shares left and the files no round
     # carries. A table owed a rebuild or a recovery keeps the coverage it had: its files are not folded, and its
     # recovery reads by that coverage
+    folded_tables = {table for table, _, _, _ in folded}
     for name, entry in list(tables_now.items()):
         if name in config and name not in owed:
-            tables_now[name] = entry.covered_as(
-                folded_below=below,
-                open_files={*outside_of.get(name, ()), *(share[2] for share in unfolded if share[0] == name)},
+            tables_now[name] = replace(
+                entry.covered_as(
+                    folded_below=below,
+                    open_files={*outside_of.get(name, ()), *(share[2] for share in unfolded if share[0] == name)},
+                ),
+                commit_gated=_gated_entry(
+                    current.tables[name].commit_gated if name in current.tables else False,
+                    gated=gate is not None and config[name].scope_column is not None,
+                    vouched=gate is not None and name in gate[2],
+                    folded=name in folded_tables,
+                ),
             )
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
@@ -8440,6 +8677,137 @@ def fold_round(
     # the folded tables' new fulls: the parts it wrote and kept, sized once each here in the worker
     full_bytes.update(_full_bytes(base, published, {table for table, _, _, _ in folded}))
     return answer("folded", published.name, folded=[*folded, *unranged], deleted=len(deleted), swept=swept)
+
+
+def _anchor_partless(
+    base: Path,
+    config: Mapping[str, Folding],
+    tables: dict[str, FullTable],
+    unfolded: Sequence[_Share],
+    owed: Collection[str],
+) -> int:
+    """give each state with no part an empty part just before its first share left unfolded, when the table's
+    version (which a state with no part is read at: it holds no rows there) has reached that share; edits ``tables``
+    in place (function-local to the round). A copy walks the log from the full's floor, its parts' oldest version, so
+    a state read at the table's version would never be walked from before its unfolded share, and the next round would
+    drop the share as folded (:func:`_folded_in`): its rows lost to every full and every copy started from one.
+
+    WHY (2026-12-13, the commit gate): a state's first write still open, or dead, leaves its share waiting while other
+    states fold past it and move the table's version (a new state's first update dying part way). The same held for a
+    state with no part left unfolded by an asked round (``only_asked``).
+
+    :param base: the delta files' root
+    :ptype base: Path
+    :param config: each folded table
+    :ptype config: Mapping[str, Folding]
+    :param tables: each table's entry, edited in place
+    :ptype tables: dict[str, FullTable]
+    :param unfolded: the shares left after the round, in commit order
+    :ptype unfolded: Sequence[_Share]
+    :param owed: tables owed a rebuild or a recovery: left as they are
+    :ptype owed: Collection[str]
+    :return: how many states were given an empty part
+    :rtype: int
+    """
+    first: dict[tuple[str, str], _Share] = {}
+    for share in unfolded:
+        if share[1] is not None and share[0] in tables and share[0] in config and share[0] not in owed:
+            first.setdefault((share[0], share[1]), share)
+    anchored = 0
+    for (table, scope), share in first.items():
+        entry = tables[table]
+        held, mine = split_generation_token(entry.version), split_generation_token(share[3])
+        if any(part.scope == scope for part in entry.parts) or held is None or mine is None:
+            continue
+        if held[0] != mine[0] or held[1] < mine[1]:
+            continue  # the state is read at a version before its share, or across a reset (the rebuild's)
+        empty = _empty_part(base, config[table], scope, share[2], f"{mine[0]}:{mine[1] - 1}")
+        tables[table] = replace(entry, parts=(*entry.parts, empty))
+        anchored += 1
+    return anchored
+
+
+def _empty_part(root: Path, table: Folding, scope: str, file: str, version: str) -> FullPart:
+    """a state's part holding no rows, current to ``version``, in the columns of ``file`` (a delta of the table) as a
+    fold writes them (:func:`_fold_state`).
+
+    :param root: the delta files' root
+    :ptype root: Path
+    :param table: the table
+    :ptype table: Folding
+    :param scope: the state
+    :ptype scope: str
+    :param file: a delta file of the table, whose columns' types the part takes
+    :ptype file: str
+    :param version: the generation the part is current to
+    :ptype version: str
+    :return: the part
+    :rtype: FullPart
+    """
+    delta = _read_round_delta(root, file)
+    schema = pa.schema([delta.schema.field(name).with_nullable(True) for name in table.columns])
+    return write_full_part(
+        root,
+        table.name,
+        scope,
+        schema.empty_table(),
+        version,
+        key=table.key,
+        scope_column=table.scope_column,
+        runs=table.runs,
+        stored=table.stored,
+    )
+
+
+def _waiting_shares(shares: Sequence[_Share], floor: int, bounds: Mapping[str, int]) -> frozenset[_Share]:
+    """the shares a commit-gated fold leaves unfolded: a state's first share written by a version above its scope's
+    bound (``bounds``, else ``floor``), and every later share of the state, in the order given (commit order), since a
+    part folds its shares in order. A share of a table with no scope, or of a file of the older, unversioned name, never
+    waits. Function-local sets; plain data in and out.
+
+    :param shares: the shares, in commit order
+    :ptype shares: Sequence[_Share]
+    :param floor: the bound of a scope ``bounds`` does not name
+    :ptype floor: int
+    :param bounds: each scope's committed bound
+    :ptype bounds: Mapping[str, int]
+    :return: the shares that wait
+    :rtype: frozenset[_Share]
+    """
+    blocked: set[tuple[str, str]] = set()
+    waiting: set[_Share] = set()
+    for share in shares:
+        scope = share[1]
+        if scope is None:
+            continue
+        if (share[0], scope) not in blocked:
+            version = delta_file_version(share[2])
+            if version is None or version <= bounds.get(scope, floor):
+                continue
+            blocked.add((share[0], scope))
+        waiting.add(share)
+    return frozenset(waiting)
+
+
+def _gated_entry(was: bool, *, gated: bool, vouched: bool, folded: bool) -> bool:
+    """whether a table a round publishes was built under the rule (``FullTable.commit_gated``): by a gated fold, when
+    it already was or its parts count now (:attr:`DeltaFolds._unvouched` empty); by a fold not gated, only when it
+    already was and this round folded nothing of it.
+
+    :param was: the table's flag in the full the round read
+    :ptype was: bool
+    :param gated: whether the round's fold is gated and the table has a scope
+    :ptype gated: bool
+    :param vouched: whether the fold's start (and the commits told since) found none of its scopes held
+    :ptype vouched: bool
+    :param folded: whether the round folded a state of it
+    :ptype folded: bool
+    :return: the flag
+    :rtype: bool
+    """
+    if gated:
+        return was or vouched
+    return was and not folded
 
 
 def _fenced_by(base: Path, term: int, holding: int | None) -> FullManifest | None:

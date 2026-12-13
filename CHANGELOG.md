@@ -41,6 +41,34 @@ check".
 `otel/sdk` and `otel/trace` v1.45.0 (fixed in v1.47.0). `golang.org/x/crypto`, `x/sys` and `x/text` moved up with
 them. Nothing runs the service yet, so nothing else changes.
 
+### core: a commit-gated fold folds a state's rows only once their write committed the state
+
+**Fixed** (reports' dev, 2026-12-13; the owner's ruling of that day, design A of `design-dead-write-rows-stay-out`).
+The writer's fold folded every delta file it was told, while the write was still open. An LSF update died part way,
+its state stayed withheld, and a fold round had already put its part-way rows into the state's part; a copy started
+from the volume served them under the state's last committed epoch. A fold made `DeltaFolds(..., commit_gated=True)`
+now folds a state's share of a file written by version `v` only once the state's committed epoch is at least `v`.
+The state's later shares wait behind it in commit order. A waiting share stays unfolded, so every full lists its file
+`open` and never claims it. The epochs come from the writer. **Added:** `DeltaFolds.settled(epochs)` takes the scopes
+each `ScopeEpochs.commit` moved and its commit epoch. An abandon tells nothing, so a dead write's shares wait until a
+later write commits their state. `DeltaFolds.start(..., scopes=)` takes the writer's `ScopeEpochs`; a gated fold
+refuses a start without it. **Added:** `ScopeEpochs.held()` reads the writer's record of the scopes held pending, by
+key: the pending rows through their partial index, then each held scope's own row and the record by the table's key.
+It never reads a scope no write holds, unlike `snapshot()`'s first read, which reads every scope. A restart with 372
+withheld marks reads 746 rows in 2 statements whatever the table holds. **Added:** `FullTable.commit_gated` is the
+manifest's per-table flag that every part was built under the rule. It is written only when true, so an ungated full
+encodes byte for byte as before, and an older reader ignores the key (pinned against today's decoder, which is
+prod's). A gated fold calls a table built under the rule once its start found none of the table's scopes held, or
+once each held one has been moved by a commit since. A table rebuilt or recovered from L3 is not flagged until the
+next start finds it clear, because those reads do not apply the rule yet; that change comes later.
+**Fixed:** a state with no part whose unfolded share the table's version passed (a first write still open, or a
+state left by an asked round) gets an empty part just before that share. Before, a copy walked the log from past
+the state's record, and the next round dropped the share as already folded. **Added:** gauge
+`delta_fold_shares_waiting_for_commit{table}`. **Consumers:** reports `storage` must make its fold with
+`commit_gated=True`, call `folds.settled({scope: epoch for each scope the commit moved})` after every
+`_epochs.commit` (the lsf and AP commit paths too, every lane), and pass `scopes=self._epochs` to `folds.start`.
+Until then its fold behaves as before. The rule assumes one lane writes a scope at a time.
+
 ### core: a writer's ready scope that a later dead write withheld is refused unless the load replaces what it left
 
 **Fixed** (reports' builder, 2026-12-13). `WriterDrops` kept a scope ready for the object's whole life and judged

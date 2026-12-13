@@ -946,13 +946,21 @@ class FullTable:
         write's version (:func:`~threetears.core.collections.delta_files.delta_file_version`). None for a manifest an
         older writer published, which claims nothing: every file is then read as before
     :ivar open: the delta files below :attr:`folded_below` not folded into this full (told and not yet due, or waiting
-        for the writer to confirm them), sorted
+        for the writer to confirm them, or a share of a write that has not committed its state), sorted
+    :ivar commit_gated: whether every part was built under the rule "a row counts for a state only once that state
+        committed at the row's own write" (owner, 2026-12-13; ``DeltaFolds``' "A share folds only once its write
+        committed the state"): no part holds a row of a write that did not commit the part's state. False for a
+        manifest an older or ungated writer published, and for a table rebuilt or recovered from L3 (those reads do not
+        apply the rule yet). Written only when true, so an ungated full encodes byte for byte as before; an older reader
+        ignores the key (``FullTable.decode`` reads its fields by name, as prod's 3tears of 2026-12-13 does; pinned by
+        ``test_volume_full_commit_gated.py``)
     """
 
     version: str
     parts: tuple[FullPart, ...] = ()
     folded_below: int | None = None
     open: tuple[str, ...] = ()
+    commit_gated: bool = False
 
     def covers(self, file: str) -> bool:
         """whether this full holds the change of ``file``, a delta file of the table, exactly by its name: its write's
@@ -1006,6 +1014,9 @@ class FullTable:
             # left out when unknown: a manifest an older reader takes holds only the fields it knows
             body["folded_below"] = self.folded_below
             body["open"] = list(self.open)
+        if self.commit_gated:
+            # written only when true: an ungated table encodes as before, and an older reader ignores the key
+            body["commit_gated"] = True
         return body
 
     @classmethod
@@ -1024,6 +1035,7 @@ class FullTable:
             parts=tuple(FullPart.decode(part) for part in body["parts"]),
             folded_below=None if below is None else int(below),
             open=tuple(sorted(_relative_file(str(file)) for file in body.get("open", ()))),
+            commit_gated=body.get("commit_gated") is True,
         )
 
     def covered_as(self, *, folded_below: int | None, open_files: Iterable[str]) -> FullTable:
