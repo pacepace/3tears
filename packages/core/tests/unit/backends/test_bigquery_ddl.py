@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import copy
 import re
+import time
 from typing import Any
 
 import pytest
 from google.api_core import exceptions as google_exceptions
 from google.cloud import bigquery
 
-from threetears.core.backends.bigquery import ddl as ddl_module
+from packages.core.tests.unit.backends.bigquery_refusals import google_refusal
 from threetears.core.backends.bigquery.ddl import (
     BigQueryStoreFormatError,
     declared_unique,
@@ -85,14 +86,14 @@ class _Dataset:
     def get_table(self, reference: bigquery.TableReference) -> bigquery.Table:
         held = self.tables.get(reference.table_id)
         if held is None:
-            raise google_exceptions.NotFound(f"no table {reference.table_id}")
+            raise google_refusal(google_exceptions.NotFound, f"no table {reference.table_id}")
         return bigquery.Table.from_api_repr(copy.deepcopy(held.to_api_repr()))
 
     def create_table(self, table: bigquery.Table, exists_ok: bool = False) -> bigquery.Table:
         if table.table_id in self.tables:
             if exists_ok:
                 return self.tables[table.table_id]
-            raise google_exceptions.Conflict(f"table {table.table_id} exists")
+            raise google_refusal(google_exceptions.Conflict, f"table {table.table_id} exists")
         self.created.append(table.table_id)
         self.hold(table)
         return table
@@ -100,7 +101,7 @@ class _Dataset:
     def update_table(self, table: bigquery.Table, fields: list[str]) -> bigquery.Table:
         if self.overtaken:
             self.overtaken -= 1
-            raise google_exceptions.PreconditionFailed("the table changed since it was read")
+            raise google_refusal(google_exceptions.PreconditionFailed, "the table changed since it was read")
         self.updates.append((table.table_id, list(fields)))
         held = self.tables[table.table_id]
         if "schema" in fields:
@@ -437,7 +438,7 @@ class TestEnsure:
             table = next(found)
             if table is None:
                 dataset.hold(held)
-                raise google_exceptions.NotFound("no table things")
+                raise google_refusal(google_exceptions.NotFound, "no table things")
             return table
 
         dataset.get_table = get_table  # type: ignore[method-assign]
@@ -469,7 +470,7 @@ class TestEnsure:
     def test_a_default_another_store_left_unfinished_is_finished(self) -> None:
         schema = _schema(Column("tries", INT_TYPE, server_default="0"))
         first = _held(schema, without=("tries",))
-        first.refusals["ALTER"] = [google_exceptions.ServiceUnavailable("gone")]
+        first.refusals["ALTER"] = [google_refusal(google_exceptions.ServiceUnavailable, "gone")]
         with pytest.raises(google_exceptions.ServiceUnavailable):
             ensure_table(first, _REFERENCE, "things", schema)  # type: ignore[arg-type]
         assert len(first.labels("things", "tt3_fill_")) == 1
@@ -482,11 +483,11 @@ class TestEnsure:
         assert first.labels("things", "tt3_fill_") == []
 
     def test_the_fill_waits_for_the_tables_other_writers(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(ddl_module.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(time, "sleep", lambda seconds: None)
         schema = _schema(Column("tries", INT_TYPE, server_default="0"))
         dataset = _held(schema, without=("tries",))
         abort = "Transaction is aborted due to concurrent update against table proj:ds.things"
-        dataset.refusals["UPDATE `things` SET"] = [google_exceptions.BadRequest(abort)] * 2
+        dataset.refusals["UPDATE `things` SET"] = [google_refusal(google_exceptions.BadRequest, abort)] * 2
         ensure_table(dataset, _REFERENCE, "things", schema)  # type: ignore[arg-type]
         assert len(dataset.statements("UPDATE `things` SET")) == 3
         assert dataset.labels("things", "tt3_fill_") == []
@@ -494,7 +495,7 @@ class TestEnsure:
     def test_a_fill_bigquery_refuses_leaves_its_label_for_the_next_store(self) -> None:
         schema = _schema(Column("tries", INT_TYPE, server_default="0"))
         dataset = _held(schema, without=("tries",))
-        dataset.refusals["UPDATE `things` SET"] = [google_exceptions.BadRequest("no")]
+        dataset.refusals["UPDATE `things` SET"] = [google_refusal(google_exceptions.BadRequest, "no")]
         with pytest.raises(google_exceptions.BadRequest):
             ensure_table(dataset, _REFERENCE, "things", schema)  # type: ignore[arg-type]
         assert len(dataset.labels("things", "tt3_fill_")) == 1

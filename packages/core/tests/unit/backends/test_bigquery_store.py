@@ -5,6 +5,7 @@ session, and what a refusal does to a transaction. What BigQuery itself does wit
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,6 +16,7 @@ from google.api_core import exceptions as google_exceptions
 from google.cloud import bigquery
 from google.cloud.bigquery.table import Row
 
+from packages.core.tests.unit.backends.bigquery_refusals import google_refusal
 from threetears.core.backends.bigquery import store as store_module
 from threetears.core.backends.bigquery.ddl import BigQueryStoreFormatError
 from threetears.core.backends.bigquery.store import BigQueryL3Backend
@@ -144,7 +146,7 @@ def _store(client: _Client, **options: Any) -> BigQueryL3Backend:
 
 
 def _abort() -> google_exceptions.BadRequest:
-    return google_exceptions.BadRequest(_ABORT)
+    return google_refusal(google_exceptions.BadRequest, _ABORT)
 
 
 class TestTables:
@@ -263,7 +265,7 @@ class TestAWriteOnItsOwn:
     async def test_a_unique_violation_is_not_retried(self, ensured: list[str]) -> None:
         schema = _schema(unique_constraints=(UniqueConstraint("things_label_key", "label"),))
         client = _Client(
-            lambda sent: _Job(refusal=google_exceptions.BadRequest("3tears:23505:things_label_key")),
+            lambda sent: _Job(refusal=google_refusal(google_exceptions.BadRequest, "3tears:23505:things_label_key")),
         )
         store = _store(client)
         store.register_schema("things", schema)
@@ -369,7 +371,7 @@ class TestTransactions:
         client = _Client()
         store = _store(client, transaction_limit=10.0)
         clock = [1000.0]
-        monkeypatch.setattr(store_module.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         with pytest.raises(asyncpg.PostgresError) as refused:
             async with store.transaction() as conn:
                 clock[0] += 11
@@ -383,7 +385,7 @@ class TestTransactions:
         client = _Client()
         store = _store(client, transaction_limit=10.0)
         clock = [1000.0]
-        monkeypatch.setattr(store_module.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
         with pytest.raises(asyncpg.PostgresError) as refused:
             async with store.transaction() as conn:
                 await store.upsert("things", {"id": "a"}, conn=conn)
@@ -401,7 +403,7 @@ class TestTransactions:
         assert client.statements()[-3:] == ["COMMIT TRANSACTION", "ROLLBACK TRANSACTION", "CALL BQ.ABORT_SESSION()"]
 
     async def test_a_rollback_bigquery_refuses_does_not_hide_the_block_s_error(self, ensured: list[str]) -> None:
-        refusal = google_exceptions.BadRequest("no transaction to roll back")
+        refusal = google_refusal(google_exceptions.BadRequest, "no transaction to roll back")
         client = _Client(lambda sent: _Job(refusal=refusal) if sent.sql == "ROLLBACK TRANSACTION" else None)
         store = _store(client)
         with pytest.raises(KeyError):
@@ -461,7 +463,7 @@ class TestTransactions:
     async def test_a_raw_statement_naming_such_a_table_is_refused_saying_so(
         self, ensured: list[str], refusal: str
     ) -> None:
-        newer = google_exceptions.BadRequest(refusal)
+        newer = google_refusal(google_exceptions.BadRequest, refusal)
         client = _Client(lambda sent: _Job(refusal=newer) if "others" in sent.sql else None)
         store = _store(client)
         async with store.transaction() as conn:

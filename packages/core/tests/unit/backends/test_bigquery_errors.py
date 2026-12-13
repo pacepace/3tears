@@ -6,6 +6,7 @@ import asyncpg
 import pytest
 from google.api_core import exceptions as google_exceptions
 
+from packages.core.tests.unit.backends.bigquery_refusals import google_refusal
 from threetears.core.backends.bigquery.errors import (
     as_postgres,
     blocking_job,
@@ -19,7 +20,7 @@ from threetears.core.backends.bigquery.errors import (
 
 
 def test_a_raised_uniqueness_marker_is_a_unique_violation() -> None:
-    refusal = google_exceptions.BadRequest(f"{unique_violation_text('users_email_key')} at [3:1]")
+    refusal = google_refusal(google_exceptions.BadRequest, f"{unique_violation_text('users_email_key')} at [3:1]")
     error = as_postgres(refusal)
     assert isinstance(error, asyncpg.UniqueViolationError)
     assert error.sqlstate == "23505"
@@ -27,14 +28,16 @@ def test_a_raised_uniqueness_marker_is_a_unique_violation() -> None:
 
 
 def test_the_marker_names_the_constraint_and_nothing_after_it() -> None:
-    refusal = google_exceptions.BadRequest("Query error: 3tears:23505:l3c_unique_pkey; reason: invalidQuery")
+    refusal = google_refusal(
+        google_exceptions.BadRequest, "Query error: 3tears:23505:l3c_unique_pkey; reason: invalidQuery"
+    )
     error = as_postgres(refusal)
     assert isinstance(error, asyncpg.UniqueViolationError)
     assert str(error) == 'duplicate key value violates unique constraint "l3c_unique_pkey"'
 
 
 def test_a_null_in_a_required_column_is_a_not_null_violation() -> None:
-    refusal = google_exceptions.BadRequest("Required field name cannot be null")
+    refusal = google_refusal(google_exceptions.BadRequest, "Required field name cannot be null")
     error = as_postgres(refusal)
     assert isinstance(error, asyncpg.NotNullViolationError)
     assert error.sqlstate == "23502"
@@ -49,7 +52,7 @@ def test_a_null_in_a_required_column_is_a_not_null_violation() -> None:
     ],
 )
 def test_a_concurrent_update_abort_is_a_serialization_failure(message: str) -> None:
-    refusal = google_exceptions.BadRequest(message)
+    refusal = google_refusal(google_exceptions.BadRequest, message)
     assert is_concurrent_abort(refusal)
     error = as_postgres(refusal)
     assert isinstance(error, asyncpg.SerializationError)
@@ -58,7 +61,7 @@ def test_a_concurrent_update_abort_is_a_serialization_failure(message: str) -> N
 
 
 def test_any_other_refusal_is_left_as_it_is() -> None:
-    refusal = google_exceptions.BadRequest("Syntax error: Unexpected keyword FROM at [1:8]")
+    refusal = google_refusal(google_exceptions.BadRequest, "Syntax error: Unexpected keyword FROM at [1:8]")
     assert as_postgres(refusal) is None
     assert not is_concurrent_abort(refusal)
 
@@ -97,19 +100,21 @@ def test_a_constraint_name_that_cannot_be_read_back_is_refused() -> None:
 
 class TestATableNewerThanTheTransaction:
     def test_a_time_travel_refusal_is_one(self) -> None:
-        refusal = google_exceptions.BadRequest(
-            "Invalid time travel timestamp 1765650000000 for table proj:ds.things@1765650000000"
+        refusal = google_refusal(
+            google_exceptions.BadRequest,
+            "Invalid time travel timestamp 1765650000000 for table proj:ds.things@1765650000000",
         )
         assert is_table_newer_than_transaction(refusal)
 
     def test_a_table_not_found_is_one_only_for_a_table_stored_since(self) -> None:
-        refusal = google_exceptions.BadRequest(
-            "Not found: Table proj:ds.things__tt3_lock was not found in location US at [2:1]"
+        refusal = google_refusal(
+            google_exceptions.BadRequest,
+            "Not found: Table proj:ds.things__tt3_lock was not found in location US at [2:1]",
         )
         assert is_table_newer_than_transaction(refusal, ["things"])
         assert not is_table_newer_than_transaction(refusal, ["others"])
         assert not is_table_newer_than_transaction(refusal)
 
     def test_another_refusal_is_not_one(self) -> None:
-        assert not is_table_newer_than_transaction(google_exceptions.BadRequest("no"), ["things"])
+        assert not is_table_newer_than_transaction(google_refusal(google_exceptions.BadRequest, "no"), ["things"])
         assert not is_table_newer_than_transaction(ValueError("Invalid time travel timestamp"))

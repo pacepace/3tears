@@ -417,7 +417,9 @@ class TestTransactions:
             """open a transaction that takes the table's lock row, as a writer does, and walk away from it."""
             begun = client.query("BEGIN TRANSACTION", job_config=bigquery.QueryJobConfig(create_session=True))
             begun.result()
-            session = begun.session_info.session_id
+            opened = begun.session_info
+            assert opened is not None
+            session = str(opened.session_id)
             config = bigquery.QueryJobConfig(
                 connection_properties=[bigquery.ConnectionProperty("session_id", session)],
                 default_dataset=bigquery.DatasetReference(project, dataset),
