@@ -42,7 +42,13 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 #: environment variables that hold a credential, or switch on a run that spends one
 _CREDENTIALS: frozenset[str] = frozenset(
-    {"OTS_REDSHIFT_PASSWORD", "CLAUDE_CODE_OAUTH_TOKEN", "TAVILY_API_KEY", "THREETEARS_LIVE_CLAUDE_CLI"}
+    {
+        "OTS_REDSHIFT_PASSWORD",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "TAVILY_API_KEY",
+        "THREETEARS_LIVE_CLAUDE_CLI",
+        "THREETEARS_TEST_BIGQUERY_DATASET",
+    }
 )
 
 #: conftest fixtures that resolve a credential for the tests requesting them

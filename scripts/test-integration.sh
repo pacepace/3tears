@@ -44,6 +44,8 @@ cd "$REPO_ROOT"
 # pool's child-process services, which testcontainers can't stand in for). That needs Docker and a
 # machine with room: one package at a time on a laptop.
 HERE_FILES=(
+    packages/core/tests/live/test_bigquery_l3_contract_live.py
+    packages/core/tests/live/test_bigquery_l3_store_live.py
     packages/datasources/tests/integration/test_redshift_driver_live.py
     packages/datasources/tests/integration/test_redshift_fetch_within_live.py
     packages/datasources/tests/integration/test_transaction_redshift_live.py

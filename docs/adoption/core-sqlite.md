@@ -10,19 +10,20 @@ YugabyteDB, directly or through the NATS proxy) and the [git store](core-git.md)
 |---|---|---|
 | `SqlL3Backend` (Postgres / YugabyteDB) | many pods, many writers, data a platform shares; migrations, indexes, SQL | `SchemaBackedCollection`, `DataStore`, `DurableStoreCollection`; every feature (change notes, scope epochs, delta files, Arrow copies, partition loads) |
 | `SqliteL3Backend` (a file) | one process on one machine, no database server and no NATS: a local tool's state (queues, ledgers, watches) that must survive a restart | `SchemaBackedCollection` and `DurableStoreCollection`: save, read, compare-and-swap, delete, scans, many-row writes, a caller's transaction |
+| `BigQueryL3Backend` (a dataset; [the BigQuery L3](core-bigquery.md)) | the durable data is in BigQuery already; every statement is a job of seconds and a table has one writer at a time, so not as a row store | `SchemaBackedCollection` and `DurableStoreCollection`: the same operations as the SQLite store, across many processes |
 | `GitDurableStore` (a working tree) | authored data that wants git's history, diffs, reverts and hand edits | `DurableStoreCollection`; one commit per change set, one writer per repository |
 
 The same collections run on SQLite and on Postgres: moving a deployment from one to the other is the L3 URL in its
 configuration (`l3_store`, below) and, on many machines, an L2. What both stores owe a collection, and what all
 three owe, is one contract suite (`packages/core/tests/l3_contract.py`) each store runs unchanged:
 
-- every L3 (Postgres, SQLite, git): a row written whole and read back, the conflict mode a write asks for, the
+- every L3 (Postgres, SQLite, BigQuery, git): a row written whole and read back, the conflict mode a write asks for, the
   compare-and-swap on `date_updated`, deletes, composite keys, equality scans, many rows at once, a transaction
   committing whole or not at all, and a `DurableStoreCollection` over it with L2 and without;
-- the schema stores (Postgres, SQLite): typed values from the registered `TableSchema` (UUID, `NUMERIC` as
+- the schema stores (Postgres, SQLite, BigQuery): typed values from the registered `TableSchema` (UUID, `NUMERIC` as
   `Decimal`, bytes, a naive instant read as UTC), an update rewriting the columns it names and keeping the rest,
   immutable columns, the schema's conflict mode, the NULL-safe and the ordered compare-and-swap, the unique indexes
-  and constraints and the `NOT NULL` columns the schema declares (refused as the same `asyncpg` exceptions on both),
+  and constraints and the `NOT NULL` columns the schema declares (refused as the same `asyncpg` exceptions on each),
   truncate and raw SQL.
 
 ## Use

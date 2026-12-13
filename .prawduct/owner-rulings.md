@@ -5,6 +5,16 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-13.** On BigQuery as a durable store, shown a store kept outside this repo that held the four basic
+operations and about fifteen methods no contract here names: "we have sqlite l3, postgres l3, git l3, this needs to
+add in like those, no half way done. SO do this all the way this time." Asked before that whether an application
+converted to 3tears keeps BigQuery as a full peer of Postgres (A) or drops it (B): "A". So BigQuery is built here as a
+supported L3 beside Postgres and SQLite: it passes the shared contract's schema tier and the collection tier unchanged,
+it carries no method outside this repo's contracts, and the keyed helpers run on it. Earlier the same day, on the
+operations that store has and this repo's contracts lack, becoming optional contracts every SQL store implements:
+"yes". Plan: `build-plan-bigquery-l3.md` (the store), then the keyed helpers and the added contracts on their own
+branches.
+
 **2026-12-03** (derived, not newly given). Whether 0.97.0 keeps a copy's read of the old whole-table record
 (`legacy_whole_record`), which #1395 left open when it kept develop's contract step. Derived from the owner's
 rolling-upgrade ruling of 2026-11-12 (`rolling_upgrade`: a release reads what the release before it writes, during a

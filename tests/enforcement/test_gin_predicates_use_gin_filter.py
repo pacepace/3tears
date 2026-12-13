@@ -24,7 +24,8 @@ GIN index forced by plan hint; ``scripts/probe-ybgin-shapes.py`` re-runs that me
 So a string literal fails the guard when it contains ``?|`` or ``&&``, or an ``@@`` that is
 not against ``plainto_tsquery`` / ``phraseto_tsquery``, and it is not the argument of a
 ``gin_filter(...)`` call. Docstrings and the arguments of ``re`` calls are not SQL and are
-skipped (``results?|outputs?`` is a regex alternation, not an operator).
+skipped (``results?|outputs?`` is a regex alternation, not an operator). ``@@row_count`` is GoogleSQL's
+system variable for the rows a script's last statement wrote, not a match, and is not counted as one.
 
 What it cannot see: a predicate assembled from fragments that are each innocent on their
 own, SQL outside ``packages/*/src``, and ``pg_trgm`` similarity (``name % $n``), which
@@ -55,6 +56,9 @@ _INDEX_SERVED_FULL_TEXT = re.compile(
     r"@@\s*(?:plainto_tsquery|phraseto_tsquery)\s*\(|(?:plainto_tsquery|phraseto_tsquery)\s*\([^()]*\)\s*@@"
 )
 _ANY_OF = re.compile(r"\?\||&&")
+#: GoogleSQL's count of the rows the last statement of a script wrote: a system variable, written with the same two
+#: characters as the full-text match and no operator at all
+_GOOGLESQL_ROW_COUNT = re.compile(r"@@row_count\b")
 
 
 def _refused_shape(text: str) -> bool:
@@ -65,7 +69,8 @@ def _refused_shape(text: str) -> bool:
     :return: whether ``?|`` or ``&&`` appears, or an ``@@`` not against plainto / phraseto
     :rtype: bool
     """
-    unserved_full_text = len(_ANY_FULL_TEXT_MATCH.findall(text)) > len(_INDEX_SERVED_FULL_TEXT.findall(text))
+    not_refused = len(_INDEX_SERVED_FULL_TEXT.findall(text)) + len(_GOOGLESQL_ROW_COUNT.findall(text))
+    unserved_full_text = len(_ANY_FULL_TEXT_MATCH.findall(text)) > not_refused
     return unserved_full_text or bool(_ANY_OF.search(text))
 
 
@@ -245,6 +250,17 @@ def test_each_refused_shape_is_caught_when_unwrapped(sql: str) -> None:
 def test_each_served_shape_is_left_alone(sql: str) -> None:
     offenders, wrapped = find_unfiltered_gin_predicates(f"QUERY = {sql!r}\n", "probe.py")
     assert not offenders and not wrapped
+
+
+def test_googlesql_s_row_count_is_no_full_text_match() -> None:
+    offenders, wrapped = find_unfiltered_gin_predicates("STEP = 'SET n = n + @@row_count;'\n", "probe.py")
+    assert not offenders and not wrapped
+
+
+def test_a_full_text_match_beside_a_row_count_is_still_caught() -> None:
+    source = "QUERY = \"SET n = @@row_count; SELECT 1 WHERE v @@ to_tsquery('english', $1)\"\n"
+    offenders, _ = find_unfiltered_gin_predicates(source, "probe.py")
+    assert offenders
 
 
 def test_a_wrapped_predicate_passes_and_counts() -> None:

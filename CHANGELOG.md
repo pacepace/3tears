@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a BigQuery dataset as an L3
+
+**Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
+`l3_store("bigquery://<project>/<dataset>[?location=<location>]")`: the tables of one BigQuery dataset behind the
+durable-store seams, held to the contract suite the Postgres and SQLite stores keep. It creates a registered table
+or checks the stored one (a nullable or defaulted column is added; any other difference raises
+`BigQueryStoreFormatError`), enforces the primary key, unique constraints, unique indexes and declared `NOT NULL`
+itself, raises the `asyncpg` exceptions Postgres raises, runs a caller's transaction as a BigQuery session, and
+rewrites raw statements written for Postgres. Every statement is a job of seconds and a table has one writer at a
+time (docs/adoption/core-bigquery.md).
+
+**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears-core[bigquery]` and
+names the dataset in its L3 URL.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
