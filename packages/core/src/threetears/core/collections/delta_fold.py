@@ -3788,7 +3788,8 @@ class DeltaFolds:
         so the reset came after every row the full holds, and every row L3 holds now was written by the reset or a
         write after it, each with its file saved first (decision 11), uncovered, so a leftover here.
 
-        WHY held (cobalt dev 2026-12-12, reversing the refusal 143e6dd00 kept for this case): a cold start after a hub
+        WHY held (cobalt dev 2026-12-12, reversing the earlier rule that refused the recovery over an owed file the walk
+        past the floor does not name, as one it could not place): a cold start after a hub
         reset publishes the full AT the reset record (11:14:06.708Z, lsf_projections at ``:702921``, 0 rows; again
         12:21:52.945Z at ``:711043``), and the list walk, which starts at the log's front below the full, writes the
         owed clear for that same record 0.9 s later (11:14:07.623Z, 12:21:53.797Z). The name never reads as covered
