@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a lane may declare the scope families it owns, and an old writer's mark of another lane's scope stays out
+
+**Added.** `ScopeEpochs(..., owns=LaneOwnership(families={"lsf": ("lsf:", "keep:")}, withheld=frozenset({"lsf"})))`.
+Declared, a `touch` (or a `commit`'s named scopes) on a lane of a scope whose family another lane owns, and a `begin`
+of a lane declared to begin withheld that is not, raise `LaneOwnershipError` (a `ValueError`; `.lane`, `.scope`,
+`.owner`) before anything is sent: a check in memory, no read. A scope no prefix leads is any lane's; the default lane
+owns none. Undeclared (`owns=None`, the default) every statement and answer is as before.
+
+**Fixed (the rolling-upgrade takeover).** A commit of a lane (an abandon's included: a reader's `settled()`, a new
+holding's `begin`, `abandon_own`) that finds a pending mark on its lane of a scope another lane owns -- an old pod's
+AP-lane mark of an `lsf:` scope, left by a write that died -- now withholds it at its own write's version (`+D` becomes
+`-D`) instead of moving it, so that write's rows never count (`committed_bounds` stays below `D`; the scope's epoch does
+not move). The owning lane's commit of the scope with `release_from` naming the old lane (the rescue) releases it, as
+before. No new read: the commit already reads its lane's pending marks through the pending index (five changed scopes
+at a night of 3,000: the five marks and any such old mark); one keyed statement more only when such a mark is found.
+
+**Consumers (reports).** Declare `LaneOwnership` from `pod/lanes.py` (the LSF lane owns `lsf:` and `keep:`; the LSF
+lane begins withheld) and pass `owns=` to every `ScopeEpochs` given a lease (`writer=` or `writers=`), the copy's
+settling reader included: the abandon runs in whichever instance holds one, and one without `owns` still moves the old
+mark. Keep `release_from=("ap",)` on LSF commits until the pre-roll check finds no AP-lane mark of an `lsf:` scope.
+Not covered: the hub's `load_files` touch (`ddl.row_epoch.touch_lane_marks`) has no declaration, so the pod's own
+refusal (`lanes.change_breaches`) remains the line there; a mark such a load leaves is withheld at the lane's next
+commit.
+
 ### core: a copy counts a withheld state's change only once that state committed at the change's write
 
 **Fixed.** A `CopyFollower` started from the volume (alone or with a checkpoint) while a dead write left states

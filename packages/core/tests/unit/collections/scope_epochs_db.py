@@ -60,6 +60,7 @@ class EpochsDb:
 
     :param issued: whether the table has the ``issued`` column (the lanes' expand step); False is the table as it was
     :ivar sent: every statement sent: (connection id, statement, arguments); 0 is the pool's own (no transaction)
+    :ivar answered: the rows each statement of ``sent`` answered, by its place there
     """
 
     def __init__(self, *, issued: bool = True) -> None:
@@ -67,6 +68,8 @@ class EpochsDb:
         extra = ", issued BIGINT" if issued else ""
         self._duck.execute(f'CREATE TABLE "{TABLE}" ({_COLUMNS}{extra})')
         self.sent: list[tuple[int, str, tuple[Any, ...]]] = []
+        #: the rows each statement of :attr:`sent` answered, in the same order (a test's count of rows read)
+        self.answered: list[int] = []
         # key -> {connection id: "share" | "update"}: the row locks open transactions hold
         self._locks: dict[str, dict[int, str]] = {}
         self._ids = count(1)
@@ -113,6 +116,8 @@ class EpochsDb:
         :return: the rows it answers
         """
         self.sent.append((conn_id, sql, params))
+        # a statement refused answers no row; its place in ``answered`` is kept so the two lists stay aligned
+        self.answered.append(0)
         locked = _LOCKED.search(sql)
         if locked is not None:
             mode = "update" if locked.group(1) == "UPDATE" else "share"
@@ -136,7 +141,9 @@ class EpochsDb:
         if found.description is None:
             return []
         names = [column[0] for column in found.description]
-        return [dict(zip(names, row, strict=True)) for row in found.fetchall()]
+        rows = [dict(zip(names, row, strict=True)) for row in found.fetchall()]
+        self.answered[-1] = len(rows)
+        return rows
 
     def release(self, conn_id: int) -> None:
         """every lock connection ``conn_id`` holds, released at its transaction's end."""
