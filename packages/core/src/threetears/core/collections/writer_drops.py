@@ -25,9 +25,11 @@ statement (the owner's ruling: the per-group knowledge is not an L3 table read a
   2026-12-03): until the copy applies a removal its held units still show the unit, and a load of an older unit of the
   group was named as let go, leaving the group holding neither. An entry goes once the copy holds its commit: the
   copy's mark of the table (``CopyFollower.current()``'s marks) at or past the token, and none of the entry's scopes held
-  back by the copy's label (a ``PartialStamp``'s ``held``; a removal spanning every scope, the empty prefix, waits for
-  none held back). From then the copy's own held units are the truth. No clock and no poll: it is pruned at the next
-  call, from the position the caller hands in.
+  back by the copy's label for a write in progress (a ``PartialStamp``'s ``held`` less its ``withheld``; a removal
+  spanning every scope, the empty prefix, waits for none so held). A scope only withheld does not keep an applied entry
+  (2026-12-13, the forecast loader waiting on itself: "A scope a dead write withheld" below). From then the copy's own
+  held units are the truth. No clock and no poll: it is pruned at the next call, from the position the caller hands
+  in. :meth:`WriterDrops.noted_why` says, from memory, why each noted scope is still noted.
 - **The load's own removals**: the key prefixes a replacing load removes in its own commit (``name(replaces=)``, the
   prefixes of its ``LoadDelta.replaces``, or of its delete markers then new rows in one commit). The load is named
   before its commit, so its removal is not in the note yet; a unit held and written is one unit at its largest order
@@ -82,6 +84,13 @@ replacing is refused again until the copy applies the releasing commit. Nor whil
 commit touching the scope (the copy behind this writer's own commit, as before). The load's commit touches the scope
 and releases it. Nothing is read for it: the label already carries the scopes, so a load with no scope withheld does
 exactly what it did.
+
+The dead write's own commits, once the copy has applied them, leave the note (reports' dev, 2026-12-13 05:41Z: an LSF
+update died on an L3 statement timeout, the process stayed up, and its landed commits stayed noted for good, because
+each touched a withheld scope; the loader leaves a noted state out of its loads, so it waited on itself). Such an entry
+stands for rows the copy shows only after a later commit touches the scope: the rescue above, which replaces what the
+dead write left, or another write, after which the copy is the truth. So a scope only withheld no longer keeps an
+applied entry; an entry the copy has not applied is kept, and the refusal above still holds for it.
 
 **Tied to the writer's own holdings by its caller** (the owner's ruling, 2026-12-03). The object holds and checks no
 lease. The caller keeps one :class:`WriterDrops` across its own takes of the table's write lease, and makes a new one
@@ -210,6 +219,7 @@ __all__ = [
     "DropCounts",
     "LogHead",
     "NamedDrops",
+    "NotedWhy",
     "ScopeNotReadyError",
     "WriterCopy",
     "WriterDecision",
@@ -344,6 +354,32 @@ class WriterCopy:
             held = frozenset(getattr(stamp, "pending", frozenset()))
         withheld = frozenset(getattr(stamp, "withheld", frozenset())) & held
         return cls(copy=copy, applied=marks.get(table), held=held, derived=not settle_due, withheld=withheld)
+
+
+@dataclass(frozen=True, slots=True)
+class NotedWhy:
+    """why each scope of a writer's note is still noted (:meth:`WriterDrops.noted_why`), as the scopes are named
+    (:meth:`WriterDrops.scope_of`). A scope in both kinds of entry is in :attr:`behind` alone: the copy's apply ends
+    that wait first.
+
+    :ivar behind: scopes of an entry whose token the copy's mark has not reached (or the copy has no mark yet): the
+        copy's next apply ends it, so a caller may wait for it
+    :ivar held: scopes of entries the copy has applied, kept only because its label holds a scope of the entry for a
+        write in progress (held, not only withheld): only that write's commit or abandon ends it, never the copy's
+        apply, so a caller never waits on it blind
+    """
+
+    behind: frozenset[str] = frozenset()
+    held: frozenset[str] = frozenset()
+
+    @property
+    def scopes(self) -> frozenset[str]:
+        """every noted scope, of either why.
+
+        :return: the scopes
+        :rtype: frozenset[str]
+        """
+        return self.behind | self.held
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,18 +695,56 @@ class WriterDrops:
             self._incarnation = incarnation
             self._noted_changed()
             return
+        # the scopes that keep an applied entry: those the label holds for a write in progress, never those only
+        # withheld. WHY (reports' dev, 2026-12-13 05:41Z, the forecast loader waiting on itself): an update died part
+        # way, its scopes were withheld, and its landed commits stayed noted for good, because every withheld scope
+        # counted as held; the loader leaves a noted state out of its loads, and only a load of it could release it. A
+        # scope only withheld shows a commit only after a later write touches it and commits: a rescue, which replaces
+        # what the dead write left (``ready``'s ``replacing``: its removals count for nothing), or another write, after
+        # which the copy is the truth. A unit the dead write added that the copy lacks only names fewer drops (the
+        # decision is monotone), and a group holds its state, so no other state's decision moves. The label says a
+        # scope is only withheld only when the copy holds it at its last committed epoch (``CopyFollower._label``),
+        # and a table's mark passes a commit only once nothing of it is left pending (``CopyFollower._marks_current``),
+        # so a stale "withheld" never sits beside a live write's applied token (``test_copy_follower``'s
+        # test_a_label_saying_only_withheld_never_sits_beside_a_mark_past_a_live_writes_commit). An entry not applied
+        # yet is kept as before: ``ready`` still refuses a withheld scope it touches
+        live = copy.held - copy.withheld
         applied_tokens = [
             token
             for token, noted in self._note.items()
             if (at := split_generation_token(token)) is not None
             and at[0] == incarnation
             and at[1] <= applied
-            and not noted.scopes & copy.held
-            and not (noted.every_scope and copy.held)
+            and not noted.scopes & live
+            and not (noted.every_scope and live)
         ]
         if applied_tokens:
             self._note = without_entries(self._note, applied_tokens)
             self._noted_changed()
+
+    def noted_why(self, copy: WriterCopy) -> NotedWhy:
+        """why each scope of the note is still noted, once the note is pruned by ``copy``: the copy behind the entry's
+        token (its next apply ends it), or the entry applied but kept because the label holds a scope of it for a write
+        in progress (only that write's commit or abandon ends it). From memory alone: no L3, no NATS.
+
+        WHY (reports' dev, 2026-12-13 05:41Z, the forecast loader waiting on itself): the loader waited for its copy
+        whenever any state was noted, without asking whether the wait could end, and it never did. A caller waits only
+        on :attr:`NotedWhy.behind`, and treats :attr:`NotedWhy.held` as something no wait ends.
+
+        :param copy: the writer's copy now
+        :ptype copy: WriterCopy
+        :return: the noted scopes by why
+        :rtype: NotedWhy
+        """
+        self._prune(copy)
+        mark = None if copy.applied is None else split_generation_token(copy.applied)
+        behind: set[str] = set()
+        held: set[str] = set()
+        for token, noted in self._note.items():
+            at = split_generation_token(token)
+            applied = mark is not None and at is not None and at[0] == mark[0] and at[1] <= mark[1]
+            (held if applied else behind).update(noted.scopes)
+        return NotedWhy(behind=frozenset(behind), held=frozenset(held - behind))
 
     def _noted_changed(self) -> None:
         """the note's size gauge, after the note changed (a sum over its few entries: no rows read)."""
