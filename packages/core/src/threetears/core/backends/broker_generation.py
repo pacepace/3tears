@@ -99,6 +99,7 @@ __all__ = [
     "GENERATION_BY_EPOCH",
     "GENERATION_UNAVAILABLE_ERROR_CODE",
     "HUB_CAPABILITIES_FIELD",
+    "MARKER_VERSIONS",
     "STAMPS_EPOCH_FIELD",
     "STAMP_S_MIN_FIELD",
     "BlockNamed",
@@ -168,6 +169,13 @@ HUB_CAPABILITIES_FIELD: Final = "hub_capabilities"
 #: advances nothing for them, and the copy would be silently stale. A new name on the wire: a hub that switched tables
 #: by their trigger announces the old one, which a pod on this release refuses (the outage-window cutover)
 GENERATION_BY_EPOCH: Final = "generation_by_epoch"
+
+#: the broker writes a run marker's and a table reset's write version: it reads ``source_version`` on a prefix delete
+#: and on a reset (the one empty prefix) and stamps it on each marker (``RUN_MARKER_VERSION``). A broker built before it
+#: ignores the field without an error, and every marker it writes is unversioned, so a dead write's clear counts for
+#: every reader. A writer that stamps its markers refuses such a hub at its start
+#: (:func:`~threetears.core.collections.run_markers.require_marker_versions`). The hub imports this name.
+MARKER_VERSIONS: Final = "marker_versions"
 
 #: the request field naming, for each table a collection's write changes, the rows it changes:
 #: ``{table: [ChangedRow, ...]}``, each row as ``ChangedRow`` dumps it (``ids``, and the optional

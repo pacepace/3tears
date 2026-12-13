@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer refuses, at its start, a hub that would drop its markers' write version
+
+**Added.** `MARKER_VERSIONS` (`"marker_versions"` on the wire, beside `GENERATION_BY_EPOCH` in
+`threetears.core.backends.broker_generation`): the hub capability saying its broker writes the `source_version` a
+prefix delete and a table reset carry on each run and reset marker. A broker built before it ignores the field without
+an error, so every marker is unversioned and a dead write's clear counts for every reader.
+`threetears.core.collections.run_markers.require_marker_versions(l3)` asks a hub-reached L3 once
+(`hub_capabilities`) and raises `MarkerVersionsMissingError` (`.capability`; a `RuntimeError`) when the hub does not
+announce it, naming the fix: roll the hub to a build that announces it before the pods. An L3 reached directly (a SQL
+pool) is not asked. It sits beside `RUN_MARKERS_SCHEMA`, which every writer of markers already imports, not in the
+copy follower, because the writer needs it and a copy does not.
+
+**Consumers.** The hub announces `MARKER_VERSIONS` in `HUB_CAPABILITIES` (its broker already writes the version:
+`broker/prefix_delete.py`). Reports calls `require_marker_versions(session.backend)` at its pod's start, before it
+contends for the writer lease, and fails the start on `MarkerVersionsMissingError`; roll the hub first.
+
 ### core: a load's replaced runs and a table reset carry the write's version, and a reset obeys the rule
 
 **Fixed** (the owner's ruling of 2026-12-13: a row or marker counts for a state only once that state committed at the
