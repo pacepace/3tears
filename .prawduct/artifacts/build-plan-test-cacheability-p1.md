@@ -115,6 +115,28 @@ measure: the share cacheable, the share served when an unchanged tree runs again
 - 07 deferred to the owner: the repo holds no testament agent block to refresh (the advice fires because none exists).
   Adding v9 puts 163 lines into every session's context, and its "run `testament run`, not pytest" overlaps the repo's
   own "always the scripts" rule, which hands off to testament. Asked rather than added.
+- Run P (pinned, 915f5da3d): default 48,304 of 64,578 cacheable (74.8%, P1-cache), up from 58.6%. Reds the pin
+  made (in P1 and P2, absent from B1/B2): three git-store tests (a pinned now against git's commit dates and file
+  mtimes), the observe shutdown bound (a log record stamped on the flush worker's thread against a pinned
+  `time.time()`), and search's TLS test (certificates dated on the pinned clock, checked by OpenSSL on the real one;
+  its name-mismatch sibling passed for the wrong reason). Every other P failure is in B too or is brooks-14th-mbp's
+  overload (300 s stalls, OOM kills, a Chromium crash).
+- 03: the outside-clock comparisons are `live_sites` (the two git-store functions, search's certificate helper), not
+  per-test markers: every caller of those functions meets an outside clock, so the site is the honest place. The
+  observe test measures its bound on `time.monotonic` at both ends instead (a duration, which the pin never touches).
+- 04 after P: scrape's four test modules built a `CollectionRegistry` at import (its origin id is a uuid7), the
+  largest non-evals process-scope cause besides shared_arrow (2,233 items); built on first use now. models' unit tests
+  read `~/.config/anthropic/active_config` through the SDK (141); a models conftest points `ANTHROPIC_CONFIG_DIR` at
+  an empty temp directory. A memory test wrote a probe module into the source tree (795 results without a same-inputs
+  key); it writes under `tmp_path`. Tests whose subject is a shell script or a fresh interpreter are declared by site.
+- 05: the evals branch is cut from evals/main's tip at the time (98f57657, which contains ea4371512) and carries the
+  same pin table; evals/main already draws `bet_order` and `_repeated_reach` from its own `SeededDraw`, so the largest
+  process-scope evals cause in develop's run is fixed on the evals line already and reaches develop with its next
+  merge. Seeded `random.Random` draws in evals tests (~150 sites, seven certificate-fed helpers) are left: `SeededDraw`
+  lacks `choices`/`random`/`gauss`, and converting them changes the sampled replicates; written up for phase 2.
+- 06: findings only, measured (see the PR body): YugabyteDB's suite spends 39% of its time (52,003 s in 7 days) in
+  memory's `applied_schema`, 833 setups at a 62 s mean, so `tests/pg_template.py`'s kept schema is dropped and
+  re-migrated almost every test; the long poles of the unit suite are evals render checks and #1461's.
 - 04: what the pin leaves live in the touched files: `nats_proxy._ProxyConnection._copy_payload` / `_tx_payload`
   (`os.urandom` on a thread other than the test's); `nats_proxy.py` is #1447/#1461's, so written up.
 
