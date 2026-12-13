@@ -55,7 +55,7 @@ a set) serves it whatever its order: it reads at most one row a value.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -908,17 +908,53 @@ class CountCut:
         :return: the condition
         :rtype: str
         """
-        if self.bounds:
-            cases = " ".join(
-                f"WHEN '{value.replace(chr(39), chr(39) * 2)}' THEN {int(bound)}" for value, bound in self.bounds
-            )
-            bound = f"CASE {scope} {cases} ELSE {int(self.floor)} END"
-        else:
-            bound = str(int(self.floor))
+        return self._under(version, self._bound(scope))
+
+    def _bound(self, scope: str) -> str:
+        """the committed bound of a row whose scope text is ``scope`` (SQL): a ``CASE`` of literals, else the floor."""
+        if not self.bounds:
+            return str(int(self.floor))
+        cases = " ".join(
+            f"WHEN '{value.replace(chr(39), chr(39) * 2)}' THEN {int(bound)}" for value, bound in self.bounds
+        )
+        return f"CASE {scope} {cases} ELSE {int(self.floor)} END"
+
+    def _under(self, version: str, bound: str) -> str:
+        """the rule of a write version ``version`` under the committed bound ``bound`` (SQL terms)."""
         terms = [f"{version} IS NULL", f"{version} <= {bound}"]
         if self.open_from is not None:
             terms.append(f"{version} >= {int(self.open_from)}")
         return f"({' OR '.join(terms)})"
+
+    def reset_epoch(self, scope: str, marker: str, newest: Callable[[str], str]) -> str:
+        """the epoch of the table's newest reset marker that counts for a row whose scope text is ``scope``: the same
+        rule as a row's and a run marker's, judged for the row's state (a reset clears every state, so a dead write's
+        reset hides only the states that write committed). ``newest(condition)`` answers the newest reset marker read
+        as ``marker`` passing ``condition`` (a scalar subquery); it is asked once a distinct bound, each condition
+        naming its bound as a literal, so no subquery names the row: each is uncorrelated, read once a statement, and
+        a ``CASE`` on the row's bound picks among them.
+
+        WHY not one subquery naming the row's scope: correlated, it is a read of the run-marker table a row (a
+        rebuild of a state's part reads every version of it); uncorrelated, a branch is read at most once a statement,
+        a backward seek of the run-marker table's key that stops at the first reset counting under its bound.
+
+        :param scope: the row's scope as text, TRUSTED SQL
+        :ptype scope: str
+        :param marker: the alias ``newest`` reads the reset markers by
+        :ptype marker: str
+        :param newest: the newest reset marker's epoch passing a condition, as a scalar subquery (SQL)
+        :ptype newest: Callable[[str], str]
+        :return: the epoch, NULL when no reset counts (SQL)
+        :rtype: str
+        """
+        version = f"{marker}.{quote_identifier(RUN_MARKER_VERSION)}"
+        floor = int(self.floor)
+        named = sorted({int(bound) for _, bound in self.bounds} - {floor})
+        otherwise = newest(self._under(version, str(floor)))
+        if not named:
+            return otherwise
+        cases = " ".join(f"WHEN {bound} THEN {newest(self._under(version, str(bound)))}" for bound in named)
+        return f"CASE {self._bound(scope)} {cases} ELSE {otherwise} END"
 
     def of_row(self, row: str) -> str:
         """:meth:`condition` of a versioned table's version read as ``row``.
@@ -1396,11 +1432,22 @@ def reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
         return None
     schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
     literal = "'" + table.name.replace("'", "''") + "'"
-    newest = (
-        f"(SELECT reset_mark.epoch FROM {quoted_table(schema + table.resets)} AS reset_mark "
-        f"WHERE reset_mark.table_name = {literal} AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
-        f"AND reset_mark.prefix = '' ORDER BY reset_mark.epoch DESC LIMIT 1)"
-    )
+    marks = quoted_table(schema + table.resets)
+
+    def newest_of(counted: str) -> str:
+        return (
+            f"(SELECT reset_mark.epoch FROM {marks} AS reset_mark "
+            f"WHERE reset_mark.table_name = {literal} AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
+            f"AND reset_mark.prefix = ''{counted} ORDER BY reset_mark.epoch DESC LIMIT 1)"
+        )
+
+    if table.counts is None:
+        newest = newest_of("")
+    else:
+        # under a count cut a reset counts for a row's state only once that state committed at the reset's write, as
+        # a run marker does (CountCut.reset_epoch): a dead write's reset hides no state it did not commit
+        scope = f"CAST({row}.{quote_identifier(table.counts.column)} AS text)"
+        newest = table.counts.reset_epoch(scope, "reset_mark", lambda counted: newest_of(f" AND {counted}"))
     return f"{row}.{quote_identifier(table.epoch)} >= coalesce({newest}, {_NO_RESET})"
 
 

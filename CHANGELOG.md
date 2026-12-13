@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a load's replaced runs and a table reset carry the write's version, and a reset obeys the rule
+
+**Fixed** (the owner's ruling of 2026-12-13: a row or marker counts for a state only once that state committed at the
+row's own write). Two marker writers still wrote NULL, which always counts, so a write that died after their commit
+hid a state's committed rows from a rebuild and a recovery: `load_files`' delete of the prefixes a load replaces
+(`LoadDelta.replaces`) now stamps each run marker with the load's `write_version`, and `reset_table` stamps its reset
+marker with the `source_version` it is given. A read under a count cut (`counting`) now judges the table's reset marker
+for each row's state as it judges a run marker: `reset_cut` asks `CountCut.reset_epoch`, one uncorrelated keyed seek of
+the run-marker table's key `(table_name, scope, prefix)` a distinct bound, read at most once a statement, reading the
+table's reset markers from the newest back to the first that counts (the dead writes' resets plus one). Reads outside
+a cut are unchanged. An operator's `TRUNCATE` marker (`record_table_reset`) is no write's and stays unstamped.
+
+**Added.** `SchemaBackedCollection.reset_table(conn=, source_version=None)`; `table_reset_marker_sql(stamped=False)`
+(stamped: `$3` the write's version); `CountCut.reset_epoch`. **Consumers:** reports passes its write's version to
+`reset_table(conn=conn, source_version=version)` beside its `delete_prefixes(..., source_version=version)`, after
+`RUN_MARKERS_EXPAND` ran (it already has). A load of a versioned table naming `write_version` with `replaces` stamps
+with no change of call: it needs that column on a direct pool and, on the rail, the hub that takes `source_version` on
+a run marker (the one reports' `delete_prefixes(source_version=)` already needs). The hub's broker must accept `source_version` on the reset request (the one empty prefix), which it
+refuses today, and write it with `table_reset_marker_sql(stamped=True)`, `[table, epoch, source_version]`; reports
+must not pass it on the rail before that hub runs. Callers passing nothing write NULL, as before.
+
 ### core: a copy counts a withheld state's change only once that state committed at the change's write
 
 **Fixed.** A `CopyFollower` started from the volume (alone or with a checkpoint) while a dead write left states

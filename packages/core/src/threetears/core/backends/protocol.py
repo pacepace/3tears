@@ -1115,7 +1115,8 @@ class PrefixDeletingStore(Protocol):
         :ptype conn: Any
         :param epoch: a versioned table's delete epoch, required for one and refused for any other table
         :ptype epoch: int | None
-        :param source_version: the write's version, stamped on each run marker; None leaves it NULL (an older writer's)
+        :param source_version: the write's version, stamped on each run marker and on a reset marker; None leaves it
+            NULL (an older writer's)
         :ptype source_version: int | None
         :return: the rows deleted, or the run markers written
         :rtype: int

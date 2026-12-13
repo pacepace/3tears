@@ -2779,8 +2779,9 @@ class _ProxyConnection:
         :ptype epoch: int | None
         :param scope: with ``epoch``, the versioned table's scope column, which every prefix names
         :ptype scope: str | None
-        :param source_version: with ``epoch``, the write's version for each run marker (``RUN_MARKER_VERSION``): sent
-            only when given, so a broker that does not write it reads the request as before (the expand step)
+        :param source_version: with ``epoch``, the write's version for each run marker and for a reset marker
+            (``RUN_MARKER_VERSION``): sent only when given, so a broker that does not write it reads the request as
+            before (the expand step)
         :ptype source_version: int | None
         :return: the rows deleted, or for a versioned table the run markers written
         :rtype: int

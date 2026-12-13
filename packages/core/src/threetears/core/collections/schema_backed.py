@@ -5071,7 +5071,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :ptype replaces: Sequence[Mapping[str, Any]]
         :param on_commit: told the delete's delta file and generation once it committed (:meth:`load_files`)
         :ptype on_commit: Callable[[Mapping[str, str], Mapping[str, str]], None] | None
-        :param write_version: the load's write version, naming the delete's delta file (:meth:`load_files`)
+        :param write_version: the load's write version, naming the delete's delta file (:meth:`load_files`) and
+            stamped on a versioned table's run markers (:meth:`delete_prefixes`' ``source_version``)
         :ptype write_version: int | None
         :param lane: the load's writer lane: a versioned table's transaction takes its turn, so the scopes it touches
             land on the lane's marks (``CallerTransaction.take_lane``); None the default lane
@@ -5092,7 +5093,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             declared = self.schema.row_epoch
             if lane is not None and declared is not None and declared.epochs is not None:
                 transaction.take_lane(declared.epochs, lane_mark(lane, ""))
-            await self.delete_prefixes(replaces, conn=conn)
+            # the load's write version on each run marker of a versioned table, as on its rows: a load that dies after
+            # this commit leaves markers no reader obeying the rule counts until their state commits (CountCut)
+            await self.delete_prefixes(replaces, conn=conn, source_version=write_version)
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
 
@@ -5709,7 +5712,7 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             case _:
                 assert_never(outcome)
 
-    async def reset_table(self, *, conn: Any) -> int:
+    async def reset_table(self, *, conn: Any, source_version: int | None = None) -> int:
         """reset this versioned table on a caller's transaction: ONE reset marker (the run-marker table's row under
         :data:`~threetears.core.ddl.run_markers.TABLE_RESET_SCOPE`, an empty prefix, the whole table) at the reset's
         epoch, and nothing deleted. Every read then sees no version older than the marker
@@ -5731,6 +5734,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
         :param conn: the caller's connection, its transaction opened by :class:`CallerTransaction`
         :ptype conn: Any
+        :param source_version: the write's version, stamped on the reset marker as :meth:`delete_prefixes` stamps a
+            run marker: a reader obeying the rule (``threetears.interfaces.keyed.keys.CountCut``) then counts the reset
+            for a state only once that state committed at the write, so a write that dies after this commit hides no
+            state's committed rows. Its run-marker table must hold the column (``RUN_MARKERS_EXPAND``). None leaves it
+            NULL (counts for every state), as before
+        :ptype source_version: int | None
         :return: the reset markers written (one)
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the table is not versioned
@@ -5765,7 +5774,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # carries the marker's epoch (2026-12-05)
         transaction.record_reset(self, epoch=epoch)
         # the empty prefix is the whole table: the store writes the table's reset marker, never a DELETE
-        written = await store.delete_prefixes(self.table_name, [{}], conn=conn, epoch=epoch)
+        # the write's version named only when given: a store or broker from before it takes the call as before
+        stamp = {"source_version": source_version} if source_version is not None else {}
+        written = await store.delete_prefixes(self.table_name, [{}], conn=conn, epoch=epoch, **stamp)
         log.debug(
             "table reset marker written on the caller's transaction",
             extra={"extra_data": {"table": self.table_name, "epoch": epoch}},

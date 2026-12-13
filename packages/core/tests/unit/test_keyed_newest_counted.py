@@ -27,7 +27,7 @@ import pytest
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import BIGINT_TYPE, INT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import row_versions
-from threetears.core.ddl.run_markers import RUN_MARKERS_EXPAND, run_marker_insert_sql
+from threetears.core.ddl.run_markers import RUN_MARKERS_EXPAND, run_marker_insert_sql, table_reset_marker_sql
 from threetears.core.keyed import KeyBatch, ThreadedDuckDB, read_keyed_arrow
 from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.keyset import keyset_scope_pages
@@ -194,3 +194,101 @@ def test_the_run_marker_declaration_holds_the_write_version_nullable() -> None:
     from_declaration = {column.name: column for column in RUN_MARKERS_SCHEMA.columns}
     assert from_declaration["source_version"].nullable
     assert RUN_MARKERS_SCHEMA.primary_key == ("table_name", "scope", "prefix", "epoch"), "the key is unchanged"
+
+
+# -- a reset marker obeys the rule as a run marker does -------------------------------------------------------------
+
+_RESET_TABLE = "nc_reset_results"
+
+_RESET_RESULTS = TableSchema(
+    name=_RESET_TABLE,
+    primary_key=("state", "id"),
+    columns=[
+        Column("state", STRING_TYPE),
+        Column("id", INT_TYPE),
+        Column("v", INT_TYPE),
+        Column("source_version", BIGINT_TYPE, nullable=True),
+    ],
+    row_epoch=row_versions("state"),
+    l1_eviction=TEST_L1_TABLE,
+)
+
+_RESET_KEYS = [("IL", 1), ("IL", 2), ("IL", 3), ("VA", 1), ("VA", 2)]
+
+
+@pytest.fixture
+def reset_db() -> Iterator[duckdb.DuckDBPyConnection]:
+    """a table reset twice, each reset marker by the store's own statement:
+
+    - an older writer's reset at epoch 80 (no write version): it counts for every state, hiding ``("IL", 3)``, v 5 by
+      write 10 at epoch 70;
+    - a reset at epoch 450 by write 50, which committed VA and died with IL withheld (IL's bound 40, the floor 60): it
+      hides VA's older rows (``("VA", 1)``, v 3 at epoch 100) and none of IL's (``("IL", 1)`` v 1 by write 10,
+      ``("IL", 2)`` v 2 by an older writer, both at epoch 100); ``("VA", 2)``, v 4 at epoch 600, is newer than both.
+    """
+    conn = duckdb.connect()
+    conn.execute(
+        f"CREATE TABLE {_RESET_TABLE} (state VARCHAR, id INTEGER, v INTEGER, source_version BIGINT, epoch BIGINT, "
+        "gone BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (state, id, epoch))"
+    )
+    conn.execute(
+        "CREATE TABLE threetears_run_markers (table_name VARCHAR, scope VARCHAR, prefix VARCHAR, epoch BIGINT)"
+    )
+    conn.execute(RUN_MARKERS_EXPAND)
+    conn.execute(
+        f"INSERT INTO {_RESET_TABLE} (state, id, v, source_version, epoch) VALUES "
+        "('IL', 1, 1, 10, 100), ('IL', 2, 2, NULL, 100), ('IL', 3, 5, 10, 70), ('VA', 1, 3, 10, 100), "
+        "('VA', 2, 4, 55, 600)"
+    )
+    conn.execute(table_reset_marker_sql(), [_RESET_TABLE, 80])
+    conn.execute(table_reset_marker_sql(stamped=True), [_RESET_TABLE, 450, 50])
+    yield conn
+    conn.close()
+
+
+def _reset_keys() -> KeyBatch:
+    return KeyBatch(("state", "id"), [[k[0] for k in _RESET_KEYS], [k[1] for k in _RESET_KEYS]], ("text", "integer"))
+
+
+async def test_a_dead_write_s_reset_hides_no_row_of_a_state_it_did_not_commit(
+    reset_db: duckdb.DuckDBPyConnection,
+) -> None:
+    """Flips if a reset marker stamped by a write that died with IL withheld hides IL's committed rows from a read
+    under the cut (a rebuild's, a recovery's: wrong data), if it stops hiding the rows of VA, a state that write
+    committed, if an older writer's unstamped reset stops counting, or if a read outside the cut changes."""
+    _ = _RESET_RESULTS
+    counted = {("IL", 1): 1, ("IL", 2): 2, ("VA", 2): 4}
+    reader = _L3(reset_db)
+    with counting({_RESET_TABLE: _CUT}):
+        keyed = _read(await read_keyed_arrow(reader, _RESET_TABLE, keys=_reset_keys(), types=_TYPES))
+        pages = [
+            page
+            async for page in keyset_scope_pages(
+                reader,
+                _RESET_TABLE,
+                ("state", "id"),
+                types=_TYPES,
+                scope_column="state",
+                scope_values=["IL", "VA"],
+                scope_array="text[]",
+                page_size=2,
+            )
+        ]
+        prefixed = [
+            page
+            async for page in read_prefix_pages_arrow(
+                reader,
+                _RESET_TABLE,
+                key=("state", "id"),
+                prefix=KeyBatch(("state",), [pa.array(["IL"], pa.string())], ("text",)),
+                types=_TYPES,
+                page_size=2,
+            )
+        ]
+    assert keyed == counted
+    assert _read(pages) == counted
+    assert _read(prefixed) == {key: v for key, v in counted.items() if key[0] == "IL"}
+    # as before outside the cut: the newest reset hides every older version, whoever wrote it
+    assert _read(await read_keyed_arrow(_L3(reset_db), _RESET_TABLE, keys=_reset_keys(), types=_TYPES)) == {
+        ("VA", 2): 4
+    }

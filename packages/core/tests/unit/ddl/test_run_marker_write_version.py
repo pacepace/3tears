@@ -7,15 +7,31 @@ writer, or a table the expand has not reached), and a stamped one binds the vers
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.collections.delta_files import LoadDelta
+from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
 from threetears.core.ddl.row_epoch import wall_clock_ms
-from threetears.core.ddl.run_markers import RUN_MARKERS_EXPAND, run_marker_insert_sql
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.core.ddl.run_markers import RUN_MARKERS_EXPAND, run_marker_insert_sql, table_reset_marker_sql
 
+from packages.core.tests.arrow_door_support import RecordingHub, collection_of
+from packages.core.tests.unit.collections.test_delta_file_stamps import _STAMPED
 from packages.core.tests.unit.ddl.test_append_only_writes import _PROJECTIONS, _held, _store
+
+
+@pytest.fixture
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """the delta files' directory: a load and a reset of a table that opts in to delta files save one."""
+    monkeypatch.setenv("THREETEARS_DELTA_FILES_DIR", str(tmp_path))
+    return tmp_path
 
 
 @pytest.fixture
@@ -65,3 +81,100 @@ async def test_a_direct_store_stamps_each_run_marker_with_the_write_version(now:
         ("ve_projections", now + 4, "PA", 8),
     ]
     assert "source_version" in inserts[0][0] and "source_version" not in inserts[1][0]
+
+
+# -- every path that writes a marker stamps the write's version it names ---------------------------------------------
+
+
+def test_a_stamped_reset_marker_binds_the_write_version_after_its_epoch_and_an_unstamped_one_is_as_before() -> None:
+    """Flips if an unstamped reset marker's statement changes (an older table holds no version column), or a stamped
+    one binds the version anywhere but after the reset's epoch."""
+    assert table_reset_marker_sql() == (
+        "INSERT INTO threetears_run_markers (table_name, scope, prefix, epoch) VALUES ($1, chr(30), '', $2)"
+    )
+    assert table_reset_marker_sql(stamped=True) == (
+        "INSERT INTO threetears_run_markers (table_name, scope, prefix, epoch, source_version) VALUES "
+        "($1, chr(30), '', $2, $3::bigint)"
+    )
+
+
+async def test_a_direct_store_stamps_a_reset_marker_with_the_write_version(now: int) -> None:
+    """Flips if a store on a direct connection drops the write's version a reset (the one empty prefix) names, or
+    stamps the reset marker of a reset that names none."""
+    conn = _held(MagicMock())
+    conn.execute = AsyncMock(return_value="INSERT 0 1")
+    conn.fetchrow = AsyncMock(return_value={"whole": None, "reach": None, "guard": "g", "noted": None})
+    store = _store(_PROJECTIONS)
+    async with CallerTransaction(conn):
+        assert await store.delete_prefixes("ve_projections", [{}], conn=conn, epoch=now + 3, source_version=41) == 1
+    async with CallerTransaction(conn):
+        assert await store.delete_prefixes("ve_projections", [{}], conn=conn, epoch=now + 4) == 1
+    inserts = [
+        call.args
+        for call in conn.execute.await_args_list
+        if call.args[0].startswith("INSERT INTO threetears_run_markers")
+    ]
+    assert inserts == [
+        (table_reset_marker_sql(stamped=True), "ve_projections", now + 3, 41),
+        (table_reset_marker_sql(), "ve_projections", now + 4),
+    ]
+
+
+def _bodies(hub: RecordingHub) -> list[dict[str, Any]]:
+    """every ``tx.delete_prefixes`` request body the hub was sent (a run delete's, a load's replace, a reset's)."""
+    return [json.loads(data) for subject, data in hub.raw if subject.endswith("tx.delete_prefixes")]
+
+
+async def test_a_reset_names_the_write_version_it_is_given_and_none_when_given_none(root: Path) -> None:
+    """Flips if ``reset_table(source_version=...)`` does not hand the write's version to the store with the reset's
+    epoch (its marker would be NULL: a dead write's reset would hide a state's committed rows from every reader), or
+    if a caller naming none (an older consumer) sends one."""
+    hub = RecordingHub(write_arrow=True)
+    collection = collection_of(_STAMPED)
+    proxy = hub.proxy()
+    store = SqlL3Backend(proxy)
+    store.register_schema(_STAMPED.name, _STAMPED)
+    collection.l3_pool = store
+    async with proxy.acquire() as conn, CallerTransaction(conn) as transaction:
+        transaction.note_write_version(17)
+        assert await collection.reset_table(conn=conn, source_version=17) == 1
+    async with proxy.acquire() as conn, CallerTransaction(conn) as transaction:
+        # an older consumer's reset: its transaction takes a write's turn, and names no version to the reset
+        transaction.note_write_version(18)
+        assert await collection.reset_table(conn=conn) == 1
+    stamped, unstamped = _bodies(hub)
+    assert stamped["prefixes"] == [{}] and stamped["source_version"] == 17 and stamped["epoch"] is not None
+    assert unstamped["prefixes"] == [{}] and "source_version" not in unstamped
+
+
+async def test_a_load_s_replaced_prefixes_are_stamped_with_the_load_s_write_version(root: Path) -> None:
+    """Flips if the run markers of the prefixes a load replaces (``load_files``' delete before its rows) do not carry
+    the load's write version (a dead load's replace would hide a state's committed rows from every reader), or if a
+    table that takes no run marker (its prefixes deleted outright) is sent one: a plain delete carries no version."""
+    hub = RecordingHub(write_arrow=True)
+    for schema in (_STAMPED, _PLAIN):
+        collection = collection_of(schema)
+        collection.l3_pool = hub.proxy()
+        await collection.load_files(
+            [],
+            columns=["office_key", "geo_id", "votes"],
+            delta=LoadDelta(rows=[], replaces=[{"office_key": "sn_NC1"}]),
+            write_version=17,
+        )
+    stamped, plain = _bodies(hub)
+    assert stamped["prefixes"] == [{"office_key": "sn_NC1"}] and stamped["source_version"] == 17
+    assert plain["prefixes"] == [{"office_key": "sn_NC1"}] and "source_version" not in plain and "epoch" not in plain
+
+
+#: a table with no row epoch, opting in to delta files: a load's replaced prefixes are deleted, no run marker written
+_PLAIN = TableSchema(
+    name="plain_results",
+    primary_key=("office_key", "geo_id"),
+    columns=[
+        Column("office_key", STRING_TYPE),
+        Column("geo_id", STRING_TYPE),
+        Column("votes", INT_TYPE, nullable=True),
+    ],
+    l1_eviction=TEST_L1_TABLE,
+    delta_files=True,
+)

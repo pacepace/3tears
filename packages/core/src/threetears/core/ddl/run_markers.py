@@ -128,9 +128,12 @@ def run_marker_insert_sql(
     )
 
 
-def table_reset_marker_sql(*, table: str = RUN_MARKERS_TABLE) -> str:
+def table_reset_marker_sql(*, table: str = RUN_MARKERS_TABLE, stamped: bool = False) -> str:
     """the statement that writes one table's reset marker: ``$1`` the table reset, ``$2`` the reset's epoch; its scope
-    :data:`TABLE_RESET_SCOPE`, its prefix empty (the whole table).
+    :data:`TABLE_RESET_SCOPE`, its prefix empty (the whole table). ``stamped``, ``$3`` the write's version
+    (:data:`RUN_MARKER_VERSION`), so a reader judging which writes count judges the reset for each row's state as it
+    judges a run marker (``threetears.interfaces.keyed.keys.CountCut.reset_epoch``); unstamped, the column is left out
+    (NULL: counts for every state), so the statement runs on a table the expand step has not reached.
 
     Written before the reset's ``TRUNCATE``, on its connection (``SqlL3Backend.truncate``; the hub's broker and its
     data-space truncate the same way): a marker whose ``TRUNCATE`` then fails only has followers read the table again.
@@ -140,10 +143,15 @@ def table_reset_marker_sql(*, table: str = RUN_MARKERS_TABLE) -> str:
     :param table: the run-marker table as the statement names it: bare (the session's ``search_path``), or
         ``schema.table`` quoted by the caller, TRUSTED
     :ptype table: str
+    :param stamped: bind the write's version after the epoch (the table holds :data:`RUN_MARKERS_EXPAND`'s column). An
+        operator's ``TRUNCATE`` (:func:`record_table_reset`) is no write's and never stamps
+    :ptype stamped: bool
     :return: the ``INSERT``
     :rtype: str
     """
-    return f"INSERT INTO {table} ({', '.join(_RUN_MARKER_COLUMNS)}) VALUES ($1, chr({ord(TABLE_RESET_SCOPE)}), '', $2)"
+    columns = (*_RUN_MARKER_COLUMNS, RUN_MARKER_VERSION) if stamped else _RUN_MARKER_COLUMNS
+    version = ", $3::bigint" if stamped else ""
+    return f"INSERT INTO {table} ({', '.join(columns)}) VALUES ($1, chr({ord(TABLE_RESET_SCOPE)}), '', $2{version})"
 
 
 class _TableResetUnrecordedError(RuntimeError):
