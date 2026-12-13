@@ -191,6 +191,35 @@ touch had overwritten. A mark a write in progress touched is left. One keyed sta
 ``*lane:<old>|<scope>`` of the scopes moved (one for a commit of one scope), changing none when no such mark is left.
 An expand step: the caller drops ``release_from`` once no database holds such a mark.
 
+**Lanes own scope families** (``ScopeEpochs(owns=LaneOwnership(...))``; reports, the owner's rulings of 2026-12-13: a
+row counts for a state only once that state committed at the row's write, and each loader owns its states). The rule a
+reader of a write in progress obeys, ``complete_copy.committed_bounds``, is exact only while each scope family is
+written on one lane (a lane's commit moves only its own marks, so a scope written on two lanes and held by a dead write
+on one had its epoch moved past that write by the other's commit) and every write of a lane whose dead writes must stay
+out is begun withheld. A writer declaring ``owns`` makes both a contract, checked in memory with no read:
+
+- *a touch, or a commit's named scopes*, of a scope whose family (a declared key prefix) another lane owns is refused
+  (:class:`LaneOwnershipError`, naming the lane, the scope and its owner) before anything is sent. A scope no prefix
+  leads is any lane's; the default lane owns none;
+- *a begin* of a lane declared to begin withheld, not withheld, is refused the same way;
+- *a commit of a lane* (an abandon's included: a reader's, a new holding's begin, :meth:`ScopeEpochs.abandon_own`) that
+  finds among its pending rows one holding a scope another lane owns -- an older writer's, since this writer's touch
+  refuses it: an old pod's AP-lane mark of an ``lsf:`` scope, left by a write that died during a rolling upgrade --
+  withholds it at its own write's version (``pending`` negated, ``+D`` becoming ``-D``) and moves it not. Only the
+  owning lane's commit of that scope then releases it (``release_from`` naming the old lane, the expand step kept until
+  no such mark remains), a write that touched it. A load of the dead write landing later puts the mark back to ``+D``;
+  the lane's next commit withholds it again.
+
+WHY ``committed_bounds`` stays exact: the scope's epoch does not move at that commit, and the mark stays a holder of the
+scope at ``-D`` with its own epoch (its lane's last commit of the scope, which came before ``D`` began: a lane has one
+write in progress, and ``D``'s touch of the mark followed every earlier commit of it), so the bound is below ``D``
+whatever another lane commits meanwhile. WHY ``D``'s own version and not the committing one: a commit after a
+supersede (no lease given) has a version above ``D``, and ``|pending| - 1`` would then reach ``D``. WHY at the commit
+and not at the begin's abandon alone: every path that moves a lane's marks is a commit of that lane, so one place
+covers the abandon, the supersede and the late load. Undeclared, nothing here runs, and every statement is as it was;
+declared, a commit sends one statement more only when such a mark is found. Give ``owns`` to every instance given a
+lease, readers included: the abandon runs in whichever holds one.
+
 The default lane (no ``lane=``) is the write this module always described: a writer declaring no lane sends exactly the
 statements it sent before (no ``issued``, no lane row). Lanes need the nullable column ``issued`` (expand: declared
 nullable, so old writers and readers ignore it; a lane on a table without it is refused with how to add it,
@@ -258,6 +287,8 @@ __all__ = [
     "EpochSnapshot",
     "FreshVersion",
     "FreshVersionRefusedError",
+    "LaneOwnership",
+    "LaneOwnershipError",
     "ScopeEpochs",
     "WriterLease",
     "changed_scopes",
@@ -587,6 +618,76 @@ class FreshVersionRefusedError(RuntimeError):
     takes its number from ``epoch`` and ``writing`` alone, and could take the very number handed out."""
 
 
+@dataclass(frozen=True)
+class LaneOwnership:
+    """which lane owns which scope families, and which lanes' writes all begin withheld (the module's "Lanes own scope
+    families"): ``ScopeEpochs(owns=...)``.
+
+    :ivar families: each owning lane's scope prefixes (``{"lsf": ("lsf:", "keep:")}``): a scope led by one of them is
+        that lane's alone. A scope no prefix leads is owned by no lane, and any lane may touch it
+    :ivar withheld: the lanes every write of which is begun withheld (``begin(lane=..., withheld=True)``)
+    :raises ValueError: when a lane's name is not a lane's, a prefix is empty or leads a lane's rows, or two lanes'
+        prefixes overlap (one leads the other), so a scope would be owned by both
+    """
+
+    families: Mapping[str, tuple[str, ...]] = field(default_factory=frozen)
+    withheld: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        """check the declaration and keep it read-only."""
+        for name in sorted({*self.families, *self.withheld}):
+            if not _LANE_NAME.fullmatch(name):
+                raise ValueError(f"a lane's name is lowercase letters, digits, '_' or '-', at most 40; got {name!r}")
+        owned: list[tuple[str, str]] = []
+        for lane, prefixes in sorted(self.families.items()):
+            for prefix in prefixes:
+                if not prefix or prefix.startswith(_LANE_PREFIX) or prefix.startswith(WHOLE):
+                    raise ValueError(
+                        f"lane {lane!r} declares the prefix {prefix!r}, which leads no scope a caller names"
+                    )
+                owned.append((prefix, lane))
+        for prefix, lane in owned:
+            for other, other_lane in owned:
+                if other_lane != lane and other.startswith(prefix):
+                    raise ValueError(
+                        f"lanes {lane!r} and {other_lane!r} would both own the scopes led by {other!r} "
+                        f"({prefix!r} leads it): a scope family is one lane's"
+                    )
+        object.__setattr__(
+            self, "families", frozen({lane: tuple(prefixes) for lane, prefixes in self.families.items()})
+        )
+        object.__setattr__(self, "withheld", frozenset(self.withheld))
+
+    def owner(self, scope: str) -> str | None:
+        """the lane that owns ``scope``, or None when no lane does. Pure, no IO.
+
+        :param scope: the scope
+        :ptype scope: str
+        :return: the owning lane, or None
+        :rtype: str | None
+        """
+        for lane, prefixes in self.families.items():
+            if scope.startswith(prefixes):
+                return lane
+        return None
+
+
+class LaneOwnershipError(ValueError):
+    """a write reached what its lane may not (the module's "Lanes own scope families"): a touch or a commit of a scope
+    another lane owns, or a begin of a lane declared to begin withheld that was not. Refused before anything is sent.
+
+    :ivar lane: the writing lane (None the default one)
+    :ivar scope: the scope refused; None for a begin
+    :ivar owner: the lane that owns ``scope``; None for a begin
+    """
+
+    def __init__(self, message: str, *, lane: str | None, scope: str | None = None, owner: str | None = None) -> None:
+        super().__init__(message)
+        self.lane = lane
+        self.scope = scope
+        self.owner = owner
+
+
 class CommittedEpoch(int):
     """what :meth:`ScopeEpochs.commit` answers: the commit epoch, an ``int`` wherever one was used before, and the
     scopes the commit moved to it (:attr:`moved`), never those it withheld.
@@ -700,6 +801,10 @@ class ScopeEpochs:
     :param writers: a lane's own lease, by lane, where it holds one apart from ``writer``: a lane's write in progress is
         abandoned when its lease (this, else ``writer``) is free
     :ptype writers: Mapping[str, WriterLease] | None
+    :param owns: which lane owns which scope families and which lanes begin withheld (the module's "Lanes own scope
+        families"); None declares nothing, and every statement and answer is as it was. Give it to every instance given
+        a lease (``writer=``, ``writers=``), a reader's included: an abandon runs in whichever holds one
+    :ptype owns: LaneOwnership | None
     :raises ValueError: when ``idle_timeout`` is not positive, or a lane's name is not a plain short name
     """
 
@@ -712,6 +817,7 @@ class ScopeEpochs:
         writer: WriterLease | None = None,
         lanes: Iterable[str] = (),
         writers: Mapping[str, WriterLease] | None = None,
+        owns: LaneOwnership | None = None,
     ) -> None:
         if idle_timeout is not None and idle_timeout <= timedelta(0):
             raise ValueError(f"idle_timeout must be positive; got {idle_timeout}")
@@ -723,6 +829,8 @@ class ScopeEpochs:
         self._lanes = declared
         #: each lane's own lease, where it has one; read-only
         self._writers: Mapping[str, WriterLease] = frozen(writers or {})
+        #: which lane owns which scope families (the module's "Lanes own scope families"); None declares nothing
+        self._owns = owns
         #: the write each lane of this process has open (None the default lane's), by lane: what a full may not claim
         #: (:attr:`in_flight_from`). An immutable value replaced whole on change
         self._open: Mapping[str | None, int] = frozen()
@@ -754,6 +862,51 @@ class ScopeEpochs:
         :rtype: int | None
         """
         return min(self._open.values()) if self._open else None
+
+    def _refuse_owned_elsewhere(self, lane: str | None, scopes: Iterable[str]) -> None:
+        """refuse a write of ``lane`` reaching a scope whose family another lane owns (the module's "Lanes own scope
+        families"). Pure, no IO: the declaration alone; nothing when none was given.
+
+        :param lane: the writing lane; None the default one
+        :ptype lane: str | None
+        :param scopes: the scopes it would mark
+        :ptype scopes: Iterable[str]
+        :return: nothing
+        :rtype: None
+        :raises LaneOwnershipError: naming the lane, the first such scope and its owner
+        """
+        if self._owns is None:
+            return
+        for scope in scopes:
+            owner = self._owns.owner(scope)
+            if owner is not None and owner != lane:
+                raise LaneOwnershipError(
+                    f"{self._collection.table_name}: a write of lane {lane or 'default'!r} may not mark {scope!r}: "
+                    f"its family is lane {owner!r}'s (ScopeEpochs(owns=...)); write it on lane {owner!r}",
+                    lane=lane,
+                    scope=scope,
+                    owner=owner,
+                )
+
+    def _owned_elsewhere(self, lane: str | None, rows: Iterable[Mapping[str, Any]]) -> list[str]:
+        """of a commit's pending rows of ``lane``, the keys holding a scope another lane owns: an older writer's, since
+        this writer's touch refuses them (the module's "Lanes own scope families"). Pure, no IO.
+
+        :param lane: the committing lane; None the default one
+        :ptype lane: str | None
+        :param rows: the pending rows the commit read, ``scope`` among their columns
+        :ptype rows: Iterable[Mapping[str, Any]]
+        :return: their keys, in the order read; empty when nothing was declared
+        :rtype: list[str]
+        """
+        if self._owns is None:
+            return []
+        found = []
+        for row in rows:
+            owner = self._owns.owner(_held_scope(str(row["scope"])))
+            if owner is not None and owner != lane:
+                found.append(str(row["scope"]))
+        return found
 
     def _laned(self) -> bool:
         """whether this table's writes take the lanes' counter: this writer declares lanes, or the table records one.
@@ -1311,12 +1464,20 @@ class ScopeEpochs:
             ``begin``, holds its record (refused at once, never waited on)
         :raises ValueError: when ``lane`` is not one this writer declared, or a write of the default lane is begun
             withheld
+        :raises LaneOwnershipError: when ``lane`` is declared to begin withheld (``owns``) and ``withheld`` is False;
+            refused before anything is sent
         :raises _LanesNeedIssuedError: when the table lacks the lanes' ``issued`` column
         """
         if lane is not None and lane not in self._lanes:
             raise ValueError(f"lane {lane!r} was not declared (ScopeEpochs(lanes=...) declares {sorted(self._lanes)})")
         if withheld and lane is None:
             raise ValueError("a write begun withheld names its lane: the default lane's record holds no mark of it")
+        if not withheld and self._owns is not None and lane in self._owns.withheld:
+            raise LaneOwnershipError(
+                f"{self._collection.table_name}: every write of lane {lane!r} is begun withheld "
+                "(ScopeEpochs(owns=LaneOwnership(withheld=...))); begin it with withheld=True",
+                lane=lane,
+            )
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.begin")
         await self._bound_idle(conn)
         record = WHOLE if lane is None else _lane_record(lane)
@@ -1641,8 +1802,10 @@ class ScopeEpochs:
         :rtype: None
         :raises ValueError: when ``version`` is no longer the write in progress (of its lane), a scope is
             :data:`WHOLE` or a lane's row, or the transaction already took another lane's turn
+        :raises LaneOwnershipError: when a scope's family is another lane's (``owns``); refused before anything is sent
         """
         named = _named(scopes)
+        self._refuse_owned_elsewhere(lane, named)
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.touch")
         if lane is not None:
             # before the fence: a transaction's stamps land on one lane's marks, so it takes one lane's turn
@@ -1746,9 +1909,12 @@ class ScopeEpochs:
         :rtype: CommittedEpoch
         :raises ValueError: when ``version`` is not the write in progress (of its lane), a scope is :data:`WHOLE` or a
             lane's row, a scope is both named and withheld, or a scope to move is already at or past the commit epoch
+        :raises LaneOwnershipError: when a scope named is of a family another lane owns (``owns``); refused before
+            anything is sent
         """
         transaction = CallerTransaction.join(conn, writer="ScopeEpochs.commit")
         named = _named(scopes)
+        self._refuse_owned_elsewhere(lane, named)
         holding = frozenset(_named(withheld))
         both = sorted(holding.intersection(named))[:5]
         if both:
@@ -1815,6 +1981,13 @@ class ScopeEpochs:
         transaction.before_commit(lambda on, s_max: self._raise_last_epoch(on, [WHOLE], s_max))
         # a negative pending is a scope an earlier commit withheld and no write has touched since: it stays withheld
         touched = [row for row in rows if str(row["scope"]) != WHOLE and int(row["pending"]) > 0]
+        elsewhere = self._owned_elsewhere(lane, touched)
+        if elsewhere:
+            # an older writer's mark on this lane of a scope another lane owns (the module's "Lanes own scope
+            # families"): withheld at its own write's version, never moved, from the rows already read
+            await self._withhold_owned_elsewhere(version, lane, elsewhere, conn=conn)
+            left = frozenset(elsewhere)
+            touched = [row for row in touched if str(row["scope"]) not in left]
         if lane is not None:
             # a lane's mark pending by a write begun withheld whose writer is gone (its marks withheld by its abandon or
             # the next begin: the module's "A write begun withheld"), touched by a load of it that landed after the
@@ -1877,6 +2050,46 @@ class ScopeEpochs:
         )
         # the scopes moved, from the rows already read (a lane's marks by the scope each holds): never a read more
         return CommittedEpoch(epoch, (_held_scope(scope) for scope in moved))
+
+    async def _withhold_owned_elsewhere(self, version: int, lane: str | None, keys: list[str], *, conn: Any) -> None:
+        """withhold, in a commit's transaction, the pending rows ``keys`` of ``lane`` that hold a scope another lane
+        owns, each at its own write's version (``pending`` negated), never at the committing one (the module's "Lanes
+        own scope families": why the mark's own version). One keyed statement a batch; the rows were read by the commit.
+
+        :param version: the committing write, for the log
+        :ptype version: int
+        :param lane: the committing lane; None the default one
+        :ptype lane: str | None
+        :param keys: the rows' keys (a lane's marks, or the default lane's scopes' own rows)
+        :ptype keys: list[str]
+        :param conn: the commit's connection
+        :ptype conn: Any
+        :return: nothing
+        :rtype: None
+        """
+        transaction = CallerTransaction.join(conn, writer="ScopeEpochs.commit")
+        for start in range(0, len(keys), _TOUCH_BATCH):
+            await conn.execute(
+                f"UPDATE {self._table} SET pending = -pending, date_updated = now() "  # noqa: S608 - the owner's table name
+                "WHERE pending > 0 AND scope <> $1 AND scope = ANY($2::text[])",
+                WHOLE,
+                keys[start : start + _TOUCH_BATCH],
+            )
+        for key in keys:
+            transaction.enroll(self._collection, key)
+        log.warning(
+            "a commit withheld marks an older writer left on its lane of scopes another lane owns: they stay out until "
+            "the owning lane writes each scope and commits it",
+            extra={
+                "extra_data": {
+                    "table": self._collection.table_name,
+                    "version": version,
+                    "lane": lane,
+                    "withheld": len(keys),
+                    "examples": keys[:10],
+                }
+            },
+        )
 
     def _commit_epoch_sets(self) -> str:
         """the SET clause taking a commit's epoch from the lanes' counter, ``$1`` the write's version: the version when
