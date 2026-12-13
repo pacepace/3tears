@@ -315,6 +315,14 @@ async def test_a_kicked_connection_is_closed_within_250_ms(image: str) -> None:
         assert outcome is KickOutcome.KICKED
         assert not pod.is_connected, "the kicked connection is still up"
         assert closed_after_ms < 250, f"the connection closed {closed_after_ms:.1f}ms after the kick"
+
+        # end as the correctness test above does, so teardown never shuts the client down mid-reconnect: its own
+        # reconnect goes back through the callout, which refuses it
+        for _ in range(100):
+            if stack.resolver.refusals >= 2:
+                break
+            await asyncio.sleep(0.1)
+        assert stack.resolver.refusals >= 2, "the kicked pod never tried to come back"
         print(  # noqa: T201 - the measured latency is the evidence this test exists for
             f"\n[{image}] kick answered {outcome.value}; connection closed {closed_after_ms:.1f}ms after the "
             f"kick was sent"
