@@ -90,6 +90,21 @@ live_sites = [
     "packages/search/tests/test_standalone.py:_issue_certificate",
 ]
 
+# The repo's shell scripts are these tests' subject: each runs the real script under bash (with stand-ins for the
+# tools it calls), and a child process is opaque to the recorder, so no result of theirs is reused. Declared, not a
+# cause to fix; the logic they check has no in-process form to call.
+[[suites.default.uncacheable]]
+site = "tests/test_test_sh_script.py:_run"
+why = "runs scripts/test.sh itself under bash, the subject of the test"
+
+[[suites.default.uncacheable]]
+site = "tests/test_test_integration_script.py:_run"
+why = "runs scripts/test-integration.sh itself under bash, the subject of the test"
+
+[[suites.default.uncacheable]]
+site = "tests/test_ci_unit_pool_script.py:_Stage.go"
+why = "runs scripts/ci-unit-pool.sh itself under bash, the subject of the test"
+
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
 # cache or environment key and change no batching. Order matters: a test belongs to the FIRST area
