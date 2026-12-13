@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from threetears.evals.actions import Caller
-from threetears.evals.kernel import EvalStorage, ValidationFailedError
+from threetears.evals.kernel import EvalStorage, EvalSweep, ValidationFailedError
 from threetears.evals.ops import (
     JobStatus,
     JobsStarted,
@@ -171,6 +171,50 @@ async def test_an_arm_its_launch_would_refuse_refuses_the_sweep_before_anything_
     ]
     with pytest.raises(ValidationFailedError, match="arm 'bad' would be refused"):
         await sweep_launch(host, _sweep(arms=arms), TOYHOST_SCOPE, created_by="agent:test")
+    assert (
+        off_loop(storage.list_campaigns, TOYHOST_SCOPE) == [] and off_loop(storage.query_eval_runs, TOYHOST_SCOPE) == []
+    )
+
+
+@pytest.mark.parametrize("schedule", ["interleaved", "sequential"])
+async def test_a_sweep_stating_decision_records_it_on_every_arms_run(schedule: str) -> None:
+    host, storage = off_loop(_host, latency_s=0.0)
+
+    (job,) = (
+        await sweep_launch(
+            host, _sweep(arm_schedule=schedule, spend_mode="decision"), TOYHOST_SCOPE, created_by="agent:test"
+        )
+    ).jobs
+    done = await _watch(host, job.job_id, lambda status: status.done, [])
+
+    assert done.state == "completed"
+    campaign = off_loop(storage.load_campaign, job.target_id, TOYHOST_SCOPE)
+    assert campaign is not None
+    runs = off_loop(storage.load_eval_runs, campaign.run_ids, TOYHOST_SCOPE)
+    assert len(runs) == 3 and {run.spend_mode for run in runs} == {"decision"}
+    sweep, _etag = off_loop(storage.load_job_record, EvalSweep, job.job_id.removeprefix("sweep:"), TOYHOST_SCOPE)
+    assert sweep is not None and sweep.arguments is not None and sweep.arguments.spend_mode == "decision", (
+        "a take-up launches under it"
+    )
+
+
+async def test_a_sweep_stating_no_spend_mode_records_apparatus_as_it_always_did() -> None:
+    host, storage = off_loop(_host, latency_s=0.0)
+
+    (job,) = (await sweep_launch(host, _sweep(), TOYHOST_SCOPE, created_by="agent:test")).jobs
+    await _watch(host, job.job_id, lambda status: status.done, [])
+
+    campaign = off_loop(storage.load_campaign, job.target_id, TOYHOST_SCOPE)
+    assert campaign is not None
+    runs = off_loop(storage.load_eval_runs, campaign.run_ids, TOYHOST_SCOPE)
+    assert {run.spend_mode for run in runs} == {"apparatus"}
+
+
+async def test_a_sweep_stating_monitoring_is_refused_as_run_launch_refuses_it_before_anything_is_created() -> None:
+    host, storage = off_loop(_host, latency_s=0.0)
+
+    with pytest.raises(ValidationFailedError, match="states spend mode 'monitoring', which only a schedule's tick"):
+        await sweep_launch(host, _sweep(spend_mode="monitoring"), TOYHOST_SCOPE, created_by="agent:test")
     assert (
         off_loop(storage.list_campaigns, TOYHOST_SCOPE) == [] and off_loop(storage.query_eval_runs, TOYHOST_SCOPE) == []
     )

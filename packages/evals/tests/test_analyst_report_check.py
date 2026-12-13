@@ -547,7 +547,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when one re-grade of a result came to apply at a time, in any process (#1475):
 #: result_regrade_claims's detail names the result's re-grade guard and the refusal a second applier meets. Diffed
 #: against the text served before: nothing else moved.
-_EVALS_BYTES = "ddd9ac1df3f53569334cdc2f4913d5966fbe0c973fd0385e8c023d4bb97d86bd"
+#: The evals tool moved again when sweep_launch came to take a spend mode (#1487): its help page lists `spend_mode`.
+#: Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "eb5dfc7d367ccdaa174f091b443088cd5f3db98006b9a46b328f9c9b4e711496"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

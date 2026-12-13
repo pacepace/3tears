@@ -54,7 +54,7 @@ differ from the issue's table; the ratios are what the plan reads.
 stop log line states the hold the refused phase asked for and what the cap had left for it, and names the criterion
 when it was one; later refusals in the same run log the same. The stop record (`BudgetStop`) stores the first
 refusal's hold, what was left and the criterion, so `run_get` (the summary's stop line) and a job's status line state
-them. Stored fields are a core schema minor (15.31) with its ledger line; nothing shipped is reshaped.
+them. Stored fields are a core schema minor (15.32, after #1487 took 15.31) with its ledger line; nothing shipped is reshaped.
 
 **Acceptance:** a run whose $-cap refuses a claim criterion stores the hold and what was left on its stop record,
 logs both, and `run_get` states both; a run whose cap refuses a cell's dims does the same without a criterion; an

@@ -84,25 +84,26 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 31
+PINNED_CORE_SCHEMA_MINOR = 32
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under core 15.31: every core type's ``schema_minor`` default moved, and a run's cost-cap stop record
-    # states the first hold the cap refused (``BudgetStop.refused_hold``, ``left_for_hold``, ``refused_criterion``).
-    "eval_action_job": "afc68415bef58d607eeae3bac9ae65db74bcbbcbb37c79a8d329d190dcbff882",
-    "eval_analysis_attempt": "13bf36ed65b4a5ef65791dbee15c20fbe1e0bf22f59387f9ef426026fb657256",
-    "eval_generation_slot": "76b442e7fef50c8a7f4c7039d38b593ec6dae87fff85728ae65fe02e10160306",
-    "eval_judge_temperature_check": "d443e1da0e55fe8c3bac03ef1a53c1ad55093c2a2e63396742ab8b4cef6c1741",
-    "eval_launch": "edffda39287d45cca3a9620d81b3f9ae46967647b5aad8a5cb2b427269a332df",
-    "eval_out_of_run_spend": "b53f865481a5ad901f353ef924a0fa21a001f50c4805cc754b066248ed449859",
-    "eval_regrade_guard": "a2f86cccdd0cc237b08b1a5b7841eff022a31c51ec44adace79ee184b5dafca6",
-    "eval_result": "0af19aa06c233df46eaa47916c9bc4b8180545661cf544a74debe668a2657c60",
-    "eval_run": "9799aa5d46ed1611f51e09d18fe193691250b3bf5a0903b2a50214fa1f4d8374",
-    "eval_schedule_fire": "2477e863c3a7e7e3436903e8b03cfa38442eff6750884fcf4190999a563f34f5",
-    "eval_second_judge_pass": "a20258e4ddef246a2797b7b0ecb1bfabfc69c8f4c0920bb059b299690a1116ab",
-    "eval_sweep": "cb05c599001a3e707462b99fd7f87a64ed4cde60085d0305b5e7888c09c8c642",
-    "eval_trace": "7c5706238878f52ddb13d3a0f50e74ca881dd6248b9120babdac0b41f105eb75",
+    # Re-taken under core 15.32: every core type's ``schema_minor`` default moved, and a run's cost-cap stop record
+    # states the first hold the cap refused (``BudgetStop.refused_hold``, ``left_for_hold``, ``refused_criterion``),
+    # after 15.31 gave a sweep's launch arguments ``spend_mode``.
+    "eval_action_job": "b82e0a0a1203f2c6e1d4c3d0706f9b4a47f7a0b1d1b96e955cf62df956be8b3f",
+    "eval_analysis_attempt": "0b4971eb6516694374784a6a60882e71fa5349dbfce97485226d57b18834de42",
+    "eval_generation_slot": "0ad1312200f9239752d82193f3279f609b6caa7a69dc23690be53609595561f2",
+    "eval_judge_temperature_check": "dfc88b20a388c2fe076a93aa52ea94db5528f37f5128c6ba5058671cbea88c41",
+    "eval_launch": "60cb50548e39f850c6a14d7693c26b7e83b53765b1391d52380328a1e8bb6ba5",
+    "eval_out_of_run_spend": "96737ce57a3e289df41e0553b1dc25978eafe7ede66bffeabf8fdbc68f7de4ba",
+    "eval_regrade_guard": "acf85ab2f88cd97ff78251a82c83365f01814ab5abed62d4493b04c0110eec66",
+    "eval_result": "8ede03c79c20bac122ef152ec170e08a6b69a8b9ea6d0fc0776ff0e38c0d4d40",
+    "eval_run": "3cf6f33bea7cb3809924f0ce8b5ff5588b6b9790e5e039d6e020bddafe53b0e2",
+    "eval_schedule_fire": "0955d0d989a855a956d0dbc83203b9503bb60062721b89d5056e20a6de41cfaa",
+    "eval_second_judge_pass": "5b9154c8243468be8469bd157532c42543146113a51fdc804c77b9961cc44d51",
+    "eval_sweep": "52a2a930603ebe2d38fa29554d1ca6a6d520c70e7ae3441423a927b87ed8f6f4",
+    "eval_trace": "702d145106bb736d88b60dbe8e7af3f36c46fea15c6fe09ca957536808287973",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving

@@ -11,7 +11,7 @@ packages (bumped in lock-step).
 **Changed:** when a run's cost cap refuses a running cell's judging or a claim criterion because it has too little
 left, its cost-cap stop record (`BudgetStop`) now stores the first hold it refused: `refused_hold` (the refused
 phase's price ceiling, in dollars), `left_for_hold` (what the cap had left for it) and `refused_criterion` (the claim
-criterion, or `None` for a cell's rubric dims). Core minor 15.31; each field is left out while `None`, so a record
+criterion, or `None` for a cell's rubric dims). Core minor 15.32; each field is left out while `None`, so a record
 stored before them is unchanged. The run's stop line, which `run_get` and a run's job status print, ends with them,
 and the run's log line at each refusal states the hold and what was left.
 
@@ -27,6 +27,14 @@ are priced as before.
 **Hosts:** nothing to change. To size a run's `max_cost_usd`, read `refused_hold` against `left_for_hold`: a cap that
 leaves the hold beside a cell's other spend admits the phase. A claim criterion's hold is still a true bound, so it
 stays above what its grading bills.
+
+### evals: a sweep takes the spend mode a launch takes (#1487)
+
+**Added:** `sweep_launch` takes `spend_mode` (`SweepSettings.spend_mode`, so `SweepArguments` and the action's parameters too), `apparatus` by default or `decision`. It is stamped on every arm's run as `run_launch` stamps it on its runs, so a powered comparison a decision rests on is one sweep, with its one cancel and its one campaign write, rather than one `run_launch` per arm. A sweep stating `monitoring` is refused before its campaign is created, with the refusal `run_launch` gives, since only a schedule's tick launches in it.
+
+**Changed:** the sweep's record keeps the mode (`SweepLaunchArguments.spend_mode`, core minor 15.31, default `apparatus`), so a sweep taken up again launches an arm that never launched under it. `refuse_monitoring_without_a_schedule` (in `threetears.evals.run.launch`, not exported) is the one refusal both launches make.
+
+**Hosts:** a caller that states no `spend_mode` sees no change: its sweeps record `apparatus`, as before. A build before this one launches a taken-up arm as apparatus, so deploy every process that takes sweeps up together.
 
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 
