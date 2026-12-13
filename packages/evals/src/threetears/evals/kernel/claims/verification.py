@@ -214,6 +214,7 @@ import re
 import unicodedata
 
 import regex
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -225,7 +226,7 @@ from typing import Any, Final, Literal
 from pydantic import Field, ValidationError
 
 from threetears.evals.kernel.authored import strict_response_format
-from threetears.evals.kernel.capped_completion import call_ceiling
+from threetears.evals.kernel.capped_completion import call_ceiling, character_token_bound, text_token_bound
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call, echo_chars, filler
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
@@ -1144,6 +1145,97 @@ def select_spans(
     return tuple(selected)
 
 
+def _char_widths(text: str) -> Counter[int]:
+    """How many of ``text``'s characters take each width (:func:`character_token_bound`), so the widest characters a
+    step can read bound what it sends, both ways a prompt's tokens are bounded."""
+    if text.isascii():
+        return Counter({1: len(text)})
+    widths: Counter[int] = Counter()
+    for character, times in Counter(text).items():
+        widths[character_token_bound(character)] += times
+    return widths
+
+
+def _read_bytes_bound(texts: Sequence[str], budget: PageBudget) -> int:
+    """The most bytes the characters one step reads of ``texts`` under ``budget`` can take (:func:`_char_widths`).
+
+    A step reads at most ``per_document_chars`` of a text and ``total_chars`` of them all (:func:`select_spans`), so
+    no selection's characters weigh more than each text's widest characters within its share, the widest of those
+    taken up to the step's total: a greedy, exact for this bound since every character counts once against both.
+    """
+    pooled: Counter[int] = Counter()
+    for text in texts:
+        left = min(len(text), budget.per_document_chars)
+        for width, times in sorted(_char_widths(text).items(), reverse=True):
+            taken = min(times, left)
+            pooled[width] += taken
+            left -= taken
+    total = 0
+    left = budget.total_chars
+    for width, times in sorted(pooled.items(), reverse=True):
+        taken = min(times, left)
+        total += width * taken
+        left -= taken
+    return total
+
+
+def _tile_worth_bound(texts: Sequence[str], budget: PageBudget, worth: Callable[[int, str, int, int], int]) -> int:
+    """The most a step's tiles of ``texts`` can be worth under ``budget``, each tile worth ``worth(text index, text,
+    start, end)``.
+
+    A step takes whole tiles (:func:`select_spans`): at most ``per_document_chars // window_chars`` full tiles of a
+    text, besides its last tile where that one is shorter, and at most ``total_chars // window_chars`` full tiles in
+    all. Any selection's worth is at most every text's short last tile and the worthiest full tiles within both counts,
+    which a greedy takes: each text's worthiest full tiles up to its count, then the worthiest of those up to the
+    step's.
+    """
+    width = budget.window_chars
+    full: list[int] = []
+    short = 0
+    for place, text in enumerate(texts):
+        whole: list[int] = []
+        for start in range(0, len(text), width):
+            end = min(start + width, len(text))
+            if end - start == width:
+                whole.append(worth(place, text, start, end))
+            else:
+                short += worth(place, text, start, end)
+        whole.sort(reverse=True)
+        full.extend(whole[: min(len(text), budget.per_document_chars) // width])
+    full.sort(reverse=True)
+    return short + sum(full[: budget.total_chars // width])
+
+
+def _shown_lines_bound(texts: Sequence[str], budget: PageBudget) -> int:
+    """The most sentence lines one step's passages of ``texts`` can show under ``budget``.
+
+    A passage is a run of adjacent tiles of one text (:func:`select_spans`), and :func:`numbered_text` shows each
+    sentence of its own slice on a line. A slice's sentences are the text's sentences it overlaps, and at most two more:
+    the text's breaks inside the slice are the slice's but for a mark whose reading the slice cuts, which is only the
+    first run of letters and dots (an abbreviation's token read from the slice's start) and the last mark (whose
+    following word the slice's end cuts). So each tile is worth the text's sentences it overlaps and two, no passage
+    shows more lines than its tiles' worth summed, and the most any selection shows is :func:`_tile_worth_bound`.
+
+    :param texts: The step's texts.
+    :param budget: The page budget.
+    :return: The most lines, never above ``total_chars`` (each line shows a character the step read).
+    """
+    # Each text's sentences, as their starts and their ends, both in order: sentences never overlap.
+    starts: list[list[int]] = []
+    ends: list[list[int]] = []
+    for text in texts:
+        found = _sentences(text)
+        starts.append([start for start, _ in found])
+        ends.append([end for _, end in found])
+
+    def overlapping(place: int, text: str, start: int, end: int) -> int:
+        del text
+        # The sentences ending after the tile's start and starting before its end.
+        return max(bisect_left(starts[place], end) - bisect_right(ends[place], start), 0) + 2
+
+    return min(_tile_worth_bound(texts, budget, overlapping), budget.total_chars)
+
+
 def _batches(claims: Sequence[ExtractedClaim]) -> list[tuple[int, ...]]:
     """The world claims asked, by position, one batch per unit in unit order and one for claims outside any unit.
 
@@ -1439,14 +1531,14 @@ class ClaimVerifier:
         documents: Sequence[EvidenceDocument],
         precedence: Mapping[str, frozenset[str]] | None = None,
     ) -> str:
-        """Text at least as long, in UTF-8 bytes, as any evidence one step can be shown: ``facts`` as rendered, for
-        each document every character the page budget lets the step read, with the heading of each passage those
-        characters could be cut into, and, where a document overrides another (``precedence``), the precedence block
+        """Text at least as long, in UTF-8 bytes, as any evidence one step can be shown, as written and after NFKC
+        normalisation alike: ``facts`` as rendered; the documents' characters the page budget lets the step read, at
+        the widths those documents' own characters take (:func:`_read_bytes_bound`); the heading of each passage those
+        characters could be cut into; a line under its id for each sentence the budget can show
+        (:func:`_shown_lines_bound`); and, where a document overrides another (``precedence``), the precedence block
         naming every passage of each."""
         budget = self.pages
-        passages = 0
-        heading = 0
-        pieces = 0
+        headings: list[int] = []
         named: dict[str, int] = {}
         for document in documents:
             readable = min(len(document.text), budget.per_document_chars)
@@ -1459,17 +1551,15 @@ class ClaimVerifier:
                 end=len(document.text),
                 text=numbered_text(f"S{_WIDEST_REF}", "", title=document.title),
             )
-            passages += min(len(document.text.encode("utf-8")), 4 * readable)
-            heading += count * (len(one.encode("utf-8")) + 2)
-            # A selection holds no more sentences than the document, but for a tile's edge, which may cut one in two
-            # and read a break the whole text would not (an abbreviation cut short).
-            pieces += len(_sentences(document.text)) + 2 * count
+            headings.append(text_token_bound(one) + 2)
             refs = ", ".join([f"S{_WIDEST_REF}"] * count)
-            named[document.id] = len(_PRECEDENCE_DOCUMENT.format(title=title, refs=refs).encode("utf-8")) + 2
-        passages = min(passages, 4 * budget.total_chars)
-        # Each sentence shown takes a line under its id: at most one per character the step reads.
+            named[document.id] = text_token_bound(_PRECEDENCE_DOCUMENT.format(title=title, refs=refs)) + 2
+        texts = [document.text for document in documents]
+        # A passage is at least one tile, so no step shows more headings than the tiles it can take.
+        heading = _tile_worth_bound(texts, budget, lambda place, _text, _start, _end: headings[place])
+        passages = _read_bytes_bound(texts, budget)
         prefix = len(_SENTENCE_LINE.format(id=f"S{_WIDEST_REF}.{_WIDEST_REF}", text="").encode("utf-8")) + 1
-        numbering = min(pieces, budget.total_chars) * prefix
+        numbering = _shown_lines_bound(texts, budget) * prefix
         block = 0
         for overriding, overridden in (precedence or {}).items():
             if overriding in named:

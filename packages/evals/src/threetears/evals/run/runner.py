@@ -133,6 +133,9 @@ from threetears.evals.schema.models import (
     AsyncDelivery,
     BudgetStop,
     BudgetStopCurrency,
+    HoldRefusal,
+    HoldRefusalCause,
+    HoldRefusalPhase,
     CellTermination,
     ClaimEvidence,
     ClaimGrade,
@@ -187,6 +190,7 @@ from threetears.evals.run.metering import CellMeter, MeteredCallLedger, MeteredC
 from threetears.evals.run.run_document import fault_entry, record_run_faults
 from threetears.evals.run.rejudge import settle_pending_claims
 from threetears.evals.kernel.offload import run_blocking, wait_through_cancellation
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedError, ModelUnservedError
 
@@ -893,11 +897,34 @@ _JUDGING_SET_ASIDE = (
 )
 
 
+@dataclass(frozen=True)
+class _RefusedHold:
+    """The hold the run's cost cap refused when it set a cell's judging or a claim criterion aside.
+
+    :ivar usd: The hold the phase asked for: its price ceiling, every attempt included; None for a phase the judge
+        could not price, which is sent one call at a time.
+    :ivar criterion: The claim criterion whose hold it was; None for the cell's rubric dims.
+    :ivar counted: Whether the cap's reading that refused it counted ``usd`` beside what had been spent: True for a
+        priced phase refused when it asked to be admitted; False for a call of a phase sent one call at a time (its
+        hold, where it had one, was admitted earlier and is not in what the refusal counted).
+    """
+
+    usd: float | None
+    criterion: str | None = None
+    counted: bool = False
+
+
 class _OnSetAside(Protocol):
     """What a :class:`_JudgingGate` tells the run when the cap refuses a cell's judging (:meth:`_JudgingGate.set_aside`)."""
 
     def __call__(
-        self, breach: CapBreach, pending: float | None, *, judge_faulted: bool = False, counts_cell: bool = True
+        self,
+        breach: CapBreach,
+        pending: float | None,
+        refused: _RefusedHold,
+        *,
+        judge_faulted: bool = False,
+        counts_cell: bool = True,
     ) -> None: ...
 
 
@@ -910,10 +937,18 @@ class _JudgeHold:
     each only while the run is within its cap (:meth:`may_send`), so it can pass the cap by its last call alone.
     """
 
-    def __init__(self, gate: _JudgingGate, usd: float | None, billed: Callable[[], float] | None = None) -> None:
+    def __init__(
+        self,
+        gate: _JudgingGate,
+        usd: float | None,
+        billed: Callable[[], float] | None = None,
+        criterion: str | None = None,
+    ) -> None:
         self.gate = gate
         self.usd = usd
         self.released = False
+        # The claim criterion the hold is for, named when the cap refuses one of its calls; None for the rubric dims.
+        self.criterion = criterion
         # What the phase's cell had been billed for judging when it was admitted, so the hold counts only what its
         # calls have not billed yet: a call's bill lands in the running spend as it returns, and counting the whole
         # ceiling beside it would count that call twice.
@@ -946,7 +981,14 @@ class _JudgeHold:
         breach = self.gate.budget_gate(running)
         if breach is None:
             return True
-        self.gate.set_aside(breach, running, judge_faulted=judge_faulted, counts_cell=counts_cell)
+        self.gate.set_aside(
+            breach,
+            running,
+            # The hold, where the phase had one, was admitted before this call: the refusal counted spend alone.
+            _RefusedHold(self.usd, self.criterion, counted=False),
+            judge_faulted=judge_faulted,
+            counts_cell=counts_cell,
+        )
         return False
 
     def release(self) -> None:
@@ -997,7 +1039,12 @@ class _JudgingGate:
         self._released = asyncio.Event()
 
     async def admit(
-        self, ceiling_usd: float | None, billed: Callable[[], float] | None = None, *, counts_cell: bool = True
+        self,
+        ceiling_usd: float | None,
+        billed: Callable[[], float] | None = None,
+        *,
+        counts_cell: bool = True,
+        criterion: str | None = None,
     ) -> _JudgeHold | None:
         """Admit a judge phase whose calls cost at most ``ceiling_usd``, waiting while another phase holds.
 
@@ -1007,8 +1054,11 @@ class _JudgingGate:
             bills against; ``None`` holds the whole ceiling until the phase ends.
         :param counts_cell: Whether a refusal sets the cell's judging aside, which the run's stop record counts; a
             claim criterion's does not, since the cell's dims were judged before it was asked.
+        :param criterion: The claim criterion the phase grades, which a refusal names beside the hold it asked for;
+            None for the cell's rubric dims.
         :return: The hold to release once the phase ends, or ``None``: the cell is set aside.
         """
+        refused = _RefusedHold(ceiling_usd, criterion, counted=ceiling_usd is not None)
         while True:
             released = self._released
             running = self.running()
@@ -1016,17 +1066,17 @@ class _JudgingGate:
                 if not self._holds:
                     breach = self.budget_gate(running)
                     if breach is None:
-                        return self._hold(None, billed)
-                    self.set_aside(breach, running, counts_cell=counts_cell)
+                        return self._hold(None, billed, criterion)
+                    self.set_aside(breach, running, refused, counts_cell=counts_cell)
                     return None
             elif not any(hold.usd is None for hold in self._holds):
                 held = math.fsum(hold.outstanding() for hold in self._holds)
                 pending = None if running is None else running + held + ceiling_usd
                 breach = self.budget_gate(pending)
                 if breach is None:
-                    return self._hold(ceiling_usd, billed)
+                    return self._hold(ceiling_usd, billed, criterion)
                 if not self._holds:
-                    self.set_aside(breach, pending, counts_cell=counts_cell)
+                    self.set_aside(breach, pending, refused, counts_cell=counts_cell)
                     return None
             await released.wait()
 
@@ -1054,8 +1104,8 @@ class _JudgingGate:
             return None
         return replace(past, accumulated_usd=spent), pending
 
-    def _hold(self, usd: float | None, billed: Callable[[], float] | None) -> _JudgeHold:
-        hold = _JudgeHold(self, usd, billed)
+    def _hold(self, usd: float | None, billed: Callable[[], float] | None, criterion: str | None) -> _JudgeHold:
+        hold = _JudgeHold(self, usd, billed, criterion)
         self._holds.append(hold)
         return hold
 
@@ -1069,18 +1119,25 @@ class _JudgingGate:
         released.set()
 
     def set_aside(
-        self, breach: CapBreach, pending: float | None, *, judge_faulted: bool = False, counts_cell: bool = True
+        self,
+        breach: CapBreach,
+        pending: float | None,
+        refused: _RefusedHold,
+        *,
+        judge_faulted: bool = False,
+        counts_cell: bool = True,
     ) -> None:
         """Report one cell set aside, with the breach that refused it.
 
         :param breach: The cap's reading that refused the phase or its next call.
         :param pending: What the breach counted beside what had landed; ``None`` when it was unpriced spend.
+        :param refused: The hold the refused phase asked for, and the claim criterion it was for.
         :param judge_faulted: Whether the judge already failed the cell on a dim the phase asked first, so the cell
             is the judge's fault and not one the cap set aside; the run stops on the cap all the same.
         :param counts_cell: Whether the cell's judging is set aside; ``False`` for a claim criterion, asked after the
             cell's dims were judged, which loses that criterion alone (``cost_cap``) and stops the run all the same.
         """
-        self._on_set_aside(breach, pending, judge_faulted=judge_faulted, counts_cell=counts_cell)
+        self._on_set_aside(breach, pending, refused, judge_faulted=judge_faulted, counts_cell=counts_cell)
 
 
 async def _judging_ceiling(template: EvalTemplate, judge_service: JudgeService, context: JudgeContext) -> float | None:
@@ -2661,7 +2718,7 @@ async def _run_claims_phase(
                     ceiling = None
                 if awaiting_room is not None:
                     awaiting_room(True)
-                hold = await gate.admit(ceiling, judge_billed, counts_cell=False)
+                hold = await gate.admit(ceiling, judge_billed, counts_cell=False, criterion=name)
                 # Not in a ``finally``: a cancel during the wait leaves it set, for the deadline's arm to read.
                 if awaiting_room is not None:
                     awaiting_room(False)
@@ -4454,6 +4511,66 @@ async def judge_dims(
     return [(request.dim_id, oc) for request, oc in zip(requests, outcomes, strict=True)]
 
 
+def _refusal(breach: CapBreach, pending: float | None, refused: _RefusedHold) -> HoldRefusal:
+    """The refusal of ``refused`` by ``breach``, which counted ``pending`` beside what had landed, as the run's cost-cap
+    record keeps it: its cause, and the hold and what was left where they mean something for that cause.
+
+    :param breach: The cap's reading that refused it.
+    :param pending: What the breach counted beside what had landed, the hold included when ``refused.counted``; None
+        when it could not be priced.
+    :param refused: The hold refused.
+    :return: The refusal.
+    """
+    cause: HoldRefusalCause
+    left: float | None = None
+    if _unpriced_recorded(breach, pending):
+        # An unpriced recorded result refuses every hold, whatever is left: no figure left would mean anything.
+        cause = "unpriced_result"
+    elif pending is None:
+        cause = "unpriced_running"
+    elif not refused.counted:
+        cause = "unpriced_phase"
+    else:
+        cause = "short"
+        assert refused.usd is not None
+        # The hold was part of what the breach counted, so what was left for it is the cap less everything else.
+        left = max(breach.max_cost_usd - (breach.accumulated_usd - refused.usd), 0.0)
+    phase: HoldRefusalPhase = "rubric_dims" if refused.criterion is None else "claim_criterion"
+    return HoldRefusal(phase=phase, criterion=refused.criterion, cause=cause, hold=refused.usd, left=left)
+
+
+def _unpriced_recorded(breach: CapBreach, pending: float | None) -> int:
+    """The recorded results whose spend could not be priced when ``breach`` was read: the cap counts an unpriced pending
+    amount among them, so it is taken off (as the stop record's own count is)."""
+    return breach.unpriced_results - (1 if pending is None else 0)
+
+
+def _refusal_sentence(refusal: HoldRefusal, unpriced_results: int) -> str:
+    """A refusal in one clause, for the log: the hold asked for and why the cap refused it.
+
+    :param refusal: The refusal.
+    :param unpriced_results: The recorded results whose spend could not be priced when it was refused.
+    :return: The clause.
+    """
+    subject = "the cell's rubric dims" if refusal.criterion is None else f"claim criterion {refusal.criterion!r}"
+    held = None if refusal.hold is None else f"${round_half_even(refusal.hold, 4)}"
+    if refusal.cause == "short":
+        assert refusal.left is not None
+        return (
+            f"{subject} asked the cap to hold {held}, the most it can cost, and the cap had "
+            f"${round_half_even(refusal.left, 4)} left for it"
+        )
+    asked = f"{subject} asked the cap to hold {held}" if held is not None else f"{subject} could not be priced"
+    if refusal.cause == "unpriced_phase":
+        sent = "a call or bill of it could not be priced" if held is not None else "it was sent one call at a time"
+        return f"{asked}, {sent}, and the run's spend reached the cap"
+    if refusal.cause == "unpriced_running":
+        return f"{asked}, and the running cells' spend could not be priced, so the cap could count nothing beside it"
+    return (
+        f"{asked}, and {unpriced_results} recorded result(s) spent what could not be priced, which refuses every hold"
+    )
+
+
 @dataclass(frozen=True)
 class _CeilingReached:
     """One per-run ceiling the landed amount had reached when the run decided to start no new cell.
@@ -4955,6 +5072,8 @@ async def execute_run(
     # while its judging waited for room is marked set aside on its row, and is neither counted here nor a stop.
     cells_not_judged = 0
     judging_stop: _CeilingReached | None = None
+    # The first hold the cap refused, with what it had left for it, which the run's cost-cap record states.
+    first_refusal: HoldRefusal | None = None
 
     def running_spend() -> float | None:
         """What the running cells have spent so far (:meth:`_CellSink.spent_so_far`); ``None`` once some of it could
@@ -4968,7 +5087,12 @@ async def execute_run(
         return math.fsum(amounts)
 
     def judging_set_aside(
-        breach: CapBreach, pending: float | None, *, judge_faulted: bool = False, counts_cell: bool = True
+        breach: CapBreach,
+        pending: float | None,
+        refused: _RefusedHold,
+        *,
+        judge_faulted: bool = False,
+        counts_cell: bool = True,
     ) -> None:
         """Count a cell whose judging the cap set aside, and stop the run at the first: no new cell starts.
 
@@ -4977,10 +5101,18 @@ async def execute_run(
         claim criterion the cap refused (``counts_cell`` False) is not counted either: the cell's dims were judged,
         and the criterion's loss is on the cell (``EvalResult.claim_failures``, ``cost_cap``).
         """
-        nonlocal cells_not_judged, judging_stop
+        nonlocal cells_not_judged, judging_stop, first_refusal
         if not judge_faulted and counts_cell:
             cells_not_judged += 1
+        refusal = _refusal(breach, pending, refused)
+        if first_refusal is None:
+            first_refusal = refusal
         if judging_stop is not None:
+            log.warning(
+                "Eval run %s: its cost cap had too little left for another running cell's judging; %s",
+                run.id,
+                _refusal_sentence(refusal, _unpriced_recorded(breach, pending)),
+            )
             return
         # The breach counted ``pending`` beside what had landed (``EvalRunCostCap.check``); what had landed is what a
         # stop record states, and an unpriced pending amount is the running cells', not a recorded result's.
@@ -4994,7 +5126,7 @@ async def execute_run(
         log.warning(
             "Eval run %s stopping: its cost cap of %s had too little left for a running cell's judging after %d/%d "
             "results; that cell is %s, no new cell starts, and the %d cell(s) still running are judged only as the "
-            "cap admits",
+            "cap admits; %s",
             run.id,
             breach.max_cost_usd,
             done,
@@ -5005,6 +5137,7 @@ async def execute_run(
             if counts_cell
             else "judged on its dims, with a claim criterion lost to the cap",
             len(in_flight) - 1,
+            _refusal_sentence(refusal, _unpriced_recorded(breach, pending)),
         )
         stop.budget([judging_stop])
 
@@ -5502,6 +5635,7 @@ async def execute_run(
             else:
                 landed_final = options.metered_calls.landed_calls if options.metered_calls is not None else 0
                 unpriced = 0
+            # The first hold the cap refused rides its own record, as the cells it left unjudged do.
             records.append(
                 BudgetStop(
                     currency=reached.currency,
@@ -5512,6 +5646,7 @@ async def execute_run(
                     cells_not_started=len(order) - cells_started,
                     cells_not_judged=cells_not_judged if reached.currency == "cost_usd" else 0,
                     unpriced_results=unpriced,
+                    refusal=first_refusal if reached.currency == "cost_usd" else None,
                 )
             )
         return records, cost_now

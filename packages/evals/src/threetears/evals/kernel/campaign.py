@@ -62,6 +62,7 @@ from threetears.evals.schema.models import (
     CoreSchemaVersion,
     DurableSchemaVersion,
     SchemaVersion,
+    SpendMode,
     utc_now_iso,
 )
 from threetears.evals.schema.versioning import CORE_SCHEMA_VERSION, DURABLE_SCHEMA_VERSION, REGENERABLE_SCHEMA_VERSION
@@ -1458,6 +1459,8 @@ class SweepLaunchArguments(EvalBaseModel, CoreShapeModel):
     :ivar cell_timeout_s: Each cell's deadline, or ``None`` for the kind's.
     :ivar case_set: The case set every arm runs, or ``None`` for the kind's own choice.
     :ivar measure_latency: Whether latency is under test.
+    :ivar spend_mode: What the sweep spends for, stamped on every arm's run; ``apparatus`` for a sweep stored before it
+        recorded one, which launched its arms as apparatus.
     """
 
     k_runs: int = Field(ge=1, description="Repeats per case.")
@@ -1471,6 +1474,9 @@ class SweepLaunchArguments(EvalBaseModel, CoreShapeModel):
     cell_timeout_s: float | None = Field(default=None, description="Each cell's deadline; None for the kind's.")
     case_set: CaseSetRef | None = Field(default=None, description="The case set every arm runs; None for the kind's.")
     measure_latency: bool = Field(default=False, description="Whether latency is under test.")
+    spend_mode: SpendMode = Field(
+        default="apparatus", description="What the sweep spends for, stamped on every arm's run."
+    )
 
 
 class SweepLifetime(EvalBaseModel, CoreShapeModel):

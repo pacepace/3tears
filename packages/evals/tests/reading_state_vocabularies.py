@@ -242,6 +242,9 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "run/job_work.py:JobOutcome",
         "run/launch.py:ArmOutcome",
         "run/run_document.py:RunUpdateOutcome",
+        # Why a run's cost cap refused a hold, and which judging: about the run's spend, never whether a reading counts.
+        "schema/models.py:HoldRefusalCause",
+        "schema/models.py:HoldRefusalPhase",
         "schema/out_of_run_spend.py:OutOfRunOutcome",
         "schema/schedule.py:FireOutcome",
         "schema/schedule.py:FireState",

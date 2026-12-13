@@ -2512,6 +2512,21 @@ def _refuse_launch_arguments(
     return mode
 
 
+def refuse_monitoring_without_a_schedule(spend_mode: SpendMode, schedule: ScheduleStamp | None) -> None:
+    """Refuse a launch that states spend mode ``monitoring`` and is no schedule's tick.
+
+    :param spend_mode: What the launch spends for.
+    :param schedule: The schedule that launches it, or ``None`` for a launch no schedule makes.
+    :raises ValidationFailedError: ``spend_mode`` is ``monitoring`` and ``schedule`` is ``None``.
+    """
+    if spend_mode == "monitoring" and schedule is None:
+        raise ValidationFailedError(
+            "a launch states spend mode 'monitoring', which only a schedule's tick launches in",
+            remedy="launch it as 'apparatus' (or 'decision'); an unattended monitoring launch is a declared "
+            "schedule's, launched by its host's trigger",
+        )
+
+
 async def _admit_run(
     host: LaunchHost,
     settings: LaunchSettings,
@@ -2560,12 +2575,7 @@ async def _admit_run(
     resolve_arm_schedule(arm_schedule, measure_latency=measure_latency)
     # Only a schedule's tick spends in monitoring mode, which its day cap bounds; a hand launch stating it would spend
     # under no day cap at all.
-    if spend_mode == "monitoring" and schedule is None:
-        raise ValidationFailedError(
-            "a launch states spend mode 'monitoring', which only a schedule's tick launches in",
-            remedy="launch it as 'apparatus' (or 'decision'); an unattended monitoring launch is a declared "
-            "schedule's, launched by its host's trigger",
-        )
+    refuse_monitoring_without_a_schedule(spend_mode, schedule)
     mode = _refuse_launch_arguments(
         host,
         settings,

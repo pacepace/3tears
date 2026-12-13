@@ -80,6 +80,40 @@ recorded `failed` with "the page has no readable text". The two reasons stay dis
 
 **Dependencies:** the `[extract]` extra names `htmldate`, which trafilatura already installs.
 
+### evals: a run's cost cap states the hold it refused, and a claim criterion's hold is tighter (#1482)
+
+**Changed:** when a run's cost cap refuses a running cell's judging or a claim criterion, its cost-cap stop record
+(`BudgetStop`) now stores the first hold it refused as `refusal`, a `HoldRefusal` (provisional, in
+`threetears.evals.schema`): its `phase` (`rubric_dims` or `claim_criterion`, with the `criterion`), its `cause`
+(`HoldRefusalCause`: `short`, the cap had too little left for a priced hold; `unpriced_phase`, the phase or a call or
+bill of it could not be priced and the run's spend reached the cap; `unpriced_running`, the running cells' spend
+could not be priced; `unpriced_result`, a recorded result's spend could not be priced), the `hold` it asked for
+wherever it was priced, and what the cap had `left` for it, for `short` alone. Core minor 15.32; absent when no hold
+was refused, so a record stored before it is unchanged. The run's stop line, which `run_get` and a run's job status
+print, ends with the refusal in its cause's words, and the run's log line at each refusal states the same.
+
+**Changed:** a claim criterion's price ceiling, the hold it asks the cap for, prices each verify call's evidence at
+the documents' own characters: the bytes of the widest characters the page budget lets the step read, as written or
+after NFKC, and a line for each sentence the selected tiles can show, where it priced four bytes for every character
+read and a line for every sentence of every document. Every verify call is priced so, batches, the re-ask and repairs
+alike (a repair re-sends its batch's evidence). It stays an upper bound on what a call is shown, and now holds for
+characters NFKC widens, which four bytes a character fell short of. In the issue's synthetic cells of 50 fetched
+pages read 60,000 characters a step, the hold falls by 44 to 51%. A web check's windows and every call's output cap
+are priced as before.
+
+**Hosts:** nothing to change. To size a run's `max_cost_usd` from a `short` refusal, read its `hold` against its
+`left`: a cap that leaves the hold beside a cell's other spend admits the phase. An unpriced cause is fixed by pricing
+what could not be priced, not by a larger cap. A claim criterion's hold is still a true bound, so it
+stays above what its grading bills.
+
+### evals: a sweep takes the spend mode a launch takes (#1487)
+
+**Added:** `sweep_launch` takes `spend_mode` (`SweepSettings.spend_mode`, so `SweepArguments` and the action's parameters too), `apparatus` by default or `decision`. It is stamped on every arm's run as `run_launch` stamps it on its runs, so a powered comparison a decision rests on is one sweep, with its one cancel and its one campaign write, rather than one `run_launch` per arm. A sweep stating `monitoring` is refused before its campaign is created, with the refusal `run_launch` gives, since only a schedule's tick launches in it.
+
+**Changed:** the sweep's record keeps the mode (`SweepLaunchArguments.spend_mode`, core minor 15.31, default `apparatus`), so a sweep taken up again launches an arm that never launched under it. `refuse_monitoring_without_a_schedule` (in `threetears.evals.run.launch`, not exported) is the one refusal both launches make.
+
+**Hosts:** a caller that states no `spend_mode` sees no change: its sweeps record `apparatus`, as before. A build before this one launches a taken-up arm as apparatus, so deploy every process that takes sweeps up together.
+
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 
 **Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's
