@@ -2695,7 +2695,7 @@ def _withheld_bounds(stamp: Any, scopes: AbstractSet[str], seen: Mapping[str, in
     holders = getattr(stamp, "holders", None)
     if not holders or not isinstance(holders, Mapping):
         # a record naming no rows holding a scope (not ``ScopeEpochs``'): its epoch alone
-        bounds = {scope: int(epochs[scope]) for scope in scopes if scope in epochs}
+        bounds: Mapping[str, int] = {scope: int(epochs[scope]) for scope in scopes if scope in epochs}
     elif isinstance(stamp, Unsettled):
         bounds = _bounds_of(stamp, scopes)
     else:
