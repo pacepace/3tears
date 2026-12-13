@@ -303,6 +303,7 @@ async def test_the_attempt_limiter_resets_a_lapsed_window_after_other_keys_write
 _OPS_A_TURN = 1_000
 
 
+@pytest.mark.loop_timing
 async def test_fifty_thousand_puts_then_takes_stay_cheap_per_operation() -> None:
     """50,000 live keys written then taken: amortised well under 25 us per operation.
 

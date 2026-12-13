@@ -97,6 +97,7 @@ def test_migration_yugabyte_safety_enforcement_3tears() -> None:
     )
 
 
+@pytest.mark.loop_timing
 def test_walker_runs_under_15_seconds() -> None:
     """
     walker runtime must stay well under the CLAUDE.md 15s budget.

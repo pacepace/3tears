@@ -203,6 +203,7 @@ class TestSingleFlight:
         assert collection.compute_calls == [(3,)]
         assert all(r is not None and r["value"] == "derived-3" for r in results)
 
+    @pytest.mark.loop_timing
     def test_distinct_keys_are_not_serialized_against_each_other(self, collection: _BucketCollection) -> None:
         # the gate is per key; two different cells must proceed in parallel.
         collection.compute_delay = 0.05

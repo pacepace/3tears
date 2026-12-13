@@ -192,6 +192,7 @@ def test_a_type_not_made_in_arrow_goes_value_by_value_and_is_counted() -> None:
 _DECIMAL_100K_SECONDS = 0.04
 
 
+@pytest.mark.loop_timing
 def test_100k_decimals_are_text_within_budget(no_per_value: None) -> None:
     rng = np.random.default_rng(7)
     unscaled = rng.integers(-(10**12), 10**12, 100_000)

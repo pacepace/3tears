@@ -1,7 +1,7 @@
 """a test that starts the host's idle loop (a real HostTicker) without ``loop_timing`` fails at once, saying to mark it,
 an integration test as much as a unit one; a marked test and a test that scripts the host are left alone
 (tests/timing_suite.py). So does one that bounds its own time on the host's clock: ``turn_holds()``, ``best_seconds()``,
-``best_cpu_seconds()`` and ``best_tree_cpu_interleaved()`` on a real clock, ``cpu_gaps_while()`` (``TimesApart``)."""
+``best_cpu_seconds()`` and ``best_tree_cpu_interleaved()`` on a real clock, ``cpu_gaps_while()`` (``TimesApart``). And one that asserts a speed ratio or a sub-second budget on a bare clock (tests/speed_budgets.py)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import pytest
 
 from threetears.core.testing import loop_lateness
 from threetears.core.testing.loop_lateness import HostTicker, TimesApart
+from tests import timing_suite
+from tests.speed_budgets import speed_budgets_in
 
 _TESTS = """
 import pytest
@@ -303,3 +305,159 @@ def test_a_serial_run_keeps_the_timing_tests(
     result = _timing_session(pytester, monkeypatch, *args)
     result.assert_outcomes(passed=2)
     result.stdout.no_fnmatch_line("*left out of this parallel run*")
+
+
+_BUDGET_TESTS = """
+import time
+
+import pytest
+
+LIMIT_S = 0.25
+HANG_S = 5.0
+
+
+def _timed(work):
+    started = time.perf_counter()
+    work()
+    return time.perf_counter() - started
+
+
+def test_a_ratio_of_two_timings():
+    small = _timed(lambda: None)
+    large = _timed(lambda: None)
+    assert large < 2 * small
+
+
+def test_a_ratio_by_division():
+    started = time.thread_time()
+    arrow = time.thread_time() - started
+    started = time.thread_time()
+    rows = time.thread_time() - started
+    assert arrow < rows / 10
+
+
+def test_a_ratio_under_a_floor():
+    before = [_timed(lambda: None) for _ in range(3)]
+    during = [_timed(lambda: None) for _ in range(3)]
+    assert max(during) < max(1.0, 5 * max(before))
+
+
+def test_a_sub_second_budget():
+    started = time.monotonic()
+    took = time.monotonic() - started
+    assert took < 0.5
+
+
+def test_a_budget_named_by_a_module_constant():
+    started = time.monotonic()
+    assert time.monotonic() - started < LIMIT_S
+
+
+def test_a_budget_per_operation():
+    started = time.perf_counter()
+    per_op = (time.perf_counter() - started) / 50_000
+    assert per_op < 2.5e-05
+
+
+def test_a_budget_in_milliseconds():
+    started = time.perf_counter()
+    each_ms = (time.perf_counter() - started) * 1000
+    assert each_ms < 5.0
+
+
+class TestInAClass:
+    def test_a_budget_in_a_class(self):
+        started = time.monotonic()
+        assert time.monotonic() - started < 0.1
+
+
+@pytest.mark.loop_timing
+def test_a_marked_ratio():
+    small = _timed(lambda: None)
+    large = _timed(lambda: None)
+    ok = large < 2 * small
+
+
+@pytest.mark.loop_timing
+class TestMarked:
+    def test_a_marked_budget_in_a_class(self):
+        started = time.monotonic()
+        ok = time.monotonic() - started < 0.1
+
+
+def test_a_seconds_scale_hang_cap():
+    started = time.monotonic()
+    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < HANG_S
+    assert time.monotonic() - started < 1.0
+
+
+def test_a_lower_bound():
+    started = time.monotonic()
+    elapsed = time.monotonic() - started
+    ok = elapsed >= 0.4
+    also = 0.03 < elapsed
+
+
+def test_a_poll_loop_deadline():
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        break
+
+
+def test_a_count_not_a_time():
+    calls = [1, 2, 3]
+    assert len(calls) < 5
+    assert 0.5 < len(calls)
+"""
+
+_FLAGGED_BUDGETS = {
+    "test_a_ratio_of_two_timings",
+    "test_a_ratio_by_division",
+    "test_a_ratio_under_a_floor",
+    "test_a_sub_second_budget",
+    "test_a_budget_named_by_a_module_constant",
+    "test_a_budget_per_operation",
+    "test_a_budget_in_milliseconds",
+    "TestInAClass.test_a_budget_in_a_class",
+}
+
+
+def test_an_unmarked_test_may_not_hold_a_measured_time_under_a_ratio_or_a_sub_second_budget(
+    pytester: pytest.Pytester,
+) -> None:
+    """Flips if an unmarked test that times itself on a bare clock may hold the time under a multiple of another or
+    under a budget below a second (in seconds or scaled to milliseconds, a module constant resolved), or if a marked
+    test, a seconds-scale hang cap, a lower bound, a poll loop's deadline or a count may not."""
+    pytester.makeconftest('pytest_plugins = ["tests.timing_suite"]')
+    pytester.makeini("[pytest]\nmarkers =\n    loop_timing: times apart\n")
+    pytester.makepyfile(test_budgets=_BUDGET_TESTS)
+    recorded = pytester.inline_run("-p", "no:cacheprovider", "-p", "no:asyncio")
+    refused = {
+        report.nodeid.split("::", 1)[-1].replace("::", "."): str(report.longrepr)
+        for report in recorded.getreports("pytest_runtest_logreport")
+        if report.failed
+    }
+    assert set(refused) == _FLAGGED_BUDGETS, refused
+    for test, message in refused.items():
+        assert "mark it @pytest.mark.loop_timing" in message, (test, message)
+    passed, _, _ = recorded.listoutcomes()
+    assert sorted(report.nodeid.rsplit("::", 1)[-1] for report in passed) == [
+        "test_a_count_not_a_time",
+        "test_a_lower_bound",
+        "test_a_marked_budget_in_a_class",
+        "test_a_marked_ratio",
+        "test_a_poll_loop_deadline",
+        "test_a_seconds_scale_hang_cap",
+    ]
+
+
+def test_every_named_exemption_is_still_an_unmarked_budget() -> None:
+    """Flips if ``BUDGET_EXEMPT`` names a test that no longer exists or is now marked ``loop_timing`` or counts its
+    work: the entry is stale, so it goes."""
+    stale = []
+    for key in timing_suite.BUDGET_EXEMPT:
+        path, name = key.split("::", 1)
+        if name not in speed_budgets_in(_REPO_ROOT / path):
+            stale.append(key)
+    assert not stale, stale

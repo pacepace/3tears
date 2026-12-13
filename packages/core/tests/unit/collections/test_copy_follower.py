@@ -3211,6 +3211,7 @@ async def test_a_large_stage_is_cut_and_a_moved_scope_left_out_of_it_in_the_work
     assert await asyncio.to_thread(_copy, backend) == await asyncio.to_thread(l3.held)
 
 
+@pytest.mark.loop_timing
 async def test_a_checkpoint_pinned_behind_the_last_change_pins_again_off_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

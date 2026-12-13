@@ -312,9 +312,13 @@ The unit suite is two testament suites, `default` and `loop_timing` (the event l
 tests, one batch a runner: `testament run --suite loop_timing`); the areas divide both.
 A test belongs in `loop_timing` when its verdict rests on this host's time: a `HostTicker`, a loop turn bound by
 `turn_holds()`, a loop hold bound by `cpu_gaps_while()`, a best-of-N by `best_seconds()`, a CPU bound by `best_cpu_seconds()` on a real clock, the process tree's CPU by
-`best_tree_cpu_interleaved()` on a real clock, or a hand-timed ratio. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
+`best_tree_cpu_interleaved()` on a real clock, or a hand-timed ratio or budget. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
 of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
-(`tests/timing_suite.py`).
+(`tests/timing_suite.py`). A test that times itself on a bare `time.perf_counter()` or `time.monotonic()` is held to it
+by reading its source (`tests/speed_budgets.py`): unmarked, it fails when it asserts a measured time under a multiple
+of another (`large < 2 * small`) or under a budget below a second. A seconds-scale hang cap (`< 2.0` on a timeout path),
+a lower bound and a poll loop's deadline are left alone. Count the work instead of timing it where the claim allows
+(rows an Arrow kernel is handed, calls made).
 
 **The loop-stall guard calibrates per host.** Every test, in every suite, fails when one turn of its
 event loop held the loop past 0.25 s of the loop thread's CPU (`threetears.core.testing.loop_stall`),

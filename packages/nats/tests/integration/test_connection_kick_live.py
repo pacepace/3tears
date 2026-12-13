@@ -269,6 +269,7 @@ async def test_a_system_user_loads_beside_the_callout_and_only_it_reaches_the_sy
 
 
 @pytest.mark.parametrize("image", _IMAGES)
+@pytest.mark.loop_timing
 async def test_a_kick_closes_the_connection_at_once_and_the_fence_keeps_it_out(image: str) -> None:
     """milliseconds, not the credential's day; and a refused reconnect means it stays out."""
     async with _stack(image) as stack:

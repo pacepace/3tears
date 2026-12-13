@@ -171,6 +171,7 @@ async def test_a_5000_row_write_of_50_scopes_touches_each_scope_once_in_one_stat
     assert scopes == sorted(f"state:{state}" for state in states)
 
 
+@pytest.mark.loop_timing
 def test_the_scopes_of_5000_rows_are_found_by_arrow_in_well_under_a_millisecond_a_page() -> None:
     """Flips if finding a page's distinct scopes stops being an Arrow pass (a Python step a row would be ~10x this)."""
     values = pa.array([f"S{index % 50:02d}" for index in range(5000)])

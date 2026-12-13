@@ -279,6 +279,7 @@ class TestTheWorkersLifetime:
 
         assert second != first
 
+    @pytest.mark.loop_timing
     async def test_close_without_waiting_returns_at_once_and_ends_the_running_job_s_worker(
         self, workers: ProcessWorkers
     ) -> None:

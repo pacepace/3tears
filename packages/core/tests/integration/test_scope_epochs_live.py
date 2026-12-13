@@ -488,6 +488,7 @@ async def test_a_begin_behind_a_hung_writers_open_data_transaction_is_refused_at
     assert await _in_transaction(held.pool, lambda conn: held.epochs.begin(conn=conn)) == stale + 1
 
 
+@pytest.mark.loop_timing
 async def test_writes_through_one_record_take_turns_and_each_turn_is_short(held: _Held) -> None:
     """every data transaction of a write passes the record's lock: measure what that costs per turn."""
     import time
@@ -501,6 +502,7 @@ async def test_writes_through_one_record_take_turns_and_each_turn_is_short(held:
     assert per_turn < 0.05, f"a touch took {per_turn:.3f} s on a local Postgres"
 
 
+@pytest.mark.loop_timing
 async def test_two_data_transactions_of_one_write_run_alongside_and_its_commit_waits_for_both(held: _Held) -> None:
     """the touch fence is a share lock: one write's data transactions overlap; begin and commit still wait."""
     import time

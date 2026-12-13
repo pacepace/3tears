@@ -164,6 +164,7 @@ async def _timed(apply: Awaitable[object]) -> float:
 
 
 class TestAReloadNeverDelaysAnApply:
+    @pytest.mark.loop_timing
     async def test_applies_keep_their_latency_while_a_reload_stages(self, gated: tuple[Copy, Path]) -> None:
         copy, gate = gated
         before = [await _timed(copy.lane.apply([_page("NC", range(0, 1), n, "other")])) for n in range(5)]

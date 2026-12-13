@@ -136,6 +136,7 @@ async def test_the_two_sides_of_a_budget_run_turn_about(monkeypatch: pytest.Monk
     assert best_path > best_bare
 
 
+@pytest.mark.loop_timing
 async def test_what_both_sides_of_a_run_start_from_is_made_before_each_run_untimed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

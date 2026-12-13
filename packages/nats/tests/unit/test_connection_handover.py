@@ -1228,6 +1228,7 @@ async def test_a_reply_never_sent_leaves_the_route_map_when_its_connection_retir
     await client.shutdown()
 
 
+@pytest.mark.loop_timing
 def test_a_route_is_added_and_removed_within_budget_with_a_thousand_in_flight() -> None:
     """the route map is frozen and rebuilt per request; at 1,000 requests in flight that stays cheap.
 

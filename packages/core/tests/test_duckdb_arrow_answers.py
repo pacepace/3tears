@@ -108,6 +108,7 @@ def test_arrow_rows_are_made_a_piece_at_a_time(backend: Any) -> None:
     assert len(answer.asked) == 1 and answer.asked[0] < 1000
 
 
+@pytest.mark.loop_timing
 def test_execute_arrow_lets_go_of_the_interpreter_lock() -> None:
     """a large answer written as Arrow holds the lock briefly; made Python rows, for as long as it is large."""
     made = DuckDBBackend()
