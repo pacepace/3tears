@@ -953,7 +953,8 @@ class FullTable:
         manifest an older or ungated writer published, and for a table rebuilt or recovered from L3 (those reads do not
         apply the rule yet). Written only when true, so an ungated full encodes byte for byte as before; an older reader
         ignores the key (``FullTable.decode`` reads its fields by name, as prod's 3tears of 2026-12-13 does; pinned by
-        ``test_volume_full_commit_gated.py``)
+        ``test_volume_full_commit_gated.py``). A copy refuses to start a table from a full without it while a scope of
+        the table is withheld (``CopyFollower``'s ``UngatedFullRefusedError``)
     """
 
     version: str
