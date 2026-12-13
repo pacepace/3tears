@@ -6,6 +6,13 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### services/numbers: the number service core (not released, not used yet)
+
+**Added.** `services/numbers/` is a Go program with its own `go.mod`. It gives out the number and order of each
+change, one log per name. The whole etcd server (upstream v3.7.4, pinned) runs inside it. Its only surface is HTTP
+and JSON: `append`, `read` (with wait), `claim`, `renew`, `release`, `/healthz`, `/readyz` and `/metrics`. Nothing
+uses it yet. No image, CI job or Python client exists for it yet. See `services/numbers/README.md`.
+
 ### core: a set pass's moved keys and cut rows past one result piece are written in parts, never refused
 
 **Fixed** (cobalt dev replay 17, 2026-12-12 from 15:03:39Z: 1,100 ERRORs in nine minutes, 100 for each of 11 report
