@@ -5,14 +5,14 @@ shapes and migrates a table, what two writers of one table do to each other, wha
 outlives its limit or loses its process leaves behind, raw statements, cancelled writes, and writes too large for
 one job.
 
-They run where the contract's do, by the same variable (``THREETEARS_TEST_BIGQUERY_DATASET``), and skip without
-it. Each test writes a table of its own, named ``l3s_<run>_*``, where ``<run>`` is drawn for each run, so two runs
-in one dataset share no table. The module deletes its run's tables (and each one's lock table) when it ends, and
-before it starts any ``l3s_*`` table more than a day old, which a run that died left behind.
+They run where the contract's do, by the same variables (``THREETEARS_TEST_BIGQUERY_PROJECT``, and
+``THREETEARS_TEST_BIGQUERY_DATASET`` for a credential that may not make a dataset), and skip without the project.
+Each test writes a table of its own, named ``l3s_*``; in a dataset the run was named the name carries the run, so
+another run's tables beside these are never touched (``bigquery_dataset``).
 
 Run locally, from the repo root::
 
-    THREETEARS_TEST_BIGQUERY_DATASET=<project>.<dataset> ./scripts/test-integration.sh --here -k bigquery
+    THREETEARS_TEST_BIGQUERY_PROJECT=<project> ./scripts/test-integration.sh --here -k bigquery
 """
 
 from __future__ import annotations
@@ -21,9 +21,8 @@ import asyncio
 import contextlib
 import os
 import time
-import uuid
 from collections.abc import AsyncIterator, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
@@ -31,6 +30,7 @@ import pytest
 from google.api_core import exceptions as google_exceptions
 from google.cloud import bigquery
 
+from packages.core.tests.live.bigquery_dataset import remove_run_tables, run_dataset, store_url, table_prefix
 from threetears.core.backends import BigQueryL3Backend, l3_store
 from threetears.core.backends.bigquery.ddl import lock_update
 from threetears.core.backends.bigquery.store import BigQueryStoreFormatError
@@ -49,48 +49,36 @@ from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.secrets]
 
+_PROJECT_VARIABLE = "THREETEARS_TEST_BIGQUERY_PROJECT"
+_LOCATION_VARIABLE = "THREETEARS_TEST_BIGQUERY_LOCATION"
 _DATASET_VARIABLE = "THREETEARS_TEST_BIGQUERY_DATASET"
-#: what every table these tests make is named by, and this run's own tables
-_FAMILY = "l3s_"
-_PREFIX = f"{_FAMILY}{uuid.uuid7().hex[-8:]}_"
-#: how old a table of the family is before a run takes it for one a dead run left
-_LEFT_BEHIND = timedelta(days=1)
+_PREFIX = table_prefix(os.environ.get(_DATASET_VARIABLE) or None)
+
+
+def _named() -> tuple[str, str | None, str | None]:
+    """the project the tests run in, its location and the dataset named for them, or a skip without a project."""
+    project = os.environ.get(_PROJECT_VARIABLE, "")
+    if not project:
+        pytest.skip(f"{_PROJECT_VARIABLE} is not set: the BigQuery store's live tests need a project to run in")
+    return project, os.environ.get(_LOCATION_VARIABLE) or None, os.environ.get(_DATASET_VARIABLE) or None
 
 
 def _dataset() -> tuple[str, str]:
-    """the project and dataset the tests run in, or a skip saying what names them."""
-    named = os.environ.get(_DATASET_VARIABLE, "")
-    project, _, dataset = named.partition(".")
-    if not project or not dataset:
-        pytest.skip(f"{_DATASET_VARIABLE} is not set to <project>.<dataset>: the BigQuery store's live tests need one")
-    return project, dataset
+    """the project, and the dataset this run works in."""
+    project, location, named = _named()
+    return project, run_dataset(project, location, named)
 
 
 def _url() -> str:
-    project, dataset = _dataset()
-    return f"bigquery://{project}/{dataset}"
-
-
-def _remove_tables() -> None:
-    project, dataset = _dataset()
-    client = bigquery.Client(project=project)
-    old = datetime.now(UTC) - _LEFT_BEHIND
-    try:
-        for listed in client.list_tables(f"{project}.{dataset}"):
-            own = listed.table_id.startswith(_PREFIX)
-            left = listed.table_id.startswith(_FAMILY) and listed.created is not None and listed.created < old
-            if own or left:
-                client.delete_table(listed.reference, not_found_ok=True)
-    finally:
-        client.close()  # type: ignore[no-untyped-call]
+    return store_url(*_named())
 
 
 @pytest.fixture(scope="module", autouse=True)
 def own_tables_removed() -> Iterator[None]:
-    """delete what a dead run left before the tests run, and this run's tables after."""
-    _remove_tables()
+    """delete this run's tables from a dataset it was named; a dataset of its own is deleted whole."""
     yield
-    _remove_tables()
+    if os.environ.get(_PROJECT_VARIABLE):
+        remove_run_tables(*_named())
 
 
 @pytest.fixture

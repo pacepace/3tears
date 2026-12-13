@@ -135,12 +135,19 @@ durable write, not the read your code makes.
 
 ## Testing against BigQuery
 
-The contract and the store's own behaviour are tested against a real dataset, on the machine that holds the
+The contract and the store's own behaviour are tested against BigQuery itself, on the machine that holds the
 credentials, never on the shared pool:
 
 ```
-THREETEARS_TEST_BIGQUERY_DATASET=<project>.<dataset> ./scripts/test-integration.sh --here -k bigquery
+THREETEARS_TEST_BIGQUERY_PROJECT=<project> ./scripts/test-integration.sh --here -k bigquery
 ```
 
-The tests create and delete tables named `l3c_*` and `l3s_*` (and each one's lock table) in that dataset. Use a
-dataset kept for this, one run at a time. Without the variable they skip.
+Each run makes a dataset of its own in the project, named `tt3_l3_run_<run>`, and deletes it with everything in it
+when the run ends, so any number of runs may share a project. A run that died leaves its dataset: its tables expire
+after a day, and the next run deletes any such dataset more than a day old. The credential needs to run jobs and
+to create and delete datasets in the project. `THREETEARS_TEST_BIGQUERY_LOCATION` names a location other than the
+client's default. Without the project variable the tests skip.
+
+A credential that may not create a dataset names one that exists in `THREETEARS_TEST_BIGQUERY_DATASET`. The run
+then makes and deletes only tables in it. The store's own tests name their tables by the run, but the contract
+suite's tables (`l3c_*`) are the same for every run, so only one run may use that dataset at a time.

@@ -47,7 +47,7 @@ _CREDENTIALS: frozenset[str] = frozenset(
         "CLAUDE_CODE_OAUTH_TOKEN",
         "TAVILY_API_KEY",
         "THREETEARS_LIVE_CLAUDE_CLI",
-        "THREETEARS_TEST_BIGQUERY_DATASET",
+        "THREETEARS_TEST_BIGQUERY_PROJECT",
     }
 )
 

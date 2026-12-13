@@ -3,17 +3,21 @@
 The contract is the one ``SqlL3Backend`` keeps over Postgres and ``SqliteL3Backend`` over a file. BigQuery has no
 emulator that runs its transactions, so these tests run against the service itself and only where a credential is:
 
-- ``THREETEARS_TEST_BIGQUERY_DATASET`` names the dataset, ``<project>.<dataset>``. The credential is Google's
-  application default (``GOOGLE_APPLICATION_CREDENTIALS``, or ``gcloud auth application-default login``); it needs
-  to run jobs in the project and to create, write and delete tables in the dataset. Without the variable every
+- ``THREETEARS_TEST_BIGQUERY_PROJECT`` names the project (``THREETEARS_TEST_BIGQUERY_LOCATION`` a location other
+  than the client's default). The credential is Google's application default
+  (``GOOGLE_APPLICATION_CREDENTIALS``, or ``gcloud auth application-default login``). Without the variable every
   test skips, saying so.
-- the tests create the contract's ``l3c_*`` tables (and each one's lock table) in that dataset and delete them when
-  the module ends. Use a dataset kept for this: one run at a time, and nothing else named ``l3c_*`` in it.
+- each run makes a dataset of its own and deletes it when the run ends (``bigquery_dataset``), so the contract's
+  tables are this run's alone and two runs in one project never meet. The credential needs to run jobs and to
+  create and delete datasets in the project.
+- a credential that may not make a dataset names one in ``THREETEARS_TEST_BIGQUERY_DATASET``. The contract names
+  its own tables (``l3c_*``), the same for every run, so only one run may use that dataset at a time; they are
+  deleted when the module ends.
 - every statement is a BigQuery job of one to six seconds, so the module takes tens of minutes.
 
 Run locally, from the repo root::
 
-    THREETEARS_TEST_BIGQUERY_DATASET=<project>.<dataset> ./scripts/test-integration.sh --here -k bigquery
+    THREETEARS_TEST_BIGQUERY_PROJECT=<project> ./scripts/test-integration.sh --here -k bigquery
 """
 
 from __future__ import annotations
@@ -23,45 +27,44 @@ import os
 from collections.abc import AsyncIterator, Iterator
 
 import pytest
-from google.cloud import bigquery
 
 from packages.core.tests.l3_contract import CONTRACT_SCHEMAS, CollectionOverStoreContract, SqlStoreContract
+from packages.core.tests.live.bigquery_dataset import remove_run_tables, store_url
 from threetears.core.backends import BigQueryL3Backend, l3_store
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.secrets]
 
+_PROJECT_VARIABLE = "THREETEARS_TEST_BIGQUERY_PROJECT"
+_LOCATION_VARIABLE = "THREETEARS_TEST_BIGQUERY_LOCATION"
 _DATASET_VARIABLE = "THREETEARS_TEST_BIGQUERY_DATASET"
 
 
-def _dataset() -> tuple[str, str]:
-    """the project and dataset the tests run in, or a skip saying what names them."""
-    named = os.environ.get(_DATASET_VARIABLE, "")
-    project, _, dataset = named.partition(".")
-    if not project or not dataset:
-        pytest.skip(f"{_DATASET_VARIABLE} is not set to <project>.<dataset>: the BigQuery store's live tests need one")
-    return project, dataset
+def _named() -> tuple[str, str | None, str | None]:
+    """the project the tests run in, its location and the dataset named for them, or a skip without a project."""
+    project = os.environ.get(_PROJECT_VARIABLE, "")
+    if not project:
+        pytest.skip(f"{_PROJECT_VARIABLE} is not set: the BigQuery store's live tests need a project to run in")
+    return project, os.environ.get(_LOCATION_VARIABLE) or None, os.environ.get(_DATASET_VARIABLE) or None
+
+
+def _url() -> str:
+    """the L3 URL of the dataset this run works in."""
+    return store_url(*_named())
 
 
 @pytest.fixture(scope="module", autouse=True)
 def contract_tables_removed() -> Iterator[None]:
-    """delete the contract's tables, and their lock tables, once the module's tests have run."""
+    """delete the contract's tables from a dataset the run was named; a dataset of its own is deleted whole."""
     yield
-    project, dataset = _dataset()
-    client = bigquery.Client(project=project)
-    try:
-        for schema in CONTRACT_SCHEMAS:
-            for name in (schema.name, f"{schema.name}__tt3_lock"):
-                client.delete_table(f"{project}.{dataset}.{name}", not_found_ok=True)
-    finally:
-        client.close()  # type: ignore[no-untyped-call]
+    if os.environ.get(_PROJECT_VARIABLE):
+        remove_run_tables(*_named(), tables=[schema.name for schema in CONTRACT_SCHEMAS])
 
 
 @pytest.fixture
 async def store() -> AsyncIterator[BigQueryL3Backend]:
-    """an open store over the dataset, holding the contract's tables, each emptied."""
-    project, dataset = _dataset()
+    """an open store over the run's dataset, holding the contract's tables, each emptied."""
     # the configuration's one setting, as a deployment names its L3
-    async with l3_store(f"bigquery://{project}/{dataset}") as opened:
+    async with l3_store(_url()) as opened:
         assert isinstance(opened, BigQueryL3Backend)
         for schema in CONTRACT_SCHEMAS:
             opened.register_schema(schema.name, schema)

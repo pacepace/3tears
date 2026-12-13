@@ -398,12 +398,18 @@ are now kept, and every other decision in that list was read against its module.
 - [DECISION: `register_schema` during an open transaction is not refused; the table is refused when the transaction
   uses it | already recorded under the parity findings (the transaction and table rule); noted here because the
   line under "Decisions taken" still reads otherwise]
-- [DECISION: the store takes no table prefix. The store's own live tests name their tables `l3s_<run>_*` with a
-  value drawn per run, and remove tables of the family older than a day. The contract's tables are named by the
-  shared contract suite (`l3c_*`), so two contract runs in one dataset at once collide: one run at a time, stated in
-  the test module and the operator guide | replaces the per-run prefix decision. Postgres and SQLite separate
-  tenants by schema and by file; BigQuery's unit is the dataset, and a prefix would mean rewriting table names
-  inside raw statement text. Needs the owner's confirmation]
+- [DECISION: the store takes no table prefix; each live run makes a dataset of its own instead. The run names its
+  project in `THREETEARS_TEST_BIGQUERY_PROJECT`, makes `tt3_l3_run_<run>` with a one-day table expiry, runs the
+  contract and the store's tests in it, and deletes it; a dataset of the family more than a day old is deleted by
+  the next run (`packages/core/tests/live/bigquery_dataset.py`) | owner ruling 2026-12-13, replacing the per-run
+  prefix decision. Postgres and SQLite separate tenants by schema and by file; BigQuery's unit is the dataset, and a
+  prefix would mean rewriting table names inside raw statement text. The credential needs to create and delete
+  datasets in the project]
+- [DECISION: a credential that may not create a dataset names an existing one in `THREETEARS_TEST_BIGQUERY_DATASET`;
+  the run then makes only tables there, the store's own tests naming theirs by the run, and one contract run at a
+  time | owner ruling 2026-12-13: the credential at hand is refused `bigquery.datasets.create` in both projects it
+  can reach, so the per-run dataset could not be exercised with it. NOT VERIFIED: the per-run dataset path has run
+  only as far as that refusal; `run_dataset`'s create and `remove_run_datasets` have not run against BigQuery]
 - Review observations fixed in the same pass: two rows of one key in `upsert_many` keep the first row's immutable
   columns; `bulk_writes` runs off the event loop; a transaction's readable tables are read before `BEGIN`; a missing
   `google.*` module names the `bigquery` extra only when it is one that extra provides; a job looked up after a
