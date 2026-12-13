@@ -42,7 +42,6 @@ __all__ = [
     "RowFilter",
     "checked",
     "conditions",
-    "DISTANCES",
     "filters_to_delete",
     "nearest_checked",
     "newest_checked",
@@ -612,7 +611,7 @@ def filters_to_delete(
 
 
 #: the distances a nearest-vector read orders by
-DISTANCES: Final[frozenset[str]] = frozenset({"cosine", "euclidean"})
+_DISTANCES: Final[frozenset[str]] = frozenset({"cosine", "euclidean"})
 _VECTOR_TYPE: Final = "vector"
 
 
@@ -655,8 +654,8 @@ def nearest_checked(
     held = schema.get_column(column)
     if held is None or held.column_type != _VECTOR_TYPE:
         raise ValueError(f"{schema.name!r} has no vector column {column!r} to read the nearest rows by")
-    if distance not in DISTANCES:
-        raise ValueError(f"a nearest read's distance is one of {sorted(DISTANCES)}, got {distance!r}")
+    if distance not in _DISTANCES:
+        raise ValueError(f"a nearest read's distance is one of {sorted(_DISTANCES)}, got {distance!r}")
     if not 1 <= limit <= most:
         raise ValueError(f"a nearest read of {schema.name!r} asks for 1 to {most} rows, not {limit}")
     if not any(value is not None for value in where.equals.values()):

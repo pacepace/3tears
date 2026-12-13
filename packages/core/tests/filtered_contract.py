@@ -371,7 +371,10 @@ class NearestReadContract:
         assert found[2:] == [("f", 1.0), ("b", round(2**0.5, 5)), ("g", round(4.09**0.5, 5))]
 
     async def test_a_limit_keeps_the_nearest(self, points: Any) -> None:
-        assert await self._near(points, _NORTH, limit=2, distance="euclidean") == [("a", 0.0), ("c", round(0.8**0.5, 5))]
+        assert await self._near(points, _NORTH, limit=2, distance="euclidean") == [
+            ("a", 0.0),
+            ("c", round(0.8**0.5, 5)),
+        ]
 
     async def test_only_the_rows_the_filter_names_are_ranked(self, points: Any) -> None:
         south = await self._near(points, RowFilter(equals={"region": "south"}))
