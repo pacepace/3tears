@@ -19,7 +19,10 @@ case, under one width, which costs nothing and absorbs a provider's bad minute a
 are one experiment all the same while nothing that decides their result changed. ``sequential`` launches the arms one
 after another, each its own launch, so no arm shares another's provider load; ``concurrent`` launches them all at
 once, each side by side at its own width. Latency under test (``measure_latency``, passed to every arm's launch as
-``run_launch`` takes it) runs them sequential, the only schedule it takes. Each arm's run joins the campaign as it
+``run_launch`` takes it) runs them sequential, the only schedule it takes. What the sweep spends for (``spend_mode``,
+``apparatus`` by default, or ``decision`` for a powered comparison a decision rests on) is stamped on every arm's run as
+``run_launch`` stamps it on its runs, and ``monitoring`` is refused with the same refusal, since only a schedule's tick
+launches in it. Each arm's run joins the campaign as it
 is created, so a sweep stopped part-way leaves its finished runs already members. The job is polled and cancelled
 through the ordinary job contract (``sweep:<sweep id>``). Its progress counts the arms launched and finished, and
 one cancel stops the arms in flight and launches none after.
@@ -84,7 +87,14 @@ from threetears.evals.kernel.errors import (
 from threetears.evals.kernel.refusals import job_refusal
 from threetears.evals.schema.refusal import JobRefusal
 from threetears.evals.kernel.job_timeout import EvalJobTimeout, timed_out_detail
-from threetears.evals.schema.models import DEFAULT_LAUNCH_K_RUNS, ArmSchedule, CaseSetRef, EvalRun, utc_now_iso
+from threetears.evals.schema.models import (
+    DEFAULT_LAUNCH_K_RUNS,
+    ArmSchedule,
+    CaseSetRef,
+    EvalRun,
+    SpendMode,
+    utc_now_iso,
+)
 from threetears.evals.kernel.offload import drain_then_cut, run_blocking
 from threetears.evals.ops.analysis import CampaignDefinition, campaign_create
 from threetears.evals.ops.host import OpsHost
@@ -92,7 +102,14 @@ from threetears.evals.ops.jobs import JobHandle, JobsStarted, sweep_job_id, swee
 from threetears.evals.ops.runs import LaunchArguments
 from threetears.evals.run.arm_schedule import resolve_arm_schedule
 from threetears.evals.run.jobs import JOB_TIMEOUT_CAP_S
-from threetears.evals.run.launch import LaunchGroup, LaunchHost, launch_as_group, quote_launch, start_run
+from threetears.evals.run.launch import (
+    LaunchGroup,
+    LaunchHost,
+    launch_as_group,
+    quote_launch,
+    refuse_monitoring_without_a_schedule,
+    start_run,
+)
 from threetears.evals.kernel.job_leases import (
     SWEEP_JOB,
     reopened_job_fields,
@@ -156,6 +173,7 @@ class SweepSettings(EvalBaseModel):
     case_set_name: Annotated[str | None, LaunchArguments.model_fields["case_set_name"]] = None
     case_set_version: Annotated[int | None, LaunchArguments.model_fields["case_set_version"]] = None
     measure_latency: Annotated[bool, LaunchArguments.model_fields["measure_latency"]] = False
+    spend_mode: Annotated[SpendMode, LaunchArguments.model_fields["spend_mode"]] = "apparatus"
 
     @property
     def case_set(self) -> CaseSetRef | None:
@@ -238,6 +256,7 @@ def _what_it_launches(arguments: SweepArguments) -> tuple[SweepLaunchArguments, 
         cell_timeout_s=arguments.cell_timeout_s,
         case_set=arguments.case_set,
         measure_latency=arguments.measure_latency,
+        spend_mode=arguments.spend_mode,
     )
     arms = [
         SweepArmRecord(
@@ -275,6 +294,8 @@ async def _refuse_what_any_arm_would_refuse(
         cannot be read under; or it runs more arms at once than the host admits, or than one launch may start.
     :raises NotFoundError: The template, or the case set, is not in the scope.
     """
+    # No arm is a schedule's tick, so a sweep stating monitoring is refused as a hand launch of it is, before any arm.
+    refuse_monitoring_without_a_schedule(shared.spend_mode, None)
     settings = host.launch.settings()
     schedule = arguments.schedule
     at_once = _arms_at_once(arguments)
@@ -367,8 +388,9 @@ async def sweep_launch(host: OpsHost, arguments: SweepArguments, scope_id: str, 
     :param created_by: Who is starting it, recorded on the campaign.
     :return: The sweep's one job (``sweep:<sweep id>``), whose target is the campaign its runs join; polling it reports
         the arms launched and finished. Its ``notices`` say each served-model check an arm's quote could not make.
-    :raises ValidationFailedError: An arm's launch would be refused, a schedule latency cannot be read under, arms at
-        once above the host's admission ceiling or its launch ceiling, or the campaign definition is refused.
+    :raises ValidationFailedError: An arm's launch would be refused, the sweep states spend mode ``monitoring``, a
+        schedule latency cannot be read under, arms at once above the host's admission ceiling or its launch ceiling,
+        or the campaign definition is refused.
     :raises NotFoundError: The template or the case set is not in the scope.
     """
     shared, arms = _what_it_launches(arguments)
@@ -1003,6 +1025,7 @@ class _SweepRun:
         group = LaunchGroup(
             candidate_models=list(dict.fromkeys(arm.model for arm in sweep.arms)),
             arm_schedule="interleaved",
+            spend_mode=sweep.arguments.spend_mode if sweep.arguments is not None else "apparatus",
             group_id=sweep.launch_group_id if sweep.launch_group_id is not None else str(self.host.launch.ids()),
         )
         sweep.launch_group_id = group.id
@@ -1094,6 +1117,7 @@ class _SweepRun:
             "cell_timeout_s": shared.cell_timeout_s,
             "case_set": shared.case_set,
             "measure_latency": shared.measure_latency,
+            "spend_mode": shared.spend_mode,
             "scope_id": self.sweep.scope_id,
         }
 
