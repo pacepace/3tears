@@ -2703,6 +2703,17 @@ class BudgetStop(EvalBaseModel, CoreShapeModel):
     :ivar unpriced_results: ``cost_usd`` only: recorded results whose spend could not be priced. An enforcing
         cap cannot count against what it cannot price, so any of these stops the run on their own, whatever
         ``landed_at_stop`` says. Zero for ``metered_calls``.
+    :ivar refused_hold: ``cost_usd`` only: the hold the cap first refused, in dollars: the price ceiling of a running
+        cell's judge phase, or of the claim criterion ``refused_criterion`` names, which the cap had too little left
+        for. What an operator sizes the cap from: a cap that leaves this much beside a cell's other spend admits it.
+        None when the cap refused no hold, when the refused phase could not be priced (then ``left_for_hold`` is
+        still stated), and on a record stored before the field existed.
+    :ivar left_for_hold: ``cost_usd`` only: what the cap had left for that hold, in dollars: the cap less what had
+        landed, what the running cells had spent and what the phases already admitted held, never below 0. None when
+        the cap refused no hold, when the running cells' spend could not be priced, and on a record stored before the
+        field existed.
+    :ivar refused_criterion: ``cost_usd`` only: the claim criterion whose hold the cap first refused; None when it
+        was a cell's rubric dims, when the cap refused no hold, and on a record stored before the field existed.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -2720,6 +2731,28 @@ class BudgetStop(EvalBaseModel, CoreShapeModel):
     )
     unpriced_results: int = Field(
         default=0, ge=0, description="Cost stops only: recorded results whose spend could not be priced."
+    )
+    refused_hold: float | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Cost stops only: the hold, in dollars, the cap first refused: the price ceiling of a running "
+        "cell's judging or of the claim criterion refused_criterion names. None when no hold was refused or it "
+        "could not be priced.",
+    )
+    left_for_hold: float | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description="Cost stops only: what the cap had left, in dollars, for the hold it first refused. None when no "
+        "hold was refused or the running cells' spend could not be priced.",
+    )
+    refused_criterion: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description="Cost stops only: the claim criterion whose hold the cap first refused; None for a cell's rubric "
+        "dims, or when no hold was refused.",
     )
 
     @property

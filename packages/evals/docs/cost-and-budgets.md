@@ -182,7 +182,17 @@ does not bind, never the thing that ends a comparison.
 judging aside before the cap was reached. When both ceilings are reached at the same boundary, both are recorded. The
 run's summary prints one line written from the records, never from prose, for example `stopped by its metered-call
 ceiling: 40 of 40 at the stop, 47 once 3 running cells finished (+7); 12 cells not started`, which ends `; 2 cells
-not judged, as the cap had too little left for their judging` when the cost cap set any aside; money reads as `$`. A run the wall-clock budget stopped has no
+not judged, as the cap had too little left for their judging` when the cost cap set any aside; money reads as `$`.
+**The hold the cap refused is stated, so the cap can be sized from it.** When the cost cap stopped the run by
+refusing a running cell's judging or a claim criterion, its record also stores the first hold it refused:
+`refused_hold` (the refused phase's price ceiling, in dollars), `left_for_hold` (what the cap had left for it: the
+cap less what had landed, what the running cells had spent and what the admitted phases held, never below 0) and
+`refused_criterion` (the claim criterion, or `None` for a cell's rubric dims). The stop line ends with them, for
+example `; the cap first refused claim criterion research.claims, which asked it to hold $4.85, the most it could
+cost, with $4.82 of the cap left for it`, and the run's log line at the refusal states the same, each later refusal
+in the run on a line of its own. A cap that leaves `refused_hold` beside a cell's other spend admits that phase. A
+phase the judge could not price has no `refused_hold`, and its line says it could not be priced. A record stored
+before these fields reads them as `None`. A run the wall-clock budget stopped has no
 record, and its `budget_stop_reason` says so. A run the account's refusal or the unserved-model circuit stopped first
 ends `exhausted`, but when the cost cap then set a running cell's judging aside it keeps the cap's record in
 `budget_stops` all the same, so the count of the cells left unjudged is not lost. That record is a count beside the

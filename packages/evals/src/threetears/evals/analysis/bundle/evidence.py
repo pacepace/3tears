@@ -524,6 +524,9 @@ _BUDGET_STOP: Final[Mapping[str, Any]] = dict.fromkeys(
         "cells_not_started",
         "cells_not_judged",
         "unpriced_results",
+        "refused_hold",
+        "left_for_hold",
+        "refused_criterion",
     ),
     _AS_STORED,
 )

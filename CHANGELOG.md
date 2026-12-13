@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a run's cost cap states the hold it refused (#1482)
+
+**Changed:** when a run's cost cap refuses a running cell's judging or a claim criterion because it has too little
+left, its cost-cap stop record (`BudgetStop`) now stores the first hold it refused: `refused_hold` (the refused
+phase's price ceiling, in dollars), `left_for_hold` (what the cap had left for it) and `refused_criterion` (the claim
+criterion, or `None` for a cell's rubric dims). Core minor 15.31; each field is left out while `None`, so a record
+stored before them is unchanged. The run's stop line, which `run_get` and a run's job status print, ends with them,
+and the run's log line at each refusal states the hold and what was left.
+
+**Hosts:** nothing to change. To size a run's `max_cost_usd`, read `refused_hold` against `left_for_hold`: a cap that
+leaves the hold beside a cell's other spend admits the phase. A claim criterion's hold is still its full price
+ceiling, well above what its grading bills.
+
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 
 **Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's

@@ -167,10 +167,11 @@ def budget_stop_line(stops: Sequence[BudgetStop]) -> str:
     parsed from or rounded through prose. Money reads as ``$`` (:func:`dollars_text`) and the metered calls as
     counts, through the one number rule (:func:`~threetears.evals.kernel.numbers.format_number`). A run both ceilings stopped at one boundary reads both, in the order given, and says the
     cells that never started once, since a boundary has one, and then the cells that ran but were not judged, when
-    the cost cap set any aside. For example::
+    the cost cap set any aside, and last the first hold the cap refused, a cell's judging or a claim criterion, with
+    what it had left for it, so an operator can size the cap from it. For example::
 
         stopped by its metered-call ceiling: 40 of 40 at the stop, 47 once 3 running cells finished (+7); 12 cells not started
-        stopped by its cost cap: $1.80 of $2.67 at the stop, $2.10 once 3 running cells finished (-$0.57); 0 cells not started; 2 cells not judged, as the cap had too little left for their judging
+        stopped by its cost cap: $1.80 of $2.67 at the stop, $2.10 once 3 running cells finished (-$0.57); 0 cells not started; 2 cells not judged, as the cap had too little left for their judging; the cap first refused a cell's judging, which asked it to hold $0.95, the most it could cost, with $0.87 of the cap left for it
 
     :param stops: The run's ``budget_stops``, at least one.
     :return: One sentence, without indentation.
@@ -211,7 +212,35 @@ def budget_stop_line(stops: Sequence[BudgetStop]) -> str:
     not_judged = sum(stop.cells_not_judged for stop in stops)
     if not_judged:
         line += f"; {_plural(not_judged, 'cell')} not judged, as the cap had too little left for their judging"
+    refused = next(
+        (
+            stop
+            for stop in stops
+            if stop.currency == "cost_usd" and (stop.refused_hold is not None or stop.left_for_hold is not None)
+        ),
+        None,
+    )
+    if refused is not None:
+        line += f"; {_refused_hold(refused, money)}"
     return line
+
+
+def _refused_hold(stop: BudgetStop, money: Callable[[float | None], str]) -> str:
+    """The clause of a stop line that states the first hold the cost cap refused and what it had left for it, so an
+    operator can size the cap from it.
+
+    :param stop: The cost cap's record, carrying a refusal.
+    :param money: How the line writes an amount.
+    :return: The clause, opening ``the cap first refused``.
+    """
+    subject = "a cell's judging" if stop.refused_criterion is None else f"claim criterion {stop.refused_criterion}"
+    if stop.refused_hold is None:
+        asked = f"the cap first refused {subject}, which could not be priced"
+    else:
+        asked = f"the cap first refused {subject}, which asked it to hold {money(stop.refused_hold)}, the most it could cost"
+    if stop.left_for_hold is None:
+        return f"{asked}, while the running cells' spend could not be priced"
+    return f"{asked}, with {money(stop.left_for_hold)} of the cap left for it"
 
 
 #: How one measure came out over a run, as the summary states it: ``measured`` (a mean), ``not_a_number`` (it is

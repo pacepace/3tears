@@ -781,8 +781,14 @@ async def test_judging_the_cap_has_no_room_for_is_set_aside_unasked_and_stops_th
     (stop,) = stopped.stops
     assert (stop.currency, stop.cells_not_judged, stop.cells_not_started) == ("cost_usd", 1, 0)
     assert stop.landed_final == pytest.approx(result.cost_usd)
+    # The hold refused is the phase's ceiling, its one call at $1 for each of two attempts; nothing had landed and
+    # nothing else held, so what the cap had left for it is the cap less the cell's own candidate spend.
+    assert (stop.refused_hold, stop.refused_criterion) == (2.0, None)
+    assert stop.left_for_hold == pytest.approx(0.5 - result.cost_usd)
     assert budget_stop_line(stopped.stops).endswith(
-        "; 0 cells not started; 1 cell not judged, as the cap had too little left for their judging"
+        "; 0 cells not started; 1 cell not judged, as the cap had too little left for their judging; the cap first "
+        "refused a cell's judging, which asked it to hold $2.00, the most it could cost, with $0.50 of the cap left "
+        "for it"
     )
 
 

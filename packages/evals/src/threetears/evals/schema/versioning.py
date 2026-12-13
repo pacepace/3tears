@@ -671,7 +671,15 @@ CORE_SCHEMA_VERSION: int = 15
 #:   selects by ``doc_type``) and does not honour the guard: a re-grade it applies runs beside one this build holds, so
 #:   the line is deployed as one; its core reset and wipe do not reach the type (a new doc type's two disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 30
+#: - **v15.31** — a run's cost-cap stop record states the first hold the cap refused: ``BudgetStop.refused_hold``
+#:   (the price ceiling, in dollars, of a running cell's judging or of a claim criterion, which the cap had too little
+#:   left for), ``BudgetStop.left_for_hold`` (what the cap had left for it, never below 0) and
+#:   ``BudgetStop.refused_criterion`` (the claim criterion it was for; None for a cell's rubric dims). Each defaults to
+#:   None and is left out while None, so a record stored before them, or one whose stop refused no hold, is stored
+#:   byte for byte as before. Disclosure only: in no identity, key, label key or digest, and no reading reads them. An
+#:   older build reads a run carrying them under its newer-minor tolerance and writes them back.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 31
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

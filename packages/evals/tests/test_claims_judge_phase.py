@@ -36,6 +36,7 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+import logging
 import re
 from datetime import timedelta
 from dataclasses import dataclass, field
@@ -52,6 +53,7 @@ from threetears.evals.actions import Caller, eval_catalogue, standard_tools
 from threetears.evals.analysis.agreement import claim_judge_keys
 from threetears.evals.analysis.bundle.measures import RECORD_CARRIERS
 from threetears.evals.analysis.lenses.program_budget import ResultSpend, compute_program_budget
+from threetears.evals.analysis.summary import budget_stop_line
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.candidate_kind import (
     CandidateKind,
@@ -87,6 +89,7 @@ from threetears.evals.run import guarded_regrade as guarded_regrade_module
 from threetears.evals.run import rejudge as rejudge_module
 from threetears.evals.run.rejudge import apply_claim_regrade, current_claim_inputs
 from threetears.evals.run.lifecycle import rejudge_result
+from threetears.evals.run import runner as runner_module
 from threetears.evals.run.runner import (
     RunnerOptions,
     StoredCell,
@@ -670,9 +673,11 @@ async def _judged_run(
     *,
     cap_usd: float | None = None,
     cell_timeout_s: float | None = None,
+    host: EvalHost | None = None,
 ) -> tuple[Any, Any, BudgetStoppedError | None]:
-    """One judged cell through the run loop: its stored result, its stored trace, and the run's stop, if one."""
-    host = toyhost_host()
+    """One judged cell through the run loop, on ``host`` (a fresh toy host when None): its stored result, its stored
+    trace, and the run's stop, if one."""
+    host = host if host is not None else toyhost_host()
     case = _case(template)
     run = make_eval_run(
         scope_id="u", template_id=template.id, candidate_kind=_KIND, test_case_ids=[case.id], judge_model=_JUDGE
@@ -754,6 +759,51 @@ async def test_a_criterion_the_cap_has_no_room_for_is_lost_to_it_and_the_rubric_
     assert stopped.stops[0].cells_not_judged == 0, "the cell's dims were judged: it is no cell the cap left unjudged"
 
 
+async def test_a_criterion_the_cap_refuses_states_the_hold_it_asked_for_and_what_was_left_in_the_log_and_run_get(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An operator sizes the cap from the hold the refused criterion asked for: the stop record stores it, with what the
+    cap had left and the criterion's name, the stop's log line states both, and run_get reads them back."""
+    judge = _FakeClaimsJudge(usd_per_call=0.3)
+    kind = _FakeClaimsKind(_output(judged=True), judged_artifact=JudgedArtifact.DOCUMENT)
+    template = _template(rubric=_RUBRIC)
+    host = toyhost_host()
+
+    with caplog.at_level(logging.WARNING, logger=runner_module.__name__):
+        result, _, stopped = await _judged_run(judge, template, kind, cap_usd=1.0, host=host)
+
+    hold = criterion_ceiling(_criterion(), _EVIDENCE, key=_KEY, client=cast(CompletionClient, judge))
+    assert hold is not None and hold > 1.0
+    assert stopped is not None
+    (stop,) = stopped.stops
+    assert stop.refused_hold == pytest.approx(hold) and stop.refused_criterion == _CRITERION
+    # Nothing had landed and the dims' hold was released: what was left is the cap less the dims' one billed call.
+    assert stop.left_for_hold == pytest.approx(1.0 - 0.002)
+    (stopping,) = [record.getMessage() for record in caplog.records if "stopping" in record.getMessage()]
+    assert (
+        f"claim criterion {_CRITERION!r} asked the cap to hold ${hold:.4f}, the most it can cost, and the cap had "
+        "$0.9980 left for it"
+    ) in stopping, stopping
+
+    # The job manager stores the run its cap stopped with the stop's records; the run loop alone leaves it running
+    # with no lease, which a read settles lost, so the stop is written over that as the manager would have.
+    run = off_loop(host.storage.load_eval_run, result.eval_run_id, "u")
+    assert run is not None
+    stop_written = {"status": "budget_stopped", "budget_stops": list(stopped.stops), "lost": None}
+    off_loop(host.storage.save_eval_run, run.model_copy(update={**stop_written, "cancellation_reason": None}))
+    (tool, *_) = eval_catalogue().mount_all(standard_tools())
+    read = await tool.call(
+        {"action": "run_get", "run_id": run.id},
+        host=OpsHost.reading(host),
+        caller=Caller(scope_id="u", identity="agent:reader"),
+    )
+    assert not read.is_error, read.text
+    assert (
+        f"the cap first refused claim criterion {_CRITERION}, which asked it to hold ${hold:.2f}, the most it could "
+        "cost, with $1.00 of the cap left for it"
+    ) in read.text, read.text
+
+
 async def test_a_cap_refusing_an_unpriced_criterions_call_asks_no_later_criterion_and_counts_no_cell() -> None:
     # Unpriced, so each criterion's calls are sent one at a time while the run is within its $0.003 cap. Each call
     # costs $0.002: the extraction and the truth call go out, the ground call is refused, and the second criterion
@@ -767,6 +817,12 @@ async def test_a_cap_refusing_an_unpriced_criterions_call_asks_no_later_criterio
     assert result.claim_tallies["almanac.first"].ground_loss == "cost_cap", "truth stands; the cap cost groundedness"
     assert result.claim_failures == {"almanac.second": "cost_cap"}
     assert stopped is not None and stopped.stops[0].cells_not_judged == 0
+    (stop,) = stopped.stops
+    # Unpriced, so no hold is stated: the refusal names the criterion and the $0.003 cap less the $0.004 billed, none.
+    assert (stop.refused_hold, stop.left_for_hold, stop.refused_criterion) == (None, 0.0, "almanac.first")
+    assert budget_stop_line(stopped.stops).endswith(
+        "the cap first refused claim criterion almanac.first, which could not be priced, with $0 of the cap left for it"
+    )
 
 
 @dataclass
