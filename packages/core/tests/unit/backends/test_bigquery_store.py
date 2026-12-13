@@ -74,6 +74,7 @@ class _Sent:
         properties = config.connection_properties or []
         self.session = properties[0].value if properties else None
         self.parameters = {parameter.name: getattr(parameter, "value", None) for parameter in config.query_parameters}
+        self.kinds = {parameter.name: getattr(parameter, "type_", None) for parameter in config.query_parameters}
 
 
 class _Client:
@@ -597,6 +598,13 @@ class TestRawStatements:
         assert await store.fetchval("SELECT id, n FROM things WHERE id = $1", "a") == "a"
         assert client.sent[0].sql == "SELECT id, n FROM things WHERE id = @p1"
         assert client.sent[0].parameters == {"p1": "a"}
+
+    async def test_a_parameter_is_typed_by_the_registered_column_it_is_set_against(self) -> None:
+        client = _Client()
+        await _store(client).execute("UPDATE things SET n = $1 WHERE id = $2", None, "a")
+        assert client.sent[0].sql == "UPDATE things SET n = @p1 WHERE id = @p2"
+        assert client.sent[0].kinds == {"p1": "INT64", "p2": "STRING"}
+        assert client.sent[0].parameters == {"p1": None, "p2": "a"}
 
     async def test_a_select_that_finds_nothing_answers_none(self) -> None:
         store = _store(_Client(lambda sent: _Job([])))

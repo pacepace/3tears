@@ -152,19 +152,19 @@ Done when: the probe's results are recorded; the two test files pass (`./scripts
 
 **Foreign API:** google-cloud-bigquery
 
-- `backends/bigquery/jobs.py`: start a job with a chosen id, await it off the loop, cancel and wait on cancellation,
+- `packages/core/src/threetears/core/backends/bigquery/jobs.py`: start a job with a chosen id, await it off the loop, cancel and wait on cancellation,
   read rows and the affected-row count.
-- `backends/bigquery/errors.py`: BigQuery refusals to the asyncpg exception types.
-- `backends/bigquery/store.py`: `BigQueryL3Backend` open/close/health, `acquire`, `transaction`, the connection object,
+- `packages/core/src/threetears/core/backends/bigquery/errors.py`: BigQuery refusals to the asyncpg exception types.
+- `packages/core/src/threetears/core/backends/bigquery/store.py`: `BigQueryL3Backend` open/close/health, `acquire`, `transaction`, the connection object,
   `fetch`/`fetchrow`/`fetchval`/`execute`/`execute_batch`.
 - Tests: error mapping and connection refusals with no network; the session and transaction behaviour live
-  (`packages/core/tests/integration/test_bigquery_l3_live.py`).
+  (`packages/core/tests/live/test_bigquery_l3_store_live.py`).
 
 Done when: the no-network tests pass on the pool; the live file passes locally against the named dataset.
 
 ## Chunk 03: schema registration
 
-- `backends/bigquery/ddl.py`: `CREATE TABLE` from a `TableSchema`; stored shape read and compared; additive change.
+- `packages/core/src/threetears/core/backends/bigquery/ddl.py`: `CREATE TABLE` from a `TableSchema`; stored shape read and compared; additive change.
 - `register_schema` on the store, with the SQLite store's refusals.
 - Tests: DDL rendering and shape comparison with no network; create, re-register, add a column, refuse a change, live.
 
@@ -174,10 +174,10 @@ Done when: both pass as in chunk 02.
 
 Step 0: read `schema_sql.build_upsert_statement` and settle what is shared with the SQL stores.
 
-- `backends/bigquery/merge.py`: MERGE builders for insert, replace, ignore, raise, partial update, immutable columns,
+- `packages/core/src/threetears/core/backends/bigquery/writes.py`: MERGE builders for insert, replace, ignore, raise, partial update, immutable columns,
   the fenced update and upsert, the NULL-safe fence, the ordered upsert; uniqueness checks; delete; fetch; scan pages.
 - `fetch_one`, `upsert`, `upsert_ordered`, `upsert_many`, `delete`, `scan`, `truncate` on the store.
-- Tests: builders with no network; `packages/core/tests/integration/test_bigquery_l3_contract_live.py` subclasses
+- Tests: builders with no network; `packages/core/tests/live/test_bigquery_l3_contract_live.py` subclasses
   `SqlStoreContract` and `CollectionOverStoreContract`, both L2 modes.
 
 Done when: the contract file passes locally with every case run (the run's `-rs` output shows no skip), and
