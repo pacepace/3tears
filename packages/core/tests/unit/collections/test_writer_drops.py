@@ -24,6 +24,8 @@ import pyarrow.compute as pc
 import pytest
 from prometheus_client import REGISTRY
 
+from threetears.core.collections.caller_transaction import CallerTransaction
+from threetears.core.collections.complete_copy import Unsettled
 from threetears.core.collections.copy_follower import PartialStamp
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.delta_files import LoadDelta
@@ -39,6 +41,7 @@ from threetears.core.collections.schema_backed import (
     TableSchema,
     rail_arrow_types,
 )
+from threetears.core.collections.scope_epochs import EpochSnapshot, ScopeEpochs, WriterLease
 from threetears.core.collections.shared_copy import KEYS, ROWS, ChangePage, SharedCopyBackend
 from threetears.core.arrow_keys import distinct_keys, rows_named, rows_not_named
 from threetears.core.collections.writer_drops import (
@@ -61,6 +64,8 @@ from threetears.core.shared_arrow import (
 )
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.testing.l3_tripwire import install, tripwires, uses
+
+from packages.core.tests.unit.collections.scope_epochs_db import EpochsCollection, EpochsDb
 
 _NO_MODEL = "(no model) run (none)"
 RULE = KeepNewestUnits(
@@ -615,6 +620,69 @@ async def test_a_scope_held_by_a_write_or_the_copys_lag_is_not_ready_however_rep
     # the copy has not applied this writer's own commit of GA: its label still says withheld, as of its last pass
     with world.at("inc:3", withheld=frozenset({ga})) as copy:
         assert await writer.ready(copy, {ga}, replacing={ga}) == frozenset(), "a state the copy is behind on was ready"
+
+
+class _LeaseHeld:
+    """the writer's lease, held throughout (the writer that abandons its own write keeps it)."""
+
+    async def held(self, key: str) -> str | None:
+        return "pod-a"
+
+
+async def _in_transaction(db: EpochsDb, step: Any) -> Any:
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        return await step(conn)
+    raise AssertionError("the caller's transaction swallowed what the step raised")
+
+
+async def _settled(db: EpochsDb) -> EpochSnapshot:
+    snapshot = await ScopeEpochs(EpochsCollection(db), lanes=()).settled()  # type: ignore[arg-type]
+    assert not isinstance(snapshot, Unsettled)
+    return snapshot
+
+
+async def test_a_scope_ready_before_a_later_dead_write_withheld_it_is_refused_unless_replaced(world: _World) -> None:
+    """Reports' builder, 2026-12-13: readiness was kept for the object's life and the withhold judged only at a scope's
+    first ask. Flips if a state judged ready, then left withheld by this writer's own later write that died (closed by
+    ``ScopeEpochs.abandon_own``, the process still up), is still ready for a load that does not replace what that write
+    left: its rows are part way in L3 and the copy holds none of them, so the load's drops could be wrong and its
+    commit would release the dead write's rows. Also flips if the load replacing them is refused, if the state is not
+    ready again once the copy's label no longer withholds it, or if any of it reads the log's head again."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    head = _Head("inc:3")
+    writer = _writer(world, head)
+    ga = writer.scope_of("GA")
+    db = EpochsDb()
+    epochs = ScopeEpochs(EpochsCollection(db), lanes=("lsf",), writer=WriterLease(_LeaseHeld(), "writer"))  # type: ignore[arg-type]
+    first = await _in_transaction(db, lambda conn: epochs.begin(conn=conn, lane="lsf"))
+    await _in_transaction(db, lambda conn: epochs.touch(first, [ga], conn=conn, lane="lsf"))
+    await _in_transaction(db, lambda conn: epochs.commit(first, (), conn=conn, lane="lsf"))
+    with world.at("inc:3") as at:
+        copy = WriterCopy.of(at.copy, TABLE, await _settled(db), {TABLE: "inc:3"})
+        assert copy.withheld == frozenset()
+        assert await writer.ready(copy, {ga}) == {ga}
+    # this writer's next update, begun withheld, touches GA and dies part way; the writer closes it itself
+    dead = await _in_transaction(db, lambda conn: epochs.begin(conn=conn, lane="lsf", withheld=True))
+    await _in_transaction(db, lambda conn: epochs.touch(dead, [ga], conn=conn, lane="lsf"))
+    assert await _in_transaction(db, lambda conn: epochs.abandon_own(dead, conn=conn, lane="lsf")) is True
+    load = _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z"))
+    with world.at("inc:3") as at:
+        copy = WriterCopy.of(at.copy, TABLE, await _settled(db), {TABLE: "inc:3"})
+        assert copy.withheld == {ga}
+        assert await writer.ready(copy, {ga}) == frozenset(), "a state a later dead write withheld was still ready"
+        assert _gauge("threetears_keep_units_scope_skipped", ga) == 1
+        with pytest.raises(ScopeNotReadyError, match="state:GA"):
+            await writer.name(load, copy)
+        assert await writer.ready(copy, {ga}, replacing={ga}) == {ga}, "the load replacing what it left was refused"
+        named = await writer.name(load, copy, replaces=[{"state": "GA", "run_id": 9}])
+    assert _units(named) == [("GA", 1, "r")]
+    writer.removed("inc:4", prefixes=[{"state": "GA", "run_id": 9}])
+    writer.committed(named, "inc:4")
+    # the copy has applied the replacing load's commit, which released GA: ready again, as it was
+    with world.at("inc:4") as copy:
+        assert await writer.ready(copy, {ga}) == {ga}, "a state was not ready again once no longer withheld"
+    assert head.reads == 1, "the takeover head was read again"
 
 
 async def test_an_applied_entry_whose_scopes_are_only_withheld_is_let_go_and_the_rescue_is_ready(world: _World) -> None:

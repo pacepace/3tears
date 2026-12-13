@@ -61,7 +61,9 @@ once from NATS through the writer's generation source, never L3, and kept), the 
 label, and the copy's held units are derived (no whole settle due). Every commit this writer did not make is at or
 before that head: the caller lets the object go whenever another writer held the lease in between (judged from its
 lease record, "Tied to the writer's own holdings"), so no other writer committed after the head was read. Every later
-commit is this writer's own and in its note. So a scope stays ready for this object's life, and a scope asked
+commit is this writer's own and in its note. So a scope stays ready for this object's life (its own loads holding it
+in the label, or a whole settle due, never make it wait again), except while the copy's label says it is only
+withheld (below: a later write of this writer's own died there; reports' builder, 2026-12-13), and a scope asked
 while the writer keeps loading others is judged against a fixed head, never one its own loads keep moving (which
 could starve it). A scope not ready is skipped that round: the caller loads the others and tries it again the next
 round. Nothing blocks, nothing waits, no time rule, and the lease is kept.
@@ -757,7 +759,8 @@ class WriterDrops:
         A scope the copy holds only because a dead write withheld it (``copy.withheld``) is answered for this call
         alone when ``replacing`` names it: the load replaces what that write left there and hands :meth:`name` those
         prefixes (the module's "A scope a dead write withheld"); not when this writer's note holds a commit touching
-        it, nor short of the takeover head, nor with the copy's held units not derived.
+        it, nor short of the takeover head, nor with the copy's held units not derived. So is a scope ready before
+        that this writer's own later write left withheld when it died: readiness is kept, but never past a withhold.
 
         Judged against the **takeover head**: the log's head read once, at the first call with a scope waiting, and
         kept. Why fixed (the owner's question, 2026-12-03: how is a waiting scope kept from stalling): what a new writer
@@ -784,7 +787,17 @@ class WriterDrops:
         """
         self._prune(copy)
         asked = frozenset(scopes)
-        waiting = sorted(asked - self._ready)
+        # a scope ready before is judged again when the copy's label now says it is only withheld: this writer's own
+        # later write died there (closed by ``ScopeEpochs.abandon_own``, or by a commit's withhold), its rows part way
+        # in L3 and none in the copy. WHY (reports' builder, 2026-12-13): readiness kept for the object's life judged
+        # the withhold only at a scope's first ask, so in a process that stayed up a load not replacing what the dead
+        # write left went ahead: drops named without those rows, and a commit releasing them part way. Only the
+        # withhold is judged again; what the kept readiness protects stands (5e3bff9ac, the module's "Takeover and
+        # restart"): a ready scope is never judged again against the label's ``held`` (its own write in progress, the
+        # copy behind its own commit: the note covers both) nor against a whole settle due, and the takeover head is
+        # not read again. The label carries ``withheld``: nothing read
+        withheld = asked & self._ready & copy.withheld
+        waiting = sorted((asked - self._ready) | withheld)
         # a scope only withheld, its load replacing what the dead write left, and no commit of this writer's own
         # touching it still noted (the copy behind it): what the label carries, nothing read
         replaceable = (copy.withheld & frozenset(replacing)) - frozenset(
@@ -807,7 +820,9 @@ class WriterDrops:
                 elif replaced:
                     admitted.add(scope)
         self._replacing = frozenset(admitted)
-        return (asked & self._ready) | self._replacing
+        # a withheld scope stays among the ready ones: once a commit touching it is applied and the label no longer
+        # withholds it, it is ready again with no second read of the head (every later commit is this writer's own)
+        return ((asked & self._ready) - copy.withheld) | self._replacing
 
     async def name(self, rows: Any, copy: WriterCopy, *, replaces: Sequence[Mapping[str, Any]] = ()) -> NamedDrops:
         """the units the rule lets go once ``rows`` are written: read from the copy by key prefix, beside the note and
@@ -900,7 +915,8 @@ class WriterDrops:
             await segment.aclose()
         # a scope answered only as replacing (ready's ``replacing``) is named only with prefixes of it replaced
         replacing = frozenset(scope for scope in self._replacing if every_scope or scope in frozenset(touched))
-        refused = sorted(set(answer.scopes) - self._ready - replacing)
+        # a ready scope the label now withholds is refused too, unless replaced: as ready answers it (its WHY)
+        refused = sorted(set(answer.scopes) - (self._ready - copy.withheld) - replacing)
         if refused:
             raise ScopeNotReadyError(self._table, refused)
         return NamedDrops(
