@@ -731,7 +731,7 @@ async def _regrade_claims(
     """
     evidence = inputs.claim_evidence
     criteria = {criterion.name: criterion for criterion in inputs.template.claim_criteria}
-    stored_web = inputs.stored_web
+    stored_web = None if inputs.current is None else inputs.current.stored_web
     graded = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in inputs.regrade}
     # The grades the trace keeps when it is written: every one kept before, and under today's definition each grade a
     # criterion graded again replaces (apply_claim_regrade). The trace's cap counts them beside the new grades.

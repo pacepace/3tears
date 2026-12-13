@@ -78,6 +78,7 @@ from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService
 from threetears.evals.run.launch import build_judge_service
 from threetears.evals.run import rejudge as rejudge_module
+from threetears.evals.run.rejudge import apply_claim_regrade, current_claim_inputs
 from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.run.runner import (
     RunnerOptions,
@@ -2000,6 +2001,24 @@ async def test_a_retried_regrade_counts_the_lost_writes_grade_once_against_the_t
 
     stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
     assert stored is not None and stored.claim_fingerprints == {_CRITERION: today}
+
+
+async def test_a_regrade_is_not_applied_to_a_result_that_moved_to_another_definition_since_its_inputs_were_read() -> (
+    None
+):
+    """What the trace keeps and the prior the record names are both read off the fingerprints the inputs recorded, so
+    a result that records another definition than those inputs read is refused before anything lands on it."""
+    host, earlier, _, today = await _ground_lost_earlier(_FakeClaimsJudge())
+    run = off_loop(host.storage.load_eval_run, earlier.eval_run_id, "u")
+    assert run is not None
+    # criterion_fingerprints reads only the model the client names.
+    client = cast(CompletionClient, _FakeClaimsJudge())
+    inputs = off_loop(current_claim_inputs, host.storage, earlier, run, "u", client=client)
+    assert inputs is not None and inputs.regrade == (_CRITERION,)
+    moved = earlier.model_copy(update={"claim_fingerprints": {_CRITERION: today}})
+
+    with pytest.raises(ValueError, match="under another definition than its re-grade read"):
+        apply_claim_regrade(moved, inputs, {_CRITERION: "provider_error"}, usage=[], cost_usd=None)
 
 
 async def test_a_capped_regrade_holds_its_criterion_to_its_ceiling_and_loses_it_rather_than_spend_past() -> None:
