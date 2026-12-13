@@ -661,7 +661,17 @@ CORE_SCHEMA_VERSION: int = 15
 #:   from the stored ones in their maps alone changes no document. An older build reads a trace carrying a map, or a
 #:   drop, under its newer-minor tolerance, keeps each where it was read and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 29
+#: - **v15.30** — a new core type, a result's re-grade guard: ``eval_regrade_guard`` (``EvalRegradeGuard``), one per
+#:   result at ``regrade_guard_doc_id(result_id)`` in the result's scope, holding ``result_id``, ``holding`` (a
+#:   ``JobLease``: the re-grade holding it and when it lapses in the store's time; None once released) and
+#:   ``taken_at``. A claims re-judge or re-grade (``rejudge_result``) takes it before its first read, renews it while
+#:   it runs and releases it when it ends, so one re-grade applies to a result at a time in any process, and a holder
+#:   that crashed frees it within one lease. No other core shape moves but each type's ``schema_minor`` default, so a
+#:   document a 15.29 build stored is stored byte for byte as before. An older build never reads the type (every read
+#:   selects by ``doc_type``) and does not honour the guard: a re-grade it applies runs beside one this build holds, so
+#:   the line is deployed as one; its core reset and wipe do not reach the type (a new doc type's two disclosed costs).
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 30
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -815,6 +825,9 @@ CORE_ADDRESSING_FIELDS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
         # The store reads a slot by id alone, and the id is generation_slot_id(campaign_id); the claim is
         # attempt_id. A step that moved either would move or reassign a live claim, so neither is a step's to touch.
         "eval_generation_slot": _ADDRESSED_EVERYWHERE | {"campaign_id", "attempt_id"},
+        # The store reads a re-grade guard by id alone, and the id is regrade_guard_doc_id(result_id); the claim is
+        # holding. A step that moved either would move or hand over a live guard, so neither is a step's to touch.
+        "eval_regrade_guard": _ADDRESSED_EVERYWHERE | {"result_id", "holding"},
         # The four job records are read by id alone; a cancel request is merged into them in place.
         "eval_launch": _ADDRESSED_EVERYWHERE | {"cancel_requested_at", "cancel_request_reason"},
         "eval_second_judge_pass": _ADDRESSED_EVERYWHERE | {"cancel_requested_at", "cancel_request_reason"},

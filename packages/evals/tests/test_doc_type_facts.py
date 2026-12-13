@@ -183,6 +183,7 @@ def test_the_placements_the_registry_records() -> None:
         "eval_analysis_attempt": ("record", "kept"),
         "eval_cassette": ("record", "regenerable"),
         "eval_generation_slot": ("record", "kept"),
+        "eval_regrade_guard": ("record", "kept"),
         "eval_launch": ("record", "kept"),
         "eval_second_judge_pass": ("record", "kept"),
         "eval_judge_temperature_check": ("record", "kept"),
