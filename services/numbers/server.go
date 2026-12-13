@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,9 @@ import (
 	"go.uber.org/zap"
 )
 
+// clusterToken is etcd's initial cluster token; a restore must use the same.
+const clusterToken = "numbers"
+
 // Service is one copy of the number service.
 type Service struct {
 	cfg     Config
@@ -29,6 +34,13 @@ type Service struct {
 	m       *metrics
 	closing atomic.Bool
 	fatal   sync.Once
+
+	callerTok, operatorTok [32]byte // SHA-256 of each token
+	peerHTTP               *http.Client
+	// open is false until this process has compared its data with a peer
+	// and found it equal; why says what it waits for.
+	open atomic.Bool
+	why  atomic.Pointer[string]
 }
 
 // Start validates cfg, applies the startup refusals and starts the embedded
@@ -42,6 +54,11 @@ func Start(cfg Config) (*Service, error) {
 		out = os.Stdout
 	}
 	s := &Service{cfg: cfg, logw: newNonBlockingWriter(out)}
+	var err error
+	if s.callerTok, s.operatorTok, err = cfg.readTokens(); err != nil {
+		return nil, err
+	}
+	s.setWhy("starting: waiting for a leader")
 	s.log = newLogger(s.logw)
 	if cfg.TestOnlyPlainLoopbackPeers {
 		s.log.Warn("TEST-ONLY plain loopback peers are on: peer traffic is not encrypted or authenticated; never use outside tests")
@@ -49,6 +66,14 @@ func Start(cfg Config) (*Service, error) {
 	ec, err := s.etcdConfig()
 	if err != nil {
 		return nil, err
+	}
+	s.peerHTTP = &http.Client{Timeout: 2 * time.Second}
+	if !cfg.TestOnlyPlainLoopbackPeers {
+		tc, err := ec.PeerTLSInfo.ClientConfig()
+		if err != nil {
+			return nil, refuse("the peer TLS files do not load (%v). Fix: mount a matching peer certificate, key and CA", err)
+		}
+		s.peerHTTP.Transport = &http.Transport{TLSClientConfig: tc}
 	}
 	e, err := embed.StartEtcd(ec)
 	if err != nil {
@@ -59,10 +84,13 @@ func Start(cfg Config) (*Service, error) {
 		}
 		return nil, fmt.Errorf("numbers: etcd did not start: %w", err)
 	}
+	// The member directory exists now, so the replace marker has done its job.
+	_ = os.Remove(filepath.Join(cfg.DataDir, replaceMarker))
 	s.etcd = e
 	s.cli = v3client.New(e.Server)
 	s.m = newMetrics(s)
 	go s.watchForFatal()
+	go s.openWhenChecked()
 	return s, nil
 }
 
@@ -95,7 +123,7 @@ func (s *Service) etcdConfig() (*embed.Config, error) {
 	ec.AdvertisePeerUrls = []url.URL{*pa}
 	ec.InitialCluster = c.InitialCluster
 	ec.ClusterState = c.ClusterState
-	ec.InitialClusterToken = "numbers"
+	ec.InitialClusterToken = clusterToken
 	if !c.TestOnlyPlainLoopbackPeers {
 		ec.PeerTLSInfo.CertFile = c.PeerCertFile
 		ec.PeerTLSInfo.KeyFile = c.PeerKeyFile
@@ -174,4 +202,5 @@ func (s *Service) Close() {
 	}
 	_ = s.cli.Close()
 	s.etcd.Close()
+	s.peerHTTP.CloseIdleConnections()
 }

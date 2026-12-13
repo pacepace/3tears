@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +30,24 @@ type testCluster struct {
 	copies []*copyUnderTest
 }
 
+// The tests' tokens. Copies read them by reference from files.
+var (
+	callerToken   = strings.Repeat("c", 40)
+	operatorToken = strings.Repeat("o", 40)
+)
+
+// tokenRefs writes both tokens to files and returns their references.
+func tokenRefs(t *testing.T) (caller, operator string) {
+	t.Helper()
+	dir := t.TempDir()
+	for name, v := range map[string]string{"caller": callerToken, "operator": operatorToken} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(v+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return "file://" + filepath.Join(dir, "caller"), "file://" + filepath.Join(dir, "operator")
+}
+
 func freePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -39,8 +59,9 @@ func freePort(t *testing.T) int {
 }
 
 // newCluster starts n copies on loopback with temporary data directories.
-// tls == nil uses the test-only plain loopback peers.
-func newCluster(t *testing.T, n int, tls *testPKI) *testCluster {
+// tls == nil uses the test-only plain loopback peers. edit, if given, changes
+// each copy's config before it starts.
+func newCluster(t *testing.T, n int, tls *testPKI, edit ...func(*Config)) *testCluster {
 	t.Helper()
 	scheme := "http"
 	if tls != nil {
@@ -53,17 +74,22 @@ func newCluster(t *testing.T, n int, tls *testPKI) *testCluster {
 		urls[i] = fmt.Sprintf("%s://127.0.0.1:%d", scheme, freePort(t))
 		members[i] = fmt.Sprintf("c%d=%s", i, urls[i])
 	}
+	callerRef, operatorRef := tokenRefs(t)
 	for i := range n {
 		cfg := Config{
 			Name: fmt.Sprintf("c%d", i), DataDir: t.TempDir(),
 			PeerListenURL: urls[i], PeerAdvertise: urls[i],
 			InitialCluster: strings.Join(members, ","),
 			LogOutput:      io.Discard,
+			CallerTokenRef: callerRef, OperatorTokenRef: operatorRef,
 		}
 		if tls == nil {
 			cfg.TestOnlyPlainLoopbackPeers = true
 		} else {
 			cfg.PeerCertFile, cfg.PeerKeyFile, cfg.PeerCAFile = tls.leaf(t, i)
+		}
+		for _, e := range edit {
+			e(&cfg)
 		}
 		c.copies = append(c.copies, &copyUnderTest{cfg: cfg})
 	}
@@ -115,13 +141,47 @@ func (c *testCluster) waitReady() {
 			c.t.Fatalf("c%d not ready: %v", i, err)
 		}
 	}
+	c.waitOpen()
 }
 
-// call posts body to path on copy i and decodes the JSON answer.
+// waitOpen waits until every running copy has compared its data with a
+// peer and serves the log's calls.
+func (c *testCluster) waitOpen() {
+	c.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for i, cp := range c.copies {
+		for cp.svc != nil && cp.svc.blocked() != "" {
+			if time.Now().After(deadline) {
+				c.t.Fatalf("c%d still closed: %s", i, cp.svc.blocked())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// call posts body to path on copy i with the caller token and decodes the
+// JSON answer.
 func (c *testCluster) call(i int, path string, body any) (int, map[string]any) {
 	c.t.Helper()
-	b, _ := json.Marshal(body)
-	resp, err := http.Post(c.copies[i].http.URL+path, "application/json", bytes.NewReader(b))
+	return c.callAs(i, callerToken, path, body)
+}
+
+// operator posts to an operator door (GET when body is nil).
+func (c *testCluster) operator(i int, path string, body any) (int, map[string]any) {
+	c.t.Helper()
+	return c.callAs(i, operatorToken, path, body)
+}
+
+func (c *testCluster) callAs(i int, token, path string, body any) (int, map[string]any) {
+	c.t.Helper()
+	method, rd := http.MethodGet, io.Reader(nil)
+	if body != nil {
+		b, _ := json.Marshal(body)
+		method, rd = http.MethodPost, bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, c.copies[i].http.URL+path, rd)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -162,7 +222,9 @@ type readResult struct {
 func (c *testCluster) read(i int, log string, after uint64, wait float64) readResult {
 	c.t.Helper()
 	b, _ := json.Marshal(map[string]any{"log": log, "after": after, "wait_seconds": wait})
-	resp, err := http.Post(c.copies[i].http.URL+"/v1/read", "application/json", bytes.NewReader(b))
+	req, _ := http.NewRequest(http.MethodPost, c.copies[i].http.URL+"/v1/read", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+callerToken)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -219,14 +281,10 @@ func TestAppendsInOrderAndReadsMatchOnEveryCopy(t *testing.T) {
 		t.Fatalf("set_b: %d %v", code, out)
 	}
 	// Reading with a limit and an offset returns the right slice.
-	b, _ := json.Marshal(map[string]any{"log": "set_a", "after": 5, "limit": 3})
-	resp, err := http.Post(c.copies[1].http.URL+"/v1/read", "application/json", bytes.NewReader(b))
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, out := c.call(1, "/v1/read", map[string]any{"log": "set_a", "after": 5, "limit": 3})
 	var r readResult
-	_ = json.NewDecoder(resp.Body).Decode(&r)
-	resp.Body.Close()
+	b, _ := json.Marshal(out)
+	_ = json.Unmarshal(b, &r)
 	if len(r.Entries) != 3 || r.Entries[0].Number != 6 || r.Entries[2].Number != 8 || r.Head != 20 {
 		t.Fatalf("slice: %+v", r)
 	}

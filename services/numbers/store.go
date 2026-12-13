@@ -38,7 +38,9 @@ var (
 // can name a key outside its own log.
 func headKey(log string) string            { return "/n/" + log + "/head" }
 func writerKey(log string) string          { return "/n/" + log + "/writer" }
-func entryKey(log string, n uint64) string { return fmt.Sprintf("/n/%s/log/%020d", log, n) }
+func prunedKey(log string) string          { return "/n/" + log + "/pruned" }
+func entryPrefix(log string) string        { return "/n/" + log + "/log/" }
+func entryKey(log string, n uint64) string { return fmt.Sprintf("%s%020d", entryPrefix(log), n) }
 
 // KeyRange summarises the keys a change touched in one table; the full keys
 // stay in the file.
@@ -91,6 +93,8 @@ const (
 	Held      = "writer_held"
 	Renewed   = "renewed"
 	Released  = "released"
+	// FloorNotSet: the cluster was restored and its floors are not set yet.
+	FloorNotSet = "floor_not_set"
 )
 
 // badRequest is a caller error: the request is refused and nothing is written.
@@ -156,12 +160,14 @@ func (e *tooLarge) Error() string {
 	return fmt.Sprintf("entry is %d bytes; the limit is %d. An entry points to a file; put data in the file", e.n, maxEntryBytes)
 }
 
-func headCompare(log string, n uint64) clientv3.Cmp {
+// headCompare holds when the number stored at key (a head or a pruned mark)
+// is still n.
+func headCompare(key string, n uint64) clientv3.Cmp {
 	if n == 0 {
 		// A log that has never committed has no head key.
-		return clientv3.Compare(clientv3.Version(headKey(log)), "=", 0)
+		return clientv3.Compare(clientv3.Version(key), "=", 0)
 	}
-	return clientv3.Compare(clientv3.Value(headKey(log)), "=", strconv.FormatUint(n, 10))
+	return clientv3.Compare(clientv3.Value(key), "=", strconv.FormatUint(n, 10))
 }
 
 func headOf(r *clientv3.GetResponse) uint64 {
@@ -185,8 +191,9 @@ func (s *Service) Append(ctx context.Context, r AppendRequest) (AppendResult, er
 	defer cancel()
 	n := e.Number
 	resp, err := s.cli.Txn(ctx).If(
-		headCompare(r.Log, r.ExpectHead),
+		headCompare(headKey(r.Log), r.ExpectHead),
 		clientv3.Compare(clientv3.CreateRevision(writerKey(r.Log)), "=", r.Token),
+		clientv3.Compare(clientv3.Version(floorKey), "=", 0),
 	).Then(
 		clientv3.OpPut(headKey(r.Log), strconv.FormatUint(n, 10)),
 		clientv3.OpPut(entryKey(r.Log, n), string(b)),
@@ -194,6 +201,7 @@ func (s *Service) Append(ctx context.Context, r AppendRequest) (AppendResult, er
 		clientv3.OpGet(headKey(r.Log)),
 		clientv3.OpGet(writerKey(r.Log)),
 		clientv3.OpGet(entryKey(r.Log, n)),
+		clientv3.OpGet(floorKey),
 	).Commit()
 	if err != nil {
 		return AppendResult{}, err
@@ -208,6 +216,9 @@ func (s *Service) Append(ctx context.Context, r AppendRequest) (AppendResult, er
 			return AppendResult{Result: Committed, Number: n, Revision: kvs[0].ModRevision, Head: head}, nil
 		}
 	}
+	if len(resp.Responses[3].GetResponseRange().Kvs) > 0 {
+		return AppendResult{Result: FloorNotSet, Head: head}, nil
+	}
 	w := resp.Responses[1].GetResponseRange().Kvs
 	if len(w) == 0 || w[0].CreateRevision != r.Token {
 		return AppendResult{Result: NotWriter, Head: head}, nil
@@ -216,10 +227,12 @@ func (s *Service) Append(ctx context.Context, r AppendRequest) (AppendResult, er
 }
 
 // ReadResult is the entries after a number, in order, and the head seen in
-// the same snapshot.
+// the same snapshot. Pruned is the number at or below which entries were
+// pruned: a caller behind it catches up from the files, not from here.
 type ReadResult struct {
 	Entries []json.RawMessage `json:"entries"`
 	Head    uint64            `json:"head"`
+	Pruned  uint64            `json:"pruned_through,omitempty"`
 }
 
 // Read returns up to limit entries after `after`, in order. With wait > 0 and
@@ -250,10 +263,13 @@ func (s *Service) readOnce(ctx context.Context, log string, after uint64, limit 
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	// One read-only transaction so the entries and the head come from the
-	// same revision; etcd serves it linearizably from any copy.
+	// same revision; etcd serves it linearizably from any copy. It reads the
+	// first `limit` entries from after+1 on, so a gap left by a floor or a
+	// prune is stepped over; each entry carries its own number.
 	resp, err := s.cli.Txn(ctx).Then(
-		clientv3.OpGet(entryKey(log, after+1), clientv3.WithRange(entryKey(log, after+uint64(limit)+1))),
+		clientv3.OpGet(entryKey(log, after+1), clientv3.WithRange(clientv3.GetPrefixRangeEnd(entryPrefix(log))), clientv3.WithLimit(int64(limit))),
 		clientv3.OpGet(headKey(log)),
+		clientv3.OpGet(prunedKey(log)),
 	).Commit()
 	if err != nil {
 		return ReadResult{}, 0, err
@@ -264,6 +280,7 @@ func (s *Service) readOnce(ctx context.Context, log string, after uint64, limit 
 		res.Entries = append(res.Entries, json.RawMessage(kv.Value))
 	}
 	res.Head = headOf((*clientv3.GetResponse)(resp.Responses[1].GetResponseRange()))
+	res.Pruned = headOf((*clientv3.GetResponse)(resp.Responses[2].GetResponseRange()))
 	s.m.head.WithLabelValues(log).Set(float64(res.Head))
 	return res, resp.Header.Revision, nil
 }
@@ -276,7 +293,7 @@ func (s *Service) waitForEntry(ctx context.Context, log string, rev int64, deadl
 	defer s.m.followers.Dec()
 	wctx, cancel := context.WithDeadline(clientv3.WithRequireLeader(ctx), deadline)
 	defer cancel()
-	wc := s.cli.Watch(wctx, "/n/"+log+"/log/", clientv3.WithPrefix(), clientv3.WithRev(rev+1))
+	wc := s.cli.Watch(wctx, entryPrefix(log), clientv3.WithPrefix(), clientv3.WithRev(rev+1))
 	select {
 	case <-wc:
 	case <-wctx.Done():

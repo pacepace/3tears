@@ -5,12 +5,14 @@
 package numbers
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -46,6 +48,12 @@ type Config struct {
 
 	QuotaBytes        int64         // 0 means defaultQuotaBytes
 	CorruptCheckEvery time.Duration // 0 means defaultCorruptCheckEvery
+
+	// CallerTokenRef and OperatorTokenRef name where each bearer token is
+	// read from: env://NAME (an environment variable) or file:///path. The
+	// value itself never appears in a flag, a log line or an error.
+	CallerTokenRef   string
+	OperatorTokenRef string
 
 	// UnsafeNoFsync exists only so that asking for it is refused loudly rather
 	// than ignored.
@@ -108,6 +116,9 @@ func (c *Config) validate() error {
 	if c.CorruptCheckEvery < 0 {
 		return refuse("the periodic corruption check cannot be turned off. Fix: leave it unset (3h) or give a positive interval")
 	}
+	if err := c.startState(); err != nil {
+		return err
+	}
 	urls, err := c.peerURLs()
 	if err != nil {
 		return err
@@ -136,6 +147,56 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+// Files the scripts leave in a data directory. replaceMarker says a replace is
+// in progress, so an empty directory may join an existing cluster;
+// restoreMarker holds the id of the restore that made the directory.
+const (
+	replaceMarker = "numbers-replacing"
+	restoreMarker = "numbers-restored"
+)
+
+// startState refuses an existing cluster with no data here, unless a replace
+// put its marker down: a copy that lost its disk and rejoins under its old
+// identity could vote for or acknowledge things it no longer holds.
+func (c *Config) startState() error {
+	_, err := os.Stat(filepath.Join(c.DataDir, "member"))
+	_, merr := os.Stat(filepath.Join(c.DataDir, replaceMarker))
+	if c.ClusterState == "existing" && os.IsNotExist(err) && merr != nil {
+		return refuse("the cluster state is \"existing\" but data dir %s holds no data and no replace is in progress. Fix: if this copy's disk was lost or replaced, rejoin it with scripts/numbers/replace-member.sh <copy>; never start it under its old identity on an empty disk", c.DataDir)
+	}
+	return nil
+}
+
+// readTokens resolves both token references. Each token must be at least 32
+// characters and the two must differ, so the caller's token never opens an
+// operator door. Only their SHA-256 sums are kept.
+func (c *Config) readTokens() (caller, operator [32]byte, err error) {
+	var vals [2]string
+	for i, t := range []struct{ what, ref string }{{"caller", c.CallerTokenRef}, {"operator", c.OperatorTokenRef}} {
+		var v string
+		switch {
+		case strings.HasPrefix(t.ref, "env://"):
+			v = os.Getenv(strings.TrimPrefix(t.ref, "env://"))
+		case strings.HasPrefix(t.ref, "file://"):
+			b, ferr := os.ReadFile(strings.TrimPrefix(t.ref, "file://"))
+			if ferr != nil {
+				return caller, operator, refuse("the %s token file %s cannot be read (%v). Fix: mount the token file at that path", t.what, strings.TrimPrefix(t.ref, "file://"), ferr)
+			}
+			v = string(b)
+		default:
+			// The reference is not echoed: it may be the token itself.
+			return caller, operator, refuse("the %s token reference is missing or is not env://NAME or file:///path. Fix: give -%s-token-ref as a reference; never put the token itself on the command line", t.what, t.what)
+		}
+		if vals[i] = strings.TrimSpace(v); len(vals[i]) < 32 {
+			return caller, operator, refuse("the %s token from %s is missing or shorter than 32 characters. Fix: store one made with `openssl rand -hex 32` there", t.what, t.ref)
+		}
+	}
+	if vals[0] == vals[1] {
+		return caller, operator, refuse("the caller and operator tokens are the same. Fix: give each its own token, so callers cannot reach the operator doors")
+	}
+	return sha256.Sum256([]byte(vals[0])), sha256.Sum256([]byte(vals[1])), nil
 }
 
 // peerURLs parses every peer address this copy will listen on, advertise or
