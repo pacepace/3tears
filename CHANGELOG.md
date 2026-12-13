@@ -23,6 +23,24 @@ httpx, 3tears-observe and 3tears-interfaces. The test against the real service b
 name on a machine with Go (`packages/numbers/README.md`). **Consumers:** none yet; the reports pod's loader moves onto
 it in a later plan.
 
+### services/numbers: CI job, image and local check (not used yet)
+
+**Added.** `.github/workflows/numbers.yml` runs only when `services/numbers/**` or `scripts/numbers/**` changes. It
+runs `scripts/numbers/check.sh`, the same script a developer runs before pushing, one part per job: gofmt, `go mod
+tidy -diff`, `go vet`, shellcheck and `bash -n` on the scripts, a licence scan, `govulncheck`, `go test`, `go test
+-race`, the rig's default run, and the image build. The licence scan (`scripts/numbers/licences.sh`) refuses any
+compiled-in module that is not Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause or ISC, or has no licence. The image
+(`services/numbers/Dockerfile`, bake target `threetears-numbers`) is a static binary on distroless, run as non-root,
+for linux/amd64 and linux/arm64. A release publishes it to `ghcr.io/<owner>/threetears-numbers` as it publishes the
+nodriver sidecar (`release.yml`, `numbers-image`). See `services/numbers/README.md`, "CI, the image and the local
+check".
+
+**Changed.** Go is pinned to `toolchain go1.26.12` in `services/numbers/go.mod`. `go.mod` is tidy, which it was not.
+`govulncheck` found three reachable vulnerabilities, now fixed by moving to the fixed versions: GO-2026-7052 in
+`golang.org/x/net` v0.62.0 (fixed in v0.64.0) and GO-2026-6975 and GO-2026-6974 in `go.opentelemetry.io/otel`,
+`otel/sdk` and `otel/trace` v1.45.0 (fixed in v1.47.0). `golang.org/x/crypto`, `x/sys` and `x/text` moved up with
+them. Nothing runs the service yet, so nothing else changes.
+
 ### core: a writer's ready scope that a later dead write withheld is refused unless the load replaces what it left
 
 **Fixed** (reports' builder, 2026-12-13). `WriterDrops` kept a scope ready for the object's whole life and judged

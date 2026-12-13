@@ -111,14 +111,56 @@ go test ./...          # about 90 s; three copies on loopback inside the test pr
 go test -race ./...
 ```
 
-The Go version matches etcd 3.7.4's `go.mod` (`go 1.26.0`). The tests that drive the operator scripts need bash,
-curl and jq.
+The Go release is the `toolchain` line in `go.mod` (`go1.26.12`): etcd 3.7.4's Go minor (its own `go.mod` says
+`go 1.26.0`, `toolchain go1.26.11`) at the newest patch. The tests that drive the operator scripts need bash, curl and
+jq.
 
 `TestDamagedDiskAlarmRefusalAndReplacementByScript` is the damaged-disk proof: one bit of one entry flipped in a
 running copy's store file, the CORRUPT alarm, every copy refusing reads and appends, the damaged copy refused at its
 next start, `replace-member.sh` and `alarms.sh --clear`, and every acknowledged number on every copy afterwards (run
 it with `-v` to see each step). `TestDamagedCopyThatEtcdLetsInIsCaughtByThePeerComparison` shows a damaged copy that
 etcd's initial check lets in, caught by the service's own comparison.
+
+## CI, the image and the local check
+
+**The local check.** `scripts/numbers/check.sh` runs exactly what CI runs; run it before you push. With no argument it
+runs every part in a row (about 9 minutes on a laptop); `check.sh <part>` runs one.
+
+| Part | Runs |
+|---|---|
+| `static` | the Go release is `go.mod`'s `toolchain` line and the Dockerfile's; `gofmt -l` lists nothing; `go mod tidy -diff`; `go mod verify`; `go vet`; `bash -n` and `shellcheck` on `scripts/numbers/*.sh`; the licence scan; `govulncheck` |
+| `test` | `go test -count=1 ./...` |
+| `race` | `go test -race -count=1 ./...` |
+| `rig` | `go run ./rig`, the default 20 rounds and the damaged restart |
+| `image` | `docker buildx bake threetears-numbers` for linux/amd64 and linux/arm64, with no output: it builds, nothing is pushed |
+
+It sets `GOTOOLCHAIN` to the `toolchain` line, so a newer local Go downloads and runs that exact release. It needs go,
+jq, curl, bash, shellcheck, and docker with buildx for `image`. `govulncheck` runs at a pinned version through
+`go run`. `NUMBERS_VULNDB` points it at another copy of the Go vulnerability database (`file:///dir` with
+`https://vuln.go.dev/vulndb.zip` unpacked in it); CI leaves it unset.
+
+**The licence scan.** `scripts/numbers/licences.sh` builds the binary and reads, from `go version -m`, every module
+compiled into it. Every licence file at each module's root must read as Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause
+or ISC, or the scan fails. A copyleft text (GPL, LGPL, AGPL, MPL, EPL and the like), an unreadable licence or a
+module with no licence file is refused. `licences.sh classify FILE...` shows what it reads in a file.
+
+**CI.** `.github/workflows/numbers.yml` runs only when `services/numbers/**`, `scripts/numbers/**` or the workflow
+itself changes, on pull requests into develop or main and on pushes to develop. It runs one job per part, side by
+side, each `scripts/numbers/check.sh <part>`. Go comes from `actions/setup-go` reading the same `toolchain` line. The
+job is not a required status, so its path filter cannot leave a pull request waiting.
+
+**The image.** `services/numbers/Dockerfile` builds the binary with `CGO_ENABLED=0` (static) in a Go stage. The Go
+stage runs on the build machine's platform and cross-compiles. The binary goes into
+`gcr.io/distroless/static-debian13:nonroot`, run as uid 65532, with no shell and no other tools. Both bases are pinned
+by tag and digest. The image is about 10 MB compressed; the binary is about 24 MB. `docker-bake.hcl`'s
+`threetears-numbers` target builds it for linux/amd64 and linux/arm64, the same platforms as every image there. A 3tears
+release publishes it to `ghcr.io/<owner>/threetears-numbers:<version>` and `:latest`. The job is `numbers-image` in
+`.github/workflows/release.yml`, after `pypi-publish`, as the nodriver sidecar's image is published.
+
+**The operator scripts run from an operator's machine, not from the image.** The image holds only the service. The
+scripts need bash, curl and jq and reach a copy over HTTP. `snapshot.sh` and `restore.sh` also need the binary:
+build it with `go build -o numbers ./cmd/numbers` at the release's tag. The steps that touch a copy's disk
+(`restore.sh`, and `replace-member.sh --data-dir`) run where that disk is mounted; the deployment step sets that up.
 
 ## The kill-everything rig
 

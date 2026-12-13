@@ -1,0 +1,72 @@
+name: numbers
+
+# The number service (services/numbers, Go with etcd inside) and its operator scripts (scripts/numbers/).
+#
+# Its own workflow, filtered by path on the trigger, so it runs only when the service, its scripts or this file
+# change, and nothing in ci.yml changes for any other path. A path filter is safe here and would not be in ci.yml:
+# `check` there is a required status, and a workflow a filter skips never reports one, so a required check would
+# wait forever (scripts/ci-scope.sh says why). This workflow's job is not a required status.
+#
+# Each job runs one part of ./scripts/numbers/check.sh, the same script a developer runs before pushing; with no
+# part it runs all five in a row. The parts run side by side here so the run takes as long as the slowest one
+# (the rig, about 3 minutes), not the sum. services/numbers/README.md, "CI, the image and the local check".
+
+on:
+  pull_request:
+    branches: [develop, main]
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "services/numbers/**"
+      - "scripts/numbers/**"
+      - ".github/workflows/numbers.yml"
+  push:
+    branches: [develop]
+    paths:
+      - "services/numbers/**"
+      - "scripts/numbers/**"
+      - ".github/workflows/numbers.yml"
+
+# Read-only token for every job; no job here writes through it.
+permissions:
+  contents: read
+
+# A newer run of the same ref makes an older one meaningless (ci.yml's group, for the same reason).
+concurrency:
+  group: numbers-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: numbers (${{ matrix.part }})
+    # a draft runs nothing, as in ci.yml; marking it ready for review runs it once
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # 26.04, named rather than -latest, so the tool versions check.sh relies on do not move under it: shellcheck
+    # 0.11.0, jq, curl and Docker Buildx are on the image (actions/runner-images, images/ubuntu/Ubuntu2604-Readme.md)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      # every part reports, so one failure does not hide another's
+      fail-fast: false
+      matrix:
+        part: [static, test, race, rig, image]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Go release is go.mod's `toolchain` line (setup-go reads it before the `go` line), and check.sh pins
+      # GOTOOLCHAIN to the same line, so CI and a laptop run one release. The module and build cache is keyed on
+      # go.sum; check.sh runs the tests with -count=1, so a restored cache never answers for a test.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.part != 'image'
+        with:
+          go-version-file: services/numbers/go.mod
+          cache-dependency-path: services/numbers/go.sum
+
+      # the multi-platform build (linux/amd64 and linux/arm64) needs a builder that can hold both; nothing is pushed
+      - name: Set up buildx
+        if: matrix.part == 'image'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Check (${{ matrix.part }})
+        run: ./scripts/numbers/check.sh ${{ matrix.part }}
