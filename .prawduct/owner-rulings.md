@@ -507,3 +507,11 @@ only by the stored-web mark: a run re-graded whole over stored searches pools un
 **2026-12-12 (#1479: a lost cell is not a redefinition).** The owner said "yes": a re-grade report lists a criterion
 the result lost under today's definition apart from `claims_redefined`, naming its loss and that it carries no
 reading, since the next re-grade takes it again under the same definition; ships in `.19`.
+
+**2026-12-13 (#1475 guard; tidy; test-cache sweep).** The owner said "yes to all recs" on three asks. (1) #1475: two
+appliers of a claims re-grade on one result are kept apart by a per-result guard held in the store, on the job-lease
+machinery, taken by every applying path (the `result_regrade_claims` job, `regrade(apply=True)`, `rejudge_result`): a
+second applier anywhere is refused by name before anything is spent, and a crashed holder's guard lapses with its
+lease. A new stored record kind (a core schema minor) is accepted for it. Not an in-process lock, which leaves two
+processes racing. (2) Remove the five merged local branches the git-tidy advisory lists. (3) Run the janitor's test
+check sweep over testament's uncacheable-test causes, with its before-and-after measurement.
