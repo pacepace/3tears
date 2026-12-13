@@ -81,6 +81,7 @@ Browser/frontend packages live in [`web/`](web/): JavaScript, published to npm a
 | [`3tears-backup`](packages/backup/) | `threetears.backup` | Encrypted, grandfather-father-son rotated database backups to any `ObjectStore`, with restore verification |
 | [`3tears-geo`](packages/geo/) | `threetears.geo` | Slippy-map tile geometry: WKB decoding, zoom bands and MVT encoding, with no PostGIS |
 | [`3tears-nats`](packages/nats/) | `threetears.nats` | Typed NATS client, subject builders, and JetStream KV helpers |
+| [`3tears-numbers`](packages/numbers/) | `threetears.numbers` | Async client for the number service (`services/numbers`): a log's writer pass, append with the read-back rule for unknown answers, and read |
 | [`3tears-observe`](packages/observe/) | `threetears.observe` | Structured logging, OpenTelemetry tracing, the `@traced` decorator, and ASGI correlation middleware |
 | [`3tears-epoch`](packages/epoch/) | `threetears.epoch` | Generation-stamped config epochs broadcast over NATS, so every pod reloads its caches coherently |
 | [`3tears-iam`](packages/iam/) | `threetears.iam` | Passwords, OAuth2/OIDC, SAML, GitHub sign-in, session tokens, DPoP, TOTP, WebAuthn, and the anti-automation controls that guard them |

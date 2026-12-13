@@ -131,6 +131,19 @@ _SANCTIONED_HTTPX_SITES: frozenset[str] = frozenset(
         # configurable byte cap, a declared ``Content-Length`` over it refused before reading
         # (``ResponseTooLargeError``).
         "packages/models/src/threetears/models/providers/image/transport.py",
+        # 3tears-numbers' transport to the number service's copies (services/numbers). The package is a light client
+        # a loader takes without core (its dependencies are httpx, interfaces and observe), so core's
+        # ``TracedHttpClient`` is out of reach; this is the ONE module in it that opens a client, and
+        # ``NumbersClient`` reaches the copies only through it. With the client it discharges the obligations: a
+        # configurable timeout, raised by a read's own wait; bounded repeats with doubling backoff (observe's
+        # ``retry_bounded``, in client.py) where a failure that never reached a copy moves to the next one and one that
+        # may have (a timeout, a dropped connection, a 503) is repeated only where repeating is safe -- an append under
+        # the SAME request id and then read back, a claim never; per-attempt accounting (each failed attempt logged
+        # with the call, attempt number, pause and cause); an origin guard in place of a private-address refusal (the
+        # paths are fixed, joined to operator-configured base URLs, redirects not followed, proxies from the
+        # environment not used: the copies are in-cluster by design); and reads under a byte cap, a declared
+        # ``Content-Length`` over it refused before reading.
+        "packages/numbers/src/threetears/numbers/_transport.py",
     }
 )
 
