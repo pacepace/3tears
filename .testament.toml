@@ -105,6 +105,44 @@ why = "runs scripts/test-integration.sh itself under bash, the subject of the te
 site = "tests/test_ci_unit_pool_script.py:_Stage.go"
 why = "runs scripts/ci-unit-pool.sh itself under bash, the subject of the test"
 
+[[suites.default.uncacheable]]
+site = "tests/test_check_all_script.py:_check_all"
+why = "runs scripts/check-all.sh itself under bash, the subject of the test"
+
+[[suites.default.uncacheable]]
+site = "tests/test_update_test_durations_script.py:_run"
+why = "runs the durations script itself under bash, the subject of the test"
+
+[[suites.default.uncacheable]]
+site = "tests/test_verify_dist_complete_script.py:_run"
+why = "runs scripts/verify-dist-complete.sh itself, the subject of the test"
+
+[[suites.default.uncacheable]]
+site = "tests/enforcement/test_ci_unit_shards.py:_run_verdict"
+why = "runs ci.yml's check step itself under bash, the subject of the test"
+
+[[suites.default.uncacheable]]
+items = "tests/enforcement/test_ci_unit_shards.py::test_a_release_needs_a_verdict_from_both_suites*"
+why = "runs release.yml's verdict step itself under bash, the subject of the test"
+
+[[suites.default.uncacheable]]
+items = "tests/enforcement/test_ci_doc_only_skip.py::test_the_ci_scope_step_classifies_a_changeset*"
+why = "runs scripts/ci-scope.sh itself under bash, the subject of the test"
+
+# A fresh interpreter is these tests' subject: what importing a module loads, seen from a process that has loaded
+# nothing else (this test process holds every module already).
+[[suites.default.uncacheable]]
+site = "packages/core/tests/unit/test_imports_without_security_or_http.py:_run"
+why = "imports core in a fresh interpreter, which is what the test checks"
+
+[[suites.default.uncacheable]]
+site = "packages/iam/tests/unit/test_imports_without_core.py:_run"
+why = "imports iam in a fresh interpreter, which is what the test checks"
+
+[[suites.default.uncacheable]]
+site = "packages/enforcement/src/threetears/enforcement/import_floor/walkers.py:modules_loaded_by_importing"
+why = "the import-floor rule asks a fresh interpreter what an import loads; its tests check that probe"
+
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
 # cache or environment key and change no batching. Order matters: a test belongs to the FIRST area
