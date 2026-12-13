@@ -8424,11 +8424,15 @@ class CopyFollower:
             f"REFUSED: this copy will not start {sorted(refused)} from the volume's full {manifest.name}: it was "
             "published by a writer before the commit gate (no commit_gated flag), while the writer's record withholds "
             f"{len(scopes)} of their scopes ({scopes[:10]}). Such a full's parts may hold a dead write's part-way rows "
-            "of those scopes, which this copy would serve as committed. HOW TO FIX: upgrade the writer (the lease "
-            "holder) to a 3tears release whose fold waits for a write's commit and let it publish a new full, or "
-            "release the withheld scopes first (a load that rewrites those states and commits them, reports' LSF "
-            "rescue, or a reset of the table); then restart this copy. The pre-roll check (no scope withheld) keeps "
-            "a roll from reaching here."
+            "of those scopes, which this copy would serve as committed. HOW TO FIX: a commit-gated writer re-reads "
+            "those scopes' parts from L3 by state at its start, under the committed-only rule, and publishes the "
+            "table flagged; this copy then starts on its own. If the refusal stays, read the writer's log for "
+            "'withheld states' parts' (delta_fold_recoveries_total{why=\"unvouched\"}): a re-read that failed is "
+            "retried; a state no write ever finished, a table without the write version column, or a state a write "
+            "touched during the re-read (outcome moved) stays unvouched until a load that rewrites and commits it "
+            "(reports' LSF rescue) or a reset of the table, or, for one moved, the writer's next start. A writer "
+            "older than the gate never flags a table: upgrade it. The pre-roll check (no scope withheld) keeps a "
+            "roll from reaching here."
         )
         log.error(
             "a copy refused to start from a full that predates the commit gate while scopes are withheld",
