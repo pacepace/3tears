@@ -253,3 +253,22 @@ target "nodriver-sidecar" {
     "${REGISTRY}/nodriver-sidecar:latest",
   ]
 }
+
+# ---------------------------------------------------------------------------
+# The number service (services/numbers: Go, etcd inside)
+# ---------------------------------------------------------------------------
+
+# In-repo context like the sidecar, its own base images (a Go build stage and a
+# distroless runtime; services/numbers/Dockerfile), in no group, and published
+# with a release the way the sidecar is (release.yml, `numbers-image`).
+# scripts/numbers/check.sh builds it, with no output, on every change to
+# services/numbers.
+target "threetears-numbers" {
+  inherits   = ["common"]
+  context    = "services/numbers"
+  dockerfile = "Dockerfile"
+  tags = [
+    "${REGISTRY}/threetears-numbers:${VERSION}",
+    "${REGISTRY}/threetears-numbers:latest",
+  ]
+}

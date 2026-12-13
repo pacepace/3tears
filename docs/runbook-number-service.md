@@ -12,6 +12,7 @@ changes nothing. Run it dry, read it, then run it again with `--apply`.
 | Operator token | `--operator-token-ref env://NAME` or `file:///path`, or `NUMBERS_OPERATOR_TOKEN_REF`. Never the token itself. The script sends it in a header it feeds to curl on stdin, so it never shows in a process list, and nothing prints it. |
 | Caller token | Only the loaders and readers hold it. It cannot open any `/admin` door, and the operator token cannot make a log call. |
 | Tools | bash, curl and jq. `snapshot.sh` and `restore.sh` also need the service binary (`--numbers-bin`, default `numbers` on the PATH). |
+| Where the scripts run | An operator's machine, not the service's image: the image holds only the service, with no shell. Build the binary for `--numbers-bin` with `go build -o numbers ./cmd/numbers` in `services/numbers` at the release's tag. `restore.sh`, and `replace-member.sh --data-dir`, run where that copy's disk is mounted. |
 | Status | `GET /admin/status` (operator token): members, leader, alarms, whether this copy serves and why not, and whether a restore waits for its floors. |
 | Readiness | `/readyz` answers 200 only when the copy serves. Otherwise its body says why: waiting for its peer comparison, a copy's data differs, a CORRUPT alarm, or a restore waiting for its floors. |
 | Metrics | `numbers_serving` (1 when the copy serves), `numbers_alarm{type}`, `numbers_append_total{result}`. Alerting on them is set up in Grafana, not here. |
