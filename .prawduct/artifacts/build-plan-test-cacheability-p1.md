@@ -5,7 +5,7 @@ scope: test-cacheability-p1
 branch: chore/test-cacheability-p1
 base: develop
 working-branches:
-  - chore/test-cacheability-p1-evals (from origin/evals/main ea4371512; packages/evals only; pushed, no PR; the integrating session merges it into evals/main)
+  - chore/test-cacheability-p1-evals (from origin/evals/main ea4371512; pushed, no PR; a measurement branch, never merged: decided 2026-12-13, see Decisions 05)
 last_validated: 2026-12-13
 depends_on:
   - artifact: build-plan-test-cacheability
@@ -93,7 +93,8 @@ measure: the share cacheable, the share served when an unchanged tree runs again
   written up. `.testament.toml`, `pyproject.toml`, `conftest.py` and `docs/testing.md` are shared with #1447/#1461/#1163;
   this plan edits only hunks those PRs leave alone (a new table, a markers line, a new section).
 - **packages/evals belongs to the evals line** (chunk 05): its changes go on `chore/test-cacheability-p1-evals`, never
-  in the develop PR. The pin entry that covers evals is the root `.testament.toml`'s, in the develop PR.
+  in the develop PR, but for the two live-clock markers Decisions 05 records. The pin entry that covers evals is the
+  root `.testament.toml`'s, in the develop PR.
 
 **Out of scope:**
 - #1461's core and enforcement long poles;
@@ -140,12 +141,16 @@ measure: the share cacheable, the share served when an unchanged tree runs again
 - 04, the host name, left on purpose (review R-1): run P names no `host` cause at all (no item's cause is one); the
   survey's single host site (`search/extract.py` `_record_from_elsewhere`) is in #1473's and #1306's files and is
   written up there. (The cgroup read R-1 also named is answered by `THREETEARS_CPUS`: see 07 above.)
+- 05, the evals branch is never merged (2026-12-13, after run E): `chore/test-cacheability-p1-evals` (538fa749e)
+  changed only the root `.testament.toml` (the pin table) and `pyproject.toml` (the marker), no packages/evals file,
+  so merging it would put root files on the evals line, which carries evals only. It stays as run E's tree. evals/main
+  gets the pin when develop, carrying this PR, next merges in.
 - 05, one evals change rides the develop PR (cumulative review, 2026-12-13): the two run-start tests in
-  `packages/evals/tests/test_providers_model.py` are marked `testament_pin(clock="live")` here, not on the evals
-  branch. The pin that makes them flaky is `.testament.toml`'s, which this develop PR adds and which applies to
-  develop's own copy of those tests; the marker has to land with the pin on the same line, or develop's suite carries
-  the flake. evals/main gets both together when develop merges in, as it gets the pin (the evals branch carries
-  neither, by the decision below). Two decorator additions on a test file, no product code.
+  `packages/evals/tests/test_providers_model.py` are marked `testament_pin(clock="live")` here. The pin that makes
+  them flaky is the root `.testament.toml`'s, which this PR adds and which applies to develop's own copy of those
+  tests, so the marker lands with the pin or develop's suite carries the flake. evals/main gets marker and pin
+  together through develop's next merge. The evals branch has the pin without the markers; it is never merged (the
+  bullet above), and run E is the only run of it. Two decorators on a test file, no product code.
 - 05: the evals branch is cut from evals/main's tip at the time (98f57657, which contains ea4371512) and carries the
   same pin table; evals/main already draws `bet_order` and `_repeated_reach` from its own `SeededDraw`, so the largest
   process-scope evals cause in develop's run is fixed on the evals line already and reaches develop with its next
