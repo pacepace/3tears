@@ -30,7 +30,7 @@ from threetears.conversations.requests import (
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
 _CUSTOMER = UUID("01930000-0000-7000-8005-000000000001")
 _ASKER = Address.agent(UUID("01930000-0000-7000-8005-000000000002"))
-_PEOPLE = [Address.user(UUID("01930000-0000-7000-8005-000000000003")) for _ in range(3)]
+_PEOPLE = [Address.user(UUID(f"01930000-0000-7000-8005-00000000000{i}")) for i in range(3, 6)]
 
 
 def _request(

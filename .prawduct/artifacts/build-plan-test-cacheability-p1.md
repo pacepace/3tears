@@ -29,7 +29,13 @@ governed_by:
   - artifact: security-model
     dispositions:
       - "a JWS is verified with a pinned algorithm → inapplicable because no verify path changes; a test whose certificate or token meets OpenSSL's real clock keeps its clock live"
-      - "secrets are referenced, never held by value → inapplicable because no chunk touches a secret"
+      - "every audit details key is classified → inapplicable because no chunk adds an audit key"
+      - "a session token carries identity, never roles → inapplicable because no chunk changes token content"
+      - "an admin grants only what they hold at every scope → inapplicable because no chunk touches grants"
+      - "an unowned namespace matches no caller → inapplicable because no chunk touches namespace matching"
+      - "erasure anonymizes audit rows, never deletes them → inapplicable because no chunk touches erasure"
+      - "a tool pod's identity comes from a verified token → inapplicable because no chunk touches pod identity"
+      - "secrets are referenced, never held by value → inapplicable because no chunk touches a secret; models' unit tests stop reading the machine's Anthropic profile, which can only hold fewer secrets in a test's reach"
       - "the SSRF check runs on every request → inapplicable because no chunk touches fetches"
   - artifact: project-preferences
     dispositions:

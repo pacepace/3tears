@@ -3,8 +3,11 @@
 The Anthropic SDK resolves a profile when a client is built: it reads ``<config dir>/active_config``, the config
 directory defaulting to ``~/.config/anthropic``. A unit test's outcome must not depend on whether the person or runner
 running it keeps a profile there, and a read outside the tree keeps testament from reusing the result. Each test points
-``ANTHROPIC_CONFIG_DIR`` at a directory of its own that holds nothing, so the SDK finds no pointer, as on a clean machine.
-The live tests keep the machine's configuration: they are the ones meant to use it.
+``ANTHROPIC_CONFIG_DIR`` at a directory of its own that holds nothing, so the SDK finds no pointer there. The SDK counts a
+set ``ANTHROPIC_CONFIG_DIR`` as an explicit profile choice, so a client built here with no key raises "config file not
+found" where a clean machine would find no credentials: every unit test passes its key, and one that means to test the
+no-key path unsets the variable itself. The live tests keep the machine's configuration: they are the ones meant to use
+it.
 """
 
 from __future__ import annotations
