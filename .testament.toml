@@ -302,6 +302,7 @@ default_selection = [
     "tests/integration",
 ]
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1" }
+uncacheable = "its subject is outside the tree: each test process starts its database, NATS and S3 as child processes and talks to them over sockets, so no result is a fact about the tree alone"
 
 # Areas within the integration suite, for `testament time --suite integration --by area`. First match wins,
 # so the catch-all comes last.
@@ -378,6 +379,7 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_ti
 default_selection = ["packages/", "tests/"]
 max_batches_per_runner = 4
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1", THREETEARS_TEST_ENGINE = "yugabyte" }
+uncacheable = "its subject is outside the tree: each test process starts its YugabyteDB cluster, NATS and S3 as child processes and talks to them over sockets, so no result is a fact about the tree alone"
 
 [suites.integration_yugabyte.areas]
 evals = ["packages/evals/**"]

@@ -413,6 +413,12 @@ in the pool's container (`threetears.core.testing.services`, under `THREETEARS_T
 `THREETEARS_REQUIRE_SERVICES=1` makes a missing service fail rather than skip). Nothing runs on the
 laptop; `--dry-run` prints the commands.
 
+**No integration result is reused.** Every suite that starts the services (`integration`, `integration_yugabyte`)
+declares `uncacheable` whole in `.testament.toml`, as the timing suites do: a child process is opaque to testament's
+recorder, so not one of its results could be cached, and its cause list would only point at what will never change.
+`tests/enforcement/test_service_suites_decline_caching.py` holds it, and fails if `default` or `release` ever declines
+whole.
+
 Its speed tests (a speed ratio or a loop turn against a real database, marked `loop_timing`) run apart, in
 `[suites.integration_timing]`: the same paths, after the rest of the suite, each batch alone on a runner labelled
 `exclusive` under testament's load ceiling, as the unit suite's `loop_timing` tests do. Beside the suite's other
