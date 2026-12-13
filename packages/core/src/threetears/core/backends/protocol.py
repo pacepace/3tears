@@ -743,10 +743,13 @@ class LoadResult:
 class LoadOutcome:
     """Exactly what of a stopped load request is in the table, what is not, and what is unknown: the broker's one cut.
 
-    A load runs its files in order, each file's rows in key order in transactions, and stops at the first failure, so
-    files ``0 .. whole_files - 1`` landed whole; of ``stopped_file``, its first ``stopped_file_rows`` rows landed, the
-    next ``rows_in_doubt`` were in the one transaction whose COMMIT was sent and failed (in the table or not, unknown),
-    and the rest did not; from ``not_started_from`` on, no file was begun. Only ``rows_in_doubt`` is unknown.
+    A load runs its files in order, in transactions, and stops at the first failure: consecutive whole files whose rows
+    fit one transaction share it, and a larger file is alone, its rows in key order in transactions. So files
+    ``0 .. whole_files - 1`` landed whole; of ``stopped_file``, its first ``stopped_file_rows`` rows landed, the next
+    ``rows_in_doubt`` were in the one transaction whose COMMIT was sent and failed (in the table or not, unknown), and
+    the rest did not; from ``not_started_from`` on, no file was begun. When that transaction held several whole files,
+    ``stopped_file`` is the first of them and ``rows_in_doubt`` counts all their rows, up to ``not_started_from``. Only
+    ``rows_in_doubt`` is unknown.
 
     The hub's ``L3LoadOutcome``, field for field: its stopped load's reply carries it (``outcome``), and its epoch record
     beside the unconfirmed file (``EpochChange.unconfirmed_outcome``). Both are added fields: a reply or record without
@@ -757,7 +760,7 @@ class LoadOutcome:
     :ivar whole_files: the leading files that landed whole
     :ivar stopped_file: the file the load stopped in, begun and not landed whole; None when it stopped before one
     :ivar stopped_file_rows: of ``stopped_file``, its leading rows in key order known in the table
-    :ivar rows_in_doubt: of ``stopped_file``, the rows of the transaction whose COMMIT failed: unknown
+    :ivar rows_in_doubt: the rows of the transaction whose COMMIT failed, from ``stopped_file`` on: unknown
     :ivar not_started_from: the first file never begun
     """
 

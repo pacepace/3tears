@@ -199,9 +199,10 @@ def test_the_old_path_reexports_the_moved_distinct_scopes_as_the_same_object() -
     assert "distinct_scopes" in arrow_copy.__all__
 
 
-async def test_a_direct_load_touches_its_files_scopes_in_a_transaction_before_its_rows(tmp_path: Path) -> None:
+async def test_a_direct_load_touches_its_files_scopes_in_the_transaction_of_its_first_rows(tmp_path: Path) -> None:
     """Flips if a load of a versioned table commits rows before the scopes they name are touched with the load's stamp
-    (the old code touched none: a restore missed every loaded state)."""
+    (the old code touched none: a restore missed every loaded state), or touches them anywhere but in the transaction
+    that commits its first rows, once (the touch once took a transaction of its own before them: one more each file)."""
     l3 = _L3()
     epoch = next_epoch()
     sink = io.BytesIO()
@@ -219,7 +220,33 @@ async def test_a_direct_load_touches_its_files_scopes_in_a_transaction_before_it
         timeout_ms=10_000,
     )
     assert l3.last_epoch == {"state:AZ": epoch, "state:TX": epoch}
-    assert l3.commits[0] == ["touch"] and all(commit == ["rows"] for commit in l3.commits[1:]), l3.commits
+    assert l3.commits[0] == ["rows", "touch"] and all(commit == ["rows"] for commit in l3.commits[1:]), l3.commits
+
+
+async def test_a_direct_loads_files_that_fit_one_transaction_commit_in_it_with_one_touch(tmp_path: Path) -> None:
+    """Flips if a load's files whose rows fit ``rows_per_transaction`` take more than one transaction, or touch their
+    scopes more than once or outside it (the old code: a touch transaction and a copy transaction each file)."""
+    l3 = _L3()
+    epoch = next_epoch()
+    files = []
+    for number, states in enumerate((("TX", "AZ"), ("AZ", "NV"), ("TX", "NV"))):
+        sink = io.BytesIO()
+        rows = [{_SCOPE: state, "run_id": f"r{number}", "candidate": "c", "votes": 1} for state in states]
+        pq.write_table(pa.Table.from_pylist(rows), sink)
+        path = tmp_path / f"file{number}.parquet"
+        path.write_bytes(sink.getvalue())
+        files.append(LoadFile(url=path.as_uri(), rows=2))
+    result = await _store(l3).load_files(
+        _TABLE,
+        files,
+        columns=[_SCOPE, "run_id", "candidate", "votes"],
+        constants={EPOCH_COLUMN: epoch},
+        rows_per_transaction=6,
+        timeout_ms=10_000,
+    )
+    assert [file.rows_loaded for file in result.files] == [2, 2, 2] and len(l3.rows) == 6
+    assert l3.commits == [["rows", "touch"]], l3.commits
+    assert l3.last_epoch == {"state:AZ": epoch, "state:NV": epoch, "state:TX": epoch}
 
 
 def test_a_versioned_tables_declaration_reads_back_from_its_index_comment() -> None:
