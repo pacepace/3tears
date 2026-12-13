@@ -544,3 +544,9 @@ and very short sentences). Repairs already send the full evidence, so pricing th
 separate change. (2) "Output at the reply schema's maximum" is dropped: no claim schema bounds its reply, and the
 judge's reasoning bills as output, so the output cap stays the bound. (3) #1487: `SweepSettings` gains `spend_mode`,
 passed to every arm's launch and refusing `monitoring` as `run_launch` does, built on the evals line for `.21`.
+
+**2026-12-13 (timing PR gates).** The owner said "yes to all recs": the timing-guard branch
+(`test/timing-budgets-quiet-host`) has its review gates forced past the same three tests that fail on develop itself
+(the two `test_api_surface.py` release-section tests and `test_changelog_names_consumer_changes`' ledger test: v0.96.7
+is tagged and develop has no 0.96.7 section until #1447 lands), as the 2026-12-13 ruling allowed for test-cacheability
+phase 1. The branch touches none of the files those tests read.
