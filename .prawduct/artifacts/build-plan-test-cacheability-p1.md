@@ -129,6 +129,13 @@ measure: the share cacheable, the share served when an unchanged tree runs again
   read `~/.config/anthropic/active_config` through the SDK (141); a models conftest points `ANTHROPIC_CONFIG_DIR` at
   an empty temp directory. A memory test wrote a probe module into the source tree (795 results without a same-inputs
   key); it writes under `tmp_path`. Tests whose subject is a shell script or a fresh interpreter are declared by site.
+- 04, left on purpose (review R-1): `cpu_quota._v2_quota`'s cgroup read (292 items whose first cause it is in run P,
+  223 alone) is left for the owner. Its callers are production code (`process_workers`, `cache/duckdb`, `bootstrap`,
+  `copy_queries`) that call `effective_cpu_count()` with its default root, so no test can hand it a cgroup root without
+  a product change; the proposed one, a `THREETEARS_CPUS` override that `.testament.toml`'s `env` sets, is the owner's
+  call under the 2026-12-10 ruling (no product structure for a test tool) and is asked. The host name: run P names no
+  `host` cause at all (no item's cause is one); the survey's single host site (`search/extract.py`
+  `_record_from_elsewhere`) is in #1473's and #1306's files and is written up there.
 - 05: the evals branch is cut from evals/main's tip at the time (98f57657, which contains ea4371512) and carries the
   same pin table; evals/main already draws `bet_order` and `_repeated_reach` from its own `SeededDraw`, so the largest
   process-scope evals cause in develop's run is fixed on the evals line already and reaches develop with its next
