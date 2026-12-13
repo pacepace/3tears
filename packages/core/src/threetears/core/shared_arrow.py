@@ -183,6 +183,7 @@ __all__ = [
     "MappedSegment",
     "MappedTables",
     "MappedVersion",
+    "PartNamesUnknownError",
     "Parts",
     "RUN_LIST_KEY",
     "RUN_LIST_SCHEMA",
@@ -197,6 +198,7 @@ __all__ = [
     "SegmentTables",
     "SharedVersion",
     "TablePartFiles",
+    "TablePartNames",
     "TableParts",
     "VersionFile",
     "WriteStep",
@@ -475,6 +477,36 @@ class SegmentGoneError(LookupError):
     the lender broke the lending's lifetime rule (keep the result open until the job has its answer). A
     ``LookupError``, as a hand-off released too soon is, so a caller catching that still does; typed, so a job over
     lent tables tells a lender gone from anything else it looks up, and it crosses the pool as itself."""
+
+
+class PartNamesUnknownError(PicklesWhole, LookupError):
+    """the store cannot name a version's parts (:meth:`SharedArrowStore.part_names`): it holds no manifest of the
+    version (never published here, retired, or written before manifests), or the version holds no such table. Raised,
+    never answered as no parts: an empty answer would say no part holds a row of a version or table the store cannot
+    see, and a consumer would leave out scopes that hold rows.
+
+    :ivar version: the version asked
+    :ivar tables: the tables the version does not hold, in name order; empty when the version itself is not held
+    """
+
+    def __init__(self, version: str, tables: Sequence[str] = ()) -> None:
+        """record what was refused.
+
+        :param version: the version asked
+        :ptype version: str
+        :param tables: the tables it does not hold; empty when the store holds no manifest of the version
+        :ptype tables: Sequence[str]
+        :return: nothing
+        :rtype: None
+        """
+        what = (
+            f"version {version!r} holds no table {list(tables)}"
+            if tables
+            else f"the store holds no manifest of version {version!r}"
+        )
+        super().__init__(f"{what}: its parts cannot be named")
+        self.version = version
+        self.tables = tuple(tables)
 
 
 def _locked(path: Path, operation: int, lock_file: str = _LOCK_FILE, *, verify: bool = True) -> int | None:
@@ -1176,6 +1208,40 @@ class TablePartFiles:
     whole: VersionFile | None = None
     parts: Mapping[str, VersionFile] = field(default_factory=lambda: EMPTY)
     columns: VersionFile | None = None
+
+
+@dataclass(frozen=True)
+class TablePartNames:
+    """one table's parts in a version by name alone (:meth:`SharedArrowStore.part_names`), from the manifest the store
+    holds in memory: no file read.
+
+    In a version a part is named only while it holds rows of the table as a writer cut them; a writer that leaves a
+    part no row drops it from the version (a copy's does, ``collections.shared_copy``). So the names say which parts
+    hold rows without a row read.
+
+    :ivar whole: True for a table written whole (one file, not in :class:`Parts`): it has no parts, and its one file
+        holds every row
+    :ivar parts: the names of its parts (its columns-only file not one); empty for a table written whole, and for one
+        in parts holding none
+    """
+
+    whole: bool
+    parts: frozenset[str]
+
+
+def _part_of_file(table: str, file_name: str) -> str | None:
+    """the part a version's file of ``table`` holds: its name for ``{table}@{part}.arrow``, ``""`` for the
+    columns-only file ``{table}@.arrow``, None for ``{table}.arrow`` (the table written whole). Reads nothing.
+
+    :param table: the table (:func:`_table_of` of the name)
+    :ptype table: str
+    :param file_name: the file's name, as a version names it
+    :ptype file_name: str
+    :return: the part, ``""``, or None
+    :rtype: str | None
+    """
+    _, separator, part = file_name[len(table) : -len(_TABLE_SUFFIX)].partition(_PART_SEPARATOR)
+    return part if separator else None
 
 
 def table_parts(files: Mapping[str, VersionFile]) -> dict[str, TablePartFiles]:
@@ -4056,6 +4122,42 @@ class SharedArrowStore:
             (_line_fields(line)[2] for table in tables for line in manifest.lines.get(table, EMPTY).values()),
             default=0,
         )
+
+    def part_names(self, version: str, tables: Collection[str]) -> dict[str, TablePartNames]:
+        """each of ``tables``' parts in ``version`` by name, read from the manifest the store holds for it, as
+        :meth:`largest_file_bytes` reads it: no file opened, mapped or listed, and no manifest read from disk.
+
+        **Why** (owner's ruling 2026-12-13): a copy's consumer asks, once a move, which scopes of the version it pinned
+        hold rows; a copy drops every part a change leaves no row (``collections.shared_copy``), so the part names
+        answer it with no row read. The store already holds every held version's manifest by table
+        (:attr:`_manifests`), so the work is the asked tables' files alone, never the version's (about 9,600 files at
+        reports' night size, ``test_shared_arrow_part_names``).
+
+        Never answers empty for what it cannot see: unlike :meth:`largest_file_bytes` (0 there), a version it holds no
+        manifest of, or a table the version does not hold, is refused.
+
+        :param version: the version (held by the caller: a lease, a pin)
+        :ptype version: str
+        :param tables: the tables asked
+        :ptype tables: Collection[str]
+        :return: table -> its part names, for each table asked
+        :rtype: dict[str, TablePartNames]
+        :raises PartNamesUnknownError: for a version the store holds no manifest of, or a table the version does not
+            hold
+        """
+        # the mapping is replaced whole on a publish or a sweep, never changed in place: one read of it is one version
+        manifest = self._manifests.get(version)
+        if manifest is None:
+            raise PartNamesUnknownError(version)
+        missing = sorted(table for table in tables if table not in manifest.lines)
+        if missing:
+            raise PartNamesUnknownError(version, missing)
+        found: dict[str, TablePartNames] = {}
+        for table in tables:
+            # a Python object a file of the asked table (a part a scope, or a tier), never one a row
+            named = [_part_of_file(table, name) for name in manifest.lines[table]]
+            found[table] = TablePartNames(whole=None in named, parts=frozenset(part for part in named if part))
+        return found
 
     def held_bytes(self) -> int:
         """the bytes the directory's files hold now, staged ones included, a file shared by versions once.

@@ -6,6 +6,15 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a store names a version's parts per table from memory, refusing a version it cannot see
+
+**Added** (owner's ruling 2026-12-13: a report set's states come from the copy, with no new table or loader-written
+record). `SharedArrowStore.part_names(version, tables)` answers each asked table's part names (`TablePartNames`: its
+parts, or that it was written whole) from the manifests the store holds in memory, as `largest_file_bytes` reads
+them: no file opened, mapped or listed and no manifest read from disk, its work the asked tables' files (the same at
+940 and at 9,400 files of other tables, `test_shared_arrow_part_names`). A version the store holds no manifest of, or a
+table the version does not hold, raises `PartNamesUnknownError`, never an empty answer.
+
 ### core: a set pass's moved keys and cut rows past one result piece are written in parts, never refused
 
 **Fixed** (cobalt dev replay 17, 2026-12-12 from 15:03:39Z: 1,100 ERRORs in nine minutes, 100 for each of 11 report
