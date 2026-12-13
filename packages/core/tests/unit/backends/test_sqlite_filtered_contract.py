@@ -14,6 +14,7 @@ from packages.core.tests.filtered_contract import (
     FilteredReadContract,
 )
 from threetears.core.backends import SqliteL3Backend, l3_store
+from threetears.core.backends.protocol import NearestReadingStore
 from threetears.core.backends.row_filter import RowFilter
 
 
@@ -57,3 +58,8 @@ class TestADeleteOfMoreRowsThanAPage:
         assert await store.delete_where(NOTES.name, RowFilter(equals={"region": "north"})) == 2080
         left = await store.fetch_where(NOTES.name, RowFilter(), columns=["score"])
         assert [row["score"] for row in left] == list(range(0, 2600, 5))
+
+
+def test_the_sqlite_store_claims_no_nearest_vector_read(store: SqliteL3Backend) -> None:
+    # SQLite has no vector search, so the store does not offer one a caller could mistake for an answer
+    assert not isinstance(store, NearestReadingStore)

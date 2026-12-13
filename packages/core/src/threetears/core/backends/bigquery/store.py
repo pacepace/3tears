@@ -57,6 +57,7 @@ from threetears.core.backends.bigquery.statement import quoted_name
 from threetears.core.backends.bigquery.values import QueryParameter, bound_parameters
 from threetears.core.backends.bigquery.writes import (
     Write,
+    NEAREST_DISTANCE,
     bulk_writes,
     delete_where_writes,
     delete_write,
@@ -64,13 +65,15 @@ from threetears.core.backends.bigquery.writes import (
     ordered_write,
     scan_statement,
     upsert_write,
+    nearest_statement,
     where_statement,
 )
-from threetears.core.backends.row_filter import RowFilter, checked, newest_checked, projected
+from threetears.core.backends.row_filter import RowFilter, checked, nearest_checked, newest_checked, projected
 from threetears.core.declared import whole_read
 from threetears.observe import contained, get_logger
 
 if TYPE_CHECKING:
+    from threetears.core.backends.protocol import Distance
     from threetears.core.collections.schema_backed import TableSchema
 
 __all__ = ["BigQueryL3Backend", "BigQueryStoreFormatError"]
@@ -973,6 +976,62 @@ class BigQueryL3Backend:
                 break
             after = {name: page[-1][name] for name in schema.pk_columns}
         return [self._read(schema, {name: row[name] for name in names}) for row in found]
+
+    async def fetch_nearest(
+        self,
+        table: str,
+        column: str,
+        vector: Sequence[float],
+        where: RowFilter,
+        *,
+        limit: int,
+        distance: Distance = "cosine",
+        columns: Sequence[str] | None = None,
+        conn: Any = None,
+    ) -> list[tuple[dict[str, Any], float]]:
+        """the ``limit`` rows ``where`` names whose ``column`` is nearest ``vector``, each with its distance, nearest
+        first (:class:`~threetears.core.backends.protocol.NearestReadingStore`).
+
+        One ``VECTOR_SEARCH`` job over the rows the filter names. BigQuery answers it through a vector index of the
+        column when the table has one that serves the filter, and compares every named row when it has none; the
+        choice is BigQuery's, and nothing here asks whether an index is ready.
+
+        :param table: the table
+        :ptype table: str
+        :param column: the vector column the rows are ranked by
+        :ptype column: str
+        :param vector: the vector the rows are nearest to, as wide as the column
+        :ptype vector: Sequence[float]
+        :param where: the rows to rank; it pins at least one column by a value in ``equals``
+        :ptype where: RowFilter
+        :param limit: the most rows to answer, at least one and at most a page
+        :ptype limit: int
+        :param distance: ``cosine`` or ``euclidean``
+        :ptype distance: Distance
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param conn: a connection of this store whose transaction the read runs in, or ``None``
+        :ptype conn: Any
+        :return: each row, read-coerced, and its distance from ``vector``
+        :rtype: list[tuple[dict[str, Any], float]]
+        :raises ValueError: when the table is not registered or the read is refused
+            (:func:`~threetears.core.backends.row_filter.nearest_checked`)
+        """
+        schema = self._schema(table)
+        query = nearest_checked(
+            schema, self._schemas.get, column, vector, where, limit=limit, distance=distance, most=_SCAN_PAGE_ROWS
+        )
+        names = projected(schema, columns)
+        await self._ready(table, schema, conn)
+        for membership in where.within:
+            await self._ready(membership.table, self._schema(membership.table), conn)
+        statement, parameters = nearest_statement(
+            schema, self._schemas.get, where, names, column=column, vector=query, limit=limit, distance=distance
+        )
+        found = await self._query(statement, parameters, conn)
+        return [
+            (self._read(schema, {name: row[name] for name in names}), float(row[NEAREST_DISTANCE])) for row in found
+        ]
 
     async def delete_where(self, table: str, where: RowFilter | Sequence[RowFilter], *, conn: Any = None) -> int:
         """delete every row of ``table`` that ``where`` names; the rows deleted

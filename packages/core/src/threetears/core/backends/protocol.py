@@ -51,8 +51,10 @@ __all__ = [
     "CopyingStore",
     "DurableStore",
     "FileLoad",
+    "Distance",
     "FilterDeletingStore",
     "FilteredReadingStore",
+    "NearestReadingStore",
     "ArrowGoneMarkingStore",
     "GoneMarkingStore",
     "KeyLedReadingStore",
@@ -1085,6 +1087,10 @@ class KeyLedReadingStore(Protocol):
         ...
 
 
+#: the distance a nearest-vector read orders by: one less the cosine similarity, or the straight-line length
+Distance = Literal["cosine", "euclidean"]
+
+
 @runtime_checkable
 class FilteredReadingStore(Protocol):
     """A durable store that reads the rows of one table a :class:`~threetears.core.backends.row_filter.RowFilter`
@@ -1167,6 +1173,61 @@ class FilterDeletingStore(Protocol):
         :rtype: int
         :raises ValueError: when the table is not registered, a filter names a column or table the store does not
             hold or asks what a column's type cannot answer, or a filter holds no condition
+        """
+        ...
+
+
+@runtime_checkable
+class NearestReadingStore(Protocol):
+    """A durable store that reads the rows of one table nearest a vector, within a
+    :class:`~threetears.core.backends.row_filter.RowFilter`.
+
+    The Postgres store (pgvector) and the BigQuery store (``VECTOR_SEARCH``) conform, with the same answers; a
+    store with no vector search does not claim it. No method takes SQL.
+    """
+
+    async def fetch_nearest(
+        self,
+        table: str,
+        column: str,
+        vector: Sequence[float],
+        where: RowFilter,
+        *,
+        limit: int,
+        distance: Distance = "cosine",
+        columns: Sequence[str] | None = None,
+        conn: Any = None,
+    ) -> list[tuple[dict[str, Any], float]]:
+        """The ``limit`` rows ``where`` names whose ``column`` is nearest ``vector``, each with its distance,
+        nearest first.
+
+        The read is pinned: ``where`` names at least one column by a value in ``equals``, the scope the rows are
+        ranked within. A row holding no vector is never answered, nor, under cosine, one holding only zeros, which
+        has no direction. Rows at one distance come in no promised order. A store answers through an
+        approximate-nearest-neighbour index of the column when the table has one, so the rows are the nearest that
+        index finds.
+
+        :param table: the table; its schema registered with the store
+        :ptype table: str
+        :param column: the vector column the rows are ranked by
+        :ptype column: str
+        :param vector: the vector the rows are nearest to, as wide as the column
+        :ptype vector: Sequence[float]
+        :param where: the rows to rank
+        :ptype where: RowFilter
+        :param limit: the most rows to answer, at least one and at most a page of the store
+        :ptype limit: int
+        :param distance: ``cosine`` (one less the cosine similarity) or ``euclidean`` (the straight-line length)
+        :ptype distance: Distance
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param conn: the caller's transaction handle the read binds to; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: each row, read-coerced, and its distance from ``vector``
+        :rtype: list[tuple[dict[str, Any], float]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
+            not hold, the filter pins no column, ``column`` is not a vector column, ``vector`` is not its width or
+            is all zeros under cosine, the distance is unknown, or ``limit`` is under one or past a page
         """
         ...
 

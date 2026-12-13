@@ -17,10 +17,19 @@ from sqlalchemy import MetaData
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from packages.core.tests.filtered_contract import FILTERED_SCHEMAS, FilteredDeleteContract, FilteredReadContract
+from packages.core.tests.filtered_contract import (
+    FILTERED_SCHEMAS,
+    NEAREST_SCHEMAS,
+    FilteredDeleteContract,
+    FilteredReadContract,
+    NearestReadContract,
+)
 from threetears.core.backends import SqlL3Backend, l3_store
 
 pytestmark = pytest.mark.integration
+
+#: every table of the contracts, each named once
+_SCHEMAS = tuple({schema.name: schema for schema in (*FILTERED_SCHEMAS, *NEAREST_SCHEMAS)}.values())
 
 
 @pytest.fixture
@@ -30,15 +39,17 @@ async def store(db_container: str) -> AsyncIterator[SqlL3Backend]:
     metadata = MetaData()
     dialect = cast(Any, postgresql).dialect()
     ddl: list[str] = []
-    for schema in FILTERED_SCHEMAS:
+    for schema in _SCHEMAS:
         table = schema.to_sqlalchemy_table(metadata)
         ddl.append(str(CreateTable(table).compile(dialect=dialect)))
         ddl.extend(str(CreateIndex(index).compile(dialect=dialect)) for index in table.indexes)
 
     admin = await asyncpg.connect(db_container)
     try:
+        # the vector type lives in public, where the store's statements name it
+        await admin.execute("CREATE EXTENSION IF NOT EXISTS vector")
         await admin.execute(f"CREATE SCHEMA {schema_name}")
-        await admin.execute(f"SET search_path TO {schema_name}")
+        await admin.execute(f"SET search_path TO {schema_name}, public")
         for statement in ddl:
             await admin.execute(statement)
     finally:
@@ -46,7 +57,7 @@ async def store(db_container: str) -> AsyncIterator[SqlL3Backend]:
     try:
         async with l3_store(db_container, server_settings={"search_path": schema_name}) as backend:
             assert isinstance(backend, SqlL3Backend)
-            for schema in FILTERED_SCHEMAS:
+            for schema in _SCHEMAS:
                 backend.register_schema(schema.name, schema)
             yield backend
     finally:
@@ -63,3 +74,7 @@ class TestTheSqlStoreReadsByAFilter(FilteredReadContract):
 
 class TestTheSqlStoreDeletesByAFilter(FilteredDeleteContract):
     """the filtered delete, on Postgres."""
+
+
+class TestTheSqlStoreReadsTheNearestRows(NearestReadContract):
+    """the nearest-vector read, on Postgres."""

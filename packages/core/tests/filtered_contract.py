@@ -18,12 +18,13 @@ from typing import Any
 
 import pytest
 
-from threetears.core.backends.protocol import FilterDeletingStore, FilteredReadingStore
+from threetears.core.backends.protocol import FilterDeletingStore, FilteredReadingStore, NearestReadingStore
 from threetears.core.backends.row_filter import Membership, RowFilter
 from threetears.core.collections.schema_backed import (
     DATETIMETZ_TYPE,
     INT_TYPE,
     STRING_TYPE,
+    VECTOR_TYPE,
     Column,
     Index,
     TableSchema,
@@ -52,8 +53,23 @@ OWNERS = TableSchema(
     l1_eviction=TEST_L1_TABLE,
 )
 
-#: every table the contract writes, registered by the ``store`` fixture over empty tables
+POINTS = TableSchema(
+    name="flt_points",
+    primary_key="id",
+    columns=[
+        Column("id", STRING_TYPE),
+        Column("region", STRING_TYPE),
+        Column("owner_id", STRING_TYPE, nullable=True),
+        Column("place", VECTOR_TYPE, nullable=True, vector_dim=3),
+    ],
+    indexes=(Index("flt_points_region", "region", "id"),),
+    l1_eviction=TEST_L1_TABLE,
+)
+
+#: every table the read and delete contracts write, registered by the ``store`` fixture over empty tables
 FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS)
+#: every table the nearest-vector contract writes: a store that claims it registers these too
+NEAREST_SCHEMAS: tuple[TableSchema, ...] = (POINTS, OWNERS)
 
 _T0 = datetime(2026, 11, 25, 9, 30, tzinfo=UTC)
 
@@ -303,3 +319,110 @@ class FilteredDeleteContract(_HeldNotes):
         with pytest.raises(ValueError, match="flt_strangers"):
             where = RowFilter(within=[Membership("owner_id", "flt_strangers", "owner_id")])
             await store.delete_where(NOTES.name, where)
+
+
+def _point(key: str, place: list[float] | None, **held: Any) -> dict[str, Any]:
+    return {"id": key, "region": "north", "owner_id": None, "place": place, **held}
+
+
+#: the rows every nearest-vector case ranks; from [1, 0, 0] the north ones are a, c, b in order of either distance
+_POINTS: tuple[dict[str, Any], ...] = (
+    _point("a", [1.0, 0.0, 0.0], owner_id="o1"),
+    _point("b", [0.0, 1.0, 0.0], owner_id="o2"),
+    _point("c", [0.6, 0.8, 0.0], owner_id="o1"),
+    _point("d", [0.9, 0.1, 0.0], region="south", owner_id="o3"),
+    _point("e", None, owner_id="o1"),
+    _point("f", [0.0, 0.0, 0.0], owner_id="o1"),
+    _point("g", [3.0, 0.3, 0.0], owner_id="o2"),
+)
+_FROM = (1.0, 0.0, 0.0)
+_NORTH = RowFilter(equals={"region": "north"})
+
+
+class NearestReadContract:
+    """what ``fetch_nearest`` answers; a subclass supplies the ``store`` fixture, holding :data:`NEAREST_SCHEMAS`."""
+
+    @pytest.fixture
+    async def points(self, store: Any) -> Any:
+        """the store, holding the contract's rows."""
+        await store.upsert_many(POINTS.name, list(_POINTS), max_rows=100, max_bytes=1_000_000)
+        await store.upsert_many(OWNERS.name, list(_OWNERS), max_rows=100, max_bytes=1_000_000)
+        return store
+
+    async def _near(self, store: Any, where: RowFilter, **options: Any) -> list[tuple[str, float]]:
+        options.setdefault("limit", 10)
+        found = await store.fetch_nearest(POINTS.name, "place", _FROM, where, columns=["id"], **options)
+        # pgvector holds a vector's values in single precision, so the stores agree to about seven digits
+        return [(row["id"], round(away, 5)) for row, away in found]
+
+    def test_the_store_claims_the_protocol(self, store: Any) -> None:
+        assert isinstance(store, NearestReadingStore)
+
+    async def test_cosine_ranks_by_direction_and_leaves_out_a_row_with_none(self, points: Any) -> None:
+        # g points nearly where the query does, though it is three times as long; e holds no vector and f only zeros
+        cosine_of_g = 1 - 3.0 / (9.09**0.5)
+        assert await self._near(points, _NORTH) == [("a", 0.0), ("g", round(cosine_of_g, 5)), ("c", 0.4), ("b", 1.0)]
+
+    async def test_euclidean_ranks_by_length_and_answers_a_row_of_zeros(self, points: Any) -> None:
+        found = await self._near(points, _NORTH, distance="euclidean")
+        assert found[0] == ("a", 0.0)
+        assert found[1] == ("c", round(0.8**0.5, 5))
+        # f, all zeros, is one away; b is the root of two; g is the farthest
+        assert found[2:] == [("f", 1.0), ("b", round(2**0.5, 5)), ("g", round(4.09**0.5, 5))]
+
+    async def test_a_limit_keeps_the_nearest(self, points: Any) -> None:
+        assert await self._near(points, _NORTH, limit=2, distance="euclidean") == [("a", 0.0), ("c", round(0.8**0.5, 5))]
+
+    async def test_only_the_rows_the_filter_names_are_ranked(self, points: Any) -> None:
+        south = await self._near(points, RowFilter(equals={"region": "south"}))
+        assert south == [("d", round(1 - 0.9 / (0.82**0.5), 5))]
+        mine = RowFilter(equals={"region": "north"}, among={"owner_id": ["o2"]})
+        assert [key for key, _ in await self._near(points, mine, distance="euclidean")] == ["b", "g"]
+        high = RowFilter(
+            equals={"region": "north"}, within=[Membership("owner_id", OWNERS.name, "owner_id", {"rank": "high"})]
+        )
+        assert [key for key, _ in await self._near(points, high)] == ["a", "c"]
+
+    async def test_a_filter_naming_no_row_answers_none(self, points: Any) -> None:
+        assert await self._near(points, RowFilter(equals={"region": "west"})) == []
+
+    async def test_a_row_answers_the_columns_asked_for_and_whole_when_none_are(self, points: Any) -> None:
+        one = RowFilter(equals={"region": "north", "owner_id": "o2"})
+        found = await points.fetch_nearest(POINTS.name, "place", _FROM, one, limit=1, columns=["owner_id", "region"])
+        assert [row for row, _ in found] == [{"owner_id": "o2", "region": "north"}]
+        whole = await points.fetch_nearest(POINTS.name, "place", _FROM, one, limit=1, distance="euclidean")
+        assert [row for row, _ in whole] == [_POINTS[1]]
+
+    async def test_a_read_in_a_transaction_sees_what_the_transaction_wrote(self, points: Any) -> None:
+        async with points.transaction() as conn:
+            await points.upsert(POINTS.name, _point("h", [1.0, 0.0, 0.0], region="east"), conn=conn)
+            assert await self._near(points, RowFilter(equals={"region": "east"}), conn=conn) == [("h", 0.0)]
+
+    async def test_a_read_that_pins_no_column_is_refused(self, store: Any) -> None:
+        for unpinned in (RowFilter(), RowFilter(among={"region": ["north"]}), RowFilter(equals={"owner_id": None})):
+            with pytest.raises(ValueError, match="is pinned"):
+                await store.fetch_nearest(POINTS.name, "place", _FROM, unpinned, limit=3)
+
+    async def test_a_vector_the_column_cannot_be_measured_from_is_refused(self, store: Any) -> None:
+        with pytest.raises(ValueError, match="3-wide"):
+            await store.fetch_nearest(POINTS.name, "place", [1.0, 0.0], _NORTH, limit=3)
+        with pytest.raises(ValueError, match="no direction"):
+            await store.fetch_nearest(POINTS.name, "place", [0.0, 0.0, 0.0], _NORTH, limit=3)
+        with pytest.raises(ValueError, match="finite"):
+            await store.fetch_nearest(POINTS.name, "place", [1.0, float("nan"), 0.0], _NORTH, limit=3)
+
+    async def test_a_column_that_is_not_a_vector_and_an_unknown_distance_are_refused(self, store: Any) -> None:
+        with pytest.raises(ValueError, match="no vector column 'region'"):
+            await store.fetch_nearest(POINTS.name, "region", _FROM, _NORTH, limit=3)
+        with pytest.raises(ValueError, match="no vector column 'nope'"):
+            await store.fetch_nearest(POINTS.name, "nope", _FROM, _NORTH, limit=3)
+        with pytest.raises(ValueError, match="distance is one of"):
+            await store.fetch_nearest(POINTS.name, "place", _FROM, _NORTH, limit=3, distance="manhattan")
+
+    async def test_a_limit_under_one_and_a_table_not_registered_are_refused(self, store: Any) -> None:
+        with pytest.raises(ValueError, match="asks for 1 to"):
+            await store.fetch_nearest(POINTS.name, "place", _FROM, _NORTH, limit=0)
+        with pytest.raises(ValueError, match="flt_strangers"):
+            await store.fetch_nearest("flt_strangers", "place", _FROM, _NORTH, limit=3)
+        with pytest.raises(ValueError, match="no column 'nope'"):
+            await store.fetch_nearest(POINTS.name, "place", _FROM, RowFilter(equals={"nope": 1}), limit=3)

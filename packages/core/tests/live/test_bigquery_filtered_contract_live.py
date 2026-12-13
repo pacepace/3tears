@@ -17,7 +17,13 @@ from collections.abc import AsyncIterator, Iterator
 
 import pytest
 
-from packages.core.tests.filtered_contract import FILTERED_SCHEMAS, FilteredDeleteContract, FilteredReadContract
+from packages.core.tests.filtered_contract import (
+    FILTERED_SCHEMAS,
+    NEAREST_SCHEMAS,
+    FilteredDeleteContract,
+    FilteredReadContract,
+    NearestReadContract,
+)
 from packages.core.tests.live.bigquery_dataset import remove_run_tables, store_url
 from threetears.core.backends import BigQueryL3Backend, l3_store
 
@@ -26,6 +32,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.secrets]
 _PROJECT_VARIABLE = "THREETEARS_TEST_BIGQUERY_PROJECT"
 _LOCATION_VARIABLE = "THREETEARS_TEST_BIGQUERY_LOCATION"
 _DATASET_VARIABLE = "THREETEARS_TEST_BIGQUERY_DATASET"
+#: every table of the contracts, each named once
+_SCHEMAS = tuple({schema.name: schema for schema in (*FILTERED_SCHEMAS, *NEAREST_SCHEMAS)}.values())
 
 
 def _named() -> tuple[str, str | None, str | None]:
@@ -41,7 +49,7 @@ def contract_tables_removed() -> Iterator[None]:
     """delete the contract's tables from a dataset the run was named; a dataset of its own is deleted whole."""
     yield
     if os.environ.get(_PROJECT_VARIABLE):
-        remove_run_tables(*_named(), tables=[schema.name for schema in FILTERED_SCHEMAS])
+        remove_run_tables(*_named(), tables=[schema.name for schema in _SCHEMAS])
 
 
 @pytest.fixture
@@ -49,9 +57,9 @@ async def store() -> AsyncIterator[BigQueryL3Backend]:
     """an open store over the run's dataset, holding the contract's tables, each emptied."""
     async with l3_store(store_url(*_named())) as opened:
         assert isinstance(opened, BigQueryL3Backend)
-        for schema in FILTERED_SCHEMAS:
+        for schema in _SCHEMAS:
             opened.register_schema(schema.name, schema)
-        await asyncio.gather(*(opened.truncate(schema.name) for schema in FILTERED_SCHEMAS))
+        await asyncio.gather(*(opened.truncate(schema.name) for schema in _SCHEMAS))
         yield opened
 
 
@@ -61,3 +69,7 @@ class TestTheBigQueryStoreReadsByAFilter(FilteredReadContract):
 
 class TestTheBigQueryStoreDeletesByAFilter(FilteredDeleteContract):
     """the filtered delete, on BigQuery."""
+
+
+class TestTheBigQueryStoreReadsTheNearestRows(NearestReadContract):
+    """the nearest-vector read, on BigQuery."""

@@ -21,6 +21,7 @@ engines differ in how a set of values is bound and how a pattern is matched, and
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -41,7 +42,9 @@ __all__ = [
     "RowFilter",
     "checked",
     "conditions",
+    "DISTANCES",
     "filters_to_delete",
+    "nearest_checked",
     "newest_checked",
     "projected",
     "read_where",
@@ -606,3 +609,70 @@ def filters_to_delete(
                 "that is truncate, asked for by name"
             )
     return filters
+
+
+#: the distances a nearest-vector read orders by
+DISTANCES: Final[frozenset[str]] = frozenset({"cosine", "euclidean"})
+_VECTOR_TYPE: Final = "vector"
+
+
+def nearest_checked(
+    schema: TableSchema,
+    schema_of: Callable[[str], TableSchema | None],
+    column: str,
+    vector: Sequence[float],
+    where: RowFilter,
+    *,
+    limit: int,
+    distance: str,
+    most: int,
+) -> list[float]:
+    """refuse a nearest-vector read a store cannot answer the same on every engine; the query vector as floats.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :param column: the vector column the rows are ranked by
+    :ptype column: str
+    :param vector: the vector the rows are nearest to
+    :ptype vector: Sequence[float]
+    :param where: the filter the rows are read within
+    :ptype where: RowFilter
+    :param limit: the most rows asked for
+    :ptype limit: int
+    :param distance: the distance asked for
+    :ptype distance: str
+    :param most: the most rows one statement of the store answers
+    :ptype most: int
+    :return: the query vector
+    :rtype: list[float]
+    :raises ValueError: when the filter is refused (:func:`checked`) or pins no column by a value; the column is not
+        a vector column of the table; the vector is not the column's width, holds a value that is not a finite
+        number, or is all zeros under cosine; the distance is unknown; or the limit is under one or past a page
+    """
+    checked(where, schema, schema_of)
+    held = schema.get_column(column)
+    if held is None or held.column_type != _VECTOR_TYPE:
+        raise ValueError(f"{schema.name!r} has no vector column {column!r} to read the nearest rows by")
+    if distance not in DISTANCES:
+        raise ValueError(f"a nearest read's distance is one of {sorted(DISTANCES)}, got {distance!r}")
+    if not 1 <= limit <= most:
+        raise ValueError(f"a nearest read of {schema.name!r} asks for 1 to {most} rows, not {limit}")
+    if not any(value is not None for value in where.equals.values()):
+        raise ValueError(
+            f"a nearest read of {schema.name!r} is pinned: its filter names at least one column by a value in equals"
+        )
+    query = [float(value) for value in vector]
+    if len(query) != held.vector_dim:
+        raise ValueError(
+            f"{schema.name}.{column} holds {held.vector_dim}-wide vectors, and the vector asked about is "
+            f"{len(query)} wide"
+        )
+    if not all(math.isfinite(value) for value in query):
+        raise ValueError(f"the vector asked about for {schema.name}.{column} holds a value that is not a finite number")
+    if distance == "cosine" and not any(query):
+        raise ValueError(
+            f"a vector of zeros has no direction, so no row of {schema.name!r} is a cosine distance from it"
+        )
+    return query

@@ -37,7 +37,9 @@ __all__ = [
     "Write",
     "bulk_writes",
     "delete_where_writes",
+    "NEAREST_DISTANCE",
     "delete_write",
+    "nearest_statement",
     "fetch_statement",
     "ordered_write",
     "scan_statement",
@@ -56,6 +58,8 @@ _MOST_JOB_PARAMETERS: Final = 8000
 #: the most bytes of values one job of a bulk write carries; BigQuery takes a request of 10 MB
 _MOST_JOB_BYTES: Final = 6 * 1024 * 1024
 _L2_EPOCH: Final = "l2_epoch"
+#: the name each row of a nearest-vector read carries its distance under
+NEAREST_DISTANCE: Final = "_tt3_distance"
 _L2_REVISION: Final = "l2_revision"
 
 
@@ -861,6 +865,64 @@ def _past(binder: _Binder, schema: TableSchema, after: Mapping[str, Any]) -> str
         equal = [f"{quoted_name(k)} = {binder.bind(schema.column(k), after[k])}" for k in keys[:depth]]
         steps.append("(" + " AND ".join([*equal, f"{quoted_name(name)} > {binder.bind(column, after[name])}"]) + ")")
     return "(" + " OR ".join(steps) + ")"
+
+
+def nearest_statement(
+    schema: TableSchema,
+    schema_of: Callable[[str], TableSchema | None],
+    where: RowFilter,
+    columns: Sequence[str],
+    *,
+    column: str,
+    vector: Sequence[float],
+    limit: int,
+    distance: str,
+) -> tuple[str, list[QueryParameter]]:
+    """the statement of a nearest-vector read: ``VECTOR_SEARCH`` over the rows a filter names, nearest first.
+
+    The search fails whole on one row whose vector is not the query's width (the empty array a row with no vector
+    holds), and under cosine on one row of zeros, so the rows searched are those holding a vector of the column's
+    width, and under cosine one that is not all zeros. Each row answered carries its distance as
+    :data:`NEAREST_DISTANCE`.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :param where: the filter, already checked against the schemas
+    :ptype where: RowFilter
+    :param columns: the columns asked for
+    :ptype columns: Sequence[str]
+    :param column: the vector column the rows are ranked by
+    :ptype column: str
+    :param vector: the vector the rows are nearest to, as wide as the column
+    :ptype vector: Sequence[float]
+    :param limit: the most rows the statement answers
+    :ptype limit: int
+    :param distance: ``cosine`` or ``euclidean``
+    :ptype distance: str
+    :return: the statement and its parameters
+    :rtype: tuple[str, list[QueryParameter]]
+    """
+    binder = _Binder()
+    ranked = schema.column(column)
+    quoted = quoted_name(column)
+    written = conditions(where, schema, schema_of, _FilterSpelling(binder))
+    written.append(f"ARRAY_LENGTH({quoted}) = {int(ranked.vector_dim or 0)}")
+    if distance == "cosine":
+        written.append(f"EXISTS (SELECT 1 FROM UNNEST({quoted}) AS held WHERE held != 0)")
+    searched = [*columns, *([] if column in columns else [column])]
+    base = (
+        f"SELECT {', '.join(quoted_name(name) for name in searched)} FROM {quoted_name(schema.name)}"  # noqa: S608
+        f" WHERE {' AND '.join(written)}"
+    )
+    answered = ", ".join(f"base.{quoted_name(name)} AS {quoted_name(name)}" for name in columns)
+    statement = (
+        f"SELECT {answered}, distance AS {quoted_name(NEAREST_DISTANCE)} FROM VECTOR_SEARCH(({base}), '{column}', "  # noqa: S608
+        f"(SELECT {binder.bind(ranked, list(vector))} AS {quoted}), top_k => {int(limit)}, "
+        f"distance_type => '{distance.upper()}') ORDER BY distance"
+    )
+    return statement, list(binder.parameters)
 
 
 def where_statement(
