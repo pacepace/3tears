@@ -185,7 +185,7 @@ Done when: the contract file passes locally with every case run (the run's `-rs`
 
 ## Chunk 05: the URL, the exports, the ledgers, the store's own tests
 
-- `l3_store("bigquery://<project>/<dataset>")`; lazy exports in `backends/__init__.py`; the `bigquery` extra and
+- `l3_store("bigquery://<project>/<dataset>")`; lazy exports in `packages/core/src/threetears/core/backends/__init__.py`; the `bigquery` extra and
   `_EXTRA_FOR_MODULE`; `_public_api_consumers.txt`; `test_epoch_discipline` `_PRIMITIVES` for `truncate`.
 - BigQuery-own live tests: two writers on one key, two writers on one unique value, a write cancelled mid-job, a
   nested transaction refused, DDL refused in a transaction.

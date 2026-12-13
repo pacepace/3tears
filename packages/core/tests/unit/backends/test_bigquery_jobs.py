@@ -13,6 +13,7 @@ from google.api_core import exceptions as google_exceptions
 from google.cloud import bigquery
 from google.cloud.bigquery.table import Row
 
+from packages.core.tests.unit.backends.bigquery_refusals import google_refusal
 from threetears.core.backends.bigquery.jobs import Answer, run_job
 
 
@@ -46,7 +47,9 @@ class _Job:
         if self._held is not None:
             # a job that runs until it is cancelled, as a long statement does
             self.cancelled.wait(timeout=5)
-            raise google_exceptions.GoogleAPICallError("Job execution was cancelled: User requested cancellation")
+            raise google_refusal(
+                google_exceptions.GoogleAPICallError, "Job execution was cancelled: User requested cancellation"
+            )
         if self._refusal is not None:
             raise self._refusal
         return [Row(tuple(row.values()), {name: index for index, name in enumerate(row)}) for row in self._rows]
@@ -136,27 +139,31 @@ async def test_a_job_runs_off_the_loop() -> None:
 
 
 async def test_a_refusal_postgres_has_a_class_for_is_raised_as_that_class() -> None:
-    client = _Client(_Job(refusal=google_exceptions.BadRequest("3tears:23505:t_pkey")))
+    client = _Client(_Job(refusal=google_refusal(google_exceptions.BadRequest, "3tears:23505:t_pkey")))
     with pytest.raises(asyncpg.UniqueViolationError) as raised:
         await run_job(client, "SELECT 1", [])  # type: ignore[arg-type]
     assert isinstance(raised.value.__cause__, google_exceptions.BadRequest)
 
 
 async def test_any_other_refusal_is_raised_as_bigquery_raised_it() -> None:
-    client = _Client(_Job(refusal=google_exceptions.BadRequest("Syntax error")))
+    client = _Client(_Job(refusal=google_refusal(google_exceptions.BadRequest, "Syntax error")))
     with pytest.raises(google_exceptions.BadRequest, match="Syntax error"):
         await run_job(client, "SELEC 1", [])  # type: ignore[arg-type]
 
 
 async def test_a_job_whose_id_is_already_taken_is_the_one_an_earlier_send_made() -> None:
-    client = _Client(_Job([{"x": 1}]), submit_refusal=google_exceptions.Conflict("Already Exists: Job p:US.tt3_x"))
+    client = _Client(
+        _Job([{"x": 1}]), submit_refusal=google_refusal(google_exceptions.Conflict, "Already Exists: Job p:US.tt3_x")
+    )
     answer = await run_job(client, "SELECT 1 AS x", [])  # type: ignore[arg-type]
     assert answer.rows == [{"x": 1}]
     assert client.fetched == [(client.submitted[0]["job_id"], "US")]
 
 
 async def test_a_taken_id_is_looked_up_where_the_dataset_is_when_the_client_names_no_location() -> None:
-    client = _Client(_Job([{"x": 1}]), submit_refusal=google_exceptions.Conflict("Already Exists: Job p:EU.tt3_x"))
+    client = _Client(
+        _Job([{"x": 1}]), submit_refusal=google_refusal(google_exceptions.Conflict, "Already Exists: Job p:EU.tt3_x")
+    )
     client.location = None
     await run_job(client, "SELECT 1 AS x", [], dataset=bigquery.DatasetReference("proj", "ds"))  # type: ignore[arg-type]
     assert client.fetched == [(client.submitted[0]["job_id"], "europe-west2")]

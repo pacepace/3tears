@@ -11,6 +11,14 @@ the keyed helpers to BigQuery and SQLite now or (B) add only the shared optional
 on Postgres, as they are for SQLite: "B". Asked after that for an issue saying the keyed helpers need support on the
 other L3s where it applies ("it might not be possible on git l3"): issue 1506. Plan:
 `build-plan-filtered-store-contracts.md`.
+**2026-12-13 (the v0.96.7 ledger tests).** Shown that three tests of the whole suite fail on this branch and on a
+clean checkout of develop alike, because the tag v0.96.7 has no section in `CHANGELOG.md` or
+`packages/evals/MIGRATIONS.toml` (`packages/evals/tests/test_api_surface.py`, two tests;
+`tests/enforcement/test_changelog_names_consumer_changes.py`, one), and asked whether this branch should add that
+section, the owner said: "0.97.0 is sitting on develop, that is what we'll be working with, so I don't know, we
+shouldn't be trying to do anything to 0.96.7". Asked then whether to hold the BigQuery store's review on those three
+or override the gate for them, the owner said: "override". So the BigQuery branch leaves the three as develop has
+them, and its review runs with `--force` for those three alone; any other failing test still blocks.
 
 **2026-12-13.** On BigQuery as a durable store, shown a store kept outside this repo that held the four basic
 operations and about fifteen methods no contract here names: "we have sqlite l3, postgres l3, git l3, this needs to

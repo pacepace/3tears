@@ -52,7 +52,7 @@ def _schema(*extra: Column, name: str = "things", **options: Any) -> TableSchema
 
 def _sent(write: Write) -> dict[str, Any]:
     """each parameter's value, by name."""
-    return {parameter.name: getattr(parameter, "value", None) for parameter in write.parameters}
+    return {str(parameter.name): getattr(parameter, "value", None) for parameter in write.parameters}
 
 
 class TestUpsert:
@@ -365,7 +365,7 @@ class TestRequiredColumns:
             upsert_write(schema, {"id": "a", "owner": None, "date_updated": _T0}, _T0)
 
     def test_a_bulk_write_of_a_null_into_a_required_column_is_refused(self) -> None:
-        rows = [{"id": "a", "owner": "o"}, {"id": "b", "owner": None}]
+        rows: list[dict[str, Any]] = [{"id": "a", "owner": "o"}, {"id": "b", "owner": None}]
         with pytest.raises(asyncpg.NotNullViolationError, match='"owner"'):
             bulk_writes(_schema(self._REQUIRED), rows, max_rows=10, max_bytes=1_000_000)
 
