@@ -3179,9 +3179,9 @@ class SqlL3Backend:
             (:mod:`~threetears.core.ddl.run_markers`) and nothing is deleted. Required for a versioned table, refused for
             any other
         :ptype epoch: int | None
-        :param source_version: the write's version, stamped on each run marker (``RUN_MARKER_VERSION``: a reader
-            judging which writes count judges the marker by it); None leaves it NULL, as before. On the L3 rail it rides
-            the request, for a broker that writes it
+        :param source_version: the write's version, stamped on each run marker and on a reset marker
+            (``RUN_MARKER_VERSION``: a reader judging which writes count judges the marker by it); None leaves it NULL,
+            as before. On the L3 rail it rides the request, for a broker that writes it
         :ptype source_version: int | None
         :return: the rows deleted; for a versioned table, the run markers written
         :rtype: int
@@ -3223,7 +3223,11 @@ class SqlL3Backend:
                 deleted = await conn.delete_prefixes(table, [dict(prefix) for prefix in prefixes], **marking)
             return int(deleted)
         if reset and epoch is not None:
-            statements = [(table_reset_marker_sql(), [table, epoch])]
+            # the reset marker stamped with the write's version as a run marker is, so a reader judges it alike
+            stamped = source_version is not None
+            statements = [
+                (table_reset_marker_sql(stamped=stamped), [table, epoch, *([source_version] if stamped else [])])
+            ]
         elif versioned and epoch is not None:
             statements = self._run_marker_statements(table, prefixes, epoch, source_version)
         else:
