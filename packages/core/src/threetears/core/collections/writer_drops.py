@@ -792,8 +792,9 @@ class WriterDrops:
         # in L3 and none in the copy. WHY (reports' builder, 2026-12-13): readiness kept for the object's life judged
         # the withhold only at a scope's first ask, so in a process that stayed up a load not replacing what the dead
         # write left went ahead: drops named without those rows, and a commit releasing them part way. Only the
-        # withhold is judged again; what the kept readiness protects stands (5e3bff9ac, the module's "Takeover and
-        # restart"): a ready scope is never judged again against the label's ``held`` (its own write in progress, the
+        # withhold is judged again; what the kept readiness protects stands (the module's "Takeover and restart", the
+        # owner's rule of 2026-12-03: every later commit is this writer's own and in its note, so a scope its own loads
+        # keep moving never waits again and cannot starve): a ready scope is never judged again against the label's ``held`` (its own write in progress, the
         # copy behind its own commit: the note covers both) nor against a whole settle due, and the takeover head is
         # not read again. The label carries ``withheld``: nothing read
         withheld = asked & self._ready & copy.withheld

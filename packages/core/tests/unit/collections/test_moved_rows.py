@@ -13,7 +13,7 @@ moved keys' result (0 bytes handed) and the cut's trim its step.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
@@ -30,11 +30,9 @@ from threetears.core.collections.file_sets import FileSetSpec, FileSetTable, Seg
 from threetears.core.collections.schema_backed import BIGINT_TYPE, STRING_TYPE, Column, rail_arrow_types
 from threetears.core.collections.shared_copy import ROWS, ChangePage, KeyedRefusal, SharedCopyBackend, ruled_schema
 from threetears.core.process_workers import ProcessWorkers
-from threetears.core.shared_arrow import Parts, SharedArrowPool, SharedArrowStore
+from threetears.core.shared_arrow import JobResult, Parts, SharedArrowPool, SharedArrowStore
 
-from threetears.core.collections import moved_keys as _moved_keys
-from threetears.core.collections import moved_rows as _moved_rows
-from threetears.core.collections.moved_keys import KeysVerdict, MovedKeys, UnknownReason, moved_keys
+from threetears.core.collections.moved_keys import JobPool, KeysVerdict, MovedKeys, UnknownReason, moved_keys
 from threetears.core.collections.moved_rows import CopyAt, MovedRows, RowsVerdict, TableCounts, moved_rows
 from threetears.core.collections.cut_update_costs import MeasuringPool
 
@@ -161,7 +159,7 @@ class _Moves:
         self.written += 1
         self.log.commit(table, written_file(self.root, delta, f"v{self.written}"))
 
-    async def keys(self, pool: SharedArrowPool) -> MovedKeys:
+    async def keys(self, pool: JobPool) -> MovedKeys:
         # the writer's fold lists each commit in its table's durable list, as it does after each commit
         self.log.fold(self.root)
         head = self.log.head()
@@ -190,9 +188,7 @@ def moves(tmp_path: Path, lists: ProcessWorkers) -> _Moves:
     return _Moves(tmp_path / "delta", lists)
 
 
-async def _rows(
-    pool: SharedArrowPool, moved: MovedKeys, cut: str, copy: NightCopy, version: str | None = None
-) -> MovedRows:
+async def _rows(pool: JobPool, moved: MovedKeys, cut: str, copy: NightCopy, version: str | None = None) -> MovedRows:
     at = copy.at(version)
     with copy.store.lease(at.version):
         return await moved_rows(pool, moved, _spec(cut), at)
@@ -590,8 +586,28 @@ async def test_a_cuts_tables_are_read_in_one_job_their_keys_lent_and_nothing_han
 _SMALL_PIECE: Final = 32 << 10
 
 
+class _SmallPieces:
+    """the worker pool, each job whose caller asks its result in pieces (``result_pieces``) given pieces of
+    :data:`_SMALL_PIECE` instead: the same jobs and reads, past one piece at a test's size. A job asking no pieces is
+    run as asked, so a read that stopped asking them reads back one file and fails the parts asserted below."""
+
+    def __init__(self, pool: SharedArrowPool) -> None:
+        self._pool = pool
+
+    async def run(
+        self,
+        job: Callable[..., Any],
+        *args: Any,
+        read: bool | str = True,
+        result_pieces: int | None = None,
+        tables: Mapping[str, Any] | None = None,
+    ) -> JobResult:
+        pieces = None if result_pieces is None else min(result_pieces, _SMALL_PIECE)
+        return await self._pool.run(job, *args, read=read, result_pieces=pieces, tables=tables)
+
+
 async def test_a_cuts_keys_and_rows_past_one_piece_are_written_in_parts_and_read_back_as_the_same_rows(
-    pool: SharedArrowPool, copy: NightCopy, moves: _Moves, monkeypatch: pytest.MonkeyPatch
+    pool: SharedArrowPool, copy: NightCopy, moves: _Moves
 ) -> None:
     """Flips if a cut's moved keys or found rows that pass one piece of their job's result fail the set's read (dev
     replay 17: ``ResultFileTooBigError: table 't1k42' needs 17314809 bytes, more than one piece of 16777216 bytes``
@@ -603,10 +619,9 @@ async def test_a_cuts_keys_and_rows_past_one_piece_are_written_in_parts_and_read
     moves.commit(RESULTS_TABLE, results_delta([("VA", va + len(SCOPES) * n) for n in range(6_000)]))
     whole_keys = await moves.keys(pool)
     whole = await _rows(pool, whole_keys, "VA", copy)
-    monkeypatch.setattr(_moved_keys, "_RESULT_PIECE_BYTES", _SMALL_PIECE)
-    monkeypatch.setattr(_moved_rows, "_RESULT_PIECE_BYTES", _SMALL_PIECE)
-    split_keys = await moves.keys(pool)
-    split = await _rows(pool, split_keys, "VA", copy)
+    small = _SmallPieces(pool)
+    split_keys = await moves.keys(small)
+    split = await _rows(small, split_keys, "VA", copy)
     try:
         keys_whole, keys_split = whole_keys.tables[RESULTS_TABLE], split_keys.tables[RESULTS_TABLE]
         assert keys_whole.verdict is keys_split.verdict is KeysVerdict.KNOWN

@@ -286,6 +286,8 @@ class RewriteFollow:
             caught_up = False
             seen: dict[str, RewriteRequest] = {}
             try:
+                # sender-posture: own-consumer -- a request counts only through the KV prefix watch, which takes an
+                # update only with its own consumer's ack reply
                 async with aclosing(self._bucket.watch_prefix(prefix=watched)) as watch:
                     async for update in watch:
                         if update is None:
