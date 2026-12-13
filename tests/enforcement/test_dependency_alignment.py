@@ -75,6 +75,16 @@ _DEPENDENCY_FLOORS = (
         ),
     ),
     DependencyFloor(
+        package="packages/numbers",
+        allowed=("3tears-interfaces", "3tears-observe", "httpx"),
+        rationale=(
+            "the number service's client, taken by a loader that needs nothing else of the platform: httpx is the "
+            "wire (the service speaks HTTP/1.1 and JSON), observe gives the logger and retry_bounded for the repeats, "
+            "and interfaces gives PicklesWhole so its errors cross a process boundary as themselves. core is left out "
+            "on purpose: it would bring a NATS client, a Postgres driver and pydantic for one env:// resolver"
+        ),
+    ),
+    DependencyFloor(
         package="packages/mcp",
         allowed=("3tears-observe", "mcp", "httpx", "starlette", "uvicorn", "jsonschema"),
         rationale=(

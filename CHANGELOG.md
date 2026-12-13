@@ -6,6 +6,23 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### numbers: a new package, 3tears-numbers, the async client for the number service (not used yet)
+
+**Added.** `threetears.numbers.NumbersClient` calls the number service (`services/numbers`): `claim`, `renew` and
+`release` a log's writer pass, `append(log, expect_head, token, request_id, entry)` and `read(log, after, limit,
+wait_seconds)`, with typed results (`WriterPass`, `Committed`, `ReadPage`, `Entry`) and a named error for each answer
+(`WriterHeldError`, `NotWriterError`, `HeadMovedError`, `FloorNotSetError`, `EntryTooLargeError`, `NotReadyError`,
+`UnauthorizedError`, `BadRequestError`, ...), each crossing a process boundary as itself. A timeout, a dropped
+connection or a 503 on an append means unknown, never failed: the client sends the same request id again to the next
+copy (bounded, with backoff), then reads the entry back and compares its request id and token. It answers committed or
+not committed only when it knows, and raises `AppendOutcomeUnknownError` otherwise; it never repeats an append under a
+new id. A claim is never repeated after an unknown answer. The caller token is taken by reference (`env://NAME` or
+`file:///path`, the service's two forms) and read at each call; it is never logged or put in an error. The 4 KiB entry
+limit is checked before sending by writing the entry exactly as the service stores it. Client only; it depends on
+httpx, 3tears-observe and 3tears-interfaces. The test against the real service builds the Go binary, so it runs by
+name on a machine with Go (`packages/numbers/README.md`). **Consumers:** none yet; the reports pod's loader moves onto
+it in a later plan.
+
 ### core: a writer's ready scope that a later dead write withheld is refused unless the load replaces what it left
 
 **Fixed** (reports' builder, 2026-12-13). `WriterDrops` kept a scope ready for the object's whole life and judged

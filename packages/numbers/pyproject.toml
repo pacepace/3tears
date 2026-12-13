@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "3tears-numbers"
+version = "0.97.0"
+description = "Async client for the number service: each change's number and order, one log per name"
+readme = "README.md"
+requires-python = ">=3.14"
+authors = [{name = "pace"}]
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+# Client only, and light on purpose: a loader takes it without core's NATS client, Postgres driver or pydantic.
+# The floor is pinned in tests/enforcement/test_dependency_alignment.py.
+dependencies = [
+    "3tears-interfaces>=0.97.0,<0.98.0",  # PicklesWhole: the errors cross a process boundary as themselves
+    "3tears-observe>=0.97.0,<0.98.0",  # get_logger, and retry_bounded for the repeats
+    "httpx>=0.27",  # the service speaks HTTP/1.1 and JSON
+]
+
+[project.urls]
+Repository = "https://github.com/pacepace/3tears"
+
+[tool.uv.sources]
+3tears-interfaces = { workspace = true }
+3tears-observe = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/threetears"]
+
+[tool.mypy]
+strict = true
+mypy_path = "src"
+packages = ["threetears.numbers"]
+explicit_package_bases = true
+ignore_missing_imports = true
+
+# no [tool.pytest.ini_options] block: inherit the workspace's (tests/enforcement/test_one_pytest_config.py).
