@@ -72,7 +72,7 @@ from threetears.core.frozen_state import EMPTY, frozen
 
 # the run list's one key, schema and reader live with the mappings that decode it (core never imports collections);
 # re-exported here, where the lists are built and written
-from threetears.core.shared_arrow import RUN_LIST_KEY, RUN_LIST_SCHEMA, run_list_of
+from threetears.core.shared_arrow import RUN_LIST_KEY, RUN_LIST_SCHEMA, TablePartNames, run_list_of
 
 __all__ = [
     "DeclaredTable",
@@ -83,6 +83,7 @@ __all__ = [
     "PACK_TARGET_BYTES",
     "RUN_LIST_KEY",
     "RUN_LIST_SCHEMA",
+    "ScopesUnknown",
     "TIER_BYTES",
     "TIER_FLOOR_BYTES",
     "TIER_LIMIT",
@@ -104,6 +105,7 @@ __all__ = [
     "run_list",
     "run_list_of",
     "scope_of_part",
+    "scopes_held",
     "shape_mismatch",
     "tier_of",
     "tier_part",
@@ -767,6 +769,50 @@ def part_scope(part: str) -> str | None:
         return None
     tier = tier_of(part)
     return scope_of_part(part if tier is None else tier[0])
+
+
+@dataclass(frozen=True, slots=True)
+class ScopesUnknown:
+    """the copy cannot say which scopes of a table hold rows at a version (:func:`scopes_held`): the table is held as
+    one part or written whole, or a part of it holds many scopes (a pack, a hashed name, a split table held in one
+    part until its next change re-cuts it). Its own answer, never an empty set: a consumer that took "none" from it
+    would leave out scopes that hold rows.
+
+    :ivar table: the table
+    :ivar reason: why, for a log or a refusal
+    """
+
+    table: str
+    reason: str
+
+
+def scopes_held(table: str, prefix: str, names: TablePartNames) -> frozenset[str] | ScopesUnknown:
+    """the scopes a table's parts hold rows of, from their names alone (no row or file read): each part's one scope
+    value (:func:`part_scope`; a scope's tiers are one scope) as the scope epochs name scopes, ``prefix`` and the
+    value (``FollowedTable.scope``: ``state:VA``); :class:`ScopesUnknown` for a table written whole or with any part
+    of many scopes.
+
+    Exact both ways for a copy's version: the copy drops every part a change leaves no row
+    (``shared_copy._apply_table``, its let-go, reloads and landing), and a version's rows are its named parts' rows.
+
+    :param table: the table, for :class:`ScopesUnknown`
+    :ptype table: str
+    :param prefix: its declared scope prefix
+    :ptype prefix: str
+    :param names: its part names in the version (``SharedArrowStore.part_names``)
+    :ptype names: TablePartNames
+    :return: the scopes holding at least one row; or why the copy cannot say
+    :rtype: frozenset[str] | ScopesUnknown
+    """
+    if names.whole:
+        return ScopesUnknown(table, "written whole: one file holds every scope's rows")
+    held: set[str] = set()  # function-local: a scope a part, never one a row
+    for part in sorted(names.parts):
+        scope = part_scope(part)
+        if scope is None:
+            return ScopesUnknown(table, f"part {part!r} holds many scopes (held as one part, packed, or hashed)")
+        held.add(f"{prefix}{scope}")
+    return frozenset(held)
 
 
 def parts_by_scope[T](parts: Mapping[str, T]) -> dict[str | None, dict[str, T]]:

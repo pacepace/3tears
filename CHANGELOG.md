@@ -6,6 +6,19 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy says which scopes of a table hold rows at a version, with no row or file read
+
+**Added** (owner's ruling 2026-12-13). `SharedCopyBackend.held_scopes(version, tables)` answers, per table, the scopes
+holding at least one row in that version, named as the scope epochs name them (the declared prefix and the value:
+`state:VA`; a scope's tiers are one scope), from `SharedArrowStore.part_names` and `copy_parts.scopes_held`. It is
+exact both ways because every write path drops the part a change leaves no row (upsert, delete, let-go, whole change
+or clear, per-scope reload, state-at-a-time landing) and a full's part is adopted as is only with rows; checked
+against whole reads case by case and over random change sequences (`test_copy_held_scopes`). A table declaring no
+scope, written whole, packed, or with any part of many scopes answers `copy_parts.ScopesUnknown`, never an empty set;
+a version the store cannot see raises `PartNamesUnknownError`, and a table the copy does not declare (or a backend
+made with no `declared=`) a `ValueError`. **Consumers:** call it once a move on the version pinned (not on every pin),
+through the backend the copy was made with; reports' writer cut list is its first user (a separate change there).
+
 ### core: a store names a version's parts per table from memory, refusing a version it cannot see
 
 **Added** (owner's ruling 2026-12-13: a report set's states come from the copy, with no new table or loader-written
