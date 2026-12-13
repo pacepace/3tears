@@ -14,4 +14,6 @@ no machine Anthropic profile, and tests whose subject is a shell script or a fre
 
 ## Consumer note
 
-None: test configuration only.
+`THREETEARS_CPUS`, when set, names the CPUs `effective_cpu_count()` sizes pools to, in place of the cgroup quota; a
+set value that is not a whole number of at least 1 raises `ValueError` (CHANGELOG, "core: `THREETEARS_CPUS` names
+the CPUs a process may use"). Everything else is test configuration only.

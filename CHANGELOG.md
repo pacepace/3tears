@@ -6,6 +6,16 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: `THREETEARS_CPUS` names the CPUs a process may use
+
+**Added:** `effective_cpu_count()` (`threetears.core.utils.cpu_quota`) reads `THREETEARS_CPUS`, a whole number of at
+least 1, before this process's own cgroup quota, and the cores the process may run on still bound it. It sizes
+DuckDB's threads, the process workers, pyarrow's pools and a tool pod's default executor, as the quota does. Set it
+where the cgroup is not the limit; testament's runners set it to 4, so no test reads the runner's cgroup file.
+
+**Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
+included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until
