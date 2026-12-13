@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import pytest
 
@@ -28,9 +28,9 @@ from threetears.conversations.requests import (
 )
 
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
-_CUSTOMER = uuid7()
-_ASKER = Address.agent(uuid7())
-_PEOPLE = [Address.user(uuid7()) for _ in range(3)]
+_CUSTOMER = UUID("01930000-0000-7000-8005-000000000001")
+_ASKER = Address.agent(UUID("01930000-0000-7000-8005-000000000002"))
+_PEOPLE = [Address.user(UUID("01930000-0000-7000-8005-000000000003")) for _ in range(3)]
 
 
 def _request(

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import pytest
 
@@ -34,15 +34,15 @@ from threetears.conversations.requests import (
 )
 from .static_resolver import StaticAddressResolver
 
-_CUSTOMER = uuid7()
-_OTHER_CUSTOMER = uuid7()
-_CONVERSATION = uuid7()
-_AGENT = Address.agent(uuid7())
-_HELPER_AGENT = Address.agent(uuid7())
-_ALICE = Address.user(uuid7())
-_BOB = Address.user(uuid7())
-_CAROL = Address.user(uuid7())
-_GROUP = uuid7()
+_CUSTOMER = UUID("01930000-0000-7000-8004-000000000001")
+_OTHER_CUSTOMER = UUID("01930000-0000-7000-8004-000000000002")
+_CONVERSATION = UUID("01930000-0000-7000-8004-000000000003")
+_AGENT = Address.agent(UUID("01930000-0000-7000-8004-000000000004"))
+_HELPER_AGENT = Address.agent(UUID("01930000-0000-7000-8004-000000000005"))
+_ALICE = Address.user(UUID("01930000-0000-7000-8004-000000000006"))
+_BOB = Address.user(UUID("01930000-0000-7000-8004-000000000007"))
+_CAROL = Address.user(UUID("01930000-0000-7000-8004-000000000008"))
+_GROUP = UUID("01930000-0000-7000-8004-000000000009")
 _TIDIERS = Address.right("request.close", "reviews")
 
 

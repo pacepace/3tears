@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
@@ -81,9 +82,25 @@ _PROJECTIONS = TableSchema(
 #: a table that stamps nothing, with a BIGINT NOT NULL column named epoch: the catalog cannot tell it from a stamped one
 _SCOPE_EPOCHS = scope_epochs_schema()
 
-#: stamps of now, as a transaction's clock draws them: a commit whose lowest stamp is older than W is refused
-_LOW = (wall_clock_ms() << 15) + 7
-_HIGH = _LOW + 92
+
+@dataclass(frozen=True)
+class _Stamps:
+    """two stamps of now, as a transaction's clock draws them (a commit whose lowest stamp is older than W is refused):
+    ``low`` and ``high``, 92 apart."""
+
+    low: int
+    high: int
+
+
+@pytest.fixture
+def stamps() -> _Stamps:
+    """stamps of the test's now, read when the test starts rather than at import, so they share the test's clock.
+
+    :return: the two stamps
+    :rtype: _Stamps
+    """
+    low = (wall_clock_ms() << 15) + 7
+    return _Stamps(low=low, high=low + 92)
 
 
 class _Broker:
@@ -145,52 +162,57 @@ _COMMIT = {"success": True}
 # -- the transaction's doors: execute, copy, the Arrow write door, delete_prefixes ------------------------------------
 
 
-async def test_a_stamped_tables_upsert_names_its_stamp_on_tx_execute() -> None:
+async def test_a_stamped_tables_upsert_names_its_stamp_on_tx_execute(stamps: _Stamps) -> None:
     broker = _Broker(_BEGIN, _DONE, _COMMIT)
     proxy = broker.proxy()
     async with proxy.transaction() as conn:
-        await _store(proxy).upsert("runs", {"run_id": "r1", "state": "NC", EPOCH_COLUMN: _LOW}, conn=conn)
+        await _store(proxy).upsert("runs", {"run_id": "r1", "state": "NC", EPOCH_COLUMN: stamps.low}, conn=conn)
     [body] = broker.bodies("l3.tx.execute")
-    assert _stamp(body) == (True, _LOW)
+    assert _stamp(body) == (True, stamps.low)
 
 
-async def test_a_bulk_upsert_names_its_rows_lowest_stamp_on_every_statement() -> None:
+async def test_a_bulk_upsert_names_its_rows_lowest_stamp_on_every_statement(stamps: _Stamps) -> None:
     broker = _Broker(_BEGIN, _DONE, _DONE, _COMMIT)
     proxy = broker.proxy()
-    rows = [{"run_id": f"r{i}", "state": "NC", EPOCH_COLUMN: epoch} for i, epoch in enumerate((_HIGH, _LOW, _HIGH))]
+    rows = [
+        {"run_id": f"r{i}", "state": "NC", EPOCH_COLUMN: epoch}
+        for i, epoch in enumerate((stamps.high, stamps.low, stamps.high))
+    ]
     async with proxy.transaction() as conn:
         await _store(proxy).upsert_many("runs", rows, max_rows=2, max_bytes=1 << 20, conn=conn)
     bodies = broker.bodies("l3.tx.execute")
     assert len(bodies) == 2
-    assert {_stamp(body) for body in bodies} == {(True, _LOW)}
+    assert {_stamp(body) for body in bodies} == {(True, stamps.low)}
 
 
-async def test_a_copy_names_its_rows_lowest_stamp_on_tx_copy() -> None:
+async def test_a_copy_names_its_rows_lowest_stamp_on_tx_copy(stamps: _Stamps) -> None:
     broker = _Broker(_BEGIN, _DONE, _DONE, _COMMIT)
     proxy = broker.proxy()
     rows = [
         {"join_state_code": "NC", "run_id": 1, "geo_id": g, "value": 1, EPOCH_COLUMN: e}
-        for g, e in (("a", _HIGH), ("b", _LOW))
+        for g, e in (("a", stamps.high), ("b", stamps.low))
     ]
     async with proxy.acquire() as conn, CallerTransaction(conn):
         await _store(proxy).copy_many("projections", rows, max_rows=10, max_bytes=1 << 20, conn=conn, append=True)
     [body] = broker.bodies("l3.tx.copy")
-    assert _stamp(body) == (True, _LOW)
+    assert _stamp(body) == (True, stamps.low)
     [touch] = _touches(broker)
-    assert touch["params"] == [_HIGH, ["NC"]]
+    assert touch["params"] == [stamps.high, ["NC"]]
 
 
-async def test_an_arrow_write_names_its_rows_lowest_stamp_through_the_door() -> None:
+async def test_an_arrow_write_names_its_rows_lowest_stamp_through_the_door(stamps: _Stamps) -> None:
     broker = _Broker(_BEGIN_ARROW, _DONE, _COMMIT)
     proxy = broker.proxy()
     store = _store(proxy)
-    rows = pa.table({"run_id": ["r1", "r2"], "state": ["NC", "PA"], EPOCH_COLUMN: pa.array([_HIGH, _LOW], pa.int64())})
+    rows = pa.table(
+        {"run_id": ["r1", "r2"], "state": ["NC", "PA"], EPOCH_COLUMN: pa.array([stamps.high, stamps.low], pa.int64())}
+    )
     async with proxy.transaction() as conn:
         plan = store.arrow_write_plan("runs", rows.column_names, rows.schema.types, kind="upsert", conn=conn)
         assert plan is not None
         await store.write_arrow("runs", rows, plan, conn=conn)
     [body] = broker.bodies("l3.tx.copy")
-    assert _stamp(body) == (True, _LOW)
+    assert _stamp(body) == (True, stamps.low)
 
 
 async def test_scope_epochs_through_the_door_says_it_stamps_nothing() -> None:
@@ -221,26 +243,28 @@ async def test_scope_epochs_through_the_door_says_it_stamps_nothing() -> None:
     assert _stamp(body) == (False, None)
 
 
-async def test_a_gone_marker_names_the_deletes_stamp() -> None:
+async def test_a_gone_marker_names_the_deletes_stamp(stamps: _Stamps) -> None:
     broker = _Broker(_BEGIN, _DONE, _DONE, _COMMIT)
     proxy = broker.proxy()
     async with proxy.acquire() as conn, CallerTransaction(conn):
-        await _store(proxy).mark_gone("projections", [("NC", 1, "a")], epoch=_LOW, scope=None, max_rows=10, conn=conn)
+        await _store(proxy).mark_gone(
+            "projections", [("NC", 1, "a")], epoch=stamps.low, scope=None, max_rows=10, conn=conn
+        )
     [body] = _writes(broker, "l3.tx.execute")
-    assert _stamp(body) == (True, _LOW)
+    assert _stamp(body) == (True, stamps.low)
     [touch] = _touches(broker)
-    assert touch["params"] == [_LOW, ["NC"]]
+    assert touch["params"] == [stamps.low, ["NC"]]
 
 
-async def test_a_run_marker_names_the_deletes_stamp_on_delete_prefixes() -> None:
+async def test_a_run_marker_names_the_deletes_stamp_on_delete_prefixes(stamps: _Stamps) -> None:
     broker = _Broker(_BEGIN, _DONE, _DONE, _COMMIT)
     proxy = broker.proxy()
     async with proxy.acquire() as conn, CallerTransaction(conn):
-        await _store(proxy).delete_prefixes("projections", [{"join_state_code": "NC"}], conn=conn, epoch=_LOW)
+        await _store(proxy).delete_prefixes("projections", [{"join_state_code": "NC"}], conn=conn, epoch=stamps.low)
     [body] = broker.bodies("l3.tx.delete_prefixes")
-    assert _stamp(body) == (True, _LOW)
+    assert _stamp(body) == (True, stamps.low)
     [touch] = _touches(broker)
-    assert touch["params"] == [_LOW, ["NC"]]
+    assert touch["params"] == [stamps.low, ["NC"]]
 
 
 async def test_a_prefix_delete_of_a_stamped_table_is_refused_before_anything_is_sent() -> None:
@@ -267,19 +291,19 @@ async def test_every_other_transaction_statement_says_it_stamps_nothing() -> Non
 # -- the doors the broker commits itself: l3.query, l3.batch, l3.load_files -------------------------------------------
 
 
-async def test_a_load_names_its_stamp_on_load_files() -> None:
+async def test_a_load_names_its_stamp_on_load_files(stamps: _Stamps) -> None:
     broker = _Broker({"success": True, "row_count": 3, "files": [{"index": 0, "rows_loaded": 3}]})
     proxy = broker.proxy()
     await _store(proxy).load_files(
         "projections",
         [LoadFile(url="https://bucket.s3.amazonaws.com/x.parquet?sig=a", rows=3)],
         columns=["run_id", "geo_id", "value"],
-        constants={"join_state_code": "NC", EPOCH_COLUMN: _LOW},
+        constants={"join_state_code": "NC", EPOCH_COLUMN: stamps.low},
         rows_per_transaction=1000,
         timeout_ms=1000,
     )
     [body] = broker.bodies("l3.load_files")
-    assert _stamp(body) == (True, _LOW)
+    assert _stamp(body) == (True, stamps.low)
 
 
 async def test_a_load_through_the_broker_names_its_stamp_as_a_constant() -> None:
@@ -296,18 +320,18 @@ async def test_a_load_through_the_broker_names_its_stamp_as_a_constant() -> None
     assert broker.sent == []
 
 
-async def test_a_query_and_a_batch_say_what_their_block_names() -> None:
+async def test_a_query_and_a_batch_say_what_their_block_names(stamps: _Stamps) -> None:
     broker = _Broker(_DONE, {"success": True, "results": [{"success": True}]}, _DONE, {"success": True, "rows": []})
     proxy = broker.proxy()
-    with stamping_write(_LOW):
+    with stamping_write(stamps.low):
         await proxy.execute("UPDATE runs SET state = $1", "NC")
         await proxy.execute_batch([{"query": "DELETE FROM runs", "params": []}])
     await proxy.execute("UPDATE runs SET state = $1", "NC")
     await proxy.fetch("SELECT run_id FROM runs")
     queries = broker.bodies("l3.query")
-    assert [_stamp(body) for body in queries] == [(True, _LOW), (False, None), (False, None)]
+    assert [_stamp(body) for body in queries] == [(True, stamps.low), (False, None), (False, None)]
     [batch] = broker.bodies("l3.batch")
-    assert _stamp(batch) == (True, _LOW)
+    assert _stamp(batch) == (True, stamps.low)
 
 
 # -- the writes made outside the store: a keyed update, a declared table's own statements ----------------------------
@@ -387,10 +411,10 @@ async def test_a_declared_tables_write_row_names_its_stamp_on_the_wire() -> None
 # -- the measure and the helper --------------------------------------------------------------------------------------
 
 
-async def test_a_stamped_copy_is_sized_at_exactly_its_whole_request_stamp_and_all() -> None:
+async def test_a_stamped_copy_is_sized_at_exactly_its_whole_request_stamp_and_all(stamps: _Stamps) -> None:
     # a bulk write's batches are measured inside its stamp: bounded at one copy's request, stamp fields and all, the
     # rows go in one; a byte under, they do not
-    rows = [{"run_id": f"r{i:04d}", "state": "NC", EPOCH_COLUMN: _LOW + i} for i in range(30)]
+    rows = [{"run_id": f"r{i:04d}", "state": "NC", EPOCH_COLUMN: stamps.low + i} for i in range(30)]
 
     async def requests(max_bytes: int) -> _Broker:
         broker = _Broker(_BEGIN, *([_DONE] * 3), _COMMIT)
@@ -401,19 +425,19 @@ async def test_a_stamped_copy_is_sized_at_exactly_its_whole_request_stamp_and_al
 
     whole = await requests(10**9)
     [body] = whole.bodies("l3.tx.copy")
-    assert _stamp(body) == (True, _LOW)
+    assert _stamp(body) == (True, stamps.low)
     [size] = [len(raw) for subject, raw in whole.raw if subject.endswith("l3.tx.copy")]
     assert len((await requests(size)).bodies("l3.tx.copy")) == 1
     assert len((await requests(size - 1)).bodies("l3.tx.copy")) == 2
 
 
-def test_a_stamp_is_a_positive_bigint() -> None:
+def test_a_stamp_is_a_positive_bigint(stamps: _Stamps) -> None:
     for bad in (0, -1, 1 << 63):
         with pytest.raises(ValueError, match="positive BIGINT"), stamping_write(bad):
             pass
     assert stamp_fields() == {STAMPS_EPOCH_FIELD: False}
-    with stamping_write(_LOW):
-        assert stamp_fields() == {STAMPS_EPOCH_FIELD: True, STAMP_S_MIN_FIELD: _LOW}
+    with stamping_write(stamps.low):
+        assert stamp_fields() == {STAMPS_EPOCH_FIELD: True, STAMP_S_MIN_FIELD: stamps.low}
         with stamping_write(None):
             assert stamp_fields() == {STAMPS_EPOCH_FIELD: False}
 
@@ -421,25 +445,29 @@ def test_a_stamp_is_a_positive_bigint() -> None:
 # -- quiet-time cleanup's deletes say so, with their floor ------------------------------------------------------------
 
 
-def test_a_cleanup_delete_names_its_floor_beside_its_stamp() -> None:
+def test_a_cleanup_delete_names_its_floor_beside_its_stamp(stamps: _Stamps) -> None:
     """Flips if a request inside cleanup_deleting does not say it is cleanup's with the floor, if one outside it does,
     or if a floor no row epoch can be is taken."""
     for bad in (0, -1, 1 << 63):
         with pytest.raises(ValueError, match="positive BIGINT"), cleanup_deleting(bad):
             pass
-    with cleanup_deleting(_HIGH):
-        assert stamp_fields() == {STAMPS_EPOCH_FIELD: False, CLEANUP_DELETE_FIELD: True, CLEANUP_FLOOR_FIELD: _HIGH}
-        with stamping_write(_LOW):
+    with cleanup_deleting(stamps.high):
+        assert stamp_fields() == {
+            STAMPS_EPOCH_FIELD: False,
+            CLEANUP_DELETE_FIELD: True,
+            CLEANUP_FLOOR_FIELD: stamps.high,
+        }
+        with stamping_write(stamps.low):
             assert stamp_fields() == {
                 STAMPS_EPOCH_FIELD: True,
-                STAMP_S_MIN_FIELD: _LOW,
+                STAMP_S_MIN_FIELD: stamps.low,
                 CLEANUP_DELETE_FIELD: True,
-                CLEANUP_FLOOR_FIELD: _HIGH,
+                CLEANUP_FLOOR_FIELD: stamps.high,
             }
     assert stamp_fields() == {STAMPS_EPOCH_FIELD: False}
 
 
-async def test_a_cleanup_delete_on_l3_query_carries_the_marker_and_floor() -> None:
+async def test_a_cleanup_delete_on_l3_query_carries_the_marker_and_floor(stamps: _Stamps) -> None:
     """Flips if l3.query (execute and fetch, the doors cleanup's point and prefix deletes take) sends a cleanup delete
     without its marker and floor, or marks a request sent outside the block."""
     broker = _Broker(
@@ -448,13 +476,13 @@ async def test_a_cleanup_delete_on_l3_query_carries_the_marker_and_floor() -> No
         {"success": True, "row_count": 0},
     )
     proxy = broker.proxy()
-    with cleanup_deleting(_HIGH):
-        await proxy.execute('DELETE FROM projections WHERE "epoch" < $1', _HIGH)
-        await proxy.fetch('DELETE FROM projections WHERE "epoch" < $1 RETURNING "epoch"', _HIGH)
+    with cleanup_deleting(stamps.high):
+        await proxy.execute('DELETE FROM projections WHERE "epoch" < $1', stamps.high)
+        await proxy.fetch('DELETE FROM projections WHERE "epoch" < $1 RETURNING "epoch"', stamps.high)
     await proxy.execute("DELETE FROM runs WHERE run_id = $1", "r1")
     marked, fetched, plain = broker.bodies("l3.query")
     for body in (marked, fetched):
-        assert (body[CLEANUP_DELETE_FIELD], body[CLEANUP_FLOOR_FIELD]) == (True, _HIGH), body
+        assert (body[CLEANUP_DELETE_FIELD], body[CLEANUP_FLOOR_FIELD]) == (True, stamps.high), body
     assert CLEANUP_DELETE_FIELD not in plain and CLEANUP_FLOOR_FIELD not in plain
 
 
@@ -464,12 +492,12 @@ _CLEANUP_DELETE = 'DELETE FROM projections WHERE "epoch" < $1'
 _OTHER_WRITE = "UPDATE runs SET state = $1 WHERE run_id = 'r1'"
 
 
-async def _cleanup_delete(conn: Any, *, fetch: bool) -> None:
-    with cleanup_deleting(_HIGH):
+async def _cleanup_delete(conn: Any, *, fetch: bool, high: int) -> None:
+    with cleanup_deleting(high):
         if fetch:
-            await conn.fetch(f'{_CLEANUP_DELETE} RETURNING "epoch"', _HIGH)
+            await conn.fetch(f'{_CLEANUP_DELETE} RETURNING "epoch"', high)
         else:
-            await conn.execute(_CLEANUP_DELETE, _HIGH)
+            await conn.execute(_CLEANUP_DELETE, high)
 
 
 @pytest.mark.parametrize(
@@ -478,7 +506,7 @@ async def _cleanup_delete(conn: Any, *, fetch: bool) -> None:
     ids=["write-after-cleanup", "cleanup-after-write", "cleanup-fetch-after-write"],
 )
 async def test_a_transaction_mixing_a_cleanup_delete_and_another_write_is_refused_before_it_is_sent(
-    cleanup_first: bool, fetch: bool
+    cleanup_first: bool, fetch: bool, stamps: _Stamps
 ) -> None:
     """Flips if a CallerTransaction sends quiet-time cleanup's delete beside any other write: its commit's records
     would name cleanup's floor, and every copy skips them reading nothing (``catch_up_generation``), the other write
@@ -488,11 +516,11 @@ async def test_a_transaction_mixing_a_cleanup_delete_and_another_write_is_refuse
     with pytest.raises(CleanupMixedWriteError, match="makes no other write"):
         async with proxy.acquire() as conn, CallerTransaction(conn):
             if cleanup_first:
-                await _cleanup_delete(conn, fetch=fetch)
+                await _cleanup_delete(conn, fetch=fetch, high=stamps.high)
                 await conn.execute(_OTHER_WRITE, "PA")
             else:
                 await conn.execute(_OTHER_WRITE, "PA")
-                await _cleanup_delete(conn, fetch=fetch)
+                await _cleanup_delete(conn, fetch=fetch, high=stamps.high)
     sent = [body for _, body in broker.sent if "query" in body]
     assert len(sent) == 1, "the refused request was never sent"
     assert bool(sent[0].get(CLEANUP_DELETE_FIELD)) is cleanup_first
@@ -500,7 +528,7 @@ async def test_a_transaction_mixing_a_cleanup_delete_and_another_write_is_refuse
     assert len(broker.bodies("l3.tx.rollback")) == 1
 
 
-async def test_a_collection_write_beside_a_cleanup_delete_is_refused_as_it_joins() -> None:
+async def test_a_collection_write_beside_a_cleanup_delete_is_refused_as_it_joins(stamps: _Stamps) -> None:
     """Flips if a collection write joining the transaction (its enrollment, the rule's door on a connection the L3 rail
     does not carry) is let in inside cleanup_deleting after another write."""
     broker = _Broker(_BEGIN, _DONE, _COMMIT)
@@ -508,18 +536,18 @@ async def test_a_collection_write_beside_a_cleanup_delete_is_refused_as_it_joins
     with pytest.raises(CleanupMixedWriteError):
         async with proxy.acquire() as conn, CallerTransaction(conn) as transaction:
             await conn.execute(_OTHER_WRITE, "PA")
-            with cleanup_deleting(_HIGH):
+            with cleanup_deleting(stamps.high):
                 transaction.enroll(cast(Any, None), "r1")
     assert broker.bodies("l3.tx.commit") == []
 
 
-async def test_a_transaction_of_only_cleanup_deletes_and_reads_commits() -> None:
+async def test_a_transaction_of_only_cleanup_deletes_and_reads_commits(stamps: _Stamps) -> None:
     """Flips if the rule refuses what cleanup's own transaction is: its deletes, and reads beside them."""
     broker = _Broker(_BEGIN, _DONE, _DONE, {"success": True, "rows": [], "row_count": 0}, _COMMIT)
     proxy = broker.proxy()
     async with proxy.acquire() as conn, CallerTransaction(conn):
-        await _cleanup_delete(conn, fetch=False)
-        await _cleanup_delete(conn, fetch=False)
+        await _cleanup_delete(conn, fetch=False, high=stamps.high)
+        await _cleanup_delete(conn, fetch=False, high=stamps.high)
         await conn.fetch("SELECT run_id FROM runs WHERE run_id = $1", "r1")
     assert len(broker.bodies("l3.tx.commit")) == 1
 
@@ -530,23 +558,23 @@ _MARKED_INSERT = "INSERT INTO runs (run_id, state) VALUES ($1, 'NC')"
 _MARKED_UPDATE = "UPDATE runs SET state = 'NC' WHERE run_id = $1"
 
 
-async def _marked_on_door(door: str, query: str) -> _Broker:
+async def _marked_on_door(door: str, query: str, stamps: _Stamps) -> _Broker:
     """one request marked cleanup's sent on ``door`` (a statement for the statement doors); the broker, its bodies
     kept. A tx door's request runs in a CallerTransaction, committed or rolled back as its body ends."""
     broker = _Broker(_BEGIN, _DONE, _DONE, {"success": True, "rows": [], "row_count": 0}, _COMMIT)
     proxy = broker.proxy()
     if door == "l3.query":
         broker.replies = [{"success": True, "row_count": 1}]
-        with cleanup_deleting(_HIGH):
+        with cleanup_deleting(stamps.high):
             await proxy.execute(query, "r1")
         return broker
     if door == "l3.batch":
         broker.replies = [{"success": True, "results": [{"success": True, "row_count": 1}]}]
-        with cleanup_deleting(_HIGH):
+        with cleanup_deleting(stamps.high):
             await proxy.execute_batch([{"query": query, "params": ["r1"]}])
         return broker
     async with proxy.acquire() as conn, CallerTransaction(conn):
-        with cleanup_deleting(_HIGH):
+        with cleanup_deleting(stamps.high):
             if door == "l3.tx.execute":
                 await conn.execute(query, "r1")
             elif door == "l3.tx.fetch":
@@ -554,7 +582,7 @@ async def _marked_on_door(door: str, query: str) -> _Broker:
             elif door == "l3.tx.copy":
                 await conn.copy_records_to_table("runs", records=[("r1", "NC")], columns=("run_id", "state"))
             else:
-                await conn.delete_prefixes("projections", [{"join_state_code": "NC"}], epoch=_LOW, scope="state")
+                await conn.delete_prefixes("projections", [{"join_state_code": "NC"}], epoch=stamps.low, scope="state")
     return broker
 
 
@@ -583,25 +611,27 @@ async def _marked_on_door(door: str, query: str) -> _Broker:
         "tx-run-markers",
     ],
 )
-async def test_a_request_marked_cleanups_that_is_no_delete_is_refused_before_it_is_sent(door: str, query: str) -> None:
+async def test_a_request_marked_cleanups_that_is_no_delete_is_refused_before_it_is_sent(
+    door: str, query: str, stamps: _Stamps
+) -> None:
     """Flips if a request marked quiet-time cleanup's that writes by anything but a delete (an insert, an update, a
     copy's rows, a versioned table's run markers) is sent, on any door: its commit's records would name cleanup's floor,
     and every copy skips them reading nothing."""
     with pytest.raises(ValueError, match="only deletes"):  # the refusal's class is the module's own
-        await _marked_on_door(door, query)
+        await _marked_on_door(door, query, stamps)
 
 
 @pytest.mark.parametrize("door", ["l3.query", "l3.batch", "l3.tx.execute", "l3.tx.fetch", "l3.tx.delete_prefixes"])
-async def test_a_marked_delete_is_still_sent_on_every_door(door: str) -> None:
+async def test_a_marked_delete_is_still_sent_on_every_door(door: str, stamps: _Stamps) -> None:
     """Flips if the rule refuses what cleanup sends: its deletes, on each door, marked with the floor."""
     query = 'DELETE FROM runs WHERE run_id = $1 AND "epoch" < 7'
     if door == "l3.tx.delete_prefixes":
         broker = _Broker(_BEGIN, _DONE, _COMMIT)
         proxy = broker.proxy()
         async with proxy.acquire() as conn, CallerTransaction(conn):
-            with cleanup_deleting(_HIGH):
+            with cleanup_deleting(stamps.high):
                 await conn.delete_prefixes("runs", [{"run_id": "r1"}])
     else:
-        broker = await _marked_on_door(door, query)
+        broker = await _marked_on_door(door, query, stamps)
     marked = [body for _, body in broker.sent if body.get(CLEANUP_DELETE_FIELD) is True]
-    assert len(marked) == 1 and marked[0][CLEANUP_FLOOR_FIELD] == _HIGH, broker.sent
+    assert len(marked) == 1 and marked[0][CLEANUP_FLOOR_FIELD] == stamps.high, broker.sent

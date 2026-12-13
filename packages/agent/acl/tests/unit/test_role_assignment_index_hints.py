@@ -68,7 +68,7 @@ def _assignments(reader: _Yugabyte) -> Any:
 @pytest.mark.parametrize(
     ("scope_type", "scope_id", "index"),
     [
-        ("namespace", uuid7(), "uq_role_assignments_namespace_grant"),
+        ("namespace", UUID("01930000-0000-7000-8001-000000000001"), "uq_role_assignments_namespace_grant"),
         ("all", None, "uq_role_assignments_all_grant"),
     ],
 )
@@ -90,7 +90,7 @@ async def test_an_ensure_reads_the_grant_by_its_natural_key_index(
 @pytest.mark.parametrize(
     ("scope_type", "scope_id", "index"),
     [
-        ("namespace", uuid7(), "uq_role_assignments_namespace_grant"),
+        ("namespace", UUID("01930000-0000-7000-8001-000000000002"), "uq_role_assignments_namespace_grant"),
         ("all", None, "uq_role_assignments_all_grant"),
     ],
 )
@@ -107,7 +107,7 @@ async def test_the_winner_read_takes_the_natural_key_index(scope_type: str, scop
 @pytest.mark.parametrize(
     ("scope_type", "scope_id", "index"),
     [
-        ("namespace", uuid7(), "uq_role_assignments_namespace_grant"),
+        ("namespace", UUID("01930000-0000-7000-8001-000000000003"), "uq_role_assignments_namespace_grant"),
         ("all", None, "uq_role_assignments_all_grant"),
     ],
 )
@@ -128,7 +128,9 @@ def test_a_revived_grant_is_found_by_its_natural_key_index(scope_type: str, scop
         assert served is not None and served.name == index, (live, served)
 
 
-@pytest.mark.parametrize(("scope_type", "scope_id"), [("namespace", uuid7()), ("all", None)])
+@pytest.mark.parametrize(
+    ("scope_type", "scope_id"), [("namespace", UUID("01930000-0000-7000-8001-000000000004")), ("all", None)]
+)
 async def test_a_revoke_reads_the_group_s_grants_of_the_scope(scope_type: str, scope_id: UUID | None) -> None:
     """Flips if a revoke's read of a group's grants on one scope (no role named) is not hinted to
     idx_role_assignments_group_scope, which binds both its leading columns."""

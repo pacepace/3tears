@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 from unittest.mock import AsyncMock
-from uuid import uuid7
+from uuid import UUID, uuid7
 
 import pytest
 from threetears.agent.acl import RoleAssignmentCollection
@@ -58,16 +58,22 @@ def test_a_namespace_grant_without_its_customer_is_refused() -> None:
         _created({"scope_type": "namespace", "scope_namespace_id": uuid7()})
 
 
+# Fixed ids, not drawn: a parametrize list is built at import, where a clock read or a random draw counts against every
+# later test in the process. Two customers, so the scope's customer and the written one differ.
+_CUSTOMER = UUID("01930000-0000-7000-8000-0000000000c1")
+_OTHER_CUSTOMER = UUID("01930000-0000-7000-8000-0000000000c2")
+
+
 @pytest.mark.parametrize(
     "data",
     [
-        {"scope_type": "all", "customer_id": uuid7()},
-        {"scope_type": "subtree", "scope_namespace_name": "tools.web", "customer_id": uuid7()},
+        {"scope_type": "all", "customer_id": _CUSTOMER},
+        {"scope_type": "subtree", "scope_namespace_name": "tools.web", "customer_id": _CUSTOMER},
         {
             "scope_type": "type_customer",
             "scope_namespace_type": "agent",
-            "scope_customer_id": uuid7(),
-            "customer_id": uuid7(),
+            "scope_customer_id": _OTHER_CUSTOMER,
+            "customer_id": _CUSTOMER,
         },
     ],
 )
