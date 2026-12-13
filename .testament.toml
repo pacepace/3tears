@@ -79,6 +79,16 @@ default_for_paths = true
 [suites.default.pin]
 clock = "2026-12-01T00:00:00Z"
 entropy = true
+# Functions that compare the wall clock with one outside Python, whose reads stay live (and count as causes):
+# - the git store's idle checks: a folder's last commit is stamped by the git child, a hand edit's time is the file's
+#   mtime, both on the real clock (a pinned now made every saved edit look newer than its idle window);
+# - search's test certificate authority: OpenSSL checks the certificates' validity on the real clock (pinned dates
+#   made them expired, and a name-mismatch test passed for the wrong reason).
+live_sites = [
+    "packages/core/src/threetears/core/backends/git/repo.py:GitRepo._commit_intent_local",
+    "packages/core/src/threetears/core/backends/git/repo.py:GitRepo._sweep",
+    "packages/search/tests/test_standalone.py:_issue_certificate",
+]
 
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
