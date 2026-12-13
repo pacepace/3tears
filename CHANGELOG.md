@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: one re-grade of a result applies at a time, in any process (#1475)
+
+**Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's
+trace and result writes. The result then carried the first's tallies and the trace the second's grades, and the
+first's grade was dropped. The `result_regrade_claims` job key stopped two jobs only inside one process, and
+`regrade(apply=True)` or `rejudge_result` called directly took no guard at all.
+
+**Changed:** `rejudge_result` now takes the result's re-grade guard before its first read and releases it when it
+returns or raises, so every path that applies a claims re-judge or re-grade takes it: `regrade(apply=True)`, the
+`result_regrade_claims` job and a host's direct call. The guard is a stored document (`eval_regrade_guard`, core minor
+15.30; `EvalRegradeGuard`, provisional in `threetears.evals.schema`) on the job lease's numbers. It is renewed while
+the re-grade runs, and a holder that crashed frees it within one lease (`DEFAULT_JOB_LEASE_S`). A holder whose guard
+lapsed and was taken over writes nothing more.
+
+**Hosts:** a re-grade of a result that another re-grade is applying to now raises `ConflictError`, naming the guard and
+since when it is held, before anything is read, called or written. Wait for that re-grade to end, polling it with
+`job_poll` if it is a `result_regrade_claims` job, then re-grade again if a criterion is still lost. A build before
+this one does not honour the guard, so deploy every process that re-grades a store together.
+
 ### evals: a criterion a re-grade lost is reported as lost, not as redefined (#1479)
 
 **Changed:** under `claims_definition="current"`, a re-grade report (`Regrade`, and the `result_regrade` action's

@@ -168,6 +168,10 @@ _NAME_CHARS: Final = 80
 #: The engine's document types no link from a campaign reaches, each with why.
 _NOT_REACHABLE: Final[Mapping[str, str]] = {
     "eval_action_job": "an action job names no campaign and no run, so no link reaches it",
+    "eval_regrade_guard": (
+        "a re-grade guard says which re-grade is applying to a result now, in its own store's time; it records no "
+        "evidence and means nothing in another store, so no link is followed to it"
+    ),
     "rubric_dim_tombstone": (
         "a dim tombstone carries the deleted dim's key and id; a judge config (or its tombstone) names its dim by NAME,"
         " which neither is, so no link reaches it"
