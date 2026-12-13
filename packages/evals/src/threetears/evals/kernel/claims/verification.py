@@ -226,7 +226,7 @@ from typing import Any, Final, Literal
 from pydantic import Field, ValidationError
 
 from threetears.evals.kernel.authored import strict_response_format
-from threetears.evals.kernel.capped_completion import call_ceiling
+from threetears.evals.kernel.capped_completion import call_ceiling, character_token_bound, text_token_bound
 from threetears.evals.kernel.claims.call_sink import ClaimCallSink
 from threetears.evals.kernel.claims.extraction import ExtractedClaim, claim_call, echo_chars, filler
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
@@ -1145,33 +1145,14 @@ def select_spans(
     return tuple(selected)
 
 
-def _bound_bytes(text: str) -> int:
-    """The most bytes ``text`` takes in a prompt's token bound: its UTF-8 bytes as written or after NFKC
-    normalisation, whichever is more, as :func:`~threetears.evals.kernel.capped_completion.prompt_token_bound` counts
-    a prompt."""
-    return max(
-        len(text.encode("utf-8", errors="surrogatepass")),
-        len(unicodedata.normalize("NFKC", text).encode("utf-8", errors="surrogatepass")),
-    )
-
-
 def _char_widths(text: str) -> Counter[int]:
-    """How many of ``text``'s characters take each width: a character's UTF-8 bytes as written or decomposed
-    (NFKD), whichever is more.
-
-    The sum of the widths of any of the text's characters is at or above both the bytes those characters take and
-    the bytes their NFKC normal form takes, since NFKC decomposes each character on its own and composition never
-    lengthens. So the widest characters a step can read bound what it sends, both ways a prompt's tokens are bounded.
-    """
+    """How many of ``text``'s characters take each width (:func:`character_token_bound`), so the widest characters a
+    step can read bound what it sends, both ways a prompt's tokens are bounded."""
     if text.isascii():
         return Counter({1: len(text)})
     widths: Counter[int] = Counter()
     for character, times in Counter(text).items():
-        width = max(
-            len(character.encode("utf-8", errors="surrogatepass")),
-            len(unicodedata.normalize("NFKD", character).encode("utf-8", errors="surrogatepass")),
-        )
-        widths[width] += times
+        widths[character_token_bound(character)] += times
     return widths
 
 
@@ -1570,9 +1551,9 @@ class ClaimVerifier:
                 end=len(document.text),
                 text=numbered_text(f"S{_WIDEST_REF}", "", title=document.title),
             )
-            headings.append(_bound_bytes(one) + 2)
+            headings.append(text_token_bound(one) + 2)
             refs = ", ".join([f"S{_WIDEST_REF}"] * count)
-            named[document.id] = _bound_bytes(_PRECEDENCE_DOCUMENT.format(title=title, refs=refs)) + 2
+            named[document.id] = text_token_bound(_PRECEDENCE_DOCUMENT.format(title=title, refs=refs)) + 2
         texts = [document.text for document in documents]
         # A passage is at least one tile, so no step shows more headings than the tiles it can take.
         heading = _tile_worth_bound(texts, budget, lambda place, _text, _start, _end: headings[place])

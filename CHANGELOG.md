@@ -8,12 +8,15 @@ packages (bumped in lock-step).
 
 ### evals: a run's cost cap states the hold it refused, and a claim criterion's hold is tighter (#1482)
 
-**Changed:** when a run's cost cap refuses a running cell's judging or a claim criterion because it has too little
-left, its cost-cap stop record (`BudgetStop`) now stores the first hold it refused: `refused_hold` (the refused
-phase's price ceiling, in dollars), `left_for_hold` (what the cap had left for it) and `refused_criterion` (the claim
-criterion, or `None` for a cell's rubric dims). Core minor 15.32; each field is left out while `None`, so a record
-stored before them is unchanged. The run's stop line, which `run_get` and a run's job status print, ends with them,
-and the run's log line at each refusal states the hold and what was left.
+**Changed:** when a run's cost cap refuses a running cell's judging or a claim criterion, its cost-cap stop record
+(`BudgetStop`) now stores the first hold it refused as `refusal`, a `HoldRefusal` (provisional, in
+`threetears.evals.schema`): its `phase` (`rubric_dims` or `claim_criterion`, with the `criterion`), its `cause`
+(`HoldRefusalCause`: `short`, the cap had too little left for a priced hold; `unpriced_phase`, the phase or a call or
+bill of it could not be priced and the run's spend reached the cap; `unpriced_running`, the running cells' spend
+could not be priced; `unpriced_result`, a recorded result's spend could not be priced), the `hold` it asked for
+wherever it was priced, and what the cap had `left` for it, for `short` alone. Core minor 15.32; absent when no hold
+was refused, so a record stored before it is unchanged. The run's stop line, which `run_get` and a run's job status
+print, ends with the refusal in its cause's words, and the run's log line at each refusal states the same.
 
 **Changed:** a claim criterion's price ceiling, the hold it asks the cap for, prices each verify call's evidence at
 the documents' own characters: the bytes of the widest characters the page budget lets the step read, as written or
@@ -24,8 +27,9 @@ characters NFKC widens, which four bytes a character fell short of. In the issue
 pages read 60,000 characters a step, the hold falls by 44 to 51%. A web check's windows and every call's output cap
 are priced as before.
 
-**Hosts:** nothing to change. To size a run's `max_cost_usd`, read `refused_hold` against `left_for_hold`: a cap that
-leaves the hold beside a cell's other spend admits the phase. A claim criterion's hold is still a true bound, so it
+**Hosts:** nothing to change. To size a run's `max_cost_usd` from a `short` refusal, read its `hold` against its
+`left`: a cap that leaves the hold beside a cell's other spend admits the phase. An unpriced cause is fixed by pricing
+what could not be priced, not by a larger cap. A claim criterion's hold is still a true bound, so it
 stays above what its grading bills.
 
 ### evals: a sweep takes the spend mode a launch takes (#1487)

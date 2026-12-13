@@ -966,6 +966,21 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.schema.HoldRefusal": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.schema.HoldRefusalCause": {
+      "kind": "literal",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.schema.HoldRefusalPhase": {
+      "kind": "literal",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.schema.IdentityState": {
       "kind": "literal",
       "signature": "",

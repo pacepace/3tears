@@ -696,6 +696,8 @@ def _closed_vocabularies() -> dict[str, frozenset[Any]]:
         "VariationAxis.generator": frozenset({"enum", "sample", "llm"}),
         "ConversationSpec.turn_scheduler": frozenset({"round_robin", "llm_decided"}),
         "BudgetStop.currency": frozenset({"cost_usd", "metered_calls"}),
+        "HoldRefusal.phase": values(models.HoldRefusalPhase),
+        "HoldRefusal.cause": values(models.HoldRefusalCause),
         "MembershipChange.change": frozenset({"joined", "left"}),
         "Aspect.undo": frozenset({"hard"}),
         "Aspect.undo_ignored": frozenset({"easy"}),

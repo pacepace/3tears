@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 from collections.abc import Callable, Sequence
@@ -61,6 +62,8 @@ from threetears.evals.kernel.result_condition import (
     trial_exclusion,
 )
 from threetears.evals.kernel.usage_capture import RoleUsageLedger, maybe_billed_usd
+from threetears.evals.ops import run_get
+from threetears.evals.run import runner as runner_module
 from threetears.evals.run.runner import DEFAULT_CELL_TIMEOUT_S
 from threetears.evals.run import (
     KindWiring,
@@ -87,6 +90,7 @@ from threetears.evals.schema.models import (
     ConversationStopCause,
     EvalTemplate,
     EvalTestCase,
+    HoldRefusal,
     JudgedArtifact,
     RubricDim,
 )
@@ -762,12 +766,16 @@ async def _judged_run_ended(
     return host, run, off_loop(host.storage.query_eval_results_by_run, run.id, run.scope_id), stopped
 
 
-async def test_judging_the_cap_has_no_room_for_is_set_aside_unasked_and_stops_the_run() -> None:
+async def test_judging_the_cap_has_no_room_for_is_set_aside_unasked_and_stops_the_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """The judge prices its one call at $1 an attempt, two attempts, under a $0.50 cap: nothing is asked, the cell is
-    excluded rather than scored, and the run stops on its cost cap saying the cell was not judged."""
+    excluded rather than scored, and the run stops on its cost cap saying the cell was not judged, and why: the hold
+    the rubric dims asked for and what the cap had left for it."""
     judge = _PricedJudge(cost_usd=0.0004, ceiling_usd=1.0)
 
-    (result,), stopped = await _judged_run(judge, cap_usd=0.5)
+    with caplog.at_level(logging.WARNING, logger=runner_module.__name__):
+        host, run, (result,), stopped = await _judged_run_kept(judge, cap_usd=0.5)
 
     assert judge.calls == [], "no judge call was paid for"
     assert result.rubric_scores == []
@@ -783,13 +791,121 @@ async def test_judging_the_cap_has_no_room_for_is_set_aside_unasked_and_stops_th
     assert stop.landed_final == pytest.approx(result.cost_usd)
     # The hold refused is the phase's ceiling, its one call at $1 for each of two attempts; nothing had landed and
     # nothing else held, so what the cap had left for it is the cap less the cell's own candidate spend.
-    assert (stop.refused_hold, stop.refused_criterion) == (2.0, None)
-    assert stop.left_for_hold == pytest.approx(0.5 - result.cost_usd)
+    assert stop.refusal is not None
+    assert (stop.refusal.phase, stop.refusal.criterion, stop.refusal.cause, stop.refusal.hold) == (
+        "rubric_dims",
+        None,
+        "short",
+        2.0,
+    )
+    assert stop.refusal.left == pytest.approx(0.5 - result.cost_usd)
+    assert "the cell's rubric dims asked the cap to hold $2.0000, the most it can cost, and the cap had $0." in (
+        _stopping_line(caplog)
+    )
     assert budget_stop_line(stopped.stops).endswith(
         "; 0 cells not started; 1 cell not judged, as the cap had too little left for their judging; the cap first "
-        "refused a cell's judging, which asked it to hold $2.00, the most it could cost, with $0.50 of the cap left "
-        "for it"
+        "refused a cell's rubric dims, which asked it to hold $2.00, the most it could cost, with $0.50 of the cap "
+        "left for it"
     )
+    assert "the cap first refused a cell's rubric dims, which asked it to hold $2.00" in _run_get_text(
+        host, run, stopped
+    )
+
+
+def _stopping_line(caplog: pytest.LogCaptureFixture) -> str:
+    (stopping,) = [record.getMessage() for record in caplog.records if "stopping" in record.getMessage()]
+    return stopping
+
+
+def _run_get_text(host: EvalHost, run: EvalRun, stopped: BudgetStoppedError | None) -> str:
+    """run_get's text for ``run`` once stored as its job manager stores a run its cap stopped (the run loop alone leaves
+    it running with no lease, which a read settles lost)."""
+    assert stopped is not None
+    stored = off_loop(host.storage.load_eval_run, run.id, run.scope_id)
+    assert stored is not None
+    written = {"status": "budget_stopped", "budget_stops": list(stopped.stops), "lost": None}
+    off_loop(host.storage.save_eval_run, stored.model_copy(update={**written, "cancellation_reason": None}))
+    return off_loop(run_get, host, run.id, run.scope_id).render()
+
+
+class _SecondDelayedClient(_QuarterDollarClient):
+    """The quarter-dollar client whose second extraction takes ``second_delay_s`` longer, so the cell started second
+    reaches its judging after the first is recorded."""
+
+    def __init__(self, *, second_delay_s: float) -> None:
+        super().__init__()
+        self.second_delay_s = second_delay_s
+
+    async def extract(self, request: ExtractionRequest) -> ExtractionResult:
+        if self.extracted == 1:
+            await asyncio.sleep(self.second_delay_s)
+        return await super().extract(request)
+
+
+@dataclass
+class _UnpricedFirstBillJudge(_PricedJudge):
+    """The priced judge whose first call's bill comes back with no price, so the cell it judges lands unpriced."""
+
+    async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> Any:
+        completion = await super().generate(system=system, user=user, response_format=response_format)
+        return replace(completion, cost_usd=None) if len(self.calls) == 1 else completion
+
+
+async def test_a_judging_refused_because_a_recorded_result_was_unpriced_states_no_figure_left(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two cells side by side under a roomy cap. The first is judged, and its judge's bill comes back unpriced, so its
+    result lands unpriced. The second reaches its judging after that, with most of the cap unspent: the cap refuses it
+    for the unpriced result, which refuses every hold, and the refusal states its hold and no figure left, never a
+    'left' larger than the hold it refused."""
+    judge = _UnpricedFirstBillJudge(cost_usd=0.0004, ceiling_usd=0.25)
+
+    with caplog.at_level(logging.WARNING, logger=runner_module.__name__):
+        host, run, results, stopped = await _judged_run_kept(
+            judge, cap_usd=5.0, k=2, width=2, client=_SecondDelayedClient(second_delay_s=0.3)
+        )
+
+    assert len(judge.calls) == 1, "the second cell's judging was refused"
+    assert sum(result.cost_usd is None for result in results) == 1
+    assert stopped is not None
+    (stop,) = stopped.stops
+    assert stop.refusal == HoldRefusal(phase="rubric_dims", cause="unpriced_result", hold=0.5)
+    assert (
+        "the cell's rubric dims asked the cap to hold $0.5000, and 1 recorded result(s) spent what could not be "
+        "priced, which refuses every hold"
+    ) in _stopping_line(caplog)
+    read = _run_get_text(host, run, stopped)
+    assert (
+        "the cap first refused a cell's rubric dims, which asked it to hold $0.50, after a recorded result spent what "
+        "could not be priced, which refuses every hold"
+    ) in read, read
+    assert "of the cap left for it" not in read
+
+
+async def test_the_record_keeps_the_first_refusal_and_each_later_one_is_logged_with_its_own_hold(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two cells side by side, each refused: the cell started second reaches its judging first, priced at $1 a call,
+    and the other after it, at $3. The cost-cap record keeps the first refusal; the second is logged on a line of its
+    own as another running cell's judging, with its own hold."""
+    judge = _PricedJudge(cost_usd=0.0004, ceiling_usd=None, ceilings_in_turn=(1.0, 3.0))
+
+    with caplog.at_level(logging.WARNING, logger=runner_module.__name__):
+        _host, _run, _results, stopped = await _judged_run_kept(
+            judge, cap_usd=0.75, k=2, width=2, client=_QuarterDollarClient(first_delay_s=0.1)
+        )
+
+    assert judge.calls == [] and judge.priced == 2
+    assert stopped is not None
+    (stop,) = stopped.stops
+    assert stop.cells_not_judged == 2
+    # The first refused: two attempts of its one call at $1, with the cap less its own $0.25 candidate left.
+    assert stop.refusal == HoldRefusal(phase="rubric_dims", cause="short", hold=2.0, left=0.5)
+    assert "the cell's rubric dims asked the cap to hold $2.0000" in _stopping_line(caplog)
+    (later,) = [
+        record.getMessage() for record in caplog.records if "another running cell's judging" in record.getMessage()
+    ]
+    assert "the cell's rubric dims asked the cap to hold $6.0000, the most it can cost" in later, later
 
 
 async def test_the_run_summary_names_a_case_the_cap_set_aside_as_not_judged_with_its_remedy() -> None:

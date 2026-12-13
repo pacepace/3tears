@@ -88,7 +88,7 @@ PINNED_CORE_SCHEMA_MINOR = 32
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under core 15.32: every core type's ``schema_minor`` default moved, and a run's cost-cap stop record
+    # states the first hold the cap refused (``BudgetStop.refusal``, a ``HoldRefusal`` with its cause),
     # states the first hold the cap refused (``BudgetStop.refused_hold``, ``left_for_hold``, ``refused_criterion``),
     # after 15.31 gave a sweep's launch arguments ``spend_mode``.
     "eval_action_job": "b82e0a0a1203f2c6e1d4c3d0706f9b4a47f7a0b1d1b96e955cf62df956be8b3f",
@@ -99,7 +99,7 @@ CORE_SHAPE_DIGESTS: dict[str, str] = {
     "eval_out_of_run_spend": "96737ce57a3e289df41e0553b1dc25978eafe7ede66bffeabf8fdbc68f7de4ba",
     "eval_regrade_guard": "acf85ab2f88cd97ff78251a82c83365f01814ab5abed62d4493b04c0110eec66",
     "eval_result": "8ede03c79c20bac122ef152ec170e08a6b69a8b9ea6d0fc0776ff0e38c0d4d40",
-    "eval_run": "3cf6f33bea7cb3809924f0ce8b5ff5588b6b9790e5e039d6e020bddafe53b0e2",
+    "eval_run": "3a9ef9e87757b020414eecdc3d0bb7a157b9b826c0938cbd4f11305d25a0b041",
     "eval_schedule_fire": "0955d0d989a855a956d0dbc83203b9503bb60062721b89d5056e20a6de41cfaa",
     "eval_second_judge_pass": "5b9154c8243468be8469bd157532c42543146113a51fdc804c77b9961cc44d51",
     "eval_sweep": "52a2a930603ebe2d38fa29554d1ca6a6d520c70e7ae3441423a927b87ed8f6f4",

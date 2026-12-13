@@ -184,15 +184,24 @@ run's summary prints one line written from the records, never from prose, for ex
 ceiling: 40 of 40 at the stop, 47 once 3 running cells finished (+7); 12 cells not started`, which ends `; 2 cells
 not judged, as the cap had too little left for their judging` when the cost cap set any aside; money reads as `$`.
 **The hold the cap refused is stated, so the cap can be sized from it.** When the cost cap stopped the run by
-refusing a running cell's judging or a claim criterion, its record also stores the first hold it refused:
-`refused_hold` (the refused phase's price ceiling, in dollars), `left_for_hold` (what the cap had left for it: the
-cap less what had landed, what the running cells had spent and what the admitted phases held, never below 0) and
-`refused_criterion` (the claim criterion, or `None` for a cell's rubric dims). The stop line ends with them, for
-example `; the cap first refused claim criterion research.claims, which asked it to hold $4.85, the most it could
-cost, with $4.82 of the cap left for it`, and the run's log line at the refusal states the same, each later refusal
-in the run on a line of its own. A cap that leaves `refused_hold` beside a cell's other spend admits that phase. A
-phase the judge could not price has no `refused_hold`, and its line says it could not be priced. A record stored
-before these fields reads them as `None`.
+refusing a running cell's judging or a claim criterion, its record also stores the first hold it refused,
+`refusal` (a `HoldRefusal`; absent when no hold was refused): its `phase` (`rubric_dims` or `claim_criterion`, with
+the `criterion`), its `cause`, the `hold` the phase asked for (its price ceiling, in dollars) wherever the phase was
+priced, and, for a cap that was short of it, what it had `left` for it (the cap less what had landed, what the
+running cells had spent and what the admitted phases held). The causes:
+
+| cause | what refused the hold | figures |
+|---|---|---|
+| `short` | the cap had too little left for a priced hold | `hold` and `left` |
+| `unpriced_phase` | the phase, or a call or bill of it, could not be priced, so it was sent a call at a time and refused once the run's spend reached the cap | `hold` where the phase had one |
+| `unpriced_running` | the running cells' spend could not be priced, so the cap could count nothing beside the hold | `hold` where priced |
+| `unpriced_result` | a recorded result's spend could not be priced, which refuses every hold | `hold` where priced |
+
+The stop line ends with the refusal in the cause's words, for example `; the cap first refused claim criterion
+research.claims, which asked it to hold $4.85, the most it could cost, with $4.82 of the cap left for it`, and the
+run's log line at the refusal states the same, each later refusal in the run on a line of its own. For `short`, a cap
+that leaves `hold` beside a cell's other spend admits that phase; for the unpriced causes, the cap cannot admit any
+hold until what could not be priced is priced. A record stored before the field has none.
 **A claim criterion's hold is the most its grading can cost**: every call of each step at every attempt and every
 repair item its budget allows, each at the call's output cap and its prompt's bound (one token a byte, at the
 highest rate its row lists). A verify call's evidence is bounded by the documents' own characters: the bytes of the

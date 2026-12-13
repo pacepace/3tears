@@ -184,6 +184,8 @@ the document, so extending one is a major. Each, and why:
 - ``VariationAxis.generator``, ``ConversationSpec.turn_scheduler`` — instructions an older build must carry out.
 - ``BudgetStop.currency`` — what a per-run ceiling counts; a stop in a currency an older build cannot name would be
   stated in a unit it cannot read, and its dollars and its calls are not one quantity.
+- ``HoldRefusal.phase``, ``HoldRefusal.cause`` — which judging the cost cap refused and why; a refusal of a cause an
+  older build cannot name would be stated with figures it reads by the wrong rule (a ``left`` only ``short`` gives).
 - ``Aspect.undo``, ``Aspect.undo_ignored`` — the bar the advice on a question switches at, and a lowering of it that
   was ignored; a value an older build cannot name would be read at a bar it does not know, so the promise it states
   would not be the one it keeps.
@@ -679,13 +681,16 @@ CORE_SCHEMA_VERSION: int = 15
 #:   reads a sweep carrying the field under its newer-minor tolerance, launches any arm it takes up as apparatus, and
 #:   writes the field back as it read it.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-#: - **v15.32** — a run's cost-cap stop record states the first hold the cap refused: ``BudgetStop.refused_hold``
-#:   (the price ceiling, in dollars, of a running cell's judging or of a claim criterion, which the cap had too little
-#:   left for), ``BudgetStop.left_for_hold`` (what the cap had left for it, never below 0) and
-#:   ``BudgetStop.refused_criterion`` (the claim criterion it was for; None for a cell's rubric dims). Each defaults to
-#:   None and is left out while None, so a record stored before them, or one whose stop refused no hold, is stored
-#:   byte for byte as before. Disclosure only: in no identity, key, label key or digest, and no reading reads them. An
-#:   older build reads a run carrying them under its newer-minor tolerance and writes them back.
+#: - **v15.32** — a run's cost-cap stop record states the first hold the cap refused: ``BudgetStop.refusal`` (a
+#:   ``HoldRefusal``: ``phase``, ``rubric_dims`` or ``claim_criterion``; ``criterion``, the claim criterion for the
+#:   latter; ``cause``, the closed ``HoldRefusalCause``: ``short`` (the cap had too little left for a priced hold),
+#:   ``unpriced_phase`` (the phase, or a call or bill of it, could not be priced, and the run's spend reached the cap),
+#:   ``unpriced_running`` (the running cells' spend could not be priced) or ``unpriced_result`` (a recorded result's
+#:   spend could not be priced); ``hold``, the phase's price ceiling in dollars wherever it was priced; ``left``, what
+#:   the cap had left for it, for ``short`` alone). Absent when no hold was refused, and left out while absent, so a
+#:   record stored before it, or one whose stop refused no hold, is stored byte for byte as before. Disclosure only: in
+#:   no identity, key, label key or digest, and no reading reads it. An older build reads a run carrying it under its
+#:   newer-minor tolerance and writes it back.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
 CORE_SCHEMA_MINOR: int = 32
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""

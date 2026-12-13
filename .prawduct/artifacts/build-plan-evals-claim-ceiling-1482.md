@@ -50,16 +50,27 @@ differ from the issue's table; the ratios are what the plan reads.
 
 ## Chunk 01: disclose the hold
 
-**Delivers:** when the cap refuses a cell's judging or a claim criterion because it has too little left, the run's
-stop log line states the hold the refused phase asked for and what the cap had left for it, and names the criterion
-when it was one; later refusals in the same run log the same. The stop record (`BudgetStop`) stores the first
-refusal's hold, what was left and the criterion, so `run_get` (the summary's stop line) and a job's status line state
-them. Stored fields are a core schema minor (15.32, after #1487 took 15.31) with its ledger line; nothing shipped is reshaped.
+**Delivers:** when the cap refuses a cell's rubric dims or a claim criterion, the run's log line states the hold the
+refused phase asked for and why it was refused, and later refusals in the same run are logged the same way. The stop
+record (`BudgetStop.refusal`, one `HoldRefusal`, absent when no hold was refused) stores the first refusal: its phase
+(`rubric_dims` or `claim_criterion` with the criterion), its cause from a closed set (`short`, `unpriced_phase`,
+`unpriced_running`, `unpriced_result`), the hold wherever the phase was priced, and what was left for `short` alone.
+`run_get` (the summary's stop line) and a job's status line state it in the cause's words. A core schema minor
+(15.32, after #1487 took 15.31) with its ledger line; nothing shipped is reshaped.
 
-**Acceptance:** a run whose $-cap refuses a claim criterion stores the hold and what was left on its stop record,
-logs both, and `run_get` states both; a run whose cap refuses a cell's dims does the same without a criterion; an
-unpriced refusal says it could not be priced. The figures equal the criterion's own `criterion_ceiling` and the
-cap less what was spent and held.
+**Acceptance (each cause end to end through a run: the stored refusal, the log line and run_get's stop line):**
+`short` for a claim criterion and for a cell's rubric dims, figures equal to the phase's own ceiling and the cap less
+what was spent and held; `unpriced_phase` for a criterion the judge could not price; `unpriced_running` for a
+criterion whose bill came back unpriced, with its priced hold kept (never stored as unpriced) and with none where the
+phase was unpriced; `unpriced_result` for a cell's dims refused after another cell's result landed unpriced, with no
+figure left; and two refusals in one run, the record keeping the first and the second logged as another running
+cell's judging with its own hold.
+
+**Review fixes (rev-20261213T152600Z-581dc291):** the three nullable fields became one stored refusal with its cause
+(R-1, R-3, native 1 and 2): a priced hold refused per call keeps its hold; an unpriced recorded result never states a
+figure left (the cap counts an unpriced pending amount among its unpriced results, so that one is taken off before
+the cause is read). The multi-refusal path is tested (R-2). The prompt bound's byte rule is one public owner,
+`capped_completion.text_token_bound`, with `character_token_bound` beside it, both called by the evidence bound (R-4).
 
 ## Chunk 02: the verify steps' evidence bound, at the documents' own characters
 

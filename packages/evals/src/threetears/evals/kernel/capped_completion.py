@@ -39,8 +39,10 @@ __all__ = [
     "CappedCompletion",
     "call_ceiling",
     "ceiling_is_estimate",
+    "character_token_bound",
     "prompt_token_bound",
     "refresh_prices",
+    "text_token_bound",
     "turn_prompt_token_bound",
     "unpriced_because",
 ]
@@ -50,13 +52,40 @@ __all__ = [
 PROMPT_FRAMING_TOKENS: Final = 2048
 
 
-def _text_bytes(text: str) -> int:
+def text_token_bound(text: str) -> int:
     """The most tokens a tokenizer can read ``text`` as: one per UTF-8 byte, as written or after NFKC normalisation,
     whichever is more (a normalising tokenizer can expand a compatibility character: ``U+FDFA`` is 3 bytes, 33 after).
+
+    The one rule a prompt's text is counted by: :func:`prompt_token_bound` counts each text it sends by it, and a claim
+    verify step's evidence bound counts the headings it prices by it, and its characters by
+    :func:`character_token_bound`, which never counts less. The two bounds must count alike, or a priced prompt could
+    hold less than the prompt it stands for; change one only with the other.
+
+    :param text: The text.
+    :return: The bound, in tokens.
     """
     return max(
         len(text.encode("utf-8", errors="surrogatepass")),
         len(unicodedata.normalize("NFKC", text).encode("utf-8", errors="surrogatepass")),
+    )
+
+
+def character_token_bound(character: str) -> int:
+    """One character's share of :func:`text_token_bound`: its UTF-8 bytes as written or decomposed (NFKD), whichever is
+    more.
+
+    Summed over any of a text's characters it is at or above both the bytes those characters take and the bytes of
+    their NFKC normal form, whatever surrounds them: NFKC decomposes each character on its own, reorders marks and
+    composes, and composing never lengthens. A character's own NFKC form is not such a share: a mark that composes
+    with its neighbour alone may be kept apart in a text, where another mark reorders between them. So a bound that
+    prices characters it has not seen together (the widest a step can read) prices each at this.
+
+    :param character: One character.
+    :return: Its share, in tokens.
+    """
+    return max(
+        len(character.encode("utf-8", errors="surrogatepass")),
+        len(unicodedata.normalize("NFKD", character).encode("utf-8", errors="surrogatepass")),
     )
 
 
@@ -75,10 +104,10 @@ def prompt_token_bound(system: str, user: str, response_format: Mapping[str, Any
     :param response_format: The provider directive the call sends, or ``None``.
     :return: The bound, in tokens.
     """
-    bound = _text_bytes(system) + _text_bytes(user) + PROMPT_FRAMING_TOKENS
+    bound = text_token_bound(system) + text_token_bound(user) + PROMPT_FRAMING_TOKENS
     if response_format is not None:
         written = json.dumps(response_format, ensure_ascii=False, default=str)
-        bound += max(_text_bytes(written), len(json.dumps(response_format, default=str)))
+        bound += max(text_token_bound(written), len(json.dumps(response_format, default=str)))
     return bound
 
 
