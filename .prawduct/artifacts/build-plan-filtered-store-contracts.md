@@ -65,10 +65,13 @@ count existed for an append-only table, which no store here keeps).
   (`TableSchema.keyset_order`), under the transport's row cap. An empty filter reads every row, as `scan({})` does.
   With `newest_by` it is one statement, `ORDER BY <column> DESC, <key>` with `limit` required and at most the row
   cap. `limit` without `newest_by` stops the paging at that many rows in key order.
-- DECISION: `delete_where` refuses an empty filter (`ValueError`): a whole-table delete is `truncate`. Several
-  filters are deleted as one statement a filter on Postgres and SQLite, on the caller's transaction when given, and
-  as one statement for all of them on BigQuery (a statement there is a job of about a second). Returns rows deleted.
-  Refused on a versioned or stamped table, as `delete` is.
+- DECISION: `delete_where` refuses an empty filter (`ValueError`): a whole-table delete is `truncate`. On Postgres
+  and SQLite it deletes as `fetch_where` reads: a page of the named rows' keys read, those rows deleted by key, until
+  a filter names none, all in one transaction (the caller's when given). One `DELETE ... WHERE <filter>` a filter was
+  built first and the no-whole-reads gate named it a whole read, rightly: nothing keys it. BigQuery holds no index
+  and a job reads the columns its filter names however the rows are named, so there it is one statement for as many
+  filters as a job's parameters hold (a statement is a job of about a second). Returns rows deleted. Refused on a
+  versioned or stamped table, as `delete` is.
 - DECISION: `fetch_nearest` offers cosine and euclidean distance. It answers `(row, distance)` pairs nearest first.
   A row with no vector (null; on BigQuery the empty array a null is stored as) is never answered. Postgres orders by
   pgvector's operator with `LIMIT`, so a declared hnsw or ivfflat index answers it. BigQuery calls `VECTOR_SEARCH`,
@@ -118,6 +121,20 @@ cosine and euclidean against pgvector's for the same vectors.
   subclass.
 
 Done when: as chunk 01, the probe's answers recorded here.
+
+The probe's answers (2026-12-13, a seven-row table of three-wide vectors, no vector index):
+
+- `VECTOR_SEARCH` takes a filtered subquery as its base, a parameter as the query vector and a parameter as `top_k`,
+  and runs inside a session's transaction, where it reads a row the transaction wrote.
+- One row holding the empty array, or a query vector of another width, fails the whole statement ("Array inputs are
+  not equal in length"). The store leaves out the rows holding no vector and checks the query's width itself.
+- Under cosine one row holding only zeros fails the whole statement ("Cannot compute cosine distance against zero
+  vector"). pgvector answers NaN for the same row. A row with no direction is left out under cosine by both stores,
+  and a query vector of only zeros is refused.
+- The distances are the mathematical ones, pgvector's: cosine `1 - similarity`, euclidean the L2 length.
+  `COSINE_DISTANCE` and `EUCLIDEAN_DISTANCE` with `ORDER BY ... LIMIT` answer the same rows and distances.
+- Rows at one distance come in no promised order from `VECTOR_SEARCH`.
+- A filter that names no row answers no row.
 
 ## Chunk 04: the record
 
