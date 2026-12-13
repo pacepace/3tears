@@ -111,6 +111,7 @@ from packages.core.tests.unit.collections.moved_keys_world import (
     RESULTS_TABLE,
     SCOPE_COLUMN,
     SCOPES,
+    SHARED,
     UNSCOPED,
     MovedLog,
     NamedAsks,
@@ -3979,3 +3980,44 @@ async def test_a_change_to_a_source_every_cut_reads_writes_every_cut_at_a_fresh_
     assert s07.outcome.outcome is Outcome.FAILED and isinstance(s07.error, AdvanceNotListedError), s07.error
     assert _files(volume, "S07", "d") == [], "the refused version was written"
     assert not done.advanced, "a refused cut holds the set where it was"
+
+
+@pytest.mark.parametrize("every_cut", [True, False], ids=["every-cut", "unflagged"])
+async def test_a_change_to_a_source_every_cut_reads_names_every_cut_but_the_shared_one(
+    pool: SharedArrowPool,
+    lists: ProcessWorkers,
+    volume: _Volume,
+    copy: NightCopy,
+    positions: FakeKvBucket,
+    night_parts: dict[str, pa.Table],
+    every_cut: bool,
+) -> None:
+    """Flips if the set's naming of a change to a source every cut reads (its keys filed under one cut row,
+    ``EVERY_CUT``) names the shared cut or leaves out a scope's cut or the unscoped one, or if the same change to the
+    table unflagged names any cut but ``US``: a five-row upsert under ``US``, one pass over four scope cuts, ``US`` and
+    the shared cut. The moved keys' side of the same change, at night size, is
+    ``test_moved_keys``' ``test_a_five_row_upsert_to_a_source_every_cut_reads_names_every_cut_...``."""
+    cuts = (*_SET_CUTS, SHARED)
+    await _set_up(volume, night_parts)
+    await _full(volume.writer(), _spec(SHARED), night_parts[UNSCOPED].slice(0, 0), volume.start)
+    await _hold_at(positions, volume.start)
+    volume.commit(RESULTS_TABLE, results_delta([(UNSCOPED, n) for n in range(5)]))
+    sources = tuple(
+        replace(source, every_cut=every_cut and source.table == RESULTS_TABLE) for source in SOURCES.values()
+    )
+    at = replace(_at(pool, lists, volume, copy), sources=sources)
+    with copy.store.lease(at.copy.version):
+        done = await update_set(
+            cast(KvBucketLike, positions),
+            volume.lease("pod-a"),
+            volume.writer(),
+            at,
+            [_spec(cut) for cut in cuts],
+            concurrency=2,
+            position_prefix=SET_POSITION_PREFIX,
+            failed_prefix=FAILED_CUT_PREFIX,
+        )
+    if every_cut:
+        assert done.named == _SET_CUTS, "every cut but the shared one is named"
+    else:
+        assert done.named == (UNSCOPED,), "an unflagged source's upsert under US names US alone"
