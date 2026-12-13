@@ -536,3 +536,11 @@ clock (64 found: 12 speed budgets or ratios, ~42 hang caps, ~10 safe by logic), 
 measured time under a multiple of another or under a sub-second budget; seconds-scale hang caps stay allowed. One PR
 into develop, the evals test on the evals line. (2) The three hang-cap tests with flips in testament's history (two
 copy-follower, one delta-fold) are filed as flake issues, each fixed on its own.
+
+**2026-12-13 (#1482 bound; #1487).** The owner said "yes to all recs" on three asks. (1) #1482: the claim verify
+steps' evidence bound is tightened for every verify call, batches included, to each document's actual character
+widths and only the sentences the page budget can show, and stays a true upper bound (tested against wide characters
+and very short sentences). Repairs already send the full evidence, so pricing them "at the evidence sent" was not a
+separate change. (2) "Output at the reply schema's maximum" is dropped: no claim schema bounds its reply, and the
+judge's reasoning bills as output, so the output cap stays the bound. (3) #1487: `SweepSettings` gains `spend_mode`,
+passed to every arm's launch and refusing `monitoring` as `run_launch` does, built on the evals line for `.21`.
