@@ -67,3 +67,89 @@ go test -race ./...    # about 45 s
 ```
 
 The Go version matches etcd 3.7.4's `go.mod` (`go 1.26.0`).
+
+## The kill-everything rig
+
+`rig/` is a test program, not part of the service. It builds the real binary, runs three copies as separate
+processes on loopback, each with its own data directory and peer TLS certificate, and appends from several writers
+through the HTTP API while it breaks things at random. It is not a Go test: it runs for minutes and kills processes.
+
+```
+cd services/numbers
+go run ./rig                       # 20 rounds, about 3 to 4 minutes; prints its seed first
+go run ./rig -seed 20261213        # replay a seed (the rig prints the full replay line)
+go run ./rig -rounds 300           # a soak
+```
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-rounds` | 20 | fault rounds; one fault per round, then 1 to 3 s of steady load |
+| `-seed` | from the clock | seed for the schedule of faults; always printed |
+| `-rate` | 20 | appends per second on each log |
+| `-writers` | 4 | writers; writer k appends to log k mod `-logs`, so the extra writers wait to take a pass over |
+| `-logs` | 2 | logs |
+| `-dir` | a new temporary directory | binary, certificates, data directories and each copy's log |
+| `-keep` | off | keep the directory after a clean run; it is always kept after a failure |
+| `-src` | `.` | the `services/numbers` directory to build from |
+
+It exits 0 and prints `PASS` when every check held, or 1 and `FAIL` with the seed, the replay line and the kept
+directory. Ctrl-C stops every copy before the rig exits.
+
+**The faults, one per round, chosen from the seed:**
+
+- **kill -9 a copy**, half the time the leader, for 0.5 to 3 s.
+- **Kill a writer in the middle of an append.** Its request is cut 1 µs to 5 ms after it starts and the writer is
+  gone without learning the answer. A new writer takes its place and must wait out the dead one's pass.
+- **The stale writer.** Every writer on one log is paused, one of them holding the pass. Once that pass runs out
+  the rig claims a newer one, checks its token is larger, appends one entry with it and gives it up. With every
+  writer of the log paused, the log is quiet and its head stays put. Then the old pass is tried again: its next
+  append as it would have sent it, the same append at the log's current head (so only the token check stands in
+  the way), a renew and a release. The quiet log matters: while another writer keeps appending, the head check
+  alone refuses the stale append and a missing token check goes unseen (the first version of the rig passed with
+  the token check removed for exactly that reason).
+- **Restart everything at once:** kill -9 all three copies, then start all three.
+- **Restart the copies one by one,** each with kill -9 or a clean stop, each ready before the next.
+
+**The repeat rule.** Every append that gets a 503 `unknown`, a timeout (the rig's client waits 2 s) or a cut
+connection is sent again, with the same request id, expected head and token, to the next copy, until the answer is
+`committed`, `head_moved` or `not_writer`. After any repeat that ends in a refusal, the rig reads the entry at that
+number back and compares the request id: if it is there, the service refused a repeat of a committed request.
+
+**The checks.** The rig records every request before it sends it and every definite answer. A checker reads each
+log from a random running copy four times a second; the same checks run again on the whole log after the last full
+restart.
+
+| Check | Fails when |
+|---|---|
+| In order | entry k of a log does not say number k, or sits at a number other than the one its request asked for |
+| Not lost | an acknowledged number holds another request; a read's head is below a number acknowledged before the read began; the head goes back; the head is past the last entry (a hole) |
+| Not doubled | one request id appears at two numbers, or two requests are acknowledged at one number |
+| Nothing made up | an entry holds a request the rig never sent, or with a file or sha256 that does not match it |
+| Refusals hold | a request the service refused (`head_moved`, `not_writer`) appears in the log |
+| Stale pass refused | any of the four stale calls answers anything but `not_writer`; along a log the tokens go down |
+| Claims see the past | a claim answers a head below a number already acknowledged |
+| No head moved under a pass | a writer holding a valid pass is told `head_moved` |
+| Copies stay up | a copy exits without the rig stopping it (for example a startup refusal or a fatal stop) |
+| Progress | a log gains nothing for 60 s after a fault (late is allowed; stuck is not) |
+| After a full restart | the rig stops the writers, kill -9s all three copies and starts them; each copy's whole log must be byte-identical to the others', pass every check above from the start, hold every acknowledged commit, and keep unchanged every entry the checker read during the run |
+
+The appends of killed writers have no known answer. The final check accepts each one either committed once at its
+own number or not at all, and reports how many of each.
+
+A seed replays the same schedule of faults and waits. The timing between the processes still differs from run to
+run, so a replay repeats the schedule, not the exact interleaving.
+
+The copies run with the periodic corruption check every 15 s, so the stores' hashes are compared many times in a
+run. Seen with the rig: when all three copies start at once, each one's initial corruption check cannot reach its
+peers (they are in the same check), waits 7 s per peer, and passes. A full restart therefore takes about 15 s and
+does not compare the copies' data at start; the periodic check does that once they are up.
+
+**The rig fails when the service is wrong.** `rig/faults/no-token-check.patch` removes the token check from the
+append transaction. With it applied, the rig fails at its first stale-writer round:
+`rig/faults/no-token-check.out.txt` is that run. To see it again:
+
+```
+git apply rig/faults/no-token-check.patch
+go run ./rig -seed 9 -rounds 5          # round 1 is a stale-writer round
+git checkout -- store.go
+```
