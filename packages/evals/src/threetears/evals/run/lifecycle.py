@@ -64,6 +64,7 @@ from threetears.evals.run.rejudge import (
     reproducible_claim_inputs,
     reproducible_judge_inputs,
 )
+from threetears.evals.run.guarded_regrade import RegradeGuard
 from threetears.evals.run.run_document import fault_entry, record_run_faults, update_eval_run
 from threetears.evals.run.runner import build_judge_context, judge_dims
 from threetears.evals.schema.logs import contain, get_logger
@@ -285,6 +286,14 @@ async def rejudge_result(
     (:func:`~threetears.evals.run.rejudge.apply_claim_rejudge`). A criterion lost again is recorded with its new loss,
     and a web step lost again with its new ``web_loss``.
 
+    **One re-judge of a result applies at a time, in any process.** Before its first read it takes the result's re-grade
+    guard (:class:`~threetears.evals.run.guarded_regrade.RegradeGuard`), held in the store on the job lease's numbers,
+    renewed while it runs and released when it returns or raises; a guard another re-judge or re-grade holds refuses
+    this one by name, before it reads, calls or writes anything. Each write goes ahead only while the guard is still
+    this re-judge's: one whose guard lapsed and was taken over writes nothing more. A holder that crashed frees the
+    guard within one lease (:data:`~threetears.evals.schema.job_lease.DEFAULT_JOB_LEASE_S`). A build before the guard
+    does not honour it.
+
     **A pending criterion is settled first, with no call and under no apparatus check**
     (:func:`~threetears.evals.run.rejudge.settled_pending_claims`): its tally recomputed from the grade its trace
     stores, or ``trace_lost`` where its trace was never stored. That write lands even when the rest of the re-judge
@@ -347,6 +356,10 @@ async def rejudge_result(
     :raises ConflictError: A rewrite did not land — something else wrote the result, or its trace, between the read
         and the write. Its message says what was stored: nothing, when the trace's write lost; the new grades on the
         trace and not the result, when the result's lost after the trace's landed. The judge spend is on the log line.
+        Also a re-grade of the result already running, in this process or another: refused by name, naming its guard
+        and since when it is held, before anything is read, called or written. And a guard that passed to another
+        re-grade (or lapsed) while this one ran: its message names the guard and says what was stored, and the write
+        it was about to make is not made.
     :raises ValueError: The host supplies no completion clients, so nothing could re-judge.
     :raises CompletionProtocolDefect: The judge client's completion does not meet the protocol — the host's defect.
         Nothing is stored; the spend is on the log line.
@@ -363,6 +376,36 @@ async def rejudge_result(
             "today, and a web search would be used for nothing",
             remedy="grade it again with no web_search",
         )
+    # Taken before the first read, the settle step's included, and released however the re-judge ends.
+    async with RegradeGuard(storage, host.blocking_executor, result_id, scope_id) as guard:
+        return await _rejudge_held(
+            host,
+            guard,
+            result_id,
+            scope_id,
+            web_search=web_search,
+            external_rates=external_rates,
+            claims_definition=claims_definition,
+            claim_holds=claim_holds,
+            claims_only=claims_only,
+        )
+
+
+async def _rejudge_held(
+    host: EvalHost,
+    guard: RegradeGuard,
+    result_id: str,
+    scope_id: str,
+    *,
+    web_search: WebSearch | None,
+    external_rates: ExternalRateTable | None,
+    claims_definition: ClaimsDefinition,
+    claim_holds: Mapping[str, float] | None,
+    claims_only: bool,
+) -> EvalResult:
+    """:func:`rejudge_result`'s work, while it holds the result's re-grade guard: every write confirms it first."""
+    storage = host.storage
+    current = claims_definition == "current"
     # Every read and write below is a store call, so each runs on the host's blocking executor, off the loop.
     settled, were_pending = await run_blocking(
         host.blocking_executor, _settle_before_rejudge, storage, result_id, scope_id, claim_derivations(host.profile)
@@ -506,6 +549,7 @@ async def rejudge_result(
                 )
     spent = _rejudge_spend(updated, before=result)
     if trace is not None:
+        await _confirm_held(guard, result_id, run.id, spent, stored="nothing was stored")
         try:
             # The grades first, conditionally on the trace as read: no tally the rewrite lands stands before the grade
             # it is read from, and a trace another re-judge rewrote meanwhile is never written over.
@@ -523,14 +567,13 @@ async def rejudge_result(
                     remedy="re-read it and re-judge again if a claim criterion is still lost",
                 ) from e
             raise
+    stored = (
+        "its trace holds the new grades and its result was not rewritten" if trace is not None else "nothing was stored"
+    )
+    await _confirm_held(guard, result_id, run.id, spent, stored=stored)
     try:
         await run_blocking(host.blocking_executor, storage.replace_eval_result, updated, if_match=etag)
     except (ConflictError, StorageError) as e:
-        stored = (
-            "its trace holds the new grades and its result was not rewritten"
-            if trace is not None
-            else "nothing was stored"
-        )
         log.error(
             "eval.rejudge_result lost its result write result=%s run=%s — the re-judge cost %s, and %s",
             result_id,
@@ -581,6 +624,24 @@ async def rejudge_result(
             _dollars(claims.cost_usd),
         )
     return updated
+
+
+async def _confirm_held(guard: RegradeGuard, result_id: str, run_id: str, spent: float | None, *, stored: str) -> None:
+    """Confirm the re-judge still holds the result's guard before a write, logging what it cost when it does not.
+
+    :raises ConflictError: The guard passed to another re-grade, or lapsed: the write is not made.
+    """
+    try:
+        await guard.confirm(stored=stored)
+    except ConflictError:
+        log.error(
+            "eval.rejudge_result lost its re-grade guard result=%s run=%s — the re-judge cost %s, and %s",
+            result_id,
+            run_id,
+            _dollars(spent),
+            stored,
+        )
+        raise
 
 
 class _BilledClaimsClient:

@@ -157,6 +157,7 @@
 "threetears.evals.schema.EvalCaseStratum": "provisional",
 "threetears.evals.schema.EvalCassette": "provisional",
 "threetears.evals.schema.EvalDocumentModel": "provisional",
+"threetears.evals.schema.EvalRegradeGuard": "provisional",
 "threetears.evals.schema.EvalResult": "host-contract",
 "threetears.evals.schema.EvalRun": "host-contract",
 "threetears.evals.schema.EvalRunStamp": "provisional",

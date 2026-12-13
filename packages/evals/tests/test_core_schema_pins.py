@@ -84,25 +84,25 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 29
+PINNED_CORE_SCHEMA_MINOR = 30
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under core 15.29: every core type's ``schema_minor`` default moved, a trace's evidence document
-    # gained ``source``, the host's text map onto its sources, and a trace's claim evidence and a result's claim
-    # tally gained ``maps_dropped``, the record of the maps dropped at the trace's cap.
-    "eval_action_job": "618cf18c05e8ad3264f7dd86c6dea939a1cca1a24c60ef6a271a1b84fb6484e2",
-    "eval_analysis_attempt": "8db8dcbc57996c4eebb3c17ad91837a972e75ea3bf69b57ce2aa47f6017250a7",
-    "eval_generation_slot": "8779882d3623802f7cd9340137bb3cc2b7449112cf34705a9132a7469e09bda5",
-    "eval_judge_temperature_check": "80e7b2e38c51da6da9e56cb98007a5c20cfece77ab6819b1181d54c9235fa51a",
-    "eval_launch": "4d7b43c7b2d35326cde55d5cc9840605234cc7eb4a1aef7a6305bbdeffc101a7",
-    "eval_out_of_run_spend": "77da6881553338bd12857c1eba39121599ed2812cb4b9a784b76e22c1efdcc7d",
-    "eval_result": "f5f4ea0a7842a6ee1112c32d239c79c75920bde47d2556d76d6dd1f7f49ddda3",
-    "eval_run": "a2c3f0d15fb3f15ff25f1f73008ae05b86fe34202f49c2bf1e6a22f2551c0f9b",
-    "eval_schedule_fire": "0ae712d8b1ff19eafb12720a6970f8a87733b772a4039f6f2e1789d84a72ab7b",
-    "eval_second_judge_pass": "2d461a3317bb879a06d508e0103a5c5d7412b9ef50249a20918d9ee32c632803",
-    "eval_sweep": "4d6d6bb80670bce9f02075b95aa517c9be070211438d9bc6254a9026b6e952dd",
-    "eval_trace": "76aee42c73a6ad7e0afd9eaf38e06f0fba04c2754a081b96d784da366890512a",
+    # Re-taken under core 15.30: every core type's ``schema_minor`` default moved, and a new core type joined, a
+    # result's re-grade guard (``eval_regrade_guard``).
+    "eval_action_job": "39ae4dea22ebe73d61213a32270a152ef0056c2328165dde484429c4a7bf5f4a",
+    "eval_analysis_attempt": "8df114fac24d46ef77501016a3031da8c3bb9b31e9f9fe0fc8e1cc736a58cfdd",
+    "eval_generation_slot": "95c1775387b6098c45600811bc1296d509e630c192272be149ddcb7d1cd71652",
+    "eval_judge_temperature_check": "a5493c739b745ed7658e2075b9dc7c28bc7cc37653b068e93bdc5a221b43b9df",
+    "eval_launch": "ccd5a175709e2c546b71fa43bb6702cb6a63566ea3dd0d8eb53033b40feb67e6",
+    "eval_out_of_run_spend": "950180cd34c3f5445812c8f2029dfaf26ff795bc41634896062f7bae6ebaf062",
+    "eval_regrade_guard": "06015cdb8bb0264b688d4d4f02728dda9db9e82a361e2280619ebd870a772bfc",
+    "eval_result": "39c772aa8457fdcfa9ecaaf37dfc6c37feacfe7229bb86f34c7a16610e045f2b",
+    "eval_run": "9c1f9893c313fa4f120fc47078566c6b9231f9a28d1f1cfac048106f39749ae5",
+    "eval_schedule_fire": "6e8b9b6aa99cac22321cfb61edc899448eed97b60d5f174324360181b1ada354",
+    "eval_second_judge_pass": "d83effc1ae746a457fe906ac4da69b8ec99feab3172e9b8afc33b355a9d06b3e",
+    "eval_sweep": "0bd3f14ba3cd15211657e0df9fc8578f6be6619681b1fe94e307c9534931c9f1",
+    "eval_trace": "c948e2e96dcad20655ad2d3fb4ce01a99476b9e456f757ef9d8f9b0961a61ca0",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving
@@ -142,6 +142,7 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
         {"id", "doc_type", "schema_version", "scope_id", "cancel_requested_at", "cancel_request_reason"}
     ),
     "eval_generation_slot": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "attempt_id"}),
+    "eval_regrade_guard": frozenset({"id", "doc_type", "schema_version", "scope_id", "result_id", "holding"}),
     **{
         job_record: frozenset(
             {"id", "doc_type", "schema_version", "scope_id", "cancel_requested_at", "cancel_request_reason"}
@@ -181,6 +182,8 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v15/eval_judge_temperature_check.json": "8a10da2dd4533731e201eb4f72a651e0b82b849e97edb4f709e809abe5975563",
     "v15/eval_launch.json": "e747653cad60721d6990e48625b511f4ec35ae532828364fa1ff635e3e148c70",
     "v15/eval_out_of_run_spend.json": "824e42313cdc4e5cc75cf3b5cf03215b42dd69be441c6471023d90b4ac5f94ef",
+    # A result's re-grade guard as core 15.30 first stores one: held, its lease a minute from when it was taken.
+    "v15/eval_regrade_guard.json": "632e1019d47873c6b260467d1bd26405366bdbda20c3fd09fb7046f8c6eb3f6e",
     "v15/eval_result.json": "667b8ceb1b0971c5a1550bedc2b16c0be976ba96e66ed63bcd3f3dd81ddbff15",
     "v15/eval_run.json": "3d9e6cebeb61e9915790c39553b2f84b5c0377445a61d54e1da43f31b4c7064d",
     # A schedule's slot as core 15.25 first stores one: a daily slot whose launch completed, handed on.

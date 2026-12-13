@@ -336,7 +336,10 @@ async def regrade(
     :raises ValueError: Applying a judged re-ask on a host that supplies no completion clients, before anything is
         written; under ``"current"``, any claims re-grade, reported or applied, on such a host.
     :raises ConflictError: Something else wrote the result since it was read: nothing of the checks was stored. Raised
-        by the judged re-ask too, after the checks were stored.
+        by the judged re-ask too, after the checks were stored; and by it when another re-grade of the result is
+        already applying, in this process or another, which ``rejudge_result`` refuses by name (naming the result's
+        re-grade guard) before any judge call or claims write, or when that guard passed to another re-grade while
+        this one ran.
     """
     current = claims_definition == "current"
     if current and web_search is not None:

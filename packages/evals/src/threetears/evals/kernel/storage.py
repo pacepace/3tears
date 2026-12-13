@@ -91,6 +91,7 @@ from threetears.evals.schema.stamps import Clock, system_clock
 from threetears.evals.schema.blind_read import BlindRead
 from threetears.evals.schema.claim_read import ClaimRead
 from threetears.evals.schema.schedule import EvalSchedule, EvalScheduleFire
+from threetears.evals.schema.regrade_guard import EvalRegradeGuard, regrade_guard_doc_id
 from threetears.evals.schema.models import (
     EVAL_DOC_TYPES,
     NON_TERMINAL_RUN_STATUSES,
@@ -3270,9 +3271,10 @@ class EvalStorage:
 
         For a rewrite of a finished result whose claim tallies rest on grades its trace does not hold yet (a claims
         re-judge): the trace is written first, and the result only once it has landed, so a tally never stands before
-        the grade it is read from, and two re-judges of one cell cannot leave one's grades under the other's tallies.
-        Unlike a cell's own trace write (:meth:`save_eval_result`), a failure is raised, since the caller has not
-        written the result yet and must not.
+        the grade it is read from. Two writes conditional on two documents cannot stop a second re-judge's trace write
+        landing between the first's two; the result's re-grade guard (:meth:`load_regrade_guard_with_etag`), which a
+        re-judge holds around both, does. Unlike a cell's own trace write (:meth:`save_eval_result`), a failure is
+        raised, since the caller has not written the result yet and must not.
 
         :param trace: The trace as it should now stand.
         :param if_match: The token :meth:`load_eval_trace_with_etag` returned with it; ``None`` writes unconditionally.
@@ -3280,6 +3282,34 @@ class EvalStorage:
         :raises StorageError: The write failed for any other reason.
         """
         self._save(trace.to_dict(), if_match=if_match)
+
+    def load_regrade_guard_with_etag(self, result_id: str, scope_id: str) -> tuple[EvalRegradeGuard | None, str | None]:
+        """Load a result's re-grade guard plus the token a conditional write of it must present.
+
+        :param result_id: The result the guard admits re-grades of.
+        :param scope_id: The scope the result lives in.
+        :return: The guard and its token; ``(None, None)`` when no re-grade has taken it yet.
+        """
+        data, etag = self._store.get_with_etag(regrade_guard_doc_id(result_id), scope_id)
+        data = self._of_type(EvalRegradeGuard, data)
+        if data is None:
+            return None, None
+        return self._hydrate(EvalRegradeGuard, data), etag
+
+    def save_regrade_guard(self, guard: EvalRegradeGuard, *, if_match: str | None, create_only: bool = False) -> None:
+        """Write a result's re-grade guard: created with ``create_only``, otherwise conditionally on ``if_match``.
+
+        Never unconditional in use: a guard that does not exist is created with a create-only write, so of two re-grades
+        taking it at once exactly one lands, and every later write presents the token it was read with, so a holder never
+        writes over a guard another re-grade has taken since.
+
+        :param guard: The guard as it should now stand; it carries its own scope.
+        :param if_match: The token :meth:`load_regrade_guard_with_etag` returned with it; ``None`` with ``create_only``.
+        :param create_only: Write only if nothing is stored under the guard's id.
+        :raises ConflictError: The guard was written since it was read, or ``create_only`` found one stored.
+        :raises StorageError: The write failed for any other reason.
+        """
+        self._save(guard.to_dict(), if_match=if_match, create_only=create_only)
 
     def load_eval_trace(self, result_id: str, scope_id: str) -> EvalTrace | None:
         """Load one result's trace payload; ``None`` when it has none.
