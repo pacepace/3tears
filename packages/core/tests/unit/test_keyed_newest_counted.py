@@ -129,6 +129,21 @@ def test_the_rule_in_python_and_sql_is_one_rule() -> None:
         assert answered[0] is _CUT.counts(scope, version), (scope, version)
 
 
+def test_an_unstamped_clear_is_doubted_only_when_newer_than_every_committed_row() -> None:
+    """Flips if a clear no write version names is counted where it may be a dead write's (newer than every row of the
+    state a write at most its bound stamped, or with no such row at all), or doubted where a committed row stamped at
+    or after it proves it came before the state's last commit; or if a state whose epoch moved past its bound is not
+    doubted under any unstamped clear; or if a state with no unstamped clear is doubted."""
+    assert _CUT.committed_bound("IL") == 40 and _CUT.committed_bound("VA") == 60
+    assert CountCut.doubts(None, None, moved_past=True) is False, "no unstamped clear: nothing to doubt"
+    assert CountCut.doubts(50, 100, moved_past=False) is False, "an old committed clear below a committed row"
+    assert CountCut.doubts(100, 100, moved_past=False) is False, (
+        "a committed row at the clear's own stamp is not hidden"
+    )
+    assert CountCut.doubts(300, None, moved_past=False) is True, "a clear newer than every committed row"
+    assert CountCut.doubts(50, 100, moved_past=True) is True, "the epoch moved past the bound: no row proves the order"
+
+
 def test_only_a_read_under_counting_carries_the_cut() -> None:
     """Flips if the cut leaks out of its context, or a read inside it is handed the bare declaration."""
     assert versioned_table(_TABLE, l3=True) is not None

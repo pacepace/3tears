@@ -6,6 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a clear no write version names never empties a withheld state's committed rows
+
+**Fixed** (reports' dev, 2026-12-13: a dead forecast update of the older build had cleared its runs with run markers
+carrying no `source_version`; the count cut counts such a marker for every state, so the gated start's re-read would
+have published those states' parts empty, flagged). A marker's `epoch` is its writer's row stamp, not its write's
+version, so an unstamped clear cannot be judged exactly. Before a withheld state's part is read under the cut (the
+gated start's re-read, a recovery carrying it) or counted after a rebuild, `DeltaFolds` now judges it by
+`CountCut.doubts`: doubted when the state's newest unstamped run marker or table reset is newer than every row of the
+state a write at most its committed bound stamped, or when the state's epoch moved past its bound and any such marker
+applies. A doubted state is not read: its part is left exactly as it was, it stays unvouched, the table stays
+unflagged, a copy refuses it, and the writer logs an error naming the states and the way out (the rescue rewrites
+them, or the set is reset), counted as `outcome="unstamped_clear"` on `delta_fold_recoveries_total` and
+`delta_fold_rebuilds_total`. A state rewritten by a commit after an older writer's clear re-reads and counts as before.
+Cost: one keyed read of each withheld state's own markers, and only where an unstamped one is found, the state's
+versions from that marker's stamp up, a page at a time, stopping at the first a committed write stamped.
+
+**Added.** `threetears.interfaces.keyed.keys.CountCut.doubts` (the rule) and `.committed_bound` (methods; no new
+module name). The reads go through the keyed helpers: the state's markers by the run markers' key
+`(table_name, scope)`, and the state's versions as stored (`keyset_page(with_gone=True)`) by state and epoch.
+
+**Consumers.** None: nothing to pass. A state so refused is released by the loader's rescue commit, or a set reset.
+
 ### core: `LaneOwnershipError` crosses a process as itself
 
 **Fixed.** `threetears.core.collections.scope_epochs.LaneOwnershipError` took its lane as a required keyword, so a
