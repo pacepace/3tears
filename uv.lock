@@ -163,6 +163,10 @@ arrow = [
     { name = "numpy" },
     { name = "pyarrow" },
 ]
+bigquery = [
+    { name = "google-api-core" },
+    { name = "google-cloud-bigquery" },
+]
 duckdb = [
     { name = "duckdb" },
 ]
@@ -212,6 +216,8 @@ requires-dist = [
     { name = "docker", marker = "extra == 'testing'", specifier = ">=7.0" },
     { name = "duckdb", marker = "extra == 'duckdb'", specifier = ">=1.1" },
     { name = "duckdb", marker = "extra == 'snapshot'", specifier = ">=1.1" },
+    { name = "google-api-core", marker = "extra == 'bigquery'", specifier = ">=2.11" },
+    { name = "google-cloud-bigquery", marker = "extra == 'bigquery'", specifier = ">=3.0" },
     { name = "httpx", marker = "extra == 'http'" },
     { name = "httpx", extras = ["socks"], marker = "extra == 'socks'" },
     { name = "numpy", marker = "extra == 'arrow'", specifier = ">=1.26" },
@@ -229,7 +235,7 @@ requires-dist = [
     { name = "testcontainers", extras = ["nats", "postgres"], marker = "extra == 'testing'", specifier = ">=4.15.0" },
     { name = "uuid-utils", marker = "extra == 'uuid-utils'" },
 ]
-provides-extras = ["security", "http", "nats", "tracing", "socks", "duckdb", "arrow", "snapshot", "testing", "pgvector", "uuid-utils"]
+provides-extras = ["security", "http", "nats", "tracing", "socks", "duckdb", "bigquery", "arrow", "snapshot", "testing", "pgvector", "uuid-utils"]
 
 [[package]]
 name = "3tears-agent-acl"

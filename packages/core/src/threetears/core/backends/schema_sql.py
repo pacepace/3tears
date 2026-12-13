@@ -24,7 +24,7 @@ import json
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Final, TYPE_CHECKING
+from typing import Annotated, Any, Final, Literal, TYPE_CHECKING
 from uuid import UUID
 
 from threetears.interfaces.keyed.filters import quote_identifier
@@ -80,6 +80,7 @@ __all__ = [
     "bulk_insert_row_sql",
     "bulk_update_columns",
     "cas_mutable_columns_for_data",
+    "cas_upsert_columns",
     "coerce_datetime_for_read_tz",
     "coerce_datetime_for_write_tz",
     "coerce_row",
@@ -98,13 +99,18 @@ __all__ = [
     "with_moves_returning",
     "normalize_read_value",
     "normalize_write_value",
+    "ordered_upsert_columns",
     "pull_value",
     "render_param",
     "sql_cast",
     "transport_param",
     "upsert_set_columns",
+    "upsert_shape",
     "transport_params_bytes",
 ]
+
+#: the three statements a schema-registered upsert is written as (:func:`upsert_shape`)
+type UpsertShape = Literal["fenced_update", "cas_upsert", "insert"]
 
 # column type tags (string-duplicated here so this module stays import-cycle-free;
 # the canonical definitions live in ``schema_backed`` and these mirror them verbatim).
@@ -1559,6 +1565,41 @@ def build_cas_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = None
         referencing a column the statement never writes), or when ``data``
         does not name the ``cas_column`` (an update would not advance it)
     """
+    cols = cas_upsert_columns(schema, data)
+    emitted = {c.name for c in cols}
+    col_names = ", ".join(c.name for c in cols)
+    placeholders = ", ".join(render_param(c, i + 1) for i, c in enumerate(cols))
+    pk_cols = ", ".join(schema.pk_columns)
+    # the cas_column is mutable + non-pk + emitted (schema validation plus
+    # cas_upsert_columns' guards), so this list is never empty and the statement can
+    # never degrade to the ``DO NOTHING`` fallback build_insert_sql uses --
+    # which would be an unfenced no-op reporting the same 0 rows a lost
+    # race reports.
+    mutable_emitted = [c for c in schema.mutable_columns() if c.name in emitted]
+    set_clause = _update_set_clause(schema, mutable_emitted, data)
+    cas_idx = len(cols) + 1
+    target = _conflict_target_ref(schema)
+    return (
+        f"INSERT INTO {schema.name} ({col_names}) VALUES ({placeholders}) "
+        f"ON CONFLICT ({pk_cols}) DO UPDATE SET {set_clause} "
+        f"WHERE {target}.{schema.cas_column} IS NOT DISTINCT FROM ${cas_idx}"
+    )
+
+
+def cas_upsert_columns(schema: TableSchema, data: dict[str, Any] | None = None) -> list[Column]:
+    """the columns a NULL-safe CAS upsert of ``data`` inserts, refusing a write that would not be fenced.
+
+    The refusals of :func:`build_cas_upsert_sql`, for a store that writes the same upsert in another dialect.
+
+    :param schema: table schema, which must declare ``cas_null_safe=True``
+    :ptype schema: TableSchema
+    :param data: row dict to drive column selection. ``None`` is treated as an empty dict.
+    :ptype data: dict[str, Any] | None
+    :return: the columns the insert emits (:func:`insert_columns_for_data`)
+    :rtype: list[Column]
+    :raises RuntimeError: when the schema has no ``cas_column``, when ``on_conflict`` is not ``"update"``, when the
+        ``cas_column`` is not among the emitted INSERT columns, or when ``data`` does not name the ``cas_column``
+    """
     if schema.cas_column is None:
         raise RuntimeError(
             f"TableSchema(name={schema.name!r}): NULL-safe CAS upsert requires cas_column to be set",
@@ -1584,23 +1625,7 @@ def build_cas_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = None
             f"TableSchema(name={schema.name!r}): NULL-safe CAS upsert requires the row to name the "
             f"cas_column {schema.cas_column!r}; an update leaving it out would not advance the fence",
         )
-    col_names = ", ".join(c.name for c in cols)
-    placeholders = ", ".join(render_param(c, i + 1) for i, c in enumerate(cols))
-    pk_cols = ", ".join(schema.pk_columns)
-    # the cas_column is mutable + non-pk + emitted (schema validation plus
-    # the guard above), so this list is never empty and the statement can
-    # never degrade to the ``DO NOTHING`` fallback build_insert_sql uses --
-    # which would be an unfenced no-op reporting the same 0 rows a lost
-    # race reports.
-    mutable_emitted = [c for c in schema.mutable_columns() if c.name in emitted]
-    set_clause = _update_set_clause(schema, mutable_emitted, data)
-    cas_idx = len(cols) + 1
-    target = _conflict_target_ref(schema)
-    return (
-        f"INSERT INTO {schema.name} ({col_names}) VALUES ({placeholders}) "
-        f"ON CONFLICT ({pk_cols}) DO UPDATE SET {set_clause} "
-        f"WHERE {target}.{schema.cas_column} IS NOT DISTINCT FROM ${cas_idx}"
-    )
+    return cols
 
 
 #: the compare-and-swap order columns, mirrored from ``threetears.core.collections.l2_order`` for
@@ -1637,18 +1662,7 @@ def build_ordered_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = 
         the row carries no order -- either would make the fence compare against nothing
     """
     row = data or {}
-    cols = insert_columns_for_data(schema, row)
-    mutable = {c.name for c in schema.mutable_columns()}
-    for name in (_L2_EPOCH_COLUMN, _L2_REVISION_COLUMN):
-        if name not in mutable:
-            raise RuntimeError(
-                f"TableSchema(name={schema.name!r}): an ordered upsert needs {name!r} declared as a mutable column",
-            )
-        if row.get(name) is None:
-            raise RuntimeError(
-                f"TableSchema(name={schema.name!r}): an ordered upsert needs the row to carry {name!r}; "
-                f"without it the fence compares against nothing",
-            )
+    cols = ordered_upsert_columns(schema, row)
     emitted = {c.name for c in cols}
     col_names = ", ".join(c.name for c in cols)
     placeholders = ", ".join(render_param(c, i + 1) for i, c in enumerate(cols))
@@ -1662,6 +1676,34 @@ def build_ordered_upsert_sql(schema: TableSchema, data: dict[str, Any] | None = 
         f"COALESCE({target}.{_L2_REVISION_COLUMN}, -1)) "
         f"< (EXCLUDED.{_L2_EPOCH_COLUMN}, EXCLUDED.{_L2_REVISION_COLUMN})"
     )
+
+
+def ordered_upsert_columns(schema: TableSchema, row: dict[str, Any]) -> list[Column]:
+    """the columns an ordered upsert of ``row`` inserts, refusing a write whose fence would compare against nothing.
+
+    The refusals of :func:`build_ordered_upsert_sql`, for a store that writes the same upsert in another dialect.
+
+    :param schema: table schema declaring the ``l2_epoch`` / ``l2_revision`` columns
+    :ptype schema: TableSchema
+    :param row: the row, order columns included
+    :ptype row: dict[str, Any]
+    :return: the columns the insert emits (:func:`insert_columns_for_data`)
+    :rtype: list[Column]
+    :raises RuntimeError: when the schema does not declare both order columns as mutable, or the row carries no order
+    """
+    cols = insert_columns_for_data(schema, row)
+    mutable = {c.name for c in schema.mutable_columns()}
+    for name in (_L2_EPOCH_COLUMN, _L2_REVISION_COLUMN):
+        if name not in mutable:
+            raise RuntimeError(
+                f"TableSchema(name={schema.name!r}): an ordered upsert needs {name!r} declared as a mutable column",
+            )
+        if row.get(name) is None:
+            raise RuntimeError(
+                f"TableSchema(name={schema.name!r}): an ordered upsert needs the row to carry {name!r}; "
+                f"without it the fence compares against nothing",
+            )
+    return cols
 
 
 def build_cas_upsert_params(
@@ -1836,9 +1878,29 @@ def build_upsert_statement(
     :return: the statement and its parameters
     :rtype: tuple[str, list[Any]]
     """
-    cas_declared = schema.cas_column is not None and schema.on_conflict == "update"
-    if cas_declared and cas is not None:
+    shape = upsert_shape(schema, cas)
+    if shape == "fenced_update" and cas is not None:
         return build_cas_update_sql(schema, data), build_cas_params(schema, data, cas)
-    if cas_declared and getattr(schema, "cas_null_safe", False):
+    if shape == "cas_upsert":
         return build_cas_upsert_sql(schema, data), build_cas_upsert_params(schema, data, cas)
     return build_insert_sql(schema, data), build_insert_params(schema, data)
+
+
+def upsert_shape(schema: TableSchema, cas: datetime | None) -> UpsertShape:
+    """which of :func:`build_upsert_statement`'s three shapes a schema-registered upsert takes.
+
+    The one choice every SQL store makes the same way, whatever dialect it then writes the statement in.
+
+    :param schema: table schema
+    :ptype schema: TableSchema
+    :param cas: the fence value the caller read, or ``None``
+    :ptype cas: datetime | None
+    :return: ``"fenced_update"``, ``"cas_upsert"`` or ``"insert"``
+    :rtype: UpsertShape
+    """
+    cas_declared = schema.cas_column is not None and schema.on_conflict == "update"
+    if cas_declared and cas is not None:
+        return "fenced_update"
+    if cas_declared and getattr(schema, "cas_null_safe", False):
+        return "cas_upsert"
+    return "insert"

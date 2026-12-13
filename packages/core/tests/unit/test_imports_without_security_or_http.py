@@ -99,3 +99,39 @@ def test_an_extras_backed_name_without_its_extra_names_the_extra(package: str, n
     result = _run(code)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "refused"
+
+
+#: refuses the modules whose names start with ``{refused}``, as an install without their distribution would
+BLOCK_NAMED = """
+import importlib.abc, sys
+class _Refused(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path=None, target=None):
+        if name == {refused!r} or name.startswith({refused!r} + "."):
+            raise ModuleNotFoundError(f"No module named {{name!r}}", name=name)
+        return None
+sys.meta_path.insert(0, _Refused())
+"""
+
+REACH_THE_BIGQUERY_STORE = (
+    "import importlib\npackage = importlib.import_module('threetears.core.backends')\n"
+    "try:\n"
+    "    package.BigQueryL3Backend\n"
+    "except ImportError as exc:\n"
+    "    print('extra' if '3tears[bigquery]' in str(exc) else 'plain')\n"
+    "else:\n"
+    "    print('resolved')"
+)
+
+
+@pytest.mark.parametrize("refused", ["google", "google.cloud", "google.cloud.bigquery", "google.api_core"])
+def test_the_bigquery_store_without_its_extra_names_the_extra(refused: str) -> None:
+    result = _run(BLOCK_NAMED.format(refused=refused) + REACH_THE_BIGQUERY_STORE)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "extra"
+
+
+def test_a_missing_module_of_the_namespace_another_distribution_provides_names_no_extra() -> None:
+    # google is many distributions' namespace: google.protobuf is not the bigquery extra's to provide
+    result = _run(BLOCK_NAMED.format(refused="google.protobuf") + REACH_THE_BIGQUERY_STORE)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "plain"

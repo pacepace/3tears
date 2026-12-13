@@ -10,6 +10,7 @@ ABC's shape-claim concrete today rather than speculative.
 from __future__ import annotations
 
 import inspect
+import subprocess
 import sys
 import typing
 
@@ -19,6 +20,23 @@ from threetears.datasources.config import BigQueryConnectionConfig
 from threetears.datasources.drivers.base import Driver
 from threetears.datasources.drivers.bigquery_driver import BigQueryDriver
 from threetears.datasources.entities import DataSourceType
+
+
+def _loads_the_backend(program: str) -> bool:
+    """whether ``google.cloud.bigquery`` is loaded once ``program`` has run in an interpreter of its own.
+
+    The library is installed beside the stub (core's BigQuery store uses it), so another test in this process may
+    have loaded it: only a fresh interpreter says what the stub itself loads.
+
+    :param program: the statements to run
+    :ptype program: str
+    :return: whether the library was loaded
+    :rtype: bool
+    """
+    code = program + "\nimport sys\nprint('google.cloud.bigquery' in sys.modules)"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip() == "True"
 
 
 @pytest.fixture
@@ -47,7 +65,13 @@ class TestStubContract:
         """``__init__`` takes the typed config and does no backend I/O: the backend library stays unloaded."""
         assert typing.get_type_hints(BigQueryDriver.__init__)["config"] is BigQueryConnectionConfig
         BigQueryDriver(bigquery_config)
-        assert "google.cloud.bigquery" not in sys.modules
+        assert not _loads_the_backend(
+            "from threetears.datasources.config import BigQueryConnectionConfig\n"
+            "from threetears.datasources.drivers.bigquery_driver import BigQueryDriver\n"
+            "from threetears.datasources.entities import DataSourceType\n"
+            "BigQueryDriver(BigQueryConnectionConfig(datasource_type=DataSourceType.BIGQUERY, "
+            "project_id='my-test-project', credentials_json_ref='env://TEST_GCP_SA_JSON'))"
+        )
 
     def test_init_datasource_name_default_is_unknown(self, bigquery_config: BigQueryConnectionConfig) -> None:
         """default ``datasource_name`` matches the asyncpg / redshift contract."""
@@ -117,7 +141,4 @@ class TestStubDoesNotImportBackend:
     """importing the stub module MUST NOT pull ``google.cloud.bigquery`` in."""
 
     def test_google_cloud_bigquery_not_loaded_after_stub_import(self) -> None:
-        import sys
-        import threetears.datasources.drivers.bigquery_driver  # noqa: F401
-
-        assert "google.cloud.bigquery" not in sys.modules
+        assert not _loads_the_backend("import threetears.datasources.drivers.bigquery_driver")
