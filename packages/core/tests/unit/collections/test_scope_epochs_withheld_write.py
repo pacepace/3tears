@@ -18,7 +18,7 @@ import pytest
 
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.complete_copy import Unsettled
-from threetears.core.collections.scope_epochs import EpochSnapshot, ScopeEpochs, WriterLease
+from threetears.core.collections.scope_epochs import EpochRecordBusyError, EpochSnapshot, ScopeEpochs, WriterLease
 
 from packages.core.tests.unit.collections.scope_epochs_db import EpochsCollection, EpochsDb
 
@@ -211,6 +211,98 @@ async def test_a_mark_pending_by_a_gone_withheld_write_is_never_moved_by_another
         "another write's commit moved a mark the gone withheld write left pending"
     )
     assert snapshot.withheld == frozenset(SCOPES[:2])
+
+
+async def _abandon_own(db: EpochsDb, epochs: ScopeEpochs, version: int, lane: str) -> bool:
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        return await epochs.abandon_own(version, conn=conn, lane=lane)
+    raise AssertionError("the caller's transaction swallowed what abandon_own raised")
+
+
+def _undated(db: EpochsDb) -> dict[str, dict[str, Any]]:
+    """every row of the table, its dates left out."""
+    return {
+        scope: {column: value for column, value in row.items() if not column.startswith("date_")}
+        for scope, row in db.rows().items()
+    }
+
+
+async def test_a_writer_abandoning_its_own_write_begun_withheld_withholds_its_scopes_and_closes_it() -> None:
+    """Reports' dev, 2026-12-13 05:41Z, the forecast loader waiting on itself. Flips if a writer that keeps its lease
+    cannot close its own dead update at once: the write stays in progress until the lane's next begin, its scopes held
+    by a write in progress (never only withheld), so the writer's note keeps its landed commits and the writer never
+    begins again. Also flips if the abandon moves a scope, leaves the write in ``in_flight_from``, or changes anything
+    when asked again."""
+    db, lease = EpochsDb(), _Lease()
+    _, settled = await _settled_scopes(db, lease)
+    writer = _epochs(db, lease)
+    dead = await _begin(db, writer, LSF, withheld=True)
+    await _write(db, writer, dead, SCOPES, LSF)
+    reader = _epochs(db, lease, lanes=())
+    held = await reader.settled()
+    assert isinstance(held, Unsettled) and held.withheld == frozenset(), "the write stood in progress, its lease held"
+
+    assert await _abandon_own(db, writer, dead, LSF) is True
+
+    snapshot = await reader.settled()
+    assert not isinstance(snapshot, Unsettled) and snapshot.writing is None, "the write was not closed"
+    assert {scope: snapshot.epoch(scope) for scope in SCOPES} == dict.fromkeys(SCOPES, settled), (
+        "the abandon moved a scope of a write begun withheld"
+    )
+    assert snapshot.withheld == frozenset(SCOPES)
+    assert writer.in_flight_from is None
+    with pytest.raises(ValueError, match="not the write in progress"):
+        await _commit(db, writer, dead, LSF)
+    before = _undated(db)
+    assert await _abandon_own(db, writer, dead, LSF) is False
+    assert _undated(db) == before, "an abandon asked again changed a row"
+
+
+@pytest.mark.parametrize("withheld", [False, True])
+async def test_a_writer_s_own_abandon_leaves_exactly_the_rows_a_reader_s_abandon_leaves(withheld: bool) -> None:
+    """Flips if the own abandon moves, keeps or withholds anything other than a reader's abandon of the same write once
+    its lease lapsed (every row the same, dates aside), or sends a statement a reader's abandon does not, so old pods
+    and new roll side by side."""
+    db, lease = EpochsDb(), _Lease()
+    twin, twin_lease = EpochsDb(), _Lease()
+    versions = []
+    for each, each_lease in ((db, lease), (twin, twin_lease)):
+        await _settled_scopes(each, each_lease)
+        writer = _epochs(each, each_lease)
+        version = await _begin(each, writer, LSF, withheld=withheld)
+        await _write(each, writer, version, SCOPES, LSF)
+        versions.append((writer, version))
+    (writer, dead), (_, twin_dead) = versions
+    assert dead == twin_dead
+
+    since = len(db.statements())
+    assert await _abandon_own(db, writer, dead, LSF) is True
+    own = {sql for _conn, sql, _args in db.statements(since)}
+    twin_lease.held_keys.clear()
+    twin_since = len(twin.statements())
+    assert not isinstance(await _epochs(twin, twin_lease, lanes=()).settled(), Unsettled)
+    theirs = {sql for _conn, sql, _args in twin.statements(twin_since)}
+
+    assert _undated(db) == _undated(twin)
+    assert own <= theirs, f"the own abandon sent statements a reader's abandon does not: {sorted(own - theirs)}"
+
+
+async def test_a_writer_s_own_abandon_is_refused_at_once_behind_an_open_data_transaction() -> None:
+    """Flips if the own abandon waits on (or runs beside) a data transaction of the write still open, which holds the
+    lane's record; or if it takes a lane this writer did not declare."""
+    db, lease = EpochsDb(), _Lease()
+    writer = _epochs(db, lease)
+    version = await _begin(db, writer, LSF, withheld=True)
+    conn = db.connection()
+    async with CallerTransaction(conn):
+        await writer.touch(version, SCOPES, conn=conn, lane=LSF)
+        with pytest.raises(EpochRecordBusyError):
+            await _abandon_own(db, writer, version, LSF)
+    assert writer.in_flight_from == version
+    with pytest.raises(ValueError, match="was not declared"):
+        await _abandon_own(db, writer, version, "other")
+    assert await _abandon_own(db, writer, version, LSF) is True
 
 
 async def test_a_lane_commit_releasing_the_old_lane_moves_the_withheld_mark_a_dead_write_left_there() -> None:

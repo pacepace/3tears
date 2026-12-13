@@ -1470,6 +1470,83 @@ async def test_the_label_names_the_scopes_held_only_because_a_dead_write_withhel
     assert stamp.withheld == frozenset({"state:IL"}), "a scope the copy is behind a commit of was called only withheld"
 
 
+class _TouchedAfterRead(_Scopes):
+    """the writer's record, with a write's touch and data commit landing right after one read of it answered: the copy
+    read the stamp, then the commit was heard before it took its marks."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.after_read: tuple[int, Callable[[], Any]] | None = None
+        self.fired = False
+
+    async def settled(self) -> Any:
+        answer = await super().settled()
+        if self.after_read is not None and self.after_read[0] == self.reads:
+            self.fired = True
+            await self.after_read[1]()
+        return answer
+
+
+def _past(mark: str | None, token: str) -> bool:
+    """whether a table's mark is at or past ``token`` (both ``inc:<n>``)."""
+    return mark is not None and int(mark.split(":")[1]) >= int(token.split(":")[1])
+
+
+async def test_a_label_saying_only_withheld_never_sits_beside_a_mark_past_a_live_writes_commit() -> None:
+    """The one assumption ``WriterDrops``' prune rests on (reports' dev, 2026-12-13 05:41Z, the forecast loader waiting
+    on itself: an applied note entry whose scopes are all only withheld is let go). Flips if a pinned version of the
+    copy (``CopyFollower.current``, what ``WriterCopy.of`` reads) carries a label saying a scope is only withheld while
+    its table's mark is at or past a commit of a write in progress that touched that scope: then the writer would let
+    that live write's entry go while the copy still lacks its rows. The race: a dead write left IL withheld; a new
+    write touches IL and its data commit lands right after the copy's pass read the stamp (still saying withheld), and
+    is heard before the pass takes its marks."""
+    lock = _TouchedAfterRead()
+    registry = CollectionRegistry()
+    l3, log, backend, follower = _scoped_world(lock, registry=registry)
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    await follower.warm()
+    assert await follower.catch_up()
+    # a write died part way through IL, withheld; no write in progress
+    l3.put([("IL", 0, 50)])
+    log.commit([("IL", 0)])
+    lock.withheld = lock.only_withheld = frozenset({"state:IL"})
+    assert await follower.catch_up()
+    assert follower.stamp.withheld == frozenset({"state:IL"})
+    settled_il = _of(backend, "IL")
+    live: list[str] = []
+
+    async def lands() -> None:
+        # a new write touches IL (no longer only withheld) and its first data commit lands and is heard
+        lock.held = frozenset({"state:IL"})
+        lock.only_withheld = frozenset()
+        l3.put([("IL", 3, 99)])
+        live.append(log.commit([("IL", 3)]))
+        await registry.catch_up_generation(_TABLE, live[0], changes=log)
+
+    lock.after_read = (lock.reads + 1, lands)
+    for _ in range(4):
+        await follower.catch_up()
+        async with follower.current() as (_state, stamp, marks):
+            if live and _past(marks.get(_TABLE), live[0]):
+                assert "state:IL" not in getattr(stamp, "withheld", frozenset()), (
+                    "a label said IL was only withheld beside a mark past a live write's commit of it"
+                )
+        assert _of(backend, "IL") == settled_il, "a live write's rows of a held scope were applied"
+    assert lock.fired and live
+    stamp = follower.stamp
+    assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held and "state:IL" not in stamp.withheld
+    # the write commits IL: the copy applies it, past the live commit, IL neither held nor withheld
+    lock.commit("state:IL")
+    lock.held = None
+    lock.withheld = frozenset()
+    assert await follower.catch_up()
+    async with follower.current() as (_state, stamp, marks):
+        assert _past(marks.get(_TABLE), live[0])
+        assert "state:IL" not in getattr(stamp, "withheld", frozenset())
+    assert _copy(backend) == l3.held()
+
+
 async def test_a_new_replica_is_ready_during_a_long_write_for_every_scope_it_can() -> None:
     lock = _Scopes()
     l3, log, backend, follower = _scoped_world(lock)

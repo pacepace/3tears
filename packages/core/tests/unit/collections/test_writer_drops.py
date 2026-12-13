@@ -617,6 +617,89 @@ async def test_a_scope_held_by_a_write_or_the_copys_lag_is_not_ready_however_rep
         assert await writer.ready(copy, {ga}, replacing={ga}) == frozenset(), "a state the copy is behind on was ready"
 
 
+async def test_an_applied_entry_whose_scopes_are_only_withheld_is_let_go_and_the_rescue_is_ready(world: _World) -> None:
+    """Reports' dev, 2026-12-13 05:41Z, the forecast loader waiting on itself. Flips if a note entry the copy has
+    applied stays noted because its scope is only withheld (a dead write's: no write in progress touches it): the
+    loader leaves a noted state out of its loads, only a load of it releases the withhold, so it never loads again. Or
+    if it is let go while a write in progress holds the scope (the label's ``held`` alone). Once let go, the rescue
+    replacing what the dead write left is ready."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    ga = writer.scope_of("GA")
+    dead = await _named(writer, world, _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), "inc:3")
+    # the dead update's landed commit
+    writer.committed(dead, "inc:4")
+    with world.at("inc:4", held=frozenset({ga})) as copy:
+        assert await writer.ready(copy, ()) == frozenset()
+    assert writer.noted == ("inc:4",), "an applied entry was let go while a write in progress holds its scope"
+    # the update is abandoned: its scope is only withheld, and the copy has applied the commit
+    with world.at("inc:4", withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, ()) == frozenset()
+        assert not writer.noted, "an applied entry whose scope is only withheld stayed noted"
+        assert writer.remembering == frozenset()
+        assert await writer.ready(copy, {ga}, replacing={ga}) == {ga}, "the rescue was refused"
+
+
+async def test_an_applied_removal_of_every_scope_is_let_go_when_the_held_scopes_are_only_withheld(
+    world: _World,
+) -> None:
+    """The every-scope form of the case above. Flips if an applied removal spanning every scope (the empty prefix)
+    stays noted while every held scope is only withheld, or is let go while a write in progress holds any scope."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    writer.removed("inc:4", prefixes=[{}])
+    with world.at("inc:4", held=frozenset({"state:CA"}), withheld=frozenset({"state:GA"})) as copy:
+        assert await writer.ready(copy, ()) == frozenset()
+    assert writer.noted == ("inc:4",), "an every-scope removal was let go while a write in progress holds a scope"
+    with world.at("inc:4", withheld=frozenset({"state:GA", "state:CA"})) as copy:
+        assert await writer.ready(copy, ()) == frozenset()
+    assert not writer.noted, "an applied every-scope removal stayed noted beside scopes only withheld"
+
+
+async def test_an_entry_the_copy_has_not_applied_is_kept_whatever_its_scopes_are(world: _World) -> None:
+    """Flips if the prune lets go an entry whose token the copy's mark has not reached because its scope is only
+    withheld: the copy lacks that commit's rows, so the refusal of a rescue touching it must still hold (that refusal:
+    test_a_scope_held_by_a_write_or_the_copys_lag_is_not_ready_however_replaced)."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    ga = writer.scope_of("GA")
+    named = await _named(writer, world, _rows(("GA", 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), "inc:3")
+    writer.committed(named, "inc:4")
+    writer.removed("inc:5", prefixes=[{}])
+    with world.at("inc:3", withheld=frozenset({ga})) as copy:
+        assert await writer.ready(copy, ()) == frozenset()
+        assert writer.noted_why(copy).behind == {ga}
+    assert writer.noted == ("inc:4", "inc:5"), "an entry the copy has not applied was let go"
+
+
+async def test_the_note_says_why_each_scope_is_still_noted_from_memory(world: _World) -> None:
+    """Reports' dev, 2026-12-13 05:41Z: the loader waited for its copy whenever a state was noted, never asking whether
+    the wait could end. Flips if ``noted_why`` does not tell a scope the copy's next apply releases (``behind``: the
+    entry's token past the copy's mark) from one only a write in progress releases (``held``: applied, its scope held
+    for that write), names a scope in both kinds of entry as held, names an applied entry only withheld at all, or
+    sends any statement (the fixture's tripwire)."""
+    await world.apply(_rows(("GA", 1, "r", "lsf a run 1", "2026-11-03T20:00:00Z")))
+    writer = _writer(world, _Head("inc:3"))
+    ga, ca, tx = (writer.scope_of(state) for state in ("GA", "CA", "TX"))
+    for state, token in (("GA", "inc:4"), ("TX", "inc:5"), ("CA", "inc:6"), ("GA", "inc:7")):
+        with world.at("inc:3") as copy:
+            scope = writer.scope_of(state)
+            assert await writer.ready(copy, {scope}) == {scope}
+            named = await writer.name(_rows((state, 9, "r", "lsf a run 9", "2026-11-03T21:00:00Z")), copy)
+        writer.committed(named, token)
+    with world.at("inc:3") as copy:
+        assert writer.noted_why(copy).behind == {ga, ca, tx} and writer.noted_why(copy).held == frozenset()
+    # the copy has applied through inc:6: GA's inc:4 and CA's are applied, held by a write; TX's only withheld goes;
+    # GA's inc:7 is still past the mark, so GA is behind
+    with world.at("inc:6", held=frozenset({ga, ca}), withheld=frozenset({tx})) as copy:
+        why = writer.noted_why(copy)
+    assert why.behind == {ga} and why.held == {ca} and why.scopes == {ga, ca}
+    assert writer.noted == ("inc:4", "inc:6", "inc:7")
+    with world.at("inc:7", withheld=frozenset({ga, ca, tx})) as copy:
+        assert writer.noted_why(copy).scopes == frozenset()
+    assert not writer.noted
+
+
 async def test_with_nothing_withheld_replacing_changes_no_answer_and_reads_nothing_more(world: _World) -> None:
     """Flips if ``replacing`` changes readiness when no state is withheld: every answer, the head's reads and the
     naming's reads are those of the same calls without it."""

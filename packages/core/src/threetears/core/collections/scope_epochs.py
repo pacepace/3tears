@@ -1146,6 +1146,64 @@ class ScopeEpochs:
             )
         await self.commit(version, (), conn=conn, lane=lane)
 
+    async def abandon_own(self, version: int, *, conn: Any, lane: str) -> bool:
+        """abandon this writer's own write ``version`` of ``lane`` now, under its lease, in the caller's transaction:
+        the lane's record locked without waiting, then what the write left committed as a reader's abandon and a new
+        holding's begin commit it (:meth:`_commit_left`: a write begun withheld has every scope its lane's marks hold
+        withheld first, so no scope moves). The write leaves :attr:`in_flight_from`.
+
+        WHY (reports' dev, 2026-12-13 05:41Z, the forecast loader waiting on itself): an LSF update died part way on an
+        L3 statement timeout and the process stayed up. Its write stayed in progress until the lane's next begin, and
+        the loader would not begin again until its copy caught up with that write's own commits, which a write in
+        progress keeps held. Closed at once, its scopes are only withheld, and the writer's note lets those commits go
+        (``WriterDrops``' "A scope a dead write withheld").
+
+        The statements are those a supersede and a reader's abandon already send (a keyed lock of one record, the
+        lane's own marks through the pending index, the commit's), so old and new pods roll side by side. Asked again
+        for a write no longer in progress (a retry after an L3 failure, or after another begin or abandon closed it), it
+        changes nothing.
+
+        :param version: the write, as :meth:`begin` answered it
+        :ptype version: int
+        :param conn: the caller's connection, its transaction opened by ``CallerTransaction``; commit it to make the
+            abandon stick
+        :ptype conn: Any
+        :param lane: the write's lane, one this writer declared
+        :ptype lane: str
+        :return: True when it abandoned the write; False when the write was no longer the lane's in progress (nothing
+            changed)
+        :rtype: bool
+        :raises EpochRecordBusyError: when a data transaction of the write, or a racing ``begin``, holds the lane's
+            record (refused at once, never waited on)
+        :raises ValueError: when ``lane`` is not one this writer declared
+        """
+        if lane not in self._lanes:
+            raise ValueError(f"lane {lane!r} was not declared (ScopeEpochs(lanes=...) declares {sorted(self._lanes)})")
+        CallerTransaction.join(conn, writer="ScopeEpochs.abandon_own")
+        await self._bound_idle(conn)
+        try:
+            record = await read_row(
+                conn,
+                self.table_name,
+                by={"scope": _lane_record(lane)},
+                columns=("writing", "pending"),
+                records=True,
+                lock=Lock.UPDATE_NOWAIT,
+            )
+        except asyncpg.exceptions.LockNotAvailableError as exc:
+            # the one type a refused NOWAIT arrives as, on a direct pool and through the L3 broker alike
+            raise EpochRecordBusyError(
+                f"{self._collection.table_name}: a data transaction of write {version}, or a racing begin, holds the "
+                f"record of lane {lane}; the write cannot be abandoned until it ends"
+            ) from exc
+        if record is None or record["writing"] is None or int(record["writing"]) != version:
+            # closed already: committed, superseded, or abandoned by an earlier call
+            if self._open.get(lane) == version:
+                self._open = frozen({held: begun for held, begun in self._open.items() if held != lane})
+            return False
+        await self._commit_left(version, lane, record, conn=conn, why="its own writer abandoned it")
+        return True
+
     async def begin(self, *, conn: Any, lane: str | None = None, withheld: bool = False) -> int:
         """take the next version for a write, and record the write as in progress.
 
