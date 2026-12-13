@@ -95,7 +95,28 @@ measure: the share cacheable, the share served when an unchanged tree runs again
   the numbers support);
 - changing testament, prawduct or any library (findings are written up, chunk 08).
 
-**Decisions made mid-build:** (none yet)
+**Decisions made mid-build:**
+- Run B (before, 8fe39f798, one run each, by the integrating session; outputs and `before.sh` in the session's
+  scratch `cache-measure/`): default 64,575 items, 37,871 cacheable (58.6%), 26,685 not, 19 declared
+  (`testament cacheability --offline --json`, B1-cache); B1 exit 1 (3 release-tag failures from #1410's base, 1
+  loop-stall flake), default wall 302 s (client `total_s`), test time 10,794 s (`report.suites.default.durations`).
+  B2, the same tree with the cache allowed: 35,956 of 64,594 served (55.7%, `report.cache.fates`); its wall (511 s) is
+  noise, brooks-14th-mbp was overloaded. Closure breadth: every one of the 200 files `top_files` lists (196 non-test
+  modules) is in all 18,602 keyed results' closures, so the true count is at least 196 and `--limit` caps it.
+- Run B's process-scope causes on this base: `row_epoch._wall_ms` reached at import through
+  `test_stamp_wire.py`'s module constant (580 alone), `test_assignment_customer.py`'s parametrize ids (B2: 4,185),
+  evals' `analysis/stats.py` (`_repeated_reach`, `bet_order`; chunk 05). Chunk 04 starts with the two test files,
+  before run P, since the pin cannot reach a read at import; a static scan of every test tree for import-time
+  clock and id calls found eight such files outside evals (acl, conversations, core), all fixed the same way.
+- 01: the guard also holds the converse: only suites that start the services or are exclusive may decline whole, so
+  `default` and `release` can never be declined to quiet their causes.
+- 02: anchor 2026-12-01T00:00:00Z: recent, so a test whose fixtures carry dates near today behaves pinned as it does
+  on the real clock; a certificate or other outside-clock comparison takes the marker rather than a later anchor.
+- 07 deferred to the owner: the repo holds no testament agent block to refresh (the advice fires because none exists).
+  Adding v9 puts 163 lines into every session's context, and its "run `testament run`, not pytest" overlaps the repo's
+  own "always the scripts" rule, which hands off to testament. Asked rather than added.
+- 04: what the pin leaves live in the touched files: `nats_proxy._ProxyConnection._copy_payload` / `_tx_payload`
+  (`os.urandom` on a thread other than the test's); `nats_proxy.py` is #1447/#1461's, so written up.
 
 **Level:** Medium-high. The pin's mechanics are documented (`testament guide optimize nondeterminism`, the manifest
 reference); which tests turn red under it is known only after the pinned run.
