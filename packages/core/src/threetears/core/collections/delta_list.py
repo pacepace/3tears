@@ -221,6 +221,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.collections.generation import split_generation_token
 from threetears.core.process_workers import JobCost, ProcessWorkers, job_cost, job_costs, with_job_costs
 from threetears.core.utils.atomic_write import atomic_write_sync
+from threetears.interfaces.errors import PicklesWhole
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -713,7 +714,7 @@ def _starts_after(base: Path, table: str, incarnation: str, floor: int) -> str |
     return None if held is None else held[1]
 
 
-class _PlaceNotHeld(DeltaListMismatchError):
+class _PlaceNotHeld(PicklesWhole, DeltaListMismatchError):
     """the list holds no place the reader's: an entry at or below it past the reader's token, or the writer's reach
     at or past the token at a place below it, or a place past 0 under a list starting at or after the token. Never
     leaves :func:`_read_list_job`, which answers it ``before_list`` (the list starts after the token), from the reset
