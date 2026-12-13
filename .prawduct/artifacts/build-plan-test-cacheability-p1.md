@@ -140,6 +140,12 @@ measure: the share cacheable, the share served when an unchanged tree runs again
 - 04, the host name, left on purpose (review R-1): run P names no `host` cause at all (no item's cause is one); the
   survey's single host site (`search/extract.py` `_record_from_elsewhere`) is in #1473's and #1306's files and is
   written up there. (The cgroup read R-1 also named is answered by `THREETEARS_CPUS`: see 07 above.)
+- 05, one evals change rides the develop PR (cumulative review, 2026-12-13): the two run-start tests in
+  `packages/evals/tests/test_providers_model.py` are marked `testament_pin(clock="live")` here, not on the evals
+  branch. The pin that makes them flaky is `.testament.toml`'s, which this develop PR adds and which applies to
+  develop's own copy of those tests; the marker has to land with the pin on the same line, or develop's suite carries
+  the flake. evals/main gets both together when develop merges in, as it gets the pin (the evals branch carries
+  neither, by the decision below). Two decorator additions on a test file, no product code.
 - 05: the evals branch is cut from evals/main's tip at the time (98f57657, which contains ea4371512) and carries the
   same pin table; evals/main already draws `bet_order` and `_repeated_reach` from its own `SeededDraw`, so the largest
   process-scope evals cause in develop's run is fixed on the evals line already and reaches develop with its next
