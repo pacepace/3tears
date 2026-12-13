@@ -1470,6 +1470,52 @@ async def test_the_label_names_the_scopes_held_only_because_a_dead_write_withhel
     assert stamp.withheld == frozenset({"state:IL"}), "a scope the copy is behind a commit of was called only withheld"
 
 
+@pytest.mark.parametrize("withheld_before_checkpoint", [False, True])
+async def test_a_copy_started_from_a_checkpoint_labels_a_dead_writes_withheld_scope_only_withheld(
+    withheld_before_checkpoint: bool,
+) -> None:
+    """Flips if a copy started from a checkpoint, while a dead write leaves IL withheld, labels IL held by a write in
+    progress (not in ``PartialStamp.withheld``) on its first pass or a later one: its writer's drops then neither rescue
+    IL nor load it (reports' dev, 2026-12-13 16:10Z, ``diagnosis-lsf-spin-after-restart``, the volume's twin). The
+    checkpoint is written before the withhold (a settled stamp) or after it (the label keeping IL at its epoch)."""
+    lock = _Scopes()
+    l3, log, store, pointers = _L3(), _Log(), _Store(), _Pointers()
+    l3.put(_rows("VA", 5) + _rows("IL", 5))
+    log.commit([("VA", i) for i in range(5)] + [("IL", i) for i in range(5)])
+    codec: dict[str, Any] = {"encode_stamp": _encode_scoped, "decode_stamp": _decode_scoped}
+    _, writer, _ = _replica(l3, log, lock, store, pointers, "a", **codec)
+    assert not await writer.start()
+    assert await writer.catch_up()
+    settled_il = _l3_of(l3, "IL")
+
+    def dies() -> None:
+        # a write died part way through IL, withheld; no write in progress
+        l3.put([("IL", 0, 50)])
+        log.commit([("IL", 0)])
+        lock.withheld = lock.only_withheld = frozenset({"state:IL"})
+
+    if withheld_before_checkpoint:
+        dies()
+        assert await writer.catch_up()
+        assert writer.stamp.withheld == frozenset({"state:IL"})
+    await writer.checkpointed()
+    assert "votes-ckpt" in pointers.entries
+    if not withheld_before_checkpoint:
+        dies()
+    second, follower, _ = _replica(l3, log, lock, store, pointers, "b", **codec)
+    await follower.start()
+    for attempt in range(3):
+        await follower.catch_up()
+        stamp = follower.stamp
+        assert isinstance(stamp, PartialStamp) and stamp.held == frozenset({"state:IL"}), stamp
+        assert stamp.withheld == frozenset({"state:IL"}), (
+            f"pass {attempt + 1} after the start labelled IL held by a write in progress, not only withheld"
+        )
+    assert [row for row in _copy(second) if row[0] == "IL"] == settled_il, (
+        "a withheld scope's half-written rows were applied"
+    )
+
+
 class _TouchedAfterRead(_Scopes):
     """the writer's record, with a write's touch and data commit landing right after one read of it answered: the copy
     read the stamp, then the commit was heard before it took its marks."""
