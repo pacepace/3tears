@@ -42,10 +42,11 @@ from collections.abc import Sequence
 from typing import Any, Final
 
 from threetears.core.ddl.row_epoch import RESTORE_DECLARATION_MARK
-from threetears.interfaces.keyed.keys import prefix_text
+from threetears.interfaces.keyed.keys import RUN_MARKER_VERSION, prefix_text
 
 __all__ = [
     "RUN_MARKERS_TABLE",
+    "RUN_MARKERS_EXPAND",
     "TABLE_RESET_SCOPE",
     "record_table_reset",
     "run_marker_insert_sql",
@@ -60,6 +61,14 @@ _RUN_MARKER_COLUMNS: Final[tuple[str, ...]] = ("table_name", "scope", "prefix", 
 
 #: what a marker's ``prefix`` joins the prefix's values with: chr(31), as a change note's ``key_text`` joins a key's
 _PREFIX_SEPARATOR: Final[str] = "\x1f"
+
+#: the expand step adding :data:`RUN_MARKER_VERSION` to a run-marker table made before it (the owner's ruling of
+#: 2026-12-13, design A of ``design-dead-write-rows-stay-out``: a dead write's clear of a run counts for no reader).
+#: Nullable, no default and no index: on PostgreSQL and YugabyteDB alike a catalog change alone, no row rewritten, and
+#: an older writer's insert, which names the four columns, writes NULL, read as "counts". Run it in the consumer's
+#: migration of the schema holding the table, before any writer stamps a marker
+#: (``SchemaBackedCollection.delete_prefixes(source_version=...)``)
+RUN_MARKERS_EXPAND: Final[str] = f"ALTER TABLE {RUN_MARKERS_TABLE} ADD COLUMN IF NOT EXISTS {RUN_MARKER_VERSION} BIGINT"
 
 #: the ``scope`` of a table's reset marker (its ``prefix`` empty): the whole table, emptied at the marker's epoch.
 #: chr(30), the record separator: no scope column's value a scope epochs table names, and no run's prefix
@@ -82,9 +91,14 @@ def _text_term(placeholder: str, declared: str) -> str:
     return prefix_text(placeholder, declared)
 
 
-def run_marker_insert_sql(declared: Sequence[str], scope_position: int, *, table: str = RUN_MARKERS_TABLE) -> str:
+def run_marker_insert_sql(
+    declared: Sequence[str], scope_position: int, *, table: str = RUN_MARKERS_TABLE, stamped: bool = False
+) -> str:
     """the statement that writes one run marker: ``$1`` the table marked, ``$2`` the delete's epoch, ``$3``... the
-    prefix's values in key order, each bound as its column's type and cast to text by the database.
+    prefix's values in key order, each bound as its column's type and cast to text by the database; ``stamped``, the
+    write's version (:data:`RUN_MARKER_VERSION`) bound after them, so a reader judging which writes count
+    (``threetears.interfaces.keyed.keys.CountCut``) judges the marker as it judges a row. Unstamped, the column is left
+    out (NULL: counts), so the statement runs on a table the expand step has not reached.
 
     :param declared: each prefix column's type as declared (``format_type``), in key order; TRUSTED (the catalog's or a
         schema's)
@@ -93,6 +107,9 @@ def run_marker_insert_sql(declared: Sequence[str], scope_position: int, *, table
     :ptype scope_position: int
     :param table: the run-marker table as the statement names it (bare, resolved by the session's ``search_path``)
     :ptype table: str
+    :param stamped: bind the write's version after the prefix's values (the table holds :data:`RUN_MARKERS_EXPAND`'s
+        column)
+    :ptype stamped: bool
     :return: the ``INSERT``
     :rtype: str
     :raises ValueError: when the prefix is empty or the scope is not one of its columns
@@ -102,10 +119,12 @@ def run_marker_insert_sql(declared: Sequence[str], scope_position: int, *, table
     if not 0 <= scope_position < len(declared):
         raise ValueError(f"a run marker's scope is one of its prefix's {len(declared)} columns, got {scope_position}")
     terms = [_text_term(f"${index + 3}", kind) for index, kind in enumerate(declared)]
+    columns = (*_RUN_MARKER_COLUMNS, RUN_MARKER_VERSION) if stamped else _RUN_MARKER_COLUMNS
+    version = f", ${len(declared) + 3}::bigint" if stamped else ""
     return (
-        f"INSERT INTO {table} ({', '.join(_RUN_MARKER_COLUMNS)}) "
+        f"INSERT INTO {table} ({', '.join(columns)}) "
         f"VALUES ($1, {terms[scope_position]}, "
-        f"array_to_string(ARRAY[{', '.join(terms)}], chr({ord(_PREFIX_SEPARATOR)})), $2)"
+        f"array_to_string(ARRAY[{', '.join(terms)}], chr({ord(_PREFIX_SEPARATOR)})), $2{version})"
     )
 
 

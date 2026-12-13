@@ -28,13 +28,26 @@ below the start's version, and a held scope's bound is the newest write that fin
 (:func:`~threetears.core.collections.complete_copy.committed_bounds`). A file of the older, unversioned name, and a
 table with no scope, fold as before. Each table the fold publishes says whether every part was built so
 (:attr:`~threetears.core.collections.volume_fulls.FullTable.commit_gated`): a table's parts an ungated writer built count
-once the start's read found none of its scopes held, or once each held one was settled since; a rebuild or recovery
-from L3 does not apply the rule yet, so a table it publishes is not gated until the next start finds its scopes clear.
+once the start's read found none of its scopes held, or once each held one was settled since; a table rebuilt or
+recovered from L3 under the rule (below) counts once no write still open when it read holds one of its scopes.
 WHY (reports' dev, 2026-12-13): an LSF update died part way, its state stayed withheld, and the fold had already folded
 its part-way rows into the state's part; a copy started from the volume served them, labelled with the state's last
 committed epoch. Rests on one lane writing a scope at a time (reports moved each family of scopes to one lane, the
 owner's ruling of 2026-12-11): another lane's commit of the same scope while a write runs would move its epoch past
 the running write's version.
+
+**The reads from L3 obey the rule too** (the same ruling: "every reader obeys it"). L3 holds a dead write's rows as
+each key's newest version, so a rebuild or a recovery that read each key's newest version put them back into a part.
+A commit-gated fold reads, of a scoped table holding the write version column (``version_column``, reports'
+``source_version``), each key's newest version that counts: written by no versioned write, or by a version at most its
+scope's committed bound (the bounds the fold judges shares by), or by a write still open when the read began (its rows
+are applied again over the read, as any commit landing during a read is; its scopes stay unvouched until a commit
+told moves them). The rule is one predicate (:class:`~threetears.interfaces.keyed.keys.CountCut`), judged inside each
+key's ``DISTINCT ON`` and on each run marker, riding the reads' own keys (:func:`~threetears.interfaces.keyed.keys.
+counting`): a recovery of five changed keys still reads those five keys' versions, never a state's part. A key only a
+dead write wrote reads as absent, so the recovery writes it a delete marker; a dead write's share is covered by the
+rows read under the rule, so it is dropped as the rebuild or recovery covers any told before its generation, never
+folded later.
 
 **How a state folds** (decisions 9 and 19). The old part's rows, then each delta's rows of the state in commit order,
 merged as L3 merged them (:func:`~threetears.core.testing.delta_files.apply_delta_row`: a column the write left out
@@ -293,6 +306,7 @@ from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyse
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import ArrowL3Reader
 from threetears.core.sql_fragments import quote_identifier
+from threetears.interfaces.keyed.keys import CountCut, counting
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.core.collections.volume_fulls import (
     PIECES_2_LAYOUT,
@@ -967,6 +981,7 @@ class _KeptRead:
     :ivar rows: its rows
     :ivar known: its delta files told before the generation was read (covered by the rows)
     :ivar asked: the table's asks applied before the generation was read
+    :ivar cut: the count cut it was read under (:meth:`DeltaFolds._count_cuts`), or None
     """
 
     term: int
@@ -976,6 +991,7 @@ class _KeptRead:
     rows: int
     known: frozenset[str]
     asked: int
+    cut: CountCut | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1341,6 +1357,10 @@ class DeltaFolds:
         commit and hands :meth:`start` its record of the held scopes (``scopes=``). False folds every share told, as
         before, and publishes no table gated
     :ptype commit_gated: bool
+    :param version_column: the column holding each row's write version (reports' ``source_version``): a commit-gated
+        fold's rebuild and recovery from L3 read, of a scoped table holding it, each key's newest version that counts
+        (module docstring, "The reads from L3 obey the rule too"); a table without it is read as before
+    :ptype version_column: str
     :raises ValueError: when ``retention`` is neither, ``"delete"`` comes with no ``copies``, or a table read by its
         record has no state scope to read it by
     """
@@ -1358,6 +1378,7 @@ class DeltaFolds:
         retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         kept_record: KeepRecord | None = None,
         commit_gated: bool = False,
+        version_column: str = "source_version",
     ) -> None:
         if retention not in DELTA_RETENTIONS:
             raise ValueError(f"a fold's retention is one of {DELTA_RETENTIONS}, not {retention!r}")
@@ -1571,6 +1592,13 @@ class DeltaFolds:
         #: whether a share folds only once its write committed its state (module docstring, "A share folds only once
         #: its write committed the state")
         self._commit_gated: Final = commit_gated
+        #: the column a row's write version is in (:class:`~threetears.interfaces.keyed.keys.CountCut`)
+        self._version_column: Final = version_column
+        #: the scopes a write still open held pending at the start (its record's pending scopes, not withheld), less
+        #: those a commit told has moved since: a read from L3 counts an open write's rows (it is applied again over the
+        #: read), so a table read so is vouched only once none of these is its scope (:meth:`_cut_vouched`). A
+        #: read-only snapshot replaced whole by the owner
+        self._open_scopes: frozenset[str] = frozenset()
         #: each scope's committed bound as the writer last told it (:meth:`settled`) or its start's read of the held
         #: scopes found it: a share of the scope written by a version at or below it folds. One entry a scope held at
         #: the start or moved since, never a row: a read-only snapshot replaced whole by the owner
@@ -1817,6 +1845,7 @@ class DeltaFolds:
             {scope: max(self._settled.get(scope, floor), epoch) for scope, epoch in settled.epochs.items()},
         )
         moved = frozenset(settled.epochs)
+        self._open_scopes = self._open_scopes - moved
         self._unvouched = MappingProxyType(
             {table: None if held is None else held - moved for table, held in self._unvouched.items()}
         )
@@ -1834,6 +1863,83 @@ class DeltaFolds:
             return None
         vouched = tuple(sorted(table for table, held in self._unvouched.items() if held is not None and not held))
         return self._settled_floor, tuple(sorted(self._settled.items())), vouched
+
+    def _count_cuts(self, names: Collection[str]) -> Mapping[str, CountCut]:
+        """the count cut each of ``names`` is read from L3 under (module docstring, "The reads from L3 obey the rule
+        too"): a commit-gated fold's, of a scoped table holding :attr:`_version_column`, once a start learned the held
+        scopes. Each scope's bound as :attr:`_settled` names it, else the floor; the writes still open (from
+        :meth:`_folded_below`) count. Empty for a fold not gated. Plain data: one entry a held or settled scope of the
+        table (372 on reports' dev, 2026-12-13).
+
+        :param names: the tables about to be read
+        :ptype names: Collection[str]
+        :return: each table read under a cut -> its cut
+        :rtype: Mapping[str, CountCut]
+        """
+        if not self._commit_gated or self._term is None:
+            return MappingProxyType({})
+        cuts: dict[str, CountCut] = {}
+        for name in names:
+            table = self.tables[name]
+            if table.scope is None or self._version_column not in dict(table.kinds):
+                continue
+            column, prefix = table.scope
+            cuts[name] = CountCut(
+                column=column,
+                version=self._version_column,
+                floor=self._settled_floor,
+                bounds=tuple(
+                    sorted(
+                        (scope.removeprefix(prefix), bound)
+                        for scope, bound in self._settled.items()
+                        if scope.startswith(prefix)
+                    )
+                ),
+                open_from=self._folded_below(),
+            )
+        return MappingProxyType(cuts)
+
+    def _cut_vouched(self, name: str, cut: CountCut | None) -> frozenset[str] | None:
+        """the scopes of ``name`` a read from L3 under ``cut`` may hold rows of a write that has not committed them:
+        the writes still open when it read (:attr:`_open_scopes` of the start's, and each share told of a version at or
+        past ``cut.open_from`` that its scope's bound has not reached). None when it cannot say: no cut, or a file of an
+        open write is told and not yet shared among its states. Empty: every part it built holds only committed rows.
+
+        WHY the open writes' rows count at all: a commit landing during a read is in the rows read and applied again
+        over them (module docstring, "The rebuild from L3"); leaving them out, the files told before the generation
+        would be claimed by the rebuilt full without their rows. Their scopes stay unvouched until a commit told moves
+        them, as a start's held scopes do.
+
+        Not seen: a data transaction of a write this fold was never told of that lands during the read and is told
+        after the publish (the writer tells each one as it commits, so the window is that one tell).
+
+        :param name: the table read
+        :ptype name: str
+        :param cut: its cut, or None
+        :ptype cut: CountCut | None
+        :return: the scopes, or None
+        :rtype: frozenset[str] | None
+        """
+        if cut is None or cut.open_from is None:
+            return None
+        table = self.tables[name]
+        assert table.scope is not None  # noqa: S101 -- a cut is made only for a scoped table
+        prefix = table.scope[1]
+        if any(
+            table_name == name and ((version := delta_file_version(file)) is None or version >= cut.open_from)
+            for table_name, file, _ in (*self._queued, *self._taken)
+        ):
+            return None
+        open_shares = {
+            share[1]
+            for share in self._pending
+            if share[0] == name
+            and share[1] is not None
+            and (version := delta_file_version(share[2])) is not None
+            and version >= cut.open_from
+            and version > self._settled.get(share[1], self._settled_floor)
+        }
+        return frozenset(scope for scope in self._open_scopes | open_shares if scope.startswith(prefix))
 
     async def start(
         self,
@@ -2012,6 +2118,9 @@ class DeltaFolds:
             }
         )
         self._settled_floor = version - 1
+        # the start's own write, and any other write in progress, holds its scopes pending, not withheld: rows of those
+        # a read from L3 counts (CountCut.open_from)
+        self._open_scopes = frozenset(held.pending - held.withheld)
         self._unvouched = MappingProxyType(
             {
                 name: None
@@ -3032,11 +3141,15 @@ class DeltaFolds:
         )
         return self._behind
 
-    def _published_one(self, table: str) -> None:
+    def _published_one(self, table: str, vouched: frozenset[str] | None = None) -> None:
         """count a rebuild's or a recovery's publish, and name it to the :meth:`start` running.
 
         :param table: the table published
         :ptype table: str
+        :param vouched: the scopes its parts may still hold an uncommitted write's rows of (:meth:`_cut_vouched`):
+            its parts count under the rule once a commit told moved each; None when the read applied no count cut, so
+            they count only once a start finds none of the table's scopes held
+        :ptype vouched: frozenset[str] | None
         :return: nothing
         :rtype: None
         """
@@ -3044,9 +3157,10 @@ class DeltaFolds:
         if self._starting is not None:
             self._starting = (*self._starting, table)
         if table in self._unvouched:
-            # read from L3, which holds the rows of a write that never committed its state (the reads' rule is a later
-            # change): its parts count again only once a start finds none of its scopes held
-            self._unvouched = with_entry(self._unvouched, table, None)
+            # read from L3 under the count cut, its parts hold no row of a write that ended without committing its
+            # state: only an open write's rows are left to settle (module docstring, "The reads from L3 obey the rule
+            # too"). Read with none, L3 holds a dead write's rows, so not before the next start finds it clear
+            self._unvouched = with_entry(self._unvouched, table, vouched)
 
     async def wait(self) -> None:
         """wait for the round in progress, and any it starts, to end; then raise the first reset naming no file a
@@ -4550,6 +4664,9 @@ class DeltaFolds:
         )
         #: each table this writer reset itself, published empty at its reset's generation, never read from L3
         empties: list[tuple[str, tuple[str, ...], str, int]] = []
+        #: the count cut each table was read under (module docstring, "The reads from L3 obey the rule too"); a table
+        #: missing was read with none
+        cut_of: dict[str, CountCut] = {}
         try:
             #: each table read, with its generation: every generation read before any table's rows
             reads: list[tuple[str, str, FoldedTable, str]] = []
@@ -4605,6 +4722,8 @@ class DeltaFolds:
                     # as that try judged them, a commit told since open over them as for any read
                     known[name] = kept.known
                     asked[name] = kept.asked
+                    if kept.cut is not None:
+                        cut_of[name] = kept.cut
                     reused.append((name, kept.files, kept.token, kept.rows))
                     log.info(
                         "a table an earlier rebuild try read is kept: published, never read from L3 again",
@@ -4632,7 +4751,14 @@ class DeltaFolds:
                     continue
                 reads.append((name, why, self.tables[name], token))
             if reads:
-                staged = await self._read_tables(reader, tuple(reads), term=term, known=known, asked=asked)
+                # each key's newest version that counts, judged in every read of the rebuild (module docstring, "The
+                # reads from L3 obey the rule too"): the cut rides the reads' own keys, no read is added
+                cuts = self._count_cuts([name for name, _, _, _ in reads])
+                cut_of.update(cuts)
+                with counting(cuts):
+                    staged = await self._read_tables(
+                        reader, tuple(reads), term=term, known=known, asked=asked, cuts=cuts
+                    )
             staged = (*empties, *sorted((*reused, *staged)))
             if not staged:
                 self._rebuilding = None
@@ -4640,6 +4766,15 @@ class DeltaFolds:
             self._rebuilding = f"publishing the rebuilt full ({len(staged)} tables)"
             # every ask posted while the rows were read applied first: a file told meanwhile is open, never claimed
             self._drain()
+            # each table's scopes its parts may hold an uncommitted write's rows of: none, and it is published gated. A
+            # table reset here and published empty holds no row at all
+            empty_names = {name for name, _, _, _ in empties}
+            vouched = {
+                name: frozenset()
+                if name in empty_names and name in self._count_cuts([name])
+                else self._cut_vouched(name, cut_of.get(name))
+                for name, _, _, _ in staged
+            }
             handed = True
             answer = await self._workers.run(
                 rebuild_round,
@@ -4654,6 +4789,7 @@ class DeltaFolds:
                 self.retention,
                 await self._pinned_fulls(),
                 self._holding,
+                tuple(sorted(name for name, held in vouched.items() if held is not None and not held)),
             )
         except BaseException as error:  # prawduct:allow prawduct/broad-except -- a rebuild never fails a write: logged, counted, retried after the recheck's wait
             self._rebuilding = None
@@ -4728,7 +4864,7 @@ class DeltaFolds:
                 # owed again, never dropped by a rebuild that could not hold it
                 self._recheck = True
                 self._marked = True
-            self._published_one(name)
+            self._published_one(name, vouched.get(name))
             self._drop_covered(name, token, known[name])
             log.info(
                 "a table's full rebuilt from L3 and published",
@@ -4753,6 +4889,7 @@ class DeltaFolds:
         term: int,
         known: Mapping[str, frozenset[str]],
         asked: Mapping[str, int],
+        cuts: Mapping[str, CountCut] = MappingProxyType({}),
     ) -> tuple[tuple[str, tuple[str, ...], str, int], ...]:
         """read each table's rows from L3 beside the full, up to :attr:`rebuild` ``.tables`` tables and ``.streams``
         reads at once (:class:`RebuildConcurrency`), saying each table's read as it ends, and keeping it
@@ -4912,6 +5049,7 @@ class DeltaFolds:
                             rows=tally.rows,
                             known=known[name],
                             asked=asked[name],
+                            cut=cuts.get(name),
                         ),
                     )
                 if failed:
@@ -5296,14 +5434,23 @@ class DeltaFolds:
                 "floor names none of them, so each one's record is at or below it",
                 extra={"extra_data": {"table": name, "files": list(owed_held[:20]), "count": len(owed_held)}},
             )
+        # each key's newest version that counts (module docstring, "The reads from L3 obey the rule too"): the cut rides
+        # the recovery's keyed reads, by the leftover files' keys and prefixes and a lost part's state, no read added
+        cut = self._count_cuts([name]).get(name)
         try:
-            file, rows, markers, named, replaced, keyed = await self._recovery_delta(
-                reader, table, work, read, lost, term, owed.parts_lost, resets_past
-            )
+            with counting({name: cut} if cut is not None else {}):
+                file, rows, markers, named, replaced, keyed = await self._recovery_delta(
+                    reader, table, work, read, lost, term, owed.parts_lost, resets_past
+                )
         finally:
             await asyncio.to_thread(_unlink_work, self.root, work)
         # every ask posted while the recovery read applied first: a file told meanwhile is open, never claimed
         self._drain()
+        # the parts it reaches are read under the cut, so only an open write's scopes are left unvouched; the parts it
+        # keeps stay as they were, counted by the table's flag or the start's read of the held scopes
+        risky = self._cut_vouched(name, cut)
+        before = self._unvouched.get(name)
+        vouched = None if risky is None or before is None else before | risky
         below = self._folded_below()
         # dropped when the fold deletes: a leftover the recovery's full covers by its name (below its claim, not told
         # since the generation was read, no save of this process in flight; decision 53), or a lost file. A file of the
@@ -5346,6 +5493,8 @@ class DeltaFolds:
                 self._open_files(name, covered=known | {file}),
                 await self._pinned_fulls(),
                 self._holding,
+                # gated when the parts it reaches hold no open write's rows and the ones it keeps count already
+                (risky is not None and not risky, before is not None and not before),
             )
         except BaseException:
             await asyncio.to_thread(_unlink_all, self.root, [file])
@@ -5412,7 +5561,7 @@ class DeltaFolds:
                     }
                 },
             )
-        self._published_one(name)
+        self._published_one(name, vouched)
         self._drop_covered(name, token, known)
         log.warning(
             "a folded table's full recovered from its leftover delta files' keys, read from L3 by key, and published",
@@ -6790,6 +6939,7 @@ def rebuild_round(
     retention: DeltaRetention,
     pinned: tuple[str, ...] | None = (),
     holding: int | None = None,
+    gated: tuple[str, ...] = (),
 ) -> tuple[Any, ...]:
     """a rebuild, in a worker process: each table's rows read from L3 split into its parts by state, the keep rule
     applied, the parts written and the manifest published at the writer's term; then the fulls' old files dropped, and
@@ -6829,6 +6979,9 @@ def rebuild_round(
     :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
         later holding claimed the volume; None fences by term alone, as before
     :ptype holding: int | None
+    :param gated: the tables whose rows were read under the count cut and hold no uncommitted write's rows
+        (:meth:`DeltaFolds._cut_vouched`): published ``commit_gated``; every other table is not
+    :ptype gated: tuple[str, ...]
     :return: ``(outcome, manifest, rebuilt, deleted, full_bytes, covered, volume_errors, missing)``: ``"rebuilt"`` or
         ``"stale"``, the manifest published (or the current one), each table as ``(table, generation, rows)``, the
         fulls' files deleted, each rebuilt table's ``(table, bytes of its parts)`` (none when stale), deleting, the old
@@ -6858,7 +7011,7 @@ def rebuild_round(
             rows = pa.concat_tables([_read_rows_file(base / file) for file in files])
             parts = _parts_of_rows(base, config[name], rows, token)
             written.extend(file for part in parts for file in part.own_files())
-            tables_now[name] = FullTable(version=token, parts=parts).covered_as(
+            tables_now[name] = FullTable(version=token, parts=parts, commit_gated=name in gated).covered_as(
                 folded_below=below, open_files=open_of.get(name, ())
             )
         try:
@@ -7667,6 +7820,7 @@ def recovery_round(
     open_files: tuple[str, ...],
     pinned: tuple[str, ...] | None = (),
     holding: int | None = None,
+    gated: tuple[bool, bool] = (False, False),
     *,
     share_step: Callable[[Path, Folding, str, str, Mapping[str | None, int] | None], list[_Share]] | None = None,
 ) -> tuple[Any, ...]:
@@ -7712,6 +7866,11 @@ def recovery_round(
     :param holding: the writer's holding of the write lease (decision 61): its publish and clean-up are refused once a
         later holding claimed the volume; None fences by term alone, as before
     :ptype holding: int | None
+    :param gated: ``(clean, counted)``: whether the rows it reads were read under the count cut and hold no uncommitted
+        write's rows (:meth:`DeltaFolds._cut_vouched`), and whether the parts it keeps count under the rule though the
+        full is not flagged (the start's read found none of the table's scopes held). Published ``commit_gated`` when
+        clean and its kept parts count (counted, or the full already flagged); otherwise not
+    :ptype gated: tuple[bool, bool]
     :param share_step: shares the recovery delta among the states from each part's size (``root, table, file, token,
         sizes``); None, as every caller in this package passes, is the recovery's own sharing. It exists so a test can
         see the sizes the sharing receives without reaching a private: the recovery neither returns nor logs them
@@ -7772,9 +7931,9 @@ def recovery_round(
         if part.scope not in by_scope and part.scope not in replaced
     )
     tables_now = dict(current.tables)
-    tables_now[table.name] = FullTable(version=token, parts=tuple(parts)).covered_as(
-        folded_below=below, open_files=open_files
-    )
+    tables_now[table.name] = FullTable(
+        version=token, parts=tuple(parts), commit_gated=gated[0] and (gated[1] or entry.commit_gated)
+    ).covered_as(folded_below=below, open_files=open_files)
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
     except StaleTermError:

@@ -55,8 +55,11 @@ a set) serves it whatever its order: it reads at most one row a value.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, Final
 
 from threetears.interfaces.keyed.filters import (
@@ -72,6 +75,8 @@ from threetears.interfaces.keyed.filters import (
 from threetears.interfaces.keyed.page import Sort, past_condition
 
 __all__ = [
+    "RUN_MARKER_VERSION",
+    "CountCut",
     "DeclaredIndex",
     "Declarations",
     "StampedTable",
@@ -92,6 +97,7 @@ __all__ = [
     "reset_cut",
     "registered_generation",
     "versioned_table",
+    "counting",
     "declared_columns",
     "declarations",
     "default_projection",
@@ -830,6 +836,144 @@ def prefix_text(term: str, declared: str) -> str:
     return f"{typed}::text"
 
 
+#: the run-marker table's column naming the write version that wrote a marker (``threetears.core.ddl.run_markers``):
+#: NULL for a marker an older writer wrote, which always counts (the expand step)
+RUN_MARKER_VERSION: Final[str] = "source_version"
+
+
+@dataclass(frozen=True, slots=True)
+class CountCut:
+    """which versions of a versioned table count for a read: the owner's ruling of 2026-12-13 (design A of
+    ``design-dead-write-rows-stay-out``), "a row counts for a state only once that state has committed at the row's own
+    write, and every reader obeys it".
+
+    **The one place the rule is written.** :meth:`counts` says it of one row in Python, :meth:`condition` spells the
+    same thing in SQL; nothing else in 3tears decides whether a row's write counts for its scope. A tighter rule (a
+    study of 2026-12-13 found two lanes commit the same scopes) changes these two methods and nothing else.
+
+    A row counts for its scope when its write version is NULL (an older writer's row: the expand step), at most the
+    scope's committed bound (:attr:`bounds`, else :attr:`floor`), or at least :attr:`open_from` (a write still open
+    when the read began: its rows are applied again over the read, as any commit landing during a read is, and the
+    reader tracks those scopes as not yet vouched). So a write that ended without committing the scope (one that died
+    part way, or whose commit withheld it) is never read: each key reads its newest version that counts, judged inside
+    the newest relation's ``DISTINCT ON`` (:func:`newest_relation`), so a key a dead write changed reads its version
+    from before, and a key only a dead write wrote reads as absent.
+
+    :ivar column: the scope column, judged as its text (``CAST(... AS text)``): the scope's name without its prefix
+    :ivar version: the column holding each row's write version (reports' ``source_version``)
+    :ivar floor: the bound of a scope :attr:`bounds` does not name
+    :ivar bounds: each scope's committed bound, by its column's text, sorted
+    :ivar open_from: the oldest write still open when the read began: its versions and later count; None when none
+    """
+
+    column: str
+    version: str
+    floor: int
+    bounds: tuple[tuple[str, int], ...] = ()
+    open_from: int | None = None
+
+    def __post_init__(self) -> None:
+        """refuse a cut naming anything but plain columns.
+
+        :raises ValueError: for such a cut
+        """
+        for column in (self.column, self.version):
+            if _COLUMN.fullmatch(column) is None:
+                raise ValueError(f"a count cut names plain columns only, not {column!r}")
+
+    def counts(self, scope: str, version: int | None) -> bool:
+        """whether a row of ``scope`` written by ``version`` counts (the class's rule, in Python).
+
+        :param scope: the scope column's text (its name without its prefix)
+        :ptype scope: str
+        :param version: the row's write version; None for an older writer's row
+        :ptype version: int | None
+        :return: whether it counts
+        :rtype: bool
+        """
+        if version is None or (self.open_from is not None and version >= self.open_from):
+            return True
+        return version <= dict(self.bounds).get(scope, self.floor)
+
+    def condition(self, scope: str, version: str) -> str:
+        """the class's rule in SQL, of a row whose scope text is ``scope`` and write version ``version`` (SQL terms):
+        the bounds a ``CASE`` of literals, never a parameter, so the condition binds nothing and a statement's shape
+        follows the cut (:attr:`VersionedTable.counts`). About 372 bounds at most on reports' dev (2026-12-13), one
+        integer compare a row.
+
+        :param scope: the row's scope as text, TRUSTED SQL
+        :ptype scope: str
+        :param version: the row's write version, TRUSTED SQL
+        :ptype version: str
+        :return: the condition
+        :rtype: str
+        """
+        if self.bounds:
+            cases = " ".join(
+                f"WHEN '{value.replace(chr(39), chr(39) * 2)}' THEN {int(bound)}" for value, bound in self.bounds
+            )
+            bound = f"CASE {scope} {cases} ELSE {int(self.floor)} END"
+        else:
+            bound = str(int(self.floor))
+        terms = [f"{version} IS NULL", f"{version} <= {bound}"]
+        if self.open_from is not None:
+            terms.append(f"{version} >= {int(self.open_from)}")
+        return f"({' OR '.join(terms)})"
+
+    def of_row(self, row: str) -> str:
+        """:meth:`condition` of a versioned table's version read as ``row``.
+
+        :param row: the alias the version is read by
+        :ptype row: str
+        :return: the condition
+        :rtype: str
+        """
+        return self.condition(
+            f"CAST({row}.{quote_identifier(self.column)} AS text)", f"{row}.{quote_identifier(self.version)}"
+        )
+
+    def of_marker(self, marker: str) -> str:
+        """:meth:`condition` of a run marker read as ``marker``: its ``scope`` is the scope column's text, and its
+        :data:`RUN_MARKER_VERSION` the write that wrote it (the same rule as a row's: a dead write's clear of a run
+        hides nothing).
+
+        :param marker: the alias the marker is read by
+        :ptype marker: str
+        :return: the condition
+        :rtype: str
+        """
+        return self.condition(f"{marker}.scope", f"{marker}.{quote_identifier(RUN_MARKER_VERSION)}")
+
+
+#: the count cut each versioned table is read under in this context, by its declared name (:func:`counting`): empty
+#: but inside a writer's rebuild or recovery from L3
+_COUNTING: ContextVar[Mapping[str, CountCut]] = ContextVar("threetears_counting", default=MappingProxyType({}))
+
+
+@contextmanager
+def counting(cuts: Mapping[str, CountCut]) -> Iterator[None]:
+    """read each versioned table ``cuts`` names under its cut, in this context and the tasks it starts: every newest
+    read of it (:func:`versioned_table` hands the declaration with :attr:`VersionedTable.counts` set) reads each key's
+    newest version that counts (:class:`CountCut`). A writer's rebuild and recovery of a full from L3 read so
+    (``threetears.core.collections.delta_fold``); no other read does.
+
+    WHY a context and not a parameter of every keyed helper: the rebuild and recovery read through five helpers (a
+    keyed batch, a state's keyset pages, a prefix's pages, a declared whole read, a kept run's prefix read), each of
+    which looks up the table's declaration as it reads. The cut rides that one lookup, and the declaration it hands is
+    part of every rendered statement's shape, so no statement written under one cut is reused under another.
+
+    :param cuts: each versioned table's declared name -> its cut
+    :ptype cuts: Mapping[str, CountCut]
+    :return: a context
+    :rtype: Iterator[None]
+    """
+    token = _COUNTING.set(MappingProxyType({**_COUNTING.get(), **cuts}))
+    try:
+        yield
+    finally:
+        _COUNTING.reset(token)
+
+
 @dataclass(frozen=True)
 class VersionedTable:
     """a versioned L3 table (``TableSchema(row_epoch=row_versions(...))``): what a read needs to see only the newest
@@ -861,6 +1005,9 @@ class VersionedTable:
         restored wrong. A pin on it judged inside reads only the scope's versions, by its scope index, where judged
         after it read every scope's (measured 2026-11-26: reports' race-keyed live tables, a state's count and a
         state's geographies read every state's versions)
+    :ivar counts: the versions that count for this read (:class:`CountCut`), judged inside the ``DISTINCT ON`` and on
+        each run marker; None, every version counts (every read but a writer's rebuild or recovery, :func:`counting`).
+        Never registered: :func:`versioned_table` sets it from the read's context
     """
 
     name: str
@@ -872,6 +1019,7 @@ class VersionedTable:
     texts: tuple[str, ...] = ()
     resets: str | None = None
     fixed: tuple[str, ...] = ()
+    counts: CountCut | None = None
 
     def __post_init__(self) -> None:
         """refuse a declaration naming anything but plain columns, or a marker prefix it cannot spell.
@@ -980,7 +1128,11 @@ def versioned_table(table: Any, *, l3: bool) -> VersionedTable | None:
     relation = _relation(table)
     if relation is None:
         return None
-    return next((known for named, known in _VERSIONED if named == relation), None)
+    found = next((known for named, known in _VERSIONED if named == relation), None)
+    cut = None if found is None else _COUNTING.get().get(found.name)
+    # a read under a count cut (counting): the declaration it is read by carries the cut, so the cut is part of every
+    # statement shape rendered from it
+    return found if cut is None or found is None else replace(found, counts=cut)
 
 
 #: the ``work_mem`` each newest read sets for its own transaction (:func:`newest_settings`). WHY 64 MB (measured
@@ -1147,8 +1299,15 @@ def _marker_join(table: VersionedTable, row: str, read_as: str) -> str:
     markers, literal, scope, prefixes, epoch = _marker_parts(table, row, read_as)
     return (
         f"LEFT JOIN {markers} AS gone_run ON gone_run.table_name = {literal} AND gone_run.scope = {scope} "
-        f"AND gone_run.prefix IN ({prefixes}) AND gone_run.epoch > {epoch}"
+        f"AND gone_run.prefix IN ({prefixes}) AND gone_run.epoch > {epoch}{_marker_counts(table, 'gone_run')}"
     )
+
+
+def _marker_counts(table: VersionedTable, marker: str) -> str:
+    """the run markers' share of a read's count cut (:attr:`VersionedTable.counts`): `` AND`` the condition a marker
+    read as ``marker`` passes when its write counts, so a dead write's clear of a run hides nothing; empty with no cut.
+    """
+    return "" if table.counts is None else f" AND {table.counts.of_marker(marker)}"
 
 
 #: the name a flagged newest relation reads its table's run markers by, each prefix's newest epoch (:func:`_marker_newest`)
@@ -1183,7 +1342,8 @@ def _marker_newest(table: VersionedTable, row: str, read_as: str) -> tuple[str, 
     markers, literal, scope, _, epoch = _marker_parts(table, row, read_as)
     newest = (
         f"{_NEWEST_MARKERS} AS (SELECT gone_run.scope, gone_run.prefix, max(gone_run.epoch) AS epoch "
-        f"FROM {markers} AS gone_run WHERE gone_run.table_name = {literal} GROUP BY gone_run.scope, gone_run.prefix)"
+        f"FROM {markers} AS gone_run WHERE gone_run.table_name = {literal}{_marker_counts(table, 'gone_run')} "
+        "GROUP BY gone_run.scope, gone_run.prefix)"
     )
     joins: list[str] = []
     clear: list[str] = []
@@ -1205,7 +1365,8 @@ def marker_seek(table: VersionedTable, row: str, read_as: str) -> str:
     markers, literal, scope, prefixes, epoch = _marker_parts(table, row, read_as)
     return (
         f"LEFT JOIN LATERAL (SELECT 1 AS hit FROM {markers} AS gone_run WHERE gone_run.table_name = {literal} "
-        f"AND gone_run.scope = {scope} AND gone_run.prefix IN ({prefixes}) AND gone_run.epoch > {epoch} LIMIT 1) "
+        f"AND gone_run.scope = {scope} AND gone_run.prefix IN ({prefixes}) AND gone_run.epoch > {epoch}"
+        f"{_marker_counts(table, 'gone_run')} LIMIT 1) "
         f"AS gone_hit ON true"
     )
 
@@ -1347,6 +1508,10 @@ def newest_relation(
     # page by page (replay of 2026-11-03, run 2026-11-27: latest_results_candidates_by_id, pages of 4.5 s on YugabyteDB)
     floor = reset_cut(table, alias, read_as)
     inside = [*within, floor] if floor is not None else list(within)
+    if table.counts is not None:
+        # judged before each key's newest is chosen: a version that does not count never stands for its key, so the key
+        # reads the newest version that does (CountCut)
+        inside.append(table.counts.of_row(alias))
     where = f" WHERE {' AND '.join(inside)}" if inside else ""
     cut = f" LIMIT {limit}" if limit is not None else ""
     chosen = (
@@ -1399,7 +1564,8 @@ def newest_lateral(
     conditions = [f"{alias}.{quote_identifier(column)} = {source}" for column, source in joined]
     # the reset floor inside the seek too, as newest_relation judges it (the same answer, no hidden version read)
     floor = reset_cut(table, alias, read_as)
-    where = " AND ".join([*conditions, *within, *([floor] if floor is not None else [])])
+    counted = [table.counts.of_row(alias)] if table.counts is not None else []
+    where = " AND ".join([*conditions, *within, *([floor] if floor is not None else []), *counted])
     epoch = f"{alias}.{quote_identifier(table.epoch)}"
     rest = ", ".join(f"{alias}.{quote_identifier(column)}" for column in table.key[len(named) :])
     head = f"SELECT DISTINCT ON ({rest}) {alias}.*" if rest else f"SELECT {alias}.*"

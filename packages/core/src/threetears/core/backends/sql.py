@@ -3140,7 +3140,13 @@ class SqlL3Backend:
         return [list(column) for column in zip(*named, strict=True)] if named else [[] for _ in schema.pk_columns]
 
     async def delete_prefixes(
-        self, table: str, prefixes: Sequence[Mapping[str, Any]], *, conn: Any, epoch: int | None = None
+        self,
+        table: str,
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        conn: Any,
+        epoch: int | None = None,
+        source_version: int | None = None,
     ) -> int:
         """Delete every row of a schema-registered table whose key leads with one of ``prefixes``, on ``conn``'s
         transaction, in statements whose count is the prefixes' and never the rows': nothing is read back.
@@ -3173,6 +3179,10 @@ class SqlL3Backend:
             (:mod:`~threetears.core.ddl.run_markers`) and nothing is deleted. Required for a versioned table, refused for
             any other
         :ptype epoch: int | None
+        :param source_version: the write's version, stamped on each run marker (``RUN_MARKER_VERSION``: a reader
+            judging which writes count judges the marker by it); None leaves it NULL, as before. On the L3 rail it rides
+            the request, for a broker that writes it
+        :ptype source_version: int | None
         :return: the rows deleted; for a versioned table, the run markers written
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, or a prefix is not a leading part of the key;
@@ -3206,6 +3216,8 @@ class SqlL3Backend:
                 if epoch is None or schema is None or schema.row_epoch is None
                 else {"epoch": epoch, "scope": schema.row_epoch.scope}
             )
+            if marking and source_version is not None:
+                marking["source_version"] = source_version
             # a versioned table's run markers carry the delete's stamp, and the request says so
             with stamped_send(conn, _stamp_of(schema, epoch), touched, table=table):
                 deleted = await conn.delete_prefixes(table, [dict(prefix) for prefix in prefixes], **marking)
@@ -3213,7 +3225,7 @@ class SqlL3Backend:
         if reset and epoch is not None:
             statements = [(table_reset_marker_sql(), [table, epoch])]
         elif versioned and epoch is not None:
-            statements = self._run_marker_statements(table, prefixes, epoch)
+            statements = self._run_marker_statements(table, prefixes, epoch, source_version)
         else:
             statements = self._prefix_deletes(table, prefixes)
         if not statements:
@@ -3237,7 +3249,7 @@ class SqlL3Backend:
         return deleted
 
     def _run_marker_statements(
-        self, table: str, prefixes: Sequence[Mapping[str, Any]], epoch: int
+        self, table: str, prefixes: Sequence[Mapping[str, Any]], epoch: int, source_version: int | None = None
     ) -> list[tuple[str, list[Any]]]:
         """:meth:`delete_prefixes`' run markers of a versioned table, each prefix once: one ``INSERT`` a prefix
         (:func:`~threetears.core.ddl.run_markers.run_marker_insert_sql`), its values bound with their columns' write
@@ -3249,6 +3261,8 @@ class SqlL3Backend:
         :ptype prefixes: Sequence[Mapping[str, Any]]
         :param epoch: the delete's epoch
         :ptype epoch: int
+        :param source_version: the write's version stamped on each marker; None leaves it NULL
+        :ptype source_version: int | None
         :return: each statement and its arguments, in the prefixes' first-seen order
         :rtype: list[tuple[str, list[Any]]]
         :raises ValueError: when a prefix is not a leading part of the key, names no scope column, or a key column has
@@ -3280,7 +3294,13 @@ class SqlL3Backend:
                 if kind is None:
                     raise ValueError(f"{table}: key column {name!r} has no type a run marker's prefix can cast")
                 declared.append(kind.removesuffix("[]"))
-            statements.append((run_marker_insert_sql(declared, columns.index(scope)), [table, epoch, *values]))
+            stamped = source_version is not None
+            statements.append(
+                (
+                    run_marker_insert_sql(declared, columns.index(scope), stamped=stamped),
+                    [table, epoch, *values, *([source_version] if stamped else [])],
+                )
+            )
         return statements
 
     def _prefix_deletes(self, table: str, prefixes: Sequence[Mapping[str, Any]]) -> list[tuple[str, list[Any]]]:

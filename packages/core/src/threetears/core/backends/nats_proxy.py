@@ -2754,7 +2754,13 @@ class _ProxyConnection:
         )
 
     async def delete_prefixes(
-        self, table: str, prefixes: Sequence[Mapping[str, Any]], *, epoch: int | None = None, scope: str | None = None
+        self,
+        table: str,
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        epoch: int | None = None,
+        scope: str | None = None,
+        source_version: int | None = None,
     ) -> int:
         """delete every row of ``table`` whose key leads with one of ``prefixes``, in the open transaction: the
         ``l3.tx.delete_prefixes`` request, which names the table and the prefixes and carries no SQL.
@@ -2773,6 +2779,9 @@ class _ProxyConnection:
         :ptype epoch: int | None
         :param scope: with ``epoch``, the versioned table's scope column, which every prefix names
         :ptype scope: str | None
+        :param source_version: with ``epoch``, the write's version for each run marker (``RUN_MARKER_VERSION``): sent
+            only when given, so a broker that does not write it reads the request as before (the expand step)
+        :ptype source_version: int | None
         :return: the rows deleted, or for a versioned table the run markers written
         :rtype: int
         :raises ValueError: outside an open transaction
@@ -2792,6 +2801,8 @@ class _ProxyConnection:
         if epoch is not None:
             payload["epoch"] = epoch
             payload["scope"] = scope
+            if source_version is not None:
+                payload["source_version"] = source_version
         subject = Subjects.l3_tx("delete_prefixes", namespace=self._backend.ns).path
         response = await self.tx_request(subject, payload)
         if not response.get("success", False):

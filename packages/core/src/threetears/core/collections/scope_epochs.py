@@ -251,6 +251,7 @@ from threetears.core.tenancy import TENANT_BY_SCHEMA
 
 __all__ = [
     "SCOPE_EPOCHS_TABLE",
+    "CommittedEpoch",
     "STALLED_WRITE_SECONDS",
     "WHOLE",
     "EpochRecordBusyError",
@@ -586,6 +587,44 @@ class FreshVersionRefusedError(RuntimeError):
     takes its number from ``epoch`` and ``writing`` alone, and could take the very number handed out."""
 
 
+class CommittedEpoch(int):
+    """what :meth:`ScopeEpochs.commit` answers: the commit epoch, an ``int`` wherever one was used before, and the
+    scopes the commit moved to it (:attr:`moved`), never those it withheld.
+
+    WHY (reports, 2026-12-13): a commit-gated fold (``DeltaFolds.settled``) needs each commit's moved scopes and its
+    epoch, and the commit already holds them (the pending rows it read to move); answering only the epoch made the
+    writer read them again. An ``int`` so every caller that took the epoch keeps working unchanged (the expand step).
+
+    :ivar moved: the scopes the commit moved to its epoch, as the caller names them (a lane's marks by the scope they
+        hold)
+    """
+
+    moved: frozenset[str]
+
+    def __new__(cls, epoch: int, moved: Iterable[str] = ()) -> CommittedEpoch:
+        """the epoch and the scopes it moved.
+
+        :param epoch: the commit epoch
+        :ptype epoch: int
+        :param moved: the scopes it moved
+        :ptype moved: Iterable[str]
+        :return: the answer
+        :rtype: CommittedEpoch
+        """
+        made = super().__new__(cls, epoch)
+        made.moved = frozenset(moved)
+        return made
+
+    @property
+    def settled(self) -> Mapping[str, int]:
+        """each moved scope -> the commit epoch: what ``DeltaFolds.settled`` takes.
+
+        :return: a read-only map
+        :rtype: Mapping[str, int]
+        """
+        return frozen(dict.fromkeys(self.moved, int(self)))
+
+
 @dataclass(frozen=True)
 class EpochSnapshot:
     """every scope's epoch, and the data's version, as read at one moment.
@@ -605,6 +644,9 @@ class EpochSnapshot:
     :ivar lanes: the lanes the table records (their records read), whether writing or not
     :ivar holders: every pending row by its key, its ``pending``: a scope's own (the default lane's touch or withhold) and
         each lane's mark (``*lane:<name>|<scope>``); :attr:`pending` and :attr:`withheld` are read from them
+    :ivar holders_since: when each pending row of :attr:`holders` was last written (its ``date_updated``), by its key:
+        for a withheld scope, when the commit or abandon withheld it, so an operator's check can say how long a scope
+        has been left withheld
     :ivar lane_epochs: each lane row's epoch, by its key: a mark's is its lane's last commit epoch of the scope it names
         (``_move_lane`` sets it), a lane's record its lane's last commit epoch; 0 before the lane first commits it. Kept
         for the copy that applies finished loads under a write (:func:`~threetears.core.collections.complete_copy.committed_bounds`):
@@ -623,6 +665,7 @@ class EpochSnapshot:
     lanes: frozenset[str] = frozenset()
     holders: Mapping[str, int] = field(default_factory=frozen)
     lane_epochs: Mapping[str, int] = field(default_factory=frozen)
+    holders_since: Mapping[str, datetime] = field(default_factory=frozen)
 
     def epoch(self, scope: str) -> int:
         """one scope's epoch; 0 for a scope no write has changed.
@@ -1671,7 +1714,7 @@ class ScopeEpochs:
         withheld: Iterable[str] = (),
         lane: str | None = None,
         release_from: Iterable[str] = (),
-    ) -> int:
+    ) -> CommittedEpoch:
         """record the write as committed and move every scope it changed, or touched before, to its commit epoch --
         except the scopes withheld, and those an earlier commit withheld that no write touched since, which stay pending.
 
@@ -1698,8 +1741,9 @@ class ScopeEpochs:
         :param release_from: other lanes whose withheld mark of a scope this lane's commit moves is moved with it (the
             module's "A family of scopes moved to one lane"); none for a commit of the default lane
         :ptype release_from: Iterable[str]
-        :return: the commit epoch: the epoch the moved scopes and the data's version now carry, the commit's term
-        :rtype: int
+        :return: the commit epoch: the epoch the moved scopes and the data's version now carry, the commit's term; an
+            ``int`` that also names the scopes it moved (:class:`CommittedEpoch`), for ``DeltaFolds.settled``
+        :rtype: CommittedEpoch
         :raises ValueError: when ``version`` is not the write in progress (of its lane), a scope is :data:`WHOLE` or a
             lane's row, a scope is both named and withheld, or a scope to move is already at or past the commit epoch
         """
@@ -1831,7 +1875,8 @@ class ScopeEpochs:
                 }
             },
         )
-        return epoch
+        # the scopes moved, from the rows already read (a lane's marks by the scope each holds): never a read more
+        return CommittedEpoch(epoch, (_held_scope(scope) for scope in moved))
 
     def _commit_epoch_sets(self) -> str:
         """the SET clause taking a commit's epoch from the lanes' counter, ``$1`` the write's version: the version when
@@ -1989,6 +2034,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
     since: dict[str | None, datetime] = {} if held is None else dict(held.writes_since)
     lanes: set[str] = set() if held is None else set(held.lanes)
     lane_epochs: dict[str, int] = {} if held is None else dict(held.lane_epochs)
+    holders_since: dict[str, datetime] = {} if held is None else dict(held.holders_since)
     for row in rows:
         scope = str(row["scope"])
         before = None if row["previous_epoch"] is None else int(row["previous_epoch"])
@@ -2009,8 +2055,11 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
             continue
         if row["pending"] is not None:
             holders[scope] = int(row["pending"])
+            if row.get("date_updated") is not None:
+                holders_since[scope] = _instant(row["date_updated"])
         else:
             holders.pop(scope, None)
+            holders_since.pop(scope, None)
         if scope.startswith(_LANE_PREFIX):
             lanes.add(_lane_row(scope)[0])
             lane_epochs[scope] = int(row["epoch"])
@@ -2040,6 +2089,7 @@ def _snapshot_of(rows: Iterable[Mapping[str, Any]], held: EpochSnapshot | None =
         lanes=frozenset(lanes),
         holders=frozen(holders),
         lane_epochs=frozen(lane_epochs),
+        holders_since=frozen(holders_since),
     )
 
 

@@ -53,6 +53,10 @@ its delete marks its row gone in place. Its gone rows below F go by
 stamped table a write moves between tenants has its moves below F deleted with them
 (:func:`~threetears.core.collections.tenant_moves.clear_moves`, one range of the moves table's key a bucket).
 
+**Never a withheld scope** (owner, 2026-12-13): a scope a dead write left withheld holds that write's versions as
+its keys' newest, which no reader counts; cleaning it would delete the committed versions under them. It is skipped
+until a write commits it (:meth:`_EpochsFeed.quiet`).
+
 **Only while nothing loads, and never in a writer's way.** :class:`LoadGate` is one gate with two feeds. Over the
 scope epochs table (reports) it listens to ``ScopeEpochs.on_change`` (this process's own writes and every peer's
 broadcast, no L3 read a change): a change heard stops cleanup before its next batch, so it pauses within one batch of a
@@ -294,14 +298,20 @@ class _EpochsFeed:
     async def quiet(self) -> frozenset[str] | None:
         """read the epochs once (``ScopeEpochs.snapshot``, the rows that changed): their scopes when nothing is
         loading, None while a write is in progress or a scope it touched is pending (one a commit withheld is not a
-        load: it waits for its writer's next write).
+        load: it waits for its writer's next write). A withheld scope is left out: never cleaned while withheld.
+
+        WHY left out (the owner's ruling of 2026-12-13, design A of ``design-dead-write-rows-stay-out``: "a row counts
+        for a state only once that state has committed at the row's own write"): a withheld scope's newest versions are
+        a dead write's, which no reader counts. Cleanup takes a key's newest version as live and removes every version
+        under it below the floor, so once the dead write aged below the floor it would delete the committed version
+        each reader reads instead, leaving the key nothing. Its versions wait, kept, until a write commits the scope.
 
         :return: the scopes, or None while loading
         :rtype: frozenset[str] | None
         """
         snapshot: EpochSnapshot = await self._epochs.snapshot()
         loading = snapshot.writing is not None or bool(snapshot.pending - snapshot.withheld)
-        return None if loading else frozenset(snapshot.epochs)
+        return None if loading else frozenset(snapshot.epochs) - snapshot.withheld
 
 
 class _ChangeLogFeed:

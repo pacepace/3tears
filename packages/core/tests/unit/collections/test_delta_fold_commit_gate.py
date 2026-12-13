@@ -100,6 +100,9 @@ class _Log:
         self.count = 1
         self.records: dict[str, EpochChange] = {}
 
+    async def advance(self, table_name: str) -> str | None:
+        raise AssertionError("a fold advances no generation")
+
     async def current(self, table: str) -> str:
         return f"inc:{self.count}"
 
