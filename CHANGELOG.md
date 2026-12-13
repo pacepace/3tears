@@ -6,6 +6,22 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a gated writer's start re-reads the withheld states' parts it cannot trust, and flags the table
+
+**Fixed** (reports' dev, 2026-12-13: a gated writer started on a full an older writer published while 37 LSF states
+were withheld; it never flagged the 11 tables `commit_gated`, the copy refused the full, and the forecast rescue waited
+for the copy). A commit-gated `DeltaFolds.start` now owes each table whose current full is not flagged, that holds the
+write version column, and has scopes withheld at the start, a re-read of exactly those states' parts: each read from L3
+by state under the count cut (the recovery's existing by-state read), its part replaced whole, one state a pass, every
+other part and the table's claims kept, no leftover file listed or read. Once the last is read and the writer's record,
+read again by key (`ScopeEpochs.held`), still holds each state withheld as at the start, the states count and the table
+is published flagged. A state a write touched meanwhile, one no write ever finished, or a table without the version
+column stays unvouched, so a copy still refuses it, loudly. A flagged table is never read. Needs no copy and no record
+of the epoch log. Counted as `delta_fold_recoveries_total{why="unvouched"}` (outcome `moved` for a state left
+unvouched). The copy's `UngatedFullRefusedError` text now says what fixes it.
+
+**Consumers.** None: the start's `scopes=` is the record it already passes.
+
 ### core: a writer refuses, at its start, a hub that would drop its markers' write version
 
 **Added.** `MARKER_VERSIONS` (`"marker_versions"` on the wire, beside `GENERATION_BY_EPOCH` in

@@ -49,6 +49,39 @@ dead write wrote reads as absent, so the recovery writes it a delete marker; a d
 rows read under the rule, so it is dropped as the rebuild or recovery covers any told before its generation, never
 folded later.
 
+**A gated start re-reads the parts it cannot trust** (owner's ruling, 2026-12-13: "a file that cannot be trusted is
+reloaded from its source by key, or the failure is loud"). A gated writer that starts on a full an ungated writer
+published (no ``commit_gated``) while scopes are withheld cannot count those scopes' parts: the ungated fold may have
+folded a dead write's part-way rows into them. Waiting for a commit to move them is a standoff when the only write that
+would is waiting for a copy, and a copy refuses that full (reports' dev, 2026-12-13,
+``diagnosis-new-writer-copy-standoff``). So the start owes each such table (not flagged, holding the version column)
+the recovery by key with those withheld states alone (why ``unvouched``, :meth:`DeltaFolds._owe_rereads`): each
+state's every row read from L3 by state under the count cut (the "by its states, read from L3 by state" read a lost
+file's states use, :func:`_state_rows`) and its part replaced whole, one state a pass so one state's rows are held at a
+time. A state not withheld is neither read nor rewritten; a table flagged is not read at all, so once every table is
+flagged a start reads nothing more. It needs no copy and no record of the epoch log: the state is the key.
+Why the result holds no dead write's row, and is what a gated writer would have written:
+
+- *Dead rows.* A withheld state's bound is the newest write that finished it (``committed_bounds``: its lane's last
+  commit of it, and below the withholding write's version), and every write that died before the start is below the
+  start's version, so under the cut its rows are neither at most the bound nor at least ``open_from``: each key reads
+  its newest version that counts, a key only a dead write wrote reads as absent, and a dead write's run marker hides
+  nothing (:class:`~threetears.interfaces.keyed.keys.CountCut`). That holds for a late landing of a dead write's load too.
+- *Writes open during the read.* The cut counts rows of a write at or past ``open_from`` (this writer's, begun since the
+  start), which may still die. A state is counted only when, after its table's last re-read, the writer's record read
+  again by key still holds it withheld by exactly the rows the start found (:meth:`DeltaFolds._unmoved`): a write
+  touches a state in the transaction that writes its rows, so no such row was read. Otherwise it stays unvouched, as
+  ``_cut_vouched`` leaves an open write's scope, until a commit told moves it or the next start reads it again.
+- *A gated writer's part.* A gated fold folds a state's share of a write ``v`` only when ``v`` is at most the state's
+  bound, in commit order over the part; L3 merged the same writes in the same order, so each key's newest version that
+  counts under the same bound is that part's row, and a reset or run marker counts by the same rule. Rows with no write
+  version count, as the cut counts them (an older writer's; reports stamps every LSF row with its write).
+
+A withheld state no write ever finished (no bound) or a table without the version column is never re-read: it stays
+unvouched, so a copy refuses the table, loudly. Cost (``test_delta_fold_gated_start_rereads.py``): the rows of the
+withheld states alone, never another state's; one recovery pass a withheld state, each a listing of the table's delta
+folder (names only) and one manifest; one read of the record's pending rows a table.
+
 **How a state folds** (decisions 9 and 19). The old part's rows, then each delta's rows of the state in commit order,
 merged as L3 merged them (:func:`~threetears.core.testing.delta_files.apply_delta_row`: a column the write left out
 keeps its value, ``date_created`` keeps the held row's, a delete marker deletes), the newest per key. A delta that
@@ -296,7 +329,7 @@ from threetears.core.collections.epoch_change import (
 from threetears.core.frozen_state import EMPTY, frozen, with_entries, with_entry, without_entry
 from threetears.core.collections.noted_keys import NotedKeysPage, NotedKeysReader, noted_key_pages
 from threetears.core.collections.generation import GenerationSource, split_generation_token, vouched_generation
-from threetears.core.collections.scope_epochs import EpochSnapshot
+from threetears.core.collections.scope_epochs import EpochSnapshot, _held_scope
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
@@ -492,7 +525,9 @@ _FILELESS_RESETS = counter(
 #: recoveries of a table's full from the keys its leftover delta files name, read from L3 by key (decision 28), by
 #: table, why (``log_lost``: a record of the epoch log is missing; ``new_incarnation``: the log was replaced, its
 #: generation of a new incarnation; ``part_lost``: the current full names a part whose file is gone, its states read
-#: from L3 by state, :meth:`DeltaFolds._parts_lost`) and outcome: ``recovered`` (published), ``stale`` (a later
+#: from L3 by state, :meth:`DeltaFolds._parts_lost`; ``unvouched``: a gated start's re-read of withheld states' parts,
+#: :meth:`DeltaFolds._owe_rereads`, with outcome ``moved`` when a write touched one since the start, so it stays
+#: unvouched) and outcome: ``recovered`` (published), ``stale`` (a later
 #: writer's term is current), ``no_generation`` (none to version it by yet: tried again before the next round), ``failed`` (tried again
 #: after the recheck's own doubling wait)
 _RECOVERIES = counter(
@@ -657,8 +692,10 @@ _FreshWhy = Literal["reset", "schema_change"]
 #: why a table is recovered by key: its log lost (a record missing, or the log replaced), or a commit too big to list
 #: its rows lost its delta file (decision 29: its keys were only in the file), or a record names a keys-only file
 #: (lost-write recovery's, a log restore's: its keys without their rows, read from L3 by key, never folded as rows), or
-#: the current full names a part whose file is gone (``part_lost``: that state's rows read from L3 by state)
-_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "keys_only_file", "part_lost"]
+#: the current full names a part whose file is gone (``part_lost``: that state's rows read from L3 by state), or a
+#: gated start found a part an ungated writer built of a scope withheld (``unvouched``: that state's rows read from L3
+#: by state under the count cut; module docstring, "A gated start re-reads the parts it cannot trust")
+_RecoveryWhy = Literal["log_lost", "new_incarnation", "file_lost", "keys_only_file", "part_lost", "unvouched"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -673,11 +710,15 @@ class _OwedRecovery:
         the generation it reads (``DeltaFolds._held_past``). None for any other recovery
     :ivar parts_lost: the states whose part file the current full names and the volume no longer has
         (``DeltaFolds._parts_lost``): each read from L3 by state and its part replaced whole, never read from the volume
+    :ivar unvouched: the withheld states whose parts an ungated writer built, which a gated start re-reads
+        (``DeltaFolds._owe_rereads``): each read from L3 by state under the count cut and its part replaced whole, one
+        state a pass
     """
 
     why: _RecoveryWhy
     restored_from: str | None = None
     parts_lost: frozenset[str] = frozenset()
+    unvouched: frozenset[str] = frozenset()
 
 
 #: the wait before a failed fold round is tried again, the same round from the volume with its files kept: doubled
@@ -791,7 +832,8 @@ class _Told:
 class _Started:
     """the writer's start (:meth:`DeltaFolds.start`): how L3 and the log are read, its term, and the answer it awaits:
     the tables published before the rounds it started end. ``held``: the writer's record of the scopes held pending,
-    read at the start by key, for a commit-gated fold (None for one not gated)."""
+    read at the start by key, for a commit-gated fold (None for one not gated); ``scopes``: where it was read, read again
+    by key once a re-read of a withheld state's part ends (``DeltaFolds._unmoved``)."""
 
     reader: _Reader
     changes: EpochChangeReader
@@ -800,6 +842,7 @@ class _Started:
     answer: asyncio.Future[tuple[str, ...]]
     holding: int | None = None
     held: EpochSnapshot | None = None
+    scopes: _HeldScopes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1614,6 +1657,19 @@ class DeltaFolds:
         #: whether a commit told settled a scope a share waits on since the last round began: the next round runs for
         #: it, so a share released folds without waiting for the next commit
         self._released = False
+        #: the writer's record of the held scopes as the last start read it, and where it reads it (a gated fold's;
+        #: None before a start): a re-read of a withheld state's part counts only if the record still holds that state
+        #: as it did then (:meth:`_unmoved`). One row a pending mark (372 on reports' dev, 2026-12-13), never a scope
+        #: no write holds
+        self._held_at_start: EpochSnapshot | None = None
+        self._scopes: _HeldScopes | None = None
+        #: the scopes the last start found held that no write ever finished (``committed_bounds`` answers no bound): a
+        #: read under the cut would count none of their committed rows, so their parts are never re-read
+        self._unbounded: frozenset[str] = frozenset()
+        #: each table's withheld states a gated start's re-read has replaced from L3 so far, not yet counted: counted
+        #: once every one is read and the writer's record still holds each as the start found it (:meth:`_unmoved`).
+        #: One entry a table, a few states each; a read-only snapshot replaced whole by the owner
+        self._reread: Mapping[str, frozenset[str]] = MappingProxyType({})
 
     @property
     def unfolded(self) -> frozenset[str]:
@@ -2033,6 +2089,7 @@ class DeltaFolds:
                 answer=answer,
                 holding=holding,
                 held=held,
+                scopes=scopes if held is not None else None,
             )
         )
         return await answer
@@ -2071,6 +2128,7 @@ class DeltaFolds:
         )
         if started.held is not None:
             self._learn_held(started.held, started.version)
+            self._scopes = started.scopes
         self._recheck = True
         if self._starting is None:
             self._starting = ()
@@ -2108,6 +2166,13 @@ class DeltaFolds:
             withheld=held.withheld,
         )
         bounds = committed_bounds(stamp)
+        self._held_at_start = held
+        self._reread = MappingProxyType({})
+        self._unbounded = frozenset(
+            str(scope)
+            for scope, bound in zip(bounds.column("scope").to_pylist(), bounds.column("bound").to_pylist(), strict=True)
+            if bound is None
+        )
         # one entry a held scope (372 on dev, 2026-12-13), as the read-only map the rounds are handed
         self._settled = MappingProxyType(
             {
@@ -2327,6 +2392,59 @@ class DeltaFolds:
                     }
                 },
             )
+        # after the walk, so the files it queued are the recovery's known ones (covered by its read, never folded
+        # after it), and a recovery the walk owed carries the re-read with it
+        self._owe_rereads(current)
+
+    def _owe_rereads(self, current: FullManifest) -> None:
+        """owe each table a gated start cannot trust the re-read of its withheld states' parts (module docstring, "A
+        gated start re-reads the parts it cannot trust"): a table of ``current`` not flagged ``commit_gated``, holding
+        the write version column, with scopes the start found withheld and no commit told has moved since. Those
+        states alone, each read from L3 by state under the count cut and its part replaced whole by the recovery by key
+        (``unvouched``), one state a pass. A table flagged, owed a rebuild, or with no state withheld is left as it is
+        and read not at all. A withheld state the start could not bound (:attr:`_unbounded`), or a table without the
+        version column (no cut to read it under), is never re-read: it stays unvouched, so a copy refuses the table,
+        loudly, until a commit moves the state.
+
+        :param current: the full the start found
+        :ptype current: FullManifest
+        :return: nothing
+        :rtype: None
+        """
+        if not self._commit_gated or self._held_at_start is None:
+            return
+        withheld = self._held_at_start.withheld
+        for name, table in sorted(self.tables.items()):
+            entry = current.tables.get(name)
+            held = self._unvouched.get(name)
+            if entry is None or entry.commit_gated or held is None or name in self._fresh or table.scope is None:
+                continue
+            states = held & withheld
+            if not states:
+                continue
+            readable = self._version_column in dict(table.kinds)
+            unbounded = states & self._unbounded if readable else states
+            if unbounded:
+                log.warning(
+                    "a gated start leaves withheld states' parts an ungated writer built unvouched: they cannot be "
+                    "re-read under the committed-only rule, so a copy refuses the table until a commit moves them",
+                    extra={
+                        "extra_data": {
+                            "table": name,
+                            "why": "no bound: no write finished them" if readable else "no write version column",
+                            "states": sorted(unbounded)[:20],
+                            "count": len(unbounded),
+                        }
+                    },
+                )
+            reread = states - unbounded
+            if reread:
+                self._owe_recovery(
+                    name,
+                    "unvouched",
+                    detail=f"{len(reread)} withheld states' parts built by an ungated writer",
+                    unvouched=reread,
+                )
 
     def _met_fileless(self, name: str, position: str) -> FilelessResetError:
         """a whole-table reset record naming no file met in ``name``'s log at ``position``: counted, the table held
@@ -2428,9 +2546,11 @@ class DeltaFolds:
         detail: str,
         restored_from: str | None = None,
         parts_lost: frozenset[str] = frozenset(),
+        unvouched: frozenset[str] = frozenset(),
     ) -> None:
         """mark ``table`` owed a recovery by key (decision 28) before any round folds it again: its epoch log was lost,
-        so the order of its delta files left on the volume, and whether each one's commit landed, is unknown.
+        so the order of its delta files left on the volume, and whether each one's commit landed, is unknown; or some
+        of its states' parts are gone (``parts_lost``) or cannot be trusted (``unvouched``), each read from L3 by state.
 
         :param table: the table
         :ptype table: str
@@ -2441,11 +2561,16 @@ class DeltaFolds:
         :param parts_lost: states whose part file is gone (:meth:`_parts_lost`), joined to any already owed; a recovery
             already owed for another why keeps its why (and its restored record's walk), the gone states added to it
         :ptype parts_lost: frozenset[str]
+        :param unvouched: withheld states whose parts an ungated writer built (:meth:`_owe_rereads`), joined the same way
+        :ptype unvouched: frozenset[str]
         :return: nothing
         :rtype: None
         """
         log.warning(
-            "a folded table's epoch log was lost: its full is kept and recovered from the keys its leftover delta "
+            "a gated start re-reads withheld states' parts an ungated writer built, from L3 by state under the "
+            "committed-only rule"
+            if why == "unvouched"
+            else "a folded table's epoch log was lost: its full is kept and recovered from the keys its leftover delta "
             "files name, read from L3 by key",
             extra={"extra_data": {"table": table, "why": why, "detail": detail}},
         )
@@ -2454,8 +2579,9 @@ class DeltaFolds:
         # record
         start = restored_from if restored_from is not None or held is None else held.restored_from
         gone = parts_lost | (held.parts_lost if held is not None else frozenset())
-        kept_why = held.why if held is not None and parts_lost else why
-        self._recover = with_entry(self._recover, table, _OwedRecovery(kept_why, start, gone))
+        doubted = unvouched | (held.unvouched if held is not None else frozenset())
+        kept_why = held.why if held is not None and (parts_lost or unvouched) else why
+        self._recover = with_entry(self._recover, table, _OwedRecovery(kept_why, start, gone, doubted))
         self._recheck = True
         self._marked = True
 
@@ -5413,10 +5539,36 @@ class DeltaFolds:
             and not lost
             and await self._held_past(changes=self._changes, name=name, start=start, token=token)
         ):
-            # never vouched past a write the delta files may not hold: the recovery is dropped, the full kept
+            # never vouched past a write the delta files may not hold: the recovery is dropped, the full kept; a
+            # re-read of withheld states it carried is owed on its own, read by state (it vouches past nothing)
             self._recover = without_entry(self._recover, name)
+            if owed.unvouched:
+                self._recover = with_entry(self._recover, name, _OwedRecovery("unvouched", unvouched=owed.unvouched))
+                self._recheck = True
+                self._marked = True
             return
-        leftovers, skipped = await asyncio.to_thread(_leftover_delta_files, self.root, name, known)
+        # each key's newest version that counts (module docstring, "The reads from L3 obey the rule too"): the cut rides
+        # the recovery's keyed reads, by the leftover files' keys and prefixes and a lost part's state, no read added
+        cut = self._count_cuts([name]).get(name)
+        # a gated start's re-read of a withheld state's part alone (_owe_rereads, nothing else owed): its state's rows
+        # read by state, its part replaced, every other part and the table's claims kept as they are, so no leftover
+        # file is listed or read and no told file is claimed (a round drops a state's share its part is current to:
+        # _folded_in). One state a pass, so the recovery holds one state's rows at a time
+        states_only = why == "unvouched" and not owed.parts_lost and start is None and not lost
+        if states_only and cut is None:
+            # no cut to read it under (no write version column, or no start yet): never read, so never counted
+            self._recover = without_entry(self._recover, name)
+            log.warning(
+                "a re-read of withheld states' parts was dropped: the table is read under no count cut, so it stays "
+                "unvouched until a commit moves them",
+                extra={"extra_data": {"table": name, "states": sorted(owed.unvouched)[:20]}},
+            )
+            return
+        if states_only:
+            leftovers: list[str] = []
+            skipped = 0
+        else:
+            leftovers, skipped = await asyncio.to_thread(_leftover_delta_files, self.root, name, known)
         # the table's reset applied from its own file is never read (owner's ruling 2026-12-09, _reset_ahead): the
         # recovery waited for the round to fold it, so its rows are in the full, and its clear of the whole table is no
         # prefix to read from L3. Left on the volume uncovered while its write is open, it is a leftover still. One still
@@ -5434,13 +5586,13 @@ class DeltaFolds:
                 "floor names none of them, so each one's record is at or below it",
                 extra={"extra_data": {"table": name, "files": list(owed_held[:20]), "count": len(owed_held)}},
             )
-        # each key's newest version that counts (module docstring, "The reads from L3 obey the rule too"): the cut rides
-        # the recovery's keyed reads, by the leftover files' keys and prefixes and a lost part's state, no read added
-        cut = self._count_cuts([name]).get(name)
+        # a gated start's re-read of withheld states' parts (_owe_rereads): one state a pass, so the recovery holds one
+        # state's rows at a time; only under a cut (none: never read, never counted)
+        reread = frozenset(sorted(owed.unvouched)[:1]) if cut is not None else frozenset()
         try:
             with counting({name: cut} if cut is not None else {}):
                 file, rows, markers, named, replaced, keyed = await self._recovery_delta(
-                    reader, table, work, read, lost, term, owed.parts_lost, resets_past
+                    reader, table, work, read, lost, term, owed.parts_lost | reread, resets_past
                 )
         finally:
             await asyncio.to_thread(_unlink_work, self.root, work)
@@ -5450,6 +5602,16 @@ class DeltaFolds:
         # keeps stay as they were, counted by the table's flag or the start's read of the held scopes
         risky = self._cut_vouched(name, cut)
         before = self._unvouched.get(name)
+        # the withheld states re-read so far count once the last is read and the writer's record still holds each as the
+        # start found it (_unmoved: no write touched it since, so no open write's row of it was read); before that, or
+        # for one moved, they stay unvouched as the start found them
+        unread = owed.unvouched - reread
+        if reread:
+            self._reread = with_entry(self._reread, name, self._reread.get(name, frozenset()) | reread)
+        doubted = self._reread.get(name, frozenset()) & (before or frozenset())
+        counted = await self._unmoved(name, doubted) if doubted and not unread and risky is not None else frozenset()
+        if before is not None:
+            before = before - counted
         vouched = None if risky is None or before is None else before | risky
         below = self._folded_below()
         # dropped when the fold deletes: a leftover the recovery's full covers by its name (below its claim, not told
@@ -5480,7 +5642,7 @@ class DeltaFolds:
         )
         try:
             answer = await self._workers.run(
-                recovery_round,
+                partial(recovery_round, claims_kept=states_only),
                 str(self.root),
                 term,
                 table.plain(),
@@ -5528,10 +5690,29 @@ class DeltaFolds:
                 self._recover = with_entry(
                     self._recover,
                     name,
-                    replace(held, restored_from=None, parts_lost=held.parts_lost - owed.parts_lost),
+                    replace(
+                        held,
+                        restored_from=None,
+                        parts_lost=held.parts_lost - owed.parts_lost,
+                        unvouched=held.unvouched - reread,
+                    ),
                 )
             self._recheck = True
             self._marked = True
+        if unread:
+            # the next withheld state's part, in a pass of its own: one state's rows held at a time
+            owed_now = self._recover.get(name)
+            self._recover = with_entry(
+                self._recover,
+                name,
+                _OwedRecovery("unvouched", unvouched=unread)
+                if owed_now is None
+                else replace(owed_now, unvouched=owed_now.unvouched | unread),
+            )
+            self._recheck = True
+            self._marked = True
+        elif name in self._reread:
+            self._reread = without_entry(self._reread, name)
         if lost:
             left = {held: epoch for held, epoch in self._lost.get(name, {}).items() if held not in lost}
             if left:
@@ -5562,7 +5743,10 @@ class DeltaFolds:
                 },
             )
         self._published_one(name, vouched)
-        self._drop_covered(name, token, known)
+        if not states_only:
+            # a re-read of states alone claims no told file covered: each state's share its part is current to is
+            # dropped by the round (_folded_in), every other one folded there
+            self._drop_covered(name, token, known)
         log.warning(
             "a folded table's full recovered from its leftover delta files' keys, read from L3 by key, and published",
             extra={
@@ -5576,6 +5760,9 @@ class DeltaFolds:
                     "keys": keyed[0],
                     "prefixes": keyed[1],
                     "states_replaced": len(replaced),
+                    "withheld_reread": sorted(reread),
+                    "withheld_left": len(unread),
+                    "withheld_counted": len(counted),
                     "rows": rows,
                     "delete_markers": markers,
                     "states": states,
@@ -5583,6 +5770,47 @@ class DeltaFolds:
                 }
             },
         )
+
+    async def _unmoved(self, name: str, states: frozenset[str]) -> frozenset[str]:
+        """of ``states``, the withheld states of ``name`` whose re-read parts count: the writer's record, read again by
+        key now that every read of them ended (``ScopeEpochs.held``: the pending rows and the held scopes' own), still
+        holds each withheld by exactly the rows that held it at the start. Then no write touched it since (a write
+        touches a state in the transaction that writes its rows, so a row of it the reads saw is a touch this read
+        sees), and the parts hold no row of a write still open, or of one that died after the start: every row read
+        counts under the start's bound. A state moved since stays unvouched: a commit told counts it (:meth:`settled`),
+        else the next start re-reads it. One read a table, at its last state's pass; the rows read are the pending
+        rows (372 on reports' dev, 2026-12-13), never a scope no write holds.
+
+        :param name: the table
+        :ptype name: str
+        :param states: its withheld states re-read
+        :ptype states: frozenset[str]
+        :return: the states that count
+        :rtype: frozenset[str]
+        :raises Exception: a failed read; the recovery is logged, counted and tried again (its parts re-read then)
+        """
+        was = self._held_at_start
+        if self._scopes is None or was is None:
+            return frozenset()
+        now = await self._scopes.held()
+
+        def holding(snapshot: EpochSnapshot, scope: str) -> dict[str, int]:
+            # function-local: the rows holding one scope, a handful
+            return {key: pending for key, pending in snapshot.holders.items() if _held_scope(key) == scope}
+
+        counted = frozenset(
+            scope
+            for scope in states
+            if scope in now.withheld and holding(now, scope) == holding(was, scope) and holding(was, scope)
+        )
+        if states - counted:
+            _RECOVERIES.labels(table=name, why="unvouched", outcome="moved").inc()
+            log.warning(
+                "withheld states re-read from L3 stay unvouched: a write touched them since the start, so the re-read "
+                "may hold its rows; a commit of theirs counts them, else the next start re-reads them",
+                extra={"extra_data": {"table": name, "states": sorted(states - counted)[:20]}},
+            )
+        return counted
 
     async def _recovery_delta(
         self,
@@ -5615,8 +5843,8 @@ class DeltaFolds:
             claims past it covers it by its name
         :ptype term: int
         :param parts_lost: the states whose part file the current full names and the volume no longer has
-            (:meth:`_parts_lost`): each read from L3 by state (:func:`_state_rows`) and its part replaced whole, as a
-            lost file's states are (decision 31). The read's key is the state: rows touched are that state's rows, the
+            (:meth:`_parts_lost`), or a gated start's withheld state re-read (:meth:`_owe_rereads`): each read from L3
+            by state (:func:`_state_rows`) and its part replaced whole, as a lost file's states are (decision 31). The read's key is the state: rows touched are that state's rows, the
             part's own size, never another state's or another table's
         :ptype parts_lost: frozenset[str]
         :param resets_past: the owed reset clears among ``files`` the log places past the full
@@ -7823,6 +8051,7 @@ def recovery_round(
     gated: tuple[bool, bool] = (False, False),
     *,
     share_step: Callable[[Path, Folding, str, str, Mapping[str | None, int] | None], list[_Share]] | None = None,
+    claims_kept: bool = False,
 ) -> tuple[Any, ...]:
     """a recovery's fold, in a worker process (decision 28): the recovery delta folded into every state it reaches
     (its rows' and markers' states, and those its cleared prefixes reach), every other part kept as it is; every part
@@ -7875,6 +8104,10 @@ def recovery_round(
         sizes``); None, as every caller in this package passes, is the recovery's own sharing. It exists so a test can
         see the sizes the sharing receives without reaching a private: the recovery neither returns nor logs them
     :ptype share_step: Callable | None
+    :param claims_kept: a re-read of states alone (``DeltaFolds._owe_rereads``): only the parts the recovery delta
+        reaches are replaced, current to ``token``; every other part keeps its version, and the table its version and
+        its claims (``folded_below``, ``open``), as no leftover file was read. ``below`` and ``open_files`` are not used
+    :ptype claims_kept: bool
     :return: ``(outcome, manifest, states, deleted, full_bytes, covered, missing)``: ``"recovered"``, ``"stale"`` or
         ``"no_full"``; the manifest published (or the current one); the states folded; the fulls' files deleted; the
         table's ``(table, bytes of its parts)`` once recovered; deleting, the delta files it covers, for the owner
@@ -7926,14 +8159,20 @@ def recovery_round(
     # rows and so their fingerprint as they were (decision 32: a copy still compares them)
     parts.extend(
         # its file and so its layout as they were: a copy still takes a part written as its store holds it as is
-        replace(part, version=token)
+        part if claims_kept else replace(part, version=token)
         for part in entry.parts
         if part.scope not in by_scope and part.scope not in replaced
     )
     tables_now = dict(current.tables)
-    tables_now[table.name] = FullTable(
-        version=token, parts=tuple(parts), commit_gated=gated[0] and (gated[1] or entry.commit_gated)
-    ).covered_as(folded_below=below, open_files=open_files)
+    flag = gated[0] and (gated[1] or entry.commit_gated)
+    tables_now[table.name] = (
+        # the states re-read alone: the table's version and claims as they were (no leftover file read)
+        replace(entry, parts=tuple(parts), commit_gated=flag)
+        if claims_kept
+        else FullTable(version=token, parts=tuple(parts), commit_gated=flag).covered_as(
+            folded_below=below, open_files=open_files
+        )
+    )
     try:
         published = publish_full_manifest(base, term=term, tables=tables_now, holding=holding)
     except StaleTermError:
