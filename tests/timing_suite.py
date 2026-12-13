@@ -69,18 +69,6 @@ REFUSED_BUDGET = (
     "@pytest.mark.loop_timing (tests/timing_suite.py), or count the work it does instead of timing it"
 )
 
-#: tests that assert such a budget unmarked, each named ``<path from the repo root>::<test>`` with why it may. Empty
-#: means none may.
-BUDGET_EXEMPT: dict[str, str] = {
-    "packages/evals/tests/test_concurrent_cells.py::test_a_run_not_measuring_latency_runs_its_cells_concurrently_and_measurably_faster": (
-        "the evals line carries this test and its own fix (it rides a separate branch, not this one); until that"
-        " branch merges and marks it loop_timing, develop's copy is let through here. Remove this entry then."
-    ),
-}
-
-_ROOT = Path(__file__).resolve().parent.parent
-
-
 #: what a parallel session says at its end: its workers left every timing test out
 LEFT_OUT = (
     "loop_timing tests were left out of this parallel run: they time against the host, so they run apart, one at a "
@@ -168,12 +156,6 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     name = f"{item.cls.__qualname__}.{item.originalname}" if item.cls is not None else item.originalname
     found = _unmarked_budgets(Path(str(item.path))).get(name)
     if not found:
-        return
-    try:
-        key = f"{Path(str(item.path)).resolve().relative_to(_ROOT).as_posix()}::{name}"
-    except ValueError:
-        key = f"{item.path}::{name}"
-    if key in BUDGET_EXEMPT:
         return
     pytest.fail(REFUSED_BUDGET.format(where="; ".join(found)), pytrace=False)
 

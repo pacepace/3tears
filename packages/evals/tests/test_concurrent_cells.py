@@ -131,6 +131,7 @@ def _modes(storage: EvalStorage, run: EvalRun) -> set[Any]:
 # =============================================================================
 
 
+@pytest.mark.loop_timing
 async def test_a_run_not_measuring_latency_runs_its_cells_concurrently_and_measurably_faster() -> None:
     concurrent_client, serial_client = _SleepingClient(_TIMED_SLEEP_S), _SleepingClient(_TIMED_SLEEP_S)
     concurrent_host, concurrent_store = off_loop(_launching, concurrent_client)

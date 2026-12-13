@@ -12,8 +12,6 @@ import pytest
 
 from threetears.core.testing import loop_lateness
 from threetears.core.testing.loop_lateness import HostTicker, TimesApart
-from tests import timing_suite
-from tests.speed_budgets import speed_budgets_in
 
 _TESTS = """
 import pytest
@@ -450,14 +448,3 @@ def test_an_unmarked_test_may_not_hold_a_measured_time_under_a_ratio_or_a_sub_se
         "test_a_poll_loop_deadline",
         "test_a_seconds_scale_hang_cap",
     ]
-
-
-def test_every_named_exemption_is_still_an_unmarked_budget() -> None:
-    """Flips if ``BUDGET_EXEMPT`` names a test that no longer exists or is now marked ``loop_timing`` or counts its
-    work: the entry is stale, so it goes."""
-    stale = []
-    for key in timing_suite.BUDGET_EXEMPT:
-        path, name = key.split("::", 1)
-        if name not in speed_budgets_in(_REPO_ROOT / path):
-            stale.append(key)
-    assert not stale, stale
