@@ -269,9 +269,37 @@ async def test_a_system_user_loads_beside_the_callout_and_only_it_reaches_the_sy
 
 
 @pytest.mark.parametrize("image", _IMAGES)
-@pytest.mark.loop_timing
 async def test_a_kick_closes_the_connection_at_once_and_the_fence_keeps_it_out(image: str) -> None:
-    """milliseconds, not the credential's day; and a refused reconnect means it stays out."""
+    """the kick closes the connection (how fast, apart: the test below); and a refused reconnect means it stays out."""
+    async with _stack(image) as stack:
+        pod = stack.pod
+        assert await pod.request_raw(subject=Subject.raw(_QUERY_SUBJECT), payload=b"q") == b"answer"
+        [connection] = stack.recorder.admitted
+
+        stack.resolver.fenced = True
+        kicked_at = time.monotonic()
+        outcome = await kick_connection(stack.system, connection)
+        while pod.is_connected and time.monotonic() - kicked_at < 1.0:
+            await asyncio.sleep(0.001)
+
+        assert outcome is KickOutcome.KICKED
+        assert not pod.is_connected, "the kicked connection is still up"
+
+        # the pod's own reconnect goes back through the callout, which now refuses it
+        for _ in range(100):
+            if stack.resolver.refusals >= 2:
+                break
+            await asyncio.sleep(0.1)
+        assert stack.resolver.refusals >= 2, "the kicked pod never tried to come back"
+        assert not pod.is_connected, "a refused principal came back"
+        assert len(stack.recorder.admitted) == 1, "the fence admitted the kicked pod again"
+
+
+@pytest.mark.parametrize("image", _IMAGES)
+@pytest.mark.loop_timing
+async def test_a_kicked_connection_is_closed_within_250_ms(image: str) -> None:
+    """the speed bound of the kick: milliseconds, not the credential's day. A timing, so it runs apart (that the kick
+    closes the connection, and the fence keeps it out, is in the test above, which CI runs)."""
     async with _stack(image) as stack:
         pod = stack.pod
         assert await pod.request_raw(subject=Subject.raw(_QUERY_SUBJECT), payload=b"q") == b"answer"
@@ -287,18 +315,9 @@ async def test_a_kick_closes_the_connection_at_once_and_the_fence_keeps_it_out(i
         assert outcome is KickOutcome.KICKED
         assert not pod.is_connected, "the kicked connection is still up"
         assert closed_after_ms < 250, f"the connection closed {closed_after_ms:.1f}ms after the kick"
-
-        # the pod's own reconnect goes back through the callout, which now refuses it
-        for _ in range(100):
-            if stack.resolver.refusals >= 2:
-                break
-            await asyncio.sleep(0.1)
-        assert stack.resolver.refusals >= 2, "the kicked pod never tried to come back"
-        assert not pod.is_connected, "a refused principal came back"
-        assert len(stack.recorder.admitted) == 1, "the fence admitted the kicked pod again"
         print(  # noqa: T201 - the measured latency is the evidence this test exists for
             f"\n[{image}] kick answered {outcome.value}; connection closed {closed_after_ms:.1f}ms after the "
-            f"kick was sent; reconnect refused {stack.resolver.refusals} time(s)"
+            f"kick was sent"
         )
 
 

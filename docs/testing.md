@@ -317,8 +317,11 @@ of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in 
 (`tests/timing_suite.py`). A test that times itself on a bare `time.perf_counter()` or `time.monotonic()` is held to it
 by reading its source (`tests/speed_budgets.py`): unmarked, it fails when it asserts a measured time under a multiple
 of another (`large < 2 * small`) or under a budget below a second. A seconds-scale hang cap (`< 2.0` on a timeout path),
-a lower bound and a poll loop's deadline are left alone. Count the work instead of timing it where the claim allows
-(rows an Arrow kernel is handed, calls made).
+a lower bound and a poll loop's deadline are left alone. Counting the work in place of timing it is right only
+where the count catches every way the claim could break: a count of the calls a kernel is handed misses a
+regression that does the same work in a Python loop, so a speed claim that a count would only approximate stays a
+timing, marked. An integration test is split rather than marked whole, since CI's integration job runs `not
+loop_timing`: the correctness assertions stay in the unmarked test and the bound moves to a marked sibling.
 
 **The loop-stall guard calibrates per host.** Every test, in every suite, fails when one turn of its
 event loop held the loop past 0.25 s of the loop thread's CPU (`threetears.core.testing.loop_stall`),

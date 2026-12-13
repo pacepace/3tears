@@ -66,7 +66,8 @@ REFUSED_TIMER = (
 REFUSED_BUDGET = (
     "this test holds its own measured time under a multiple of another's or under a sub-second budget ({where}), "
     "which a busy host breaks without the code being wrong, so it runs apart from other work: mark it "
-    "@pytest.mark.loop_timing (tests/timing_suite.py), or count the work it does instead of timing it"
+    "@pytest.mark.loop_timing (tests/timing_suite.py), or split the bound out into a test that is"
+    " (the claim's correctness stays in one that is not)"
 )
 
 #: what a parallel session says at its end: its workers left every timing test out
@@ -142,7 +143,7 @@ def _unmarked_budgets(path: Path) -> dict[str, list[str]]:
     return speed_budgets_in(path)
 
 
-@pytest.hookimpl(tryfirst=True)
+# no ``tryfirst``: pytest's skipping plugin runs first, so a skipped test is skipped, not refused
 def pytest_runtest_setup(item: pytest.Item) -> None:
     """fail a test not marked ``loop_timing`` that holds its own measured time under a ratio or a sub-second budget.
 

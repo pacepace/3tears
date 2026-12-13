@@ -488,9 +488,18 @@ async def test_a_begin_behind_a_hung_writers_open_data_transaction_is_refused_at
     assert await _in_transaction(held.pool, lambda conn: held.epochs.begin(conn=conn)) == stale + 1
 
 
-@pytest.mark.loop_timing
 async def test_writes_through_one_record_take_turns_and_each_turn_is_short(held: _Held) -> None:
-    """every data transaction of a write passes the record's lock: measure what that costs per turn."""
+    """every data transaction of a write passes the record's lock: twenty of them in turn each complete (what each
+    costs is bounded apart, in ``test_a_touch_takes_under_fifty_ms_on_a_local_postgres``)."""
+    version = await _in_transaction(held.pool, lambda conn: held.epochs.begin(conn=conn))
+    for index in range(20):
+        await _in_transaction(held.pool, lambda conn, i=index: held.epochs.touch(version, {f"state:S{i}"}, conn=conn))
+
+
+@pytest.mark.loop_timing
+async def test_a_touch_takes_under_fifty_ms_on_a_local_postgres(held: _Held) -> None:
+    """the speed bound of the turns above: a data transaction's touch, passing the record's lock, averages under 50 ms
+    over twenty. A timing, so it runs apart (the correctness of the turns is in the test above, which CI runs)."""
     import time
 
     version = await _in_transaction(held.pool, lambda conn: held.epochs.begin(conn=conn))
@@ -502,11 +511,8 @@ async def test_writes_through_one_record_take_turns_and_each_turn_is_short(held:
     assert per_turn < 0.05, f"a touch took {per_turn:.3f} s on a local Postgres"
 
 
-@pytest.mark.loop_timing
 async def test_two_data_transactions_of_one_write_run_alongside_and_its_commit_waits_for_both(held: _Held) -> None:
     """the touch fence is a share lock: one write's data transactions overlap; begin and commit still wait."""
-    import time
-
     from threetears.core.collections.scope_epochs import EpochRecordBusyError
 
     version = await _in_transaction(held.pool, lambda conn: held.epochs.begin(conn=conn))
@@ -517,12 +523,10 @@ async def test_two_data_transactions_of_one_write_run_alongside_and_its_commit_w
     try:
         await held.epochs.touch(version, {"state:VA"}, conn=first)  # held open
 
-        started = time.monotonic()
+        # the second goes through beside the first (how fast, apart: the test below)
         await asyncio.wait_for(
             _in_transaction(held.pool, lambda conn: held.epochs.touch(version, {"state:MD"}, conn=conn)), timeout=2.0
         )
-        overlap = time.monotonic() - started
-        assert overlap < 0.5, f"a second data transaction of the write waited {overlap:.2f} s on the first"
 
         with pytest.raises(EpochRecordBusyError):
             await _in_transaction(held.pool, lambda conn: held.epochs.begin(conn=conn))
@@ -541,6 +545,30 @@ async def test_two_data_transactions_of_one_write_run_alongside_and_its_commit_w
         await held.pool.release(first)
     snapshot = await held.epochs.snapshot()
     assert (snapshot.version, snapshot.epoch("state:VA"), snapshot.epoch("state:MD")) == (version, version, version)
+
+
+@pytest.mark.loop_timing
+async def test_a_second_data_transaction_of_one_write_overlaps_the_first_within_half_a_second(held: _Held) -> None:
+    """the speed bound of the share lock: a data transaction beside one still open takes under 0.5 s. A timing, so it
+    runs apart (the overlap itself, and the commit waiting for both, are in the test above, which CI runs)."""
+    import time
+
+    version = await _in_transaction(held.pool, lambda conn: held.epochs.begin(conn=conn))
+    first = await held.pool.acquire()
+    open_first = CallerTransaction(first)
+    await open_first.__aenter__()
+    try:
+        await held.epochs.touch(version, {"state:VA"}, conn=first)  # held open
+
+        started = time.monotonic()
+        await asyncio.wait_for(
+            _in_transaction(held.pool, lambda conn: held.epochs.touch(version, {"state:MD"}, conn=conn)), timeout=2.0
+        )
+        overlap = time.monotonic() - started
+        assert overlap < 0.5, f"a second data transaction of the write waited {overlap:.2f} s on the first"
+    finally:
+        await open_first.__aexit__(ConnectionError, ConnectionError("abandoned"), None)
+        await held.pool.release(first)
 
 
 async def test_a_stalled_writers_hold_ends_within_the_idle_bound_and_the_next_begin_succeeds(held: _Held) -> None:

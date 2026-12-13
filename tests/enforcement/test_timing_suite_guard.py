@@ -448,3 +448,136 @@ def test_an_unmarked_test_may_not_hold_a_measured_time_under_a_ratio_or_a_sub_se
         "test_a_poll_loop_deadline",
         "test_a_seconds_scale_hang_cap",
     ]
+
+
+_MORE_BUDGET_TESTS = """
+import time
+
+import pytest
+
+
+class _Fake:
+    error_rate = 0.0
+
+    def run(self):
+        self.stamped = time.time()
+        return self
+
+
+class _Pod:
+    delay = 0.4
+
+
+def _measured():
+    started = time.perf_counter()
+    return time.perf_counter() - started
+
+
+def test_a_quotient_of_two_timings():
+    small = _measured()
+    large = _measured()
+    assert large / small < 2
+
+
+def test_a_quotient_through_a_name():
+    small = _measured()
+    large = _measured()
+    ratio = large / small
+    assert ratio < 3
+
+
+def test_a_nanosecond_budget():
+    started = time.perf_counter_ns()
+    elapsed_ns = time.perf_counter_ns() - started
+    assert elapsed_ns < 5_000_000
+
+
+def test_a_millisecond_budget_through_a_derived_name():
+    started = time.perf_counter()
+    ms = (time.perf_counter() - started) * 1000
+    per_op = ms / 50
+    assert per_op < 2
+
+
+def test_a_budget_in_a_local_name():
+    budget = 0.05
+    started = time.monotonic()
+    took = time.monotonic() - started
+    assert took < budget
+
+
+def test_a_budget_on_a_class_attribute():
+    started = time.monotonic()
+    elapsed = time.monotonic() - started
+    assert elapsed < _Pod.delay * 2
+
+
+def test_a_poll_loop_condition():
+    started = time.monotonic()
+    while time.monotonic() - started < 0.5:
+        break
+    if time.monotonic() - started < 0.5:
+        pass
+
+
+def test_a_value_from_a_helper_that_only_stamps_a_clock():
+    result = _Fake().run()
+    assert result.error_rate < 0.01
+
+
+def test_a_nanosecond_hang_cap():
+    started = time.perf_counter_ns()
+    elapsed_ns = time.perf_counter_ns() - started
+    assert elapsed_ns < 5_000_000_000
+
+
+def test_a_hang_cap_in_a_local_name():
+    budget = 5.0
+    started = time.monotonic()
+    took = time.monotonic() - started
+    assert took < budget
+
+
+def test_a_per_operation_hang_cap():
+    started = time.monotonic()
+    per_op = (time.monotonic() - started) / 50
+    assert per_op < 5.0
+
+
+@pytest.mark.skip(reason="not on this host")
+def test_a_skipped_budget():
+    started = time.monotonic()
+    took = time.monotonic() - started
+    assert took < 0.5
+"""
+
+
+def test_the_guard_judges_assertions_on_the_time_a_test_holds_and_the_unit_it_is_in(pytester: pytest.Pytester) -> None:
+    """Flips if an unmarked test may hold a quotient of two timings under any bound (directly or through a name), a
+    nanosecond or millisecond-derived time under a budget a second makes sub-second, a time under a budget named in the
+    test or on a class; or if a poll loop's condition, a name that holds no time (a helper that only stamps a clock), a
+    seconds-scale cap in any of those units, or a skipped test is refused."""
+    pytester.makeconftest('pytest_plugins = ["tests.timing_suite"]')
+    pytester.makeini("[pytest]\nmarkers =\n    loop_timing: times apart\n")
+    pytester.makepyfile(test_more=_MORE_BUDGET_TESTS)
+    recorded = pytester.inline_run("-p", "no:cacheprovider", "-p", "no:asyncio")
+    refused = {
+        report.nodeid.rsplit("::", 1)[-1] for report in recorded.getreports("pytest_runtest_logreport") if report.failed
+    }
+    assert refused == {
+        "test_a_quotient_of_two_timings",
+        "test_a_quotient_through_a_name",
+        "test_a_nanosecond_budget",
+        "test_a_millisecond_budget_through_a_derived_name",
+        "test_a_budget_in_a_local_name",
+        "test_a_budget_on_a_class_attribute",
+    }, refused
+    passed, skipped, _ = recorded.listoutcomes()
+    assert sorted(report.nodeid.rsplit("::", 1)[-1] for report in passed) == [
+        "test_a_hang_cap_in_a_local_name",
+        "test_a_nanosecond_hang_cap",
+        "test_a_per_operation_hang_cap",
+        "test_a_poll_loop_condition",
+        "test_a_value_from_a_helper_that_only_stamps_a_clock",
+    ]
+    assert [report.nodeid.rsplit("::", 1)[-1] for report in skipped] == ["test_a_skipped_budget"]

@@ -3,21 +3,35 @@
 The timing suite's runtime gate (tests/timing_suite.py) refuses a test that uses the repo's timing helpers
 (``HostTicker``, ``best_seconds()`` and the rest). A test that times itself with a bare ``time.perf_counter()`` or
 ``time.monotonic()`` never touches one, so the same flake got in by that door (#1488: ``large < 2 * small`` on two
-sub-millisecond medians). This reads the test, and finds the two shapes that fail by host and not by code:
+sub-millisecond medians). This reads the test, and finds the shapes that fail by host and not by code, each in an
+``assert`` and held *under* something (an upper bound on a measured time):
 
-* a ratio: a measured time held under a multiple of another measured time (``large < 2 * small``,
-  ``arrow_cpu < rows_cpu / 10``);
-* a budget under a second: a measured time held under a number below 1 s (``best < 2e-06``, ``took < 0.5``), the
-  number resolved from the module's constants where it names one.
+* a ratio: a measured time under a multiple of another measured time (``large < 2 * small``,
+  ``arrow_cpu < rows_cpu / 10``), or a quotient of two measured times under anything (``large / small < 2``, also
+  through an assigned name);
+* a budget under a second: a measured time under a number below 1 s (``best < 2e-06``, ``took < 0.5``), the number
+  resolved from the module's constants, a class's constants (``Pod.delay * 2``) and the test's own constants
+  (``budget = 0.05``), and the time's unit followed (``*_ns`` clocks are nanoseconds, ``elapsed * 1000`` is
+  milliseconds, through any number of derived names).
 
 A seconds-scale cap is left alone (``time.monotonic() - started < 2.0`` on a timeout path says it finished well before
-a hang: a loaded host misses it by seconds, never by a fraction), as is a lower bound (``elapsed >= 0.4``) and a poll
-loop's deadline.
+a hang: a loaded host misses it by seconds, never by a fraction), as is a lower bound (``elapsed >= 0.4``), a poll
+loop's deadline (a ``while`` or ``if`` condition is never judged: only an ``assert``), and a name that holds no time (an
+error rate under 0.01).
+
+A name holds a time when it is assigned from a clock, from a function that *returns* one (a helper that merely reads a
+clock to stamp something does not), or from a value made of one by arithmetic, ``min``/``max``/``sum`` and the like.
+
+Known limits, each left as it is: a budget asserted inside a helper the test calls is not seen; a test inherited from a
+base class in another module, or imported into the test module, is not read (the module collecting it is); a test
+marked ``loop_timing`` for one of its parameters counts as marked for all of them; a bare ordering of two timings
+(``cached < uncached``) has no constant and no multiple, so it is not flagged.
 """
 
 from __future__ import annotations
 
 import ast
+import math
 import operator
 from collections.abc import Callable
 from pathlib import Path
@@ -39,6 +53,11 @@ _CLOCKS = frozenset(
 
 #: the repo's own timers, whose results are times too
 _TIMERS = frozenset({"best_seconds", "best_cpu_seconds", "best_tree_cpu_interleaved", "best_seconds_interleaved"})
+
+#: calls whose result is a time when an argument is one
+_PASSES = frozenset(
+    {"min", "max", "sum", "abs", "float", "int", "round", "sorted", "median", "mean", "fmean", "list", "tuple", "set"}
+)
 
 #: a budget under this many seconds is a speed budget; at or above it, a hang cap
 SUB_SECOND = 1.0
@@ -92,13 +111,41 @@ def _own_nodes(function: ast.AST) -> list[ast.AST]:
     return found
 
 
+def _is_unit_factor(number: float) -> bool:
+    """whether ``number`` converts a unit of time: 1e3, 1e6, 1e9 (a count like 50 or 50,000 does not)."""
+    return number >= 1000 and 10 ** round(math.log10(number)) == number
+
+
 class _Module:
-    """what a test module's source says about its numbers and clocks: its constants, and the functions that return a
-    time."""
+    """what a test module's source says about its numbers and clocks: its constants (and its classes'), and the
+    functions that return a time."""
 
     def __init__(self, tree: ast.Module) -> None:
         self.constants: dict[str, float] = {}
+        self._constants_of(tree.body, "")
         for statement in tree.body:
+            if isinstance(statement, ast.ClassDef):
+                self._constants_of(statement.body, f"{statement.name}.")
+        # a function that returns a time (not one that merely reads a clock) hands back times: until none is new
+        self.timers: set[str] = set()
+        functions = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)]
+        changed = True
+        while changed:
+            changed = False
+            for function in functions:
+                if function.name in self.timers:
+                    continue
+                scope = _Scope(function, self)
+                if any(
+                    isinstance(node, ast.Return) and node.value is not None and scope.carries(node.value)
+                    for node in _own_nodes(function)
+                ):
+                    self.timers.add(function.name)
+                    changed = True
+
+    def _constants_of(self, body: list[ast.stmt], prefix: str) -> None:
+        """the numeric constants a body's plain assignments make, each under ``prefix`` and its name."""
+        for statement in body:
             if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                 target, value = statement.targets[0], statement.value
             elif isinstance(statement, ast.AnnAssign) and statement.value is not None:
@@ -107,25 +154,22 @@ class _Module:
                 continue
             folded = self.fold(value)
             if isinstance(target, ast.Name) and folded is not None:
-                self.constants[target.id] = folded
-        # a function that reads a clock in its own body (a function inside it counted apart) hands back times
-        self.timers: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                if any(_is_clock_call(inner) for inner in _own_nodes(node)):
-                    self.timers.add(node.name)
+                self.constants[f"{prefix}{target.id}"] = folded
 
-    def fold(self, node: ast.AST) -> float | None:
-        """the number ``node`` is, from literals and this module's constants; None when it is anything else."""
+    def fold(self, node: ast.AST, env: dict[str, float] | None = None) -> float | None:
+        """the number ``node`` is, from literals, this module's constants and ``env``; None when it is anything
+        else."""
         if isinstance(node, ast.Constant) and isinstance(node.value, int | float) and not isinstance(node.value, bool):
             return float(node.value)
         if isinstance(node, ast.Name):
-            return self.constants.get(node.id)
+            return (env or {}).get(node.id, self.constants.get(node.id))
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            return self.constants.get(f"{node.value.id}.{node.attr}")
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
-            inner = self.fold(node.operand)
+            inner = self.fold(node.operand, env)
             return None if inner is None else -inner
         if isinstance(node, ast.BinOp) and type(node.op) in _FOLDS:
-            left, right = self.fold(node.left), self.fold(node.right)
+            left, right = self.fold(node.left, env), self.fold(node.right, env)
             if left is None or right is None:
                 return None
             try:
@@ -134,27 +178,22 @@ class _Module:
                 return None
         return None
 
-    def scale(self, value: ast.AST) -> float:
-        """seconds per unit of what ``value`` computes: 1e-3 where it multiplies by 1,000 (milliseconds)."""
-        scale = 1.0
-        for node in ast.walk(value):
-            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-                for side in (node.left, node.right):
-                    factor = self.fold(side)
-                    if factor is not None and factor >= 1000:
-                        scale /= factor
-        return scale
 
-
-class _Test:
-    """one test function: which of its names hold a time, found by following what each is assigned from."""
+class _Scope:
+    """one function: which of its names hold a time (and in what unit), a quotient of two, or a constant, found by
+    following what each is assigned from."""
 
     def __init__(self, node: ast.FunctionDef | ast.AsyncFunctionDef, module: _Module) -> None:
         self.module = module
         self.node = node
         #: each name holding a time, with the seconds one unit of it is
         self.clocked: dict[str, float] = {}
+        #: the names holding a quotient of two times
+        self.quotients: set[str] = set()
+        #: the names the function assigns once, to a number
+        self.constants: dict[str, float] = {}
         assignments: list[tuple[list[str], ast.AST]] = []
+        counts: dict[str, int] = {}
         for inner in ast.walk(node):
             targets: list[ast.AST] = []
             value: ast.AST | None = None
@@ -167,57 +206,114 @@ class _Test:
             if value is not None:
                 names = [name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name)]
                 assignments.append((names, value))
-        changed = True
-        while changed:
-            changed = False
+                for name in names:
+                    counts[name] = counts.get(name, 0) + 1
+        arguments = {argument.arg for argument in ast.walk(node.args) if isinstance(argument, ast.arg)}
+        for names, value in assignments:
+            number = module.fold(value, self.constants)
+            if len(names) == 1 and counts[names[0]] == 1 and names[0] not in arguments and number is not None:
+                self.constants[names[0]] = number
+        for _ in range(8):
+            before = (dict(self.clocked), set(self.quotients))
             for names, value in assignments:
-                if self.holds_time(value):
+                if self.carries(value):
                     for name in names:
-                        if name not in self.clocked:
-                            self.clocked[name] = module.scale(value)
-                            changed = True
+                        self.clocked[name] = self.scale_of(value)
+                if self.is_quotient(value):
+                    self.quotients.update(names)
+            if (self.clocked, self.quotients) == before:
+                break
 
-    def holds_time(self, node: ast.AST) -> bool:
-        """whether ``node`` is, or is made from, a time read off a clock."""
-        for inner in ast.walk(node):
-            if _is_clock_call(inner):
+    def carries(self, node: ast.AST) -> bool:
+        """whether ``node`` is, or is made by arithmetic or ``min``/``max`` and the like from, a time."""
+        if isinstance(node, ast.Name):
+            return node.id in self.clocked
+        if isinstance(node, ast.Call):
+            if _is_clock_call(node) or _called_name(node) in self.module.timers:
                 return True
-            if isinstance(inner, ast.Call) and _called_name(inner) in self.module.timers:
-                return True
-            if isinstance(inner, ast.Name) and inner.id in self.clocked:
-                return True
-        return False
+            return _called_name(node) in _PASSES and any(self.carries(argument) for argument in node.args)
+        if isinstance(node, ast.BinOp):
+            return self.carries(node.left) or self.carries(node.right)
+        return any(self.carries(child) for child in self._carried(node))
 
-    def seconds_per_unit(self, node: ast.AST) -> float:
-        """seconds one unit of the time ``node`` holds is (a name held in milliseconds is 1e-3)."""
-        scales = [self.clocked[n.id] for n in ast.walk(node) if isinstance(n, ast.Name) and n.id in self.clocked]
-        return min(scales) if scales else 1.0
+    @staticmethod
+    def _carried(node: ast.AST) -> list[ast.AST]:
+        """the parts of ``node`` its value is made of, for the node shapes that pass a time through."""
+        if isinstance(node, ast.Await | ast.Starred | ast.NamedExpr | ast.Subscript):
+            return [node.value]
+        if isinstance(node, ast.UnaryOp):
+            return [node.operand]
+        if isinstance(node, ast.IfExp):
+            return [node.body, node.orelse]
+        if isinstance(node, ast.List | ast.Tuple | ast.Set):
+            return list(node.elts)
+        if isinstance(node, ast.ListComp | ast.SetComp | ast.GeneratorExp):
+            return [node.elt]
+        return []
+
+    def scale_of(self, node: ast.AST) -> float:
+        """the seconds one unit of the time ``node`` holds is: 1e-9 for a ``*_ns`` clock, 1e-3 after ``* 1000``."""
+        if isinstance(node, ast.Name):
+            return self.clocked.get(node.id, 1.0)
+        if isinstance(node, ast.Call):
+            if _is_clock_call(node):
+                return 1e-9 if _called_name(node).endswith("_ns") else 1.0
+            return min((self.scale_of(a) for a in node.args if self.carries(a)), default=1.0)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Mult):
+                for factor, other in ((node.left, node.right), (node.right, node.left)):
+                    number = self.module.fold(factor, self.constants)
+                    if number is not None and _is_unit_factor(number) and self.carries(other):
+                        return self.scale_of(other) / number
+            return min((self.scale_of(s) for s in (node.left, node.right) if self.carries(s)), default=1.0)
+        return min((self.scale_of(child) for child in self._carried(node) if self.carries(child)), default=1.0)
+
+    def is_quotient(self, node: ast.AST) -> bool:
+        """whether ``node`` divides one measured time by another, directly or through an assigned name."""
+        if isinstance(node, ast.Name):
+            return node.id in self.quotients
+        return (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and self.carries(node.left)
+            and self.carries(node.right)
+        )
 
     def multiplies_a_time(self, node: ast.AST) -> bool:
         """whether ``node`` multiplies or divides a time: ``2 * small``, ``rows_cpu / 10``, ``max(1.0, 5 * best)``."""
         return any(
             isinstance(inner, ast.BinOp)
             and isinstance(inner.op, ast.Mult | ast.Div)
-            and (self.holds_time(inner.left) or self.holds_time(inner.right))
+            and (self.carries(inner.left) or self.carries(inner.right))
             for inner in ast.walk(node)
         )
 
     def findings(self) -> list[str]:
-        """each comparison in the test that holds a measured time under a ratio or a sub-second budget."""
+        """each comparison in an ``assert`` of the test that holds a measured time under a ratio or a sub-second
+        budget."""
         found: list[str] = []
-        for node in ast.walk(self.node):
-            if not isinstance(node, ast.Compare):
+        for statement in ast.walk(self.node):
+            if not isinstance(statement, ast.Assert):
                 continue
-            sides = [node.left, *node.comparators]
-            for left, op, right in zip(sides, node.ops, sides[1:], strict=False):
-                if not isinstance(op, _ORDERS):
-                    continue
-                lesser, greater = (left, right) if isinstance(op, ast.Lt | ast.LtE) else (right, left)
-                if not self.holds_time(lesser):
-                    continue
-                limit = self.module.fold(greater)
+            for node in ast.walk(statement.test):
+                if isinstance(node, ast.Compare):
+                    found.extend(self._compared(node))
+        return found
+
+    def _compared(self, node: ast.Compare) -> list[str]:
+        """what one comparison holds under a bound that a busy host breaks."""
+        found: list[str] = []
+        sides = [node.left, *node.comparators]
+        for left, op, right in zip(sides, node.ops, sides[1:], strict=False):
+            if not isinstance(op, _ORDERS):
+                continue
+            lesser, greater = (left, right) if isinstance(op, ast.Lt | ast.LtE) else (right, left)
+            if self.is_quotient(lesser):
+                found.append(f"line {node.lineno}: a ratio of two measured times held under a bound")
+            elif self.carries(lesser):
+                limit = self.module.fold(greater, self.constants)
                 if limit is not None:
-                    if limit * self.seconds_per_unit(lesser) < SUB_SECOND:
+                    if limit * self.scale_of(lesser) < SUB_SECOND:
                         found.append(f"line {node.lineno}: a measured time held under a sub-second budget")
                 elif self.multiplies_a_time(greater):
                     found.append(f"line {node.lineno}: a measured time held under a multiple of another")
@@ -251,7 +347,7 @@ def speed_budgets(source: str) -> dict[str, list[str]]:
             elif isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef) and statement.name.startswith("test"):
                 if apart or _marked(statement.decorator_list):
                     continue
-                found = _Test(statement, module).findings()
+                found = _Scope(statement, module).findings()
                 if found:
                     flagged[f"{prefix}{statement.name}"] = found
 
@@ -259,8 +355,8 @@ def speed_budgets(source: str) -> dict[str, list[str]]:
         statement.value
         for statement in tree.body
         if isinstance(statement, ast.Assign | ast.AnnAssign)
-        and any(isinstance(name, ast.Name) and name.id == "pytestmark" for name in ast.walk(statement))
         and statement.value is not None
+        and any(isinstance(name, ast.Name) and name.id == "pytestmark" for name in ast.walk(statement))
     ]
     visit(tree.body, "", _marked(module_marks))
     return flagged
