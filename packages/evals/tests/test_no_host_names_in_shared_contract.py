@@ -405,6 +405,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # Which of a result's judged dims failed, and how a re-judge's outcomes land on it: pure
     # functions over eval models and the judge's outcome type, with the I/O left to the service.
     "run/rejudge.py",
+    # The per-result guard one re-grade of a result holds while it applies: a store document, its lease and the
+    # conditional writes that take, renew and release it, named in the engine's own words.
+    "run/guarded_regrade.py",
     # The re-grade that re-grades a stored result's checks from what its cell stored, through the run's own grading
     # function, and asks its failed judged dims again through the re-judge. It reads no kind's trace shape, so a host
     # noun here would be one kind's replay written back into the engine.
@@ -531,6 +534,7 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # listing order, so a host noun here would be one host's codec written into every host's paging.
     "kernel/list_pages.py",
     "schema/job_lease.py",
+    "schema/regrade_guard.py",
     # The shared reading states: the engine's own closed sets, which every layer holds.
     "schema/reading_states.py",
     "schema/refusal.py",

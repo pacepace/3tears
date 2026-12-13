@@ -65,6 +65,8 @@ from threetears.evals.schema.blind_read import (
     BlindVerdict,
     BlindVerdictTable,
 )
+from threetears.evals.schema.job_lease import JobLease
+from threetears.evals.schema.regrade_guard import EvalRegradeGuard, regrade_guard_doc_id
 from threetears.evals.schema.schedule import (
     EvalSchedule,
     EvalScheduleFire,
@@ -291,6 +293,13 @@ _SAMPLES: dict[str, Callable[[], EvalBaseModel]] = {
     ),
     "EvalGenerationSlot": lambda: EvalGenerationSlot(
         id=generation_slot_id("c-1"), scope_id="uni-1", campaign_id="c-1", attempt_id="a-1"
+    ),
+    "EvalRegradeGuard": lambda: EvalRegradeGuard(
+        id=regrade_guard_doc_id("result-1"),
+        scope_id="uni-1",
+        result_id="result-1",
+        holding=JobLease(holder="0190a5c2-0000-7000-8000-000000000001", expires_at="2026-07-20T00:01:00+00:00"),
+        taken_at="2026-07-20T00:00:00+00:00",
     ),
     "EvalJudgeProfile": lambda: EvalJudgeProfile(
         scope_id="uni-1",

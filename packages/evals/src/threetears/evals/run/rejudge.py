@@ -245,6 +245,30 @@ def reproducible_judge_inputs(
     )
 
 
+#: What a re-grade under today's definition takes again of a criterion already graded under it: the whole criterion,
+#: or its ground or web step, with the loss (:func:`_loss_graded_again`).
+_LostUnderToday = tuple[Literal["criterion", "ground", "web"], str]
+
+
+class _UnderToday(NamedTuple):
+    """What grading claim criteria again under today's definition reads beside the stored records, for each criterion
+    it grades again (:func:`current_claim_inputs`), and why each is due."""
+
+    #: Each criterion's fingerprint today.
+    today: Mapping[str, str]
+    #: The definition the result records each criterion under (:func:`_recorded_claim_fingerprint`): a grade the trace
+    #: holds under today's fingerprint while the result records another is a lost result write's, which a re-grade
+    #: replaces without keeping (:func:`_kept_when_regraded`).
+    recorded: Mapping[str, str | None]
+    #: Each criterion with a web budget -> the web checks its cell's trace stores, which its web step reads instead of
+    #: searching (empty where none was stored).
+    stored_web: Mapping[str, tuple[StoredCheck, ...]]
+    #: Each criterion due because an earlier re-grade under today's definition lost it, whole or a step, with what it
+    #: lost and the loss (:func:`_regrade_lost_under_today`); every other criterion is due because the result records
+    #: it under another definition than today's.
+    lost: Mapping[str, _LostUnderToday]
+
+
 class ReproducibleClaimInputs(NamedTuple):
     """What a re-judge of a result's lost claim criteria reads, each as its run recorded it, and what it grades again."""
 
@@ -261,17 +285,10 @@ class ReproducibleClaimInputs(NamedTuple):
     #: The cut the cell's tallies are counted under (``EvalResult.claim_cut``): a criterion graded again is graded from
     #: the trace's evidence and counted under this cut, so a re-judge of a re-cut cell keeps it counted under the re-cut.
     cut: ClaimCut | None = None
-    #: Today's fingerprint of each criterion of ``regrade``, when they are graded again under today's definition
-    #: (:func:`current_claim_inputs`); None when they are graded under the one the cell recorded.
-    today: Mapping[str, str] | None = None
-    #: The definition the result records each criterion of ``regrade`` under (:func:`recorded_claim_fingerprint`), read
-    #: with ``today``: a grade the trace holds under today's fingerprint while the result records another is a lost
-    #: result write's, which a re-grade replaces without keeping (:func:`_kept_when_regraded`). None with ``today``.
-    recorded: Mapping[str, str | None] | None = None
-    #: Under today's definition, each criterion of ``regrade`` with a web budget -> the web checks its cell's trace
-    #: stores, which its web step reads instead of searching (empty where none was stored); None under the recorded
-    #: definition, whose web step searches live.
-    stored_web: Mapping[str, tuple[StoredCheck, ...]] | None = None
+    #: What ``regrade`` is graded again under today's definition from, and why each is due
+    #: (:func:`current_claim_inputs`); None when they are graded under the one the cell recorded, whose web step
+    #: searches live.
+    current: _UnderToday | None = None
 
     @property
     def claim_evidence(self) -> ClaimEvidence:
@@ -442,7 +459,7 @@ def reproducible_claim_inputs(
     )
 
 
-def recorded_claim_fingerprint(result: EvalResult, name: str) -> str | None:
+def _recorded_claim_fingerprint(result: EvalResult, name: str) -> str | None:
     """The definition ``result`` records it graded claim criterion ``name`` under.
 
     :param result: The stored result.
@@ -483,11 +500,11 @@ def _regrade_lost_under_today(result: EvalResult, today: Mapping[str, str]) -> f
     return frozenset(
         name
         for name in moved_by_a_regrade
-        if recorded_claim_fingerprint(result, name) == today[name] and loss_graded_again(result, name) is not None
+        if _recorded_claim_fingerprint(result, name) == today[name] and _loss_graded_again(result, name) is not None
     )
 
 
-def loss_graded_again(result: EvalResult, name: str) -> tuple[Literal["criterion", "ground", "web"], str] | None:
+def _loss_graded_again(result: EvalResult, name: str) -> _LostUnderToday | None:
     """What of claim criterion ``name`` the result lost that a re-grade takes again: the whole criterion, or its ground
     or web step, with the loss, the first of them not in :data:`_REGRADE_LOSSES_KEPT`; None where it lost nothing a
     re-grade takes.
@@ -589,7 +606,7 @@ def current_claim_inputs(
     moved = tuple(
         name
         for name in today
-        if name in held and (recorded_claim_fingerprint(result, name) != today[name] or name in retried)
+        if name in held and (_recorded_claim_fingerprint(result, name) != today[name] or name in retried)
     )
     if not moved:
         return None
@@ -612,6 +629,11 @@ def current_claim_inputs(
         )
     digest = claim_evidence_digest(evidence)
     stored_web: dict[str, tuple[StoredCheck, ...]] = {}
+    lost: dict[str, _LostUnderToday] = {}
+    for name in (name for name in retried if name in moved):
+        graded_again = _loss_graded_again(result, name)
+        assert graded_again is not None  # _regrade_lost_under_today takes a criterion for this loss alone
+        lost[name] = graded_again
     for name in (name for name in moved if criteria[name].web is not None):
         graded = trace.claim_grades.get(name)
         grades = [*([] if graded is None else [graded]), *reversed(trace.claim_grades_replaced.get(name, []))]
@@ -635,9 +657,12 @@ def current_claim_inputs(
         trace=trace,
         regrade=moved,
         cut=result.claim_cut,
-        today={name: today[name] for name in moved},
-        recorded={name: recorded_claim_fingerprint(result, name) for name in moved},
-        stored_web=stored_web,
+        current=_UnderToday(
+            today={name: today[name] for name in moved},
+            recorded={name: _recorded_claim_fingerprint(result, name) for name in moved},
+            stored_web=stored_web,
+            lost=lost,
+        ),
     )
     _refuse_a_regrade_past_the_trace(result.id, inputs)
     return inputs
@@ -645,18 +670,18 @@ def current_claim_inputs(
 
 def kept_after_regrade(inputs: ReproducibleClaimInputs) -> dict[str, list[ClaimGrade]]:
     """Every grade a claims re-judge's trace keeps as replaced once it is written: those it kept before, and, under
-    today's definition (``inputs.today``), each grade a criterion graded again replaces, appended after them, as
-    :func:`apply_claim_regrade` keeps it. The trace's cap counts them beside its live grades.
+    today's definition (``inputs.current``), each grade a criterion graded again replaces, appended after them. The
+    one rule for both what the trace's cap counts before anything is spent and what :func:`apply_claim_regrade`
+    writes, so the two never drift apart.
 
     :param inputs: What the re-judge read.
     :return: criterion -> the grades kept, oldest first.
     """
     kept = {name: list(grades) for name, grades in inputs.trace.claim_grades_replaced.items()}
-    if inputs.today is not None:
-        recorded = inputs.recorded or {}
+    if (current := inputs.current) is not None:
         for name in inputs.regrade:
             old = inputs.trace.claim_grades.get(name)
-            if old is not None and _kept_when_regraded(old, inputs.today[name], recorded.get(name)):
+            if old is not None and _kept_when_regraded(old, current.today[name], current.recorded[name]):
                 kept.setdefault(name, []).append(old)
     return kept
 
@@ -708,12 +733,20 @@ def apply_claim_regrade(
     :param losses: criterion -> the re-grade's own record of its calls and the failure that lost it, or a step of it;
         each criterion graded again drops the record the trace held for it and takes this one where given.
     :return: The result as it now stands, and the trace to store before it.
-    :raises ValueError: ``inputs`` holds no today's fingerprints, ``regraded`` does not name exactly the criteria it
-        grades again, a new tally is not under today's fingerprint, or ``losses`` names a criterion not graded again.
+    :raises ValueError: ``inputs`` holds no today's fingerprints, ``result`` records a criterion under another
+        definition than ``inputs`` read, ``regraded`` does not name exactly the criteria it grades again, a new tally
+        is not under today's fingerprint, or ``losses`` names a criterion not graded again.
     """
-    today = inputs.today
-    if today is None:
+    current = inputs.current
+    if current is None:
         raise ValueError("a re-grade under today's definition reads today's fingerprints (current_claim_inputs)")
+    today = current.today
+    if moved := sorted(
+        name for name in inputs.regrade if _recorded_claim_fingerprint(result, name) != current.recorded[name]
+    ):
+        raise ValueError(
+            f"result '{result.id}' records claim criteria {moved} under another definition than its re-grade read"
+        )
     if set(regraded) != set(inputs.regrade):
         raise ValueError(
             f"a claims re-grade grades again {sorted(inputs.regrade)}, and its outcomes name {sorted(regraded)}"
@@ -724,17 +757,15 @@ def apply_claim_regrade(
     failures = dict(result.claim_failures)
     fingerprints = dict(result.claim_fingerprints)
     grades = {name: grade for name, grade in inputs.trace.claim_grades.items() if name not in regraded}
-    replaced = {name: list(kept) for name, kept in inputs.trace.claim_grades_replaced.items()}
+    replaced = kept_after_regrade(inputs)
     prior: dict[str, ClaimRegradePrior] = {}
     lost: dict[str, ClaimLoss] = {}
     for name in inputs.regrade:
-        recorded = recorded_claim_fingerprint(result, name)
         prior[name] = ClaimRegradePrior(
-            fingerprint=recorded, tally=result.claim_tallies.get(name), loss=result.claim_failures.get(name)
+            fingerprint=current.recorded[name],
+            tally=result.claim_tallies.get(name),
+            loss=result.claim_failures.get(name),
         )
-        old = inputs.trace.claim_grades.get(name)
-        if old is not None and _kept_when_regraded(old, today[name], recorded):
-            replaced.setdefault(name, []).append(old)
         fingerprints[name] = today[name]
         outcome = regraded[name]
         if isinstance(outcome, str):
@@ -1370,7 +1401,6 @@ __all__ = [
     "current_claim_inputs",
     "failed_judge_dims",
     "judged_template",
-    "recorded_claim_fingerprint",
     "recorded_judge_configs",
     "recorded_judge_pins",
     "recorded_judged_dims",
@@ -1380,5 +1410,4 @@ __all__ = [
     "request_settings_drift",
     "settle_pending_claims",
     "settled_pending_claims",
-    "loss_graded_again",
 ]

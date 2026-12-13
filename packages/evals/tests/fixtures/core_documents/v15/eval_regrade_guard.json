@@ -1,0 +1,14 @@
+{
+  "doc_type": "eval_regrade_guard",
+  "holding": {
+    "epoch": 0,
+    "expires_at": "2026-07-20T00:01:00+00:00",
+    "holder": "0190a5c2-0000-7000-8000-000000000001"
+  },
+  "id": "result-1:regrade-guard",
+  "result_id": "result-1",
+  "schema_minor": 30,
+  "schema_version": 15,
+  "scope_id": "uni-1",
+  "taken_at": "2026-07-20T00:00:00+00:00"
+}

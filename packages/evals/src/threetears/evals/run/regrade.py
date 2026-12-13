@@ -107,8 +107,6 @@ from threetears.evals.run.rejudge import (
     current_claim_inputs,
     failed_judge_dims,
     judged_template,
-    loss_graded_again,
-    recorded_claim_fingerprint,
     recorded_judge_pins,
     refuse_unsearched_claims,
     reproducible_judge_inputs,
@@ -338,7 +336,10 @@ async def regrade(
     :raises ValueError: Applying a judged re-ask on a host that supplies no completion clients, before anything is
         written; under ``"current"``, any claims re-grade, reported or applied, on such a host.
     :raises ConflictError: Something else wrote the result since it was read: nothing of the checks was stored. Raised
-        by the judged re-ask too, after the checks were stored.
+        by the judged re-ask too, after the checks were stored; and by it when another re-grade of the result is
+        already applying, in this process or another, which ``rejudge_result`` refuses by name (naming the result's
+        re-grade guard) before any judge call or claims write, or when that guard passed to another re-grade while
+        this one ran.
     """
     current = claims_definition == "current"
     if current and web_search is not None:
@@ -461,7 +462,7 @@ def _admitted(report: Regrade, max_cost_usd: float) -> dict[str, float]:
 
     :raises ValidationFailedError: A criterion cannot be priced, or the ceilings together pass the cap.
     """
-    due = [*report.claims_redefined, *report.claims_lost]
+    due: list[RegradedCriterion | LostCriterion] = [*report.claims_redefined, *report.claims_lost]
     if unpriced := [line.criterion for line in due if line.ceiling_usd is None]:
         raise ValidationFailedError(
             f"result '{report.result_id}''s claim criteria {', '.join(map(repr, unpriced))} cannot be priced: the "
@@ -511,11 +512,10 @@ async def _claims_off_today(
         )
         if inputs is None:
             return lines
-        today = inputs.today
-        assert today is not None  # current_claim_inputs names today's fingerprint of each criterion it grades again
+        current = inputs.current
+        assert current is not None  # current_claim_inputs always reads under today's definition
         await refresh_prices(client)
         criteria = {criterion.name: criterion for criterion in inputs.template.claim_criteria}
-        stored_web = inputs.stored_web or {}
         for name in inputs.regrade:
             ceiling: float | None
             try:
@@ -524,30 +524,25 @@ async def _claims_off_today(
                     inputs.claim_evidence,
                     key=inputs.test_case.reference,
                     client=client,
-                    stored_web=stored_web.get(name) if criteria[name].web is not None else None,
+                    stored_web=current.stored_web.get(name) if criteria[name].web is not None else None,
                 )
             except Exception as e:  # prawduct:ok-broad-except — the judge's client prices; an unpriced one reads None
                 # NOSILENT: the report says the criterion is unpriced, as the judge phase admits it unpriced.
                 contain(e, log=log, what=f"Claim criterion {name} of result {result.id} could not be priced")
                 ceiling = None
-            recorded = recorded_claim_fingerprint(result, name)
-            if recorded != today[name]:
+            today = current.today[name]
+            if (graded_again := current.lost.get(name)) is None:
                 lines.append(
                     RegradedCriterion(
                         criterion=name,
-                        recorded_fingerprint=recorded,
-                        today_fingerprint=today[name],
+                        recorded_fingerprint=current.recorded[name],
+                        today_fingerprint=today,
                         ceiling_usd=ceiling,
                     )
                 )
                 continue
-            # Under today's definition already: current_claim_inputs grades it again because a re-grade lost it.
-            graded_again = loss_graded_again(result, name)
-            assert graded_again is not None  # current_claim_inputs takes a criterion under today's for this alone
             lost, loss = graded_again
-            lines.append(
-                LostCriterion(criterion=name, fingerprint=today[name], lost=lost, loss=loss, ceiling_usd=ceiling)
-            )
+            lines.append(LostCriterion(criterion=name, fingerprint=today, lost=lost, loss=loss, ceiling_usd=ceiling))
     return lines
 
 

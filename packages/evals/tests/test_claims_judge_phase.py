@@ -22,7 +22,10 @@ on its price under a required cap, refuses it with nothing spent over the cap, a
 criterion to its ceiling and returns what it cost, touching the claim criteria alone: a failed judged dim stays as
 stored. The grade it replaced stays on the trace, written with the new one,
 so a result write lost after the trace's loses no grade and a retry never records the new grade as the one replaced;
-and a run graded under an earlier definition pools with today's runs once graded again. A segment's text is held
+and a run graded under an earlier definition pools with today's runs once graded again. One re-grade of a result
+applies at a time, in any process, under the result's re-grade guard: a second applier is refused by name before any
+call or write, a guard whose lease lapsed is taken over and its old holder writes nothing, a holder that renews keeps
+it, and a re-grade releases it however it ends. A segment's text is held
 trimmed of its outer whitespace, and its digest is of that trimmed text. The text is invented: a reading room's almanac
 and its shelf notes.
 """
@@ -33,6 +36,8 @@ import asyncio
 import dataclasses
 import hashlib
 import json
+import re
+from datetime import timedelta
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -41,6 +46,7 @@ from pydantic import ValidationError
 
 from packages.evals.tests.factories import declared, make_eval_run, memory_storage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
+from packages.evals.tests.lease_support import LIVE_HOLDER_LEASE_S, ClockedStore, until
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals.actions import Caller, eval_catalogue, standard_tools
 from threetears.evals.analysis.agreement import claim_judge_keys
@@ -77,7 +83,9 @@ from threetears.evals.run.budget import AccountExhaustedError, BudgetStoppedErro
 from threetears.evals.run.judge import JUDGE_REQUEST_SETTINGS
 from threetears.evals.run.judge_service import JudgeService
 from threetears.evals.run.launch import build_judge_service
+from threetears.evals.run import guarded_regrade as guarded_regrade_module
 from threetears.evals.run import rejudge as rejudge_module
+from threetears.evals.run.rejudge import apply_claim_regrade, current_claim_inputs
 from threetears.evals.run.lifecycle import rejudge_result
 from threetears.evals.run.runner import (
     RunnerOptions,
@@ -114,7 +122,8 @@ from threetears.evals.schema.models import (
     RubricDim,
     WebBudget,
 )
-from threetears.evals.schema.job_lease import JobLease
+from threetears.evals.schema.job_lease import DEFAULT_JOB_LEASE_S, JobLease
+from threetears.evals.schema.regrade_guard import EvalRegradeGuard, regrade_guard_doc_id
 from threetears.evals.schema.reference import ReferenceEntity, ReferenceFact, ReferenceKey
 from threetears.evals.schema.values import SweepableValue
 from threetears.evals.storage import InMemoryDocumentStore
@@ -230,15 +239,23 @@ _ANSWERS: dict[str, str] = {
 }
 
 
+@dataclass
+class _Park:
+    """A claims call held mid-flight: ``reached`` is set when the call arrives, and it answers once ``go`` is set."""
+
+    reached: asyncio.Event = field(default_factory=asyncio.Event)
+    go: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 # parity-with: threetears.evals.schema.completion.BoundCompletionClient
 @dataclass
 class _FakeClaimsJudge:
     """Answers each call by the reply schema it is sent: a rubric dimension a 4, each claims step from its script.
 
     ``script`` maps a reply schema's name to what each call of it answers in turn (the last answers every later
-    call), an exception it raises, or ``hang`` for a call that never answers; a rubric dimension's (``judge_reply``)
-    too, where scripted. Records every call's schema name, and
-    the inputs bound around it.
+    call), an exception it raises, ``hang`` for a call that never answers, or a :class:`_Park` for a call held until
+    the test lets it answer as by default; a rubric dimension's (``judge_reply``) too, where scripted. Records every
+    call's schema name, and the inputs bound around it.
     """
 
     script: dict[str, list[Any]] = field(default_factory=dict)
@@ -262,6 +279,10 @@ class _FakeClaimsJudge:
         answer = answers[min(self.asked.count(name), len(answers)) - 1]
         if answer == "hang":
             await asyncio.Event().wait()
+        if isinstance(answer, _Park):
+            answer.reached.set()
+            await answer.go.wait()
+            answer = _ANSWERS[name]
         if isinstance(answer, BaseException):
             raise answer
         if answer == _DEFECTIVE:
@@ -2002,6 +2023,24 @@ async def test_a_retried_regrade_counts_the_lost_writes_grade_once_against_the_t
     assert stored is not None and stored.claim_fingerprints == {_CRITERION: today}
 
 
+async def test_a_regrade_is_not_applied_to_a_result_that_moved_to_another_definition_since_its_inputs_were_read() -> (
+    None
+):
+    """What the trace keeps and the prior the record names are both read off the fingerprints the inputs recorded, so
+    a result that records another definition than those inputs read is refused before anything lands on it."""
+    host, earlier, _, today = await _ground_lost_earlier(_FakeClaimsJudge())
+    run = off_loop(host.storage.load_eval_run, earlier.eval_run_id, "u")
+    assert run is not None
+    # criterion_fingerprints reads only the model the client names.
+    client = cast(CompletionClient, _FakeClaimsJudge())
+    inputs = off_loop(current_claim_inputs, host.storage, earlier, run, "u", client=client)
+    assert inputs is not None and inputs.regrade == (_CRITERION,)
+    moved = earlier.model_copy(update={"claim_fingerprints": {_CRITERION: today}})
+
+    with pytest.raises(ValueError, match="under another definition than its re-grade read"):
+        apply_claim_regrade(moved, inputs, {_CRITERION: "provider_error"}, usage=[], cost_usd=None)
+
+
 async def test_a_capped_regrade_holds_its_criterion_to_its_ceiling_and_loses_it_rather_than_spend_past() -> None:
     # Each reply bills 0.002, twenty times what its call was priced at (30 calls' ceiling, 0.003, under every repair
     # budget): the hold runs out before the grade ends.
@@ -2472,3 +2511,227 @@ async def test_a_regrade_of_a_trace_stored_with_its_maps_dropped_at_exactly_the_
     }
     assert trace.claim_evidence is not None and trace.claim_evidence.maps_dropped
     assert trace.stored_claims_bytes() <= cap
+
+
+# =============================================================================
+# One re-grade of a result at a time: the result's re-grade guard
+# =============================================================================
+
+
+def _applier(host: EvalHost, judge: _FakeClaimsJudge) -> EvalHost:
+    """Another applier over ``host``'s store, judged by ``judge``: what a second process re-grading it is."""
+    return toyhost_host(
+        clients=lambda role, model, *, temperature=None: cast(BoundCompletionClient, judge), storage=host.storage
+    )
+
+
+def _tokens(host: EvalHost, result_id: str) -> tuple[str | None, str | None]:
+    """The stored result's and its trace's tokens: any write of either moves its token."""
+    _, result_token = off_loop(host.storage.load_eval_result_with_etag, result_id, "u")
+    _, trace_token = off_loop(host.storage.load_eval_trace_with_etag, result_id, "u")
+    return result_token, trace_token
+
+
+def _guard(host: EvalHost, result_id: str) -> EvalRegradeGuard:
+    """The result's re-grade guard as stored."""
+    guard, _ = off_loop(host.storage.load_regrade_guard_with_etag, result_id, "u")
+    assert guard is not None
+    return guard
+
+
+def _running(result_id: str) -> str:
+    """The refusal of an applier while another holds the result's guard, naming the guard."""
+    return (
+        rf"a re-grade of result '{re.escape(result_id)}' is running \(held since .* by its re-grade guard "
+        rf"'{re.escape(regrade_guard_doc_id(result_id))}'\)"
+    )
+
+
+async def test_a_second_applier_of_a_result_is_refused_by_name_before_any_call_or_write_and_the_first_lands() -> None:
+    """Two appliers on one result, the first parked mid-grade: the second is refused by name with nothing called or
+    written, and the result's tallies and the trace's grades are the first's, the grade it replaced kept.
+
+    Red if ``rejudge_result`` took no guard (the second would grade and write, and its trace write could land between
+    the first's two), or took it only after its first claims call (the second's judge would be asked)."""
+    park = _Park()
+    first_judge = _FakeClaimsJudge(script={"claim_listing": [park]})
+    host, earlier, earlier_trace, today = await _ground_lost_earlier(first_judge)
+    first = asyncio.create_task(rejudge_result(host, earlier.id, "u", claims_definition="current"))
+    await park.reached.wait()
+    before = _tokens(host, earlier.id)
+    second_judge = _FakeClaimsJudge()
+
+    with pytest.raises(ConflictError, match=_running(earlier.id)):
+        await rejudge_result(_applier(host, second_judge), earlier.id, "u", claims_definition="current")
+
+    assert second_judge.asked == [], "refused before any call"
+    assert _tokens(host, earlier.id) == before, "refused before any write"
+    park.go.set()
+    landed = await first
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    stored_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert stored is not None and stored_trace is not None
+    assert stored == landed
+    assert first_judge.asked == ["claim_listing", "claim_truth", "claim_ground"]
+    assert stored.claim_tallies[_CRITERION].criterion_fingerprint == today
+    assert stored_trace.claim_grades[_CRITERION].criterion_fingerprint == today
+    (record,) = stored.claim_regrades
+    assert record.prior[_CRITERION].tally == earlier.claim_tallies[_CRITERION]
+    assert stored_trace.claim_grades_replaced == {_CRITERION: [earlier_trace.claim_grades[_CRITERION]]}
+
+
+async def test_once_a_re_grade_releases_the_guard_the_next_applier_takes_it_and_applies() -> None:
+    """Red if the guard stayed held once a re-judge returned: the next applier would be refused by name."""
+    lost = _FakeClaimsJudge(script={"claim_listing": [ConnectionError("unavailable")]})
+    host, result, _ = await _stored_cell(
+        _FakeClaimsJudge(script={"claim_listing": [ConnectionError("unavailable")]}), _template(), lost
+    )
+    lost_again = await rejudge_result(host, result.id, "u")
+    assert _CRITERION in lost_again.claim_failures, "the first re-judge applied, losing the criterion again"
+    assert _guard(host, result.id).holding is None, "and released the guard"
+
+    graded = await rejudge_result(_applier(host, _FakeClaimsJudge()), result.id, "u")
+
+    assert _CRITERION not in graded.claim_failures and _CRITERION in graded.claim_tallies
+    assert len(graded.claim_rescores) == 2, "both re-judges applied, one after the other"
+
+
+async def _held_past_its_lease(store: ClockedStore) -> tuple[EvalHost, Any, Any, str, asyncio.Task[Any], _Park]:
+    """A re-grade parked mid-grade holding the result's guard, its lease then lapsed in the store's time with no
+    renewal, as a holder that crashed leaves it: the host, the result and trace as stored before, today's fingerprint,
+    the parked re-grade and its park."""
+    park = _Park()
+    host, earlier, earlier_trace, today = await _ground_lost_earlier(
+        _FakeClaimsJudge(script={"claim_listing": [park]}), storage=EvalStorage(store)
+    )
+    parked = asyncio.create_task(rejudge_result(host, earlier.id, "u", claims_definition="current"))
+    await park.reached.wait()
+    # Its renewal is due a third of a lease from now on the loop, so none lands before the store's clock passes it.
+    store.at += timedelta(seconds=DEFAULT_JOB_LEASE_S + 1)
+    return host, earlier, earlier_trace, today, parked, park
+
+
+async def test_a_guard_whose_lease_lapsed_is_taken_over_and_the_taker_applies() -> None:
+    """Red if a lapsed guard read as held: a holder that crashed would block every re-grade of its result for good."""
+    host, earlier, _, today, parked, park = await _held_past_its_lease(ClockedStore())
+    taker_judge = _FakeClaimsJudge()
+
+    taken = await rejudge_result(_applier(host, taker_judge), earlier.id, "u", claims_definition="current")
+
+    assert taker_judge.asked == ["claim_listing", "claim_truth", "claim_ground"]
+    stored = off_loop(host.storage.load_eval_result, earlier.id, "u")
+    assert stored == taken and stored.claim_fingerprints == {_CRITERION: today}
+    park.go.set()
+    with pytest.raises(ConflictError, match="is no longer this re-grade's"):
+        await parked
+
+
+async def test_a_holder_whose_guard_was_taken_over_after_its_lapse_writes_nothing_and_names_the_guard() -> None:
+    """The holder resumes while the taker is parked mid-grade: it raises naming the guard, and neither the trace nor
+    the result moves; the taker then lands, replacing the grade the cell stored.
+
+    Red if a write went ahead without confirming the guard: the holder's trace write is conditional only on the trace
+    it read, which the parked taker has not moved, so it would land."""
+    host, earlier, earlier_trace, today, parked, park = await _held_past_its_lease(ClockedStore())
+    taker_park = _Park()
+    taker = asyncio.create_task(
+        rejudge_result(
+            _applier(host, _FakeClaimsJudge(script={"claim_listing": [taker_park]})),
+            earlier.id,
+            "u",
+            claims_definition="current",
+        )
+    )
+    await taker_park.reached.wait()
+    before = _tokens(host, earlier.id)
+    park.go.set()
+
+    with pytest.raises(
+        ConflictError,
+        match=rf"re-grade guard \('{re.escape(regrade_guard_doc_id(earlier.id))}'\) is no longer this re-grade's: "
+        r"another re-grade took it after its lease lapsed .*; nothing was stored",
+    ):
+        await parked
+
+    assert _tokens(host, earlier.id) == before, "neither the trace nor the result moved"
+    taker_park.go.set()
+    taken = await taker
+    stored_trace = off_loop(host.storage.load_eval_trace, earlier.id, "u")
+    assert stored_trace is not None and taken.claim_fingerprints == {_CRITERION: today}
+    assert stored_trace.claim_grades_replaced == {_CRITERION: [earlier_trace.claim_grades[_CRITERION]]}, (
+        "the grade the taker replaced is the cell's own: the holder's never landed"
+    )
+
+
+async def test_a_re_grade_running_longer_than_one_lease_keeps_its_guard_by_renewing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red if the holder never renewed its guard: once the store's time passed the lease it took, the second applier
+    would take it over."""
+    monkeypatch.setattr(guarded_regrade_module, "DEFAULT_JOB_LEASE_S", LIVE_HOLDER_LEASE_S)
+    store = ClockedStore()
+    park = _Park()
+    host, earlier, _, today = await _ground_lost_earlier(
+        _FakeClaimsJudge(script={"claim_listing": [park]}), storage=EvalStorage(store)
+    )
+    first = asyncio.create_task(rejudge_result(host, earlier.id, "u", claims_definition="current"))
+    await park.reached.wait()
+    taken = _guard(host, earlier.id).holding
+    assert taken is not None
+    first_expiry = taken.expires()
+    store.at += timedelta(seconds=LIVE_HOLDER_LEASE_S / 2)
+
+    def renewed() -> bool:
+        holding = _guard(host, earlier.id).holding
+        return holding is not None and holding.expires() > first_expiry
+
+    # A renewal lands within a third of the lease on the loop; the store's clock is what it extends from.
+    await until(renewed)
+    store.at = first_expiry + timedelta(seconds=LIVE_HOLDER_LEASE_S / 4)
+    second_judge = _FakeClaimsJudge()
+
+    with pytest.raises(ConflictError, match=_running(earlier.id)):
+        await rejudge_result(_applier(host, second_judge), earlier.id, "u", claims_definition="current")
+
+    assert second_judge.asked == []
+    park.go.set()
+    landed = await first
+    assert landed.claim_fingerprints == {_CRITERION: today}
+
+
+async def test_a_re_grade_refused_after_it_took_the_guard_releases_it() -> None:
+    """Red if a raise inside the guarded work left the guard held: the next applier would be refused until it lapsed."""
+    host, earlier, _, today = await _ground_lost_earlier(_FakeClaimsJudge())
+
+    with pytest.raises(ConflictError, match="not priced when the re-grade was admitted"):
+        await rejudge_result(host, earlier.id, "u", claims_definition="current", claim_holds={})
+
+    assert _guard(host, earlier.id).holding is None
+    landed = await rejudge_result(host, earlier.id, "u", claims_definition="current")
+    assert landed.claim_fingerprints == {_CRITERION: today}
+
+
+async def test_an_applied_regrade_takes_the_guard_once_through_rejudge_result() -> None:
+    """An applied re-grade is refused by name while another re-grade holds the result, and applies once it holds the
+    guard itself.
+
+    Red if ``regrade`` took the guard as well as ``rejudge_result`` (it would refuse itself), or applied around it (a
+    held guard would not refuse it)."""
+    park = _Park()
+    host, earlier, _, _ = await _ground_lost_earlier(_FakeClaimsJudge(script={"claim_listing": [park]}))
+    holder = asyncio.create_task(rejudge_result(host, earlier.id, "u", claims_definition="current"))
+    await park.reached.wait()
+    blocked = _FakeClaimsJudge()
+
+    with pytest.raises(ConflictError, match=_running(earlier.id)):
+        await regrade(_applier(host, blocked), earlier.id, "u", checks=False, apply=True, claims_definition="current")
+
+    assert blocked.asked == []
+    park.go.set()
+    await holder
+
+    other_host, other, _, today = await _ground_lost_earlier(_FakeClaimsJudge())
+    report = await regrade(other_host, other.id, "u", checks=False, apply=True, claims_definition="current")
+    stored = off_loop(other_host.storage.load_eval_result, other.id, "u")
+    assert report.applied and stored is not None and stored.claim_fingerprints == {_CRITERION: today}
+    assert _guard(other_host, other.id).holding is None, "taken once, and released"

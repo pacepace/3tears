@@ -544,7 +544,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: the redefined ones (#1479): result_regrade's ``claims_definition`` detail names ``claims_lost`` (in the input schema
 #: and its help page), result_regrade's and result_regrade_claims's details name the lost criteria beside the redefined
 #: ones, and its Regrade's fields gain ``claims_lost``. Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "48e3a1dd890f52f5db11dab6333bcf55c7ea2d3691efefc1d45283cb3f86eb0f"
+#: The evals tool moved again when one re-grade of a result came to apply at a time, in any process (#1475):
+#: result_regrade_claims's detail names the result's re-grade guard and the refusal a second applier meets. Diffed
+#: against the text served before: nothing else moved.
+_EVALS_BYTES = "ddd9ac1df3f53569334cdc2f4913d5966fbe0c973fd0385e8c023d4bb97d86bd"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

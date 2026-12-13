@@ -1894,6 +1894,10 @@ async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRe
     nothing: its web step reads the web checks the cell stored, so no web search is needed. The job grades them
     through :func:`~threetears.evals.run.regrade`, which admits them on the same cap again and holds each criterion to
     its ceiling; its result is the :class:`~threetears.evals.run.Regrade`, with the actual cost.
+
+    The job's key keeps a second such job from starting in this process. In any process, the result's re-grade guard,
+    which the job takes through :func:`~threetears.evals.run.lifecycle.rejudge_result`, refuses a job whose result
+    another re-grade is applying to, by name, before any call or write: the job ends failed with that refusal.
     """
     eval_host = host.eval_host
     settings = host.launch.settings()
@@ -1926,8 +1930,8 @@ async def _result_regrade_claims(host: OpsHost, caller: Caller, params: ResultRe
     admitted = action_job_work(
         scope_id, action=_REGRADE_CLAIMS_ACTION, run=work, label=label, budget_s=DEFAULT_ACTION_JOB_BUDGET_S
     )
-    # One re-grade of a result at a time: two would each write the trace and the result, and the second's trace
-    # write could land between the first's two writes.
+    # One re-grade of a result at a time: the key refuses a second job in this process at its start, before it is
+    # admitted; the result's re-grade guard, held in the store, refuses one in any process when its work begins.
     return await start_job(
         host,
         AdmittedJob(
@@ -3756,7 +3760,11 @@ def _engine_actions() -> tuple[Action, ...]:
                 "cell's own. A second call finds nothing to grade again, unless the re-grade lost a criterion or a "
                 "step of it (a provider error, a reply cut short, a hold its calls outgrew): a second call grades "
                 "that again. A run pools again with runs graded under today's definition once every cell holding the "
-                "criterion is graded again; one graded in part is a cell of its own."
+                "criterion is graded again; one graded in part is a cell of its own. One re-grade of a result applies "
+                "at a time, in any process: the job holds the result's re-grade guard from before its first read until "
+                "it ends, and a job started while another re-grade of the result applies (this action's, a direct "
+                "regrade or rejudge_result) fails by name, naming the guard, before any call or write: poll that one "
+                "with job_poll, then start this again if a criterion is still lost."
             ),
         ),
         Action(

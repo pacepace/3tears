@@ -33,6 +33,7 @@ from threetears.evals.schema.reading_states import (
     SampleKind,
     StateOf,
 )
+from threetears.evals.schema.regrade_guard import EvalRegradeGuard
 from threetears.evals.schema.schedule import (
     CadenceKind,
     EvalSchedule,
@@ -587,6 +588,7 @@ __all__ = [
     "EvalRun",
     "EvalRunStamp",
     "EvalRunStatus",
+    "EvalRegradeGuard",
     "ArmSchedule",
     "EvalSchedule",
     "EvalScheduleFire",

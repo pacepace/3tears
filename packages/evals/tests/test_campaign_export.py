@@ -115,7 +115,7 @@ def test_every_document_reachable_from_the_campaign_appears_exactly_once() -> No
     assert manifest.doc_type_counts == {
         doc_type: Counter(doc_type for doc_type, _ in observed).get(doc_type, 0) for doc_type in DOC_TYPE_FACTS
     }
-    assert manifest.not_reachable == ["eval_action_job", "rubric_dim_tombstone"]
+    assert manifest.not_reachable == ["eval_action_job", "eval_regrade_guard", "rubric_dim_tombstone"]
     assert all(
         any(rule.startswith(f"{doc_type}: ") for rule in manifest.closure_rules) for doc_type in manifest.not_reachable
     )

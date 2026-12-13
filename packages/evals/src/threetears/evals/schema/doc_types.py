@@ -39,7 +39,8 @@ shape change refuses analyses, never a corpus or a report. All three are the ``r
 routing by it places them together. A campaign's
 generation slot is kept though nothing is lost without it: a build that could not read it would either block every
 generation of the campaign or, reading it as free, start a second beside a live one (see
-:mod:`threetears.evals.schema.versioning`).
+:mod:`threetears.evals.schema.versioning`). A result's re-grade guard is kept for the same reason: a build that could
+not read it would refuse every re-grade of the result, and one reading it as free would apply beside a live holder.
 """
 
 from __future__ import annotations
@@ -125,6 +126,8 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         # Re-captured, not migrated, under its own CASSETTE_SCHEMA_VERSION: an analysis bump leaves corpora readable.
         "eval_cassette": DocTypeFacts(origin="record", lifecycle="regenerable"),
         "eval_generation_slot": DocTypeFacts(origin="record", lifecycle="kept"),
+        # Which re-grade is applying to a result now; kept, as the generation slot is, so no build reads it as free.
+        "eval_regrade_guard": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_launch": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_second_judge_pass": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_judge_temperature_check": DocTypeFacts(origin="record", lifecycle="kept"),

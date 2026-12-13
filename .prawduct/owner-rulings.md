@@ -507,3 +507,24 @@ only by the stored-web mark: a run re-graded whole over stored searches pools un
 **2026-12-12 (#1479: a lost cell is not a redefinition).** The owner said "yes": a re-grade report lists a criterion
 the result lost under today's definition apart from `claims_redefined`, naming its loss and that it carries no
 reading, since the next re-grade takes it again under the same definition; ships in `.19`.
+
+**2026-12-13 (#1475 guard; tidy; test-cache sweep).** The owner said "yes to all recs" on three asks. (1) #1475: two
+appliers of a claims re-grade on one result are kept apart by a per-result guard held in the store, on the job-lease
+machinery, taken by every applying path (the `result_regrade_claims` job, `regrade(apply=True)`, `rejudge_result`): a
+second applier anywhere is refused by name before anything is spent, and a crashed holder's guard lapses with its
+lease. A new stored record kind (a core schema minor) is accepted for it. Not an in-process lock, which leaves two
+processes racing. (2) Remove the five merged local branches the git-tidy advisory lists. (3) Run the janitor's test
+check sweep over testament's uncacheable-test causes, with its before-and-after measurement.
+
+**2026-12-13 (six asks: cacheability gates, testament guide, CPU override, .20, #1482, tidy).** The owner said "yes to
+all recommendations, but the testament block should at least go in testing.md". (1) Test-cacheability phase 1's
+verify-resolutions and cumulative gates are forced past the three `release_tags` tests that fail on #1410's own base
+(a degraded record of that base shows the same three), so the PR into develop opens stacked on #1410. (2) testament's
+agent-instructions block goes into `docs/testing.md`, the repo's own additions kept (tests run through the scripts,
+which hand off to testament; the no-verdict rule), not into `CLAUDE.md`. (3) `effective_cpu_count()` reads a
+`THREETEARS_CPUS` override before the cgroup quota, and `.testament.toml`'s `env` sets it, so the cgroup read stops
+blocking test caching. (4) Cut `discodon-search-extract.20` (`.19` plus `evals/main`: #1475's guard, #1480,
+#1360/#1361), statistics claims checked on the merged tree, and send the SHA to Discodon. (5) #1482 (a claim
+criterion's spend ceiling sits ~50x above its spend, so a $5 run cap holds back claim grades): disclose the hold now;
+then tighten the ceiling, repairs counted at the evidence actually sent and output at the reply schema's maximum; a
+tokenizer comes last. (6) Remove the two merged local branches the git-tidy advisory lists.
