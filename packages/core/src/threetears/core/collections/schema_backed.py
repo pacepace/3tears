@@ -5516,7 +5516,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         return await self.delete_rows(doomed, conn=conn)
 
     async def delete_prefixes(
-        self, prefixes: Sequence[Mapping[str, Any]], *, conn: Any, delta_scope: Any = None
+        self,
+        prefixes: Sequence[Mapping[str, Any]],
+        *,
+        conn: Any,
+        delta_scope: Any = None,
+        source_version: int | None = None,
     ) -> int:
         """delete every row of some key prefixes on a caller's transaction, in statements whose count and cost do not
         grow with the rows already held: what a load does when whole runs, or whole parts, are gone from its source.
@@ -5560,6 +5565,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :param delta_scope: for a table whose key does not name a row's state, the state of every row under the
             prefixes (the value of :attr:`TableSchema.delta_scope` in their rows); None for none named
         :ptype delta_scope: Any
+        :param source_version: a versioned table's write version, stamped on each run marker (the owner's ruling of
+            2026-12-13: a dead write's clear of a run counts for no reader, ``threetears.interfaces.keyed.keys.
+            CountCut``); its run-marker table must hold the column (``RUN_MARKERS_EXPAND``). None leaves it NULL
+        :ptype source_version: int | None
         :return: the rows deleted
         :rtype: int
         :raises ValueError: when no :class:`CallerTransaction` is open on ``conn``; when the collection has no durable
@@ -5592,15 +5601,19 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         reach = self._load_reach({}, prefixes)
         # a versioned table's prefixes are run markers at the delete's epoch, ONE a prefix, never a DELETE. Drawn before
         # the enrollment, which keeps it: rows the transaction appends after the markers are taken only stamped newer
-        marking = {"epoch": self._epoch_stamp(conn, "delete_prefixes")[EPOCH_COLUMN]} if self.schema.versioned else {}
+        marking: dict[str, Any] = (
+            {"epoch": self._epoch_stamp(conn, "delete_prefixes")[EPOCH_COLUMN]} if self.schema.versioned else {}
+        )
         # enrolled before the delete, so a delete whose outcome is unknown is settled with the rest
         transaction.enroll_prefixes(self, reach, marker_epoch=marking.get("epoch"))
         # a table that opts in to delta files: the commit's file names the prefixes, which a copy and the fold clear
         # from their own rows (decision 23); no row is listed, so L3 is never read for them. Beside each, the run
         # markers' epoch, so a reader comparing row epochs knows which rows the clear hides (2026-12-05)
         transaction.record_prefixes(self, prefixes, scope=delta_scope, epoch=marking.get("epoch"))
+        # the write's version on each run marker, named only when given: a store from before it takes the call as before
+        stamp = {"source_version": source_version} if marking and source_version is not None else {}
         deleted = await store.delete_prefixes(
-            self.table_name, [dict(prefix) for prefix in prefixes], conn=conn, **marking
+            self.table_name, [dict(prefix) for prefix in prefixes], conn=conn, **marking, **stamp
         )
         log.debug(
             "key-prefix delete written on the caller's transaction",

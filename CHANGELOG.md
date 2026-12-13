@@ -63,6 +63,31 @@ check".
 `otel/sdk` and `otel/trace` v1.45.0 (fixed in v1.47.0). `golang.org/x/crypto`, `x/sys` and `x/text` moved up with
 them. Nothing runs the service yet, so nothing else changes.
 
+### core: the writer's reads from L3 count a row only once its write committed the row's state
+
+**Fixed** (reports' dev, 2026-12-13; the owner's ruling of that day, design A of `design-dead-write-rows-stay-out`).
+L3 holds a dead write's rows as each key's newest version, so a commit-gated fold's rebuild from L3 and its lost-log
+recovery put a dead LSF update's part-way rows back into a state's part. Both now read, of a scoped table holding the
+write version column (`DeltaFolds(version_column="source_version")`), each key's newest version that counts: its
+version NULL, at most its scope's committed bound (the bounds the fold judges shares by, from
+`committed_bounds`: a lane's later commit that did not touch the scope does not pass it), or of a write still open
+when the read began. The rule is judged inside each key's `DISTINCT ON` and on each run marker, riding the reads' own
+keys: a recovery of 5 changed keys reads those keys, never a state's part. A key only a dead write wrote reads as
+absent. **Added:** `threetears.interfaces.keyed.keys.CountCut`, the one place the rule is written (`counts` in
+Python, `condition` in SQL), and `counting(cuts)`, the context a read is judged in. A table rebuilt or recovered so
+is published `FullTable.commit_gated` again once no write still open holds one of its scopes; before, it waited for
+the next clean start. **Fixed:** quiet-time cleanup skips a withheld scope: a dead version aged below the floor made
+it delete the committed version under it. **Added:** `ScopeEpochs.commit` answers a `CommittedEpoch`, an `int` as
+before that also names the scopes the commit moved (`moved`, `settled` for `DeltaFolds.settled`), never those it
+withheld, read from the rows it already holds. **Added:** `EpochSnapshot.holders_since`, each pending mark's
+`date_updated`, from the read already made (`held()`, `snapshot()`). **Added:** the run-marker table's nullable
+`source_version` column (`RUN_MARKERS_SCHEMA`; `RUN_MARKERS_EXPAND` for a table made before it, PostgreSQL and
+YugabyteDB, no rewrite); `SchemaBackedCollection.delete_prefixes(source_version=)` stamps it, on a direct connection
+by `run_marker_insert_sql(stamped=True)`, on the rail in the request. **Consumers:** reports runs
+`RUN_MARKERS_EXPAND` in its migration before stamping, passes `source_version=` to `delete_prefixes` of LSF runs,
+and calls `folds.settled(answer.settled)` with `ScopeEpochs.commit`'s answer. The hub's broker must write the
+request's `source_version` for markers written on the rail; until then they are NULL and count, as before.
+
 ### core: a commit-gated fold folds a state's rows only once their write committed the state
 
 **Fixed** (reports' dev, 2026-12-13; the owner's ruling of that day, design A of `design-dead-write-rows-stay-out`).

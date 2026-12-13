@@ -33,6 +33,10 @@ RUN_MARKERS_SCHEMA: Final = TableSchema(
         Column("scope", STRING_TYPE),
         Column("prefix", STRING_TYPE),
         Column("epoch", BIGINT_TYPE),
+        # the write that wrote the marker (owner, 2026-12-13: a dead write's clear counts for no reader); nullable, an
+        # older writer's marker NULL, read as "counts". A table made before it gains it by
+        # threetears.core.ddl.run_markers.RUN_MARKERS_EXPAND (the expand step)
+        Column("source_version", BIGINT_TYPE, nullable=True),
     ],
     # it lives among the owner's versioned tables, in the owner's own schema, so its tenancy is that schema
     tenancy=TENANT_BY_SCHEMA,
