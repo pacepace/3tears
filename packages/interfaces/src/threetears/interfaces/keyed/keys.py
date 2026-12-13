@@ -980,6 +980,67 @@ class CountCut:
         """
         return self.condition(f"{marker}.scope", f"{marker}.{quote_identifier(RUN_MARKER_VERSION)}")
 
+    # -----------------------------------------------------------------------------------------------------------------
+    # a clear no write version names: judged by what the scope's committed rows say, or refused
+    # -----------------------------------------------------------------------------------------------------------------
+    #
+    # An older writer's run marker or table reset carries no write version (NULL: the expand step), so the rule above
+    # counts it for every scope, a dead write's clear included. Its ``epoch`` is no write version: it is its writing
+    # process's row stamp (``threetears.core.ddl.row_epoch.next_epoch``, ``wall_ms << 15 | logical``), on another axis
+    # from the versions a scope epochs table issues. So the cut cannot judge it as it judges a stamped marker. What it
+    # can judge by is order on that same stamp axis: a write's begin moves its process's clock past every stamp each
+    # earlier commit recorded (``ScopeEpochs.begin``: ``last_epoch``, folded into the version row at each commit), and
+    # one writer's lanes share one clock. So every stamp of a write that began after a scope's last commit is above
+    # every row any committed write of the scope stamped. Hence :meth:`doubts`.
+
+    def committed_bound(self, scope: str) -> int:
+        """the committed bound of ``scope``: :attr:`bounds`'s entry, else :attr:`floor`.
+
+        :param scope: the scope column's text (its name without its prefix)
+        :ptype scope: str
+        :return: the bound
+        :rtype: int
+        """
+        return dict(self.bounds).get(scope, self.floor)
+
+    @staticmethod
+    def doubts(unstamped: int | None, committed_since: int | None, *, moved_past: bool) -> bool:
+        """whether a clear no write version names may have hidden a scope's committed rows for a write that never
+        committed the scope: the newest such marker of the scope (its run markers' and the table's resets',
+        ``unstamped``) is newer than every row of the scope a committed write stamped (``committed_since``), or the
+        scope's epoch moved past its bound (``moved_past``) and any such marker applies. A reader under the cut
+        then never publishes the scope's part as counted: it stays unvouched, and the refusal is loud.
+
+        WHY it never vouches a scope a dead write's unstamped clear could have emptied. A write ``x`` that did not
+        commit the scope has a version above its bound ``b`` (one still open counts as open and leaves its scope
+        unvouched anyway). A row counted by its stamped version ``v <= b`` is a write that committed the scope at an
+        epoch ``c``, and ``c`` is at most the scope's epoch. With the epoch at most ``b`` (not ``moved_past``),
+        ``c <= b < x``: a commit's epoch is its own version only when no write began since, else the next number past
+        every one issued, so a version above a commit's epoch was issued after that commit, and ``x`` began after it.
+        Its begin moved its clock past the commit's recorded stamps (the section above), so ``x``'s clear is newer than
+        every row any counted write stamped: ``committed_since`` finds none at or past it, and the scope is doubted.
+        With the epoch past ``b`` a commit of the scope may have ended after ``x`` began (another lane's, writing while
+        ``x`` cleared), so no row's stamp proves the order: any unstamped marker doubts it.
+
+        WHY it does not refuse every scope with a history. A clear that counted (a committed write's, from before the
+        scope's last commit) is older than every row that last commit stamped, so a counted row at or past it clears
+        the doubt: a scope rewritten after an older writer's clear re-reads as before. A scope whose last commit wrote
+        no row after the clear stays doubted: refused, never guessed.
+
+        :param unstamped: the newest unstamped marker's epoch that applies to the scope; None when none
+        :ptype unstamped: int | None
+        :param committed_since: the epoch of a row of the scope at or past ``unstamped`` whose stamped version is at
+            most the scope's bound (any one); None when none
+        :ptype committed_since: int | None
+        :param moved_past: the scope's epoch is above its committed bound (:meth:`committed_bound`)
+        :ptype moved_past: bool
+        :return: whether the scope is doubted
+        :rtype: bool
+        """
+        if unstamped is None:
+            return False
+        return moved_past or committed_since is None or committed_since < unstamped
+
 
 #: the count cut each versioned table is read under in this context, by its declared name (:func:`counting`): empty
 #: but inside a writer's rebuild or recovery from L3

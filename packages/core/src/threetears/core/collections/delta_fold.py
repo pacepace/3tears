@@ -78,7 +78,24 @@ Why the result holds no dead write's row, and is what a gated writer would have 
   version count, as the cut counts them (an older writer's; reports stamps every LSF row with its write).
 
 A withheld state no write ever finished (no bound) or a table without the version column is never re-read: it stays
-unvouched, so a copy refuses the table, loudly. Cost (``test_delta_fold_gated_start_rereads.py``): the rows of the
+unvouched, so a copy refuses the table, loudly.
+
+**A clear no write version names** (owner's rulings of 2026-12-13: a row counts for a state only once that state
+committed at the row's write; untrusted content is reloaded by key or the failure is loud; missing is as bad as wrong).
+A writer before the run markers' expand step wrote its run markers and table resets with no write version, and the cut
+counts such a marker for every state. A marker's ``epoch`` is its writing process's row stamp, not its write's version,
+and nothing keyed maps one to the other, so a dead write's unstamped clear cannot be judged as a stamped one is: read
+under the cut, it hides the committed rows of the runs it cleared, and the state's part would be published short or
+empty as counted (reports' dev, 2026-12-13: a dead forecast update of the older build had cleared its runs). So before
+a withheld state's part is read under the cut (the gated start's re-read, a recovery carrying it) or counted after a
+rebuild read it, the state is judged by :meth:`~threetears.interfaces.keyed.keys.CountCut.doubts`: doubted when its
+newest unstamped marker (its run markers' and the table's resets') is newer than every row of it a committed write
+stamped, or when its epoch moved past its bound and any such marker applies. A doubted state is never re-read: its part
+is left exactly as it was, it stays unvouched, the table stays unflagged, a copy refuses it, and the writer logs the
+states with the way out (the loader's rescue rewrites them and its commit moves them, or the set is reset), counted as
+``outcome="unstamped_clear"``. A rebuild's doubted states stay unvouched the same way. Every other withheld state is
+re-read and counted as before. Cost: a keyed read of the state's own markers, and, only where an unstamped one is found,
+the state's versions as stored from its stamp up, a page at a time, stopping at the first a committed write stamped. Cost (``test_delta_fold_gated_start_rereads.py``): the rows of the
 withheld states alone, never another state's; one recovery pass a withheld state, each a listing of the table's delta
 folder (names only) and one manifest; one read of the record's pending rows a table.
 
@@ -287,6 +304,7 @@ from threetears.core.collections.volume_lookup import directory_on_volume, file_
 from threetears.core.collections.copy_parts import PartRule
 from threetears.core.collections.shared_copy import AppliedTables, ColumnHooks, computed_reach
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, GONE_COLUMN
+from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, TABLE_RESET_SCOPE
 from threetears.core.collections.delta_keep import (
     DeltaKeepRule,
     KeepNewestUnits,
@@ -333,13 +351,13 @@ from threetears.core.collections.scope_epochs import EpochSnapshot, _held_scope
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, TableSchema, rail_arrow_types, sql_cast
 from threetears.core.declared import whole_read
 from threetears.core.exceptions import FilelessResetError, GenerationUnavailableError
-from threetears.core.keyed import KeyBatch, read_keyed_arrow
+from threetears.core.keyed import AnyOf, KeyBatch, Sort, keyset_rows, read_keyed_arrow
 from threetears.core.keyed.prefix_pages import read_prefix_pages_arrow
 from threetears.core.keyset import keyset_arrow_pages, keyset_scope_pages, keyset_scope_values
 from threetears.core.backends.dialect import known_on_yugabyte
 from threetears.core.backends.protocol import ArrowL3Reader
 from threetears.core.sql_fragments import quote_identifier
-from threetears.interfaces.keyed.keys import CountCut, counting
+from threetears.interfaces.keyed.keys import RUN_MARKER_VERSION, CountCut, counting, versioned_table
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.core.collections.volume_fulls import (
     PIECES_2_LAYOUT,
@@ -4907,6 +4925,16 @@ class DeltaFolds:
                 else self._cut_vouched(name, cut_of.get(name))
                 for name, _, _, _ in staged
             }
+            for name, _, _, _ in staged:
+                # a withheld state whose part was read on a guess (module docstring, "A clear no write version names")
+                # stays unvouched: the table is published unflagged and a copy refuses it, loudly
+                risky, cut = vouched[name], cut_of.get(name)
+                if risky is None or cut is None or name in empty_names:
+                    continue
+                doubted = await self._unstamped_doubted(
+                    reader, name, cut, self._unvouched.get(name) or frozenset(), reading="rebuild", why=owed[name]
+                )
+                vouched[name] = risky | doubted
             handed = True
             answer = await self._workers.run(
                 rebuild_round,
@@ -5570,6 +5598,16 @@ class DeltaFolds:
                 extra={"extra_data": {"table": name, "states": sorted(owed.unvouched)[:20]}},
             )
             return
+        if cut is not None and owed.unvouched and name not in self._reread:
+            # the re-read's first pass: a state a clear no write version names may have emptied is never read, its
+            # part left as it was and unvouched (module docstring, "A clear no write version names")
+            doubted = await self._unstamped_doubted(reader, name, cut, owed.unvouched, reading="reread", why=why)
+            if doubted:
+                owed = replace(owed, unvouched=owed.unvouched - doubted)
+                if states_only and not owed.unvouched:
+                    self._recover = without_entry(self._recover, name)
+                    return
+                self._recover = with_entry(self._recover, name, owed)
         if states_only:
             leftovers: list[str] = []
             skipped = 0
@@ -5776,6 +5814,57 @@ class DeltaFolds:
                 }
             },
         )
+
+    async def _unstamped_doubted(
+        self,
+        reader: _Reader,
+        name: str,
+        cut: CountCut,
+        states: Collection[str],
+        *,
+        reading: Literal["reread", "rebuild"],
+        why: str,
+    ) -> frozenset[str]:
+        """of ``states``, ``name``'s states withheld at the start whose parts a read under ``cut`` would build on a
+        guess (:func:`_unstamped_doubts`; module docstring, "A clear no write version names"): logged and counted,
+        loudly, with the operator's way out. A state not withheld at the start is never judged: its every write
+        committed it or is open (and an open write's scope stays unvouched anyway).
+
+        :param reader: how L3 is read
+        :ptype reader: _Reader
+        :param name: the table
+        :ptype name: str
+        :param cut: its count cut
+        :ptype cut: CountCut
+        :param states: its states about to be read
+        :ptype states: Collection[str]
+        :param reading: the read they are judged for
+        :ptype reading: Literal["reread", "rebuild"]
+        :param why: why the table is read (the counter's ``why``)
+        :ptype why: str
+        :return: the states doubted
+        :rtype: frozenset[str]
+        """
+        held = self._held_at_start
+        if held is None:
+            return frozenset()
+        judged = frozenset(states) & held.withheld
+        doubted = await _unstamped_doubts(reader, self.tables[name], cut, judged, held.epochs)
+        if doubted:
+            counted = _RECOVERIES if reading == "reread" else _REBUILDS
+            counted.labels(table=name, why=why, outcome="unstamped_clear").inc(len(doubted))
+            log.error(
+                f"withheld states left unvouched, never counted: {_UNSTAMPED_EXIT}",
+                extra={
+                    "extra_data": {
+                        "table": name,
+                        "read": reading,
+                        "states": sorted(doubted)[:20],
+                        "count": len(doubted),
+                    }
+                },
+            )
+        return doubted
 
     async def _unmoved(self, name: str, states: frozenset[str]) -> frozenset[str]:
         """of ``states``, the withheld states of ``name`` whose re-read parts count: the writer's record, read again by
@@ -6439,6 +6528,114 @@ async def _state_rows(
         page_size=reader.page_size,
     ):
         yield page
+
+
+#: what a doubted state's refusal tells the operator (module docstring, "A clear no write version names")
+_UNSTAMPED_EXIT: Final = (
+    "an older writer's clear with no write version at these states, newer than every row a committed write left them, "
+    "so no reader can tell it from a dead write's clear: their parts are left as they were, unvouched, and a copy "
+    "refuses the table. Fix: let the loader's rescue rewrite the states (its commit moves them and the table is "
+    "flagged), or reset the set"
+)
+
+
+async def _newest_unstamped(l3: Any, name: str, schema: str | None, text: str) -> int | None:
+    """the epoch of the newest marker no write version names that applies to the state ``text`` of the table its
+    markers name ``name``: its run markers and the table's resets, read by the run markers' key ``(table_name,
+    scope)``; the rows read are the state's markers and the table's resets alone, never another state's."""
+    # the markers are in the table's own schema: named as the table is read (bare, by the session's search path)
+    if schema is None:
+        rows = await keyset_rows(
+            l3,
+            RUN_MARKERS_TABLE,
+            columns=("scope", "prefix", "epoch", RUN_MARKER_VERSION),
+            by={"table_name": name, "scope": AnyOf([text, TABLE_RESET_SCOPE])},
+            order=[Sort("scope"), Sort("prefix"), Sort("epoch", cast="bigint")],
+        )
+    else:
+        rows = await keyset_rows(
+            l3,
+            f"{schema}.{RUN_MARKERS_TABLE}",
+            columns=("scope", "prefix", "epoch", RUN_MARKER_VERSION),
+            by={"table_name": name, "scope": AnyOf([text, TABLE_RESET_SCOPE])},
+            order=[Sort("scope"), Sort("prefix"), Sort("epoch", cast="bigint")],
+        )
+    # function-local: one state's markers, each a scalar compared once
+    epochs = [
+        int(row["epoch"])
+        for row in rows
+        if row[RUN_MARKER_VERSION] is None and (row["scope"] == text or row["prefix"] == "")
+    ]
+    return max(epochs) if epochs else None
+
+
+async def _committed_since(
+    reader: _Reader, table: FoldedTable, cut: CountCut, scope: str, unstamped: int
+) -> int | None:
+    """the epoch of a row of the state ``scope`` stamped at or past ``unstamped`` whose write version is at most the
+    state's bound (NULL and open writes never: neither says a commit came first), or None: the state's rows read by
+    state under ``cut`` (the read the re-read itself makes, :func:`_state_rows`, its key, stamp and version columns
+    alone), the newest version of each key that counts, judged as Arrow a page at a time. Under the cut a row the
+    clear hid is older than it and so no answer anyway; a key a later counted write changed answers that write's row,
+    which is newer still. So the answer is never a row the read does not hold, and a doubt it misses is no doubt."""
+    assert table.scope is not None  # noqa: S101 -- a cut is made only for a scoped table
+    every = _table_types(table)
+    types = {
+        **{key: every[key] for key in table.key},
+        EPOCH_COLUMN: pa.int64(),
+        cut.version: pa.int64(),
+    }
+    bound = cut.committed_bound(scope.removeprefix(table.scope[1]))
+    with counting({table.name: cut}):
+        async for page in _state_rows(reader, table, types, (scope,)):
+            stamps = page.column(EPOCH_COLUMN)
+            versions = page.column(cut.version)
+            counted = pc.and_(
+                pc.greater_equal(stamps, unstamped),
+                pc.and_(pc.is_valid(versions), pc.less_equal(versions, bound)),
+            )
+            found = pc.filter(stamps, pc.fill_null(counted, False))
+            if len(found):
+                return int(pc.min(found).as_py())
+    return None
+
+
+async def _unstamped_doubts(
+    reader: _Reader, table: FoldedTable, cut: CountCut, scopes: Collection[str], epochs: Mapping[str, int]
+) -> frozenset[str]:
+    """of ``scopes`` (a table's withheld states, as the writer's record names them), those whose parts a read under
+    ``cut`` would build on a guess: a clear no write version names may have hidden their committed rows for a write
+    that never committed them (:meth:`~threetears.interfaces.keyed.keys.CountCut.doubts`). Each state: one keyed read
+    of its markers (:func:`_newest_unstamped`) and, only when one no version names is found, the state's versions
+    from it up (:func:`_committed_since`). A state with no such marker costs one read of its own markers.
+
+    :param reader: how L3 is read
+    :ptype reader: _Reader
+    :param table: the table, which has a scope
+    :ptype table: FoldedTable
+    :param cut: the count cut its parts are read under
+    :ptype cut: CountCut
+    :param scopes: the states, as its scopes name them
+    :ptype scopes: Collection[str]
+    :param epochs: each state's epoch as the writer's record held it at the start (``EpochSnapshot.epochs``)
+    :ptype epochs: Mapping[str, int]
+    :return: the states doubted
+    :rtype: frozenset[str]
+    """
+    assert table.scope is not None  # noqa: S101 -- a cut is made only for a scoped table
+    declared = versioned_table(table.name, l3=True)
+    if declared is None or (declared.markers is None and declared.resets is None):
+        return frozenset()
+    schema = table.name.rsplit(".", 1)[0] if "." in table.name else None
+    prefix = table.scope[1]
+    doubted: set[str] = set()
+    for scope in sorted(scopes):
+        text = scope.removeprefix(prefix)
+        unstamped = await _newest_unstamped(reader.l3, declared.name, schema, text)
+        since = None if unstamped is None else await _committed_since(reader, table, cut, scope, unstamped)
+        if cut.doubts(unstamped, since, moved_past=epochs.get(scope, 0) > cut.committed_bound(text)):
+            doubted.add(scope)
+    return frozenset(doubted)
 
 
 @dataclass(frozen=True, slots=True)

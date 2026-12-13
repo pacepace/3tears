@@ -46,7 +46,11 @@ from packages.core.tests.unit.collections.committed_reads_world import (  # noqa
     rows_of,
 )
 from threetears.core.collections import CollectionRegistry  # noqa: E402
-from threetears.core.collections.copy_follower import CopyFollower, FollowedTable  # noqa: E402
+from threetears.core.collections.copy_follower import (  # noqa: E402
+    CopyFollower,
+    FollowedTable,
+    UngatedFullRefusedError,
+)
 from threetears.core.collections.delta_fold import DeltaFolds, FoldedTable  # noqa: E402
 from threetears.core.collections.schema_backed import TableSchema  # noqa: E402
 from threetears.core.collections.scope_epochs import EpochSnapshot  # noqa: E402
@@ -58,6 +62,7 @@ from threetears.core.collections.volume_fulls import (  # noqa: E402
     read_full_part,
 )
 from threetears.core.ddl.row_epoch import row_versions  # noqa: E402
+from threetears.core.ddl.run_markers import run_marker_insert_sql, table_reset_marker_sql  # noqa: E402
 from threetears.core.process_workers import ProcessWorkers  # noqa: E402
 from threetears.core.shared_arrow import read_version  # noqa: E402
 from threetears.core.testing.delta_copies import NO_COPIES  # noqa: E402
@@ -112,8 +117,10 @@ def _entry(root: Path) -> FullTable:
 
 
 def _held(root: Path, scope: str) -> dict[int, int]:
-    """the current full's part of ``scope``: geo_id -> votes."""
-    part = next(part for part in _entry(root).parts if part.scope == scope)
+    """the current full's part of ``scope``: geo_id -> votes; empty when the full holds no part of it."""
+    part = next((part for part in _entry(root).parts if part.scope == scope), None)
+    if part is None:
+        return {}
     return {int(row["geo_id"]): int(row["votes"]) for row in read_full_part(root, part).to_pylist()}
 
 
@@ -122,9 +129,13 @@ def _part_file(root: Path, scope: str) -> tuple[str, ...]:
     return tuple(next(part for part in _entry(root).parts if part.scope == scope).own_files())
 
 
-async def _ungated_night(world: CommittedReadsWorld, root: Path, workers: ProcessWorkers) -> None:
+async def _ungated_night(
+    world: CommittedReadsWorld, root: Path, workers: ProcessWorkers, *, unstamped_clear: str | None = None
+) -> None:
     """an older writer's night: A commits IL and VA, D (begun withheld) lands part of IL and dies; its fold, not
-    gated, folds every file told, so IL's part holds D's rows and the full is not flagged."""
+    gated, folds every file told, so IL's part holds D's rows and the full is not flagged. ``unstamped_clear``: D's
+    load first clears, in L3, IL's whole prefix (``"run"``: a run marker) or the whole table (``"reset"``: a table
+    reset) naming no write version, as a writer before the expand step wrote its markers."""
     publish_full_manifest(root, term=1, tables={TABLE: FullTable(version="inc:0")})
     old = _folds(root, workers, gated=False)
     try:
@@ -136,6 +147,12 @@ async def _ungated_night(world: CommittedReadsWorld, root: Path, workers: Proces
         await old.wait()
         dead = await world.begin(withheld=True)
         await world.touch(dead, (IL,))
+        if unstamped_clear is not None:
+            world.l3.epoch += 1
+            if unstamped_clear == "run":
+                world.l3.db.execute(run_marker_insert_sql(["text"], 0), [TABLE, world.l3.epoch, "IL"])
+            else:
+                world.l3.db.execute(table_reset_marker_sql(), [TABLE, world.l3.epoch])
         file, token = world.save(dead, rows_of("IL", D_KEYS, DEAD))
         old.committed({TABLE: file}, {TABLE: token}, version=dead, in_flight_from=dead)
         await old.fold_open()  # its last commit before it lets go: every open share folded, the dead one too
@@ -306,6 +323,159 @@ async def test_a_state_a_write_touched_during_the_reread_stays_unvouched(
         await folds.close()
 
 
+@pytest.mark.parametrize("unstamped_clear", ["run", "reset"])
+async def test_a_dead_write_s_unstamped_clear_never_empties_the_committed_rows_of_its_state(
+    tmp_path: Path, workers: ProcessWorkers, unstamped_clear: str
+) -> None:
+    """reports' night of dev, 2026-12-13: the dead forecast update was an older writer's, whose run markers carry no
+    write version (written before the expand step added the column: NULL, which the cut counts). Its load cleared IL's
+    prefix before landing its rows. Flips if the gated start's re-read lets that unstamped clear hide A's committed rows
+    and publishes IL's part short or empty as counted (the table flagged), or rewrites IL's part on that guess at all:
+    no reader can tell the clear from a committed one, so IL is never read, its part stays exactly as it was, IL stays
+    unvouched, and a copy refuses the table, loudly."""
+    world = CommittedReadsWorld(tmp_path)
+    await _ungated_night(world, tmp_path, workers, unstamped_clear=unstamped_clear)
+    il_before, va_before = _part_file(tmp_path, IL), _part_file(tmp_path, VA)
+    world.l3.statements.clear()
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert not _entry(tmp_path).commit_gated, "IL counted on a guess: the table was flagged"
+        assert _part_file(tmp_path, IL) == il_before, "IL's part was rewritten from a read the dead clear emptied"
+        assert _part_file(tmp_path, VA) == va_before, "VA, not withheld, was rewritten"
+        assert not [sql for sql, _, _ in world.l3.reads() if '"votes"' in sql], (
+            "IL's rows were read though no read of them can be counted (the doubt reads its stamps and versions alone)"
+        )
+    finally:
+        await folds.close()
+
+    with pytest.raises(UngatedFullRefusedError):
+        async with _Copy(tmp_path, world):
+            pass
+
+
+async def test_an_older_writer_s_committed_clear_before_the_state_s_last_commit_still_counts(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if an unstamped clear that counted (an older writer's committed clear of IL's runs, before A rewrote IL) is
+    doubted: every state with any history would then be refused for ever. A's rows, stamped after the clear, show it
+    came before the state's last commit, so IL is re-read as A committed it, the cleared rows stay hidden, and the table
+    is flagged."""
+    world = CommittedReadsWorld(tmp_path)
+    p = await world.begin()
+    await world.touch(p, (IL,))
+    world.l3.write([{"state": "IL", "geo_id": 50, "votes": 7, "source_version": p}], p)
+    await world.commit(p)
+    world.l3.epoch += 1
+    world.l3.db.execute(run_marker_insert_sql(["text"], 0), [TABLE, world.l3.epoch, "IL"])
+    await _ungated_night(world, tmp_path, workers)
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert _held(tmp_path, IL) == IL_COMMITTED, "IL re-read as A committed it, the old cleared row hidden"
+        assert _entry(tmp_path).commit_gated
+    finally:
+        await folds.close()
+
+    async with _Copy(tmp_path, world) as copy:
+        await copy.follower.catch_up()
+        assert copy.votes("IL") == IL_COMMITTED
+
+
+OH = "state:OH"
+#: OH's rows A committed: a state the dead write touched with no unstamped clear
+OH_COMMITTED = {1: 4, 2: 4, 3: 4}
+#: every key of IL the rescue rewrites: every one A or D wrote
+_RESCUED = sorted({1, 2, 3, *BYSTANDERS, *D_KEYS})
+
+
+async def test_only_the_states_an_unstamped_clear_may_have_emptied_stay_unvouched(
+    tmp_path: Path, workers: ProcessWorkers
+) -> None:
+    """Flips if one state's unstamped clear keeps the clean withheld states from being re-read and counted: D touched
+    IL (its load cleared IL with no write version first) and OH (no clear). OH is re-read as A committed it and counts;
+    IL's part is left as it was and stays unvouched, so the table is unflagged; once the rescue commits IL, nothing
+    else holds the table back and it is flagged, with every row of OH and IL served as committed."""
+    world = CommittedReadsWorld(tmp_path)
+    publish_full_manifest(tmp_path, term=1, tables={TABLE: FullTable(version="inc:0")})
+    old = _folds(tmp_path, workers, gated=False)
+    try:
+        a = await world.begin()
+        await world.touch(a, (IL, OH))
+        file, token = world.save(a, rows_of("IL", [1, 2, 3, *BYSTANDERS], 1) + rows_of("OH", [1, 2, 3], 4))
+        old.committed({TABLE: file}, {TABLE: token}, version=a, in_flight_from=a)
+        await world.commit(a)
+        await old.wait()
+        dead = await world.begin(withheld=True)
+        await world.touch(dead, (IL, OH))
+        world.l3.epoch += 1
+        world.l3.db.execute(run_marker_insert_sql(["text"], 0), [TABLE, world.l3.epoch, "IL"])
+        file, token = world.save(dead, rows_of("IL", D_KEYS, DEAD) + rows_of("OH", [1, 9], DEAD))
+        old.committed({TABLE: file}, {TABLE: token}, version=dead, in_flight_from=dead)
+        await old.fold_open()
+        await world.abandon(dead)
+    finally:
+        await old.close()
+    il_before = _part_file(tmp_path, IL)
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert _held(tmp_path, OH) == OH_COMMITTED, "OH, with no unstamped clear, was not re-read as A committed it"
+        assert _part_file(tmp_path, IL) == il_before, "IL's part was rewritten on a guess"
+        assert not _entry(tmp_path).commit_gated, "flagged with IL counted on a guess"
+
+        rescue = await world.begin(withheld=True)
+        await world.touch(rescue, (IL,))
+        file, token = world.save(rescue, rows_of("IL", _RESCUED, 5))
+        folds.committed({TABLE: file}, {TABLE: token}, version=rescue, in_flight_from=rescue)
+        folds.settled(await world.commit(rescue))
+        await folds.wait()
+        assert _entry(tmp_path).commit_gated, "OH was never counted: the table stays unflagged after IL's rescue"
+    finally:
+        await folds.close()
+
+    async with _Copy(tmp_path, world) as copy:
+        await copy.follower.catch_up()
+        assert copy.votes("OH") == OH_COMMITTED
+        assert copy.votes("IL") == dict.fromkeys(_RESCUED, 5), "IL served other than as the rescue committed it"
+
+
+@pytest.mark.parametrize("unstamped_clear", [False, True])
+async def test_a_rebuild_leaves_a_state_an_unstamped_clear_may_have_emptied_unvouched(
+    tmp_path: Path, workers: ProcessWorkers, unstamped_clear: bool
+) -> None:
+    """The rebuild from L3 reads under the same cut. Flips if a gated writer with no full on the volume rebuilds the
+    table while IL is withheld by a dead write that cleared IL with no write version, and publishes it flagged (IL's
+    part then empty, served as counted); or, with no such clear, does not publish IL as A committed it, flagged."""
+    world = CommittedReadsWorld(tmp_path)
+    a = await world.begin()
+    await world.touch(a, (IL, VA))
+    world.save(a, rows_of("IL", [1, 2, 3, *BYSTANDERS], 1) + rows_of("VA", [1, 2], 1))
+    await world.commit(a)
+    dead = await world.begin(withheld=True)
+    await world.touch(dead, (IL,))
+    if unstamped_clear:
+        world.l3.epoch += 1
+        world.l3.db.execute(run_marker_insert_sql(["text"], 0), [TABLE, world.l3.epoch, "IL"])
+    world.save(dead, rows_of("IL", D_KEYS, DEAD))
+    await world.abandon(dead)
+
+    folds = await _gated_start(world, tmp_path, workers)
+    try:
+        assert DEAD not in _held(tmp_path, IL).values()
+        if unstamped_clear:
+            assert not _entry(tmp_path).commit_gated, "rebuilt and flagged with IL read under a dead write's clear"
+        else:
+            assert _held(tmp_path, IL) == IL_COMMITTED
+            assert _entry(tmp_path).commit_gated
+    finally:
+        await folds.close()
+    if unstamped_clear:
+        with pytest.raises(UngatedFullRefusedError):
+            async with _Copy(tmp_path, world):
+                pass
+
+
 _ROWS_A_STATE = 3
 
 
@@ -372,6 +542,11 @@ async def test_the_reread_reads_the_withheld_states_rows_alone_one_state_at_a_ti
         assert len({states for states, _ in by_state}) == withheld, "a state not withheld was read"
         assert len(by_state) == len(reads), "a read beside the withheld states': a leftover file listed and read"
         seen.append(sum(rows for _, rows in by_state))
+        # the reads of a state's own markers (the reads of its rows name the markers too, joined)
+        markers = [params for sql, params, _ in world.l3.statements if 'FROM "threetears_run_markers" AS t' in sql]
+        assert sorted(params[1][0] for params in markers) == [f"S{index:05d}" for index in range(withheld)], (
+            "the unstamped clears were looked for beyond the withheld states, or more than once a state"
+        )
         manifest = current_full_manifest(root)
         assert manifest is not None and manifest.tables[TABLE].commit_gated
         dead = [
