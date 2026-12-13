@@ -221,7 +221,7 @@ from threetears.core.collections.delta_files import (
     text_key_batch,
 )
 from threetears.core.frozen_state import frozen, with_chunk, with_entries, with_entry, without_entries, without_entry
-from threetears.core.ddl.row_epoch import EPOCH_COLUMN, cleanup_floor, epoch_wall_ms
+from threetears.core.ddl.row_epoch import EPOCH_COLUMN, LANE_MARK_SEPARATOR, LANE_PREFIX, cleanup_floor, epoch_wall_ms
 from threetears.core.collections.epoch_change import (
     EVERY_STATE,
     RECORD_DROPPED,
@@ -490,6 +490,30 @@ _FULL_ASKS = counter(
     "outcome; the copy waits for that full and reads nothing from L3",
     label_names=("table", "outcome"),
 )
+
+#: starts a copy refused, by table: the volume's full of the table was published by a writer before the commit gate
+#: (``FullTable.commit_gated`` false) while a scope of the table is withheld, so its parts may hold a dead write's
+#: part-way rows of that scope (design "a dead write's rows stay out", Design A's contract step). Stays at zero once no
+#: writer older than the gate publishes a full; any count is a start that refused rather than serve such rows
+_UNGATED_FULL_REFUSALS = counter(
+    "copy_follower_ungated_full_refusals_total",
+    description="copy follower starts refused because the volume's full of a table predates the commit gate while a "
+    "scope of the table is withheld; the copy serves nothing until a gated full is published or the scope is released",
+    label_names=("table",),
+)
+
+
+class UngatedFullRefusedError(RuntimeError):
+    """a copy's start refused: the volume's full of a table holds parts a writer folded before the commit gate
+    (``FullTable.commit_gated`` false) while a scope of that table is withheld, so a part may hold a dead write's
+    part-way rows of it, and the copy would serve them as committed.
+
+    Why (Design A of ``design-dead-write-rows-stay-out``, the rolling upgrade's contract step; reports' dev, 2026-12-13
+    16:15Z: two pods started from the volume beside a dead LSF update's 36 withheld states): a copy cannot tell such
+    rows from committed ones in a part, so it refuses loudly rather than guess. A full without the flag while no scope
+    is withheld holds no dead write's rows (the pre-roll check's premise) and loads as before.
+    """
+
 
 #: the writer's answers after which the copy does not ask again for the same file: it reads it, or waits for the full
 _ANSWERED: Final = frozenset({"recreated", "present", "recovering", "covered"})
@@ -2590,27 +2614,142 @@ def _current_said(label: Any, held: frozenset[str], deferred: frozenset[str] = f
     return f"current to every scope but {len(label.held)}: {'; '.join(why)}"
 
 
-def _finished_bounds(stamp: Any, held: frozenset[str]) -> Mapping[str, int]:
-    """each state a write in progress holds whose finished loads a pass may apply under it, with its committed bound
+def _finished_bounds(stamp: Any, held: frozenset[str], seen: Mapping[str, int] = _NO_BOUNDS) -> Mapping[str, int]:
+    """each held state whose finished loads a pass may apply though it is held, with its committed bound
     (:func:`~threetears.core.collections.complete_copy.committed_bounds`): a change file of version ``V`` is finished
-    for the state when ``V`` is at most the bound. Empty at a settled stamp (nothing is held by a write) and for a
-    state no version applies to (today's rule: it waits for the commit). One entry a state, never one a key.
+    for the state when ``V`` is at most the bound. Under a write in progress, the states it holds; at a settled stamp,
+    the states a commit or a dead write withheld (its pending ones), bounded by :func:`_withheld_bounds`, the one rule
+    for those. Empty for a state no version applies to (today's rule: it waits for the commit that moves it). One
+    entry a state, never one a key.
 
     :param stamp: what ``settled`` answered at the pass's start
     :ptype stamp: Any
-    :param held: the scopes the write holds
+    :param held: the scopes the write holds, or a settled stamp's pending ones
     :ptype held: frozenset[str]
+    :param seen: each scope's committed epoch in the record read before the pass's generations (a settled stamp's
+        bound alone)
+    :ptype seen: Mapping[str, int]
     :return: the bounds, read-only
     :rtype: Mapping[str, int]
     """
-    if not isinstance(stamp, Unsettled) or not held:
+    if not held:
         return _NO_BOUNDS
+    if not isinstance(stamp, Unsettled):
+        return _withheld_bounds(stamp, held, seen)
+    return _bounds_of(stamp, held)
+
+
+def _bounds_of(stamp: Unsettled, held: AbstractSet[str]) -> Mapping[str, int]:
+    """``committed_bounds`` of the held scopes it names a version for, as a read-only mapping: one entry a state.
+
+    :param stamp: the writer's record, with its rows holding each scope
+    :ptype stamp: Unsettled
+    :param held: the scopes wanted
+    :ptype held: AbstractSet[str]
+    :return: the bounds
+    :rtype: Mapping[str, int]
+    """
     table = committed_bounds(stamp)
     scopes = table.column("scope").to_pylist()  # one a state, never one a key
     values = table.column("bound").to_pylist()
     return frozen(
         {scope: int(bound) for scope, bound in zip(scopes, values, strict=True) if bound is not None and scope in held}
     )
+
+
+def _withheld_bounds(stamp: Any, scopes: AbstractSet[str], seen: Mapping[str, int]) -> Mapping[str, int]:
+    """THE rule a copy judges a withheld scope's changes by (Design A of ``design-dead-write-rows-stay-out``, the
+    owner's ruling of 2026-12-13: a row counts for a state only once that state has committed at the row's own write),
+    in one place so it can be tightened in one place: each scope's bound, a change of it by write version ``V``
+    counting (applied, and no reason to call the scope held) exactly when ``V`` is at most the bound. Used by the
+    pass's take of a settled stamp's withheld states (:func:`_finished_bounds`) and by the label
+    (:meth:`CopyFollower._caught_withheld`); a scope absent from the answer has no change that counts (held as before).
+
+    The bound is ``complete_copy.committed_bounds`` (the fold's restart takes the same one): S's committed epoch,
+    lowered for each row still holding S pending to that lane's own last commit of S and to ``|pending| - 1``. WHY not
+    S's bare epoch (the study "The exact rule with two lanes", 2026-12-13): another lane's commit can move S's epoch
+    past a dead write's version without that write ever committing S, and the bare epoch would then let its part-way
+    rows through. A record naming no rows (``holders`` absent or empty: a writer's record that is not ``ScopeEpochs``')
+    gives S's epoch alone. And no bound at all this pass unless ``seen``, the record read before the pass read any table's
+    generation, already had S at the same epoch: every commit it names is heard by the pass, while a commit after it
+    may not be, and a dead write's change that commit replaced would be applied without it. The next pass judges S
+    again (late, never wrong).
+
+    Why at all (reports' dev, 2026-12-13 16:15Z): with every change of a withheld scope held back, a copy started from
+    the volume or a checkpoint held back the commits after its start point as well as the dead write's, never said it
+    held the scope at its committed epoch, and labelled 36 withheld states "held" for good; the forecast loader spun
+    about 340 empty loads in ten minutes. Pure: the stamp already read, nothing else; one entry a scope.
+
+    :param stamp: what ``settled`` answered
+    :ptype stamp: Any
+    :param scopes: the withheld (or pending) scopes to bound
+    :ptype scopes: AbstractSet[str]
+    :param seen: each scope's committed epoch in the record read before the pass's generations
+    :ptype seen: Mapping[str, int]
+    :return: the bounds, read-only
+    :rtype: Mapping[str, int]
+    """
+    epochs = getattr(stamp, "epochs", None)
+    if not scopes or not isinstance(epochs, Mapping):
+        return _NO_BOUNDS
+    holders = getattr(stamp, "holders", None)
+    if not holders or not isinstance(holders, Mapping):
+        # a record naming no rows holding a scope (not ``ScopeEpochs``'): its epoch alone
+        bounds = {scope: int(epochs[scope]) for scope in scopes if scope in epochs}
+    elif isinstance(stamp, Unsettled):
+        bounds = _bounds_of(stamp, scopes)
+    else:
+        # the writer's rows holding each scope, read as a write in progress's are
+        bounds = _bounds_of(
+            Unsettled(
+                "settled, with scopes withheld",
+                epochs=epochs,
+                pending=frozenset(scopes),
+                holders=holders,
+                lane_epochs=getattr(stamp, "lane_epochs", frozen()),
+                laned=bool(getattr(stamp, "lanes", frozenset())),
+            ),
+            scopes,
+        )
+    return frozen(
+        {scope: bound for scope, bound in bounds.items() if seen.get(scope) == epochs.get(scope)}  # one a state
+    )
+
+
+def _epochs_of(stamp: Any) -> Mapping[str, int]:
+    """each scope's committed epoch as the writer's record says, the record's own mapping (nothing copied): what a later
+    pass knows every commit at or below of is heard (:attr:`CopyFollower._epochs_seen`). Empty for a stamp naming no
+    scope.
+
+    :param stamp: what ``settled`` answered
+    :ptype stamp: Any
+    :return: the epochs, read-only
+    :rtype: Mapping[str, int]
+    """
+    scoped = _scoped(stamp)
+    return _NO_BOUNDS if scoped is None else scoped[0]
+
+
+def _withholding(stamp: Any) -> frozenset[str]:
+    """every scope a row of the writer's record withholds (a negative ``pending``: a dead write's or a commit's
+    withhold), whether or not a write has touched it since, and every scope it says is only withheld: the scopes a
+    part folded before the commit gate may hold a dead write's rows of (:class:`UngatedFullRefusedError`).
+
+    :param stamp: what ``settled`` answered
+    :ptype stamp: Any
+    :return: the scopes
+    :rtype: frozenset[str]
+    """
+    holders = getattr(stamp, "holders", None)
+    marked: set[str] = set()  # function-local: one a scope
+    if isinstance(holders, Mapping):
+        for key, mark in holders.items():
+            if int(mark) >= 0:
+                continue
+            # a scope's own row, or a lane's mark ``*lane:<name>|<scope>``
+            _, separator, scope = str(key).removeprefix(LANE_PREFIX).partition(LANE_MARK_SEPARATOR)
+            marked.add(scope if str(key).startswith(LANE_PREFIX) and separator else str(key))
+    return frozenset(marked) | frozenset(getattr(stamp, "withheld", frozenset()))
 
 
 def _scoped(stamp: Any) -> tuple[Mapping[str, int], frozenset[str]] | None:
@@ -2716,6 +2855,27 @@ class _HeldFile(NamedTuple):
     states: frozenset[str] | None
     keys: int
     version: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _WithheldLook:
+    """what a pass judged ahead, with awaits, of the withheld scopes it may find the copy holds at their committed
+    epoch (:meth:`CopyFollower._withheld_look`): one small value a pass, never one a key.
+
+    :ivar bounds: each withheld scope's bound (:func:`_withheld_bounds`): a change of it counts at or below it
+    :ivar candidates: the withheld scopes worth judging
+    :ivar named: by table, the held states its keys heard as keys name (:meth:`CopyFollower._heard_held_states`)
+    :ivar batches: by table, the batches heard those names were judged from, by identity
+    """
+
+    bounds: Mapping[str, int] = field(default_factory=frozen)
+    candidates: frozenset[str] = frozenset()
+    named: Mapping[str, frozenset[str] | None] = field(default_factory=frozen)
+    batches: Mapping[str, frozenset[int]] = field(default_factory=frozen)
+
+
+#: no withheld scope to judge
+_NO_WITHHELD_LOOK: Final = _WithheldLook()
 
 
 @dataclass(frozen=True, slots=True)
@@ -3818,6 +3978,11 @@ class CopyFollower:
         #: for each table a start loaded from a full (its mark the full's floor), each state's part's version, until the
         #: first pass has dropped the keys heard at an epoch their state's part holds (:meth:`_past_start_parts`)
         self._start_versions: Mapping[str, Mapping[str | None, str]] = frozen()
+        #: each scope's committed epoch as the last writer's record read said (a pass's, or a start's): the record's own
+        #: read-only mapping, never a copy. A pass takes it before reading any generation, so every commit of a scope at
+        #: or below its epoch here is one that pass hears: a withheld scope's changes are applied only up to it
+        #: (:func:`_finished_bounds`), and called caught up only at it (:meth:`_caught_withheld`)
+        self._epochs_seen: Mapping[str, int] = frozen()
         #: for each opted-in table loaded whole from a full, that full's manifest entry (read-only): the delta files it
         #: covers by name hold changes the copy already has, so a load's unconfirmed file among them is waited for by
         #: nobody (:meth:`_file_wanted`, 0.96.2)
@@ -6016,8 +6181,8 @@ class CopyFollower:
         :ptype writing: bool
         :param bars: each table's generation as read before the pass's stamp: a change past it waits for the next pass
         :ptype bars: Mapping[str, str | None]
-        :param bounds: each held state's committed bound at the pass's stamp (:func:`_finished_bounds`); empty takes
-            nothing of a held state
+        :param bounds: each held state's committed bound at the pass's stamp (:func:`_finished_bounds`: a write's
+            states, or a settled stamp's withheld ones); empty takes nothing of a held state
         :ptype bounds: Mapping[str, int]
         :param before: each table's epochs held by file name before the pass's stamp was read: only those are judged
             finished; None for none
@@ -6044,8 +6209,10 @@ class CopyFollower:
         taken_records: dict[str, dict[str, Any]] = {}
         ready: frozenset[str] = frozenset()
         cut: frozenset[str] = frozenset()
-        if writing and bounds and before is not None:
-            # the states the keys heard as keys name, judged in the worker before the plan (no drain between)
+        if bounds and before is not None:
+            # under a write, or at a settled stamp for the states withheld (_finished_bounds: a withheld state's changes
+            # its committed writes made apply, a dead write's stay held). The states the keys heard as keys name,
+            # judged in the worker before the plan (no drain between)
             ready, plan, cut = self._finished_plan(
                 held, bounds, before, bars, room, await self._heard_held_states(held)
             )
@@ -8059,6 +8226,9 @@ class CopyFollower:
             await self.warm()
             whole = False
         else:
+            # the writer's record before the checkpoint's marks are adopted: the first pass then knows every commit of
+            # a withheld scope at or below its epoch is heard (_caught_withheld)
+            await self._record_at_start()
             staged = await self._checkpoints.stage()
             async with self._lock:
                 await self._drained()
@@ -8174,6 +8344,105 @@ class CopyFollower:
         async with self._lock:
             await self._drained()
             return await self._load_full(full, staged)
+
+    async def _record_at_start(self) -> Any:
+        """read the writer's record once at a start, before the copy adopts its start point: the first pass then knows
+        every commit of a scope the record says is only withheld, at or below its epoch, is heard
+        (:attr:`_epochs_seen`). Nothing for a follower with no scope. A read that fails is contained: the first pass
+        then judges no withheld scope by what it holds back, and the next does (one pass later, never wrong).
+
+        One read of the record (``ScopeEpochs.snapshot``: the pending index and the scopes moved since, never a table).
+
+        :return: what ``settled`` answered; None for no scope, or a read that failed
+        :rtype: Any
+        """
+        if self._stamp_table is None:
+            return None
+        try:
+            stamp = await self._settled()
+        except asyncio.CancelledError, KeyboardInterrupt:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the first pass reads it again; the label waits one pass
+            contain(exc, log=log, what="a copy could not read the writer's record at its start; the first pass does")
+            return None
+        self._epochs_seen = _epochs_of(stamp)
+        return stamp
+
+    async def _refused_full(self, manifest: FullManifest, loaded: frozenset[str]) -> str | None:
+        """whether a start may not load ``manifest``: None when it may; else why it waits. Raises when a table of it
+        not yet loaded predates the commit gate (``FullTable.commit_gated`` false) while a scope of that table is
+        withheld.
+
+        Why (Design A of ``design-dead-write-rows-stay-out``, its rolling upgrade's contract step; reports' dev,
+        2026-12-13 16:15Z): a writer before the commit gate folded a write's rows into a state's part as each commit
+        landed, whether or not that write ever committed the state, so a part of such a full may hold a dead write's
+        part-way rows of a withheld state, and a copy loading it would serve them as committed. A copy cannot tell them
+        apart in a part, so it refuses rather than guess. While no scope is withheld such a full holds no dead write's
+        rows (the pre-roll check's premise), and it loads as before: the rolling upgrade's path.
+
+        Reads the writer's record (``ScopeEpochs.snapshot``: the pending index and the scopes moved since) once a look;
+        it is also the start's record (:meth:`_record_at_start`). A read that fails while an ungated table waits says
+        so and looks again: never a guess.
+
+        :param manifest: the full taken
+        :ptype manifest: FullManifest
+        :param loaded: the tables this start applied already, from a full it took before
+        :ptype loaded: frozenset[str]
+        :return: why it waits, or None
+        :rtype: str | None
+        :raises UngatedFullRefusedError: when a table it would load is refused
+        """
+        stamp = await self._record_at_start()
+        ungated = sorted(
+            name
+            for name, entry in manifest.tables.items()
+            if name in self._tables
+            and name not in loaded
+            and self._tables[name].scope is not None
+            and not entry.commit_gated
+        )
+        if not ungated:
+            return None
+        if stamp is None:
+            return (
+                f"the full {manifest.name} predates the commit gate for {ungated[:5]}, and the writer's record could "
+                "not be read to tell whether a scope of them is withheld; looking again"
+            )
+        withheld = _withholding(stamp)
+        refused: dict[str, list[str]] = {}  # function-local: one a table refused, its withheld scopes
+        for name in ungated:
+            scope = self._tables[name].scope
+            named = sorted(held for held in withheld if scope is not None and held.startswith(scope[1]))
+            if named:
+                refused[name] = named
+        if not refused:
+            return None
+        for name in refused:
+            _UNGATED_FULL_REFUSALS.labels(table=name).inc()
+        scopes = sorted({scope for named in refused.values() for scope in named})
+        message = (
+            f"REFUSED: this copy will not start {sorted(refused)} from the volume's full {manifest.name}: it was "
+            "published by a writer before the commit gate (no commit_gated flag), while the writer's record withholds "
+            f"{len(scopes)} of their scopes ({scopes[:10]}). Such a full's parts may hold a dead write's part-way rows "
+            "of those scopes, which this copy would serve as committed. HOW TO FIX: upgrade the writer (the lease "
+            "holder) to a 3tears release whose fold waits for a write's commit and let it publish a new full, or "
+            "release the withheld scopes first (a load that rewrites those states and commits them, reports' LSF "
+            "rescue, or a reset of the table); then restart this copy. The pre-roll check (no scope withheld) keeps "
+            "a roll from reaching here."
+        )
+        log.error(
+            "a copy refused to start from a full that predates the commit gate while scopes are withheld",
+            extra={
+                "extra_data": {
+                    "manifest": manifest.name,
+                    "tables": sorted(refused),
+                    "withheld": len(scopes),
+                    "scopes": scopes[:20],
+                }
+            },
+        )
+        self._say(FollowerPhase.FAILING, message)
+        raise UngatedFullRefusedError(message)
 
     async def _apply_from_full(self, change: StagedChange) -> None:
         """apply one table of the full a start stages (:meth:`_wait_for_full`), as soon as it is staged, as the owner
@@ -8306,6 +8575,13 @@ class CopyFollower:
                         backfills[table] = backfill
 
                 try:
+                    if manifest is not None:
+                        # the writer's record, before any table of the full is applied: a table whose full predates the
+                        # commit gate is refused while a scope of it is withheld (Design A's contract step)
+                        refused = await self._refused_full(manifest, frozenset(loaded))
+                        if refused is not None:
+                            self._say(FollowerPhase.WAITING, refused)
+                            return False
                     # a table at a time, each applied before the next is staged (_apply_from_full): never the whole
                     # full; a per-run table newest first, in steps of START_SEGMENT_ROWS, its older runs left to
                     # _back_fill
@@ -9030,6 +9306,9 @@ class CopyFollower:
             # the finished marks name only what is staged now (order B5)
             self._prune_finished()
             await self._drained()
+            # each scope's committed epoch as a record read before any generation below said: every commit of one at or
+            # below it is heard by this pass (_finished_bounds, _caught_withheld)
+            seen = self._epochs_seen
             # taken before any generation is read: every epoch at or below a mark read after it is in the copy's reach
             now = datetime.now(UTC)
             behind: dict[str, str] = {}
@@ -9105,6 +9384,7 @@ class CopyFollower:
             step = time.monotonic()
             first = await self._settled()
             steps["settled"] = time.monotonic() - step
+            self._epochs_seen = _epochs_of(first)
             scoped = _scoped(first)
             writing = isinstance(first, Unsettled)
             if writing and scoped is None:
@@ -9119,7 +9399,7 @@ class CopyFollower:
                 held,
                 writing=writing,
                 bars=bars,
-                bounds=_finished_bounds(first, held),
+                bounds=_finished_bounds(first, held, seen),
                 before=before,
                 unscoped=unscoped_bound(first) if isinstance(first, Unsettled) else None,
             )
@@ -9141,9 +9421,11 @@ class CopyFollower:
             )
             # the scopes waiting tables' keys heard name, found in the worker; it ends with a drain and no await after
             step = time.monotonic()
+            look = await self._withheld_look(first, held, seen)
             known = await self._heard_scopes(first)
             steps["heard_scopes"] = time.monotonic() - step
-            label = self._label(first, held, known=known)
+            caught = self._caught_withheld(look, first, held, known=known)
+            label = self._label(first, held, known=known, look=look, caught=caught)
             # keys parked behind a write that still holds their scopes are not this pass's to read (_write_parked)
             if self._nothing_to_read(held) and not self._staged and label == self._status.stamp:
                 self._say(FollowerPhase.FOLLOWING, _current_said(label, held, self._files_left))
@@ -9326,13 +9608,15 @@ class CopyFollower:
             had = bool(self._staged)
             # the last judgment before the apply, with no await between: anything heard since the stamp was read
             # (:meth:`_heard_scopes` ends with a drain and no await after it)
+            look = await self._withheld_look(first, held, seen, left=self._left_scopes)
             known = await self._heard_scopes(first)
             if had and not self._staged:
                 # every stage was forgotten (a reset heard while the pass read): nothing of this pass is applied
                 await self._keep_left_out()
                 self._say(FollowerPhase.WAITING, "every stage of the pass was forgotten; the next pass reads again")
                 return False
-            label = self._label(first, held, left=self._left_scopes, known=known)
+            caught = self._caught_withheld(look, first, held, left=self._left_scopes, known=known)
+            label = self._label(first, held, left=self._left_scopes, known=known, look=look, caught=caught)
             if (
                 not self._staged
                 and not any(self._partitions_staged.values())
@@ -9968,10 +10252,24 @@ class CopyFollower:
         *,
         left: frozenset[str] = frozenset(),
         known: _HeardScopes = _NO_HEARD_SCOPES,
+        look: _WithheldLook = _NO_WITHHELD_LOOK,
+        caught: Mapping[str, int] = _NO_BOUNDS,
     ) -> Any:
         """the stamp the copy holds once this pass applies: ``first`` itself at a settled stamp with nothing left out;
         otherwise a :class:`PartialStamp` keeping each held scope, and each scope left out of the change
         (:meth:`_still`), at the epoch the copy holds it at now.
+
+        **Only withheld** (:attr:`PartialStamp.withheld`) is a promise ``WriterDrops._prune`` and ``ready`` rest on:
+        the copy holds the scope at its bound (:func:`_withheld_bounds`: its committed epoch, lowered to each pending
+        holder's own last commit of it), every commit of it applied and only writes that never committed it held back.
+        A scope is so labelled when the writer's record says it is only withheld, it is not left out of this change,
+        and either the copy's previous label kept it at its bound with nothing of it waiting (what it held is what was
+        committed, and nothing heard since is below it), or ``caught`` names it: the pass found every change of it
+        still held back to be of a write version above its bound, and nothing else of it held (:meth:`_caught_withheld`, the owner's ruling of 2026-12-13: a row counts for a state only once that
+        state has committed at the row's own write). The second holds whatever the copy started from: the volume, a
+        checkpoint, or both. Why (reports' dev, 2026-12-13 16:15Z): with only the first, a copy started from the volume
+        kept no epoch, both pods labelled 36 withheld states "held" for good, and the forecast loader spun about 340
+        empty loads in ten minutes.
 
         :param first: what ``settled`` answered first
         :ptype first: Any
@@ -9981,6 +10279,11 @@ class CopyFollower:
         :ptype left: frozenset[str]
         :param known: the scopes waiting tables' batches heard name, found ahead (:meth:`_heard_scopes`)
         :ptype known: _HeardScopes
+        :param look: the pass's look at its withheld scopes, with their bounds (:meth:`_withheld_look`)
+        :ptype look: _WithheldLook
+        :param caught: the withheld scopes the pass found the copy holds at their bound by what it holds back, with
+            that bound (:meth:`_caught_withheld`)
+        :ptype caught: Mapping[str, int]
         :return: the label
         :rtype: Any
         """
@@ -9992,21 +10295,167 @@ class CopyFollower:
         before = _scoped(self._status.stamp)
         kept = before[0] if before is not None else {}
         older = held | left | waiting
-        # each scope's last committed epoch, as the writer's record says, before the held ones are put back
-        committed = dict(epochs)
         for scope in older:
             epochs.pop(scope, None)
             if scope in kept:
                 epochs[scope] = kept[scope]
-        # only withheld: by the writer's record, never left out or waiting in this pass, and held at its last committed
-        # epoch. A scope held back while the copy was still behind a commit of it lacks that commit's rows (and its
-        # removals): it is held for that too, and is not only withheld
+        # only withheld: by the writer's record, never left out in this pass, and held at its bound: kept there by the
+        # last label with nothing of it waiting, or every change of it still held back above it (``caught``). A scope
+        # held back while the copy was still behind a commit of it lacks that commit's rows (and its removals): it is
+        # held for that too, and is not only withheld
+        bounds = look.bounds
         withheld = frozenset(
             scope
-            for scope in (frozenset(getattr(first, "withheld", frozenset())) & held) - left - waiting
-            if kept.get(scope) == committed.get(scope)
+            for scope in (frozenset(getattr(first, "withheld", frozenset())) & held) - left
+            if scope in caught or (scope not in waiting and scope in bounds and kept.get(scope) == bounds[scope])
         )
+        for scope in withheld:
+            # the epoch it holds now: every commit of it at or below its bound applied, nothing of it above
+            epochs[scope] = caught.get(scope, bounds[scope])
         return PartialStamp(epochs=epochs, held=older, version=getattr(first, "version", None), withheld=withheld)
+
+    async def _withheld_look(
+        self, first: Any, held: frozenset[str], seen: Mapping[str, int], *, left: frozenset[str] = frozenset()
+    ) -> _WithheldLook:
+        """the part of :meth:`_caught_withheld` that awaits, taken before the pass's last drain (:meth:`_heard_scopes`)
+        so the label after it has no await of its own: the withheld scopes worth judging, and the held states the keys
+        heard as keys name, judged in the copy's worker (:meth:`_heard_held_states`), with the batches judged.
+
+        A scope is worth judging when ``first`` says it is only withheld, :func:`_withheld_bounds` gives it a bound,
+        and it is not left out or staged in part. Nothing judged when none is: a copy whose label already holds its
+        withheld scopes at their bounds truly costs nothing here.
+
+        :param first: what ``settled`` answered at the pass's start
+        :ptype first: Any
+        :param held: the scopes held this pass
+        :ptype held: frozenset[str]
+        :param seen: each scope's committed epoch as the record read before this pass's generations said
+        :ptype seen: Mapping[str, int]
+        :param left: the scopes left out of this change
+        :ptype left: frozenset[str]
+        :return: the look
+        :rtype: _WithheldLook
+        """
+        scoped = _scoped(first)
+        if scoped is None:
+            return _NO_WITHHELD_LOOK
+        withheld = frozenset(getattr(first, "withheld", frozenset())) & held
+        bounds = _withheld_bounds(first, withheld, seen)
+        before = _scoped(self._status.stamp)
+        kept = before[0] if before is not None else {}
+        candidates = frozenset(
+            scope
+            for scope in withheld - left - self._finished_cut
+            if scope in bounds
+            # kept at its bound by the last label: only a change held by file name can keep it from that
+            and (kept.get(scope) != bounds[scope] or self._held_by_file(scope))
+        )
+        if not candidates:
+            return _WithheldLook(bounds=bounds) if bounds else _NO_WITHHELD_LOOK
+        named = await self._heard_held_states(held)
+        judged = frozen(
+            {
+                name: frozenset(id(batch) for batch in _unparked(state, held) if batch.num_rows)
+                for name, state in self._states.items()
+                if self._tables[name].scope is not None
+            }
+        )
+        return _WithheldLook(bounds=bounds, candidates=candidates, named=named, batches=judged)
+
+    def _held_by_file(self, scope: str) -> bool:
+        """whether a table holds a change of ``scope`` by file name (a change naming no state counts for every scope).
+
+        :param scope: the scope
+        :ptype scope: str
+        :return: whether one does
+        :rtype: bool
+        """
+        return any(
+            entry.states is None or scope in entry.states
+            for name, state in self._states.items()
+            if self._tables[name].scope is not None
+            for entry in state.files_heard.values()
+        )
+
+    def _caught_withheld(
+        self,
+        look: _WithheldLook,
+        first: Any,
+        held: frozenset[str],
+        *,
+        left: frozenset[str] = frozenset(),
+        known: _HeardScopes = _NO_HEARD_SCOPES,
+    ) -> Mapping[str, int]:
+        """the withheld scopes the copy holds at their bound (:func:`_withheld_bounds`) by what it still holds back,
+        with that bound: each scope ``first`` says is only withheld whose every change still held back, in every table,
+        is of a write version above its bound, with nothing else of it held. What lets :meth:`_label` call such a scope only withheld whatever
+        the copy started from (the owner's ruling of 2026-12-13: a row counts for a state only once that state has
+        committed at the row's own write). No await: judged with the label, after the pass's last drain.
+
+        A scope S counts only when (``look``, :meth:`_withheld_look`, names the candidates):
+
+        - S has a bound (:func:`_withheld_bounds`, the one rule): its committed epoch lowered to every pending
+          holder's own last commit of S, given only when the record read before this pass read any generation had S
+          at the same epoch, so every commit of S at or below it is heard;
+        - every change of S a table holds by file name names its write's version (decision 53) and that version is
+          above S's bound: a write that never committed S, in progress or dead, even when another lane's commit moved
+          S's epoch past it. A change naming no version (an older writer's file, a record naming no file) may be a
+          commit of S, and keeps S held, as today;
+        - nothing else of S is held anywhere (:meth:`_unfinishable`: keys heard as keys, a parked batch, a partition, a
+          cleared prefix, a stage not of finished changes, a load's or a full's wait), and S is not staged in part.
+          Keys heard after the look's worker judged them keep every candidate held this pass.
+
+        Then every commit of S after the copy's start point (the volume's part, the checkpoint, or both) is applied or
+        staged in this pass (``_finished_bounds``' take, by the same bound), and the part or checkpoint holds nothing
+        above S's committed epoch (the fold folds a write's share only once it committed the state; a checkpoint only ever held what a copy
+        applied), so the copy holds S at that epoch.
+
+        Cost: one look a change held by file name and state named, metadata only, never a key; nothing read from L3 or
+        the volume.
+
+        :param look: the candidates and the states keys heard name, judged ahead
+        :ptype look: _WithheldLook
+        :param first: what ``settled`` answered at the pass's start
+        :ptype first: Any
+        :param held: the scopes held this pass
+        :ptype held: frozenset[str]
+        :param left: the scopes left out of this change
+        :ptype left: frozenset[str]
+        :param known: the scopes waiting tables' batches heard name, found ahead (:meth:`_heard_scopes`)
+        :ptype known: _HeardScopes
+        :return: the scopes, with their bounds
+        :rtype: Mapping[str, int]
+        """
+        if _scoped(first) is None or not look.candidates:
+            return _NO_BOUNDS
+        bounds = look.bounds
+        for name, state in self._states.items():
+            if self._tables[name].scope is None:
+                continue
+            judged = look.batches.get(name, frozenset())
+            if any(id(batch) not in judged for batch in _unparked(state, held) if batch.num_rows):
+                # keys heard since the look: the states they name are not known here
+                return _NO_BOUNDS
+        blocked = self._unfinishable(held, look.named)
+        if blocked is None:
+            return _NO_BOUNDS
+        # function-local: one a withheld scope, never one a key
+        out = set(look.candidates - left - self._finished_cut - blocked)
+        waiting = self._waiting_tables()
+        for name, state in self._states.items():
+            if not out:
+                break
+            if self._tables[name].scope is None:
+                continue
+            if name in waiting:
+                # a load's wait or a full's reload names its states: held for that, whatever the files say
+                out -= self._held_states(name)
+            for entry in state.files_heard.values():
+                for scope in tuple(out if entry.states is None else out & entry.states):
+                    if entry.version is None or entry.version <= bounds[scope]:
+                        # a commit of it, or a change that may be one, still held back: the copy is behind it
+                        out.discard(scope)
+        return frozen({scope: bounds[scope] for scope in out})
 
     def _waiting_heard(self, known: _HeardScopes) -> list[tuple[FollowedTable, list[Any]]]:
         """each waiting table whose key names its scope, with its batches heard that ``known`` has not judged: what
