@@ -867,6 +867,33 @@ def _upsert_batches(
     return columns, batches, lowest, touched
 
 
+def _load_groups(files: Sequence[LoadFile], rows_per_transaction: int) -> list[range]:
+    """a load's files cut into transaction groups: each run of consecutive files whose declared rows total at most
+    ``rows_per_transaction`` is one group, committed in one transaction; a file larger than that is a group alone,
+    split into transactions of ``rows_per_transaction`` rows. The broker cuts a request the same way
+    (``transaction_groups``): WHY whole files, so a stopped load's outcome still falls at a file's edge or inside
+    one large file, as :class:`LoadOutcome` reads it, and a request of many small files commits once, not once a file.
+
+    :param files: the load's files, in order
+    :ptype files: Sequence[LoadFile]
+    :param rows_per_transaction: the most rows one committed transaction writes; at least one
+    :ptype rows_per_transaction: int
+    :return: each group's file indexes, in order
+    :rtype: list[range]
+    """
+    groups: list[range] = []
+    start = 0
+    rows = 0
+    for index, file in enumerate(files):
+        if index > start and rows + file.rows > rows_per_transaction:
+            groups.append(range(start, index))
+            start, rows = index, 0
+        rows += file.rows
+    if start < len(files):
+        groups.append(range(start, len(files)))
+    return groups
+
+
 #: the most scopes one touch of a loaded file's scopes names (:meth:`SqlL3Backend._touch_loaded_scopes`), as a
 #: transaction's own touch batches them (``CallerTransaction``)
 _TOUCH_BATCH: Final = 500
@@ -2496,12 +2523,15 @@ class SqlL3Backend:
         (:func:`_check_load_url`: ``https``, ``http`` on this machine, or ``file``), each file
         fetched (:func:`_fetch_load_file`) and read (pyarrow,
         off the loop), held to the row count its :class:`LoadFile` declares, its rows given the
-        ``constants`` and ordered by primary key, and copied in transactions of
-        ``rows_per_transaction`` rows (``copy_records_to_table``), each bounded by ``timeout_ms``.
+        ``constants`` and ordered by primary key, and copied (``copy_records_to_table``) in transactions
+        each bounded by ``timeout_ms``: consecutive whole files whose declared rows total at most
+        ``rows_per_transaction`` in one (:func:`_load_groups`), a larger file alone in transactions of
+        ``rows_per_transaction`` rows. A versioned table's scopes are touched in a group's first transaction,
+        once each, after its copy (:meth:`_touch_loaded_scopes`).
         Values are written as an insert binds them (:func:`schema_sql.normalize_write_value`).
         Insert-only: a key already held fails that transaction, and the load stops there; the
         transactions before it stay committed. The load's own checks run before anything is
-        written, and each file's before any of its rows are.
+        written, and each group's files' before any of their rows are.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -2596,30 +2626,39 @@ class SqlL3Backend:
         fixed = [schema_sql.normalize_write_value(declared[name], value) for name, value in constants.items()]
         key_positions = [names.index(name) for name in schema.pk_columns]
         loaded: list[FileLoad] = []
-        for index, file in enumerate(files):
-            data = await _fetch_load_file(file.url)
-            try:
-                held, values = await asyncio.to_thread(_parquet_columns, data, list(columns))
-            except ValueError as exc:
-                raise ValueError(f"{table}: file {index}: {exc}") from exc
-            if held != file.rows:
-                raise ValueError(f"{table}: file {index} holds {held} rows; the load declares {file.rows}")
-            records = [
-                (
-                    *(schema_sql.normalize_write_value(declared[name], value) for name, value in zip(columns, row)),
-                    *fixed,
+        for group in _load_groups(files, rows_per_transaction):
+            counts: list[int] = []
+            records: list[Any] = []
+            for index in group:
+                file = files[index]
+                data = await _fetch_load_file(file.url)
+                try:
+                    held, values = await asyncio.to_thread(_parquet_columns, data, list(columns))
+                except ValueError as exc:
+                    raise ValueError(f"{table}: file {index}: {exc}") from exc
+                if held != file.rows:
+                    raise ValueError(f"{table}: file {index} holds {held} rows; the load declares {file.rows}")
+                records.extend(
+                    (
+                        *(schema_sql.normalize_write_value(declared[name], value) for name, value in zip(columns, row)),
+                        *fixed,
+                    )
+                    for row in zip(*values)
                 )
-                for row in zip(*values)
-            ]
+                counts.append(held)
             records.sort(key=lambda record: tuple(record[position] for position in key_positions))
-            # a versioned table's file touches the scopes its rows name before any of them commit
-            await self._touch_loaded_scopes(schema, names, records, lane=lane, version=write_version)
             for start in range(0, len(records), rows_per_transaction):
                 batch = records[start : start + rows_per_transaction]
                 with _unmask_asyncpg_release_race():
                     async with asyncio.timeout(timeout_ms / 1000), self._pool.acquire() as conn, conn.transaction():
                         await conn.copy_records_to_table(table, records=batch, columns=names)
-            loaded.append(FileLoad(index=index, rows_loaded=len(records)))
+                        if start == 0:
+                            # a versioned table's group touches every scope its rows name in the transaction that
+                            # first commits them, after the copy and before its COMMIT, as a pod's own transaction does
+                            await self._touch_loaded_scopes(
+                                conn, schema, names, records, lane=lane, version=write_version
+                            )
+            loaded.extend(FileLoad(index=index, rows_loaded=count) for index, count in zip(group, counts))
         result = LoadResult(row_count=sum(file.rows_loaded for file in loaded), files=tuple(loaded))
         _logger.info(
             "table loaded from files",
@@ -2627,8 +2666,9 @@ class SqlL3Backend:
         )
         return result
 
+    @staticmethod
     async def _touch_loaded_scopes(
-        self,
+        conn: Any,
         schema: TableSchema,
         names: Sequence[str],
         records: Sequence[Any],
@@ -2636,14 +2676,18 @@ class SqlL3Backend:
         lane: str | None = None,
         version: int | None = None,
     ) -> None:
-        """touch the scopes a versioned table's loaded file names (``ddl.row_epoch``'s "Every scope a stamped write's
-        rows name is touched"), with the file's highest stamp, in a transaction of its own committed before the file's
-        first. WHY its own: a load's transactions are marked whole for the change notes, and a scope epochs row written
-        in one would be noted with them; and WHY first: a scope touched and its rows then lost only makes a restore
-        read a scope with nothing new, while rows committed before their touch could be missed. Nothing for any other
-        table. Under a writer lane, the lane's marks of the scopes, pending by its write (:func:`touch_lane_marks`), in
-        as many statements.
+        """touch the scopes a versioned table's loaded file group names (``ddl.row_epoch``'s "Every scope a stamped
+        write's rows name is touched"), with the group's highest stamp, on ``conn``: in the transaction that first
+        commits the group's rows, after their copy and before its COMMIT, as the broker does
+        (``touch_scopes_in``). WHY there: the touch and the rows commit together, so no row is ever committed
+        without its touch and no touch lands for rows that did not; and the scopes are locked only for the
+        COMMIT's last moment. (The touch once had a transaction of its own, so the change notes would not mark it
+        with the load; the change-note ring is gone, and that transaction only cost a round trip a file.) Nothing
+        for any other table. Under a writer lane, the lane's marks of the scopes, pending by its write
+        (:func:`touch_lane_marks`), in as many statements.
 
+        :param conn: the connection, in the group's first transaction
+        :ptype conn: asyncpg.Connection
         :param schema: the table's schema
         :ptype schema: TableSchema
         :param names: the columns each record holds, in order
@@ -2665,23 +2709,22 @@ class SqlL3Backend:
         if touched is None or not touched.scopes:
             return
         quoted = quote_identifier(touched.epochs)
-        async with self._pool.acquire() as conn, conn.transaction():
-            if lane is not None:
-                if version is None:
-                    raise ValueError(f"a load under lane {lane!r} names the lane's write in progress (write_version)")
-                await touch_lane_marks(
-                    conn,
-                    quoted,
-                    lane=lane,
-                    version=version,
-                    scopes=touched.scopes,
-                    stamp=touched.s_max,
-                    batch=_TOUCH_BATCH,
-                )
-                return
-            for start in range(0, len(touched.scopes), _TOUCH_BATCH):
-                batch = touched.scopes[start : start + _TOUCH_BATCH]
-                await conn.execute(touch_last_epoch_sql(quoted), touched.s_max, list(batch))
+        if lane is not None:
+            if version is None:
+                raise ValueError(f"a load under lane {lane!r} names the lane's write in progress (write_version)")
+            await touch_lane_marks(
+                conn,
+                quoted,
+                lane=lane,
+                version=version,
+                scopes=touched.scopes,
+                stamp=touched.s_max,
+                batch=_TOUCH_BATCH,
+            )
+            return
+        for start in range(0, len(touched.scopes), _TOUCH_BATCH):
+            batch = touched.scopes[start : start + _TOUCH_BATCH]
+            await conn.execute(touch_last_epoch_sql(quoted), touched.s_max, list(batch))
 
     async def fetch_page(self, query: str, *params: Any) -> L3Page:
         """a keyset page's SELECT through the transport that may cut it: its rows, whether it was cut, its bytes.
