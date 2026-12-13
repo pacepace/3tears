@@ -216,13 +216,6 @@ def _committed_night(volume: Path, log: _Log, lock: _Scopes) -> dict[str, str]:
     return told
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="NOT FIXED (2026-12-13): a start from the volume records no label, so CopyFollower._label keeps no epoch "
-    "for a withheld scope and calls it held for good. Not fixable from the full's part versions alone (log positions, "
-    "not epochs: see the test beside it), and the full itself may hold the dead write's rows (the fold test below). "
-    "When a fix lands this passes, strict xfail fails, and the marker comes off with it",
-)
 async def test_a_copy_started_from_the_volume_labels_a_dead_writes_withheld_scope_only_withheld(_volume: Path) -> None:
     """Flips if a copy started from the volume, while a dead write leaves IL withheld, labels IL held by a write in
     progress (not in ``PartialStamp.withheld``) on its first pass or any later one: its writer's drops then neither
@@ -237,7 +230,12 @@ async def test_a_copy_started_from_the_volume_labels_a_dead_writes_withheld_scop
             write_full_part(_volume, _TABLE, f"state:{state}", _run(state, 1, votes), f"inc:{folded}", key=_KEY)
             for state, votes in (("VA", 10), ("IL", 20))
         ]
-        publish_full_manifest(_volume, term=1, tables={_TABLE: FullTable(version=f"inc:{folded}", parts=tuple(parts))})
+        # published by a writer whose fold waits for a write's commit: the parts hold no dead write's rows
+        publish_full_manifest(
+            _volume,
+            term=1,
+            tables={_TABLE: FullTable(version=f"inc:{folded}", parts=tuple(parts), commit_gated=True)},
+        )
         # the dead write: IL's run 2 landed part way after the full, its version never committed; IL withheld
         log.load("IL", 2, _saved(_volume, lock.version + 1, "il2", _run("IL", 2, _DEAD_VOTES)))
         lock.withheld = frozenset({"state:IL"})
@@ -274,7 +272,12 @@ async def test_a_copy_started_from_the_volume_never_calls_a_scope_only_withheld_
             write_full_part(_volume, _TABLE, f"state:{state}", _run(state, 1, votes), f"inc:{folded}", key=_KEY)
             for state, votes in (("VA", 10), ("IL", 20))
         ]
-        publish_full_manifest(_volume, term=1, tables={_TABLE: FullTable(version=f"inc:{folded}", parts=tuple(parts))})
+        # published by a writer whose fold waits for a write's commit: the parts hold no dead write's rows
+        publish_full_manifest(
+            _volume,
+            term=1,
+            tables={_TABLE: FullTable(version=f"inc:{folded}", parts=tuple(parts), commit_gated=True)},
+        )
         # IL's run 3 commits after the full (its part not folded past it), then a write dies part way through IL
         version = lock.version + 1
         log.load("IL", 3, _saved(_volume, version, "il3", _run("IL", 3, 30)))

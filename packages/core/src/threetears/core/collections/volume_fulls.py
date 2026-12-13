@@ -947,12 +947,18 @@ class FullTable:
         older writer published, which claims nothing: every file is then read as before
     :ivar open: the delta files below :attr:`folded_below` not folded into this full (told and not yet due, or waiting
         for the writer to confirm them), sorted
+    :ivar commit_gated: whether this table's parts hold no share of a write folded before that write committed the
+        state (design "a dead write's rows stay out", Design A: the fold waits for a write's commit). False for a
+        manifest a writer before that rule published (the key absent): its parts may hold a dead write's part-way rows
+        of a scope still withheld, so a copy refuses to start the table from it while any of its scopes is withheld
+        (``CopyFollower``'s ``UngatedFullRefusedError``)
     """
 
     version: str
     parts: tuple[FullPart, ...] = ()
     folded_below: int | None = None
     open: tuple[str, ...] = ()
+    commit_gated: bool = False
 
     def covers(self, file: str) -> bool:
         """whether this full holds the change of ``file``, a delta file of the table, exactly by its name: its write's
@@ -1006,6 +1012,10 @@ class FullTable:
             # left out when unknown: a manifest an older reader takes holds only the fields it knows
             body["folded_below"] = self.folded_below
             body["open"] = list(self.open)
+        if self.commit_gated:
+            # left out when false: a manifest from a writer before the rule encodes byte for byte as before, and an
+            # older reader ignores the key (decode reads its fields by name)
+            body["commit_gated"] = True
         return body
 
     @classmethod
@@ -1024,6 +1034,7 @@ class FullTable:
             parts=tuple(FullPart.decode(part) for part in body["parts"]),
             folded_below=None if below is None else int(below),
             open=tuple(sorted(_relative_file(str(file)) for file in body.get("open", ()))),
+            commit_gated=bool(body.get("commit_gated", False)),
         )
 
     def covered_as(self, *, folded_below: int | None, open_files: Iterable[str]) -> FullTable:

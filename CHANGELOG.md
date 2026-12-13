@@ -6,6 +6,27 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a copy counts a withheld state's change only once that state committed at the change's write
+
+**Fixed.** A `CopyFollower` started from the volume (alone or with a checkpoint) while a dead write left states
+withheld labelled every such state "held" for good, so its writer's drops neither rescued nor loaded them (reports'
+dev, 2026-12-13 16:15Z: both pods started from the volume, 36 withheld states, the forecast loader spun about 340 empty
+loads in ten minutes). At a settled stamp a withheld state's change whose write version is at most the state's
+committed bound is now applied, and only those above it are held back (`_finished_bounds` reuses
+`complete_copy.committed_bounds`, so another lane's commit never lets the withholding lane's dead file through, and
+never past the state's epoch in the record read before the pass read the log). The label calls a state only withheld,
+at its committed epoch, when the last label kept it there or when every change of it still held back is of a version
+above that epoch and nothing else of it is held (`_caught_withheld`), whatever the start: what `WriterDrops._prune`
+and `ready` rely on. A change naming no write version is held back as before. The copy reads the writer's record once
+at a start (`ScopeEpochs.snapshot`: the pending index and the scopes moved, never a table); nothing from L3.
+
+**Added (contract step of the rolling upgrade).** `FullTable.commit_gated` (manifest key `commit_gated`, written only
+when true; absent reads false). A copy refuses to start a table from a full without it while a scope of the table is
+withheld: `UngatedFullRefusedError` with how to fix it, the counter `copy_follower_ungated_full_refusals_total{table}`,
+and a FAILING status. While no scope is withheld such a full loads as before. **Consumers:** none to change; a writer
+whose fold waits for a write's commit (the companion change) sets the flag. Run the pre-roll check (no scope withheld)
+before rolling copies onto this release beside an older writer.
+
 ### numbers: a new package, 3tears-numbers, the async client for the number service (not used yet)
 
 **Added.** `threetears.numbers.NumbersClient` calls the number service (`services/numbers`): `claim`, `renew` and
