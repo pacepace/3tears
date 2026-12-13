@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a sweep takes the spend mode a launch takes (#1487)
+
+**Added:** `sweep_launch` takes `spend_mode` (`SweepSettings.spend_mode`, so `SweepArguments` and the action's parameters too), `apparatus` by default or `decision`. It is stamped on every arm's run as `run_launch` stamps it on its runs, so a powered comparison a decision rests on is one sweep, with its one cancel and its one campaign write, rather than one `run_launch` per arm. A sweep stating `monitoring` is refused before its campaign is created, with the refusal `run_launch` gives, since only a schedule's tick launches in it.
+
+**Changed:** the sweep's record keeps the mode (`SweepLaunchArguments.spend_mode`, core minor 15.31, default `apparatus`), so a sweep taken up again launches an arm that never launched under it. `refuse_monitoring_without_a_schedule` (in `threetears.evals.run.launch`, not exported) is the one refusal both launches make.
+
+**Hosts:** a caller that states no `spend_mode` sees no change: its sweeps record `apparatus`, as before. A build before this one launches a taken-up arm as apparatus, so deploy every process that takes sweeps up together.
+
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 
 **Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's

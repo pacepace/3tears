@@ -671,7 +671,15 @@ CORE_SCHEMA_VERSION: int = 15
 #:   selects by ``doc_type``) and does not honour the guard: a re-grade it applies runs beside one this build holds, so
 #:   the line is deployed as one; its core reset and wipe do not reach the type (a new doc type's two disclosed costs).
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 30
+#: - **v15.31** — a sweep records what it spends for: ``SweepLaunchArguments.spend_mode`` (``EvalSweep.arguments``; a
+#:   ``SpendMode``, default ``apparatus``: a sweep stored before the field launched its arms as apparatus, and a take-up
+#:   reads it so). It is stamped on every arm's run (``EvalRun.spend_mode``) and on an interleaved sweep's launch group,
+#:   and a take-up launches an arm that never launched under it. No other core shape moves but each type's
+#:   ``schema_minor`` default, so a document a 15.30 build stored is stored byte for byte as before. An older build
+#:   reads a sweep carrying the field under its newer-minor tolerance, launches any arm it takes up as apparatus, and
+#:   writes the field back as it read it.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 31
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When

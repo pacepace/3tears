@@ -84,25 +84,25 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 30
+PINNED_CORE_SCHEMA_MINOR = 31
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    # Re-taken under core 15.30: every core type's ``schema_minor`` default moved, and a new core type joined, a
-    # result's re-grade guard (``eval_regrade_guard``).
-    "eval_action_job": "39ae4dea22ebe73d61213a32270a152ef0056c2328165dde484429c4a7bf5f4a",
-    "eval_analysis_attempt": "8df114fac24d46ef77501016a3031da8c3bb9b31e9f9fe0fc8e1cc736a58cfdd",
-    "eval_generation_slot": "95c1775387b6098c45600811bc1296d509e630c192272be149ddcb7d1cd71652",
-    "eval_judge_temperature_check": "a5493c739b745ed7658e2075b9dc7c28bc7cc37653b068e93bdc5a221b43b9df",
-    "eval_launch": "ccd5a175709e2c546b71fa43bb6702cb6a63566ea3dd0d8eb53033b40feb67e6",
-    "eval_out_of_run_spend": "950180cd34c3f5445812c8f2029dfaf26ff795bc41634896062f7bae6ebaf062",
-    "eval_regrade_guard": "06015cdb8bb0264b688d4d4f02728dda9db9e82a361e2280619ebd870a772bfc",
-    "eval_result": "39c772aa8457fdcfa9ecaaf37dfc6c37feacfe7229bb86f34c7a16610e045f2b",
-    "eval_run": "9c1f9893c313fa4f120fc47078566c6b9231f9a28d1f1cfac048106f39749ae5",
-    "eval_schedule_fire": "6e8b9b6aa99cac22321cfb61edc899448eed97b60d5f174324360181b1ada354",
-    "eval_second_judge_pass": "d83effc1ae746a457fe906ac4da69b8ec99feab3172e9b8afc33b355a9d06b3e",
-    "eval_sweep": "0bd3f14ba3cd15211657e0df9fc8578f6be6619681b1fe94e307c9534931c9f1",
-    "eval_trace": "c948e2e96dcad20655ad2d3fb4ce01a99476b9e456f757ef9d8f9b0961a61ca0",
+    # Re-taken under core 15.31: every core type's ``schema_minor`` default moved, and a sweep's launch arguments
+    # gained ``spend_mode``.
+    "eval_action_job": "afc68415bef58d607eeae3bac9ae65db74bcbbcbb37c79a8d329d190dcbff882",
+    "eval_analysis_attempt": "13bf36ed65b4a5ef65791dbee15c20fbe1e0bf22f59387f9ef426026fb657256",
+    "eval_generation_slot": "76b442e7fef50c8a7f4c7039d38b593ec6dae87fff85728ae65fe02e10160306",
+    "eval_judge_temperature_check": "d443e1da0e55fe8c3bac03ef1a53c1ad55093c2a2e63396742ab8b4cef6c1741",
+    "eval_launch": "edffda39287d45cca3a9620d81b3f9ae46967647b5aad8a5cb2b427269a332df",
+    "eval_out_of_run_spend": "b53f865481a5ad901f353ef924a0fa21a001f50c4805cc754b066248ed449859",
+    "eval_regrade_guard": "a2f86cccdd0cc237b08b1a5b7841eff022a31c51ec44adace79ee184b5dafca6",
+    "eval_result": "0af19aa06c233df46eaa47916c9bc4b8180545661cf544a74debe668a2657c60",
+    "eval_run": "6d27082e7f9c56719e5029ed12ce80d42cbd505ff593330b1869665be2cf544f",
+    "eval_schedule_fire": "2477e863c3a7e7e3436903e8b03cfa38442eff6750884fcf4190999a563f34f5",
+    "eval_second_judge_pass": "a20258e4ddef246a2797b7b0ecb1bfabfc69c8f4c0920bb059b299690a1116ab",
+    "eval_sweep": "faa8e0021b83fbaebb2f0f09303e97e122bfede425b1ea62e4622d2aa727aaf1",
+    "eval_trace": "7c5706238878f52ddb13d3a0f50e74ca881dd6248b9120babdac0b41f105eb75",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving
