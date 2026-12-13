@@ -242,6 +242,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 import asyncpg
+from threetears.interfaces.errors import PicklesWhole
 from threetears.interfaces.keyed.rows import KeyColumn
 from threetears.observe import contain, get_logger
 
@@ -672,7 +673,7 @@ class LaneOwnership:
         return None
 
 
-class LaneOwnershipError(ValueError):
+class LaneOwnershipError(PicklesWhole, ValueError):
     """a write reached what its lane may not (the module's "Lanes own scope families"): a touch or a commit of a scope
     another lane owns, or a begin of a lane declared to begin withheld that was not. Refused before anything is sent.
 

@@ -855,7 +855,13 @@ class _Settled:
 class _HeldScopes(Protocol):
     """the writer's record of the scopes held pending, read by key (``ScopeEpochs.held``)."""
 
-    async def held(self) -> EpochSnapshot: ...
+    async def held(self) -> EpochSnapshot:
+        """the held scopes' snapshot, read by key: every pending scope, its holders and its lane's commit epochs.
+
+        :return: the snapshot, naming the held scopes alone
+        :rtype: EpochSnapshot
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)

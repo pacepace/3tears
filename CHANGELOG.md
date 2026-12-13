@@ -6,6 +6,14 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: `LaneOwnershipError` crosses a process as itself
+
+**Fixed.** `threetears.core.collections.scope_epochs.LaneOwnershipError` took its lane as a required keyword, so a
+pool worker's refusal could not be rebuilt on the serving side and broke the pool. It now mixes in `PicklesWhole` and
+round-trips with its `lane`, `scope` and `owner`.
+
+**Consumers.** None.
+
 ### core: a gated writer's start re-reads the withheld states' parts it cannot trust, and flags the table
 
 **Fixed** (reports' dev, 2026-12-13: a gated writer started on a full an older writer published while 37 LSF states

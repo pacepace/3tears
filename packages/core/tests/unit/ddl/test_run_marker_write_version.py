@@ -18,13 +18,40 @@ from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.delta_files import LoadDelta
 from threetears.core.collections.schema_backed import INT_TYPE, STRING_TYPE, Column, TableSchema
-from threetears.core.ddl.row_epoch import wall_clock_ms
+from threetears.core.ddl.row_epoch import row_versions, wall_clock_ms
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 from threetears.core.ddl.run_markers import RUN_MARKERS_EXPAND, run_marker_insert_sql, table_reset_marker_sql
 
 from packages.core.tests.arrow_door_support import RecordingHub, collection_of
-from packages.core.tests.unit.collections.test_delta_file_stamps import _STAMPED
-from packages.core.tests.unit.ddl.test_append_only_writes import _PROJECTIONS, _held, _store
+from packages.core.tests.unit.ddl.versioned_store_support import held, store_of
+
+#: a versioned table that opts in to delta files, its key naming its scope (as ``test_delta_file_stamps``' table)
+_STAMPED = TableSchema(
+    name="stamped_results",
+    primary_key=("office_key", "geo_id"),
+    columns=[
+        Column("office_key", STRING_TYPE),
+        Column("geo_id", STRING_TYPE),
+        Column("votes", INT_TYPE, nullable=True),
+    ],
+    row_epoch=row_versions("office_key"),
+    l1_eviction=TEST_L1_TABLE,
+    delta_files=True,
+)
+
+#: an LSF table: its key leads with the scope, then the run (as ``test_append_only_writes``' table)
+_PROJECTIONS = TableSchema(
+    name="ve_projections",
+    primary_key=("join_state_code", "run_id", "geo_id"),
+    columns=[
+        Column("join_state_code", STRING_TYPE),
+        Column("run_id", INT_TYPE),
+        Column("geo_id", STRING_TYPE),
+        Column("value", INT_TYPE),
+    ],
+    row_epoch=row_versions("join_state_code"),
+    l1_eviction=TEST_L1_TABLE,
+)
 
 
 @pytest.fixture
@@ -60,10 +87,10 @@ def test_a_stamped_marker_binds_the_write_version_after_its_prefix_and_an_unstam
 async def test_a_direct_store_stamps_each_run_marker_with_the_write_version(now: int) -> None:
     """Flips if a store on a direct connection drops the write's version a delete names, or stamps a marker of a
     delete that names none."""
-    conn = _held(MagicMock())
+    conn = held(MagicMock())
     conn.execute = AsyncMock(return_value="INSERT 0 1")
     conn.fetchrow = AsyncMock(return_value={"whole": None, "reach": None, "guard": "g", "noted": None})
-    store = _store(_PROJECTIONS)
+    store = store_of(_PROJECTIONS)
     async with CallerTransaction(conn):
         await store.delete_prefixes(
             "ve_projections", [{"join_state_code": "PA", "run_id": 7}], conn=conn, epoch=now + 3, source_version=41
@@ -101,10 +128,10 @@ def test_a_stamped_reset_marker_binds_the_write_version_after_its_epoch_and_an_u
 async def test_a_direct_store_stamps_a_reset_marker_with_the_write_version(now: int) -> None:
     """Flips if a store on a direct connection drops the write's version a reset (the one empty prefix) names, or
     stamps the reset marker of a reset that names none."""
-    conn = _held(MagicMock())
+    conn = held(MagicMock())
     conn.execute = AsyncMock(return_value="INSERT 0 1")
     conn.fetchrow = AsyncMock(return_value={"whole": None, "reach": None, "guard": "g", "noted": None})
-    store = _store(_PROJECTIONS)
+    store = store_of(_PROJECTIONS)
     async with CallerTransaction(conn):
         assert await store.delete_prefixes("ve_projections", [{}], conn=conn, epoch=now + 3, source_version=41) == 1
     async with CallerTransaction(conn):
