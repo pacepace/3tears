@@ -77,7 +77,8 @@ wrote and the copy has not applied, and a removal of it (a run's markers) left o
 a unit L3 no longer holds, so a load could name an older unit of its group as let go and the group hold neither. A unit
 it added that the copy lacks only names fewer drops (the decision is monotone). So :meth:`WriterDrops.ready` answers a
 scope that is **only withheld** (the label's ``withheld``: no write in progress has touched it, and not the copy's lag
-behind a commit: the copy holds it at its last committed epoch, every change it holds back of it a write's that never
+behind a commit: the copy holds it at its committed bound (``copy_follower._withheld_bounds``: its last committed
+epoch, lowered to each pending holder's own last commit of it), every change it holds back of it a write's that never
 committed it, ``CopyFollower._label``, which says so after any start, from the volume or a checkpoint) when the caller says its load **replaces** what the dead write left there (``replacing``) and hands
 those prefixes to :meth:`WriterDrops.name` as ``replaces``: the units under them are taken out of the held units, as
 for any replacing load, so the dead write's removals count for nothing. **The caller's duty**: its replaced prefixes
@@ -324,7 +325,7 @@ class WriterCopy:
     :ivar withheld: of ``held``, the scopes only withheld: a write that died part way (or a commit) withheld them and no
         write has touched them since (``EpochSnapshot.withheld``, carried by the label: ``PartialStamp.withheld``). A
         scope held by a write in progress, or by the copy's lag behind a commit, is never among them (the module's
-        "A scope a dead write withheld"): the label names one only when the copy holds it at its last committed epoch,
+        "A scope a dead write withheld"): the label names one only when the copy holds it at its committed bound,
         judged by the versions of the changes it holds back, whatever the copy started from (``CopyFollower._label``)
     """
 
@@ -707,9 +708,9 @@ class WriterDrops:
         # what the dead write left (``ready``'s ``replacing``: its removals count for nothing), or another write, after
         # which the copy is the truth. A unit the dead write added that the copy lacks only names fewer drops (the
         # decision is monotone), and a group holds its state, so no other state's decision moves. The label says a
-        # scope is only withheld only when the copy holds it at its last committed epoch (``CopyFollower._label``):
-        # either its last label kept it there with nothing of it waiting, or every change of it the copy still holds
-        # back is of a write version above that epoch, a write that never committed it, with every commit of it at or
+        # scope is only withheld only when the copy holds it at its committed bound (``CopyFollower._label``, by
+        # ``copy_follower._withheld_bounds``): either its last label kept it there with nothing of it waiting, or every
+        # change of it the copy still holds back is of a write version above that bound, a write that never committed it, with every commit of it at or
         # below heard (``CopyFollower._caught_withheld``; the owner's ruling of 2026-12-13: a row counts for a state
         # only once that state has committed at the row's own write). So it holds after a start from the volume, a
         # checkpoint or both (reports' dev, 2026-12-13 16:15Z: with the first rule alone both pods started from the
@@ -741,7 +742,7 @@ class WriterDrops:
         whenever any state was noted, without asking whether the wait could end, and it never did. A caller waits only
         on :attr:`NotedWhy.behind`, and treats :attr:`NotedWhy.held` as something no wait ends. An entry whose scopes
         are all only withheld is not here at all (:meth:`_prune` lets it go): the label says only withheld only when
-        the copy holds the scope at its last committed epoch, after any start (``CopyFollower._label``), so a dead
+        the copy holds the scope at its committed bound, after any start (``CopyFollower._label``), so a dead
         write's withhold never reads as a write in progress (reports' dev, 2026-12-13 16:15Z).
 
         :param copy: the writer's copy now

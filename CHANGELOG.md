@@ -11,12 +11,13 @@ packages (bumped in lock-step).
 **Fixed.** A `CopyFollower` started from the volume (alone or with a checkpoint) while a dead write left states
 withheld labelled every such state "held" for good, so its writer's drops neither rescued nor loaded them (reports'
 dev, 2026-12-13 16:15Z: both pods started from the volume, 36 withheld states, the forecast loader spun about 340 empty
-loads in ten minutes). At a settled stamp a withheld state's change whose write version is at most the state's
-committed bound is now applied, and only those above it are held back (`_finished_bounds` reuses
-`complete_copy.committed_bounds`, so another lane's commit never lets the withholding lane's dead file through, and
-never past the state's epoch in the record read before the pass read the log). The label calls a state only withheld,
-at its committed epoch, when the last label kept it there or when every change of it still held back is of a version
-above that epoch and nothing else of it is held (`_caught_withheld`), whatever the start: what `WriterDrops._prune`
+loads in ten minutes). One rule, `copy_follower._withheld_bounds`, now judges a withheld state: its bound is
+`complete_copy.committed_bounds` (the state's committed epoch lowered to each pending holder's own last commit of it),
+given only when the record read before the pass read the log had the state at the same epoch. A change whose write
+version is at most the bound is applied, and only those above it are held back, so a lane's commit that moves the
+state's epoch past a dead write's version never lets that write's file through. The label calls a state only
+withheld, at its bound, when the last label kept it there or when every change of it still held back is of a version
+above the bound and nothing else of it is held (`_caught_withheld`), whatever the start: what `WriterDrops._prune`
 and `ready` rely on. A change naming no write version is held back as before. The copy reads the writer's record once
 at a start (`ScopeEpochs.snapshot`: the pending index and the scopes moved, never a table); nothing from L3.
 

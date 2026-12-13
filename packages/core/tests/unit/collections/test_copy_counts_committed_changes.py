@@ -246,7 +246,9 @@ def _saved(volume: Path, version: int, name: str, rows: Any) -> str:
     return write_delta_file(volume, delta, versioned_write_id(version, name))
 
 
-def _commit(volume: Path, log: _Log, lock: _Scopes, states: Sequence[str], run: int, votes: int, rows: int = _ROWS):
+def _commit(
+    volume: Path, log: _Log, lock: _Scopes, states: Sequence[str], run: int, votes: int, rows: int = _ROWS
+) -> None:
     """a write that commits ``states``: its file under its version, its record, the record's commit. Blocking."""
     version = lock.begin()
     file = _saved(volume, version, f"r{run}v{version}", _runs(states, run, votes, rows))
@@ -514,12 +516,15 @@ async def test_a_commit_landing_between_the_generation_and_the_stamp_is_never_ta
 
 async def test_another_lanes_commit_never_lets_the_withholding_lanes_dead_change_through(_volume: Path) -> None:
     """Flips if, with lanes, a dead write's change of IL is applied because another lane later committed IL past its
-    version, or IL is then called only withheld: the withholding lane's own last commit of IL bounds what counts
-    (``complete_copy.committed_bounds``), so the other lane's commit waits too (stale, never wrong), as it does under a
-    write in progress."""
+    version, or IL is then not called only withheld at the withholding lane's own last commit of it: that commit bounds
+    what counts (``complete_copy.committed_bounds``, the copy's ``_withheld_bounds``), so the other lane's commit above
+    it waits too (late, never wrong), as it does under a write in progress, and the copy holds IL exactly at the
+    bound."""
     log, lock = _Log(), _Scopes()
+    lsf_last = 0
 
     def night() -> None:
+        nonlocal lsf_last
         _commit(_volume, log, lock, ["VA"], 1, 10)
         _commit(_volume, log, lock, ["IL"], 1, 20)
         lsf_last = lock.epochs["state:IL"]
@@ -539,9 +544,52 @@ async def test_another_lanes_commit_never_lets_the_withholding_lanes_dead_change
         for attempt in range(2):
             await replica.follower.catch_up()
             stamp = replica.follower.stamp
-            assert _DEAD not in replica.votes("IL"), f"pass {attempt + 1} applied the dead write's rows"
+            assert replica.votes("IL") == [20] * _ROWS, f"pass {attempt + 1} applied a change above IL's bound"
             assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held
-            assert "state:IL" not in stamp.withheld, f"pass {attempt + 1} called IL only withheld"
+            if attempt:
+                assert "state:IL" in stamp.withheld, f"pass {attempt + 1} kept IL held, not only withheld"
+                assert stamp.epoch("state:IL") == lsf_last
+    finally:
+        await replica.close()
+
+
+async def test_a_lanes_commit_not_touching_a_dead_writes_state_never_lets_its_change_through(_volume: Path) -> None:
+    """Flips if a dead write's change of IL is applied, or IL is not called only withheld at the lane's last commit of
+    it, once a later commit on the same lane that does not touch IL takes IL's epoch past the dead write's version:
+    that commit never committed IL at the dead write, so the bound (``_withheld_bounds``) stays at the lane's own last
+    commit of IL and below the dead write (the study "The exact rule with two lanes", 2026-12-13)."""
+    log, lock = _Log(), _Scopes()
+    lsf_last = dead = 0
+
+    def night() -> None:
+        nonlocal lsf_last, dead
+        _commit(_volume, log, lock, ["VA"], 1, 10)
+        _commit(_volume, log, lock, ["IL"], 1, 20)
+        lsf_last = lock.epochs["state:IL"]
+        _full(_volume, log, {"VA": 10, "IL": 20})
+        dead = lock.issued + 1
+        _dies(_volume, log, lock, ["IL"], 2)
+        # the lane's next write commits VA only; the record's IL epoch passes the dead write's version anyway
+        _commit(_volume, log, lock, ["VA"], 3, 30)
+        lock.epochs["state:IL"] = lock.epochs["state:VA"]
+        lock.holders = {"*lane:lsf|state:IL": -dead}
+        lock.lane_epochs = {"*lane:lsf|state:IL": lsf_last, "*lane:lsf|state:VA": lock.epochs["state:VA"]}
+        lock.lanes = frozenset({"lsf"})
+
+    await asyncio.to_thread(night)
+    assert lock.epochs["state:IL"] > dead > lsf_last
+    replica = _Replica(_volume, log, lock, fulls=True, checkpoints=None, owner="b")
+    await replica.start()
+    try:
+        for attempt in range(2):
+            await replica.follower.catch_up()
+            stamp = replica.follower.stamp
+            assert replica.votes("IL") == [20] * _ROWS, f"pass {attempt + 1} applied the dead write's rows"
+            assert sorted(replica.votes("VA")) == [10] * _ROWS + [30] * _ROWS, "the lane's commit of VA waits"
+            assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held
+            if attempt:
+                assert "state:IL" in stamp.withheld, f"pass {attempt + 1} kept IL held, not only withheld"
+                assert stamp.epoch("state:IL") == lsf_last
     finally:
         await replica.close()
 
