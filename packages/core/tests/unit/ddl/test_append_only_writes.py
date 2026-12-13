@@ -18,7 +18,6 @@ import pytest
 from sqlalchemy import MetaData
 
 from threetears.core.backends.schema_sql import build_bulk_insert_sql, build_insert_sql
-from threetears.core.backends.sql import SqlL3Backend
 from threetears.core.collections.caller_transaction import CallerTransaction
 from threetears.core.collections.run_markers import RUN_MARKERS_SCHEMA
 from threetears.core.collections.schema_backed import (
@@ -41,6 +40,8 @@ from threetears.core.ddl.row_epoch import (
 from threetears.core.ddl.run_markers import RUN_MARKERS_TABLE, run_marker_insert_sql
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
+from packages.core.tests.unit.ddl.versioned_store_support import held, store_of
+
 
 @pytest.fixture
 def now() -> int:
@@ -53,22 +54,6 @@ def now() -> int:
     :rtype: int
     """
     return wall_clock_ms() << 15
-
-
-def _held(conn: MagicMock) -> MagicMock:
-    """``conn``, with a transaction a CallerTransaction opens on it: a versioned table's write joins one, which touches
-    the scopes its rows name before its COMMIT (refused on a connection none holds).
-
-    :param conn: the mock connection
-    :ptype conn: MagicMock
-    :return: it
-    :rtype: MagicMock
-    """
-    opened = MagicMock()
-    opened.__aenter__ = AsyncMock(return_value=None)
-    opened.__aexit__ = AsyncMock(return_value=False)
-    conn.transaction = MagicMock(return_value=opened)
-    return conn
 
 
 def _touches(conn: MagicMock) -> list[tuple[Any, ...]]:
@@ -130,13 +115,6 @@ _ROW = {
     "date_updated": None,
     EPOCH_COLUMN: 5 << 31,
 }
-
-
-def _store(*schemas: TableSchema, pool: Any = None) -> SqlL3Backend:
-    store = SqlL3Backend(pool or MagicMock())
-    for schema in schemas:
-        store.register_schema(schema.name, schema)
-    return store
 
 
 # -- the DDL: the gone flag, and required columns required of a live version ------------------------------------------
@@ -212,7 +190,7 @@ def test_a_stamped_tables_write_stays_an_upsert_of_one_row_a_key_setting_its_epo
 
 
 def test_an_arrow_plan_of_a_versioned_table_appends_its_versions_and_its_gone_markers() -> None:
-    store = _store(_CANDIDATES)
+    store = store_of(_CANDIDATES)
     conn = MagicMock(write_arrow=True)
     markers = store.arrow_write_plan(
         "ve_results",
@@ -239,8 +217,8 @@ def test_an_arrow_plan_of_a_versioned_table_appends_its_versions_and_its_gone_ma
 
 
 async def test_an_arrow_append_goes_through_the_door_as_an_append(now: int) -> None:
-    store = _store(_CANDIDATES)
-    conn = _held(MagicMock(write_arrow=True))
+    store = store_of(_CANDIDATES)
+    conn = held(MagicMock(write_arrow=True))
     conn.write_arrow_rows = AsyncMock(return_value=1)
     conn.execute = AsyncMock(return_value="INSERT 0 1")
     rows = pa.table(
@@ -267,7 +245,7 @@ async def test_an_arrow_append_goes_through_the_door_as_an_append(now: int) -> N
 async def test_a_versioned_table_is_never_deleted_from() -> None:
     pool = MagicMock()
     pool.execute = AsyncMock()
-    store = _store(_CANDIDATES, pool=pool)
+    store = store_of(_CANDIDATES, pool=pool)
     with pytest.raises(AppendOnlyWriteError):
         await store.delete_many("ve_results", [("sn_NC1", "a")], max_rows=10)
     with pytest.raises(AppendOnlyWriteError):
@@ -278,9 +256,9 @@ async def test_a_versioned_table_is_never_deleted_from() -> None:
 
 
 async def test_a_gone_marker_is_an_insert_of_the_key_the_scope_and_a_newer_epoch(now: int) -> None:
-    conn = _held(MagicMock())
+    conn = held(MagicMock())
     conn.execute = AsyncMock(return_value="INSERT 0 2")
-    store = _store(_CANDIDATES)
+    store = store_of(_CANDIDATES)
     async with CallerTransaction(conn):
         appended = await store.mark_gone(
             "ve_results", [("sn_NC1", "a"), ("sn_NC1", "b")], epoch=now + 9, scope="NC", max_rows=10, conn=conn
@@ -309,10 +287,10 @@ def test_a_run_marker_casts_its_prefix_to_text_by_the_database() -> None:
 
 
 async def test_a_whole_run_of_a_versioned_table_deleted_is_one_run_marker_a_prefix(now: int) -> None:
-    conn = _held(MagicMock())
+    conn = held(MagicMock())
     conn.execute = AsyncMock(return_value="INSERT 0 1")
     conn.fetchrow = AsyncMock(return_value={"whole": None, "reach": None, "guard": "g", "noted": None})
-    store = _store(_PROJECTIONS)
+    store = store_of(_PROJECTIONS)
     async with CallerTransaction(conn):
         marked = await store.delete_prefixes(
             "ve_projections",
@@ -340,11 +318,11 @@ async def test_a_whole_run_of_a_versioned_table_deleted_is_one_run_marker_a_pref
 
 async def test_a_run_delete_of_a_versioned_table_names_its_epoch_and_its_scope() -> None:
     conn = MagicMock()
-    store = _store(_PROJECTIONS, _RUNS)
+    store = store_of(_PROJECTIONS, _RUNS)
     with pytest.raises(UnstampedWriteError, match="name it"):
         await store.delete_prefixes("ve_projections", [{"join_state_code": "PA"}], conn=conn)
     with pytest.raises(ValueError, match="does not name it"):
         # a run of a table whose key does not lead with its scope: a marker could not be found by it
-        await _store(_CANDIDATES).delete_prefixes("ve_results", [{"office_key": "sn_NC1"}], conn=conn, epoch=1)
+        await store_of(_CANDIDATES).delete_prefixes("ve_results", [{"office_key": "sn_NC1"}], conn=conn, epoch=1)
     with pytest.raises(ValueError, match="is not one"):
         await store.delete_prefixes("runs", [{"run_id": "r1"}], conn=conn, epoch=1)
