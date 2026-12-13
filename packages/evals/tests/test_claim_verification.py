@@ -25,6 +25,7 @@ amends it.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import re
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from typing import Any, cast
 import pytest
 
 from threetears.evals.kernel import RoleUsageLedger
+from threetears.evals.kernel.capped_completion import PROMPT_FRAMING_TOKENS, prompt_token_bound
 from threetears.evals.kernel.claims.extraction import ClaimExtractor, ExtractedClaim
 from threetears.evals.kernel.claims import verification as verification_module
 from threetears.evals.kernel.claims.failures import ClaimGradingFailed
@@ -989,6 +991,182 @@ async def test_the_price_ceiling_bounds_the_precedence_block_every_truth_call_ma
     assert added is not None and before is not None
     # Each of the two batches may be asked three times, each time carrying the block.
     assert added - before >= 2 * 3 * len(block.encode()) * 1e-6
+
+
+# --- the evidence bound: what a priced verify call holds against what the call is shown ------------------------------
+
+
+# parity-with: threetears.evals.schema.completion.BoundCompletionClient
+@dataclass
+class _FakePriceRecorder(_FakeScriptedClient):
+    """Answers each truth batch with every claim it asks, uncited, and records every prompt it is asked to price."""
+
+    priced: list[dict[str, Any]] = field(default_factory=list)
+
+    def price_ceiling(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> float:
+        self.priced.append({"system": system, "user": user, "response_format": response_format})
+        return 0.0
+
+    async def generate(self, *, system: str, user: str, response_format: dict[str, Any] | None = None) -> _Reply:
+        self.calls.append({"system": system, "user": user, "response_format": response_format})
+        asked = sorted({int(found) for found in re.findall(r"^Claim (\d+),", user, flags=re.MULTILINE)})
+        return _batch(*(_answer(claim) for claim in asked))
+
+
+def _evidence_of(user: str) -> str:
+    """The evidence a verify prompt carries: what stands between its evidence and claims headings."""
+    return user[user.index("# Evidence\n\n") + len("# Evidence\n\n") : user.index("\n\n# Claims\n\n")]
+
+
+def _tokens(text: str) -> int:
+    """The tokens a prompt's bound counts for ``text``: its bytes as written or after NFKC, whichever is more."""
+    return prompt_token_bound("", text, None) - PROMPT_FRAMING_TOKENS
+
+
+async def _shown_and_priced(
+    documents: tuple[EvidenceDocument, ...], pages: PageBudget, said: str = "A plain sentence."
+) -> tuple[str, str]:
+    """The evidence a truth batch is shown over ``documents``, and the evidence its ceiling priced, for one claim
+    stating ``said``."""
+    segments = (Segment(text=said),)
+    claim = _claim(segments, 0, said, said)
+    client = _FakePriceRecorder([])
+    verifier = _verifier(client, pages=pages)
+    verifier.price_ceiling(segments, key=None, documents=documents)
+    await verifier.verify((claim,), key=None, documents=documents, ledger=RoleUsageLedger(role="judge"))
+    shown = next(call["user"] for call in client.calls if _schema(call) == "claim_truth")
+    priced = next(call["user"] for call in client.priced if _schema(call) == "claim_truth")
+    return _evidence_of(shown), _evidence_of(priced)
+
+
+def _case_document(at: int, text: str) -> EvidenceDocument:
+    return EvidenceDocument(id=f"doc-{at}", provenance="case", title=f"Document {at}", text=text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\U0001d538\U0001d538. " * 120,
+        "\U0001f600 \U0001f600! \U0001f600? " * 80,
+        "ﷺ. " * 200,
+        "㎓㎡⑴ " * 150,
+    ],
+    ids=["4-byte letters", "4-byte emoji", "a character NFKC writes as 18", "compatibility units"],
+)
+async def test_a_truth_batch_is_never_shown_more_than_its_ceiling_priced_however_wide_its_characters(
+    text: str,
+) -> None:
+    """Wide characters at the bound's edge: every character the budget reads is shown, each at its full width, as
+    written or after NFKC; the bound counts the documents' own widths, and the call never holds less than it is shown.
+    """
+    documents = (_case_document(1, text), _case_document(2, text[: len(text) // 2]))
+    pages = PageBudget(per_document_chars=len(text), total_chars=2 * len(text), window_chars=len(text) // 4)
+
+    shown, priced = await _shown_and_priced(documents, pages)
+
+    assert _tokens(shown) <= _tokens(priced)
+    # At the edge: the whole documents are shown, each character at its width, so the bound is above what is shown by
+    # no more than its allowance for ids: each line's id at the widest an id can be, two more lines a tile, and a
+    # heading a tile.
+    tiles = sum(-(-len(document.text) // pages.window_chars) for document in documents)
+    assert _tokens(priced) - _tokens(shown) <= 26 * (shown.count("\n") + 2 * tiles) + 120 * tiles
+
+
+async def test_a_character_nfkc_widens_is_priced_at_its_width_not_four_bytes() -> None:
+    """A bound of four bytes a character read would price ﷺ, which NFKC writes as eighteen characters, below what the
+    call's own token bound counts once it is shown; the documents' own widths do not."""
+    text = "ﷺ. " * 300
+    pages = PageBudget(per_document_chars=len(text), total_chars=len(text), window_chars=len(text) // 3)
+
+    shown, priced = await _shown_and_priced((_case_document(1, text),), pages)
+
+    assert _tokens(shown) > 4 * len(text), "four bytes a character would fall short of what is shown"
+    assert _tokens(shown) <= _tokens(priced)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "a\n",
+        "I.\n",
+        "。x",
+        "Mrs. Lee. ",
+        "J.R.R. T. ",
+        "Wow! “no”. ",
+        "x.) ",
+    ],
+    ids=["one-letter rows", "one-word sentences", "wide terminals", "abbreviations", "initials", "quotes", "brackets"],
+)
+@pytest.mark.parametrize("window", [5, 7, 11])
+async def test_a_truth_batch_of_the_shortest_sentences_cut_at_every_tile_edge_stays_within_its_ceiling(
+    unit: str, window: int
+) -> None:
+    """Very short sentences, read in part, their tiles cut mid-sentence and mid-abbreviation: the lines the call shows
+    never pass the lines the bound allows."""
+    text = unit * (600 // len(unit))
+    documents = tuple(_case_document(at, text[at:]) for at in range(3))
+    pages = PageBudget(per_document_chars=10 * window, total_chars=24 * window, window_chars=window)
+
+    shown, priced = await _shown_and_priced(documents, pages)
+
+    assert _tokens(shown) <= _tokens(priced)
+
+
+async def test_the_densest_selection_the_budget_allows_stays_within_the_ceiling() -> None:
+    """Every selection a claim can steer the budget to, the densest included: three documents whose tiles each hold
+    one anchor word, some of short sentences and some of one long one, read two tiles a document and four in all. A
+    claim naming each set of up to four anchors steers the selection to those tiles, and no set's evidence passes the
+    ceiling, which is priced before any claim is known."""
+    window = 60
+    dense = "Ox. " * 12
+    sparse = "And on it went " * 3 + "x. "
+    anchors: dict[str, tuple[int, int]] = {}
+    texts: list[str] = []
+    for document in range(3):
+        tiles = []
+        for tile in range(4):
+            word = f"anchor{document}{tile}"
+            anchors[word] = (document, tile)
+            body = dense if (document + tile) % 2 == 0 else sparse
+            tiles.append((word + " " + body)[:window].ljust(window, "."))
+        texts.append("".join(tiles))
+    documents = tuple(_case_document(at, text) for at, text in enumerate(texts))
+    pages = PageBudget(per_document_chars=2 * window, total_chars=4 * window, window_chars=window)
+    _, priced = await _shown_and_priced(documents, pages)
+
+    worst = 0
+    for count in range(1, 5):
+        for chosen in itertools.combinations(sorted(anchors), count):
+            shown, again = await _shown_and_priced(documents, pages, said="Claimed " + " ".join(chosen) + ".")
+            assert again == priced, "the evidence bound reads no claim"
+            assert _tokens(shown) <= _tokens(priced), chosen
+            worst = max(worst, _tokens(shown))
+    dense_tiles = sorted(word for word, (document, tile) in anchors.items() if (document + tile) % 2 == 0)
+    assert len(dense_tiles) == 6
+    assert _tokens(priced) < 2 * worst, "the bound stays within twice the densest evidence"
+
+
+_SLICED = [
+    "Mrs. Lee met Dr. Ng. They spoke. Then J.R.R. Tolkien left! he said. Done?",
+    "a\nb\n\nc。d。。e. f.) g. ",
+    "St. Louis, U.S. capital? No. Vol. 2 of No. 5. (Dr.) John. Wow! (Fine.)",
+    "“Hi.” she said. “Bye!” Ok. x.y.z. A. B. C.",
+]
+
+
+@pytest.mark.parametrize("text", _SLICED, ids=["names", "rows and wide", "abbreviations", "quotes and initials"])
+def test_a_slice_shows_at_most_two_sentences_more_than_the_texts_sentences_it_overlaps(text: str) -> None:
+    """The fact the lines' bound rests on, tried on every slice of texts built to cut abbreviations, initials, wide
+    terminals, quotes and rows: a slice's sentences are the text's sentences it overlaps and at most two more."""
+    whole = [(sentence.start, sentence.end) for sentence in number_sentences({"t": text}).values() if sentence.index]
+    most = 0
+    for start in range(len(text)):
+        for end in range(start + 1, len(text) + 1):
+            shown = sum(1 for sentence in number_sentences({"t": text[start:end]}).values() if sentence.index)
+            overlapped = sum(1 for first, last in whole if first < end and last > start)
+            assert shown <= overlapped + 2, (start, end, text[start:end])
+            most = max(most, shown - overlapped)
+    assert most >= 1, "a cut does read a break the whole text would not"
 
 
 _S_SUPPORT = ClaimCitation(ref="S1", stance="supports")
