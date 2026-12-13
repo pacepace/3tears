@@ -116,6 +116,7 @@ from threetears.evals.schema.models import (
     AsyncDelivery,
     AsyncExternalSpend,
     BudgetStop,
+    HoldRefusal,
     CalibrationRating,
     CaseSetRef,
     ClaimJudgeCounts,
@@ -514,20 +515,24 @@ _SUBJECT_NOT: Final[Mapping[str, str]] = {
 _COMPLETENESS: Final[Mapping[str, Any]] = dict.fromkeys(
     ("expected_cells", "produced_cells", "persisted_cells", "infra_excluded_cells", "counted_from"), _AS_STORED
 )
-_BUDGET_STOP: Final[Mapping[str, Any]] = dict.fromkeys(
-    (
-        "currency",
-        "ceiling",
-        "landed_at_stop",
-        "landed_final",
-        "cells_in_flight",
-        "cells_not_started",
-        "cells_not_judged",
-        "unpriced_results",
-        "refusal",
+#: The first hold the cost cap refused, as a stop record keeps it (``BudgetStop.refusal``), by its named fields.
+_HOLD_REFUSAL: Final[Mapping[str, Any]] = dict.fromkeys(("phase", "criterion", "cause", "hold", "left"), _AS_STORED)
+_BUDGET_STOP: Final[Mapping[str, Any]] = {
+    **dict.fromkeys(
+        (
+            "currency",
+            "ceiling",
+            "landed_at_stop",
+            "landed_final",
+            "cells_in_flight",
+            "cells_not_started",
+            "cells_not_judged",
+            "unpriced_results",
+        ),
+        _AS_STORED,
     ),
-    _AS_STORED,
-)
+    "refusal": _HOLD_REFUSAL,
+}
 
 #: A host's statement of what a run's measures counted, for a run that recorded none.
 _ATTESTATION: Final[Mapping[str, Any]] = dict.fromkeys(("attested_at", "attested_by", "definitions"), _AS_STORED)
@@ -867,6 +872,7 @@ _census(CaseSetRef, _RUN["case_set"])
 _census(ContextComponents, _RUN["context_components"])
 _census(RunCompleteness, _COMPLETENESS)
 _census(BudgetStop, _BUDGET_STOP)
+_census(HoldRefusal, _HOLD_REFUSAL)
 _census(JobLoss, _RUN["lost"], _LOSS_NOT)
 _census(CalibrationRating, _RATING, _RATING_NOT)
 _census(EvalInsight, _INSIGHT, _INSIGHT_NOT)
