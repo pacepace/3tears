@@ -26,6 +26,7 @@ type stats struct {
 	killedMidAppend, killedAfterReply, staleRefused  atomic.Int64
 	unknownCommitted, unknownNotCommitted            atomic.Int64
 	checkerSkips, finalEntries                       atomic.Int64
+	probesChecked, probeRefusals                     atomic.Int64
 }
 
 type rig struct {
@@ -53,6 +54,7 @@ type rig struct {
 	checkerStop atomic.Bool
 	checkerDone chan struct{}
 	stats       stats
+	probeRound  int
 	start       time.Time
 	events      map[string]int
 }
@@ -153,7 +155,8 @@ func (r *rig) runAll(rounds, nWriters, nLogs int, src string) bool {
 		r.fail("%v", err)
 		return false
 	}
-	if r.copies, err = newCopies(r.dir, 3); err != nil {
+	var token string
+	if r.copies, token, err = newCopies(r.dir, 3); err != nil {
 		r.fail("%v", err)
 		return false
 	}
@@ -161,7 +164,7 @@ func (r *rig) runAll(rounds, nWriters, nLogs int, src string) bool {
 	for i, c := range r.copies {
 		urls[i] = c.httpURL
 	}
-	r.cl = newClient(urls)
+	r.cl = newClient(urls, token)
 	for k := range nLogs {
 		r.logs = append(r.logs, newLogState(fmt.Sprintf("rig_log_%d", k)))
 	}
@@ -218,6 +221,17 @@ func (r *rig) runAll(rounds, nWriters, nLogs int, src string) bool {
 	if r.failed() {
 		return false
 	}
+	// Once per run, outside the seeded schedule so a seed still replays the
+	// same rounds: a damaged copy that etcd's own start check lets in.
+	before := make([]uint64, len(r.logs))
+	for k, ls := range r.logs {
+		before[k], _ = ls.snapshot()
+	}
+	what := r.damagedRestart(src)
+	if r.failed() || !r.waitProgress(before) {
+		return false
+	}
+	r.logf("damaged restart: %s", what)
 	return r.finish()
 }
 
@@ -284,9 +298,10 @@ func (r *rig) finish() bool {
 		return false
 	}
 	r.logf("full restart: kill -9 all three, start all three")
-	r.killAll()
-	if !r.startAllCopies() {
+	if what := r.probedRestart(0); r.failed() {
 		return false
+	} else {
+		r.logf("full restart: %s", what)
 	}
 	r.logf("final check: every log read whole from each copy")
 	if err := r.finalCheck(r.ctx); err != nil {
@@ -310,6 +325,8 @@ func (r *rig) report(rounds int) {
 		s.unknownCommitted.Load(), s.unknownNotCommitted.Load())
 	fmt.Printf("rig: stale passes refused %d; entries checked after the full restart %d (x3 copies); checker reads skipped on a down copy %d\n",
 		s.staleRefused.Load(), s.finalEntries.Load(), s.checkerSkips.Load())
+	fmt.Printf("rig: full restarts probed %d copies: no append accepted before a copy's peer comparison (%d refused while it waited)\n",
+		s.probesChecked.Load(), s.probeRefusals.Load())
 	r.failMu.Lock()
 	defer r.failMu.Unlock()
 	for _, f := range r.failures {

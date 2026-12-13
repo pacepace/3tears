@@ -9,15 +9,21 @@ talks to etcd in-process. Only the peer port (between copies) and this service's
 
 ## API (HTTP and JSON)
 
+Every `/v1` call needs the caller token and every `/admin` door the operator token, as `Authorization: Bearer
+<token>`; anything else answers 401. Each token is given by reference, `-caller-token-ref` and
+`-operator-token-ref`, as `env://NAME` or `file:///path`: never on the command line, never logged. The two must
+differ and be at least 32 characters. The comparison is constant-time. `/healthz`, `/readyz` and `/metrics` need no
+token.
+
 | Call | Body | Answers |
 |---|---|---|
 | `POST /v1/claim` | `log`, `writer_id`, `ttl_seconds` (2-60) | 200 `claimed` with `token` and `head`; 409 `writer_held` |
 | `POST /v1/renew` | `log`, `token` | 200 `renewed`; 409 `not_writer` |
 | `POST /v1/release` | `log`, `token` | 200 `released`; 409 `not_writer` |
 | `POST /v1/append` | `log`, `expect_head`, `token`, `request_id`, `tables`, `file`, `sha256`, `ranges` | 200 `committed` with `number` and `revision`; 409 `head_moved` or `not_writer` with `head` |
-| `POST /v1/read` | `log`, `after`, `limit` (max 1000), `wait_seconds` (max 60) | 200 with `entries` in order and `head` |
+| `POST /v1/read` | `log`, `after`, `limit` (max 1000), `wait_seconds` (max 60) | 200 with the first `entries` after `after`, in order, `head` and `pruned_through` |
 | `GET /healthz` | | 200 while the process runs |
-| `GET /readyz` | | 200 when this copy has a leader and can answer a linearizable read |
+| `GET /readyz` | | 200 when this copy serves (below), has a leader, can answer a linearizable read and no restore waits for its floors; otherwise 503 and why |
 | `GET /metrics` | | Prometheus text: `numbers_*` and etcd's own metrics |
 
 - **One transaction per append.** The head must still equal `expect_head`, and the writer key's create revision
@@ -27,7 +33,39 @@ talks to etcd in-process. Only the peer port (between copies) and this service's
 - **An append is safe to repeat.** If entry N+1 already holds the same `request_id` and token, a repeat answers
   `committed` again. A 503 `unknown` means the caller must repeat the same request or read the entry back. It
   must never assume the append failed.
-- **Keys.** `/n/<log>/head`, `/n/<log>/writer` and `/n/<log>/log/<N, 20 digits>`.
+- **A read steps over gaps.** A floor or a prune leaves numbers with no entry; a read returns the next entries
+  there are, each with its number. `pruned_through` says how far a log was pruned: a reader behind it catches up
+  from the files.
+- **A copy serves only after one clean peer comparison.** After it starts, a copy answers every `/v1` call with 503
+  `not_ready` until it has compared its store hash with at least one peer's, at its own revision, and found them
+  equal (the same peer call and rule as etcd's initial check: `etcdserver.HashByRev` against the peer's
+  `/members/hashkv`). etcd's own initial check compares nothing when no peer answers it, which is what happens when
+  all three copies start at once. If a peer differs, the copy keeps refusing, `/readyz` names the peer, and the copy
+  raises etcd's CORRUPT alarm as etcd's own periodic check would (naming the copy in the minority when that is
+  clear). A CORRUPT alarm closes every copy: no reads, no appends, until the damaged copy is replaced. Late, not
+  wrong. `numbers_serving` is 1 while a copy serves.
+- **Keys.** `/n/<log>/head`, `/n/<log>/writer`, `/n/<log>/pruned` and `/n/<log>/log/<N, 20 digits>`; after a restore,
+  `/numbers/floor_needed` and `/numbers/restores/<id>`.
+
+## Operator doors (operator token only)
+
+Each has a script under `scripts/numbers/` that runs dry unless given `--apply`; the steps are in
+`docs/runbook-number-service.md`.
+
+| Door | Body | Does | Script |
+|---|---|---|---|
+| `POST /admin/prune` | `log`, `through` | drops entries at or below `through` (never above the head) | `prune.sh` |
+| `POST /admin/set_floor` | `log`, `at_least` | raises the head to `at_least`; never lowers it | `set-floor.sh` |
+| `POST /admin/floor_done` | `{}` | lets appends in after a restore | `restore-floor.sh` |
+| `GET /admin/snapshot` | | streams a snapshot of the whole store | `snapshot.sh` |
+| `POST /admin/replace_member` | `name`, `peer_url` | removes the copy and adds it back under a new identity; safe to repeat | `replace-member.sh` |
+| `GET /admin/status` | | members, leader, alarms, whether this copy serves and why not | `alarms.sh` |
+| `POST /admin/clear_alarms` | `{}` | disarms every alarm, only once this copy compares equal with every peer | `alarms.sh --clear` |
+
+Two steps run offline against files, with the service binary: `numbers restore` (etcd's own restore, every revision
+bumped by at least 1,000,000,000 and marked compacted, leaving a marker so that appends answer `floor_not_set`
+cluster-wide until `restore-floor.sh` sets every log's floor) and `numbers snapshot-status` (`restore.sh`,
+`snapshot.sh`).
 
 ## What it refuses
 
@@ -42,7 +80,14 @@ talks to etcd in-process. Only the peer port (between copies) and this service's
   - quota over 8 GiB
   - turning off the periodic corruption check
   - a failed initial corruption check, meaning this copy's data differs from its peers
-    (`scripts/numbers/replace-member.sh`, to come with the operator doors)
+    (`scripts/numbers/replace-member.sh`)
+  - cluster state `existing` with an empty data directory and no replace in progress: a copy that lost its disk must
+    not rejoin under its old identity (`scripts/numbers/replace-member.sh`)
+  - a missing, unreadable or short caller or operator token, a token given as a value instead of a reference, or the
+    same token for both
+- **After a restore, appends until the floors are set.** The copies start and serve reads and the operator doors,
+  but every append answers `floor_not_set` and `/readyz` names `scripts/numbers/restore-floor.sh`. The process
+  cannot refuse to start here: the floor script needs it running.
 - **The test-only setting outside loopback.** `-TEST-ONLY-plain-loopback-peers` lets tests run plain peers. It is
   refused unless every peer address is on loopback.
 
@@ -62,11 +107,18 @@ talks to etcd in-process. Only the peer port (between copies) and this service's
 ```
 cd services/numbers
 go vet ./...
-go test ./...          # about 30 s; three copies on loopback inside the test process
-go test -race ./...    # about 45 s
+go test ./...          # about 90 s; three copies on loopback inside the test process
+go test -race ./...
 ```
 
-The Go version matches etcd 3.7.4's `go.mod` (`go 1.26.0`).
+The Go version matches etcd 3.7.4's `go.mod` (`go 1.26.0`). The tests that drive the operator scripts need bash,
+curl and jq.
+
+`TestDamagedDiskAlarmRefusalAndReplacementByScript` is the damaged-disk proof: one bit of one entry flipped in a
+running copy's store file, the CORRUPT alarm, every copy refusing reads and appends, the damaged copy refused at its
+next start, `replace-member.sh` and `alarms.sh --clear`, and every acknowledged number on every copy afterwards (run
+it with `-v` to see each step). `TestDamagedCopyThatEtcdLetsInIsCaughtByThePeerComparison` shows a damaged copy that
+etcd's initial check lets in, caught by the service's own comparison.
 
 ## The kill-everything rig
 
@@ -76,7 +128,7 @@ through the HTTP API while it breaks things at random. It is not a Go test: it r
 
 ```
 cd services/numbers
-go run ./rig                       # 20 rounds, about 3 to 4 minutes; prints its seed first
+go run ./rig                       # 20 rounds and the damaged restart, about 3 to 4 minutes; prints its seed first
 go run ./rig -seed 20261213        # replay a seed (the rig prints the full replay line)
 go run ./rig -rounds 300           # a soak
 ```
@@ -130,6 +182,8 @@ restart.
 | Claims see the past | a claim answers a head below a number already acknowledged |
 | No head moved under a pass | a writer holding a valid pass is told `head_moved` |
 | Copies stay up | a copy exits without the rig stopping it (for example a startup refusal or a fatal stop) |
+| No append before the peer comparison | in a full restart, a copy commits an append before the time it logged its clean peer comparison. Each copy gets a probe log and pass before the kill; from its start a prober appends to that copy alone until it commits |
+| A damaged copy never serves | in the damaged restart (below), the damaged copy commits an append, a copy's `/readyz` never names the CORRUPT alarm, or the replacement by script fails |
 | Progress | a log gains nothing for 60 s after a fault (late is allowed; stuck is not) |
 | After a full restart | the rig stops the writers, kill -9s all three copies and starts them; each copy's whole log must be byte-identical to the others', pass every check above from the start, hold every acknowledged commit, and keep unchanged every entry the checker read during the run |
 
@@ -141,8 +195,30 @@ run, so a replay repeats the schedule, not the exact interleaving.
 
 The copies run with the periodic corruption check every 15 s, so the stores' hashes are compared many times in a
 run. Seen with the rig: when all three copies start at once, each one's initial corruption check cannot reach its
-peers (they are in the same check), waits 7 s per peer, and passes. A full restart therefore takes about 15 s and
-does not compare the copies' data at start; the periodic check does that once they are up.
+peers (they are in the same check), waits 7 s per peer, and passes without comparing anything. A full restart
+therefore takes about 15 s. The service's own peer comparison closes that gap: no copy accepts an append until it
+has compared its data with a peer, and the rig checks it at every full restart.
+
+**The damaged restart, once per run** after the last round (outside the seeded schedule, so a seed still replays
+the same rounds): one copy is killed and falls behind while the writers carry on, the other two are killed, one bit
+of one stored entry is flipped on the first copy's disk, and it starts alone (etcd's start check finds no peer up),
+then the other two (their checks cannot compare with a copy behind them). etcd lets all three in. The service's own
+comparison then finds the difference and raises CORRUPT. The damaged copy must refuse every append a prober sends
+it, and every copy's `/readyz` must name the alarm. The rig then runs `scripts/numbers/replace-member.sh --apply`,
+starts the copy with `-cluster-state existing`, runs `scripts/numbers/alarms.sh --clear --apply`, and the writers
+go on; the scripts' output is in `scripts.log` in the rig's directory.
+
+The rig passes the copies a caller and an operator token, each written to a file it creates and given by
+reference.
+
+`rig/faults/no-peer-comparison.patch` removes the service's own peer comparison (the copy serves as soon as etcd is
+ready, as before). With it applied, the rig fails at the damaged restart: `rig/faults/no-peer-comparison.out.txt`.
+
+```
+git apply rig/faults/no-peer-comparison.patch
+go run ./rig -seed 9 -rounds 1
+git apply -R rig/faults/no-peer-comparison.patch
+```
 
 **The rig fails when the service is wrong.** `rig/faults/no-token-check.patch` removes the token check from the
 append transaction. With it applied, the rig fails at its first stale-writer round:

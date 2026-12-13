@@ -84,14 +84,17 @@ func (p *testPKI) leaf(t *testing.T, i int) (certFile, keyFile, caFile string) {
 func TestStartupRefusals(t *testing.T) {
 	pki := newPKI(t)
 	cert, key, ca := pki.leaf(t, 0)
+	callerRef, operatorRef := tokenRefs(t)
 	good := func() Config {
 		return Config{
 			Name: "c0", DataDir: t.TempDir(),
 			PeerListenURL: "https://127.0.0.1:1", PeerAdvertise: "https://127.0.0.1:1",
 			InitialCluster: "c0=https://127.0.0.1:1",
 			PeerCertFile:   cert, PeerKeyFile: key, PeerCAFile: ca, LogOutput: io.Discard,
+			CallerTokenRef: callerRef, OperatorTokenRef: operatorRef,
 		}
 	}
+	t.Setenv("NUMBERS_TEST_SHORT_TOKEN", "short")
 	cases := []struct {
 		name  string
 		edit  func(*Config)
@@ -112,6 +115,13 @@ func TestStartupRefusals(t *testing.T) {
 		{"quota over 8 GiB", func(c *Config) { c.QuotaBytes = 8<<30 + 1 }, "set the quota to 8 GiB or less"},
 		{"corruption check off", func(c *Config) { c.CorruptCheckEvery = -1 }, "cannot be turned off"},
 		{"bad cluster state", func(c *Config) { c.ClusterState = "maybe" }, "set one of them"},
+		{"existing cluster, empty data dir", func(c *Config) { c.ClusterState = "existing" }, "scripts/numbers/replace-member.sh"},
+		{"no caller token", func(c *Config) { c.CallerTokenRef = "" }, "never put the token itself on the command line"},
+		{"token value instead of a reference", func(c *Config) { c.OperatorTokenRef = operatorToken }, "never put the token itself on the command line"},
+		{"unreadable token file", func(c *Config) { c.CallerTokenRef = "file:///nonexistent/caller" }, "mount the token file"},
+		{"short token", func(c *Config) { c.CallerTokenRef = "env://NUMBERS_TEST_SHORT_TOKEN" }, "openssl rand -hex 32"},
+		{"unset env token", func(c *Config) { c.CallerTokenRef = "env://NUMBERS_TEST_UNSET_TOKEN" }, "openssl rand -hex 32"},
+		{"same token twice", func(c *Config) { c.OperatorTokenRef = callerRef }, "give each its own token"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -124,6 +134,9 @@ func TestStartupRefusals(t *testing.T) {
 			}
 			if !IsRefusal(err) || !strings.Contains(err.Error(), "Fix: ") || !strings.Contains(err.Error(), tc.fixIs) {
 				t.Fatalf("refusal %q does not name the fix %q", err, tc.fixIs)
+			}
+			if strings.Contains(err.Error(), callerToken) || strings.Contains(err.Error(), operatorToken) {
+				t.Fatalf("refusal shows a token: %q", err)
 			}
 		})
 	}
@@ -261,10 +274,21 @@ func TestRemovedMemberStopsItsProcess(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("removed member kept running")
 	}
-	// The other two still form a cluster.
-	tok := c.claim(0, "after", "w", 10)
-	if code, _ := c.append(1, "after", 0, tok, "r1"); code != 200 {
-		t.Fatal("append after removal")
+	// The other two still form a cluster. Right after the removal a call may
+	// answer 503 unknown while they settle a leader (the caller repeats), so
+	// each try uses a log of its own until one claim and append commit.
+	for try, deadline := 0, time.Now().Add(30*time.Second); ; try++ {
+		log := fmt.Sprintf("after%d", try)
+		code, out := c.call(0, "/v1/claim", map[string]any{"log": log, "writer_id": "w", "ttl_seconds": 10})
+		if code == 200 {
+			if code, _ = c.append(1, log, 0, int64(out["token"].(float64)), "r1"); code == 200 {
+				break
+			}
+		}
+		if code != 503 || time.Now().After(deadline) {
+			t.Fatalf("the two remaining copies do not serve: %d %v", code, out)
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
 }
 
@@ -360,6 +384,7 @@ func TestHealthReadyAndMetrics(t *testing.T) {
 		`numbers_alarm{type="CORRUPT"} 0`,
 		`numbers_alarm{type="NOSPACE"} 0`,
 		"numbers_log_lines_dropped_total",
+		"numbers_serving 1",
 		// etcd's own metrics come out on the same port.
 		"etcd_disk_wal_fsync_duration_seconds",
 		"etcd_server_has_leader",

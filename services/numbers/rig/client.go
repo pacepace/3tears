@@ -84,17 +84,18 @@ const (
 var errNoAnswer = errors.New("no definite answer")
 
 type client struct {
-	hc   *http.Client
-	urls []string
+	hc    *http.Client
+	urls  []string
+	token string // the caller token, sent on every call
 }
 
-func newClient(urls []string) *client {
+func newClient(urls []string, token string) *client {
 	tr := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext,
 		MaxIdleConnsPerHost: 32,
 		IdleConnTimeout:     30 * time.Second,
 	}
-	return &client{hc: &http.Client{Transport: tr, Timeout: callTimeout}, urls: urls}
+	return &client{hc: &http.Client{Transport: tr, Timeout: callTimeout}, urls: urls, token: token}
 }
 
 // post sends body to path on copy i. err is set when no HTTP answer came
@@ -109,6 +110,7 @@ func (c *client) post(ctx context.Context, i int, path string, body, out any) (i
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.token)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return 0, err

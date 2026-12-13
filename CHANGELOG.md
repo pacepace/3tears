@@ -21,6 +21,23 @@ its own commit, or a whole settle being due. **Consumers:** reports' `LsfPull._u
 unreplaced withheld state on its own side (`CountyDrops.withheld_now`), so its loads stay the same. That guard can
 go once reports locks this release.
 
+### services/numbers: operator doors, scripts and runbook; tokens on every call (not released, not used yet)
+
+**Added.** The number service's operator doors, each reached only with the operator token and each driven by a script
+under `scripts/numbers/` that runs dry unless given `--apply` (it says what it will change, the check and the way
+back): prune, set a floor, snapshot, restore (offline, every revision bumped and marked compacted; appends answer
+`floor_not_set` cluster-wide until `restore-floor.sh` sets every log's floor), replace a damaged copy, and list and
+clear alarms. Steps: `docs/runbook-number-service.md`.
+
+**Changed.** Every `/v1` call now needs the caller token and every `/admin` door the operator token, each given to the
+service by reference (`-caller-token-ref`, `-operator-token-ref`: `env://NAME` or `file:///path`); the service
+refuses to start without both. A copy serves no log call until it has compared its data with a peer since it started
+(etcd's own initial check compares nothing when all three copies start at once); `/readyz` says why while it waits,
+and a difference raises the CORRUPT alarm, which closes every copy until the damaged one is replaced.
+New startup refusal: cluster state `existing` with an empty data directory and no replace in progress. Reads step over
+gaps left by a floor or a prune and answer `pruned_through`. Nothing uses the service yet, so no caller has anything
+to change.
+
 ### services/numbers: the number service core (not released, not used yet)
 
 **Added.** `services/numbers/` is a Go program with its own `go.mod`. It gives out the number and order of each

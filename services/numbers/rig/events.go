@@ -41,12 +41,7 @@ func (r *rig) evKillCopy(int) string {
 // all again. Writers keep sending; every call meanwhile is unknown.
 func (r *rig) evRestartAll(int) string {
 	down := time.Duration(r.rnd.IntN(1000)) * time.Millisecond
-	r.killAll()
-	if sleepCtx(r.ctx, down) != nil {
-		return ""
-	}
-	r.startAllCopies()
-	return fmt.Sprintf("all down %.1fs", down.Seconds())
+	return fmt.Sprintf("all down %.1fs; %s", down.Seconds(), r.probedRestart(down))
 }
 
 // evRolling restarts the copies one by one, each with kill -9 or a clean

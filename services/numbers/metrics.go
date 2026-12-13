@@ -40,6 +40,9 @@ func newMetrics(s *Service) *metrics {
 	}
 	m.reg.MustRegister(m.appends, m.appendSeconds, m.head, m.writerChanges, m.followers,
 		&alarmCollector{s},
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "numbers_serving", Help: "1 when this copy serves the log's calls; 0 while it waits for its peer comparison, finds a difference or a CORRUPT alarm is on (/readyz says why).",
+		}, func() float64 { return map[bool]float64{true: 1}[s.blocked() == ""] }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "numbers_log_lines_dropped_total", Help: "Log lines dropped because the output was not keeping up.",
 		}, func() float64 { return float64(s.logw.dropped.Load()) }),

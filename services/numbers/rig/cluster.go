@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -30,6 +32,8 @@ type copyProc struct {
 	dataDir, logPath                string
 	certFile, keyFile, caFile       string
 	initialCluster, corruptInterval string
+	callerRef, operatorRef          string
+	clusterState                    string // "new" unless a replacement starts with "existing"
 
 	mu         sync.Mutex
 	cmd        *exec.Cmd
@@ -59,22 +63,40 @@ func buildBinary(src, dir string) (string, error) {
 }
 
 // newCopies lays out three copies on loopback: fixed ports for their whole
-// life, so a restarted copy comes back at the same peer address.
-func newCopies(dir string, n int) ([]*copyProc, error) {
+// life, so a restarted copy comes back at the same peer address. It returns
+// the caller token the rig's client sends; both tokens are written to files
+// that the copies read by reference.
+func newCopies(dir string, n int) ([]*copyProc, string, error) {
 	certs, err := makePKI(filepath.Join(dir, "pki"), n)
 	if err != nil {
-		return nil, err
+		return nil, "", err
+	}
+	var refs [2]string
+	var caller string
+	for k, name := range []string{"caller-token", "operator-token"} {
+		b := make([]byte, 32)
+		if _, err := rand.Read(b); err != nil {
+			return nil, "", err
+		}
+		path := filepath.Join(dir, "pki", name)
+		if err := os.WriteFile(path, []byte(hex.EncodeToString(b)), 0o600); err != nil {
+			return nil, "", err
+		}
+		refs[k] = "file://" + path
+		if k == 0 {
+			caller = hex.EncodeToString(b)
+		}
 	}
 	copies := make([]*copyProc, n)
 	members := make([]string, n)
 	for i := range n {
 		pp, err := freePort()
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		hp, err := freePort()
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		c := &copyProc{
 			i: i, name: fmt.Sprintf("c%d", i),
@@ -87,6 +109,7 @@ func newCopies(dir string, n int) ([]*copyProc, error) {
 			// A short periodic check so the copies compare their store
 			// hashes many times during a run, not once every 3 hours.
 			corruptInterval: "15s",
+			callerRef:       refs[0], operatorRef: refs[1],
 		}
 		members[i] = c.name + "=" + c.peerURL
 		copies[i] = c
@@ -94,7 +117,7 @@ func newCopies(dir string, n int) ([]*copyProc, error) {
 	for _, c := range copies {
 		c.initialCluster = strings.Join(members, ",")
 	}
-	return copies, nil
+	return copies, caller, nil
 }
 
 // startCopy starts copy c as a new process. A copy that exits without the
@@ -107,9 +130,10 @@ func (r *rig) startCopy(c *copyProc) error {
 	cmd := exec.Command(r.bin,
 		"-name", c.name, "-data-dir", c.dataDir,
 		"-peer-listen", c.peerURL, "-peer-advertise", c.peerURL,
-		"-initial-cluster", c.initialCluster, "-cluster-state", "new",
+		"-initial-cluster", c.initialCluster, "-cluster-state", cmp.Or(c.clusterState, "new"),
 		"-peer-cert", c.certFile, "-peer-key", c.keyFile, "-peer-ca", c.caFile,
 		"-listen", c.listen, "-corrupt-check-every", c.corruptInterval,
+		"-caller-token-ref", c.callerRef, "-operator-token-ref", c.operatorRef,
 	)
 	cmd.Stdout, cmd.Stderr = f, f
 	// Its own process group, so a Ctrl-C at the terminal reaches only the
