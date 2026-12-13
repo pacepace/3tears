@@ -5,6 +5,13 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-13 (later).** Replaces the part of the entry below that says the keyed helpers run on BigQuery. Shown that
+every keyed helper sends Postgres-only SQL, that none runs on the SQLite store either, and asked whether to (A) port
+the keyed helpers to BigQuery and SQLite now or (B) add only the shared optional contracts and leave the keyed helpers
+on Postgres, as they are for SQLite: "B". Asked after that for an issue saying the keyed helpers need support on the
+other L3s where it applies ("it might not be possible on git l3"): issue 1506. Plan:
+`build-plan-filtered-store-contracts.md`.
+
 **2026-12-13.** On BigQuery as a durable store, shown a store kept outside this repo that held the four basic
 operations and about fifteen methods no contract here names: "we have sqlite l3, postgres l3, git l3, this needs to
 add in like those, no half way done. SO do this all the way this time." Asked before that whether an application
