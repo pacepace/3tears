@@ -5,6 +5,23 @@
      reverses an earlier one is a new entry naming the one it replaces. Plain prose; nothing
      parses this file. -->
 
+**2026-12-13 (#1475 guard; tidy; test-cache sweep).** The owner said "yes to all recs" on three asks. (1) #1475: two
+appliers of a claims re-grade on one result are kept apart by a per-result guard held in the store, on the job-lease
+machinery, taken by every applying path (the `result_regrade_claims` job, `regrade(apply=True)`, `rejudge_result`): a
+second applier anywhere is refused by name before anything is spent, and a crashed holder's guard lapses with its
+lease. A new stored record kind (a core schema minor) is accepted for it. Not an in-process lock, which leaves two
+processes racing. (2) Remove the five merged local branches the git-tidy advisory lists. (3) Run the janitor's test
+check sweep over testament's uncacheable-test causes, with its before-and-after measurement.
+
+*Reading (this session's, not the owner's words), for item (3):* the ask put to the owner was "Should I start the
+test-caching cleanup now, or leave it? 20 causes stop testament caching tests, the biggest being the clock read in
+`core/ddl/row_epoch.py`. I'd measure before and after." "Yes to all recs" therefore approves phase 1 of test
+cacheability now, measured before and after, under the 2026-12-03 and 2026-12-10 rulings below: testament's per-test
+pin turned on in `.testament.toml`, the tests made to pass pinned and on the real clock, and no package or product
+structure added for the test tool. It lands in `build-plan-test-cacheability-p1.md` on `chore/test-cacheability-p1`
+(stacked on #1410), with the `packages/evals` part on `chore/test-cacheability-p1-evals` for the evals line. Items (1)
+and (2) are the evals line's, recorded on `evals/main` (ea4371512), and this branch does nothing for them.
+
 **2026-12-10.** On how tests stop reading the live clock and randomness, the owner turned from `threetears.ambient`:
 "I have become deeply skeptical of ambient, mainly for the new package it requires. I don't think the maintainer will
 accept, and I think he'd be right to not structure packages to satisfy a test tool", then "let's pivot to the new
