@@ -10,7 +10,10 @@ cores).
 :func:`effective_cpu_count` reads the quota -- cgroup v2 ``cpu.max`` (``"<quota> <period>"``, or
 ``"max <period>"`` for none), else cgroup v1 ``cpu.cfs_quota_us`` / ``cpu.cfs_period_us`` (``-1``
 for none) -- rounded up to a whole CPU and never more than the cores the process may run on (its affinity: a
-container's cpuset); with no quota, those cores. :func:`bound_native_threads` sizes pyarrow's thread pools to it, and
+container's cpuset); with no quota, those cores. ``THREETEARS_CPUS``, when set, stands in for the quota and no cgroup
+file is read: an operator's bound where the cgroup is not the limit, and a test runner's, which sizes every test
+process as a 4-CPU pod is sized without a read of the runner's own cgroup (a file read keeps a test's result from
+being cached). :func:`bound_native_threads` sizes pyarrow's thread pools to it, and
 :func:`default_executor_workers` the asyncio default executor, as a tool pod's boot does.
 """
 
@@ -42,6 +45,9 @@ log = get_logger(__name__)
 
 #: where the container's cgroup filesystem is mounted
 _CGROUP_ROOT: Final = Path("/sys/fs/cgroup")
+
+#: the environment variable whose whole number of CPUs stands in for the cgroup's quota
+_CPUS_ENV: Final = "THREETEARS_CPUS"
 
 #: the most threads pyarrow's I/O pool runs: its own default, kept whatever the quota
 _MAX_ARROW_IO_THREADS: Final = 8
@@ -129,18 +135,41 @@ def _quota(root: Path) -> float | None:
     return quota
 
 
-def effective_cpu_count(root: Path = _CGROUP_ROOT, *, cpu_count: Callable[[], int | None] = _process_cores) -> int:
-    """the CPUs this process may use: its cgroup's quota rounded up, else the cores it may run on (its affinity).
+def _env_quota(value: str) -> float:
+    """the CPUs ``THREETEARS_CPUS`` names.
 
-    :param root: the cgroup filesystem's root (a test's stand-in)
-    :ptype root: Path
+    :param value: the variable's value
+    :ptype value: str
+    :return: the whole number of CPUs it names
+    :rtype: float
+    :raises ValueError: when it is not a whole number of at least 1
+    """
+    try:
+        cpus = int(value.strip())
+    except ValueError:
+        cpus = 0
+    if cpus < 1:
+        raise ValueError(f"{_CPUS_ENV}={value!r} is not a whole number of CPUs of at least 1")
+    return float(cpus)
+
+
+def effective_cpu_count(root: Path | None = None, *, cpu_count: Callable[[], int | None] = _process_cores) -> int:
+    """the CPUs this process may use: its quota rounded up, else the cores it may run on (its affinity).
+
+    The quota is ``THREETEARS_CPUS`` when it is set, else the process's own cgroup's. A ``root`` names a cgroup
+    filesystem to read instead, and then the variable is not consulted.
+
+    :param root: a cgroup filesystem's root to read (a test's stand-in); ``None`` for this process's own
+    :ptype root: Path | None
     :param cpu_count: the cores this process may run on (a test's stand-in)
     :ptype cpu_count: Callable[[], int | None]
     :return: at least 1, and never more than the cores it may run on
     :rtype: int
+    :raises ValueError: when ``THREETEARS_CPUS`` is set to anything but a whole number of at least 1
     """
     cores = max(1, cpu_count() or 1)
-    quota = _quota(root)
+    named = os.environ.get(_CPUS_ENV) if root is None else None
+    quota = _env_quota(named) if named is not None else _quota(_CGROUP_ROOT if root is None else root)
     return cores if quota is None else max(1, min(cores, math.ceil(quota)))
 
 

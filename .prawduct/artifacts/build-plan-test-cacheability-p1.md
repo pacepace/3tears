@@ -118,7 +118,9 @@ measure: the share cacheable, the share served when an unchanged tree runs again
   `default` and `release` can never be declined to quiet their causes.
 - 02: anchor 2026-12-01T00:00:00Z: recent, so a test whose fixtures carry dates near today behaves pinned as it does
   on the real clock; a certificate or other outside-clock comparison takes the marker rather than a later anchor.
-- 07 deferred to the owner: the repo holds no testament agent block to refresh (the advice fires because none exists).
+- 07 decided 2026-12-13 (owner): the block goes in `docs/testing.md`; and the cgroup read (04, below) is answered
+  by `THREETEARS_CPUS`, which `effective_cpu_count()` reads before this process's own cgroup (an explicit `root` still
+  reads that cgroup) and `.testament.toml`'s `env` sets to 4. Was: 07 deferred to the owner: the repo holds no testament agent block to refresh (the advice fires because none exists).
   Adding v9 puts 163 lines into every session's context, and its "run `testament run`, not pytest" overlaps the repo's
   own "always the scripts" rule, which hands off to testament. Asked rather than added.
 - Run P (pinned, 915f5da3d): default 48,304 of 64,578 cacheable (74.8%, P1-cache), up from 58.6%. Reds the pin
@@ -229,9 +231,10 @@ reference); which tests turn red under it is known only after the pinned run.
 
 ### Chunk 07: The testament agent block
 
-- **Description:** `CLAUDE.md` gains testament's agent block (v9, `testament guide agent-block`), the repo's own
-  additions kept: tests run through `./scripts/test.sh` / `test-integration.sh`, which hand off to testament; the
-  pool-only no-verdict rule. The `agent_block` advice stops.
+- **Description:** `docs/testing.md` gains testament's agent block (v9, `testament guide agent-block`), the repo's
+  own additions kept: tests run through `./scripts/test.sh` / `test-integration.sh`, which hand off to testament; the
+  pool-only no-verdict rule. Owner ruling 2026-12-13: testing.md, not `CLAUDE.md` (every session's context). testament
+  reads only `AGENTS.md` and `CLAUDE.md`, so the `agent_block` advice keeps printing, and the section says so.
 - **Depends on:** none
 
 ### Chunk 08: Measured, written up, reviewed

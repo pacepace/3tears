@@ -48,6 +48,9 @@ THREETEARS_L1_DIR = "/tmp"
 # default database's, a thread a core) and up to 362 busy. Past 4096 a thread failed to start and Arrow aborted the
 # test process (SIGABRT) or a worker (BrokenProcessPool), 2026-11-25. Workers keep these bounds (start_pool_worker)
 OMP_NUM_THREADS = "4"
+# the same 4-CPU quota for threetears' own pools (effective_cpu_count: DuckDB, process workers, a tool pod's boot),
+# named here so no test process reads the runner's cgroup: that file read kept ~220 tests' results from being cached
+THREETEARS_CPUS = "4"
 OPENBLAS_NUM_THREADS = "1"
 
 [image]

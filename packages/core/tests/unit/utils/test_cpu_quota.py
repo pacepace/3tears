@@ -76,7 +76,8 @@ class TestNoCgroup:
     def test_unknown_cores_is_one(self, tmp_path: Path) -> None:
         assert effective_cpu_count(tmp_path, cpu_count=_cores(None)) == 1
 
-    def test_the_default_root_answers_at_least_one(self) -> None:
+    def test_the_default_root_answers_at_least_one(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("THREETEARS_CPUS", raising=False)
         assert effective_cpu_count() >= 1
 
     @pytest.mark.skipif(not hasattr(os, "sched_setaffinity"), reason="CPU affinity is Linux's")
@@ -93,6 +94,33 @@ class TestNoCgroup:
             done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
             assert done.returncode == 0, done.stderr
             assert done.stdout.split() == ["1"]
+
+
+class TestOverride:
+    """``THREETEARS_CPUS`` stands in for this process's own cgroup quota, and only for it."""
+
+    def test_the_variable_is_the_quota(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Flips if this process's cgroup is read under the variable (no runner's quota is exactly 3 of 32)."""
+        monkeypatch.setenv("THREETEARS_CPUS", "3")
+        assert effective_cpu_count(cpu_count=_cores(32)) == 3
+
+    def test_the_cores_still_bound_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("THREETEARS_CPUS", "64")
+        assert effective_cpu_count(cpu_count=_cores(8)) == 8
+
+    def test_a_named_cgroup_is_read_whatever_the_variable(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setenv("THREETEARS_CPUS", "3")
+        assert effective_cpu_count(_v2(tmp_path, "200000 100000"), cpu_count=_cores(32)) == 2
+
+    @pytest.mark.parametrize("value", ["", "0", "-2", "1.5", "four"])
+    def test_anything_but_a_whole_number_of_at_least_one_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        monkeypatch.setenv("THREETEARS_CPUS", value)
+        with pytest.raises(ValueError, match="THREETEARS_CPUS"):
+            effective_cpu_count(cpu_count=_cores(8))
 
 
 class TestPoolSizes:
