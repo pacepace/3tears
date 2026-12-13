@@ -1,10 +1,12 @@
-"""a row filter as the BigQuery store writes it: one statement of a filtered read."""
+"""a row filter as the BigQuery store writes it: one statement of a filtered read, and the deletes of a filter."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from threetears.core.backends.bigquery.writes import where_statement
+import pytest
+
+from threetears.core.backends.bigquery.writes import delete_where_writes, where_statement
 from threetears.core.backends.row_filter import Membership, RowFilter
 from threetears.core.collections.schema_backed import DATETIMETZ_TYPE, INT_TYPE, STRING_TYPE, Column, TableSchema
 
@@ -110,3 +112,40 @@ class TestTheNewestRows:
             "SELECT `id`, `tenant` FROM `things` WHERE `tenant` = @p1 "
             "ORDER BY `seen_at` DESC NULLS LAST, `tenant`, `id` LIMIT 3"
         )
+
+
+class TestADeleteByFilters:
+    def test_one_filter_is_one_unlocked_statement(self) -> None:
+        (write,) = delete_where_writes(_THINGS, _SCHEMAS.get, RowFilter(equals={"tenant": "t"}, among={"n": [1, 2]}))
+        assert write.table == "things"
+        assert write.statements == ("DELETE FROM `things` WHERE (`tenant` = @p1 AND `n` IN UNNEST(@p2))",)
+        assert not write.locked
+        assert _kinds(list(write.parameters)) == [("p1", "STRING", "t"), ("p2", "ARRAY<INT64>", [1, 2])]
+
+    def test_several_filters_are_alternatives_of_one_statement(self) -> None:
+        filters = [RowFilter(equals={"tenant": "t", "kind": None}), RowFilter(older_than={"seen_at": _WHEN})]
+        (write,) = delete_where_writes(_THINGS, _SCHEMAS.get, filters)
+        assert write.statements == (
+            "DELETE FROM `things` WHERE (`tenant` = @p1 AND `kind` IS NULL) "
+            "OR ((`seen_at` IS NULL OR `seen_at` < @p2))",
+        )
+
+    def test_no_filters_are_no_statement(self) -> None:
+        assert delete_where_writes(_THINGS, _SCHEMAS.get, []) == []
+
+    def test_a_filter_with_no_condition_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="truncate"):
+            delete_where_writes(_THINGS, _SCHEMAS.get, [RowFilter(equals={"tenant": "t"}), RowFilter()])
+
+    def test_more_filters_than_a_job_holds_parameters_for_are_several_statements(self) -> None:
+        # a job takes some thousands of parameters; these filters bind 12,000, a hundred each
+        filters = [RowFilter(like_any={"kind": [f"{n}-{m}%" for m in range(100)]}) for n in range(120)]
+        writes = delete_where_writes(_THINGS, _SCHEMAS.get, filters)
+        assert len(writes) > 1
+        assert sum(len(write.parameters) for write in writes) == 12_000
+        for write in writes:
+            # no filter is split across jobs, and each job numbers its own parameters from one
+            assert len(write.parameters) % 100 == 0
+            assert [parameter.name for parameter in write.parameters[:2]] == ["p1", "p2"]
+            assert write.statements[0].count("@p") == len(write.parameters)
+        assert _kinds(list(writes[0].parameters[:1])) == [("p1", "STRING", "0-0%")]

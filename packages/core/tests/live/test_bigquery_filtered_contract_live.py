@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator, Iterator
 
 import pytest
 
-from packages.core.tests.filtered_contract import FILTERED_SCHEMAS, FilteredReadContract
+from packages.core.tests.filtered_contract import FILTERED_SCHEMAS, FilteredDeleteContract, FilteredReadContract
 from packages.core.tests.live.bigquery_dataset import remove_run_tables, store_url
 from threetears.core.backends import BigQueryL3Backend, l3_store
 
@@ -57,3 +57,7 @@ async def store() -> AsyncIterator[BigQueryL3Backend]:
 
 class TestTheBigQueryStoreReadsByAFilter(FilteredReadContract):
     """the filtered read, on BigQuery."""
+
+
+class TestTheBigQueryStoreDeletesByAFilter(FilteredDeleteContract):
+    """the filtered delete, on BigQuery."""

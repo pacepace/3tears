@@ -28,7 +28,7 @@ from threetears.core.backends.bigquery.ddl import declared_unique, lock_update
 from threetears.core.backends.bigquery.errors import not_null_violation, unique_violation, unique_violation_text
 from threetears.core.backends.bigquery.statement import parameter_name, quoted_name, string_literal
 from threetears.core.backends.bigquery.values import QueryParameter, column_parameter, column_values_parameter
-from threetears.core.backends.row_filter import RowFilter, conditions
+from threetears.core.backends.row_filter import RowFilter, conditions, filters_to_delete
 
 if TYPE_CHECKING:
     from threetears.core.collections.schema_backed import Column, TableSchema
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Write",
     "bulk_writes",
+    "delete_where_writes",
     "delete_write",
     "fetch_statement",
     "ordered_write",
@@ -715,6 +716,51 @@ def delete_write(schema: TableSchema, pk: Mapping[str, Any]) -> Write:
     key = _row_key(binder, schema, dict(pk))
     statement = f"DELETE FROM {quoted_name(schema.name)} WHERE {_key_is(schema, key)}"  # noqa: S608 - registered names
     return Write(schema.name, (statement,), binder.parameters)
+
+
+def delete_where_writes(
+    schema: TableSchema,
+    schema_of: Callable[[str], TableSchema | None],
+    where: RowFilter | Sequence[RowFilter],
+) -> list[Write]:
+    """the deletes of the rows some filters name: one statement for as many filters as a job's parameters hold.
+
+    A statement here is a job of about a second, so the filters are alternatives of one ``WHERE`` and not a
+    statement each. A row several of them name is deleted, and counted, once.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :param where: one filter, or several whose rows all go
+    :ptype where: RowFilter | Sequence[RowFilter]
+    :return: the writes, in order; none for no filters
+    :rtype: list[Write]
+    :raises ValueError: when a filter is refused or holds no condition
+    """
+    writes: list[Write] = []
+    binder = _Binder()
+    alternatives: list[str] = []
+
+    def flush() -> None:
+        named = " OR ".join(alternatives)
+        statement = f"DELETE FROM {quoted_name(schema.name)} WHERE {named}"  # noqa: S608 - registered names
+        writes.append(Write(schema.name, (statement,), binder.parameters))
+
+    for one in filters_to_delete(where, schema, schema_of):
+        before = binder.parameters
+        named = "(" + " AND ".join(conditions(one, schema, schema_of, _FilterSpelling(binder))) + ")"
+        if alternatives and len(binder.parameters) > _MOST_JOB_PARAMETERS:
+            # this filter starts the next job: bind it again there, so its parameters are numbered from one
+            binder.parameters = before
+            flush()
+            binder = _Binder()
+            alternatives = []
+            named = "(" + " AND ".join(conditions(one, schema, schema_of, _FilterSpelling(binder))) + ")"
+        alternatives.append(named)
+    if alternatives:
+        flush()
+    return writes
 
 
 def _projection(schema: TableSchema) -> str:

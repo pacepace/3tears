@@ -51,6 +51,7 @@ __all__ = [
     "CopyingStore",
     "DurableStore",
     "FileLoad",
+    "FilterDeletingStore",
     "FilteredReadingStore",
     "ArrowGoneMarkingStore",
     "GoneMarkingStore",
@@ -1127,6 +1128,45 @@ class FilteredReadingStore(Protocol):
         :raises ValueError: when the table is not registered, the filter or ``columns`` names a column or table
             the store does not hold or asks what a column's type cannot answer, ``limit`` is under one, or
             ``newest_by`` is given without a limit or with one past what a statement answers
+        """
+        ...
+
+
+@runtime_checkable
+class FilterDeletingStore(Protocol):
+    """A durable store that deletes the rows of one table that
+    :class:`~threetears.core.backends.row_filter.RowFilter` values name, without reading them.
+
+    For a delete no key list names: every row of a kind older than an instant, every row a parent no longer holds.
+    The Postgres, SQLite and BigQuery stores conform, with the same answers. No method takes SQL. A store whose
+    tables hold a key index deletes as it reads by a filter: a page of the named rows' keys read, those rows deleted
+    by key, until none is left, so no statement of it reads or writes a whole table.
+    """
+
+    async def delete_where(
+        self,
+        table: str,
+        where: RowFilter | Sequence[RowFilter],
+        *,
+        conn: Any = None,
+    ) -> int:
+        """Delete every row of ``table`` that ``where`` names; return how many went.
+
+        Given several filters, a row any of them names goes, and is counted once. The delete is whole: on the
+        caller's transaction when ``conn`` is given, else in one of the store's own, so every filter's rows go or
+        none does. A filter holding no condition is refused, never read as the whole table: that is
+        :meth:`TruncatingStore.truncate`.
+
+        :param table: the table; its schema registered with the store
+        :ptype table: str
+        :param where: the rows to delete: one filter, or several
+        :ptype where: RowFilter | Sequence[RowFilter]
+        :param conn: the caller's transaction handle the delete binds to; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        :raises ValueError: when the table is not registered, a filter names a column or table the store does not
+            hold or asks what a column's type cannot answer, or a filter holds no condition
         """
         ...
 

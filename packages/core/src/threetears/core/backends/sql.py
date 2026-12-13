@@ -70,7 +70,7 @@ from threetears.core.backends.protocol import (
     TruncatingStore,
     parse_rowcount,
 )
-from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, read_where
+from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, filters_to_delete, read_where
 from threetears.core.declared import whole_read
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, emptied_in_turns, stepped
 from threetears.core.ddl.ddl_lock import database_ddl_lock
@@ -2915,6 +2915,69 @@ class SqlL3Backend:
             page_size=max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1),
             table=table,
         )
+
+    async def delete_where(self, table: str, where: RowFilter | Sequence[RowFilter], *, conn: Any = None) -> int:
+        """delete every row of ``table`` that ``where`` names; the rows deleted
+        (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
+
+        A page of the named rows' keys is read and those rows deleted by key, until none is left, so every
+        statement is led by the key and bounded by a page. All of it runs in one transaction: the caller's, or one
+        opened here.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to delete: one filter, or several whose rows all go
+        :ptype where: RowFilter | Sequence[RowFilter]
+        :param conn: the caller's connection whose transaction the delete binds to; ``None`` uses one of the store's
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        :raises ValueError: when the table is not registered, a filter is refused, or a filter holds no condition
+        :raises AppendOnlyWriteError: for a versioned or stamped table, which is never deleted from
+        """
+        schema = self._schemas.get(table)
+        if schema is None:
+            raise ValueError(f"delete_where needs the schema of {table!r} registered")
+        _refuse_versioned_delete(schema, table)
+        filters = filters_to_delete(where, schema, self._schemas.get)
+        if not filters:
+            return 0
+        if conn is not None:
+            return await self._delete_named(table, schema, filters, conn)
+        async with self.transaction() as own:
+            return await self._delete_named(table, schema, filters, own)
+
+    async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
+        """delete the rows ``filters`` name on ``conn``: a page of their keys read, those rows deleted by key, again
+        until a filter names none.
+
+        :param table: the table
+        :ptype table: str
+        :param schema: its schema
+        :ptype schema: TableSchema
+        :param filters: the filters, each checked and holding a condition
+        :ptype filters: Sequence[RowFilter]
+        :param conn: the connection whose transaction holds the delete
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        """
+        key = list(schema.pk_columns)
+        cap = self.rows_per_statement
+        page = max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1)
+        deleted = 0
+        for one in filters:
+            while True:
+                named = await self.fetch_where(table, one, columns=key, limit=page, conn=conn)
+                if not named:
+                    break
+                keys = [[row[column] for column in key] for row in named]
+                _, _, statements = await self._planned_delete(table, keys, max_rows=page)
+                for sql, args in statements:
+                    deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
+                if len(named) < page:
+                    break
+        return deleted
 
     async def _update_fenced(
         self,

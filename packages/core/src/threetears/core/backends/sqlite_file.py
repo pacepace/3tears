@@ -81,7 +81,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar
 import asyncpg
 
 from threetears.core.backends import schema_sql
-from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, read_where
+from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, filters_to_delete, read_where
 from threetears.core.backends.schema_sql import json_default
 from threetears.core.cache.base import stored_instant
 from threetears.core.declared import whole_read
@@ -478,6 +478,23 @@ def _rows(conn: sqlite3.Connection, query: str, params: Sequence[Any]) -> list[d
     cursor = _run(conn, query, params)
     names = [d[0] for d in cursor.description or ()]
     return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
+
+
+def _delete_each(sql: str, keys: Sequence[Sequence[Any]]) -> Callable[[sqlite3.Connection], int]:
+    """the work of deleting the row of each key by one keyed statement, answering the rows deleted.
+
+    :param sql: the keyed delete
+    :ptype sql: str
+    :param keys: each row's key values, as the statement binds them
+    :ptype keys: Sequence[Sequence[Any]]
+    :return: the work, for the writing connection
+    :rtype: Callable[[sqlite3.Connection], int]
+    """
+
+    def work(writer: sqlite3.Connection) -> int:
+        return sum(_changed(writer, sql, key) for key in keys)
+
+    return work
 
 
 def _changed(conn: sqlite3.Connection, query: str, params: Sequence[Any]) -> int:
@@ -1045,6 +1062,61 @@ class SqliteL3Backend:
             page_size=_SCAN_PAGE_ROWS,
             table=None,
         )
+
+    async def delete_where(self, table: str, where: RowFilter | Sequence[RowFilter], *, conn: Any = None) -> int:
+        """delete every row of ``table`` that ``where`` names; the rows deleted
+        (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
+
+        A page of the named rows' keys is read and those rows deleted by key, until none is left. All of it runs in
+        one transaction: the caller's, or one of the store's own.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to delete: one filter, or several whose rows all go
+        :ptype where: RowFilter | Sequence[RowFilter]
+        :param conn: the caller's connection whose transaction the delete binds to; ``None`` uses one of the store's
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        :raises ValueError: when the table is not registered, a filter is refused, or a filter holds no condition
+        """
+        schema = self._schema(table)
+        filters = filters_to_delete(where, schema, self._schemas.get)
+        if not filters:
+            return 0
+        if conn is not None:
+            return await self._delete_named(table, schema, filters, conn)
+        async with self.transaction() as own:
+            return await self._delete_named(table, schema, filters, own)
+
+    async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
+        """delete the rows ``filters`` name on ``conn``: a page of their keys read, those rows deleted by key, again
+        until a filter names none.
+
+        :param table: the table
+        :ptype table: str
+        :param schema: its schema
+        :ptype schema: TableSchema
+        :param filters: the filters, each checked and holding a condition
+        :ptype filters: Sequence[RowFilter]
+        :param conn: the connection whose transaction holds the delete
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        """
+        key = [schema.column(name) for name in schema.pk_columns]
+        sql = schema_sql.build_delete_sql(schema)
+        deleted = 0
+        for one in filters:
+            while True:
+                named = await self.fetch_where(table, one, columns=schema.pk_columns, limit=_SCAN_PAGE_ROWS, conn=conn)
+                if not named:
+                    break
+                keys = [[schema_sql.normalize_write_value(column, row[column.name]) for column in key] for row in named]
+                deleted += await self._write(_delete_each(sql, keys), conn)
+                if len(named) < _SCAN_PAGE_ROWS:
+                    break
+        return deleted
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """remove every row of ``table``; an empty table is not an error.

@@ -58,6 +58,7 @@ from threetears.core.backends.bigquery.values import QueryParameter, bound_param
 from threetears.core.backends.bigquery.writes import (
     Write,
     bulk_writes,
+    delete_where_writes,
     delete_write,
     fetch_statement,
     ordered_write,
@@ -972,6 +973,36 @@ class BigQueryL3Backend:
                 break
             after = {name: page[-1][name] for name in schema.pk_columns}
         return [self._read(schema, {name: row[name] for name in names}) for row in found]
+
+    async def delete_where(self, table: str, where: RowFilter | Sequence[RowFilter], *, conn: Any = None) -> int:
+        """delete every row of ``table`` that ``where`` names; the rows deleted
+        (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
+
+        BigQuery holds no index to delete by and a job reads the columns its filter names however the rows are
+        named, so the delete is one statement for as many filters as a job's parameters hold, not a page of keys
+        at a time. More than one job runs in one transaction: the caller's, or one opened here.
+
+        :param table: the table; its schema must be registered
+        :ptype table: str
+        :param where: the rows to delete: one filter, or several whose rows all go
+        :ptype where: RowFilter | Sequence[RowFilter]
+        :param conn: the caller's connection whose transaction the delete binds to; ``None`` uses one of the store's
+        :ptype conn: Any
+        :return: the rows deleted
+        :rtype: int
+        :raises ValueError: when the table is not registered, a filter is refused, or a filter holds no condition
+        """
+        schema = self._schema(table)
+        writes = delete_where_writes(schema, self._schemas.get, where)
+        filters = [where] if isinstance(where, RowFilter) else list(where)
+        await self._ready(table, schema, conn)
+        for one in filters:
+            for membership in one.within:
+                await self._ready(membership.table, self._schema(membership.table), conn)
+        if conn is not None or len(writes) < 2:
+            return sum([await self._write(write, conn) for write in writes])
+        async with self.transaction() as own:
+            return sum([await self._write(write, own) for write in writes])
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """remove every row of ``table``; an empty table is not an error.

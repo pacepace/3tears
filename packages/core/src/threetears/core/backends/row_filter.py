@@ -41,6 +41,7 @@ __all__ = [
     "RowFilter",
     "checked",
     "conditions",
+    "filters_to_delete",
     "newest_checked",
     "projected",
     "read_where",
@@ -577,3 +578,31 @@ async def read_where(
                 break
     kept = rows if limit is None else rows[:limit]
     return [schema_sql.coerce_row(schema, {name: row[name] for name in names}) for row in kept]
+
+
+def filters_to_delete(
+    where: RowFilter | Sequence[RowFilter],
+    schema: TableSchema,
+    schema_of: Callable[[str], TableSchema | None],
+) -> list[RowFilter]:
+    """the filters a delete was given, each checked, none of them naming every row.
+
+    :param where: one filter, or several whose rows all go
+    :ptype where: RowFilter | Sequence[RowFilter]
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :return: the filters, in the order given
+    :rtype: list[RowFilter]
+    :raises ValueError: when a filter is refused (:func:`checked`) or holds no condition
+    """
+    filters = [where] if isinstance(where, RowFilter) else list(where)
+    for one in filters:
+        checked(one, schema, schema_of)
+        if one.names_every_row:
+            raise ValueError(
+                f"a delete from {schema.name!r} by a filter with no condition would empty the table; "
+                "that is truncate, asked for by name"
+            )
+    return filters

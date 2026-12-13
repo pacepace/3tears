@@ -17,7 +17,7 @@ from sqlalchemy import MetaData
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from packages.core.tests.filtered_contract import FILTERED_SCHEMAS, FilteredReadContract
+from packages.core.tests.filtered_contract import FILTERED_SCHEMAS, FilteredDeleteContract, FilteredReadContract
 from threetears.core.backends import SqlL3Backend, l3_store
 
 pytestmark = pytest.mark.integration
@@ -59,3 +59,7 @@ async def store(db_container: str) -> AsyncIterator[SqlL3Backend]:
 
 class TestTheSqlStoreReadsByAFilter(FilteredReadContract):
     """the filtered read, on Postgres."""
+
+
+class TestTheSqlStoreDeletesByAFilter(FilteredDeleteContract):
+    """the filtered delete, on Postgres."""
