@@ -323,6 +323,36 @@ longer needs it. The pool's address is the Actions variable `TESTAMENT_COORDINAT
 lint, typecheck, the MCP-floor and OpenTelemetry-floor suites and the attribution check stay on
 GitHub either way.
 
+### The pinned clock
+
+On the pool the unit suite (`default`) runs under testament's pin (`[suites.default.pin]` in `.testament.toml`):
+testament serves each test the wall clock and randomness, the same values every run, so a test that reads
+`datetime.now`, `time.time`, `uuid4` or `os.urandom` in its own thread can still be reused from the cache. Each test's
+clock starts within hours after the anchor and keeps running, so sleeps, deadlines and TTLs behave; `time.monotonic`
+and the CPU clocks are untouched.
+
+| | |
+|---|---|
+| pinned | the wall clock and the draws (`os.urandom`, `uuid4`, `secrets`, `random`'s module draws, an unseeded `random.Random()`) made in the test's thread, in the test or a fixture |
+| live, still a cause | a read at import, a draw on another thread, a child process, a `random.Random` the test seeds itself |
+| never pinned | GitHub's shards, a laptop run under `TESTAMENT=off`: plain pytest is on the real clock |
+
+So every test passes both ways: pinned on the pool, on the real clock everywhere else. A test never asserts the
+anchor's date or era. A test whose value meets a clock outside Python takes testament's marker, with why:
+
+```python
+@pytest.mark.testament_pin(clock="live", why="compares a file's mtime, which the OS stamps on the real clock")
+```
+
+- `clock="live"` or `entropy="live"`: that read stays on the real source for this test, and the why declares the test
+  (listed as declined, not as a cause). Use it for a file's mtime, SQLite's `CURRENT_TIMESTAMP` or DuckDB's `now()`,
+  OpenSSL checking a certificate's validity, or a child process's clock.
+- `clock="frozen"`: the test's clock stands at its anchor, for a test that needs exact stamps.
+- A value kept in module state across tests (a cache entry, a last-stamp guard such as the epoch clock's) can lie in a
+  later test's future, since each test's clock starts again: a test that needs a fresh one makes its own.
+
+The marker is registered in `pyproject.toml`'s `markers` and does nothing on plain pytest.
+
 ### Where the unit suite's time goes
 
 testament records every test it runs, so it can say which area is slow, large or sparse. The

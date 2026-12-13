@@ -67,6 +67,19 @@ command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loo
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
 
+# The pin (testament guide optimize nondeterminism): testament serves each test the wall clock and randomness, the same
+# values every run, so a test that reads either in its own thread can still be reused. Each test's clock starts within
+# hours after `clock` and keeps running (sleeps, deadlines and TTLs behave); `time.monotonic` and the CPU clocks are
+# untouched. What stays live: a read at import, a draw on another thread, a child process. It applies only when
+# testament runs the suite: plain pytest (GitHub's shards, a laptop under TESTAMENT=off) stays on the real clock, so a
+# test passes both ways and never asserts the anchor's date. A test whose value meets a clock outside Python (a file's
+# mtime, SQLite's or DuckDB's now, OpenSSL's certificate check) takes `@pytest.mark.testament_pin(clock="live",
+# why=...)`; one needing exact stamps `clock="frozen"`. Changing this table reruns every test it covers. Only this suite
+# is pinned: the timing suites and `release` never cache, and the database suites decline whole (below).
+[suites.default.pin]
+clock = "2026-12-01T00:00:00Z"
+entropy = true
+
 # Areas divide the one suite for reporting and selection without splitting it: `testament run
 # --area core` or `--not-area evals`, `testament time --by area`, `trend --by area`. They join no
 # cache or environment key and change no batching. Order matters: a test belongs to the FIRST area

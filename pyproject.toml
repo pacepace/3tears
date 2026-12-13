@@ -472,6 +472,10 @@ markers = [
     # why. The root conftest puts it on every Hypothesis test.
     "uncacheable(why): never reuse this test's result (testament); the why says what it reads on purpose",
     "release_tags: reads this checkout's release tags (git tag, a tagged tree); runs in the pool's `release` suite, which alone ships them",
+    # testament's own mark for its per-test pin (.testament.toml's [suites.default.pin]; docs/testing.md, "The pinned
+    # clock"): clock="live" or entropy="live" keeps that read on the real source for one test, clock="frozen" stands its
+    # clock at its anchor; a live part with why= declares the test. On plain pytest it does nothing.
+    "testament_pin(clock, entropy, why): set testament's pinned clock or entropy for this test (live, or a frozen clock)",
     # Opts a test out of the scrape suite's autouse offline-robots fixture, for the few whose
     # subject IS the real default fetcher. Without the opt-out that builder was patched
     # suite-wide and never executed, so the code binding a robots read to the configured exit
