@@ -192,7 +192,14 @@ example `; the cap first refused claim criterion research.claims, which asked it
 cost, with $4.82 of the cap left for it`, and the run's log line at the refusal states the same, each later refusal
 in the run on a line of its own. A cap that leaves `refused_hold` beside a cell's other spend admits that phase. A
 phase the judge could not price has no `refused_hold`, and its line says it could not be priced. A record stored
-before these fields reads them as `None`. A run the wall-clock budget stopped has no
+before these fields reads them as `None`.
+**A claim criterion's hold is the most its grading can cost**: every call of each step at every attempt and every
+repair item its budget allows, each at the call's output cap and its prompt's bound (one token a byte, at the
+highest rate its row lists). A verify call's evidence is bounded by the documents' own characters: the bytes of the
+widest characters the page budget lets the step read of each document, as written or after NFKC normalisation,
+whichever is more, and a line under its id for each sentence the selected tiles can show, never every sentence of
+every document. A web check's windows are bounded at four bytes a character and a line every two characters, since
+its pages are not fetched when it is priced; a re-grade over stored searches prices the windows it stored. A run the wall-clock budget stopped has no
 record, and its `budget_stop_reason` says so. A run the account's refusal or the unserved-model circuit stopped first
 ends `exhausted`, but when the cost cap then set a running cell's judging aside it keeps the cap's record in
 `budget_stops` all the same, so the count of the cells left unjudged is not lost. That record is a count beside the

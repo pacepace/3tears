@@ -6,7 +6,7 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
-### evals: a run's cost cap states the hold it refused (#1482)
+### evals: a run's cost cap states the hold it refused, and a claim criterion's hold is tighter (#1482)
 
 **Changed:** when a run's cost cap refuses a running cell's judging or a claim criterion because it has too little
 left, its cost-cap stop record (`BudgetStop`) now stores the first hold it refused: `refused_hold` (the refused
@@ -15,9 +15,18 @@ criterion, or `None` for a cell's rubric dims). Core minor 15.31; each field is 
 stored before them is unchanged. The run's stop line, which `run_get` and a run's job status print, ends with them,
 and the run's log line at each refusal states the hold and what was left.
 
+**Changed:** a claim criterion's price ceiling, the hold it asks the cap for, prices each verify call's evidence at
+the documents' own characters: the bytes of the widest characters the page budget lets the step read, as written or
+after NFKC, and a line for each sentence the selected tiles can show, where it priced four bytes for every character
+read and a line for every sentence of every document. Every verify call is priced so, batches, the re-ask and repairs
+alike (a repair re-sends its batch's evidence). It stays an upper bound on what a call is shown, and now holds for
+characters NFKC widens, which four bytes a character fell short of. In the issue's synthetic cells of 50 fetched
+pages read 60,000 characters a step, the hold falls by 44 to 51%. A web check's windows and every call's output cap
+are priced as before.
+
 **Hosts:** nothing to change. To size a run's `max_cost_usd`, read `refused_hold` against `left_for_hold`: a cap that
-leaves the hold beside a cell's other spend admits the phase. A claim criterion's hold is still its full price
-ceiling, well above what its grading bills.
+leaves the hold beside a cell's other spend admits the phase. A claim criterion's hold is still a true bound, so it
+stays above what its grading bills.
 
 ### evals: one re-grade of a result applies at a time, in any process (#1475)
 

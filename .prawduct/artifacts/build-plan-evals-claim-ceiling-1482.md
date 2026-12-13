@@ -61,43 +61,64 @@ logs both, and `run_get` states both; a run whose cap refuses a cell's dims does
 unpriced refusal says it could not be priced. The figures equal the criterion's own `criterion_ceiling` and the
 cap less what was spent and held.
 
-## Chunks 02 and 03: tighten (held for the owner)
+## Chunk 02: the verify steps' evidence bound, at the documents' own characters
 
-Not built. Both tightenings rest on a premise the code does not bear out; see "Open questions".
+**Ruling:** the owner, 2026-12-13 (`.prawduct/owner-rulings.md`, entry "#1482 bound; #1487", item 1): tighten the
+claim verify steps' evidence bound for every verify call, batches included, to each document's actual character
+widths and only the sentences the page budget can show, still a true upper bound.
+
+**Delivers:** `ClaimVerifier`'s evidence bound counts (a) the bytes of the widest characters the page budget lets the
+step read, per document within its share and the widest of those within the step's total, each character at its
+UTF-8 bytes as written or decomposed (NFKD), whichever is more, so the bound also covers the NFKC branch of the
+prompt's token bound; (b) a heading per tile the step can take, not per tile of every document; (c) a line per
+sentence the selected tiles can show: each tile is worth the document's sentences it overlaps plus two (a slice reads
+at most two breaks the whole text does not, one where its start cuts a run of letters and dots, one where its end
+cuts the last mark's following word), and the most any selection takes is each document's short last tile plus the
+worthiest full tiles within the per-document and total counts, which a greedy takes. Repairs re-send their batch's
+evidence, so they are priced at it with no separate change.
+
+**Not changed:** the web check's windows bound (pages are not fetched when it is priced, so their widths and
+sentences are unknown and four bytes a character with a line every two characters is the bound; a re-grade over
+stored searches already prices the stored windows); the id width each line is priced at (the widest ref and index,
+24 bytes, where a real id takes about 10), which the ruling did not name and is most of the slack left.
+
+**Acceptance (tests, through `ClaimVerifier.price_ceiling` and `verify`, measured as the prompt's own token bound
+counts):** a truth batch over documents of 4-byte letters, 4-byte emoji, U+FDFA and compatibility units, read whole,
+is never shown more than its ceiling priced, and the excess is within the id allowance; a character NFKC widens is
+priced above four bytes a character; documents of one-letter rows, one-word sentences, wide terminals,
+abbreviations, initials, quotes and brackets, read in part at windows of 5, 7 and 11, stay within it; every
+selection a claim can steer three documents to (every set of up to four anchors, the densest included) stays within
+it, and the bound is under twice the densest; every slice of texts built to cut abbreviations, initials, wide
+terminals, quotes and rows shows at most two sentences more than the text's sentences it overlaps, and some cut does
+read one more.
+
+## Dropped
+
+- **Output at the reply schema's maximum** (owner, same entry, item 2): no claim step's reply schema bounds its reply
+  (no `maxItems` or `maxLength`), and the judge's reasoning bills as output (8192 of its 10240 output tokens asked,
+  and for a model taking effort words only the 10240 cap is the only stop), so the output cap stays the bound.
+- **A tokenizer or a measured bytes-per-token bound** (owner, 2026-12-13, "six asks" item 5): out of scope; a
+  follow-up.
 
 ## After
 
-Chunk 01 discloses and changes no price, so the ceilings are as before. The last column is the most a tightened
-evidence bound could reach: the same script with every verify call's evidence priced at exactly the bytes the step
-sends for that shape (a floor on any true bound, not a bound).
+Before is `evals/main` at fd01cd342. The floor column is the same script with every verify call's evidence priced at
+exactly the bytes the step sends for that shape: not a bound, the least any true evidence bound could reach.
 
-| cell shape | before | after chunk 01 | evidence at bytes sent |
-|---|---|---|---|
-| 5 stops, 50 run pages | $2.69 | $2.69 | $1.39 |
-| 7 stops, 50 run pages | $3.23 | $3.23 | $1.56 |
-| 11 stops, 50 run pages | $4.32 | $4.32 | $1.90 |
-| 7 stops, 10 small documents | $1.38 | $1.38 | $1.34 |
+| cell shape | before | after chunk 01 | after chunk 02 | floor |
+|---|---|---|---|---|
+| 5 stops, 50 run pages | $2.69 | $2.69 | $1.51 | $1.39 |
+| 7 stops, 50 run pages | $3.23 | $3.23 | $1.71 | $1.56 |
+| 11 stops, 50 run pages | $4.32 | $4.32 | $2.11 | $1.90 |
+| 7 stops, 10 small documents | $1.38 | $1.38 | $1.38 | $1.34 |
 
-## Open questions
+For the 50-page shapes one verify call's evidence was bounded at 581,160 bytes and is now bounded at 128,960; the step
+sends 85,816. The small-document shape is priced mostly by its web check and the extraction's repairs, which this
+does not touch.
 
-1. **A repair already sends the evidence its batch sent.** A verify step's repair re-sends the whole evidence the step
-   showed its batch (`_repair` sends `before.shown.numbered()`, the step's shown evidence), and a web repair re-sends
-   the claim's windows. So the bound on what a repair sends is the bound on what its batch sends, and pricing repairs
-   at the evidence they send changes nothing. The slack is in the evidence bound itself: for the 50-page shape it
-   prices 581,160 bytes where the step sends 85,816. It counts four bytes a character (240,000 for text the step reads
-   60,000 characters of) and a numbered line for every sentence of every document, not only the ones the step reads.
-   A true bound on the evidence sent would count the bytes of the widest characters the documents hold within the
-   page budget, and the sentences those characters can hold. It applies to every verify call (batches, re-ask and
-   repairs alike, since they send the same evidence), and the web windows' bound has the same shape (four bytes a
-   character, a line every two characters). Decision wanted: tighten the evidence and window bounds for every call
-   that sends them, or something else.
-2. **No reply schema bounds a reply, and reasoning bills as output.** The claim steps' schemas set no `maxItems` or
-   `maxLength`, so none bounds its reply's size. The calls go on the judge's client, which asks for reasoning (8192
-   of its 10240 output tokens; a model taking effort words only, like the prod judge, is held by the 10240 cap
-   alone), and reasoning tokens bill as output. So the reply schema's maximum is not a bound on what a call bills.
-   It becomes one only if each claim call is sent with a smaller output cap, which the completion port cannot ask
-   per call today, and which risks cutting a reasoning judge short. Decision wanted: drop this tightening, send claim
-   calls with a smaller output cap (a port change for hosts), or bound the schemas (a definition change that moves
-   every criterion's fingerprint, and still leaves reasoning unbounded).
-3. **The issue's own figures were not reproduced exactly.** The issue did not state the web budget, the per-document
-   share or the judge's output rate; the plan's script states its assumptions.
+## Findings left open
+
+- The web windows bound counts four bytes a character, which a character NFKC widens (U+FDFA, 33 bytes after NFKC)
+  passes; a page of such characters would be refused mid-step as `hold_exceeded`, never past the cap. Not fixed here.
+- The issue's own figures were not reproduced exactly: it did not state the web budget, the per-document share or the
+  judge's output rate, and the plan's script states its assumptions.
