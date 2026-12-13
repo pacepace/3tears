@@ -70,6 +70,7 @@ from threetears.core.backends.protocol import (
     TruncatingStore,
     parse_rowcount,
 )
+from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, read_where
 from threetears.core.declared import whole_read
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, emptied_in_turns, stepped
 from threetears.core.ddl.ddl_lock import database_ddl_lock
@@ -2862,6 +2863,58 @@ class SqlL3Backend:
                 },
             )
         return [schema_sql.coerce_row(schema, row) for row in rows]
+
+    async def fetch_where(
+        self,
+        table: str,
+        where: RowFilter,
+        *,
+        columns: Sequence[str] | None = None,
+        newest_by: str | None = None,
+        limit: int | None = None,
+        conn: Any = None,
+    ) -> list[dict[str, Any]]:
+        """the rows of ``table`` that ``where`` names, read-coerced
+        (:class:`~threetears.core.backends.protocol.FilteredReadingStore`).
+
+        In key order the read is paged as :meth:`scan` is, by the declared index the filter's equality conditions
+        lead (:meth:`TableSchema.keyset_order`), under the transport's row cap (:attr:`rows_per_statement`). With ``newest_by`` it is one statement, newest first,
+        a row holding no value last.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to read
+        :ptype where: RowFilter
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param newest_by: the column to order by, newest first; key order when None
+        :ptype newest_by: str | None
+        :param limit: the most rows to answer; required with ``newest_by``
+        :ptype limit: int | None
+        :param conn: the caller's connection the read runs on; ``None`` uses the pool
+        :ptype conn: Any
+        :return: the rows, in the order read
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
+            not hold, ``limit`` is under one, or ``newest_by`` is given without a limit or with one past a page
+        """
+        schema = self._schemas.get(table)
+        if schema is None:
+            raise ValueError(f"fetch_where needs the schema of {table!r} registered")
+        cap = self.rows_per_statement
+        return await read_where(
+            self if conn is None else conn,
+            schema,
+            self._schemas.get,
+            where,
+            spelling=PostgresSpelling,
+            columns=columns,
+            newest_by=newest_by,
+            limit=limit,
+            # a page asks one row past its size to see the next page (keyset.py), so it stays under the cap
+            page_size=max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1),
+            table=table,
+        )
 
     async def _update_fenced(
         self,

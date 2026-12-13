@@ -18,6 +18,7 @@ from google.cloud.bigquery.table import Row
 from threetears.core.backends.bigquery import store as store_module
 from threetears.core.backends.bigquery.ddl import BigQueryStoreFormatError
 from threetears.core.backends.bigquery.store import BigQueryL3Backend
+from threetears.core.backends.row_filter import Membership, RowFilter
 from threetears.core.collections.schema_backed import (
     INT_TYPE,
     STRING_TYPE,
@@ -580,6 +581,57 @@ class TestReads:
     async def test_a_scan_refuses_a_filter_on_a_column_the_table_does_not_hold(self, ensured: list[str]) -> None:
         with pytest.raises(ValueError, match="nope"):
             await _store(_Client()).scan("things", {"nope": 1})
+
+
+class TestAFilteredRead:
+    async def test_a_page_short_of_the_limit_ends_the_read_and_rows_hold_the_columns_asked_for(self) -> None:
+        client = _Client(lambda sent: _Job([{"label": "x", "id": "a"}, {"label": None, "id": "b"}]))
+        rows = await _store(client).fetch_where("things", RowFilter(not_null=["n"]), columns=["label"])
+        assert rows == [{"label": "x"}, {"label": None}]
+        assert client.statements() == [
+            "SELECT `label`, `id` FROM `things` WHERE `n` IS NOT NULL ORDER BY `id` LIMIT 5000"
+        ]
+
+    async def test_a_full_page_is_followed_by_the_page_after_its_last_key(self) -> None:
+        full = [{"id": f"k{n:04d}"} for n in range(5000)]
+        pages = [full, [{"id": "z"}]]
+        client = _Client(lambda sent: _Job(pages[len(client.sent) - 1]))
+        rows = await _store(client).fetch_where("things", RowFilter(), columns=["id"])
+        assert len(rows) == 5001
+        assert rows[-1] == {"id": "z"}
+        assert client.statements() == [
+            "SELECT `id` FROM `things` ORDER BY `id` LIMIT 5000",
+            "SELECT `id` FROM `things` WHERE ((`id` > @p1)) ORDER BY `id` LIMIT 5000",
+        ]
+        assert client.sent[1].parameters == {"p1": "k4999"}
+
+    async def test_a_limit_met_ends_the_read(self) -> None:
+        client = _Client(lambda sent: _Job([{"id": "a"}, {"id": "b"}]))
+        rows = await _store(client).fetch_where("things", RowFilter(), columns=["id"], limit=2)
+        assert rows == [{"id": "a"}, {"id": "b"}]
+        assert len(client.sent) == 1
+
+    async def test_the_newest_rows_are_one_statement(self) -> None:
+        client = _Client(lambda sent: _Job([{"id": "b", "label": None, "n": 2}]))
+        rows = await _store(client).fetch_where("things", RowFilter(), newest_by="n", limit=1)
+        assert rows == [{"id": "b", "label": None, "n": 2}]
+        assert client.statements() == [
+            "SELECT `id`, `label`, `n` FROM `things` ORDER BY `n` DESC NULLS LAST, `id` LIMIT 1"
+        ]
+
+    async def test_a_table_a_membership_names_is_stored_before_the_read(self, ensured: list[str]) -> None:
+        store = _store(_Client(lambda sent: _Job([])))
+        store.register_schema("others", _schema("others"))
+        await store.fetch_where("things", RowFilter(within=[Membership("label", "others", "label")]))
+        assert sorted(ensured) == ["others", "things"]
+
+    async def test_a_refused_filter_runs_no_job(self) -> None:
+        client = _Client()
+        with pytest.raises(ValueError, match="no column 'nope'"):
+            await _store(client).fetch_where("things", RowFilter(equals={"nope": 1}))
+        with pytest.raises(ValueError, match="needs a limit"):
+            await _store(client).fetch_where("things", RowFilter(), newest_by="n")
+        assert client.sent == []
 
 
 class TestRawStatements:

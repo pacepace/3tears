@@ -44,7 +44,7 @@ from threetears.interfaces.keyed.filters import each_placeholder
 if TYPE_CHECKING:
     from threetears.core.collections.schema_backed import Column, TableSchema
 
-__all__ = ["QueryParameter", "bound_parameters", "column_parameter", "column_type"]
+__all__ = ["QueryParameter", "bound_parameters", "column_parameter", "column_type", "column_values_parameter"]
 
 #: a parameter as the client sends it
 QueryParameter = bigquery.ScalarQueryParameter | bigquery.ArrayQueryParameter
@@ -176,6 +176,23 @@ def column_parameter(name: str, column: Column, value: Any) -> QueryParameter:
     if column.column_type == "vector":
         return _typed(name, kind, schema_sql.decode_vector(value))
     return _typed(name, kind, schema_sql.normalize_write_value(column, value))
+
+
+def column_values_parameter(name: str, column: Column, values: Sequence[Any]) -> QueryParameter:
+    """the array parameter that binds ``values`` to compare with ``column``, each typed by the column.
+
+    :param name: the parameter's name
+    :ptype name: str
+    :param column: the column the values are compared with
+    :ptype column: Column
+    :param values: the values, none of them ``None``
+    :ptype values: Sequence[Any]
+    :return: the parameter
+    :rtype: QueryParameter
+    :raises ValueError: when BigQuery has no type for the column
+    """
+    held = [schema_sql.normalize_write_value(column, value) for value in values]
+    return _typed(name, f"{_ARRAY_PREFIX}{_bare_type(column)}>", held)
 
 
 def _value_type(value: Any) -> str:

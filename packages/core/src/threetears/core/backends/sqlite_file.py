@@ -81,6 +81,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar
 import asyncpg
 
 from threetears.core.backends import schema_sql
+from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, read_where
 from threetears.core.backends.schema_sql import json_default
 from threetears.core.cache.base import stored_instant
 from threetears.core.declared import whole_read
@@ -301,6 +302,45 @@ def _sqlite_statement(sql: str) -> str:
     :rtype: str
     """
     return _PLACEHOLDER.sub(r"?\1", _CAST.sub("", sql))
+
+
+#: what a pattern's characters are in a ``GLOB``: its two wildcards, and the three ``GLOB`` reads as its own
+_GLOB: Final[Mapping[str, str]] = MappingProxyType({"%": "*", "_": "?", "*": "[*]", "?": "[?]", "[": "[[]"})
+
+
+class _SqliteSpelling(PostgresSpelling):
+    """a row filter's conditions as SQLite reads them: Postgres's text, but for a set of values and a pattern."""
+
+    def one_of(self, schema: TableSchema, column: Column, values: Sequence[Any]) -> str:
+        """``"column" IN (SELECT value FROM json_each($n))``, the values one JSON array; a parameter a value for a
+        bytes column, which JSON does not hold.
+
+        :param schema: the column's table
+        :ptype schema: TableSchema
+        :param column: the column compared
+        :ptype column: Column
+        :param values: the values
+        :ptype values: Sequence[Any]
+        :return: the test
+        :rtype: str
+        """
+        held = [_bound(schema_sql.normalize_write_value(column, value)) for value in values]
+        name = self.name(column.name)
+        if column.column_type == "bytes":
+            return f"{name} IN ({', '.join(self.bind(value) for value in held)})"
+        return f"{name} IN (SELECT value FROM json_each({self.bind(held)}))"
+
+    def matches(self, column: Column, pattern: str) -> str:
+        """``"column" GLOB $n``: SQLite's ``LIKE`` ignores case, its ``GLOB`` does not.
+
+        :param column: the column compared
+        :ptype column: Column
+        :param pattern: the pattern, ``%`` and ``_`` its wildcards
+        :ptype pattern: str
+        :return: the test
+        :rtype: str
+        """
+        return f"{self.name(column.name)} GLOB {self.bind(''.join(_GLOB.get(char, char) for char in pattern))}"
 
 
 def _default_sql(column: Column) -> str | None:
@@ -956,6 +996,55 @@ class SqliteL3Backend:
             lead_array=schema.hashed_lead_array(order),
         )
         return [schema_sql.coerce_row(schema, row) for row in read.rows]
+
+    async def fetch_where(
+        self,
+        table: str,
+        where: RowFilter,
+        *,
+        columns: Sequence[str] | None = None,
+        newest_by: str | None = None,
+        limit: int | None = None,
+        conn: Any = None,
+    ) -> list[dict[str, Any]]:
+        """the rows of ``table`` that ``where`` names, read-coerced
+        (:class:`~threetears.core.backends.protocol.FilteredReadingStore`).
+
+        In key order the read is paged as :meth:`scan` is, by the declared index the filter's equality conditions
+        lead (:meth:`TableSchema.keyset_order`), under this store's page. With ``newest_by`` it is one statement, newest first,
+        a row holding no value last.
+
+        :param table: the table; its schema must be registered (:meth:`register_schema`)
+        :ptype table: str
+        :param where: the rows to read
+        :ptype where: RowFilter
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param newest_by: the column to order by, newest first; key order when None
+        :ptype newest_by: str | None
+        :param limit: the most rows to answer; required with ``newest_by``
+        :ptype limit: int | None
+        :param conn: the caller's connection the read runs on; ``None`` uses the store's reading connection
+        :ptype conn: Any
+        :return: the rows, in the order read
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
+            not hold, ``limit`` is under one, or ``newest_by`` is given without a limit or with one past a page
+        """
+        if conn is not None:
+            self._own(conn)
+        return await read_where(
+            self if conn is None else conn,
+            self._schema(table),
+            self._schemas.get,
+            where,
+            spelling=_SqliteSpelling,
+            columns=columns,
+            newest_by=newest_by,
+            limit=limit,
+            page_size=_SCAN_PAGE_ROWS,
+            table=None,
+        )
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """remove every row of ``table``; an empty table is not an error.

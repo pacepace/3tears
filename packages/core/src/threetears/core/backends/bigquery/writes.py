@@ -18,7 +18,7 @@ BigQuery enforces no key and lets two statements insert one key at once, so a wr
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
@@ -27,7 +27,8 @@ from threetears.core.backends import schema_sql
 from threetears.core.backends.bigquery.ddl import declared_unique, lock_update
 from threetears.core.backends.bigquery.errors import not_null_violation, unique_violation, unique_violation_text
 from threetears.core.backends.bigquery.statement import parameter_name, quoted_name, string_literal
-from threetears.core.backends.bigquery.values import QueryParameter, column_parameter
+from threetears.core.backends.bigquery.values import QueryParameter, column_parameter, column_values_parameter
+from threetears.core.backends.row_filter import RowFilter, conditions
 
 if TYPE_CHECKING:
     from threetears.core.collections.schema_backed import Column, TableSchema
@@ -40,6 +41,7 @@ __all__ = [
     "ordered_write",
     "scan_statement",
     "upsert_write",
+    "where_statement",
 ]
 
 _TARGET: Final = "tt3_t"
@@ -105,7 +107,7 @@ class _Binder:
     """the parameters of one job, named in the order they are bound."""
 
     def __init__(self) -> None:
-        self.parameters: list[QueryParameter] = []
+        self.parameters: tuple[QueryParameter, ...] = ()
 
     def bind(self, column: Column, value: Any) -> str:
         """bind ``value`` for ``column``.
@@ -118,8 +120,82 @@ class _Binder:
         :rtype: str
         """
         name = parameter_name(len(self.parameters) + 1)
-        self.parameters.append(column_parameter(name, column, value))
+        self.parameters = (*self.parameters, column_parameter(name, column, value))
         return f"@{name}"
+
+    def bind_all(self, column: Column, values: Sequence[Any]) -> str:
+        """bind ``values`` as one array to compare with ``column``.
+
+        :param column: the column the values are compared with
+        :ptype column: Column
+        :param values: the values
+        :ptype values: Sequence[Any]
+        :return: the array parameter's reference in a statement
+        :rtype: str
+        """
+        name = parameter_name(len(self.parameters) + 1)
+        self.parameters = (*self.parameters, column_values_parameter(name, column, values))
+        return f"@{name}"
+
+
+class _FilterSpelling:
+    """a row filter's conditions as GoogleSQL writes them, the spelling
+    :func:`~threetears.core.backends.row_filter.conditions` asks.
+
+    :param binder: the job's parameters
+    :ptype binder: _Binder
+    """
+
+    def __init__(self, binder: _Binder) -> None:
+        self._binder = binder
+
+    def name(self, name: str) -> str:
+        """``name`` in backticks.
+
+        :param name: the name
+        :ptype name: str
+        :return: the quoted name
+        :rtype: str
+        """
+        return quoted_name(name)
+
+    def value(self, column: Column, value: Any) -> str:
+        """bind ``value``, typed by ``column``.
+
+        :param column: the column compared
+        :ptype column: Column
+        :param value: the value
+        :ptype value: Any
+        :return: the parameter's reference
+        :rtype: str
+        """
+        return self._binder.bind(column, value)
+
+    def one_of(self, schema: TableSchema, column: Column, values: Sequence[Any]) -> str:
+        """```column` IN UNNEST(@pN)``, the values one array parameter.
+
+        :param schema: the column's table
+        :ptype schema: TableSchema
+        :param column: the column compared
+        :ptype column: Column
+        :param values: the values
+        :ptype values: Sequence[Any]
+        :return: the test
+        :rtype: str
+        """
+        return f"{quoted_name(column.name)} IN UNNEST({self._binder.bind_all(column, values)})"
+
+    def matches(self, column: Column, pattern: str) -> str:
+        """```column` LIKE @pN``.
+
+        :param column: the column compared
+        :ptype column: Column
+        :param pattern: the pattern
+        :ptype pattern: str
+        :return: the test
+        :rtype: str
+        """
+        return f"{quoted_name(column.name)} LIKE {self._binder.bind(column, pattern)}"
 
 
 def _written(binder: _Binder, schema: TableSchema, column: Column, value: Any) -> str:
@@ -374,7 +450,7 @@ def _update_under_fence(schema: TableSchema, row: dict[str, Any], cas: datetime)
         f"WHERE {_key_is(schema, key)} AND {fence} = {held}"
     )
     after = _unique_checks(schema, [key])
-    return Write(schema.name, (statement,), tuple(binder.parameters), locked=bool(after), after=after)
+    return Write(schema.name, (statement,), binder.parameters, locked=bool(after), after=after)
 
 
 def _source_key(schema: TableSchema, binder: _Binder, columns: Sequence[Column], first: int) -> dict[str, str]:
@@ -430,9 +506,7 @@ def upsert_write(schema: TableSchema, row: Mapping[str, Any], cas: datetime | No
             _insert_clause(columns),
         ]
         statement = _merge(schema, source, clauses)
-        return Write(
-            schema.name, (statement,), tuple(binder.parameters), locked=True, after=_unique_checks(schema, [key])
-        )
+        return Write(schema.name, (statement,), binder.parameters, locked=True, after=_unique_checks(schema, [key]))
     columns = schema_sql.insert_columns_for_data(schema, data)
     source = _source(binder, schema, columns, [data])
     key = _source_key(schema, binder, columns, 0)
@@ -452,7 +526,7 @@ def upsert_write(schema: TableSchema, row: Mapping[str, Any], cas: datetime | No
     return Write(
         schema.name,
         (statement,),
-        tuple(binder.parameters),
+        binder.parameters,
         locked=True,
         before=before,
         after=_unique_checks(schema, [key]),
@@ -490,7 +564,7 @@ def ordered_write(schema: TableSchema, row: Mapping[str, Any]) -> Write:
         source,
         [f"WHEN MATCHED AND {older} THEN UPDATE SET {_set_clause(mutable, named)}", _insert_clause(columns)],
     )
-    return Write(schema.name, (statement,), tuple(binder.parameters), locked=True, after=_unique_checks(schema, [key]))
+    return Write(schema.name, (statement,), binder.parameters, locked=True, after=_unique_checks(schema, [key]))
 
 
 def _one_row_a_key(schema: TableSchema, rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -620,7 +694,7 @@ def _bulk_write(schema: TableSchema, columns: Sequence[Column], batches: Sequenc
     return Write(
         schema.name,
         tuple(statements),
-        tuple(binder.parameters),
+        binder.parameters,
         locked=True,
         before=(_key_free_check(schema, keys),) if updated is None else (),
         after=_unique_checks(schema, keys),
@@ -640,7 +714,7 @@ def delete_write(schema: TableSchema, pk: Mapping[str, Any]) -> Write:
     binder = _Binder()
     key = _row_key(binder, schema, dict(pk))
     statement = f"DELETE FROM {quoted_name(schema.name)} WHERE {_key_is(schema, key)}"  # noqa: S608 - registered names
-    return Write(schema.name, (statement,), tuple(binder.parameters))
+    return Write(schema.name, (statement,), binder.parameters)
 
 
 def _projection(schema: TableSchema) -> str:
@@ -667,7 +741,7 @@ def fetch_statement(schema: TableSchema, pk: Mapping[str, Any]) -> tuple[str, li
     binder = _Binder()
     key = _row_key(binder, schema, dict(pk))
     statement = f"SELECT {_projection(schema)} FROM {quoted_name(schema.name)} WHERE {_key_is(schema, key)}"  # noqa: S608 - registered names
-    return statement, binder.parameters
+    return statement, list(binder.parameters)
 
 
 def scan_statement(
@@ -698,20 +772,93 @@ def scan_statement(
             raise ValueError(f"BigQueryL3Backend.scan: {schema.name!r} has no column {name!r} to filter on")
         quoted = quoted_name(name)
         conditions.append(f"{quoted} IS NULL" if value is None else f"{quoted} = {binder.bind(column, value)}")
-    keys = schema.pk_columns
     if after is not None:
-        steps = []
-        for depth, name in enumerate(keys):
-            column = schema.column(name)
-            equal = [f"{quoted_name(k)} = {binder.bind(schema.column(k), after[k])}" for k in keys[:depth]]
-            steps.append(
-                "(" + " AND ".join([*equal, f"{quoted_name(name)} > {binder.bind(column, after[name])}"]) + ")"
-            )
-        conditions.append("(" + " OR ".join(steps) + ")")
+        conditions.append(_past(binder, schema, after))
     where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
-    order = ", ".join(quoted_name(name) for name in keys)
     statement = (
         f"SELECT {_projection(schema)} FROM {quoted_name(schema.name)}{where} "  # noqa: S608 - registered names
-        f"ORDER BY {order} LIMIT {int(limit)}"
+        f"ORDER BY {_key_order(schema)} LIMIT {int(limit)}"
     )
-    return statement, binder.parameters
+    return statement, list(binder.parameters)
+
+
+def _key_order(schema: TableSchema) -> str:
+    """the key's columns, as a read orders by them.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :return: the order list
+    :rtype: str
+    """
+    return ", ".join(quoted_name(name) for name in schema.pk_columns)
+
+
+def _past(binder: _Binder, schema: TableSchema, after: Mapping[str, Any]) -> str:
+    """the condition that a row's key is past the key ``after``, in key order.
+
+    GoogleSQL compares no rows, so it is written out a column at a time: past the first key column, or equal on it
+    and past the second, and so on.
+
+    :param binder: the job's parameters
+    :ptype binder: _Binder
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param after: the key of the last row of the page before
+    :ptype after: Mapping[str, Any]
+    :return: the condition
+    :rtype: str
+    """
+    keys = schema.pk_columns
+    steps = []
+    for depth, name in enumerate(keys):
+        column = schema.column(name)
+        equal = [f"{quoted_name(k)} = {binder.bind(schema.column(k), after[k])}" for k in keys[:depth]]
+        steps.append("(" + " AND ".join([*equal, f"{quoted_name(name)} > {binder.bind(column, after[name])}"]) + ")")
+    return "(" + " OR ".join(steps) + ")"
+
+
+def where_statement(
+    schema: TableSchema,
+    schema_of: Callable[[str], TableSchema | None],
+    where: RowFilter,
+    columns: Sequence[str],
+    *,
+    after: Mapping[str, Any] | None,
+    limit: int,
+    newest_by: str | None,
+) -> tuple[str, list[QueryParameter]]:
+    """one statement of a filtered read: a page in key order, or the newest rows by a column.
+
+    A page selects the key's columns beside those asked for, so the next page can start after its last row.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :param where: the filter, already checked against the schemas
+    :ptype where: RowFilter
+    :param columns: the columns asked for
+    :ptype columns: Sequence[str]
+    :param after: the key of the last row of the page before, or ``None`` for the first page
+    :ptype after: Mapping[str, Any] | None
+    :param limit: the most rows the statement answers
+    :ptype limit: int
+    :param newest_by: the column to order by, newest first and a null last, or ``None`` for key order
+    :ptype newest_by: str | None
+    :return: the statement and its parameters
+    :rtype: tuple[str, list[QueryParameter]]
+    """
+    binder = _Binder()
+    written = conditions(where, schema, schema_of, _FilterSpelling(binder))
+    if after is not None:
+        written.append(_past(binder, schema, after))
+    selected = [*columns, *(name for name in schema.pk_columns if name not in columns)]
+    order = _key_order(schema)
+    if newest_by is not None:
+        order = f"{quoted_name(newest_by)} DESC NULLS LAST, {order}"
+    statement = (
+        f"SELECT {', '.join(quoted_name(name) for name in selected)} FROM {quoted_name(schema.name)}"  # noqa: S608
+        + (f" WHERE {' AND '.join(written)}" if written else "")
+        + f" ORDER BY {order} LIMIT {int(limit)}"
+    )
+    return statement, list(binder.parameters)

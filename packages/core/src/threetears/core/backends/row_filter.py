@@ -15,20 +15,22 @@ kind, all of which a row must meet:
 ==============  ===========================================================================================
 
 A store checks a filter against its registered schemas (:func:`checked`) before it builds a statement, so no name a
-caller gave reaches one unchecked, and renders it through its own :class:`Spelling` (:func:`conditions`): the
+caller gave reaches one unchecked, and renders it through its own spelling (:func:`conditions`): the
 engines differ in how a set of values is bound and how a pattern is matched, and in nothing else here.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from threetears.core.backends import schema_sql
-from threetears.interfaces.keyed.filters import quote_identifier
+from threetears.core.keyset import keyset_pages
+from threetears.interfaces.keyed.filters import Fragment, quote_identifier
 
 if TYPE_CHECKING:
     from threetears.core.collections.schema_backed import Column, TableSchema
@@ -37,9 +39,11 @@ __all__ = [
     "Membership",
     "PostgresSpelling",
     "RowFilter",
-    "Spelling",
     "checked",
     "conditions",
+    "newest_checked",
+    "projected",
+    "read_where",
 ]
 
 #: the condition no row meets, as every engine here reads it
@@ -157,7 +161,7 @@ class RowFilter:
         )
 
 
-class Spelling(Protocol):
+class _Spelling(Protocol):
     """how one engine writes the pieces of a condition, and the parameters it has bound for them."""
 
     def name(self, name: str) -> str:
@@ -222,9 +226,9 @@ class PostgresSpelling:
     def __init__(self, first: int = 1) -> None:
         self._first = first
         #: the parameters bound so far, in order
-        self.params: list[Any] = []
+        self.params: tuple[Any, ...] = ()
 
-    def _bound(self, value: Any) -> str:
+    def bind(self, value: Any) -> str:
         """bind ``value`` as the next parameter.
 
         :param value: the value as the driver takes it
@@ -232,7 +236,7 @@ class PostgresSpelling:
         :return: its placeholder
         :rtype: str
         """
-        self.params.append(value)
+        self.params = (*self.params, value)
         return f"${self._first + len(self.params) - 1}"
 
     def name(self, name: str) -> str:
@@ -255,7 +259,7 @@ class PostgresSpelling:
         :return: its placeholder
         :rtype: str
         """
-        return self._bound(schema_sql.normalize_write_value(column, value))
+        return self.bind(schema_sql.normalize_write_value(column, value))
 
     def one_of(self, schema: TableSchema, column: Column, values: Sequence[Any]) -> str:
         """``"column" = ANY($n::type[])``, the values one array parameter.
@@ -271,7 +275,7 @@ class PostgresSpelling:
         """
         array = schema_sql.key_array_type(schema, column.name)
         held = [schema_sql.normalize_write_value(column, value) for value in values]
-        return f"{self.name(column.name)} = ANY({self._bound(held)}::{array})"
+        return f"{self.name(column.name)} = ANY({self.bind(held)}::{array})"
 
     def matches(self, column: Column, pattern: str) -> str:
         """``"column" LIKE $n``.
@@ -283,7 +287,7 @@ class PostgresSpelling:
         :return: the test
         :rtype: str
         """
-        return f"{self.name(column.name)} LIKE {self._bound(pattern)}"
+        return f"{self.name(column.name)} LIKE {self.bind(pattern)}"
 
 
 def _column(schema: TableSchema, name: str, *, what: str) -> Column:
@@ -361,11 +365,11 @@ def checked(where: RowFilter, schema: TableSchema, schema_of: Callable[[str], Ta
             _column(other, name, what="within")
 
 
-def _equal(spelling: Spelling, schema: TableSchema, name: str, value: Any) -> str:
+def _equal(spelling: _Spelling, schema: TableSchema, name: str, value: Any) -> str:
     """the test that the column ``name`` holds ``value``, a null when it is None.
 
     :param spelling: the engine's spelling
-    :ptype spelling: Spelling
+    :ptype spelling: _Spelling
     :param schema: the column's table
     :ptype schema: TableSchema
     :param name: the column
@@ -385,7 +389,7 @@ def conditions(
     where: RowFilter,
     schema: TableSchema,
     schema_of: Callable[[str], TableSchema | None],
-    spelling: Spelling,
+    spelling: _Spelling,
     *,
     with_equals: bool = True,
 ) -> list[str]:
@@ -398,7 +402,7 @@ def conditions(
     :param schema_of: the registered schema of a table by name
     :ptype schema_of: Callable[[str], TableSchema | None]
     :param spelling: the engine's spelling, which binds the parameters
-    :ptype spelling: Spelling
+    :ptype spelling: _Spelling
     :param with_equals: False to leave ``equals`` out, for a reader that takes the equality filters itself
     :ptype with_equals: bool
     :return: the conditions; none for a filter that names every row
@@ -431,3 +435,145 @@ def conditions(
         )
         written.append(f"{spelling.name(membership.column)} IN ({inner})")
     return written
+
+
+def projected(schema: TableSchema, columns: Sequence[str] | None) -> list[str]:
+    """the columns a filtered read answers: those asked for, or every declared one.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param columns: the columns asked for, or None for all
+    :ptype columns: Sequence[str] | None
+    :return: the column names, in the order asked
+    :rtype: list[str]
+    :raises ValueError: when none is asked for, or one is not a column of the table
+    """
+    if columns is None:
+        return [column.name for column in schema.columns]
+    if isinstance(columns, str):
+        raise ValueError("columns must be a sequence of column names, not one str")
+    names = list(columns)
+    if not names:
+        raise ValueError(f"a read of {schema.name!r} must ask for at least one column")
+    for name in names:
+        if schema.get_column(name) is None:
+            raise ValueError(f"{schema.name!r} has no column {name!r} to read")
+    return names
+
+
+def newest_checked(schema: TableSchema, newest_by: str, limit: int | None, most: int) -> None:
+    """refuse a newest-first read the store cannot answer in one statement.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param newest_by: the column the rows are ordered by, newest first
+    :ptype newest_by: str
+    :param limit: the most rows asked for
+    :ptype limit: int | None
+    :param most: the most rows one statement of the store answers
+    :ptype most: int
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when the column is unknown or cannot be ordered, no limit is given, or it passes ``most``
+    """
+    _column(schema, newest_by, what="newest_by")
+    if limit is None:
+        raise ValueError(f"a newest-first read of {schema.name!r} needs a limit: it is one statement, never paged")
+    if limit > most:
+        raise ValueError(
+            f"a newest-first read of {schema.name!r} answers at most {most} rows in its one statement, not {limit}"
+        )
+
+
+async def read_where(
+    reader: Any,
+    schema: TableSchema,
+    schema_of: Callable[[str], TableSchema | None],
+    where: RowFilter,
+    *,
+    spelling: Callable[[], PostgresSpelling],
+    columns: Sequence[str] | None,
+    newest_by: str | None,
+    limit: int | None,
+    page_size: int,
+    table: str | None,
+) -> list[dict[str, Any]]:
+    """the rows of a table a filter names, read as the Postgres and the SQLite store read them.
+
+    In key order the read is paged by the declared index the equality conditions lead
+    (:meth:`TableSchema.keyset_order`), ``page_size`` rows a statement, as a scan is. Newest first it is one statement.
+
+    :param reader: what runs the statements: the store, or a caller's connection of it
+    :ptype reader: Any
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :param where: the filter
+    :ptype where: RowFilter
+    :param spelling: makes the store's spelling, its parameters numbered from ``$1``
+    :ptype spelling: Callable[[], PostgresSpelling]
+    :param columns: the columns to answer, or None for every declared one
+    :ptype columns: Sequence[str] | None
+    :param newest_by: a column to order by, newest first and a null last, or None for key order
+    :ptype newest_by: str | None
+    :param limit: the most rows to answer, or None for all (key order only)
+    :ptype limit: int | None
+    :param page_size: the most rows one statement of the store answers
+    :ptype page_size: int
+    :param table: the table as the pager is told it (a versioned or stamped table's live rows), or None
+    :ptype table: str | None
+    :return: the rows, read-coerced, holding the columns asked for
+    :rtype: list[dict[str, Any]]
+    :raises ValueError: when the filter, a column or the limit is refused
+    """
+    checked(where, schema, schema_of)
+    names = projected(schema, columns)
+    if limit is not None and limit < 1:
+        raise ValueError(f"a read of {schema.name!r} with a limit asks for at least one row, not {limit}")
+    source = f"FROM {quote_identifier(schema.name)}"
+    if newest_by is not None:
+        newest_checked(schema, newest_by, limit, page_size)
+        if schema.row_epoch is not None:
+            raise ValueError(
+                f"{schema.name!r} keeps a row epoch, and a newest-first read is not offered on such a table"
+            )
+        whole = spelling()
+        written = conditions(where, schema, schema_of, whole)
+        order = ", ".join(quote_identifier(name) for name in schema.pk_columns)
+        statement = (
+            f"SELECT {schema_sql.build_select_column_list(schema, names)} {source}"  # noqa: S608 - checked names
+            + (f" WHERE {' AND '.join(written)}" if written else "")
+            + f" ORDER BY {quote_identifier(newest_by)} DESC NULLS LAST, {order} LIMIT {int(limit or 0)}"
+        )
+        return [schema_sql.coerce_row(schema, dict(row)) for row in await reader.fetch(statement, *whole.params)]
+    # the pager takes the equality filters itself, to page by the index they lead; it compares each with ``=``, which
+    # no null meets, so a filter on a null is written beside them
+    pinned = {
+        name: schema_sql.normalize_write_value(schema.column(name), value)
+        for name, value in where.equals.items()
+        if value is not None
+    }
+    order_by = schema.keyset_order(pinned)
+    selected = names + [name for name in order_by if name not in names]
+    rest = spelling()
+    written = [f"{rest.name(name)} IS NULL" for name, value in where.equals.items() if value is None]
+    written += conditions(where, schema, schema_of, rest, with_equals=False)
+    rows: list[dict[str, Any]] = []
+    pages = keyset_pages(
+        reader,
+        f"SELECT {schema_sql.build_select_column_list(schema, selected)} {source}",  # noqa: S608 - checked names
+        list(order_by),
+        where=pinned,
+        page_size=page_size if limit is None else min(page_size, limit),
+        conditions=[Fragment(sql="(" + " AND ".join(written) + ")", params=rest.params)] if written else [],
+        lead_array=schema.hashed_lead_array(order_by),
+        table=table,
+    )
+    async with aclosing(pages) as read:
+        async for page in read:
+            rows.extend(page)
+            if limit is not None and len(rows) >= limit:
+                break
+    kept = rows if limit is None else rows[:limit]
+    return [schema_sql.coerce_row(schema, {name: row[name] for name in names}) for row in kept]

@@ -40,7 +40,8 @@ _WHEN = datetime(2026, 1, 2, tzinfo=UTC)
 def _written(where: RowFilter, *, first: int = 1, with_equals: bool = True) -> tuple[list[str], list[object]]:
     checked(where, _THINGS, _SCHEMAS.get)
     spelling = PostgresSpelling(first)
-    return conditions(where, _THINGS, _SCHEMAS.get, spelling, with_equals=with_equals), spelling.params
+    written = conditions(where, _THINGS, _SCHEMAS.get, spelling, with_equals=with_equals)
+    return written, list(spelling.params)
 
 
 class TestTheValue:

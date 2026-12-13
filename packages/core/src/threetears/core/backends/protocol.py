@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, runtime_checkab
 from uuid import UUID
 
 if TYPE_CHECKING:
+    from threetears.core.backends.row_filter import RowFilter
     from threetears.core.collections.schema_backed import TableSchema
 
 __all__ = [
@@ -50,6 +51,7 @@ __all__ = [
     "CopyingStore",
     "DurableStore",
     "FileLoad",
+    "FilteredReadingStore",
     "ArrowGoneMarkingStore",
     "GoneMarkingStore",
     "KeyLedReadingStore",
@@ -1078,6 +1080,53 @@ class KeyLedReadingStore(Protocol):
         :ptype conn: Any
         :return: the rows
         :rtype: list[dict[str, Any]]
+        """
+        ...
+
+
+@runtime_checkable
+class FilteredReadingStore(Protocol):
+    """A durable store that reads the rows of one table a :class:`~threetears.core.backends.row_filter.RowFilter`
+    names: values a column holds or does not, patterns, an age, a membership in another table.
+
+    For a read :meth:`DurableStore.scan`'s equality filters cannot name. The Postgres, SQLite and BigQuery stores
+    conform, with the same answers. No method takes SQL.
+    """
+
+    async def fetch_where(
+        self,
+        table: str,
+        where: RowFilter,
+        *,
+        columns: Sequence[str] | None = None,
+        newest_by: str | None = None,
+        limit: int | None = None,
+        conn: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Read the rows of ``table`` that ``where`` names, each as ``fetch_one`` reads it.
+
+        In key order the read is paged as :meth:`DurableStore.scan` is, by the declared index the filter's equality
+        conditions lead, so no statement reads more than the store's page; a filter with no condition reads every
+        row. With ``newest_by`` it is one statement: the rows ordered by that column, newest first, a row holding
+        no value last, rows of one value in key order.
+
+        :param table: the table; its schema registered with the store
+        :ptype table: str
+        :param where: the rows to read
+        :ptype where: RowFilter
+        :param columns: the columns each row answers, in any order; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param newest_by: the column to order by, newest first; key order when None
+        :ptype newest_by: str | None
+        :param limit: the most rows to answer; required with ``newest_by``, every row named when None
+        :ptype limit: int | None
+        :param conn: the caller's transaction handle the read runs on; ``None`` uses the backend's own
+        :ptype conn: Any
+        :return: the rows, in the order read
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names a column or table
+            the store does not hold or asks what a column's type cannot answer, ``limit`` is under one, or
+            ``newest_by`` is given without a limit or with one past what a statement answers
         """
         ...
 

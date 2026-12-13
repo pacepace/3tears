@@ -63,7 +63,9 @@ from threetears.core.backends.bigquery.writes import (
     ordered_write,
     scan_statement,
     upsert_write,
+    where_statement,
 )
+from threetears.core.backends.row_filter import RowFilter, checked, newest_checked, projected
 from threetears.core.declared import whole_read
 from threetears.observe import contained, get_logger
 
@@ -913,6 +915,63 @@ class BigQueryL3Backend:
                 return found
             last = {name: page[-1][name] for name in schema.pk_columns}
             statement, parameters = scan_statement(schema, wanted, last, _SCAN_PAGE_ROWS)
+
+    async def fetch_where(
+        self,
+        table: str,
+        where: RowFilter,
+        *,
+        columns: Sequence[str] | None = None,
+        newest_by: str | None = None,
+        limit: int | None = None,
+        conn: Any = None,
+    ) -> list[dict[str, Any]]:
+        """the rows of ``table`` that ``where`` names, read-coerced
+        (:class:`~threetears.core.backends.protocol.FilteredReadingStore`).
+
+        In key order the read is a page of the key a statement, as :meth:`scan` is. With ``newest_by`` it is one
+        statement, newest first, a row holding no value last.
+
+        :param table: the table
+        :ptype table: str
+        :param where: the rows to read
+        :ptype where: RowFilter
+        :param columns: the columns each row answers; every declared column when None
+        :ptype columns: Sequence[str] | None
+        :param newest_by: the column to order by, newest first; key order when None
+        :ptype newest_by: str | None
+        :param limit: the most rows to answer; required with ``newest_by``
+        :ptype limit: int | None
+        :param conn: a connection of this store whose transaction the read runs in, or ``None``
+        :ptype conn: Any
+        :return: the rows, in the order read
+        :rtype: list[dict[str, Any]]
+        :raises ValueError: when the table is not registered, the filter or ``columns`` names what the store does
+            not hold, ``limit`` is under one, or ``newest_by`` is given without a limit or with one past a page
+        """
+        schema = self._schema(table)
+        checked(where, schema, self._schemas.get)
+        names = projected(schema, columns)
+        if limit is not None and limit < 1:
+            raise ValueError(f"a read of {table!r} with a limit asks for at least one row, not {limit}")
+        if newest_by is not None:
+            newest_checked(schema, newest_by, limit, _SCAN_PAGE_ROWS)
+        await self._ready(table, schema, conn)
+        for membership in where.within:
+            await self._ready(membership.table, self._schema(membership.table), conn)
+        found: list[dict[str, Any]] = []
+        after: dict[str, Any] | None = None
+        while True:
+            size = _SCAN_PAGE_ROWS if limit is None else min(_SCAN_PAGE_ROWS, limit - len(found))
+            statement, parameters = where_statement(
+                schema, self._schemas.get, where, names, after=after, limit=size, newest_by=newest_by
+            )
+            page = await self._query(statement, parameters, conn)
+            found.extend(page)
+            if newest_by is not None or len(page) < size or (limit is not None and len(found) >= limit):
+                break
+            after = {name: page[-1][name] for name in schema.pk_columns}
+        return [self._read(schema, {name: row[name] for name in names}) for row in found]
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """remove every row of ``table``; an empty table is not an error.
