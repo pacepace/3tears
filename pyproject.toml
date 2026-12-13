@@ -484,6 +484,10 @@ markers = [
     # suite leaves them out; the certification command sends them to the pool as .testament.toml's `simulation` suite:
     # `uv run python packages/evals/scripts/certify_stats.py` (docs/testing.md, "Statistical simulations").
     "long_simulation: a shard of the statistics certification; left out of the unit suite, run only by its command",
+    # testament's own mark for its per-test pin (.testament.toml's [suites.default.pin]; docs/testing.md, "The pinned
+    # clock"): clock="live" or entropy="live" keeps that read on the real source for one test, clock="frozen" stands its
+    # clock at its anchor; a live part with why= declares the test. On plain pytest it does nothing.
+    "testament_pin(clock, entropy, why): set testament's pinned clock or entropy for this test (live, or a frozen clock)",
 ]
 # Note on the `allowed_objects` warning:
 # `langgraph.checkpoint.serde.jsonplus` instantiates a module-level
