@@ -876,10 +876,11 @@ async def test_a_judging_refused_because_a_recorded_result_was_unpriced_states_n
     ) in _stopping_line(caplog)
     read = _run_get_text(host, run, stopped)
     assert (
-        "the cap first refused a cell's rubric dims, which asked it to hold $0.50, after a recorded result spent what "
-        "could not be priced, which refuses every hold"
+        "; 1 cell not judged, as the cap refused their judging; the cap first refused a cell's rubric dims, which asked "
+        "it to hold $0.50, after a recorded result spent what could not be priced, which refuses every hold"
     ) in read, read
-    assert "of the cap left for it" not in read
+    stop_line = next(line for line in read.splitlines() if "stopped by" in line)
+    assert "too little left" not in stop_line and "of the cap left for it" not in stop_line, stop_line
 
 
 async def test_the_record_keeps_the_first_refusal_and_each_later_one_is_logged_with_its_own_hold(
@@ -1158,6 +1159,13 @@ async def test_a_dim_the_judge_failed_before_the_cap_ran_out_leaves_the_cell_the
     assert stopped is not None
     (stop,) = stopped.stops
     assert (stop.currency, stop.cells_not_judged) == ("cost_usd", not_judged)
+    # Unpriced, its second dim refused once the run's spend reached the cap: the line's reasons follow that cause.
+    assert stop.refusal == HoldRefusal(phase="rubric_dims", cause="unpriced_phase")
+    if not_judged:
+        assert budget_stop_line(stopped.stops).endswith(
+            "; 1 cell not judged, as the cap refused their judging; the cap first refused a cell's rubric dims, which "
+            "could not be priced; sent one call at a time, it was refused once the run's spend reached the cap"
+        )
 
 
 class _StopsFirstKind(ToyExtractorKind):

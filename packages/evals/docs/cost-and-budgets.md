@@ -182,7 +182,8 @@ does not bind, never the thing that ends a comparison.
 judging aside before the cap was reached. When both ceilings are reached at the same boundary, both are recorded. The
 run's summary prints one line written from the records, never from prose, for example `stopped by its metered-call
 ceiling: 40 of 40 at the stop, 47 once 3 running cells finished (+7); 12 cells not started`, which ends `; 2 cells
-not judged, as the cap had too little left for their judging` when the cost cap set any aside; money reads as `$`.
+not judged, as the cap had too little left for their judging` when the cost cap set any aside (`as the cap refused
+their judging` where the refusal it records, below, was for something it could not price); money reads as `$`.
 **The hold the cap refused is stated, so the cap can be sized from it.** When the cost cap stopped the run by
 refusing a running cell's judging or a claim criterion, its record also stores the first hold it refused,
 `refusal` (a `HoldRefusal`; absent when no hold was refused): its `phase` (`rubric_dims` or `claim_criterion`, with
