@@ -22,7 +22,9 @@ start), so it seeks by the leading bound and applies the expansion in storage, a
 then reads at most the rows of the cursor's leading value that the page before already read. With only
 the row comparison YugabyteDB rechecks it above storage and cannot push the page's ``LIMIT`` down, reading
 twice a page; with only the expansion Postgres plans a bitmap scan and sorts. A one-column key needs none
-of this: ``(k1) > ($1)`` is a plain comparison both seek by.
+of this: ``(k1) > ($1)`` is a plain comparison both seek by. A versioned table's page on Postgres names the row
+comparison alone (:func:`_planned`): there the other two forms only lower the planner's estimate of the rows that
+pass, which sent a page whose prefix had little left to a bitmap scan sorting all of it.
 
 **A hashed lead (YugabyteDB).** YugabyteDB hashes a key's first column unless its declaration says ``ASC``: the
 rows of one lead value sit in one bucket, in the order of the rest of the key, and the buckets in no order at all.
@@ -78,10 +80,12 @@ from threetears.interfaces.keyed.keys import (
     NEWEST_KEPT,
     NEWEST_LIVE,
     NEWEST_VERSIONS,
+    RESET_FLOOR,
     VersionedTable,
     newest_relation,
     newest_settings,
     next_newest_keys,
+    reset_floor,
 )
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.observe import get_logger
@@ -307,7 +311,7 @@ async def keyset_pages(
         quote,
         mark,
         _live_conditions(l3, table, select_from, conditions),
-        _newest(l3, table, select_from),
+        await _planned(l3, _newest(l3, table, select_from)),
     )
     reads = _DictReads(l3, page_size)
     pinned = await _pinned_lead(l3, shape, lead_array)
@@ -398,7 +402,7 @@ async def keyset_arrow_pages(
         quote,
         mark,
         _live_conditions(l3, table, select_from, conditions),
-        _newest(l3, table, select_from),
+        await _planned(l3, _newest(l3, table, select_from)),
     )
     reads = _ArrowReads(l3, page_size, types)
     pinned = await _pinned_lead(l3, shape, lead_array)
@@ -614,12 +618,17 @@ class _Newest:
     :ivar projection: ``select_from``'s select list
     :ivar alias: the alias the relation is read by: the table's own bare name, so a projection naming its columns by
         the table still reads them
+    :ivar row_seek: name a page's cursor by the row comparison alone (PostgreSQL: :func:`_planned`)
+    :ivar floor: the table's reset floor, read once for the read and named in each page as a number (PostgreSQL:
+        :func:`_planned`); read in each page's statement when None
     """
 
     table: VersionedTable
     read_as: str
     projection: str
     alias: str
+    row_seek: bool = False
+    floor: int | None = None
 
 
 def _source(select_from: str) -> str:
@@ -697,6 +706,36 @@ def _newest(l3: Any, table: str | None, select_from: str) -> _Newest | None:
         raise ValueError(f"a keyset read of the versioned table {table} names its columns, never *")
     bare = table.replace('"', "").rsplit(".", 1)[-1]
     return _Newest(versioned, table, projection, quote_identifier(bare))
+
+
+async def _planned(l3: Any, newest: _Newest | None) -> _Newest | None:
+    """a versioned read's newest form, as PostgreSQL pages it: its cursor named by the row comparison alone and its
+    reset floor read once for the read and named in each page as a number; YugabyteDB's as it came.
+
+    WHY (#1502, PostgreSQL 16): PostgreSQL's primary key cannot hold ``epoch DESC``, so a page is an ordered index scan
+    with an incremental sort that stops at its ``LIMIT``, or a bitmap scan that reads and sorts every row left in the
+    prefix, chosen by the planner's estimate of the rows that pass. The cursor's three forms (the module's "How a page
+    steps past its cursor") multiplied that estimate down, and the floor as a subquery is a value the planner cannot
+    see (a guessed third): once fewer than about 12,000 rows of the prefix were left, every page read all of them
+    (97,437 rows for 24,000 versions; ``test_keyset_newest_pages_plan_live.py``). Either alone still read about three
+    times the versions; both, about once. YugabyteDB seeks by the other two forms, and its key holds ``epoch DESC``.
+
+    WHY once a read and not a page: one small read for the read, not one each page (a rail round trip each). A reset
+    written while the read runs leaves its later pages answering the versions it hides, as if read before it, as its
+    earlier pages already were.
+
+    :param l3: the reader
+    :ptype l3: Any
+    :param newest: the read's newest form, or None for a read of a table not versioned
+    :ptype newest: _Newest | None
+    :return: the form to page by
+    :rtype: _Newest | None
+    """
+    if newest is None or await known_on_yugabyte(l3):
+        return newest
+    statement = reset_floor(newest.table, newest.read_as)
+    floor = None if statement is None else int((await l3.fetch(statement))[0][RESET_FLOOR])
+    return replace(newest, row_seek=True, floor=floor)
 
 
 @dataclass(frozen=True)
@@ -1465,7 +1504,7 @@ class _KeysetStatement:
         self._quoted = [quote(column) for column in key]
         self._row_seek = row_seek
 
-    def _past(self, before: int, skip: int = 0) -> str:
+    def _past(self, before: int, skip: int = 0, *, row_seek: bool = False) -> str:
         """the condition naming the rows past the cursor, its values the parameters after the first ``before``.
 
         The leading bound, the row comparison and its expansion (the module's "How a page steps past its
@@ -1477,6 +1516,9 @@ class _KeysetStatement:
         :param skip: the leading key columns the filters pin by equality, left out of the comparison (their cursor
             values are not bound)
         :ptype skip: int
+        :param row_seek: name only the row comparison, as a statement built ``row_seek`` does (a versioned page on
+            PostgreSQL: :func:`_planned`)
+        :ptype row_seek: bool
         :return: the condition
         :rtype: str
         """
@@ -1486,7 +1528,7 @@ class _KeysetStatement:
             for index, column in enumerate(key, start=1)
         ]
         row = f"({', '.join(quoted)}) > ({', '.join(marks)})"
-        if len(key) == 1 or self._row_seek:
+        if len(key) == 1 or self._row_seek or row_seek:
             return row if len(key) > 1 or not skip else f"{quoted[0]} > {marks[0]}"
         expanded = f"{quoted[-1]} > {marks[-1]}"
         for column, mark in zip(reversed(quoted[:-1]), reversed(marks[:-1]), strict=True):
@@ -1572,7 +1614,7 @@ class _KeysetStatement:
             # after a pinned (hashed) lead, and takes one naming the lead too as a filter over the whole state, read
             # again from its start each page (20,000 versions read as 50,941 in 4 pages, 2026-11-25)
             skip = self._pinned_lead()
-            inside.append(self._past(len(self._values), skip))
+            inside.append(self._past(len(self._values), skip, row_seek=newest.row_seek))
             params += list(cursor)[skip:]
         # the page's own order cuts its keys, the order its cursor steps in: the key's alone skipped keys of a read
         # paging in another (newest_relation's order)
@@ -1584,6 +1626,7 @@ class _KeysetStatement:
             counted=True,
             flagged=True,
             order=self._newest_order,
+            floor=newest.floor,
         )
         kept = " AND ".join([quote_identifier(NEWEST_LIVE), *outside])
         return (

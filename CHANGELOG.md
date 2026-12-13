@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core, interfaces: a versioned keyset read on Postgres reads each page's own rows, not the rest of its prefix
+
+**Fixed:** on Postgres, a keyset read of a versioned table re-read every row left in its prefix on each page once
+fewer than about 12,000 were left: the planner chose a bitmap scan and a full sort over the ordered index scan that
+stops at the page's `LIMIT`. Two conditions misled its estimate: the cursor named three ways at once (the leading bound
+and the expansion are YugabyteDB's), and the reset floor, a subquery whose value it cannot see. 24,000 versions read as
+97,437 rows. A versioned read on Postgres now names its cursor by the row comparison alone and reads the table's reset
+floor once, naming it in each page as a number: 25,521 rows for the same read (#1502). YugabyteDB statements are
+unchanged. A reset written while a read runs no longer hides older versions on that read's later pages.
+
+**Added:** `threetears.interfaces.keyed.keys.reset_floor` (the statement reading a table's reset floor, answered in
+`RESET_FLOOR`) and `newest_relation(..., floor=)`.
+
+**Consumers:** nothing to change.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until

@@ -80,6 +80,7 @@ __all__ = [
     "NEWEST_KEPT",
     "NEWEST_LIVE",
     "NEWEST_VERSIONS",
+    "RESET_FLOOR",
     "key_pins_within",
     "marker_seek",
     "newest_lateral",
@@ -90,6 +91,7 @@ __all__ = [
     "prefix_text",
     "register_versioned_table",
     "reset_cut",
+    "reset_floor",
     "registered_generation",
     "versioned_table",
     "declared_columns",
@@ -1155,6 +1157,13 @@ def reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
     """
     if table.resets is None:
         return None
+    return f"{row}.{quote_identifier(table.epoch)} >= {_newest_reset(table, read_as)}"
+
+
+def _newest_reset(table: VersionedTable, read_as: str) -> str:
+    """the newest reset marker's epoch of ``table`` (``resets`` declared), the lowest epoch there is when it was never
+    reset: :func:`reset_cut`'s one keyed read, a scalar."""
+    assert table.resets is not None
     schema = read_as.rsplit(".", 1)[0] + "." if "." in read_as else ""
     literal = "'" + table.name.replace("'", "''") + "'"
     newest = (
@@ -1162,7 +1171,30 @@ def reset_cut(table: VersionedTable, row: str, read_as: str) -> str | None:
         f"WHERE reset_mark.table_name = {literal} AND reset_mark.scope = chr({_TABLE_RESET_SCOPE_CODE}) "
         f"AND reset_mark.prefix = '' ORDER BY reset_mark.epoch DESC LIMIT 1)"
     )
-    return f"{row}.{quote_identifier(table.epoch)} >= coalesce({newest}, {_NO_RESET})"
+    return f"coalesce({newest}, {_NO_RESET})"
+
+
+#: the column :func:`reset_floor`'s statement answers the floor in
+RESET_FLOOR: Final = "reset_floor"
+
+
+def reset_floor(table: VersionedTable, read_as: str) -> str | None:
+    """the statement answering the reset floor of ``table`` read as ``read_as``, one row, its :data:`RESET_FLOOR` the
+    newest reset marker's epoch (the lowest epoch there is when the table was never reset), for a read that names the
+    floor as a number (:func:`newest_relation`'s ``floor``). None for a table read with no reset cut.
+
+    The same one keyed read as :func:`reset_cut`'s, its scalar selected alone.
+
+    :param table: the declaration
+    :ptype table: VersionedTable
+    :param read_as: the table as the read names it (``schema.table`` or bare): its reset markers are in its schema
+    :ptype read_as: str
+    :return: the statement, binding no parameter, or None
+    :rtype: str | None
+    """
+    if table.resets is None:
+        return None
+    return f"SELECT {_newest_reset(table, read_as)} AS {quote_identifier(RESET_FLOOR)}"
 
 
 def _live(table: VersionedTable, row: str, read_as: str) -> str:
@@ -1196,6 +1228,7 @@ def newest_relation(
     counted: bool = False,
     flagged: bool = False,
     order: Sequence[str] | None = None,
+    floor: int | None = None,
 ) -> str:
     """the ``SELECT`` answering each key's newest live version of a versioned table, read in its place:
     ``DISTINCT ON (key...) ... ORDER BY key..., epoch DESC`` over the rows ``within`` names, then the gone flag and the
@@ -1235,10 +1268,19 @@ def newest_relation(
         a state ordered by its index then the key held 1,550 of 2,400 rows, 2026-11-26). The fixed columns hold alike
         of every version of a key, so naming them in ``DISTINCT ON`` keeps one row a key all the same
     :ptype order: Sequence[str] | None
+    :param floor: the table's reset floor as read (:func:`reset_floor`), named as that number; read in the statement
+        (:func:`reset_cut`) when None. WHY (PostgreSQL, #1502): the planner cannot see a subquery's value, so it guesses
+        a third of the rows pass the floor, and a page whose prefix holds fewer than about 12,000 rows past its cursor
+        was planned as a bitmap scan sorting every one of them (97,437 rows read for 24,000 versions); named as a
+        number, as an ordered index scan stopping at the ``LIMIT``
+    :ptype floor: int | None
     :return: the ``SELECT``, its columns the table's (and those asked)
     :rtype: str
-    :raises ValueError: when ``order`` names a column past the key and the fixed ones, or not every key column
+    :raises ValueError: when ``order`` names a column past the key and the fixed ones, or not every key column; when
+        ``floor`` is given for a table read with no reset cut
     """
+    if floor is not None and table.resets is None:
+        raise ValueError(f"a reset floor names a table's reset markers, and {table.name!r} declares none")
     if order is not None:
         unknown = set(order) - {*table.key, *table.fixed}
         if unknown or not set(table.key) <= set(order) or len(set(order)) != len(order):
@@ -1260,8 +1302,12 @@ def newest_relation(
     # older reads as hidden either way; one with a newer version keeps that one). WHY: judged only after, every version
     # from before a reset was read and sorted to be dropped, so a rebuild of a reset table read the whole hidden table
     # page by page (replay of 2026-11-03, run 2026-11-27: latest_results_candidates_by_id, pages of 4.5 s on YugabyteDB)
-    floor = reset_cut(table, alias, read_as)
-    inside = [*within, floor] if floor is not None else list(within)
+    cut_by = (
+        reset_cut(table, alias, read_as)
+        if floor is None
+        else f"{alias}.{quote_identifier(table.epoch)} >= {int(floor)}"
+    )
+    inside = [*within, cut_by] if cut_by is not None else list(within)
     where = f" WHERE {' AND '.join(inside)}" if inside else ""
     cut = f" LIMIT {limit}" if limit is not None else ""
     chosen = (
