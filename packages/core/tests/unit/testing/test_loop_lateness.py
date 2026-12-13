@@ -11,6 +11,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -19,7 +20,7 @@ import time
 import inspect
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, cast
 
 import pytest
 
@@ -469,8 +470,8 @@ async def test_a_spin_runs_on_the_performance_cores_at_most(
 
 
 class _Cores:
-    """scripted cores for :func:`loop_lateness._taken`'s ``spun=``, idle until the probe that made them: a block takes
-    1 ms on warm cores and 2 ms on cold ones. ``cold`` cores are slow for their first 100 blocks (clocked down, or the
+    """scripted cores for the module's own probe's ``spun=`` (:data:`_OWN_PROBE`), idle until the probe that made
+    them: a block takes 1 ms on warm cores and 2 ms on cold ones. ``cold`` cores are slow for their first 100 blocks (clocked down, or the
     threads first placed on slow cores: an Apple M4 reached its top clock ~105 ms into a spin); ``crowded`` ones are
     slow on every block (their threads wait for a core throughout)."""
 
@@ -486,11 +487,16 @@ class _Cores:
         return seconds
 
 
+#: the module's own probe, as :func:`trusted` declares it (its ``probe=`` default, the host's spin unless a test
+#: scripts one); it takes the cores it spins on as ``spun=``. Read off the front door's signature so the warm-up and
+#: takes the test judges are the module's own
+_OWN_PROBE: Final = cast(Callable[..., float], inspect.signature(trusted).parameters["probe"].default)
+
+
 def _cores_probe(*, cold: bool, crowded: bool) -> Callable[[int], float]:
     """a ``probe=`` taking the module's own probe on fresh scripted cores (:class:`_Cores`) each time: the cores idle
     between probes, as they do over a window that waits."""
-    # the module's own probe, so its warm-up and takes are what the test judges
-    return lambda threads: loop_lateness._taken(threads, spun=_Cores(cold=cold, crowded=crowded))  # noqa: SLF001
+    return lambda threads: _OWN_PROBE(threads, spun=_Cores(cold=cold, crowded=crowded))
 
 
 async def test_cores_slow_only_as_a_probe_starts_are_not_crowded_and_cores_slow_throughout_are(
@@ -556,24 +562,36 @@ async def test_crowding_says_which_side_of_the_window_was_slow_with_both_numbers
 
 async def test_a_record_of_another_spin_shape_is_never_read(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     scripted: Callable[[list[float]], None],
     spin: Callable[[list[float]], tuple[Callable[[int], float], list[int]]],
 ) -> None:
     """Flips if the host's record of the old probe (no warm-up, 3 spins: its fastest set on warm cores) is compared
     with a probe of the new shape: a record 10x faster under the old key leaves a quiet window trusted, and stays as
     it was beside the new shape's own."""
-    old_key = f"{socket.gethostname()}|{loop_lateness._cpu_model()}|1"  # noqa: SLF001 - the old key's own spelling
+    # the key the new shape records under, learned from a run on a record of its own: ``<host>|<model>|1|<shape>``
+    learned = tmp_path / "learned"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(learned))
+    scripted([0.0, 0.0])
+    learning, _ = spin([0.010] * 3)
+    await trusted(
+        _on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=learning, disk_waits=lambda: 0
+    )
+    (new_key,) = json.loads((learned / "threetears" / "cpu-spin-reference.json").read_text(encoding="utf-8"))
+    host, model, threads, shape = new_key.split("|")
+    assert (host, threads) == (socket.gethostname(), "1") and shape, new_key
+    old_key = f"{host}|{model}|{threads}"  # the old key's own spelling: no shape
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     records = tmp_path / "threetears" / "cpu-spin-reference.json"
     records.parent.mkdir(parents=True)
     records.write_text(json.dumps({old_key: 0.001}), encoding="utf-8")
-    scripted([0.0])
     probe, _ = spin([0.010] * 3)
 
     await trusted(_on_time(_WINDOWS), _window, host_may_be_late=_BUDGET, threads=1, probe=probe, disk_waits=lambda: 0)
 
     held = json.loads(records.read_text(encoding="utf-8"))
     assert held[old_key] == 0.001
-    assert held[f"{old_key}|{loop_lateness._SPIN_SHAPE}"] == 0.010  # noqa: SLF001 - the key names the shape
+    assert held[f"{old_key}|{shape}"] == 0.010  # the key names the shape
 
 
 def _hogged(threads: int) -> Callable[[], None]:
@@ -636,7 +654,8 @@ def _recorded(tmp_path: Path) -> tuple[str, int]:
     keys = list(json.loads(records[0].read_text(encoding="utf-8")))
     assert len(keys) == 1, f"one record key expected: {keys}"
     _, model, threads, shape = keys[0].split("|")
-    assert shape == loop_lateness._SPIN_SHAPE, f"the record key names the spin's shape: {keys[0]}"  # noqa: SLF001
+    # the spin's shape as the module spells it: ``sha256-1MiB-warm<rounds>-<takes>x<rounds>``
+    assert re.fullmatch(r"sha256-1MiB-warm\d+-\d+x\d+", shape), f"the record key names the spin's shape: {keys[0]}"
     return model, int(threads)
 
 

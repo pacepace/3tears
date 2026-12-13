@@ -13,15 +13,16 @@ import math
 import pickle
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.ipc as pa_ipc
 import pytest
 
 from packages.core.tests.unit.collections import keyed_steps
 from threetears.core.arrow_keys import KeyPrefixError
-from threetears.core.collections import shared_copy
 from threetears.core.collections.copy_parts import PartRule, part_name
 from threetears.core.collections.keyed_parts import MisshapenTableError
 from threetears.core.collections.shared_copy import (
@@ -847,16 +848,42 @@ _VOTE_ROWS = 400 * len(_STATES)
 _TURNOUT_ROWS = 50 * len(_STATES)
 
 
+class _CountedReader:
+    """an Arrow IPC file reader that notes its file when its rows are taken whole (``read_all``); every other use (its
+    schema, a batch's row count from its header) passes through uncounted."""
+
+    def __init__(self, reader: Any, path: Path | None, mapped: list[Path]) -> None:
+        self._reader = reader
+        self._path = path
+        self._mapped = mapped
+
+    def read_all(self) -> pa.Table:
+        assert self._path is not None, "rows taken from a file not memory-mapped"
+        self._mapped.append(self._path)
+        return self._reader.read_all()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reader, name)
+
+
 def _counted_maps(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
-    """every part file a read maps, in the order mapped."""
+    """every part file a read maps, in the order mapped: a file memory-mapped (``pa.memory_map``) whose rows are then
+    taken whole from its IPC reader (``read_all``). A part's row count, read from its footer and batch headers, maps
+    the file but takes no rows, so it is not counted (the cap's check before any part is mapped)."""
     mapped: list[Path] = []
-    real = shared_copy._map  # noqa: SLF001 - the one function a part's rows are mapped through, counted
+    sources: dict[int, Path] = {}
+    memory_map, open_file = pa.memory_map, pa_ipc.open_file
 
-    def counting(path: Path, schema: pa.Schema | None = None) -> pa.Table:
-        mapped.append(path)
-        return real(path, schema)
+    def mapping(path: str, *args: Any, **kwargs: Any) -> Any:
+        source = memory_map(path, *args, **kwargs)
+        sources[id(source)] = Path(path)
+        return source
 
-    monkeypatch.setattr(shared_copy, "_map", counting)
+    def opening(source: Any, *args: Any, **kwargs: Any) -> _CountedReader:
+        return _CountedReader(open_file(source, *args, **kwargs), sources.get(id(source)), mapped)
+
+    monkeypatch.setattr(pa, "memory_map", mapping)
+    monkeypatch.setattr(pa_ipc, "open_file", opening)
     return mapped
 
 

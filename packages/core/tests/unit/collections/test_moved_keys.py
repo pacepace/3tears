@@ -20,11 +20,11 @@ import asyncio
 import pickle
 import time
 
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final
 
 import numpy as np
 import pyarrow as pa
@@ -83,8 +83,6 @@ from packages.core.tests.unit.collections.moved_keys_world import (
     written_file,
 )
 
-from threetears.core.collections import cut_updates as _cut_updates
-from threetears.core.collections.file_sets import FileSetSpec
 from threetears.core.collections.moved_keys import (
     CUT_COLUMN,
     DELETED_COLUMN,
@@ -1551,16 +1549,16 @@ async def test_a_five_row_upsert_to_a_source_every_cut_reads_names_every_cut_rea
     """Flips if a change to a source every cut reads names only its own scope's cut (a state's derived data would miss
     it), names the shared cut, gives a cut anything but its real moved keys, or reads more than the change: at night
     size (a million rows over 51 scopes before the cut's position), a five-row upsert under ``US`` reads one file of 5
-    key rows and one list block, files them under one cut row (``EVERY_CUT``), and the set's naming, read off that row
-    alone, names all 51 scope cuts and the unscoped one, never the shared one; each takes the same 5 keys, their last
-    word an upsert. The same change to the table unflagged names ``US`` alone."""
+    key rows and one list block, files them under one cut row (``EVERY_CUT``); each scope cut and the unscoped one
+    takes the same 5 keys, their last word an upsert, the shared one none. The same change to the table unflagged
+    files them under ``US`` alone. The set's naming read off that row (every cut but the shared one; ``US`` alone
+    unflagged) is held at the set's front door: ``test_cut_updates``'
+    ``test_a_change_to_a_source_every_cut_reads_names_every_cut_but_the_shared_one``."""
     log, root = night
     log.fold(root)
     start = log.at(log.head())
     upserted = [(UNSCOPED, 10 + n) for n in range(5)]
     log.commit(RESULTS_TABLE, written_file(root, results_commit(upserted), "v2-national"))
-    # the set's cuts as the naming reads them: by name alone
-    cuts = cast(Mapping[str, FileSetSpec], dict.fromkeys([*SCOPES, UNSCOPED, SHARED]))
     moved = await _moved(pool, lists, log, root, [EVERYWHERE], {RESULTS_TABLE: start})
     plain = await _moved(pool, lists, log, root, [RESULTS], {RESULTS_TABLE: start}, fold=False)
     try:
@@ -1573,13 +1571,11 @@ async def test_a_five_row_upsert_to_a_source_every_cut_reads_names_every_cut_rea
         assert moved.files_read == 1 and moved.key_rows_read == 5 and moved.list_blocks_read == 1
         assert table.cut_counts is not None and table.cut_counts.num_rows == 1, "the cut list is one row"
         assert table.cuts().to_pylist() == [EVERY_CUT]
-        named = _cut_updates._named(moved, cuts, CUT_RULE, False)  # noqa: SLF001
-        assert named == (*SCOPES, UNSCOPED), "every cut but the shared one is named"
         for cut in ("VA", "S07", UNSCOPED):
             assert _keys(moved, RESULTS_TABLE, cut) == upserted, cut
             assert _deleted(moved, RESULTS_TABLE, cut) == [False] * 5, cut
         assert _keys(moved, RESULTS_TABLE, SHARED) == []
-        assert _cut_updates._named(plain, cuts, CUT_RULE, False) == (UNSCOPED,)  # noqa: SLF001
+        assert plain.tables[RESULTS_TABLE].cuts().to_pylist() == [UNSCOPED], "unflagged, filed under US alone"
         assert _keys(plain, RESULTS_TABLE, "VA") == []
     finally:
         _close(moved)

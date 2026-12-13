@@ -2269,21 +2269,48 @@ _KEY_BEFORE = ("race_id", "county")
 _KEYS_AFTER = {"reordered": ("county", "race_id"), "gains_a_column": ("race_id", "county", "votes")}
 
 
-def test_the_digest_holds_the_key_in_order_and_says_its_form() -> None:
+#: what a digest holding the key starts with, as the entries on the volumes spell it: the keyed form's prefix
+_KEYED_FORM = "k1:"
+
+
+def _columns_only_form(schema: pa.Schema) -> str:
+    """a table's columns-only digest as every entry before the key was recorded spells it on the volumes: 16 hex
+    characters of the columns' names and types, the delete marker left out."""
+    columns = [[field.name, str(field.type)] for field in schema if field.name != file_set_files.DELETED_COLUMN]
+    return hashlib.sha256(json.dumps(columns, separators=(",", ":")).encode()).hexdigest()[:16]
+
+
+async def _recorded_digest(writer: FileSetWriter, root: Path, set_name: str, key: tuple[str, ...]) -> str:
+    """the digest a full of ``counts`` keyed ``key`` records for it in ``live.json``, written as any caller writes one."""
+    spec = _keyed_spec(set_name, key)
+    await writer.write_full(spec, 0, {"counts": _counts(_COUNTS, ["r1"])}, data_time=_at(0))
+    return str(_live_json(root, spec)["live"]["files"][0][_DEFINED]["counts"])
+
+
+async def test_the_digest_holds_the_key_in_order_and_says_its_form(writer: FileSetWriter, root: Path) -> None:
     """Flips if a file's recorded definition leaves its key out (a reordered key, or one that gained a column, read as
     the same definition: the cut patched by deltas keyed the new way onto a full keyed the old way), if it stops
     saying its form (a record from before the key was recorded then compared as a keyed one: every cut rebuilt at
-    the roll), or if the columns-only form recorded before drifts from the bytes already on the volumes."""
-    keyed = file_set_files._definition_digest(_COUNTS, _KEY_BEFORE)  # noqa: SLF001 - the digest is the contract
-    assert keyed.startswith(file_set_files._KEYED_FORM)  # noqa: SLF001
-    assert keyed == file_set_files._definition_digest(_COUNTS, list(_KEY_BEFORE))  # noqa: SLF001
-    for key in _KEYS_AFTER.values():
-        assert file_set_files._definition_digest(_COUNTS, key) != keyed, key  # noqa: SLF001
-    # the columns-only form as every entry before this recorded it: 16 hex characters of the columns' names and types
-    columns = [[field.name, str(field.type)] for field in _COUNTS]
-    before = hashlib.sha256(json.dumps(columns, separators=(",", ":")).encode()).hexdigest()[:16]
-    assert file_set_files._columns_digest(_COUNTS) == before  # noqa: SLF001
-    assert not before.startswith(file_set_files._KEYED_FORM)  # noqa: SLF001
+    the roll), or if the columns-only form recorded before drifts from the bytes already on the volumes: a full whose
+    entry holds that form, the columns unchanged, takes the next version as a delta, never rebuilt."""
+    keyed = await _recorded_digest(writer, root, "digest-before", _KEY_BEFORE)
+    assert keyed.startswith(_KEYED_FORM)
+    assert keyed == await _recorded_digest(writer, root, "digest-again", _KEY_BEFORE), "one key, two digests"
+    for change, key in _KEYS_AFTER.items():
+        assert await _recorded_digest(writer, root, f"digest-{change}", key) != keyed, key
+    # the columns-only form as every entry before this recorded it, read by the writer as the same columns
+    before = _columns_only_form(_COUNTS)
+    assert not before.startswith(_KEYED_FORM)
+    spec = _keyed_spec("digest-columns-only", _KEY_BEFORE)
+    await writer.write_full(spec, 0, {"counts": _counts(_COUNTS, ["r1"])}, data_time=_at(0))
+    live_path = _files(root, spec) / "live.json"
+    held = json.loads(live_path.read_bytes())
+    for entry in held["live"]["files"]:
+        entry[_DEFINED] = {"counts": before}
+    live_path.write_bytes(json.dumps(held, sort_keys=True).encode())
+    moved = await writer.write_version(spec, 1, {"counts": _counts(_COUNTS, ["r2"])}, {}, data_time=_at(1))
+    assert [entry["kind"] for entry in moved.written] == ["d"], "the columns-only form read as another definition"
+    assert moved.live["files"][0]["name"] == "full/0-0.arrow"
 
 
 @pytest.mark.parametrize("change", sorted(_KEYS_AFTER))
@@ -2327,7 +2354,7 @@ async def test_an_entry_recording_the_columns_only_form_is_compared_in_that_form
     await writer.write_full(spec, 0, night.tables(), data_time=_at(0))
     live_path = _files(root, spec) / "live.json"
     held = json.loads(live_path.read_bytes())
-    old_form = {name: file_set_files._columns_digest(table.schema) for name, table in spec.tables.items()}  # noqa: SLF001
+    old_form = {name: _columns_only_form(table.schema) for name, table in spec.tables.items()}
     for entry in held["live"]["files"]:
         entry[_DEFINED] = old_form
     live_path.write_bytes(json.dumps(held, sort_keys=True).encode())
@@ -2340,7 +2367,7 @@ async def test_an_entry_recording_the_columns_only_form_is_compared_in_that_form
     moved = await writer.write_version(spec, 2, rows, deletes, data_time=_at(2))
     files = moved.live["files"]
     assert files[0]["name"] == "full/0-0.arrow" and [entry["kind"] for entry in moved.written] == ["d"], moved.written
-    assert all(digest.startswith(file_set_files._KEYED_FORM) for digest in files[-1][_DEFINED].values())  # noqa: SLF001
+    assert all(digest.startswith(_KEYED_FORM) for digest in files[-1][_DEFINED].values())
     # the same old-form full under a narrower declaration of counts is still refused
     narrower = FileSetSpec(
         set_name=spec.set_name,
