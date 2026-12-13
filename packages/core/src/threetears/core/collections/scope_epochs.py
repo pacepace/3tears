@@ -765,6 +765,41 @@ class ScopeEpochs:
             queued.add_done_callback(_retrieved)
         return await asyncio.shield(queued)
 
+    async def held(self) -> EpochSnapshot:
+        """the writer's record of the scopes held pending, read by key: what a restarted writer's fold needs to know
+        which writes committed which scopes (``DeltaFolds.start``'s ``scopes``), never every scope's row.
+
+        Three keyed reads: every pending row (a scope's own, a lane's record writing, a lane's mark) through the pending
+        partial index a keyset page at a time; then :data:`WHOLE` and each held scope's own row by the table's key. Rows
+        read: the pending rows, plus one per held scope and one for :data:`WHOLE`; nothing grows with the scopes no write
+        holds. The answer is :meth:`snapshot`'s for every held scope (its epoch, its holders, its lane's commit epochs,
+        :attr:`EpochSnapshot.pending` and :attr:`EpochSnapshot.withheld`, the writes in progress) and the data's version;
+        :attr:`EpochSnapshot.epochs` names the held scopes alone. Keeps nothing: a reader's :meth:`snapshot` is
+        unchanged by it.
+
+        WHY not :meth:`snapshot`: its first read in a process is the declared cold-start whole read of every scope's row,
+        and a writer's fold starts at every holding of the write lease (reports' dev, 2026-12-13: 372 withheld marks
+        among every state's scopes; the fold needs the 372, never the rest).
+
+        :return: the held scopes' snapshot
+        :rtype: EpochSnapshot
+        """
+        l3 = self._collection.required_l3_pool
+        # the same pending-index read a commit makes (every lane's rows: the default lane's form)
+        pending = await self._pending_rows(l3, _COLUMNS, lane=None)
+        read = {str(row["scope"]) for row in pending}
+        # each held scope's own row (its epoch), where only a lane's mark holds it, and the writer's record
+        held = {
+            _held_scope(key)
+            for key in read
+            if key != WHOLE and (not key.startswith(_LANE_PREFIX) or _lane_row(key)[1] is not None)
+        }
+        own = sorted(({WHOLE} | held) - read)
+        rows = await read_keyed(l3, self.table_name, keys=KeyBatch(("scope",), [own]), columns=_COLUMNS)
+        # the record first, as a whole read orders it: the snapshot reads each row in turn
+        ordered = sorted([*(dict(row) for row in rows), *pending], key=lambda row: str(row["scope"]) != WHOLE)
+        return _snapshot_of(ordered)
+
     async def _snapshot_read(self) -> EpochSnapshot:
         """the queued read: waits for the read in flight, then starts, and from then on a new caller queues the next.
 

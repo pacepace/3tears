@@ -299,18 +299,14 @@ async def test_a_copy_started_from_the_volume_never_calls_a_scope_only_withheld_
                 )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="NOT FIXED (2026-12-13): DeltaFolds folds every landed commit's file whatever its write's outcome, and the "
-    "rebuild and lost-log recovery read L3, which holds the dead write's rows; a copy loads the part whole. When a fix "
-    "lands this passes, strict xfail fails, and the marker comes off with it",
-)
 async def test_a_copy_started_from_the_volume_serves_no_row_of_a_dead_write_the_fold_took(_volume: Path) -> None:
     """Flips if a copy started from the volume serves rows of a write that never committed, in a scope the writer's
     record withholds for it ("stale is fine, missing or partial is not", owner 2026-12-01). The writer tells its fold
     each landed commit's delta file as the commit lands, under the write's version, before that write commits or dies
-    (reports ``storage._fold_committed``); nothing in the fold asks whether the write committed, so a round folds the
-    dead write's rows into IL's part, and the copy loads that part whole while its label still says IL is held."""
+    (reports ``storage._fold_committed``); a fold that did not ask whether the write committed folded the dead write's
+    rows into IL's part, and the copy loaded that part whole while its label still said IL is held. The writer's fold
+    is commit gated (``DeltaFolds``' "A share folds only once its write committed the state"): told each commit's moved
+    scopes as it commits (``settled``), and nothing of the dead write, which never commits."""
     log, lock = _Log(), _Scopes()
     told: dict[str, str] = {}
 
@@ -327,12 +323,20 @@ async def test_a_copy_started_from_the_volume_serves_no_row_of_a_dead_write_the_
     workers = ProcessWorkers(workers=1, name="test dead write folds")
     try:
         folds = DeltaFolds(
-            _volume, [FoldedTable.of(_WRITER_SCHEMA, scope=("state", "state:"))], retention="keep", workers=workers
+            _volume,
+            [FoldedTable.of(_WRITER_SCHEMA, scope=("state", "state:"))],
+            retention="keep",
+            workers=workers,
+            commit_gated=True,
         )
         for token, file in told.items():
             # each commit told as it landed, under its own write's version, that write still open
             version = int(file.rsplit("/", 1)[-1].split("-", 1)[0].removeprefix("v"))
             folds.committed({_TABLE: file}, {_TABLE: token}, version=version, in_flight_from=version)
+            # then its write's commit, which moved its state (the dead write's never came)
+            moved = {scope: epoch for scope, epoch in lock.epochs.items() if epoch == version}
+            if moved:
+                folds.settled(moved)
             await folds.wait()
         await folds.close()
     finally:

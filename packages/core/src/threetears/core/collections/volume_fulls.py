@@ -946,12 +946,15 @@ class FullTable:
         write's version (:func:`~threetears.core.collections.delta_files.delta_file_version`). None for a manifest an
         older writer published, which claims nothing: every file is then read as before
     :ivar open: the delta files below :attr:`folded_below` not folded into this full (told and not yet due, or waiting
-        for the writer to confirm them), sorted
-    :ivar commit_gated: whether this table's parts hold no share of a write folded before that write committed the
-        state (design "a dead write's rows stay out", Design A: the fold waits for a write's commit). False for a
-        manifest a writer before that rule published (the key absent): its parts may hold a dead write's part-way rows
-        of a scope still withheld, so a copy refuses to start the table from it while any of its scopes is withheld
-        (``CopyFollower``'s ``UngatedFullRefusedError``)
+        for the writer to confirm them, or a share of a write that has not committed its state), sorted
+    :ivar commit_gated: whether every part was built under the rule "a row counts for a state only once that state
+        committed at the row's own write" (owner, 2026-12-13; ``DeltaFolds``' "A share folds only once its write
+        committed the state"): no part holds a row of a write that did not commit the part's state. False for a
+        manifest an older or ungated writer published, and for a table rebuilt or recovered from L3 (those reads do not
+        apply the rule yet). Written only when true, so an ungated full encodes byte for byte as before; an older reader
+        ignores the key (``FullTable.decode`` reads its fields by name, as prod's 3tears of 2026-12-13 does; pinned by
+        ``test_volume_full_commit_gated.py``). A copy refuses to start a table from a full without it while a scope of
+        the table is withheld (``CopyFollower``'s ``UngatedFullRefusedError``)
     """
 
     version: str
@@ -1013,8 +1016,7 @@ class FullTable:
             body["folded_below"] = self.folded_below
             body["open"] = list(self.open)
         if self.commit_gated:
-            # left out when false: a manifest from a writer before the rule encodes byte for byte as before, and an
-            # older reader ignores the key (decode reads its fields by name)
+            # written only when true: an ungated table encodes as before, and an older reader ignores the key
             body["commit_gated"] = True
         return body
 
@@ -1034,7 +1036,7 @@ class FullTable:
             parts=tuple(FullPart.decode(part) for part in body["parts"]),
             folded_below=None if below is None else int(below),
             open=tuple(sorted(_relative_file(str(file)) for file in body.get("open", ()))),
-            commit_gated=bool(body.get("commit_gated", False)),
+            commit_gated=body.get("commit_gated") is True,
         )
 
     def covered_as(self, *, folded_below: int | None, open_files: Iterable[str]) -> FullTable:
