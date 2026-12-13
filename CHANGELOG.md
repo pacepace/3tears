@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a writer's ready scope that a later dead write withheld is refused unless the load replaces what it left
+
+**Fixed** (reports' builder, 2026-12-13). `WriterDrops` kept a scope ready for the object's whole life and judged
+a withhold only the first time the scope was asked. In a process that stays up, a state judged ready and later
+left withheld by this writer's own dead write (closed by `ScopeEpochs.abandon_own`, or a commit's withhold) was
+still ready. A load that did not replace what the dead write left could then name drops without those rows, and
+its commit would release them part way. Now `ready` and `name` refuse a ready scope while the copy's label says it
+is only withheld, unless the load replaces what the dead write left (`replacing` / `replaces`, as for a scope first
+asked while withheld). Once the label stops withholding it, it is ready again. The label already carries the
+withhold, so nothing is read: no L3, and no second read of the takeover head. What the kept readiness protects
+(5e3bff9ac) stands. A ready scope is never judged again against its own write in progress, the copy being behind
+its own commit, or a whole settle being due. **Consumers:** reports' `LsfPull._unready` already takes out an
+unreplaced withheld state on its own side (`CountyDrops.withheld_now`), so its loads stay the same. That guard can
+go once reports locks this release.
+
 ### services/numbers: the number service core (not released, not used yet)
 
 **Added.** `services/numbers/` is a Go program with its own `go.mod`. It gives out the number and order of each
