@@ -18,8 +18,8 @@ import pyarrow.ipc as ipc  # type: ignore[import-untyped]
 import pytest
 
 from threetears.core.arrow_keys import KEY_ORDER_MARK
-from threetears.core.collections.copy_parts import PartRule, parts_of_keys, tier_part
-from threetears.core.collections.keyed_parts import _wanted, keyed_rows
+from threetears.core.collections.copy_parts import PartRule, tier_part
+from threetears.core.collections.keyed_parts import MisshapenTableError, keyed_rows
 
 _KEY = ("state", "run_id", "candidate_id")
 SCHEMA = pa.schema(
@@ -122,13 +122,15 @@ def test_a_held_runs_keys_search_only_the_parts_whose_range_holds_it(
     assert read.rows.column("votes").to_pylist() == [run * 100 + c for _ in _STATES for c in range(_CANDIDATES)]
 
 
-def test_a_part_whose_name_carries_no_range_is_still_searched_for_every_key_of_its_scope(tmp_path: Path) -> None:
-    # the part choice itself: ``keyed_rows`` refuses a table holding a name without its range today
-    # (``copy_parts.shape_mismatch`` reads tiers by ``tier_of``), so the choice is asked of ``_wanted`` directly
+def test_a_part_whose_name_carries_no_range_is_refused_never_pruned_to_an_absent_key(tmp_path: Path) -> None:
+    # a marked name of a scope over 60 characters drops its range (``tier_part``), so no name range can prune it. The
+    # read never answers a key of its scope absent for it: the shape check (``copy_parts.shape_mismatch``, reading
+    # tiers by ``tier_of``) does not read such a name as a tier, so the read is refused whole, a held run (2) and an
+    # unheld one (99) alike
     scope = "X" * 70
     name = tier_part(scope, 0, 1, 3, origin="c", seq=1, ordinal=0)
     assert "-r-" in name
-    parts = {name: tmp_path / f"{name}.arrow"}
+    parts = {name: _written(tmp_path / f"{name}.arrow", _rows(scope, np.arange(1, 4, dtype=np.int64)))}
     asked = pa.table(
         {
             "state": pa.array([scope, scope], pa.string()),
@@ -136,11 +138,8 @@ def test_a_part_whose_name_carries_no_range_is_still_searched_for_every_key_of_i
             "candidate_id": pa.array([5, 0], pa.int64()),
         }
     )
-    wanted, unheld = _wanted(
-        RULE, parts, parts_of_keys(RULE, asked), asked, np.arange(2, dtype=np.int64), indexed=False, runs={}
-    )
-    assert not unheld
-    assert {part: rows.tolist() for part, rows in wanted.items()} == {name: [0, 1]}
+    with pytest.raises(MisshapenTableError, match="not cut by run"):
+        keyed_rows(parts, RULE, asked, SCHEMA, runs={})
 
 
 def _run_list(runs: np.ndarray) -> pa.Table:
