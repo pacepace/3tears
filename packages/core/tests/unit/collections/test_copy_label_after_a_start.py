@@ -38,6 +38,7 @@ from threetears.core.collections.schema_backed import (  # noqa: E402
     TableSchema,
     rail_arrow_types,
 )
+from threetears.core.collections.scope_epochs import EpochSnapshot  # noqa: E402
 from threetears.core.collections.volume_fulls import (  # noqa: E402
     FullTable,
     VolumeFulls,
@@ -111,6 +112,9 @@ class _Log:
         )
         return token
 
+    async def advance(self, table_name: str) -> str | None:
+        raise AssertionError("the fold reads the generation, never advances it")
+
     async def change(self, table_name: str, token: str) -> EpochChange | None:
         return self.records.get(token)
 
@@ -133,6 +137,17 @@ class _Scopes:
     async def settled(self) -> Any:
         return SimpleNamespace(
             version=self.version, epochs=dict(self.epochs), pending=self.withheld, withheld=self.withheld
+        )
+
+    async def held(self) -> EpochSnapshot:
+        """the record as ``ScopeEpochs.held`` reads it for a writer's fold at its start (``DeltaFolds.start``)."""
+        return EpochSnapshot(
+            version=self.version,
+            writing=None,
+            epochs=dict(self.epochs),
+            previous={},
+            pending=self.withheld,
+            withheld=self.withheld,
         )
 
     def commit(self, state: str) -> None:
@@ -309,9 +324,11 @@ async def test_a_copy_started_from_the_volume_serves_no_row_of_a_dead_write_the_
     scopes as it commits (``settled``), and nothing of the dead write, which never commits."""
     log, lock = _Log(), _Scopes()
     told: dict[str, str] = {}
+    await asyncio.to_thread(
+        publish_full_manifest, _volume, term=1, tables={_TABLE: FullTable(version=f"inc:{log.count}")}
+    )
 
     def night() -> None:
-        publish_full_manifest(_volume, term=1, tables={_TABLE: FullTable(version=f"inc:{log.count}")})
         told.update(_committed_night(_volume, log, lock))
         # the dead write: its commit of IL's run 2 landed (told to the fold as it landed); the write never committed
         dead = lock.version + 1
@@ -319,7 +336,6 @@ async def test_a_copy_started_from_the_volume_serves_no_row_of_a_dead_write_the_
         told[log.load("IL", 2, file)] = file
         lock.withheld = frozenset({"state:IL"})
 
-    await asyncio.to_thread(night)
     workers = ProcessWorkers(workers=1, name="test dead write folds")
     try:
         folds = DeltaFolds(
@@ -329,6 +345,10 @@ async def test_a_copy_started_from_the_volume_serves_no_row_of_a_dead_write_the_
             workers=workers,
             commit_gated=True,
         )
+        # the writer's start, as a real writer's: its fold started under its first write's version with its record of
+        # the held scopes (``scopes=``), before any of the night's writes; the full is current, so L3 is never read
+        await folds.start(_L3(), log, changes=log, version=lock.version + 1, scopes=lock)
+        await asyncio.to_thread(night)
         for token, file in told.items():
             # each commit told as it landed, under its own write's version, that write still open
             version = int(file.rsplit("/", 1)[-1].split("-", 1)[0].removeprefix("v"))

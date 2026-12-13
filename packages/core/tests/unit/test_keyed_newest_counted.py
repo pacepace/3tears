@@ -124,10 +124,9 @@ def test_the_rule_in_python_and_sql_is_one_rule() -> None:
     cases = [("IL", 10), ("IL", 50), ("IL", None), ("VA", 50), ("VA", 61), ("VA", 90), ("I'L", 50)]
     for scope, version in cases:
         sql = _CUT.condition("CAST($1 AS text)", "CAST($2 AS BIGINT)")
-        assert conn.execute(f"SELECT {sql}", [scope, version]).fetchone()[0] is _CUT.counts(scope, version), (
-            scope,
-            version,
-        )
+        answered = conn.execute(f"SELECT {sql}", [scope, version]).fetchone()
+        assert answered is not None
+        assert answered[0] is _CUT.counts(scope, version), (scope, version)
 
 
 def test_only_a_read_under_counting_carries_the_cut() -> None:
