@@ -195,6 +195,7 @@ from threetears.core.collections.copy_parts import (
     Locator,
     PartDeclaration,
     PartRule,
+    ScopesUnknown,
     is_pack,
     newest_runs,
     pack_name,
@@ -202,6 +203,7 @@ from threetears.core.collections.copy_parts import (
     part_scope,
     parts_of_keys,
     recorded_rule_of,
+    scopes_held,
     shape_mismatch,
     run_list_of,
     tier_of,
@@ -8057,6 +8059,13 @@ class SharedCopyBackend:
                 )
         self._run_times = run_times
         self._declared = declared
+        #: each declared table's scope prefix (``FollowedTable.scope``, a ``DeclaredTable``'s), None for one declaring
+        #: no scope: what :meth:`held_scopes` names a table's scopes by, as the scope epochs name them
+        self._scope_prefixes: Mapping[str, str | None] | None = (
+            None
+            if declared is None
+            else frozen((table.name, None if table.scope is None else table.scope[1]) for table in declared.tables)
+        )
         #: the per-run tables whose start brought writer-cut pieces (tier parts, ``volume_fulls.FullPiece``): held in
         #: tiers at any size, so the writer's cut is taken as it is, never re-cut below the tier floor
         #: (:meth:`_tiered_before`, :meth:`_regrown`). Replaced whole on the loop, under the apply turn
@@ -8228,6 +8237,54 @@ class SharedCopyBackend:
         :rtype: SharedArrowStore
         """
         return self._store
+
+    def held_scopes(self, version: str, tables: Collection[str]) -> dict[str, frozenset[str] | ScopesUnknown]:
+        """for each of ``tables``, the scopes holding at least one row in ``version``, named as the scope epochs name
+        them (the table's declared prefix and the value: ``state:VA``); :class:`~copy_parts.ScopesUnknown` for a table
+        the copy cannot say of (declaring no scope, written whole, packed, or with any part of many scopes). Never an
+        empty set where it cannot say: an empty set means the version holds no row of the table.
+
+        **Exact both ways.** A version names a part only while it holds rows: every write path drops the part a change
+        leaves no row (:func:`_apply_table`'s upsert and delete, :func:`_let_go_table`, a whole change or a clear cut
+        afresh, a per-scope reload's swap, :func:`_loaded_as_is` and :func:`_landed_table` landing a state at a time),
+        a full's part is taken as it is only with rows (:func:`_store_part_file`), and a version's rows are its named
+        parts' rows. So each scope answered has a row, and each scope with a row is answered.
+
+        **Why here, and its cost** (owner's ruling 2026-12-13: a report set's states come from the copy, with no new
+        table or loader-written record). It reads the part names the store holds in memory
+        (``SharedArrowStore.part_names``): no row, file or manifest read, and its work is the asked tables' parts,
+        never the version's (``test_copy_held_scopes``: night size, ~9,600 files). Called by a consumer once a move on
+        the version it pinned, never on every pin: :class:`~copy_follower.CopyFollower`'s pins are taken by every read.
+
+        :param version: a version of this copy, held by the caller (a pin, a lease)
+        :ptype version: str
+        :param tables: tables the copy declares (``declared=``)
+        :ptype tables: Collection[str]
+        :return: table -> its scopes holding rows, or why the copy cannot say
+        :rtype: dict[str, frozenset[str] | ScopesUnknown]
+        :raises ValueError: for a backend made with no ``declared=`` (no table's scope prefix known), or a table it
+            does not declare
+        :raises ~threetears.core.shared_arrow.PartNamesUnknownError: for a version the store holds no manifest of, or
+            a table the version does not hold
+        """
+        prefixes = self._scope_prefixes
+        if prefixes is None:
+            raise ValueError(
+                "held_scopes names scopes by each table's declared prefix: make the backend with declared="
+            )
+        undeclared = sorted(table for table in tables if table not in prefixes)
+        if undeclared:
+            raise ValueError(f"held_scopes answers for the tables the copy declares, not {undeclared}")
+        names = self._store.part_names(version, tables)
+        found: dict[str, frozenset[str] | ScopesUnknown] = {}
+        for table in tables:
+            prefix = prefixes[table]
+            found[table] = (
+                ScopesUnknown(table, "declares no scope: held as one part")
+                if prefix is None
+                else scopes_held(table, prefix, names[table])
+            )
+        return found
 
     def _unknown(self, pages: Sequence[ChangePage], whole: Collection[str]) -> None:
         unknown = sorted(

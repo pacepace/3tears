@@ -13,6 +13,28 @@ change, one log per name. The whole etcd server (upstream v3.7.4, pinned) runs i
 and JSON: `append`, `read` (with wait), `claim`, `renew`, `release`, `/healthz`, `/readyz` and `/metrics`. Nothing
 uses it yet. No image, CI job or Python client exists for it yet. See `services/numbers/README.md`.
 
+### core: a copy says which scopes of a table hold rows at a version, with no row or file read
+
+**Added** (owner's ruling 2026-12-13). `SharedCopyBackend.held_scopes(version, tables)` answers, per table, the scopes
+holding at least one row in that version, named as the scope epochs name them (the declared prefix and the value:
+`state:VA`; a scope's tiers are one scope), from `SharedArrowStore.part_names` and `copy_parts.scopes_held`. It is
+exact both ways because every write path drops the part a change leaves no row (upsert, delete, let-go, whole change
+or clear, per-scope reload, state-at-a-time landing) and a full's part is adopted as is only with rows; checked
+against whole reads case by case and over random change sequences (`test_copy_held_scopes`). A table declaring no
+scope, written whole, packed, or with any part of many scopes answers `copy_parts.ScopesUnknown`, never an empty set;
+a version the store cannot see raises `PartNamesUnknownError`, and a table the copy does not declare (or a backend
+made with no `declared=`) a `ValueError`. **Consumers:** call it once a move on the version pinned (not on every pin),
+through the backend the copy was made with; reports' writer cut list is its first user (a separate change there).
+
+### core: a store names a version's parts per table from memory, refusing a version it cannot see
+
+**Added** (owner's ruling 2026-12-13: a report set's states come from the copy, with no new table or loader-written
+record). `SharedArrowStore.part_names(version, tables)` answers each asked table's part names (`TablePartNames`: its
+parts, or that it was written whole) from the manifests the store holds in memory, as `largest_file_bytes` reads
+them: no file opened, mapped or listed and no manifest read from disk, its work the asked tables' files (the same at
+940 and at 9,400 files of other tables, `test_shared_arrow_part_names`). A version the store holds no manifest of, or a
+table the version does not hold, raises `PartNamesUnknownError`, never an empty answer.
+
 ### core: a set pass's moved keys and cut rows past one result piece are written in parts, never refused
 
 **Fixed** (cobalt dev replay 17, 2026-12-12 from 15:03:39Z: 1,100 ERRORs in nine minutes, 100 for each of 11 report
