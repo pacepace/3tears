@@ -140,7 +140,14 @@ from threetears.core.collections.delta_files import (
     check_delta_scope,
 )
 from threetears.core.collections.delta_keep import DeltaKeepRule, KeepNewestUnits
-from threetears.core.collections.epoch_change import RESET_REASON, EpochChange, WholeReach, records_changes
+from threetears.core.collections.epoch_change import (
+    LOAD_KEY_PREFIXES_MAX_BYTES,
+    RESET_REASON,
+    EpochChange,
+    WholeReach,
+    key_prefixes_bytes,
+    records_changes,
+)
 from threetears.core.collections.flush import FlushStrategy
 from threetears.core.collections.generation import WRITE_GENERATION_UNDECLARED, WriteGenerationDeclaration
 from threetears.core.collections.l2_order import L2_EPOCH_COLUMN, L2_ORDER_COLUMNS, L2_REVISION_COLUMN
@@ -175,6 +182,7 @@ from threetears.core.ddl.tenant_moves import (
 )
 from threetears.core.declared import whole_read
 from threetears.core.entities.base import BaseEntity
+from threetears.core.exceptions import LoadPrefixesTooLargeError
 from threetears.core.eviction import Declared
 from threetears.core.keyset import keyset_pages
 from threetears.core.loop_turns import STEP_ITEMS, LoopTurns, emptied, stepped
@@ -4665,6 +4673,9 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             could not; the rows are loaded and this process's caches dropped
         :raises DeltaFileRefusedError: when the table opts in to delta files and no ``delta`` is given: the store
             copies the files itself, so no row passes through this process to be saved in one
+        :raises LoadPrefixesTooLargeError: with a ``delta``, when the load's key prefixes and its copy-only drops pass
+            :data:`~threetears.core.collections.epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES`; nothing is sent, the
+            replaced prefixes' delete included
         """
         if prefix_column is not None or prefix_values is not None:
             prefixes = self._column_prefixes(prefixes, prefix_column, prefix_values)
@@ -4704,6 +4715,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             )
         # the prefixes the load drops from the copy only, as text, each once: checked before anything is sent
         dropped = self._load_drops(delta, files)
+        # the reach of a load that saves delta files, held to the broker's bound before anything is sent, the replaced
+        # prefixes' delete included: past it the broker records the load by its constants, and a stopped request's
+        # record would then name no file, a hole no copy can fill. A table saving none is recorded wider, never wrong
+        checked = self._load_reach(constants or {}, prefixes) if delta is not None and files else None
+        if checked is not None:
+            self._refuse_past_prefix_bound(checked, dropped)
         if delta is not None and delta.replaces:
             await self._delete_replaced(store, delta.replaces, on_commit, write_version=write_version, lane=lane)
         if not files:
@@ -4718,7 +4735,12 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             # The write's version stays required: its begin is what moved this process's clock past the previous
             # writer's last_epoch (ScopeEpochs.begin), so the load's rows sort above that writer's
             constants = {**(constants or {}), EPOCH_COLUMN: next_epoch()}
-        reach = WholeReach(prefixes=tuple(self._load_reach(constants or {}, prefixes)))
+        # named prefixes are the ones checked; the constants' one is taken again, from the constants now stamped
+        reach = WholeReach(
+            prefixes=tuple(
+                checked if checked is not None and prefixes is not None else self._load_reach(constants or {}, prefixes)
+            )
+        )
         # the reach of the load's last request: its record names the drops beside it (EpochChange.copy_prefixes)
         carried = WholeReach(prefixes=reach.prefixes, copy_prefixes=dropped) if dropped else reach
         per_transaction = self.LOAD_ROWS_PER_TRANSACTION if rows_per_transaction is None else rows_per_transaction
@@ -5229,6 +5251,37 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"prefix names a value"
             )
         return [{column: value} for value in values.to_pylist()]
+
+    def _refuse_past_prefix_bound(
+        self, reach: Sequence[Mapping[str, str]], dropped: Sequence[Mapping[str, str]]
+    ) -> None:
+        """refuse a load whose key prefixes, with those its last request drops from the copies, pass what one record of
+        it holds (:data:`~threetears.core.collections.epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES`), measured as the hub's
+        broker measures them. Every request names the whole reach, so one check covers them all.
+
+        :param reach: the load's key prefixes as text, each once
+        :ptype reach: Sequence[Mapping[str, str]]
+        :param dropped: the prefixes its last request drops from the copies, as text, each once; empty for none
+        :ptype dropped: Sequence[Mapping[str, str]]
+        :return: nothing
+        :rtype: None
+        :raises LoadPrefixesTooLargeError: naming the size, the bound and what to do
+        """
+        size = key_prefixes_bytes((*reach, *dropped))
+        if size <= LOAD_KEY_PREFIXES_MAX_BYTES:
+            return
+        raise LoadPrefixesTooLargeError(
+            f"{type(self).__name__}.load_files: {self.table_name}: the load names {len(reach)} key prefixes"
+            + (f" and drops {len(dropped)} from the copies" if dropped else "")
+            + f", {size} bytes as a record holds them, past the {LOAD_KEY_PREFIXES_MAX_BYTES}-byte bound of one load's "
+            f"record. Nothing was sent. Past it the hub records the load without its prefixes, and a request that "
+            f"stops would leave a record naming no delta file. Name fewer, wider prefixes (fewer leading key columns, "
+            f"e.g. the state rather than each office in it), or split the load into loads each within the bound",
+            table=self.table_name,
+            size=size,
+            limit=LOAD_KEY_PREFIXES_MAX_BYTES,
+            prefixes=len(reach),
+        )
 
     def _load_reach(
         self, constants: Mapping[str, Any], prefixes: Sequence[Mapping[str, Any]] | None

@@ -6,6 +6,21 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a load of a delta-file table past the broker's prefix bound is refused before anything is sent
+
+**Fixed** (lost-log diagnosis, 2026-12-14; owner ruling the same day). The hub's broker records an `l3.load_files`
+request whose key prefixes pass 128 KiB by its constants alone, dropping the prefixes, and checks key and copy
+prefixes together only on a load's last request, after the others committed. A request of such a load that stopped
+part way was recorded keys unknown naming no file: for a table that opts in to delta files, a hole no copy can fill.
+3tears set no upper bound on a load's prefixes and sends all of them on every request. `SchemaBackedCollection.load_files`
+now refuses a load with a `delta` whose key prefixes and copy-only drops together pass the bound, before its first
+request and before the replaced prefixes' delete, with `LoadPrefixesTooLargeError` (new in `threetears.core.exceptions`,
+a `ValueError`; carries `table`, `size`, `limit`, `prefixes`; says to name fewer, wider prefixes or split the load). A
+table that saves no delta file is loaded as before (the broker's constants record is wider, never a hole). **Added:**
+`epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES` (128 KiB, half the record bound) and `epoch_change.key_prefixes_bytes`
+(each prefix's `json.dumps` text, summed: the broker's measure). **Consumers:** the hub's broker imports both in
+place of its own `_KEY_PREFIXES_MAX_BYTES` and its inline sums, so the two ends never measure apart.
+
 ### core: a cut's live full's table schemas, read without a row and held to `live.json`'s record
 
 **Added** (reports' file check after a pod roll, dev 2026-12-14: 969 of 1,075 cuts not checked). A replica learnt a
