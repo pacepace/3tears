@@ -2669,6 +2669,83 @@ async def test_a_normal_load_writes_the_intent_then_its_confirmed_record_and_is_
     assert folds.told == [] and intent != confirmed
 
 
+#: the lines a failed load request's file is said with, at WARNING; an intent record's load may still run and says none
+_FAILED_LOAD_LINES = (
+    "a failed load request's epoch names its file unconfirmed: copies wait for the writer to write it again from L3, "
+    "reading nothing from L3 themselves",
+    "an epoch's delta file cannot be had: each copy of the table waits for the writer to recreate it, reading nothing "
+    "from L3",
+    "a copy follower's table waits for a delta file: its changes are held, nothing is read from L3, and the writer is "
+    "asked to recreate it; every other table is followed meanwhile",
+    "a copy follower asked the writer to recreate a delta file",
+)
+
+
+def _said(caplog: pytest.LogCaptureFixture) -> list[tuple[str, int]]:
+    """each line said, with its level."""
+    return [(record.getMessage(), record.levelno) for record in caplog.records]
+
+
+@pytest.mark.parametrize("record", ["intent", "failed"])
+async def test_a_running_loads_intent_is_said_at_info_as_running_and_a_failed_load_keeps_its_warnings(
+    _volume: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, record: str
+) -> None:
+    """Flips if a load's intent record heard before its confirming record is said as a failed load (dev 2026-12-14:
+    27 healthy loads in 15 minutes each logged "a failed load request" and its wait, ask and drop at WARNING), or if a
+    truly failed load's record loses its WARNING lines or their text. Wording only: the intent's wait, ask and L1 drop
+    are a failed load's, as before (the other tests here)."""
+    monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
+    beats, answers, folds = _Beats(_HUB), list[str](), _Confirmed()
+    world, _writer_l3, _ = _intent_world(beats, answers, folds)
+    l3, log, lock, _backend, follower = world
+    await _warmed(world)
+    caplog.set_level(logging.INFO, logger="threetears.core.collections")
+    sent = [_row("VA", 100, 1, "new", _LATER), _row("VA", 101, 2, "new", _LATER)]
+    file = _load_file(_volume, record, sent)
+    l3.insert([sent[0]])
+    if record == "intent":
+        await log.advance_with_change(
+            _TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file, unconfirmed_writer=_HUB
+        )
+        lock.commit("state:VA")
+        await follower.catch_up()
+        await asyncio.wait_for(_until(lambda: "pending" in answers), timeout=5)
+        said = _said(caplog)
+        assert not [line for line in said if line[0] in _FAILED_LOAD_LINES], "a running load is said as no failure"
+        assert not [line for line in said if "derived copies read it again" in line[0]], "the copy reads nothing"
+        assert (
+            "a load's intent record names its file unconfirmed while its load may still run: copies hold its states "
+            "until the load's confirming record or the writer's answer, reading nothing from L3",
+            logging.INFO,
+        ) in said
+        assert (
+            "a load's intent record's delta file is not confirmed yet: each copy of the table waits for the load's "
+            "confirming record or the writer's answer, reading nothing from L3",
+            logging.INFO,
+        ) in said
+        assert (
+            "a copy follower's table holds a running load's states until its confirming record or the writer's "
+            "answer: nothing is read from L3; every other table is followed meanwhile",
+            logging.INFO,
+        ) in said
+        assert ("a copy follower asked the writer about a running load's delta file", logging.INFO) in said
+        assert (
+            "a load's partition reached this process: its rows under the reach left L1, derived copies wait for its "
+            "delta file",
+            logging.INFO,
+        ) in said
+        follower.stop()
+        return
+    await log.advance_with_change(_TABLE, None, prefixes=[{"state": "VA"}], unconfirmed_delta_file=file)
+    lock.commit("state:VA")
+    await follower.catch_up()
+    await asyncio.wait_for(_until(lambda: not follower.status().waiting_for_file), timeout=5)
+    said = _said(caplog)
+    for line in _FAILED_LOAD_LINES:
+        assert (line, logging.WARNING) in said, line
+    assert not [line for line in said if "running load" in line[0] or "intent record" in line[0]]
+
+
 async def test_a_load_the_hub_answered_failed_after_its_intent_is_confirmed_at_the_hubs_own_record_while_it_lives(
     _volume: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

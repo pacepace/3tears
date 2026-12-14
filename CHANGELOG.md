@@ -6,6 +6,20 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a running load's intent record is no longer logged as a failed load
+
+**Fixed** (dev, 2026-12-14: 27 healthy loads in 15 minutes each logged "a failed load request" with its wait, its ask
+and its L1 drop at WARNING; every wait ended at the load's own confirming record, median 0.21 s). A load's intent
+record (`EpochChange.unconfirmed_writer` set), heard before its confirming record, is now said at INFO as a load that
+may still run: in the registry (`_apply_unconfirmed_prefixes`, `_file_wanted`), in the copy follower's wait, and in
+its ask when the writer answers `pending` or `superseded`. The drop line no longer says "derived copies read it again"
+when every copy is told to wait for the file. Wording only: the intent's wait, ask and L1 drop are unchanged (the
+crash case depends on them), and a failed load's record keeps its WARNING lines and text exactly.
+
+**Added.** `WantedFile.intent`.
+
+**Consumers.** None to act on. A log alert keyed on the old WARNING text for intents no longer fires on healthy loads.
+
 ### core: a versioned table's keyset page reads about its own rows on both engines
 
 **Fixed** (`test_keep_record_live`, red since its first commit: one state's 1,800 keep decisions read as 2,601 rows on
