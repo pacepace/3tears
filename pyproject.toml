@@ -860,6 +860,7 @@ module = [
     "packages.core.tests.unit.collections.test_copy_adopts_pieces_by_run_list",
     "packages.core.tests.unit.collections.test_copy_lets_go_by_run_index",
     "packages.core.tests.unit.collections.test_copy_backfill_inside_merged_tier_cost",
+    "packages.core.tests.unit.collections.test_copy_failed_apply_lets_go",
     "packages.core.tests.unit.collections.test_copy_follower_fixed_stages",
     "packages.core.tests.unit.shared_arrow.test_shared_arrow_parts_by_name",
     "packages.core.tests.unit.collections.test_volume_full_piece_writer",
