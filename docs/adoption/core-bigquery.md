@@ -107,6 +107,20 @@ column's table; the Python value. A `None` none of them types is written into th
 A raw `INSERT` is BigQuery's own: it checks no key, nothing the table declares unique, and no declared `NOT NULL`
 on a column added after the table was created. Insert through `upsert` / `upsert_many`.
 
+## Rows by a filter
+
+The store reads and deletes the rows a `RowFilter` names and reads the rows nearest a vector, with the answers the
+Postgres store gives: see [Rows by a filter](core-sqlite.md#rows-by-a-filter). What differs here:
+
+- `fetch_where` is one job a page, and `newest_by` one job.
+- `delete_where` is one `DELETE` whose `WHERE` joins the filters with `OR`, for as many filters as a job's 8,000
+  parameters hold; more filters than that are more jobs in one transaction. It does not page by key: a job a page
+  would cost seconds each, and BigQuery bounds no statement by an index.
+- `fetch_nearest` is one `VECTOR_SEARCH` over the rows the filter names. The vector column is an `ARRAY<FLOAT64>`.
+  The declared vector index is still required, so a table moves to or from Postgres unchanged, but the store builds
+  none: the search compares every row the filter names. BigQuery fails a search that meets a row whose array is
+  empty or of another width, or under cosine distance all zeros; the store leaves such rows out, as Postgres does.
+
 ## What it costs
 
 - **Seconds a statement.** A read by key is one job (about a second). A write that could insert is one script job

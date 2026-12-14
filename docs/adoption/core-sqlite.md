@@ -26,6 +26,47 @@ three owe, is one contract suite (`packages/core/tests/l3_contract.py`) each sto
   and constraints and the `NOT NULL` columns the schema declares (refused as the same `asyncpg` exceptions on each),
   truncate and raw SQL.
 
+## Rows by a filter
+
+`DurableStore.scan` reads by equality. For the rest a store takes a
+`threetears.core.backends.row_filter.RowFilter`: the rows of one table that meet every condition given. No method
+takes SQL, and the Postgres, SQLite and BigQuery stores give the same answers (one contract suite,
+`packages/core/tests/filtered_contract.py`, each store runs unchanged).
+
+```python
+from threetears.core.backends.row_filter import Membership, RowFilter
+
+stale = RowFilter(
+    equals={"region": "north"},                    # None matches a null
+    among={"kind": ["draft", "held"]},             # not_among: none of these, and never a null
+    not_null=["owner_id"],
+    like_any={"title": ["Re:%", "Fwd:%"]},
+    older_than={"date_seen": cutoff},              # null or before the instant
+    within=[Membership("owner_id", "owners", "id", equals={"active": False})],
+)
+rows = await store.fetch_where("notes", stale, columns=["id", "title"])
+newest = await store.fetch_where("notes", stale, newest_by="date_updated", limit=20)
+gone = await store.delete_where("notes", stale)    # or a sequence of filters: a row any of them names
+```
+
+| | Postgres / YugabyteDB | SQLite | BigQuery |
+|---|---|---|---|
+| `fetch_where` (`FilteredReadingStore`) | paged by the declared index the filter's equality leads | the same | one job a page |
+| `delete_where` (`FilterDeletingStore`) | a page of keys read, those rows deleted by key, until none is named | the same | one `DELETE` job for as many filters as its 8,000 parameters hold |
+| `fetch_nearest` (`NearestReadingStore`) | pgvector, by the column's declared index | not offered | `VECTOR_SEARCH` |
+
+- **A delete is one transaction**, the caller's (`conn=`) or the call's own. A filter with no condition is refused
+  (`ValueError`): that is `truncate`. On Postgres a versioned table is refused, as every delete of one is.
+- **Declare the index the filter needs.** On Postgres and SQLite a read or delete is as fast as the declared index
+  its equality conditions lead. BigQuery has no index: a filter scans what the table's clustering does not bound.
+- **The nearest rows.** `await store.fetch_nearest("chunks", "embedding", vector, RowFilter(equals={"state":
+  "CA"}), limit=10)` answers `(row, distance)` pairs, nearest first, by `"cosine"` (the default) or `"euclidean"`
+  distance; rows at one distance come in no promised order. The read is refused (`ValueError`) unless the filter
+  pins a column to a value (`equals`, not `None`), the table declares a vector index of the column (`hnsw`,
+  `ivfflat` or `ybhnsw`), the vector is as wide as the column and finite, and `limit` is within the store's page. A
+  row holding no vector is never answered, nor under cosine distance a row holding all zeros. pgvector keeps single
+  precision, so the two stores agree on a distance to about seven digits.
+
 ## Use
 
 ```python

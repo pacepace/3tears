@@ -20,6 +20,23 @@ time (docs/adoption/core-bigquery.md).
 **Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears-core[bigquery]` and
 names the dataset in its L3 URL.
 
+### core: a store reads and deletes the rows a filter names, and reads the rows nearest a vector
+
+**Added:** `threetears.core.backends.row_filter.RowFilter` (and `Membership`): the rows of one table that meet
+every condition given (a value held, one of several, none of several, not null, a pattern, an age, a membership in
+another table). Three optional store contracts take it, and none takes SQL:
+`FilteredReadingStore.fetch_where` (paged in key order, or the newest by a column),
+`FilterDeletingStore.delete_where` (one filter or several, in one transaction; a filter with no condition is
+refused) and `NearestReadingStore.fetch_nearest` (the rows nearest a vector by cosine or euclidean distance, each
+with its distance; refused unless the filter pins a column and the table declares a vector index of the column).
+The Postgres, SQLite and BigQuery stores keep the first two and Postgres and BigQuery the third, each held to one
+contract suite (`packages/core/tests/filtered_contract.py`). The no-whole-reads gate passes one new reviewed
+shape: the Postgres store's nearest read, after the check that refuses an unpinned filter and an undeclared index
+(docs/adoption/core-sqlite.md#rows-by-a-filter).
+
+**Consumers:** nothing to change. A host that wrote SQL for such a read or delete can name the rows in a
+`RowFilter` instead and run on any of the three stores. The keyed helpers stay Postgres only.
+
 ### models: a reply that writes the same tool call thousands of times runs it once
 
 **Fixed:** a model stuck repeating itself on the subscription route wrote `gpu_status` 4357 times in one reply until

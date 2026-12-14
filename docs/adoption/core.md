@@ -36,7 +36,9 @@ the first few times.
   see [the git backend](core-git.md)), one SQLite file for one process on
   one machine (`sqlite_file`; see [the SQLite L3](core-sqlite.md)), and a
   BigQuery dataset (`bigquery`, with the `bigquery` extra; see
-  [the BigQuery L3](core-bigquery.md)).
+  [the BigQuery L3](core-bigquery.md)). The Postgres, SQLite and BigQuery stores also read and delete the rows
+  a `RowFilter` names (`fetch_where`, `delete_where`), and Postgres and BigQuery read the rows nearest a vector
+  (`fetch_nearest`): see [Rows by a filter](core-sqlite.md#rows-by-a-filter).
 - **Coordination primitives** (`KVLease`) for cross-pod mutual exclusion;
   `KVLease.hold_sync` holds one across synchronous work.
 - **`threetears.core.sync`** -- `run(work, *, timeout=None)` runs one async call
