@@ -53,6 +53,7 @@ from threetears.enforcement.common import (
 from threetears.enforcement.dict_state_detection.config import (
     DictStateAllowlistEntry,
 )
+from threetears.enforcement.dict_state_detection.walked import WalkedTrees
 
 __all__ = [
     "filter_against_allowlist",
@@ -348,6 +349,7 @@ def _scan_module(
 def find_dict_state_violations(
     src_roots: tuple[Path, ...],
     repo_root: Path,
+    walked: WalkedTrees | None = None,
 ) -> list[Violation]:
     """walk ``src_roots`` for raw-dict persistent state in ``__init__``.
 
@@ -364,18 +366,32 @@ def find_dict_state_violations(
     :param repo_root: repo root (retained for parity with sibling
         domains; relative-path rendering happens at report time)
     :ptype repo_root: Path
+    :param walked: the run's parse of ``src_roots``, shared with its
+        other walks (each module is parsed and walked in turn when not
+        given)
+    :ptype walked: WalkedTrees | None
     :return: violations in source order (root-major, then file-major,
         then statement-major)
     :rtype: list[Violation]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
     _ = repo_root
+    if walked is not None and walked.roots != src_roots:
+        raise ValueError(f"walked parses {walked.roots}, not {src_roots}")
     violations: list[Violation] = []
-    for root in src_roots:
-        for module_path in iter_python_files(root):
-            tree = parse_python_file(module_path)
-            if tree is None:
-                continue
-            _scan_module(tree, module_path, violations)
+    if walked is not None:
+        for root, module_path, tree in walked.modules:
+            # a root naming one module is no tree this walker looks in, as iter_python_files has it
+            if root.is_dir():
+                _scan_module(tree, module_path, violations)
+    else:
+        # alone, one module at a time: holding every tree at once (most are past the parse cache) costs this walk
+        # half again its time (measured 2026-12-14: 3.1 s streamed, 5.7 s held)
+        for root in src_roots:
+            for module_path in iter_python_files(root):
+                parsed = parse_python_file(module_path)
+                if parsed is not None:
+                    _scan_module(parsed, module_path, violations)
     return violations
 
 
@@ -434,6 +450,7 @@ def find_stale_allowlist_entries(
     allowlist: tuple[DictStateAllowlistEntry, ...],
     known_violations: tuple[DictStateAllowlistEntry, ...],
     repo_root: Path,
+    walked: WalkedTrees | None = None,
 ) -> list[Violation]:
     """meta-walker: report allowlist / known-violation entries with no match.
 
@@ -463,12 +480,16 @@ def find_stale_allowlist_entries(
     :ptype known_violations: tuple[DictStateAllowlistEntry, ...]
     :param repo_root: repo root for relative-path comparison
     :ptype repo_root: Path
+    :param walked: the run's parse of ``src_roots``, shared with its
+        other walks (one is made when not given)
+    :ptype walked: WalkedTrees | None
     :return: stale-entry violations, in the order
         (allowlist, then known_violations); within each list, original
         entry order is preserved
     :rtype: list[Violation]
+    :raises ValueError: ``walked`` is a parse of other roots
     """
-    real = find_dict_state_violations(src_roots, repo_root)
+    real = find_dict_state_violations(src_roots, repo_root, walked)
     real_keys: set[tuple[str, str]] = {(relative_posix_path(v.file, repo_root), v.symbol) for v in real}
 
     stale: list[Violation] = []

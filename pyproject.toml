@@ -779,6 +779,7 @@ module = [
     "packages.core.tests.unit.collections.test_cut_full_write",
     "packages.core.tests.unit.collections.test_cut_full_slot_grows",
     "packages.core.tests.unit.collections.cut_full_world",
+    "packages.core.tests.unit.collections.test_load_prefixes_bound",
     "packages.core.tests.unit.ddl.test_append_only_writes",
     "packages.core.tests.unit.test_keyed_newest_versions",
     "packages.core.tests.unit.test_keyed_newest_resets",

@@ -139,7 +139,8 @@ class _Drawn:
 
 def _sample_kinds(table: FollowedTable, types: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
     """each column's kind as the sample hashes it (:func:`~threetears.core.collections.volume_fulls.row_digests`): its
-    fingerprint kind, but a ``timestamptz`` column's (``DATETIMETZ_TYPE``) an instant, whatever text spells it.
+    fingerprint kind, but a ``timestamptz`` column's (``DATETIMETZ_TYPE``) an instant, whatever text spells it: read
+    by :func:`~threetears.core.arrow_keys.utc_micros`, the one reading every comparer of instants takes.
 
     Why: the rail answers such a column as text (``...Z``) while a delta file of a warehouse export spelled a zone-less
     timestamp with no zone, so the same instant hashed as two texts and every sampled row of the tables loaded from

@@ -20,7 +20,8 @@ DuckDB: PostgreSQL's and YugabyteDB's spelling of the same keyed reads is held b
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+import asyncio
+from collections.abc import AsyncIterator, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,11 @@ def _entry(root: Path) -> FullTable:
     manifest = current_full_manifest(root)
     assert manifest is not None
     return manifest.tables[TABLE]
+
+
+def _parts_holding(root: Path, parts: Sequence[Any], votes: int) -> list[str]:
+    """the scopes of the parts whose ``votes`` column holds ``votes``; reads every part's file, so run off the loop."""
+    return [part.scope for part in parts if votes in read_full_part(root, part).column("votes").to_pylist()]
 
 
 def _held(root: Path, scope: str) -> dict[int, int]:
@@ -549,11 +555,8 @@ async def test_the_reread_reads_the_withheld_states_rows_alone_one_state_at_a_ti
         )
         manifest = current_full_manifest(root)
         assert manifest is not None and manifest.tables[TABLE].commit_gated
-        dead = [
-            part.scope
-            for part in manifest.tables[TABLE].parts
-            if DEAD in read_full_part(root, part).column("votes").to_pylist()
-        ][:3]
+        # every part is read: a file read each, so off the loop, as the code under test reads them
+        dead = (await asyncio.to_thread(_parts_holding, root, manifest.tables[TABLE].parts, DEAD))[:3]
         assert not dead, f"a part still holds the dead write's rows: {dead}"
     assert seen == [withheld * _ROWS_A_STATE] * 2, f"the rows read grew with the table: {seen}"
 

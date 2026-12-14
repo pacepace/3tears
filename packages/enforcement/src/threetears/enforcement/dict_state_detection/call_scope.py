@@ -205,9 +205,48 @@ class _Trees:
         # still waiting to learn whether it does (a local already walked, revisited through another call)
         self.returning: set[int] = set()
         self.waiting: dict[int, list[tuple[ast.Call, int, _Sites]]] = {}
+        # the answers that depend only on the trees, never on the question being asked: each is worked out once a
+        # run. Uncached, every reference to a class or function re-walked its whole module (imports, module-level
+        # bindings) and every local re-walked its whole function; the repo's own walk took 262-369 s, and past
+        # 600 s on a slower host (measured 2026-12-14)
+        self.module_index: dict[int, _ModuleIndex] = {}
+        self.function_index: dict[int, _FunctionIndex] = {}
+        self.bindings_memo: dict[tuple[int, str], list[ast.expr] | None] = {}
+        self.annotated_memo: dict[tuple[int, str], str | None] = {}
+        self.own_method_memo: dict[int, _Function | None] = {}
 
     def parent(self, node: ast.AST) -> ast.AST | None:
         return self.parents.get(id(node))
+
+    def module_facts(self, module: ast.Module) -> _ModuleIndex:
+        """what ``module`` imports and binds at its top, walked once a run."""
+        found = self.module_index.get(id(module))
+        if found is None:
+            found = _ModuleIndex(module)
+            self.module_index[id(module)] = found
+        return found
+
+    def function_facts(self, function: _Function) -> _FunctionIndex:
+        """the reads, ``global`` / ``nonlocal`` declarations and plain bindings in ``function``, walked once a run."""
+        found = self.function_index.get(id(function))
+        if found is None:
+            found = _FunctionIndex(function)
+            self.function_index[id(function)] = found
+        return found
+
+    def bindings(self, holder: ast.AST, name: str) -> list[ast.expr] | None:
+        """:func:`_bindings`, worked out once a run for each holder and name (the trees never change in a run)."""
+        key = (id(holder), name)
+        if key not in self.bindings_memo:
+            self.bindings_memo[key] = _bindings(holder, name)
+        return self.bindings_memo[key]
+
+    def annotated_class(self, function: _Function, name: str) -> str | None:
+        """:func:`_annotated_class`, worked out once a run for each function and name."""
+        key = (id(function), name)
+        if key not in self.annotated_memo:
+            self.annotated_memo[key] = _annotated_class(function, name)
+        return self.annotated_memo[key]
 
     def scope_of(self, node: ast.AST) -> ast.AST | None:
         """the innermost function or lambda around ``node`` (None at module or class level)."""
@@ -343,14 +382,7 @@ class _Trees:
             return False
         if container.id in {arg.arg for arg in _all_args(scope.args)}:
             return self.param_container_ok(scope, container.id, depth + 1, sites)
-        bound = any(
-            isinstance(node, (ast.Assign, ast.AnnAssign))
-            and any(
-                isinstance(target, ast.Name) and target.id == container.id
-                for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
-            )
-            for node in ast.walk(scope)
-        )
+        bound = container.id in self.function_facts(scope).assigned
         return bound and self.local_ok(scope, container.id, depth + 1, sites)
 
     def field_container_ok(self, container: ast.Attribute, scope: _Function, depth: int) -> bool:
@@ -362,7 +394,7 @@ class _Trees:
         """
         if depth > _MAX_DEPTH or not isinstance(container.value, ast.Name):
             return False
-        owner = _annotated_class(scope, container.value.id)
+        owner = self.annotated_class(scope, container.value.id)
         if owner is None or owner not in self.classes or not self.class_ok(owner, scope):
             return False
         for load in self.attr_loads.get(container.attr, []):
@@ -481,13 +513,7 @@ class _Trees:
         module = self.module_of(ref)
         if module is home or module is None:
             return True
-        return any(
-            isinstance(node, (ast.Import, ast.ImportFrom))
-            and any(
-                alias.name == "*" or (alias.asname or alias.name.split(".")[0]) == function.name for alias in node.names
-            )
-            for node in ast.walk(module)
-        )
+        return self.module_facts(module).imports(function.name)
 
     def may_reach_method(self, owner: ast.ClassDef, ref: ast.expr) -> bool:
         """whether ``ref`` may name a method of ``owner``.
@@ -565,14 +591,13 @@ class _Trees:
             self.waiting.setdefault(id(function), []).append((sites[-1][1], sites[-1][2], sites[:-1]))
             return True
         self.locals_seen.add((id(function), local, entered))
-        for node in ast.walk(function):
-            if isinstance(node, (ast.Global, ast.Nonlocal)) and local in node.names:
+        for node in self.function_facts(function).uses.get(local, []):
+            if not isinstance(node, ast.Name):
                 return False
-            if isinstance(node, ast.Name) and node.id == local and isinstance(node.ctx, ast.Load):
-                if not self.closures_ok(node, function, depth, sites):
-                    return False
-                if not self.read_ok(node, depth, sites):
-                    return False
+            if not self.closures_ok(node, function, depth, sites):
+                return False
+            if not self.read_ok(node, depth, sites):
+                return False
         return True
 
     def closures_ok(self, node: ast.AST, function: _Function, depth: int, sites: _Sites) -> bool:
@@ -673,7 +698,7 @@ class _Trees:
             and func.id not in self.classes
             and isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef))
         ):
-            bindings = _bindings(scope, func.id)
+            bindings = self.bindings(scope, func.id)
             lookups = [_looked_up(value) for value in bindings or []]
             if not lookups or all(looked_up is None for looked_up in lookups):
                 return False, None
@@ -692,7 +717,7 @@ class _Trees:
         name = ref.id
         scope = self.scope_of(ref)
         while scope is not None:
-            if isinstance(scope, ast.Lambda) or _bindings(scope, name) != []:
+            if isinstance(scope, ast.Lambda) or self.bindings(scope, name) != []:
                 return None
             scope = self.scope_of(scope)
         module = self.module_of(ref)
@@ -737,7 +762,7 @@ class _Trees:
         """the dict display ``name`` is bound to once, in ``scope`` or else at module level, and only read by key."""
         if scope is None:
             return None
-        bindings = _bindings(scope, name) if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
+        bindings = self.bindings(scope, name) if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
         if bindings is None:
             return None
         loads: list[ast.Name]
@@ -751,7 +776,7 @@ class _Trees:
             # a module-level table: bound once, at the top of the module, and read only by key in every tree (a
             # same-named name anywhere else counts as a read of it: stricter, never laxer)
             module = self.module_of(scope)
-            bindings = _bindings(module, name) if module is not None else None
+            bindings = self.bindings(module, name) if module is not None else None
             loads = self.name_loads.get(name, [])
         if bindings is None or len(bindings) != 1:
             return None
@@ -780,7 +805,14 @@ class _Trees:
 
     def own_method(self, call: ast.Call) -> _Function | None:
         """the method ``self.m(...)`` reaches when the class around the call defines ``m`` once and is never
-        subclassed (so nothing overrides it); None otherwise."""
+        subclassed (so nothing overrides it); None otherwise. Worked out once a run for each call: it walks the
+        whole class."""
+        if id(call) not in self.own_method_memo:
+            self.own_method_memo[id(call)] = self.find_own_method(call)
+        return self.own_method_memo[id(call)]
+
+    def find_own_method(self, call: ast.Call) -> _Function | None:
+        """:meth:`own_method`, worked out now."""
         func = call.func
         if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "self"):
             return None
@@ -816,7 +848,7 @@ class _Trees:
         name = call.func.id
         scope = self.scope_of(call)
         while scope is not None:
-            if isinstance(scope, ast.Lambda) or _bindings(scope, name) != []:
+            if isinstance(scope, ast.Lambda) or self.bindings(scope, name) != []:
                 return None
             scope = self.scope_of(scope)
         module = self.module_of(call)
@@ -831,21 +863,7 @@ class _Trees:
     def module_binds(self, module: ast.Module, name: str, function: _Function | ast.ClassDef) -> bool:
         """whether anything but ``function`` (a def or a class) binds ``name`` at module level (an import anywhere counts
         too)."""
-        for node in ast.walk(module):
-            if node is function:
-                continue
-            if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
-                return True
-            if isinstance(node, (ast.Import, ast.ImportFrom)) and any(
-                (alias.asname or alias.name.split(".")[0]) == name for alias in node.names
-            ):
-                return True
-            bound = (isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)) or (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name
-            )
-            if bound and self.at_module_level(node):
-                return True
-        return False
+        return any(node is not function for node in self.module_facts(module).binders.get(name, []))
 
     def at_module_level(self, node: ast.AST) -> bool:
         """whether ``node`` binds in its module's own namespace (no function, lambda or class around it)."""
@@ -979,7 +997,7 @@ class _Trees:
         """the one class ``name`` names at ``at`` by Python's own lookup, when that is certain; None otherwise."""
         scope = self.scope_of(at)
         while scope is not None:
-            if isinstance(scope, ast.Lambda) or _bindings(scope, name) != []:
+            if isinstance(scope, ast.Lambda) or self.bindings(scope, name) != []:
                 return None
             scope = self.scope_of(scope)
         module = self.module_of(at)
@@ -1023,11 +1041,7 @@ class _Trees:
         if module is home:
             own = self.module_class(cls.name, ref)
             return own is None or own is cls
-        return module is None or any(
-            isinstance(node, (ast.Import, ast.ImportFrom))
-            and any(alias.name == "*" or (alias.asname or alias.name.split(".")[0]) == cls.name for alias in node.names)
-            for node in ast.walk(module)
-        )
+        return module is None or self.module_facts(module).imports(cls.name)
 
     def _class_ok(self, cls: ast.ClassDef, depth: int) -> bool:
         name = cls.name
@@ -1092,6 +1106,68 @@ class _Trees:
                     elif not self.value_ok(node, depth):
                         return False
         return constructed
+
+
+class _ModuleIndex:
+    """one module's imports and top-level bindings, walked once (see :meth:`_Trees.module_facts`)."""
+
+    def __init__(self, module: ast.Module) -> None:
+        #: whether a ``from x import *`` anywhere in the module may bind any name
+        self.star = False
+        #: every name an import anywhere in the module binds
+        names: set[str] = set()
+        #: for each name, the nodes that bind it in the module's own namespace: a ``global`` / ``nonlocal`` or an
+        #: import anywhere, a store or a ``def`` / ``class`` at module level
+        self.binders: dict[str, list[ast.AST]] = {}
+        for node in ast.walk(module):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    self.binders.setdefault(name, []).append(node)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    self.star = self.star or alias.name == "*"
+                    names.add(bound)
+                    self.binders.setdefault(bound, []).append(node)
+        # the module's own namespace: everything not inside a function, lambda or class (whose decorators, defaults
+        # and bases count as inside it, as :meth:`_Trees.at_module_level` has it); the def or class itself is bound
+        pending: list[ast.AST] = list(ast.iter_child_nodes(module))
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                self.binders.setdefault(node.name, []).append(node)
+            elif not isinstance(node, ast.Lambda):
+                if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                    self.binders.setdefault(node.id, []).append(node)
+                pending.extend(ast.iter_child_nodes(node))
+        self.imported = frozenset(names)
+
+    def imports(self, name: str) -> bool:
+        """whether an import in the module may bind ``name`` (a star import may bind anything)."""
+        return self.star or name in self.imported
+
+
+class _FunctionIndex:
+    """one function's reads, declarations and plain bindings by name, walked once (see :meth:`_Trees.function_facts`).
+
+    The reads keep ``ast.walk``'s order, so a local is checked read by read exactly as a walk of the function would.
+    """
+
+    def __init__(self, function: _Function) -> None:
+        #: for each name, in walk order: each ``global`` / ``nonlocal`` naming it and each read of it
+        self.uses: dict[str, list[ast.Global | ast.Nonlocal | ast.Name]] = {}
+        #: the names an ``=`` / annotated assignment binds by a plain name target
+        assigned: set[str] = set()
+        for node in ast.walk(function):
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                for name in node.names:
+                    self.uses.setdefault(name, []).append(node)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                self.uses.setdefault(node.id, []).append(node)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                assigned.update(target.id for target in targets if isinstance(target, ast.Name))
+        self.assigned = frozenset(assigned)
 
 
 def _all_args(args: ast.arguments) -> list[ast.arg]:
