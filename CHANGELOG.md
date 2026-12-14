@@ -6,6 +6,28 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a cut's full reserves its own parts' bytes and grows as it writes; the piece server queues workers
+
+**Fixed** (reports' dev pods, 2026-12-14, after the 2026.11.03 history load: every cut of race detail was refused
+every move, `SharedArrowFullError: no room for a 4152008156-byte result in 8589934592 bytes`, beside about 4.6 GB of
+versions). `FileSetWriter.write_cut_full` reserved one slot at every file of the cut's tables, every scope's
+(`atables_bytes`), then wrote one scope's rows. Its read's result is now a slot in pieces
+(`SharedArrowStore.areserve_pieces`, new): the first sized by the cut's own parts (`cut_fulls.cut_own_bytes`: the
+scope's parts of each split table, every file of a table shipped whole) and the 1 MiB spare, grown as the read writes
+up to `result_grow_to` (a quarter of the store, unchanged). At night size (1,000,000 rows over 51 scopes) VA's full
+asks 2,094,248 bytes and writes 945,168; it asked 55,126,770. `CutFull` says `reserved_bytes` and `written_bytes`; a
+claimed result says the most of the store it held (`MappedSegment.reserved_bytes`). A refused next piece or growth
+names the bytes needed and the bytes the result wrote before it.
+
+`PiecedSlot.plain` / `of_plain` and `slot_of_plain` (with `PlainSlot`) carry a slot to a `process_workers` job, which
+hands only plain data; `cut_full_rows_job` takes either shape. The `JobPool` protocol gains `SharedArrowPool.run`'s
+`result_grow_to`, forwarded by the files update's costed pool.
+
+The store's piece server listened with a backlog of 1 and answers one worker at a time: two process workers writing
+pieced results at once found the queue full, and macOS refused the connect (`ConnectionRefusedError`; Linux blocks).
+It now queues 128. **Consumers:** reports' files pass sizes its file jobs the same way (its
+`plans/files-cuts-grow-their-slot`).
+
 ### core: one single's whole-group read says what it decoded (`FileSetGroups`)
 
 **Changed** (the root rule suite red on this line: `test_slf001_pragma_policy` and `test_private_binding` flagged
