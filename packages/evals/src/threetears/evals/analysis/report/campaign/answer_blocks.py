@@ -3,7 +3,8 @@
 Code's page says what became of the campaign's report where it stands in for one: one line where the analysis it
 stands in for is one this version no longer reads or a retired writer wrote (:func:`unread_analysis_blocks`,
 :func:`retired_generation`). Otherwise the page says nothing of a report: it is code's page, and says what code read. Then **the person's call**, once one is recorded; a
-call adopting an arm past a broken floor says which floor it overrides (:func:`call_blocks`).
+call adopting an arm past a broken floor says which floor it overrides (:func:`call_blocks`). Then, once any arm has a
+disposition recorded, **what was decided about each arm**, every arm in it (:func:`decision_blocks`).
 """
 
 from __future__ import annotations
@@ -12,18 +13,22 @@ from collections.abc import Mapping
 
 from threetears.evals.analysis.campaign_readings import CampaignReadings, FloorStatus
 from threetears.evals.analysis.report.campaign.common import floor_of
-from threetears.evals.analysis.report.campaign.names import AspectNames, measure_name_of
-from threetears.evals.analysis.report.decision import floor_statement
+from threetears.evals.analysis.report.campaign.names import AspectNames
+from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn, table_row
 from threetears.evals.analysis.report.model import DisclosureBlock, Report, ReportBlock
+from threetears.evals.analysis.report_input import DispositionRead
 from threetears.evals.analysis.style import code
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignCall, Floor, aware_instant, resolve_control_arm
 from threetears.evals.kernel.metrics import goal_check_of
+from threetears.evals.analysis.style import measure_name_of
 
 __all__ = [
     "NO_LONGER_READS",
     "call_blocks",
+    "decision_blocks",
     "retired_generation",
     "unread_analysis_blocks",
 ]
@@ -61,9 +66,7 @@ def retired_generation(basis: str) -> str | None:
     None for one a writer this version reads.
 
     :param basis: What wrote the analysis (``EvalAnalysis.basis``).
-    :ptype basis: str
     :return: The line, or None.
-    :rtype: str | None
     """
     writer = _RETIRED_WRITERS.get(basis)
     return _RETIRED_GENERATION.format(writer=writer) if writer is not None else None
@@ -78,13 +81,9 @@ def unread_analysis_blocks(
     other page.
 
     :param analysis_id: The analysis the code-only page stands in for, or None.
-    :ptype analysis_id: str | None
     :param report_doc_id: The report document it stands in for, read by its id, or None.
-    :ptype report_doc_id: str | None
     :param line: What the analysis was: :data:`NO_LONGER_READS`, or the retired writer's line.
-    :ptype line: str
     :return: The line, or nothing.
-    :rtype: list[ReportBlock]
     """
     if analysis_id is not None:
         text = _UNREAD_ANALYSIS.format(analysis_id=analysis_id, line=line)
@@ -123,19 +122,12 @@ def call_blocks(
     it, so a control stored under an older identity predicate is still found.
 
     :param campaign: The campaign.
-    :ptype campaign: EvalCampaign
     :param readings: What code read off it.
-    :ptype readings: CampaignReadings
     :param call: The person's call; None while none is recorded.
-    :ptype call: CampaignCall | None
     :param names: What the page calls each aspect.
-    :ptype names: AspectNames
     :param reports: Each aspect's own page, by its label, whose evidence names a bar's measure.
-    :ptype reports: Mapping[str, Report]
     :param forms: The page's forms, which state each floor's margin.
-    :ptype forms: PageForms
     :return: The call's lines; none while no call is recorded.
-    :rtype: list[ReportBlock]
     """
     if call is None:
         return []
@@ -197,6 +189,133 @@ def call_blocks(
         if pair.ahead is not None and pair.ahead not in keys and keys & {pair.first, pair.second}:
             lines.append(f"{pair.ahead_label or pair.ahead} is shown ahead of {decided} on {names(pair.aspect)}.")
     return [DisclosureBlock(section="header", source="call", text=line) for line in lines]
+
+
+#: What a disposition is called in the decisions table; an arm the call adopted is ``Adopted`` (``Kept`` for the
+#: control), and an arm nothing was decided about is :data:`_UNDECIDED`.
+_DISPOSITION_WORDS: dict[str, str] = {"advanced": "Advanced", "not_advanced": "Not advanced", "stopped": "Stopped"}
+_UNDECIDED = "No decision"
+
+#: The flag on a decision whose evidence moved after it was made.
+_MOVED = "evidence moved since"
+
+
+def decision_blocks(
+    campaign: EvalCampaign,
+    readings: CampaignReadings,
+    call: CampaignCall | None,
+    dispositions: Mapping[str, DispositionRead],
+) -> list[ReportBlock]:
+    """What was decided about each arm, one row per arm, every arm in it; nothing while no arm has a disposition.
+
+    A row says the decision (advanced, not advanced, stopped; the call's arm adopted, or kept where it is the control,
+    whichever of the two was recorded later), who made it, when, why, and what has moved since: the runs joined, and
+    whether the evidence's fingerprint differs from the one it was read against, a decision whose evidence moved
+    flagged. An arm decided about stays in every other table: a decision removes nothing. A disposition on an arm
+    the readings no longer name keeps its row, by the label it was recorded under.
+
+    :param campaign: The campaign, whose runs date what joined since the call.
+    :param readings: What code read off it, which names and orders its arms.
+    :param call: The person's call; None while none is recorded.
+    :param dispositions: Each arm's disposition read against the evidence the page reads, by variant key.
+    :return: The table; none while no disposition is recorded.
+    """
+    if not dispositions:
+        return []
+    labels = readings.arm_labels()
+    reference = campaign.reference.variant_key if campaign.reference is not None else None
+    arms = sorted(labels, key=lambda key: (key != readings.control, key != reference))
+    stored = {held.variant_key: held for held in campaign.dispositions}
+    arms += [key for key in dispositions if key not in labels]
+    called: str | None = None
+    if call is not None:
+        # The call's arm by every key it resolves to, as recording read it: a control stored under an older identity
+        # predicate is the arm the readings name it by.
+        named = next((arm for arm in campaign.arms if arm.variant_key == call.variant_key), None)
+        keys = [call.variant_key, *(resolve_control_arm(named).variant_keys if named is not None else [])]
+        called = next((key for key in keys if key in labels), call.variant_key)
+    rows: list[dict[str, TableCell]] = []
+    for key in arms:
+        label = labels.get(key) or (stored[key].arm if key in stored else key)
+        read = dispositions.get(key)
+        if call is not None and key == called and (read is None or _later(call.called_at, read.decided_at)):
+            joined = len([run for run in campaign.run_ids if run not in set(call.run_ids)]) if call.run_ids else 0
+            rows.append(
+                table_row(
+                    {
+                        "arm": label,
+                        "decision": "Kept" if key == readings.control else "Adopted",
+                        "by": call.called_by,
+                        "when": _date(call.called_at),
+                        "reason": " ".join(call.reason.split()) or None,
+                        # The call's own lines say what moved since it; here only the runs joined.
+                        "since": _since(joined, changed=False) if joined else None,
+                    }
+                )
+            )
+        elif read is not None:
+            moved = read.runs_joined_since > 0 or read.identity_changed
+            rows.append(
+                table_row(
+                    {
+                        "arm": label,
+                        "decision": _DISPOSITION_WORDS[read.disposition],
+                        "by": _decider(read),
+                        "when": _date(read.decided_at),
+                        "reason": " ".join(read.reason.split()),
+                        "since": TableCell(
+                            value=_since(read.runs_joined_since, changed=read.identity_changed),
+                            flag=_MOVED if moved else None,
+                        ),
+                    }
+                )
+            )
+        else:
+            row = {"arm": label, "decision": _UNDECIDED, "by": None, "when": None, "reason": None, "since": None}
+            rows.append(table_row(row))
+    columns = [
+        TableColumn(key="arm", header="Arm"),
+        TableColumn(key="decision", header="Decision"),
+        TableColumn(key="by", header="By"),
+        TableColumn(key="when", header="When"),
+        TableColumn(key="reason", header="Reason"),
+        TableColumn(key="since", header="Since"),
+    ]
+    return [
+        TableBlock(
+            section="scorecard",
+            name="decisions",
+            title="What was decided, arm by arm",
+            columns=columns,
+            rows=rows,
+            order="the control or reference first, then each arm as the readings list it",
+            total_rows=len(rows),
+        )
+    ]
+
+
+def _later(first: str, second: str) -> bool:
+    """Whether the instant ``first`` is at or after ``second``; stamps that do not parse compare as text."""
+    try:
+        return aware_instant(first, "the call") >= aware_instant(second, "the disposition")
+    except ValueError:
+        # NOSILENT: a stamp that does not parse is ordered as stored text, which ISO-8601 stamps order alike
+        return first >= second
+
+
+def _decider(read: DispositionRead) -> str:
+    """Who decided, as the table says it: a model by its id and whom it acted for, else who recorded it."""
+    if read.made_by == "model" and read.model is not None:
+        return f"{read.model}, for {read.on_behalf_of}" if read.on_behalf_of else read.model
+    return read.decided_by
+
+
+def _since(joined: int, *, changed: bool) -> str:
+    """What moved after a decision: the runs joined, and whether the evidence changed; ``nothing`` where neither."""
+    said = [f"{joined} run{'' if joined == 1 else 's'} joined"] if joined else []
+    if changed:
+        said.append("the evidence changed")
+    return "; ".join(said) or "nothing"
 
 
 def _date(stamp: str) -> str:

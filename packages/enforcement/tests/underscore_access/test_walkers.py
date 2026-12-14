@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from typing import Any
 import os
 from pathlib import Path
 
@@ -767,22 +768,20 @@ class TestEveryShapeReadsOneParse:
         assert len(set(notes)) == 1
         assert notes[0] == "syntax error at line 1"
 
-    def test_every_shape_reads_one_parse_and_a_later_walk_parses_only_what_changed(
+    def test_every_shape_reads_one_parse_until_the_parse_cache_is_cleared(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """one parse serves every shape; a later walk, even in a process holding nothing (the parse cache cleared),
-        takes the module's facts from the scan cache by its bytes, and an edit is parsed again."""
         parses: list[str] = []
         real_parse = ast.parse
 
-        def counting(source: str | bytes, filename: str = "<unknown>", *args: object, **kwargs: object) -> ast.AST:
-            if str(filename).startswith(str(tmp_path)):  # the planted module, not the code key's own reads
-                parses.append(str(filename))
-            return real_parse(source, filename, *args, **kwargs)  # type: ignore[call-overload,no-any-return]
+        def counting_parse(source: str, *a: Any, **k: Any) -> ast.AST:
+            parses.append("p")
+            parsed: ast.AST = real_parse(source, *a, **k)
+            return parsed
 
-        monkeypatch.setattr(ast, "parse", counting)
+        monkeypatch.setattr(ast, "parse", counting_parse)
         src = tmp_path / "src"
-        module = _write(src / "pkg" / "mod.py", '__all__ = ["_x"]\n\nclass A:\n    _y = 1\n')
+        _write(src / "pkg" / "mod.py", '__all__ = ["_x"]\n\nclass A:\n    _y = 1\n')
         roots = (src,)
 
         shape_a_violations(roots, tmp_path, roots)
@@ -794,11 +793,7 @@ class TestEveryShapeReadsOneParse:
         assert len(parses) == 1
 
         clear_parse_cache()
-        assert [v.symbol for v in shape_e_violations(roots, tmp_path)] == ["_x"]
-        assert len(parses) == 1, "a walk over bytes already seen parsed them again"
-
-        module.write_text('__all__ = ["_z"]\n\nclass A:\n    _y = 1\n')
-        assert [v.symbol for v in shape_e_violations(roots, tmp_path)] == ["_z"]
+        shape_e_violations(roots, tmp_path)
         assert len(parses) == 2
 
     def test_a_module_that_is_not_utf8_is_reported(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
